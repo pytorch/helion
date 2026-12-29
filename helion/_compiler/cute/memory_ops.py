@@ -1395,12 +1395,12 @@ def _cute_register_unroll_vec_hoist(
     mask_expr: str | None = None,
     eviction_suffix: str = "",
     lane_axis_pos: int | None = None,
-    predicated: bool = False,
-) -> tuple[str, str, bool] | None:
+) -> tuple[str, list[str], bool] | None:
     """Register a packed vec load (an integer carrier, or the V bytes of one
     packed integer) to be hoisted above the constexpr V-loop in the active
     lane body and return the per-element extract expression with the
-    packet's variable.
+    packet's variable, or those of several
+    (``_cute_looped_unroll_uniform_definitions``).
 
     The hoist runs once per outer-lane iter; the constexpr V-loop's body
     receives the lane's element as a scalar (``_cute_unroll_vec_extract``: a
@@ -1408,7 +1408,7 @@ def _cute_register_unroll_vec_hoist(
     integer) so the existing cast/mul/accumulate pipeline keeps working
     unchanged.
 
-    With ``predicated`` a guarded packet leaves zeros where its guard fails,
+    Under ``cute_guarded_lanes`` a guarded packet leaves zeros where its guard fails,
     unless a chunk may straddle the extent. The guard is each lane's mask, so
     the lane is then the load's whole masked value (the third result).
     """
@@ -1438,55 +1438,64 @@ def _cute_register_unroll_vec_hoist(
     )
     if proof is None:
         return None
-    scope, definitions = proof
-    _cute_relocate_above_vloop(scope, definitions.moved)
+    scope, packets = proof
+    width = vec_width // len(packets)
     emitter = LanePacketEmitter(context)
-    base_ptr_expr = (
-        emitter.base_pointer(tensor_name, definitions.index_exprs, lane_pos)
-        if definitions.lane_base_expr is None
-        else _cute_scalar_pointer_expr(
-            tensor_name,
-            [
-                definitions.lane_base_expr if axis == lane_pos else expression
-                for axis, expression in enumerate(definitions.index_exprs)
-            ],
+    # A packet of 4 bytes keeps the anchor and the selects of its few lanes: on a GB200
+    # a predicate made 7 of 17 rolled rows 2% to 4% slower there, and none of 11 with
+    # wider packets.  (An unversioned AOT export has no import of the helper.)
+    predicated = (
+        width * tensor.dtype.itemsize > 4
+        and _cute_tile_packet_loads_predicated(state, tensor, width)
+        and not CompileEnvironment.current().config_spec.unversioned_aot_code
+        and context.chunk_full_var is None
+        and _noted_only_loaded(state.codegen, tensor)
+    )
+    hoist_vars: list[str] = []
+    for definitions in packets:
+        _cute_relocate_above_vloop(scope, definitions.moved)
+        coordinate = definitions.lane_base_expr
+        if coordinate is not None and len(packets) > 1:
+            coordinate = emitter.coordinate(state, coordinate)
+        base_ptr_expr = emitter.base_pointer(
+            tensor_name, definitions.index_exprs, lane_pos, coordinate
         )
-    )
-    # A mask predicates the whole packet.  Outer terms such as the row mask
-    # (proven uniform across the chunk by the caller) apply whether or not
-    # the roll itself is masked: a partially filled row tile must not read
-    # rows past the tensor even when its extent divides the block.  A masked
-    # roll adds the chunk term spelled on the chunk base (the chunk decides
-    # every lane when ``numel % V == 0``, otherwise its last lane must be in
-    # bounds); the compare is inlined rather than read through the mask
-    # variable so a later software pipelining pass that rebases the packet
-    # address rebases its guard too.  A masked-off thread reads the tensor's
-    # first element instead; the per-element mask gate discards those bytes.
-    guard_terms: list[str] = []
-    if definitions.uniform_mask is not None:
-        guard_terms.append(definitions.uniform_mask)
-    if strategy._mask_var is not None:
-        guard_terms.append(strategy.cute_chunk_in_bounds_expr(state))
-    guard = " and ".join(f"({term})" for term in guard_terms) or None
-    predicated = predicated and guard is not None and context.chunk_full_var is None
-    anchor_ptr_expr = (
-        _cute_scalar_pointer_expr(tensor_name, ["0"] * len(index_exprs))
-        if guard is not None
-        else ""
-    )
-    hoist_var, _hoist_stmt = emitter.hoist_load(
-        state,
-        tensor_name=tensor_name,
-        dtype=tensor.dtype,
-        base_ptr_expr=base_ptr_expr,
-        vec_width=vec_width,
-        eviction_suffix=eviction_suffix,
-        cache_tag=f"predicated {guard}" if predicated else guard,
-        guard=PacketGuard(guard, anchor_ptr_expr),
-        var_prefix="_unroll_vec_",
-        wide_packets=hint_wide_packets(state.config.cute_wide_packet_hints),
-        predicated=predicated,
-    )
+        # A mask predicates the whole packet.  Outer terms such as the row mask
+        # (proven uniform across the chunk by the caller) apply whether or not
+        # the roll itself is masked: a partially filled row tile must not read
+        # rows past the tensor even when its extent divides the block.  A masked
+        # roll adds the chunk term spelled on the chunk base (the chunk decides
+        # every lane when ``numel % V == 0``, otherwise its last lane must be in
+        # bounds); the compare is inlined rather than read through the mask
+        # variable so a later software pipelining pass that rebases the packet
+        # address rebases its guard too.  A masked-off thread reads the tensor's
+        # first element instead; the per-element mask gate discards those bytes.
+        guard_terms: list[str] = []
+        if definitions.uniform_mask is not None:
+            guard_terms.append(definitions.uniform_mask)
+        if strategy._mask_var is not None:
+            guard_terms.append(strategy.cute_chunk_in_bounds_expr(state))
+        guard = " and ".join(f"({term})" for term in guard_terms) or None
+        predicated = predicated and guard is not None
+        anchor_ptr_expr = (
+            _cute_scalar_pointer_expr(tensor_name, ["0"] * len(index_exprs))
+            if guard is not None
+            else ""
+        )
+        hoist_var, _hoist_stmt = emitter.hoist_load(
+            state,
+            tensor_name=tensor_name,
+            dtype=tensor.dtype,
+            base_ptr_expr=base_ptr_expr,
+            vec_width=width,
+            eviction_suffix=eviction_suffix,
+            cache_tag=f"predicated {guard}" if predicated else guard,
+            guard=PacketGuard(guard, anchor_ptr_expr),
+            var_prefix="_unroll_vec_",
+            wide_packets=hint_wide_packets(state.config.cute_wide_packet_hints),
+            predicated=predicated,
+        )
+        hoist_vars.append(hoist_var)
     # The constexpr V-loop: the node recorded by codegen_device_loop (vec-store
     # flushes may sit after it, so it is not guaranteed to be the last
     # lane_body entry).
@@ -1496,7 +1505,12 @@ def _cute_register_unroll_vec_hoist(
     assert isinstance(constexpr_loop, ast.For)
     assert isinstance(constexpr_loop.target, ast.Name)
     vec_lane_var = constexpr_loop.target.id
-    extract = _cute_unroll_vec_extract(hoist_var, vec_lane_var, tensor.dtype, vec_width)
+    if len(hoist_vars) == 1:
+        packet, lane = hoist_vars[0], vec_lane_var
+    else:
+        packet = f"({', '.join(hoist_vars)})[{vec_lane_var} // {width}]"
+        lane = f"{vec_lane_var} % {width}"
+    extract = _cute_unroll_vec_extract(packet, lane, tensor.dtype, width)
     chunk_full_var = context.chunk_full_var
     if strategy._mask_var is not None and chunk_full_var is not None:
         # The straddling tail chunk holds anchor bytes: its in-bounds lanes
@@ -1508,8 +1522,8 @@ def _cute_register_unroll_vec_hoist(
             # A bool element loads as Int8; the select's branches must agree
             # with the extract's Uint8.
             scalar_load = f"cutlass.Uint8({scalar_load})"
-        return f"({extract} if {chunk_full_var} else {scalar_load})", hoist_var, False
-    return extract, hoist_var, predicated
+        return f"({extract} if {chunk_full_var} else {scalar_load})", hoist_vars, False
+    return extract, hoist_vars, predicated
 
 
 def _cute_reduction_packet_fill_is_dead(
@@ -1533,7 +1547,8 @@ def _cute_reduction_packet_fill_is_dead(
     value, the ``extra_mask``, or the ``index < size`` term of a gathered
     coordinate that the masks of its tiles keep inside its dim
     (``gathered_bounds.proven_gather_positions``, which the mask builder only
-    drops under ``cute_guarded_lanes`` and ``cute_vloop_sink``); and the
+    drops under ``cute_guarded_lanes`` and ``cute_vloop_sink``, and in a rolled
+    row under ``cute_indexed_packets``); and the
     reduction's bounds mask is among them only where the sweep is one trip
     (one chunk of one lane)."""
     from ..reduction_strategy import LoopedReductionStrategy
@@ -5454,17 +5469,22 @@ def _load_access_site(
     # bound of its own (the sink can then load the gather in packets).
     guarded = state.config.config.get("cute_guarded_lanes") is True
     sink = state.config.config.get("cute_vloop_sink") is True
+    # Neither does one that a rolled row steps through: each of its packets would
+    # repeat the bound.
+    indexed = _steps_through_a_rolled_row(state, tensor, subscript)
     proven_index_bounds = (
         proven_gather_positions(
             state,
             tensor,
             subscript,
+            through_loop_inputs=indexed,
+            in_rolled_row=indexed,
             require_nonnegative=protect_numeric_coordinates(state),
         )
-        if guarded or sink
+        if guarded or sink or indexed
         else frozenset()
     )
-    if proven_index_bounds and sink and not guarded:
+    if proven_index_bounds and sink and not guarded and not indexed:
         # The knob shaped this mask: where nothing sinks, the kernel is
         # generated again with the knob off, bounds and all
         # (``VloopSinkNotApplied``).
@@ -5483,6 +5503,24 @@ def _load_access_site(
     )
     mask_expr = _compressed_split_bounds(state, tensor, index_exprs, mask_expr)
     return AccessSite(tensor_name, index_exprs, regions, mask_expr)
+
+
+def _steps_through_a_rolled_row(
+    state: CodegenState, tensor: torch.Tensor, subscript: Sequence[object]
+) -> bool:
+    """Whether an index tensor of a load of ``tensor`` spans a rolled row that takes
+    packets through an index (``_rolled_vector_row``)."""
+    env = CompileEnvironment.current()
+    return state.config.config.get("cute_indexed_packets") is True and any(
+        (block_id := env.resolve_block_id(size)) is not None
+        # (Only a rolled row has a loop.  A block of a constant branch that is not
+        # taken has no strategy to ask for.)
+        and state.codegen.active_device_loops.get(block_id)
+        and _rolled_vector_row(state, _cute_lane_strategy(state, block_id), tensor)
+        for index in subscript
+        if isinstance(index, torch.Tensor)
+        for size in index.shape
+    )
 
 
 def is_raw_e4m3fn_load_value(node: object) -> bool:
@@ -7503,6 +7541,9 @@ class _CuteLaneIndexFacts:
     # The facts that a tensor has instead which the kernel writes, for one that it
     # only loads (``_cute_only_loaded``).
     if_written: _CuteLaneIndexFacts | None = None
+    # The lane that the packet starts at.  The lanes of a rolled row can load in
+    # several packets (``_cute_looped_unroll_uniform_definitions``).
+    first: int = 0
 
     @functools.cached_property
     def chunk(self) -> LaneChunk:
@@ -7662,6 +7703,7 @@ def _cute_rolled_lane_index_facts(
     tensor: torch.Tensor,
     vec_lane_var: str,
     expressions: Iterable[str],
+    width: int,
 ) -> _CuteLaneIndexFacts | None:
     """What the lanes of a rolled reduction's V-loop
     (``CuteLoopedReductionEmitter.emit_lane_loop_body``) make of the
@@ -7673,8 +7715,10 @@ def _cute_rolled_lane_index_facts(
                 for reduction_vec_lane_1 in range_constexpr(8):
                     rindex_1 = reduction_lane_base_1 + reduction_vec_lane_1
 
-    Each chunk starts at a multiple of the width: the loop starts at 0 and
-    steps by whole chunks of every thread."""
+    Each chunk starts at a multiple of the vector width, and so of ``width``, which
+    divides it: the loop starts at 0 and steps by whole chunks of every thread.  The
+    facts are those of the first ``width`` lanes, and hold for the next ones from
+    ``reduction_lane_base_1 + width``."""
     block_index = strategy.block_index
     base_var = strategy.lane_context.base_index_var
     vloop = strategy.lane_context.vloop
@@ -7684,7 +7728,6 @@ def _cute_rolled_lane_index_facts(
         or not _indexed_packets(state, block_index, tensor)
     ):
         return None
-    width = strategy._cute_reduction_vec_width
     known = _address_definitions(state, strategy, vec_lane_var, expressions, width)
     if known is None:
         return None
@@ -7705,7 +7748,8 @@ def _cute_rolled_lane_index_facts(
                     CompileEnvironment.current().block_sizes[block_index].numel,
                 )
             ],
-            width,
+            # (The packets of a chunk have one guard, that of all its lanes.)
+            strategy._cute_reduction_vec_width,
         ),
         unsigned=not CompileEnvironment.current().index_dtype.is_signed,
         outer=lambda: {
@@ -7723,7 +7767,7 @@ def _cute_looped_unroll_uniform_definitions(
     lane_axis_pos: int | None = None,
     loaded: str | None = None,
     tensor: torch.Tensor | None = None,
-) -> tuple[_CuteVloopScope, _CuteTileUnrollHoist] | None:
+) -> tuple[_CuteVloopScope, list[_CuteTileUnrollHoist]] | None:
     """Prove the row pointer and mask above a rolled reduction's V-loop.
 
     Generated copies of an outer row coordinate may sit inside the V-loop.
@@ -7740,6 +7784,22 @@ def _cute_looped_unroll_uniform_definitions(
     (``HELION_RAW_BARRIER_TENSORS_ATTR``) ordering another tensor's stores
     before that tensor's load.  The packet of a load of ``tensor`` may also step
     through an index (``_cute_rolled_lane_index_facts``).
+
+    Where such an index steps by one over fewer lanes, they load in several packets of
+    the widest width that it does so over.  The row below has blocks of 30 elements
+    at a pitch of 32.  Lane 6 of 8 can be the first one of a block, two elements
+    further on, but pairs of lanes stay together::
+
+        # x[32 * (r // 30) + r % 30], for the lanes r = base + 0, ..., base + 7
+        vec_0 = cute.arch.load(x.iterator + 32 * (base // 30) + base % 30, ...)
+        vec_1 = cute.arch.load(
+            x.iterator + 32 * ((base + 2) // 30) + (base + 2) % 30, ...
+        )
+        ...
+        for lane in cutlass.range_constexpr(8):
+            load = (vec_0, vec_1, vec_2, vec_3)[lane // 2][lane % 2]
+
+    Returned are the scope and what each packet needs above the V-loop.
     """
     from ..device_function import TensorArg
     from ._ast_pass_utils import _is_proven_relocatable_assignment
@@ -7796,15 +7856,6 @@ def _cute_looped_unroll_uniform_definitions(
         [],
         lane_body,
         vloop,
-        None
-        if tensor is None
-        else _cute_rolled_lane_index_facts(
-            state,
-            strategy,
-            tensor,
-            vloop.target.id,
-            index_exprs if mask_expr is None else [*index_exprs, mask_expr],
-        ),
         index_var=index_var,
         aliases=state.device_function.variable_aliases,
     )
@@ -7814,10 +7865,38 @@ def _cute_looped_unroll_uniform_definitions(
         else None
     )
     lane_pos = len(index_exprs) - 1 if lane_axis_pos is None else lane_axis_pos
-    proof = _cute_tile_unroll_uniform_definitions(
-        scope, index_exprs, lane_pos, non_lane
-    )
-    return (scope, proof) if proof is not None else None
+    lanes = width = strategy._cute_reduction_vec_width
+    while True:
+        facts = (
+            None
+            if tensor is None
+            else _cute_rolled_lane_index_facts(
+                state,
+                strategy,
+                tensor,
+                vloop.target.id,
+                index_exprs if mask_expr is None else [*index_exprs, mask_expr],
+                width,
+            )
+        )
+        packets: list[_CuteTileUnrollHoist] = []
+        for first in range(0, lanes, width):
+            packet = _cute_tile_unroll_uniform_definitions(
+                dataclasses.replace(
+                    scope, lane=facts and dataclasses.replace(facts, first=first)
+                ),
+                index_exprs,
+                lane_pos,
+                non_lane,
+            )
+            if packet is None:
+                break
+            packets.append(packet)
+        else:
+            return scope, packets
+        width //= 2
+        if facts is None or width == 1:
+            return None
 
 
 def _cute_grid_lane_setup_names_from_depth(
@@ -8200,15 +8279,15 @@ class _CuteInlineDefinitions(ast.NodeTransformer):
         return result
 
 
-class _CuteRenameLoad(ast.NodeTransformer):
-    def __init__(self, old: str, new: str) -> None:
+class _CuteReplaceLoad(ast.NodeTransformer):
+    def __init__(self, old: str, new: ast.AST) -> None:
         super().__init__()
         self.old = old
         self.new = new
 
     def visit_Name(self, node: ast.Name) -> ast.AST:
         if isinstance(node.ctx, ast.Load) and node.id == self.old:
-            return ast.Name(id=self.new, ctx=ast.Load())
+            return _cute_clone_expr(self.new)
         return node
 
 
@@ -8243,10 +8322,11 @@ def _cute_expanded(expression: str, definitions: dict[str, ast.expr]) -> ast.exp
 
 
 def _cute_at_lane_base(node: ast.expr, lane: _CuteLaneIndexFacts) -> str:
-    """``node`` with the per-element index replaced by the lane base."""
-    result = _CuteRenameLoad(lane.index_var, lane.base_var).visit(
-        _cute_clone_expr(node)
+    """``node`` with the per-element index replaced by that of the packet's first lane."""
+    first = expr_from_string(
+        f"{lane.base_var} + {lane.first}" if lane.first else lane.base_var
     )
+    result = _CuteReplaceLoad(lane.index_var, first).visit(_cute_clone_expr(node))
     return ast.unparse(result)
 
 
@@ -8346,7 +8426,7 @@ def _cute_lane_base_coordinate(
     lane = scope.lane
     if lane is None:
         return None
-    if coordinate == lane.index_var:
+    if coordinate == lane.index_var and not lane.first:
         return lane.base_var
     expanded = _cute_expanded(coordinate, definitions)
     if not _cute_lane_contiguous(expanded, lane):
@@ -8654,7 +8734,7 @@ def component_group_refusal(
         if observers:
             return f"{', '.join(observers)} accessed in its lane loop"
     packets = sorted(
-        name for name, _pointer, _tag in context.vec_loads if aliases(name)
+        name for name, _pointer, _tag, _width in context.vec_loads if aliases(name)
     )
     if packets:
         return f"a packet of {', '.join(packets)} is loaded above its lanes"
@@ -9070,7 +9150,7 @@ def _cute_tile_unroll_uniform_definitions(
         # which only the block's own index takes.
         if index_exprs[lane_axis_pos] != scope.index_var:
             return None
-    elif index_exprs[lane_axis_pos] != scope.lane.index_var:
+    elif index_exprs[lane_axis_pos] != scope.lane.index_var or scope.lane.first:
         lane_base_expr = _cute_lane_base_coordinate(
             scope, index_exprs[lane_axis_pos], inline
         )
@@ -11689,14 +11769,6 @@ def _(state: CodegenState) -> object:
                 mask_expr=site.mask_expr,
                 eviction_suffix=eviction_suffix,
                 lane_axis_pos=rolled_lane_axis_pos,
-                # A packet of 4 bytes keeps the anchor and the selects of its few
-                # lanes: on a GB200 a predicate made 7 of 17 rolled rows 2% to 4%
-                # slower there, and none of 11 with wider packets.
-                # (An unversioned AOT export has no import of the helper.)
-                predicated=vec_width * tensor.dtype.itemsize > 4
-                and _cute_tile_packet_loads_predicated(state, tensor, vec_width)
-                and not CompileEnvironment.current().config_spec.unversioned_aot_code
-                and _noted_only_loaded(state.codegen, tensor),
             )
             load_expr = None if hoisted is None else hoisted[0]
             # A persistent vec wrapper cannot hoist an address component
@@ -11721,7 +11793,7 @@ def _(state: CodegenState) -> object:
                 # (whatever the extract's form: a carrier lane, or a byte
                 # shifted out of a packed integer).
                 value_expr = expr_from_string(hoisted[0])
-                state.device_function.cute_state.lanes.unselected_packets.add(
+                state.device_function.cute_state.lanes.unselected_packets.update(
                     hoisted[1]
                 )
         else:

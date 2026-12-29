@@ -635,7 +635,13 @@ class Config(Mapping[str, object]):
                 ``reduction_loops`` rolls a part of a cat, whose mask
                 (``r < 4096``, ``r // 256 < 16``) is one value for the
                 packet.  (A tile and a persistent row under a mask load such
-                packets without it.)  Only for tensors that no store or atomic
+                packets without it.)  In a rolled row the lanes of a vector
+                load in several narrower packets where an index steps by one
+                over fewer of them: in pairs for ``x[32 * (r // 30) + r %
+                30]``, blocks of 30 elements at a pitch of 32, and an index
+                that the row, its tile and constants keep inside the tensor
+                is not compared with its size.  Only for
+                tensors that no store or atomic
                 of the kernel may write: every other one keeps its loads.  The
                 same elements are read, so every value is unchanged.  A packet
                 that is mostly masked off (one small part of a wide cat) can

@@ -3422,9 +3422,10 @@ class CuteLoopedReductionEmitter(
         # pipeline (the CuTe DSL cannot safely subscript bf16/fp16 vectors).
         consume_unroll = vec > 1
         # The lane body of this sweep (``LaneLoopContext``): the per-(tensor,
-        # base pointer, guard) cache of hoisted vec loads so the dispatcher
-        # reuses one hoist per pair instead of emitting a fresh vec load on
-        # every call, the per-lane-iter base index the ``unroll``-mode hoists
+        # base pointer, guard, width) cache of hoisted vec loads so the dispatcher
+        # reuses one hoist per key instead of emitting a fresh vec load on
+        # every call, the lane coordinates named ahead of those hoists,
+        # the per-lane-iter base index the ``unroll``-mode hoists
         # compute the vec pointer from, the constexpr V-loop node that
         # positions the hoists and the store flushes, the lane body list the
         # dispatcher splices into (None until the consume-unroll form below
@@ -3432,6 +3433,7 @@ class CuteLoopedReductionEmitter(
         # order.  Rebuilt per sweep; the chunk predicate persists.
         context = strategy.lane_context
         context.vec_loads = {}
+        context.coordinates = {}
         context.base_index_var = None
         context.vloop = None
         context.lane_body = None

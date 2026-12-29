@@ -549,6 +549,29 @@ def _vec_width(node: ast.AST, predicated: AbstractSet[str] = frozenset()) -> int
     return None
 
 
+def _lanes_in_several_packets(sweep: ast.For, predicated: AbstractSet[str]) -> int:
+    """The cache slots of the lanes that ``sweep`` reads of one tensor from several
+    packets: 8 for ``(vec_0, vec_1, vec_2, vec_3)[lane // 2][lane % 2]``, whatever the
+    packets of another tensor hold.  0 where no tensor is read so."""
+    widths = {
+        node.targets[0].id: _vec_width(node.value, predicated) or 1
+        for node in ast.walk(sweep)
+        if isinstance(node, ast.Assign)
+        and isinstance(node.targets[0], ast.Name)
+        and _load_kind(node.value, predicated) is not None
+    }
+    most = 0
+    for node in ast.walk(sweep):
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Tuple):
+            lanes = [
+                widths.get(packet.id, 0) if isinstance(packet, ast.Name) else 0
+                for packet in node.value.elts
+            ]
+            if all(lanes):  # (``(a, b)[0]`` of other values reads no packet.)
+                most = max(most, sum(lanes))
+    return most
+
+
 def _dtype_from_default(node: ast.expr) -> str | None:
     """Extract dtype from the else branch of a masked load.
 
@@ -957,7 +980,8 @@ def _rewrite_vec_extract(
     """In-place rewrite of ``hoist_var[<vi>]`` -> cache read inside ``node``.
 
     Used after the vec hoist itself has been deleted from the consume
-    sweep so the dependent extracts still resolve.
+    sweep so the dependent extracts still resolve.  One of several packets, as
+    in ``(vec_0, vec_1)[lane // 2][lane % 2]``, becomes the tuple of its lanes.
 
     Register-cache slot: ``cache[(idx_expr)*V + vi]`` (per-thread).
     SMEM-cache slot: per-thread contiguous layout —
@@ -965,20 +989,23 @@ def _rewrite_vec_extract(
     matching the writer in ``_slot_expr``.
     """
 
+    def read(vi_text: str) -> str:
+        inner = f"({idx_expr}) * {vec_w} + ({vi_text})"
+        if use_smem:
+            return f"{cache}[({tid_expr}) * {cache_size * vec_w} + ({inner})]"
+        return f"{cache}[{inner}]"
+
     class _RewriteVecExtract(ast.NodeTransformer):
         def visit_Subscript(self, node: ast.Subscript) -> ast.AST:
-            self.generic_visit(node)
             if isinstance(node.value, ast.Name) and node.value.id == hoist_var:
-                vi_text = ast.unparse(node.slice)
-                inner = f"({idx_expr}) * {vec_w} + ({vi_text})"
-                if use_smem:
-                    slot = f"({tid_expr}) * {cache_size * vec_w} + ({inner})"
-                else:
-                    slot = inner
-                new = ast.parse(f"{cache}[{slot}]").body[0]
-                assert isinstance(new, ast.Expr)
-                return new.value
-            return node
+                return ast.parse(read(ast.unparse(node.slice)), mode="eval").body
+            return self.generic_visit(node)
+
+        def visit_Name(self, node: ast.Name) -> ast.AST:
+            if node.id != hoist_var:
+                return node
+            lanes = ", ".join(read(str(lane)) for lane in range(vec_w))
+            return ast.parse(f"({lanes})", mode="eval").body
 
     transformer = _RewriteVecExtract()
     transformer.visit(node)
@@ -2929,7 +2956,10 @@ class _CuteFuseTwoPassLoads:
             # loads each cache slot fans out into V scalar lanes, so the
             # raw slot count understates the register cost by V.
             _vec_m = re.search(r"VectorType\.get\(\[(\d+)\]", ast.unparse(first_loop))
-            cache_elems = cache_size * (int(_vec_m.group(1)) if _vec_m else 1)
+            cache_elems = cache_size * max(
+                int(_vec_m.group(1)) if _vec_m else 1,
+                _lanes_in_several_packets(first_loop, self._predicated),
+            )
             # Both rolled and persistent reduction sweeps have a reload-mode
             # knob; tile loops retain the automatic policy.
             block_id = self._reduction_block_id(first_loop)

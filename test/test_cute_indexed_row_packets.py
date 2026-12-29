@@ -3,8 +3,9 @@
 ``x[64 * (r // 32) + r % 32]`` (a transposed view), ``x[8 * idx[y] + r]`` (a
 gathered base) and the parts of a cat read consecutive elements over each
 chunk of V lanes, from a multiple of V.  A rolled and a persistent row load
-them as packets where ``chunk_lanes.lane_form`` proves that, and one element
-at a time everywhere else.  The ``cuda`` tests compare the results with eager.
+them as packets where ``chunk_lanes.lane_form`` proves that, a rolled row as
+narrower ones where it proves that of fewer lanes, and one element at a time
+everywhere else.  The ``cuda`` tests compare the results with eager.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ import torch
 import helion
 from helion._compiler.ast_extension import expr_from_string
 from helion._compiler.cute import chunk_lanes
+from helion._compiler.cute import fuse_two_pass_loads
 from helion._compiler.cute import memory_ops
 from helion._compiler.cute.chunk_lanes import LaneChunk
 from helion._compiler.cute.chunk_lanes import lane_form
@@ -34,6 +36,7 @@ from helion._compiler.cute.memory_ops import _cute_index_range
 from helion._compiler.cute.register_loads import storages_never_written
 from helion._compiler.cute.state import cute_env_state
 from helion._testing import DEVICE
+from helion._testing import pairwise
 from helion._testing.cute_codegen import cpu_bind
 import helion.language as hl
 
@@ -123,7 +126,10 @@ def _row(
         out[tile_y, :] = v * torch.sum(v * v, -1)[:, None]
 
 
-_PACKETS, _SCALAR = _FORMS[:11], _FORMS[11:]
+_PACKETS = _FORMS[:11]
+# These step by one over 4 lanes, from a multiple of 4: a rolled row loads its 8 lanes in
+# two packets.
+_HALVES = ("repeated-by-12", "gathered-by-4", "runs-of-12", "split-packet")
 
 
 def _args(dtype: torch.dtype, device: str = "cpu") -> tuple[torch.Tensor, ...]:
@@ -166,8 +172,9 @@ def test_only_a_proven_run_loads_packets(form: str) -> None:
     for layout, reloads in product(_LAYOUTS, _RELOADS):
         config = _config(bound, layout, cute_reduction_reloads=[reloads])
         packets, elements = _loads(bound.to_code(config))
-        assert bool(packets) == (form in _PACKETS), (layout, reloads)
-        assert bool(elements) == (form in _SCALAR), (layout, reloads)
+        proven = form in _PACKETS or layout == "rolled" and form in _HALVES
+        assert bool(packets) is proven, (layout, reloads)
+        assert bool(elements) is not proven, (layout, reloads)
 
 
 @pytest.mark.parametrize("form", ["transposed", "cat"])
@@ -594,8 +601,14 @@ def test_a_base_in_registers_keeps_the_packets_that_read_it(
     assert _loads(code)[0] == 2
 
 
-@pytest.mark.parametrize("form", ["transposed", "gathered", "cat"])
-@pytest.mark.parametrize("layout", _LAYOUTS)
+@pytest.mark.parametrize(
+    ("form", "layout"),
+    [
+        *product(["transposed", "gathered", "cat"], _LAYOUTS),
+        # (A persistent row loads no narrower packets.)
+        ("runs-of-12", "rolled"),
+    ],
+)
 def test_a_bundle_gets_no_more_packets_of_rows(form: str, layout: str) -> None:
     # Nor does a config that asks for them.
     bound = cpu_bind(_row, (*_args(torch.bfloat16), _FORMS.index(form)))
@@ -865,6 +878,293 @@ def test_a_packet_loaded_a_trip_ahead_stays_in_its_row(guarded: bool) -> None:
     assert ahead
     for base in ahead:
         assert "< cutlass.Int32(5632) else reduction_lane_base_" in base
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _blocks(
+    x: torch.Tensor, out: torch.Tensor, run: hl.constexpr, pitch: hl.constexpr
+) -> None:
+    # Rows of a flat ``x`` in blocks of ``run`` elements, a ``pitch`` apart, as a slice
+    # of its last dim viewed as rows has them.
+    for tile_y in hl.tile(4):
+        r = hl.arange(out[tile_y, :].size(1))
+        index = 2048 * tile_y.index[:, None] + pitch * (r // run) + r % run
+        v = x[index].to(torch.float32)
+        out[tile_y, :] = v * torch.sum(v * v, -1)[:, None]
+
+
+# (run, pitch, width): the widest packet that divides both, of 8 lanes.
+_BLOCKS = [(30, 32, 2), (100, 104, 4), (12, 20, 4), (96, 128, 8)]
+
+
+@pytest.mark.parametrize(("run", "pitch", "width"), _BLOCKS)
+def test_flags_in_blocks_load_the_widest_packets(
+    run: int, pitch: int, width: int
+) -> None:
+    # A pair of them has two bytes.
+    x = torch.zeros(8192, dtype=torch.bool)
+    bound = cpu_bind(_blocks, (x, torch.zeros(_Y, 1024), run, pitch))
+    code = bound.to_code(_config(bound, "rolled", cute_bool_byte_packets=True))
+    assert _loads(code)[1] == 0
+    packets = re.findall(r"_unroll_vec_\d+ = cute[^\n]*cutlass\.Uint(\d+)\)", code)
+    # Two sweeps of the row.
+    assert packets == [str(8 * width)] * (2 * 8 // width)
+
+
+# Each kind of blocks has a width of its own.  A row of 1000 is masked, one of 1024
+# is not, which are two forms of every packet.
+@pytest.mark.parametrize("columns", [1000, 1024])
+@pytest.mark.parametrize(("run", "pitch", "width"), [*_BLOCKS, (15, 16, 1)])
+def test_a_rolled_row_in_blocks_loads_the_widest_packets(
+    run: int, pitch: int, width: int, columns: int
+) -> None:
+    x = torch.zeros(8192, dtype=torch.bfloat16)
+    bound = cpu_bind(_blocks, (x, torch.zeros(_Y, columns), run, pitch))
+
+    def packets(**knobs: object) -> int:
+        code = bound.to_code(_config(bound, "rolled", **knobs))
+        assert bool(_loads(code)[1]) is (width == 1)
+        # The row keeps the index inside.
+        assert "< 8192" not in code
+        # Packets that share a guard compute their indices ahead of it.
+        assert ("_packet_index" in code) is (1 < width < 8)
+        return len(set(re.findall(r"_unroll_vec_\d+(?= = )", code)))
+
+    count = 0 if width == 1 else 8 // width
+    # Two sweeps of the row, or one whose packets stay in registers.
+    assert packets() == packets(cute_guarded_lanes=True) == 2 * count
+    assert packets(cute_reduction_reloads=["register"]) == count
+
+
+# (The last element of 1020 ends a block, so that it is the greatest place itself.  The
+# one of 1021 begins a block.)
+@pytest.mark.parametrize("columns", [1020, 1021, 1024])
+def test_an_index_that_may_pass_the_end_keeps_its_bound(columns: int) -> None:
+    # The greatest place, if its row, its block and its element are the last ones.
+    last = 2048 * 3 + 32 * ((columns - 1) // 30) + 29
+    for size, kept in ((last, True), (last + 1, False)):
+        x = torch.zeros(size, dtype=torch.bfloat16)
+        bound = cpu_bind(_blocks, (x, torch.zeros(_Y, columns), 30, 32))
+        assert (f"< {size}" in bound.to_code(_config(bound, "rolled"))) is kept
+
+
+@helion.kernel(backend="cute", static_shapes=True, index_dtype=torch.uint32)
+def _steps(x: torch.Tensor, out: torch.Tensor, step: hl.constexpr) -> None:
+    for tile_y in hl.tile(4):
+        r = hl.arange(out[tile_y, :].size(1), dtype=torch.int64)
+        v = x[tile_y, r * step].to(torch.float32)
+        out[tile_y, :] = v * torch.sum(v * v, -1)[:, None]
+
+
+def _one_to_the_left(x: torch.Tensor, out: torch.Tensor) -> None:
+    for tile_y, tile_x in hl.tile([4, 1024]):
+        at = tile_x.index - 1
+        out[tile_y, tile_x] = hl.load(x, [tile_y, at], extra_mask=(at >= 0)[None, :])
+
+
+@pytest.mark.parametrize("index_dtype", [torch.uint16, torch.int32])
+def test_a_narrow_unsigned_index_has_a_signed_bound(index_dtype: torch.dtype) -> None:
+    # ``cutlass.Int32(at) < 1024`` masks nothing that is negative, and repeats the mask
+    # of the tile, ``indices_1 - tile_offset_1 < 1024``.
+    kernel = helion.kernel(
+        _one_to_the_left, backend="cute", static_shapes=True, index_dtype=index_dtype
+    )
+    bound = cpu_bind(kernel, (torch.zeros(_Y, 1024), torch.zeros(_Y, 1024)))
+    config = bound.config_spec.default_config().config | {"cute_guarded_lanes": True}
+    code = bound.to_code(helion.Config.from_dict(config))
+    assert ").load() if " in code
+    assert not re.search(r"cutlass\.\w+\(\w+\) < 1024", code)
+
+
+@pytest.mark.parametrize(("step", "kept"), [(2, False), (-2, True)])
+def test_an_unsigned_bound_masks_what_is_negative(step: int, kept: bool) -> None:
+    # ``cutlass.Uint32(-2) < 8192`` is false.
+    x = torch.zeros(_Y, 8192, dtype=torch.bfloat16)
+    bound = cpu_bind(_steps, (x, torch.zeros(_Y, 1024), step))
+    assert ("< 8192" in bound.to_code(_config(bound, "rolled"))) is kept
+
+
+@pytest.mark.parametrize(("columns", "fused"), [(1024, True), (2048, False)])
+def test_register_reloads_count_every_packet_of_a_row(
+    columns: int, fused: bool
+) -> None:
+    # Two trips of 8 lanes are 16 elements in registers, in packets of 8 and in
+    # pairs, and 128 trips are 1,024 of the 1,024 that a thread may hold.
+    x = torch.zeros(1 << 17, dtype=torch.bfloat16)
+    for run, pitch in ((32, 64), (30, 32)):
+        bound = cpu_bind(_blocks, (x, torch.zeros(_Y, 8 * columns), run, pitch))
+        config = _config(bound, "rolled", cute_reduction_reloads=["register"])
+        config.config.update(reduction_loops=[64], num_threads=[1, 8])
+        assert ("_fuse_cache_" in bound.to_code(config)) is fused, run
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _whole_and_in_blocks(
+    x: torch.Tensor, z: torch.Tensor, out: torch.Tensor, first: hl.constexpr
+) -> None:
+    for tile_y in hl.tile(4):
+        r = hl.arange(out[tile_y, :].size(1))
+        row = 16384 * tile_y.index[:, None]
+        if first:
+            whole = z[row + r].to(torch.float32)
+        blocks = x[row + 32 * (r // 30) + r % 30].to(torch.float32)
+        if not first:
+            whole = z[row + r].to(torch.float32)
+        v = whole * blocks
+        out[tile_y, :] = v * torch.sum(v, -1)[:, None]
+
+
+@pytest.mark.parametrize("first", [False, True])
+def test_register_reloads_count_each_tensor_alone(first: bool) -> None:
+    # 64 trips of 8 lanes: 512 elements of each tensor, one packet of ``z`` and four of
+    # ``x``.  (8 for ``z`` times 4 for ``x`` would be 2,048, past the 1,024.)
+    x, z = (torch.zeros(1 << 16, dtype=torch.bfloat16) for _ in range(2))
+    bound = cpu_bind(_whole_and_in_blocks, (x, z, torch.zeros(_Y, 8192), first))
+    config = _config(bound, "rolled", cute_reduction_reloads=["register"])
+    config.config.update(reduction_loops=[128], num_threads=[1, 16])
+    code = bound.to_code(config)
+    assert "_fuse_cache_" in code
+    assert ".iterator" not in code[code.rindex("for roffset_") :].replace("(out.", "")
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _two_steps(x: torch.Tensor, out: torch.Tensor) -> None:
+    for tile_y in hl.tile(4):
+        r = hl.arange(out[tile_y, :].size(1)) + 2
+        row = 2048 * tile_y.index[:, None]
+        v = x[row + r].to(torch.float32) + 2 * x[row + (r + 2)].to(torch.float32)
+        out[tile_y, :] = v * torch.sum(v, -1)[:, None]
+
+
+_FLAGS = {"cute_bool_byte_packets": True}
+
+
+@pytest.mark.parametrize("knobs", [{}, _FLAGS])
+def test_two_widths_share_no_packet(knobs: dict[str, object]) -> None:
+    # ``r`` begins at 2 and loads in pairs.  The second one is at ``base + 2 + 2``, and
+    # there ``r + 2`` has a packet of four, whose last two lanes no pair holds.
+    x = torch.zeros(8192, dtype=torch.bool if knobs else torch.bfloat16)
+    bound = cpu_bind(_two_steps, (x, torch.zeros(_Y, 1024)))
+    code = bound.to_code(_config(bound, "rolled", **knobs))
+    packets = dict(
+        re.findall(
+            r"(_unroll_vec_\d+) = [^\n]*(\[\d\]|Uint16\)$|Uint32\)$)",
+            code,
+            re.MULTILINE,
+        )
+    )
+    groups = re.findall(r"\((_unroll_vec_\d+(?:, _unroll_vec_\d+)+)\)", code)
+    assert groups
+    for group in groups:
+        assert len({packets[name] for name in group.split(", ")}) == 1
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _blocks_of_one_row(x: torch.Tensor, out: torch.Tensor) -> None:
+    rows = hl.register_block_size(1, out.size(0))
+    for tile_y in hl.tile(out.size(0), block_size=rows):
+        r = hl.arange(out[tile_y, :].size(1))
+        base = 4096 * tile_y.index.reshape([tile_y, 1])
+        v = x[base + 32 * (r // 30) + r % 30].to(torch.float32)
+        out[tile_y, :] = v * torch.sum(v * v, -1)[:, None]
+
+
+@pytest.mark.parametrize("guarded", [False, True])
+def test_the_index_of_a_tile_of_one_row_keeps_its_bound(guarded: bool) -> None:
+    # Its shape is [1, 1] there, and says nothing of the tile that it ranges over.
+    x = torch.zeros(4096, dtype=torch.bfloat16)
+    bound = cpu_bind(_blocks_of_one_row, (x, torch.zeros(1, 1024)))
+    code = bound.to_code(_config(bound, "rolled", cute_guarded_lanes=guarded))
+    assert _loads(code)[1] == 0 and "_packet_index" in code
+    assert "< 4096" in code
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _columns_of_one_row(x: torch.Tensor, out: torch.Tensor) -> None:
+    rows = hl.register_block_size(1, out.size(0))
+    for tile_y, tile_x in hl.tile(out.shape, block_size=[rows, None]):
+        base = 64 * tile_y.index.reshape([tile_y, 1])
+        out[tile_y, tile_x] = x[base + tile_x.index]
+
+
+def test_the_columns_of_a_tile_of_one_row_keep_their_bound() -> None:
+    # The same without a rolled row, where ``cute_guarded_lanes`` asks.
+    args = (torch.zeros(64), torch.zeros(1, 64))
+    bound = cpu_bind(_columns_of_one_row, args)
+    config = bound.config_spec.default_config()
+    config.config.update(block_sizes=[1, 4], cute_guarded_lanes=True)
+    assert "< 64" in bound.to_code(config)
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _steps_back(x: torch.Tensor, out: torch.Tensor, short: hl.constexpr) -> None:
+    for tile_y in hl.tile(4):
+        if short:
+            r = hl.arange(out[tile_y, :].size(1), dtype=torch.int16)
+        else:
+            r = hl.arange(out[tile_y, :].size(1))
+        v = x[tile_y.index[:, None] + r * -40]
+        out[tile_y, :] = v * torch.sum(v, -1)[:, None]
+
+
+@pytest.mark.parametrize("short", [False, True])
+def test_an_index_that_wraps_in_16_bits_keeps_its_bound(short: bool) -> None:
+    # The last ``r * -40`` is -39960, or 25576 in 16 bits.
+    args = (torch.zeros(8192), torch.zeros(_Y, 1000), short)
+    bound = cpu_bind(_steps_back, args)
+    assert ("< 8192" in bound.to_code(_config(bound, "rolled"))) is short
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("knobs", [{}, _FLAGS])
+def test_two_widths_match_eager(knobs: dict[str, object]) -> None:
+    x = _args(torch.bfloat16, str(DEVICE))[0][:8192]
+    x = x > 0 if knobs else x
+    y = torch.arange(_Y, device=DEVICE)[:, None]
+    r = 2048 * y + torch.arange(1024, device=DEVICE)
+    v = x[r + 2].to(torch.float32) + 2 * x[r + 4].to(torch.float32)
+    bound = _two_steps.bind((x, out := torch.zeros(_Y, 1024, device=DEVICE)))
+    bound.set_config(_config(bound, "rolled", **knobs))
+    bound(x, out)
+    torch.testing.assert_close(out, v * v.sum(-1, True), rtol=0, atol=0)
+
+
+# Each kind of blocks has packets of a width of its own.  bf16, fp32 and flags have a
+# carrier each, and fp16 never loads predicated.  1000 columns end in a whole chunk, 1021
+# inside a pair, and 1024 have no mask.  The packets are loaded for each sweep, with
+# predicates, or once into registers.
+@pytest.mark.cuda
+@pytest.mark.parametrize(
+    ("dtype", "blocks", "columns", "knobs"),
+    pairwise(
+        dtype=[torch.bfloat16, torch.float16, torch.float32, torch.bool],
+        blocks=_BLOCKS,
+        columns=[1000, 1021, 1024],
+        knobs=[
+            {},
+            {"cute_guarded_lanes": True, "cute_vloop_sink": True},
+            {"cute_reduction_reloads": ["register"]},
+        ],
+    ),
+)
+def test_rows_in_blocks_match_eager(
+    dtype: torch.dtype,
+    blocks: tuple[int, int, int],
+    columns: int,
+    knobs: dict[str, object],
+) -> None:
+    run, pitch, _width = blocks
+    x = _args(dtype, str(DEVICE))[0][:8192]
+    y = torch.arange(_Y, device=DEVICE)[:, None]
+    r = torch.arange(columns, device=DEVICE)
+    v = x[2048 * y + pitch * (r // run) + r % run].to(torch.float32)
+    # (No value of the rows is 7: what is not stored shows.)
+    out = torch.full((_Y, columns), 7.0, device=DEVICE)
+    bound = _blocks.bind((x, out, run, pitch))
+    flags = {"cute_bool_byte_packets": True} if dtype is torch.bool else {}
+    bound.set_config(_config(bound, "rolled", **flags, **knobs))
+    bound(x, out, run, pitch)
+    torch.testing.assert_close(out, v * (v * v).sum(-1, True), rtol=0, atol=0)
 
 
 @helion.kernel(backend="cute", static_shapes=True)
@@ -1361,6 +1661,26 @@ def test_a_kernel_refused_with_new_packets_loads_elements(kernel: Any) -> None:
     assert code == _sums_code(cpu_bind(kernel, args), 4)
 
 
+def test_a_refusal_behind_several_packets_loads_elements() -> None:
+    fuse = fuse_two_pass_loads.fuse_two_pass_loads
+
+    def refuses_packets(body: list[ast.stmt], *args: Any, **knobs: Any) -> Any:
+        if "_unroll_vec_" in ast.unparse(ast.Module(body=body, type_ignores=[])):
+            raise helion.exc.BackendUnsupported("cute", "a packet")
+        return fuse(body, *args, **knobs)
+
+    x = torch.zeros(8192, dtype=torch.bfloat16)
+    bound = cpu_bind(_blocks, (x, torch.zeros(_Y, 1024), 30, 32))
+    config = _config(bound, "rolled")
+    assert "_packet_index" in bound.to_code(config)
+    with patch.object(fuse_two_pass_loads, "fuse_two_pass_loads", refuses_packets):
+        code = bound.to_code(config)
+    # As with the option off, the bound of the index included.
+    assert "_packet_index" not in code
+    assert code.count(").load() if ") == 2
+    assert "< 8192" in code
+
+
 @pytest.mark.parametrize(
     ("noted", "refusal", "cause", "generations"),
     [
@@ -1465,8 +1785,8 @@ def test_a_reassigned_base_matches_eager(form: str) -> None:
         torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
-# One case per form, as above: a wrong packet reads other elements.  The proven
-# forms run in both layouts, the element loads of the others in one.
+# One case per form, as above: a wrong packet reads other elements.  The forms with
+# packets in either layout run in both, the element loads of the others in one.
 @pytest.mark.cuda
 @pytest.mark.parametrize("form", _FORMS)
 def test_the_rows_match_eager(form: str) -> None:
@@ -1479,7 +1799,9 @@ def test_the_rows_match_eager(form: str) -> None:
         v += part if mask is None else torch.where(mask, part, 0.0)
     args = (x, idx, gather, out, _FORMS.index(form))
     bound = _row.bind(args)
-    layouts = _LAYOUTS if form in _PACKETS else _LAYOUTS[_FORMS.index(form) % 2 :][:1]
+    layouts = _LAYOUTS[_FORMS.index(form) % 2 :][:1]
+    if form in (*_PACKETS, *_HALVES):
+        layouts = _LAYOUTS
     for layout in layouts:
         for guarded, reloads in ((False, "register"), (True, "auto")):
             bound.set_config(

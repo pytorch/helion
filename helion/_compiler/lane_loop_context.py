@@ -65,7 +65,8 @@ class LaneLoopContext:
     is a flat offset; ``chunk_full_var`` a looped reduction's whole-chunk
     predicate.
     ``vec_loads`` caches the hoisted packets by ``(tensor, base pointer,
-    guard)`` and ``vec_stores`` records the collected stores in source order.
+    guard, width)``, ``coordinates`` the names of their lane coordinates that are computed
+    ahead of them, and ``vec_stores`` records the collected stores in source order.
     ``relocated`` holds the statements that the packets of a device loop took
     from the V-loop's body.
     """
@@ -79,9 +80,10 @@ class LaneLoopContext:
     lane_axis_pos: int | None = None
     flat_multi: bool = False
     chunk_full_var: str | None = None
-    vec_loads: dict[tuple[str, str, str | None], tuple[str, torch.dtype]] = (
+    vec_loads: dict[tuple[str, str, str | None, int], tuple[str, torch.dtype]] = (
         dataclasses.field(default_factory=dict)
     )
+    coordinates: dict[str, str] = dataclasses.field(default_factory=dict)
     vec_stores: list[CuteTileVecStoreSite] = dataclasses.field(default_factory=list)
     relocated: list[ast.AST] = dataclasses.field(default_factory=list)
     first_vec_store_serial: int | None = None

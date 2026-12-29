@@ -447,7 +447,7 @@ class LanePacketEmitter:
     """Splices one vector transaction per lane group around a V-loop.
 
     ``hoist_load`` places a packet load above the context's V-loop once per
-    ``(tensor, base pointer, cache tag)`` and ``flush_store`` collects a
+    ``(tensor, base pointer, cache tag, width)`` and ``flush_store`` collects a
     per-lane store into a compile-time list flushed after it, keeping the
     flushes in source order; both read and record their state in the
     ``LaneLoopContext``.
@@ -493,6 +493,26 @@ class LanePacketEmitter:
         )
         return _cute_scalar_pointer_expr(tensor_name, base_exprs)
 
+    def coordinate(self, state: CodegenState, expression: str) -> str:
+        """The name of a lane coordinate that is computed above the V-loop, ahead of the
+        packets at it.
+
+        In ``p + 32 * (r // 30) + r % 30 if mask else p`` it would be computed in a
+        branch of its own for each packet, and the packets of one row could not share
+        the quotient: 520 instructions for a kernel that has 424 this way."""
+        context = self.context
+        lane_body = context.lane_body
+        assert lane_body is not None
+        name = context.coordinates.get(expression)
+        if name is None:
+            name = state.device_function.new_var("_packet_index", dce=False)
+            context.coordinates[expression] = name
+            lane_body.insert(
+                context.vloop_position(),
+                statement_from_string(f"{name} = {expression}"),
+            )
+        return name
+
     def hoist_load(
         self,
         state: CodegenState,
@@ -509,7 +529,9 @@ class LanePacketEmitter:
         predicated: bool = False,
     ) -> tuple[str, ast.stmt | None]:
         """Place the packet load of ``(tensor_name, base_ptr_expr, cache_tag)``
-        above the V-loop, or reuse the one already placed.
+        above the V-loop, or reuse the one already placed of this width: ``x[row +
+        r + 2]`` can take pairs where ``x[row + r + 4]`` takes packets of four, and
+        the second pair begins where a packet of four does.
 
         Returns the packet variable and the hoist statement (None when the
         packet was already placed).  The guard is built only for a new packet.
@@ -525,7 +547,7 @@ class LanePacketEmitter:
         context = self.context
         lane_body = context.lane_body
         assert lane_body is not None
-        cache_key = (tensor_name, base_ptr_expr, cache_tag)
+        cache_key = (tensor_name, base_ptr_expr, cache_tag, vec_width)
         cached = context.vec_loads.get(cache_key)
         if cached is not None:
             return cached[0], None
