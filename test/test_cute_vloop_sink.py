@@ -50,6 +50,7 @@ from helion._compiler.cute.cache_policy_loads import CachePolicy
 from helion._compiler.cute.cutedsl_compat import readonly_packet_load_supported
 from helion._compiler.cute.fuse_fma import fuse_fma
 from helion._compiler.cute.lane_loops import root_passes
+from helion._compiler.cute.packet_access import match_packet_access
 from helion._compiler.cute.sink_vector_loops import VloopSinkNotApplied
 from helion._compiler.cute.state import CuteRootPlans
 from helion._compiler.cute.state import cute_env_state
@@ -1382,6 +1383,221 @@ def test_masked_bool_loads_stay_scalar(cpu_only: None) -> None:
         r"cute\.arch\.load\(_vsink_ptr[^\n]*cutlass\.Uint(64|32)\)", code
     ), code
     assert re.search(r"= \(mask\.iterator \+ [^\n]*\.load\(\)", code), code
+
+
+def _store_and_read_again(x, u, y, z, rows, out) -> None:
+    for tile_m, tile_n in hl.tile([64, 16]):
+        y[tile_m, tile_n] = x[tile_m, tile_n] + 1.0
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + u[tile_k, tile_n]
+        first = y[tile_m, tile_n]
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + first * u[tile_k, tile_n]
+        second = y[tile_m, tile_n]
+        out[tile_m, tile_n] = acc + second * z[tile_m, tile_n]
+
+
+def _store_ahead_of_other_loads(x, u, y, z, rows, out) -> None:
+    for tile_m, tile_n in hl.tile([64, 16]):
+        acc = x[tile_m, tile_n]
+        y[tile_m, tile_n] = acc + 1.0
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + u[tile_k, tile_n]
+        row = rows[tile_m]
+        acc = acc + z[row, tile_n] - 2.0 * z[tile_m, tile_n]
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + u[tile_k, tile_n]
+        out[tile_m, tile_n] = acc
+
+
+def _load_a_row_beside_a_store(x, u, y, z, rows, out) -> None:
+    for tile_m, tile_n in hl.tile([64, 16]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + u[tile_k, tile_n]
+        row = rows[tile_m]
+        y[tile_m, tile_n] = y[tile_m, tile_n] + tile_n.index
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + row[:, None] * u[tile_k, tile_n]
+        out[tile_m, tile_n] = acc + z[row, tile_n]
+
+
+def _flip_a_row_in_a_branch(x, u, y, z, rows, out) -> None:
+    for tile_m, tile_n in hl.tile([64, 16]):
+        row = rows[tile_m]
+        if u[0, 0] < 4.0:
+            row = 63 - row
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + u[tile_k, tile_n]
+        value = x[tile_m, tile_n]
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + value * u[tile_k, tile_n]
+        out[tile_m, tile_n] = acc + z[row, tile_n]
+
+
+def _add_ahead_of_a_load(x, u, y, z, rows, out) -> None:
+    for tile_m, tile_n in hl.tile([64, 16]):
+        acc = x[tile_m, tile_n]
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + u[tile_k, tile_n]
+        hl.atomic_add(y, [tile_m, tile_n], 1.0)
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + u[tile_k, tile_n]
+        out[tile_m, tile_n] = acc + z[tile_m, tile_n]
+
+
+def _acquire_ahead_of_a_load(x, u, y, z, rows, out) -> None:
+    for tile_m, tile_n in hl.tile([64, 16]):
+        acc = x[tile_m, tile_n]
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + u[tile_k, tile_n]
+        hl.atomic_add(y, [tile_m, tile_n], 1.0, "acquire")
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + u[tile_k, tile_n]
+        out[tile_m, tile_n] = acc + z[tile_m, tile_n]
+
+
+def _asm_ahead_of_a_load(x, u, y, z, rows, out) -> None:
+    for tile_m, tile_n in hl.tile([64, 16]):
+        acc = x[tile_m, tile_n]
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + u[tile_k, tile_n]
+        acc = hl.inline_asm_elementwise(
+            "mov.f32 $0, $1;", "=f,f", [acc], torch.float32, is_pure=False, pack=1
+        )
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + u[tile_k, tile_n]
+        out[tile_m, tile_n] = acc + z[tile_m, tile_n]
+
+
+# Two rows for each thread.
+_TWO_ROWS = {
+    "block_sizes": [64, 16],
+    "num_threads": [32, 4],
+    "loop_orders": [[1, 0]],
+    "cute_vector_widths": [1, 4, 1, 1],
+    "cute_vloop_sink": True,
+    "cute_lane_unroll": 2,
+    "cute_pair_lane_math": False,
+}
+
+
+def _two_rows_args(device: str, shared: bool = False) -> tuple[torch.Tensor, ...]:
+    """``x, u, y, z, rows, out``; with ``shared``, ``z`` is ``y``."""
+    generator = torch.Generator().manual_seed(0)
+    x, u, y, z = (
+        torch.randint(-3, 4, (rows, 16), generator=generator).float().to(device)
+        for rows in (64, 4, 64, 64)
+    )
+    rows = torch.randperm(64, generator=generator).to(device)
+    if shared:
+        z, rows = y, torch.arange(64, device=device)
+    return x, u, y, z, rows, torch.empty_like(x)
+
+
+def _memory_order(loop: ast.For, bases: dict[str, str]) -> list[str]:
+    """The loads, stores, atomics and barriers of ``loop``, line by line, with
+    their tensors (``bases``: those of the base pointers)."""
+    found = []
+    for node in ast.walk(loop):
+        if not isinstance(node, ast.Call):
+            continue
+        kind = ast.unparse(node.func).removeprefix("cute.arch.")
+        access = match_packet_access(node)
+        if kind == "sync_threads":
+            found.append((node.lineno, "barrier"))
+        elif access is not None or kind.startswith("atomic"):
+            pointer = node.args[0] if access is None else access.pointer
+            name = ast.unparse(pointer).lstrip("(").split(" ")[0].split(".")[0]
+            kind = kind if access is None else access.kind
+            found.append((node.lineno, f"{kind} {bases.get(name, name)}"))
+    return [text for _, text in sorted(found)]
+
+
+@pytest.mark.parametrize(
+    ("function", "shared", "first", "row"),
+    [
+        (
+            _store_and_read_again,
+            False,
+            "packet x",
+            "flush y, packet u, barrier, load y, packet u, packet y, packet z, flush out",
+        ),
+        (
+            _store_ahead_of_other_loads,
+            False,
+            "packet x, load rows, masked_packet z, packet z",
+            "flush y, packet u, packet u, flush out",
+        ),
+        (
+            _store_ahead_of_other_loads,
+            True,
+            "packet x",
+            "flush y, packet u, load rows, masked_packet z, packet z, packet u, flush out",
+        ),
+        (
+            _load_a_row_beside_a_store,
+            False,
+            "",
+            "packet u, load rows, load y, store y, packet u, masked_packet z, flush out",
+        ),
+        (
+            _flip_a_row_in_a_branch,
+            False,
+            "packet x",
+            "load rows, packet u, packet u, masked_packet z, flush out",
+        ),
+        (
+            _add_ahead_of_a_load,
+            False,
+            "packet x, packet z",
+            "packet u, atomic_add y, packet u, flush out",
+        ),
+        (
+            _add_ahead_of_a_load,
+            True,
+            "packet x",
+            "packet u, atomic_add y, packet u, packet z, flush out",
+        ),
+        (
+            _acquire_ahead_of_a_load,
+            False,
+            "packet x",
+            "packet u, atomic_add y, barrier, packet u, packet z, flush out",
+        ),
+        (
+            _asm_ahead_of_a_load,
+            False,
+            "packet x",
+            "packet u, packet u, packet z, flush out",
+        ),
+    ],
+)
+def test_an_unrolled_row_keeps_its_loads_behind_what_they_need(
+    cpu_only: None, function: Callable[..., None], shared: bool, first: str, row: str
+) -> None:
+    """The packets that nothing ahead of them in their row can change are loaded
+    for both rows first, with the row numbers that they need: not behind a store
+    or an atomic of their tensor under either name, a barrier or asm that may
+    store, nor at a ``row`` that a vector loop computes.  Without such a packet
+    the loop is left as it is.
+
+    Each case is one of these rules; the store and the atomic have two, since a
+    packet passes them where ``z`` is a tensor of its own and waits where it is
+    ``y``."""
+    code = _cpu_code(
+        helion.kernel(function, backend="cute", static_shapes=True),
+        _two_rows_args("cpu", shared),
+        **_TWO_ROWS,
+    )
+    _assert_defined_before_use(code)
+    loop = _loop(code, "lane_0")
+    order = _memory_order(loop, dict(re.findall(r"(_vsink_ptr\w*) = (\w+)", code)))
+    expected = [first, first, row, row] if first else [row]
+    assert ", ".join(order) == ", ".join(expected)
+    assert ast.unparse(loop.iter) == ("range(1)" if first else "range(2)")
 
 
 def test_knob_off_keeps_the_original_nest(cpu_only: None) -> None:
@@ -5225,6 +5441,49 @@ class TestCuteVloopSink(TestCase):
                 )
                 torch.testing.assert_close(sunk, x.sum(0), atol=1e-3, rtol=1e-4)
                 self.assertTrue(torch.equal(sunk, plain))
+
+    def test_an_unrolled_row_reads_what_it_stored(self) -> None:
+        x, u, y, z, rows, _ = _two_rows_args(DEVICE)
+        total = u.sum(0)
+        columns = torch.arange(16, device=DEVICE)
+        summed = x + total * 2
+        for function, shared, want in (
+            (
+                _store_and_read_again,
+                False,
+                {"y": x + 1, "out": total * (x + 2) + (x + 1) * z},
+            ),
+            (
+                _store_ahead_of_other_loads,
+                False,
+                {"y": x + 1, "out": summed + z[rows] - 2 * z},
+            ),
+            (
+                _store_ahead_of_other_loads,
+                True,
+                {"y": x + 1, "out": summed - (x + 1)},
+            ),
+            (
+                _load_a_row_beside_a_store,
+                False,
+                {"y": y + columns, "out": total * (1 + rows[:, None]) + z[rows]},
+            ),
+            (_flip_a_row_in_a_branch, False, {"out": total * (x + 1) + z[63 - rows]}),
+            (_add_ahead_of_a_load, False, {"y": y + 1, "out": summed + z}),
+            (_add_ahead_of_a_load, True, {"y": y + 1, "out": summed + y + 1}),
+            (_acquire_ahead_of_a_load, False, {"y": y + 1, "out": summed + z}),
+            (_asm_ahead_of_a_load, False, {"out": summed + z}),
+        ):
+            with self.subTest(function=function.__name__, shared=shared):
+                kernel = helion.kernel(function, backend="cute", static_shapes=True)
+                kernel.configs = [helion.Config.from_dict(_TWO_ROWS)]
+                args = _two_rows_args(DEVICE, shared)
+                kernel(*args)
+                named = dict(
+                    zip(("x", "u", "y", "z", "rows", "out"), args, strict=True)
+                )
+                got = {name: named[name] for name in want}
+                torch.testing.assert_close(got, want, atol=0, rtol=0)
 
     def test_a_vector_atomic_beside_a_sunk_column_sum(self) -> None:
         """Each column's counter is bumped once per call, from sm_90 on by the

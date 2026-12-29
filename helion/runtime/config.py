@@ -473,7 +473,10 @@ class Config(Mapping[str, object]):
             cute_lane_unroll: Unroll factor (1, 2, 4, 8, 16) for per-thread
                 lane loops: every unrolled lane's loads, the scalar loads of
                 its vector loop included, issue before the first of them
-                computes, and a vector loop's scalar loads issue before the
+                computes, except one that a store, an atomic, a barrier, a call
+                whose effects are not known or an address computed in a loop or
+                a branch keeps in its place,
+                and a vector loop's scalar loads issue before the
                 stores it makes after them even when the lane loop has a
                 single trip or stays rolled. It takes the row lane loop of a
                 sunk vector nest (with cute_vloop_sink), else the lane loops
