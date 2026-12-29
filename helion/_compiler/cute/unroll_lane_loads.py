@@ -75,6 +75,55 @@ then (also in a branch: ``if k > 0: at = at + 3``, ahead of the load ``x[at]``)
 pins its readers, and a loop-carried name's assignment keeps its place (in
 the load phase it would leave the last lane's value where the lane reads
 the carried one).
+A lane whose loads are packets under a guard (the arm that
+``affine_vector_io`` gives the complete fragments of a lane, beside the
+element loop of the others) issues them inside the branch, after the lane
+before it stored::
+
+    for lane_1 in range(2):
+        lane_base_1 = ...
+        if lane_base_1 < 25088 and ...:
+            _helion_affine_load = cute.arch.load(x.iterator + ..., V)
+            ...compute...
+            _cute_store_u16_vec(out.iterator + ..., values)
+        else:
+            ...element loop...
+
+The packets that lead such a branch move into the load phase too, each as
+the predicated load of its guard (``masked_packet_load``: zeros and no
+memory access where the guard is false), and the branch reads them back
+from their lists (``_Planner._guarded_packets``).  The load phase then
+evaluates the guard and the packets' addresses for every lane, whatever the
+guard says, so both must be defined for any values of their names
+(``_defined_everywhere``): register arithmetic without a load, whose
+integer conversions convert integers and whose divisors are positive
+constants.  A guard or an address that is not keeps its packet where it
+is, and so do: a packet that is no load of one tensor argument of the
+kernel (a predicated packet loads global memory); one without a predicated
+form (a hinted helper's, a cache keyword that is no hint, a carrier the
+emitters do not predicate) or with fp16 lanes (ptxas misreads an fp16 lane
+of a predicated packet); one behind another statement of its branch; and
+one whose guard or address reads, itself or through the statements that
+move with it, a name the final rename merges with another (such a name may
+be carried from lane to lane), or whose own name the rename merges with
+another; and one whose guard or address reads, through the statements that
+move with it, a value that is not defined for every lane as they are (an
+element of a list or of a register tensor, which another name may write:
+``_Planner._moves_an_undefined_read``).  A loop's counter counts as written
+by its loop, so a guard, an address or a load that reads one outside the
+loop keeps its place.  The load phase binds a packet it moves to a name of
+its own, so
+the packet's name is bound under its branch alone, as in the kernel, and a
+statement behind the branch that reads it keeps its place.  A caller names
+the tensor arguments and the rename (``GuardedPackets``); without them (a
+binding whose code an unversioned AOT bundle may hold, whose standalone
+export takes no predicated-load helper; a kernel whose stored tensors are
+not proven apart for every call, or whose name is a packet helper's:
+``passes.pipeline._guarded_packets_lead``), and in a lane loop that holds a
+loop a cross-lane fold must unroll, every packet stays.  The knob declines
+a nest in which its unroll would leave such a loop rolled (one behind a
+memory effect of the lane body, which is no level of the plan): the
+rewritten nest is not visited again, and the fold would reject the config.
 A one-thread tile's rows that run as a serial loop under a vector row
 (``lane_loops/tile_trips.py``) are such a lane loop too: the packets of the
 vector row's lanes sit in its body ahead of the row's reductions, so the
@@ -109,13 +158,21 @@ from ..ast_extension import statement_from_string
 from ..ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
 from ..ast_read_writes import HELION_VEC_LANE_OF_ATTR
 from ..ast_read_writes import ReadWrites
+from ..ast_read_writes import binding_names
+from ..ast_read_writes import binding_targets
+from ._ast_pass_utils import COMPARISON_CALLS
 from ._ast_pass_utils import _is_proven_relocatable_call
 from ._ast_pass_utils import is_constexpr_range
 from ._ast_pass_utils import loop_extent
+from ._ast_pass_utils import loop_target_names
+from ._ast_pass_utils import merged_names
 from .affine_vector_io import AFFINE_PACKET_NAME
+from .affine_vector_io import _nonzero_constant
 from .cache_policy_loads import _CUTE_CACHE_LOAD_HELPER_NAMES
 from .cache_policy_loads import MASKED_PACKET_LOAD_HELPER_NAMES
+from .cache_policy_loads import MASKED_PACKET_LOAD_HELPERS
 from .fuse_two_pass_loads import _range_bounds
+from .fuse_two_pass_loads import _tensor_arg_roots
 from .fuse_two_pass_loads import _trip_count_for
 from .lane_loops.markers import HELION_REDUCTION_VLOOP_ATTR
 from .lane_loops.markers import _literal_range_trips
@@ -123,8 +180,12 @@ from .lane_loops.owner_guards import _memory_write_calls
 from .lane_loops.statements import contains_compiler_marker
 from .lane_loops.tile_trips import HELION_TILE_TRIP_ATTR
 from .packet_access import match_packet_access
+from .packet_access import render_masked_packet_load
+from .scalar_integer import _INTEGER_CASTS
+from .scalar_integer import _integer_expression
 from .scalar_policy_loads import is_extended_scalar_load
 from .scalar_policy_loads import scalar_load_policy
+from .smem_footprint import _CUTLASS_TYPE_BYTES
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -164,7 +225,9 @@ _MAX_UNROLLED_LANES = 64
 # gathered row index) do not count.  Nor do the packets the affine vectorizer
 # loads in place of a V-loop's element loads (``AFFINE_PACKET_NAME``): they
 # hold the registers of the element loads they replace, which never counted,
-# so vectorizing an operand leaves the unroll where its element loads had it.
+# so vectorizing an operand leaves the unroll where its element loads had it
+# (the packets that lead a guarded branch are such packets: the V-loop of
+# element loads they replace was a level whose loads moved uncounted).
 # A channels-last BatchNorm normalize (four per-channel operands read at
 # ``flat % C``: 8 such packets per lane beside the input's one) unrolled 8
 # ways ran as fast as its element loads at 8 ways (6.4 us), while counting
@@ -379,6 +442,223 @@ def _nested_level(stmt: ast.AST, vloops: bool) -> tuple[int, bool] | None:
     return None
 
 
+# The carriers of the packets whose lanes load predicated: 16-bit words of
+# bf16 lanes (``_reads_bf16_lanes``; not fp16) and 32-bit words, the dtypes
+# the emitters predicate (``emitters.lane_packets.PREDICATED_LANE_DTYPES``).
+_PREDICATED_CARRIERS = frozenset(("cutlass.Uint16", "cutlass.Uint32"))
+_LAUNCH_COORDINATES = frozenset(("cute.arch.thread_idx", "cute.arch.block_idx"))
+# The loops whose counter is an integer whatever their bounds.
+_COUNTED_LOOPS = frozenset(("range", "cutlass.range_constexpr"))
+
+
+def _integer_names(body: list[ast.stmt]) -> frozenset[str]:
+    """The names of ``body`` that hold an integer wherever it binds them: the
+    counter of a ``range`` or ``cutlass.range_constexpr`` loop, and a name
+    whose every binding is a plain assignment of integer arithmetic over such
+    names (``scalar_integer._integer_expression``).  A name bound any other
+    way (a tuple target, a loop over another iterator) is none."""
+    bindings: dict[str, list[ast.expr | None]] = {}
+    counters: set[str] = set()
+    for node in ast.walk(ast.Module(body=body, type_ignores=[])):
+        if (
+            isinstance(node, ast.For)
+            and isinstance(node.target, ast.Name)
+            and isinstance(node.iter, ast.Call)
+            and ast.unparse(node.iter.func) in _COUNTED_LOOPS
+        ):
+            counters.add(node.target.id)
+            continue
+        plain = (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+        )
+        # ``binding_targets``: a generated target may lack Store context.
+        for target in binding_targets(node):
+            if isinstance(target, ast.Name):
+                value = node.value if plain else None  # type: ignore[attr-defined]
+                bindings.setdefault(target.id, []).append(value)
+        if isinstance(node, (ast.With, ast.Try)):
+            for name in binding_names(node):
+                bindings.setdefault(name, []).append(None)
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                bound = (alias.asname or alias.name).split(".")[0]
+                bindings.setdefault(bound, []).append(None)
+        if isinstance(node, ast.ExceptHandler) and node.name is not None:
+            bindings.setdefault(node.name, []).append(None)
+    known = {name for name in counters if name not in bindings}
+    grew = True
+    while grew:
+        grew = False
+        for name, values in bindings.items():
+            if name in known or name in counters:
+                continue
+            if all(
+                value is not None and _integer_expression(value, "", known)
+                for value in values
+            ):
+                known.add(name)
+                grew = True
+    return frozenset(known)
+
+
+def _defined_everywhere(node: ast.expr, integers: frozenset[str]) -> bool:
+    """Whether ``node`` (a guard, or the address of a packet under it) can be
+    evaluated whatever its names hold, as the load phase evaluates it for a
+    lane whose guard is false: names, numbers, sums, differences and
+    products; comparisons and their conjunctions; a quotient or a remainder
+    by a positive constant (``affine_vector_io._nonzero_constant``: one the
+    conversion around it holds); an integer conversion of integer arithmetic over
+    names that hold integers (``integers``: the conversion of a float that
+    the guard keeps finite is none); a tensor's iterator and strides and the
+    coordinates of the thread and the block.  No load, and no other call."""
+    if isinstance(node, ast.Constant):
+        return type(node.value) in (int, bool)
+    if isinstance(node, ast.Name):
+        return True
+    if isinstance(node, ast.BoolOp):
+        return all(_defined_everywhere(value, integers) for value in node.values)
+    if isinstance(node, ast.UnaryOp) and isinstance(
+        node.op, (ast.Not, ast.UAdd, ast.USub)
+    ):
+        return _defined_everywhere(node.operand, integers)
+    if isinstance(node, ast.Compare):
+        return all(
+            _defined_everywhere(value, integers)
+            for value in (node.left, *node.comparators)
+        )
+    if isinstance(node, ast.BinOp):
+        if isinstance(node.op, (ast.Add, ast.Sub, ast.Mult)):
+            return _defined_everywhere(node.left, integers) and _defined_everywhere(
+                node.right, integers
+            )
+        if isinstance(node.op, (ast.FloorDiv, ast.Mod)):
+            return _defined_everywhere(node.left, integers) and _nonzero_constant(
+                node.right
+            )
+        return False
+    if isinstance(node, ast.Attribute):
+        return node.attr == "iterator" and isinstance(node.value, ast.Name)
+    if isinstance(node, ast.Subscript):
+        index = node.slice
+        if not (isinstance(index, ast.Constant) and type(index.value) is int):
+            return False
+        value = node.value
+        if isinstance(value, ast.Call):
+            return (
+                ast.unparse(value.func) in _LAUNCH_COORDINATES
+                and not value.args
+                and not value.keywords
+                and 0 <= index.value < 3
+            )
+        return (
+            isinstance(value, ast.Attribute)
+            and value.attr == "stride"
+            and isinstance(value.value, ast.Attribute)
+            and value.value.attr == "layout"
+            and isinstance(value.value.value, ast.Name)
+        )
+    if isinstance(node, ast.Call) and not node.keywords:
+        path = ast.unparse(node.func)
+        if path in _INTEGER_CASTS and len(node.args) == 1:
+            return _integer_expression(
+                node.args[0], "", integers
+            ) and _defined_everywhere(node.args[0], integers)
+        if path == "_cute_python_mod" and len(node.args) == 2:
+            return _defined_everywhere(node.args[0], integers) and _nonzero_constant(
+                node.args[1]
+            )
+        if path in COMPARISON_CALLS:
+            return all(_defined_everywhere(value, integers) for value in node.args)
+    return False
+
+
+def _predicated_packet(stmt: ast.Assign, guard: ast.expr) -> str | None:
+    """The load of the packet of ``stmt`` under ``guard`` instead
+    (``_cute_load_vNb_if(pointer, guard, type[, hint])``: zeros, and no
+    memory access, where the guard is false), or None when the
+    packet has no such form: a load that is no plain ``cute.arch.load`` of a
+    vector type, a carrier the emitters do not predicate
+    (``_PREDICATED_CARRIERS``), a keyword that is no cache hint, or a size
+    without a predicated helper."""
+    access = match_packet_access(stmt.value)
+    if access is None or access.kind != "packet":
+        return None
+    width, carrier = access.width, access.carrier
+    if width is None or carrier is None or carrier not in _PREDICATED_CARRIERS:
+        return None
+    helper = MASKED_PACKET_LOAD_HELPERS.get(width * _CUTLASS_TYPE_BYTES[carrier])
+    policy = access.cache_policy()
+    if helper is None or policy is None:
+        return None
+    return render_masked_packet_load(
+        helper,
+        ast.unparse(access.pointer),
+        ast.unparse(guard),
+        width,
+        carrier,
+        policy.masked_priority,
+    )
+
+
+def _reads_bf16_lanes(body: list[ast.stmt], packet: str) -> bool:
+    """Whether every read of ``packet`` in ``body`` is a bf16 lane of it,
+    ``cutlass.Uint16(packet[i]).bitcast(cutlass.BFloat16)``.  A packet of
+    16-bit words has bf16 or fp16 lanes, and ptxas widens an fp16 lane of a
+    predicated packet from the wrong half of its word
+    (``emitters.lane_packets.PREDICATED_LANE_DTYPES``): a packet read any
+    other way keeps its plain load."""
+    reads = lanes = 0
+    for node in ast.walk(ast.Module(body=body, type_ignores=[])):
+        if isinstance(node, ast.Name) and node.id == packet:
+            reads += isinstance(node.ctx, ast.Load)
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "bitcast"
+            and len(node.args) == 1
+            and not node.keywords
+            and ast.unparse(node.args[0]) == "cutlass.BFloat16"
+            and isinstance(carrier := node.func.value, ast.Call)
+            and ast.unparse(carrier.func) == "cutlass.Uint16"
+            and len(carrier.args) == 1
+            and isinstance(lane := carrier.args[0], ast.Subscript)
+            and isinstance(lane.value, ast.Name)
+            and lane.value.id == packet
+        ):
+            lanes += 1
+    return reads == lanes
+
+
+@dataclasses.dataclass(frozen=True)
+class GuardedPackets:
+    """What ``unroll_lane_loads`` needs to move the packets that lead a
+    guarded branch: the kernel's tensor arguments (a predicated packet is a
+    load of global memory, so its address has to be one of theirs) and the
+    final rename (``ast_rename``'s map to shared names: a name it merges
+    with another may be carried from lane to lane once renamed, so a guard
+    or an address that reads one, directly or through the statements it
+    moves, stays).  A caller that gives none keeps those packets where they
+    are."""
+
+    tensor_names: frozenset[str]
+    rename_groups: Mapping[str, str] = dataclasses.field(default_factory=dict)
+
+
+@dataclasses.dataclass(frozen=True)
+class _Guarded:
+    """``GuardedPackets`` as the planner reads it: the tensor arguments the
+    kernel's body does not bind again, the names the final rename merges
+    with another, the names that hold integers (``_integer_names``) and the
+    kernel's body, for the reads of a packet's lanes anywhere in it."""
+
+    tensors: frozenset[str]
+    renamed: frozenset[str]
+    integers: frozenset[str]
+    body: list[ast.stmt]
+
+
 @dataclasses.dataclass
 class _Hoisted:
     """One statement of a lane body that moves into the load phase."""
@@ -388,6 +668,12 @@ class _Hoisted:
     # Index of the trace-time list forwarding this value into the compute
     # phase; ``None`` for pure index arithmetic, which is re-derived there.
     list_index: int | None
+    # A packet that led a guarded branch of the lane body
+    # (``_Planner._guarded_packets``): its load in the load phase,
+    # predicated on the branch's guard (an expression: the phase binds it
+    # to a name of its own, so the packet's name is bound where the kernel
+    # binds it, under the branch, and nowhere else).
+    predicated: str | None = None
 
 
 @dataclasses.dataclass
@@ -478,10 +764,18 @@ class _Planner:
         *,
         vloops: bool = True,
         rename_groups: Mapping[str, str] | None = None,
+        guarded: _Guarded | None = None,
     ) -> None:
         # Whether tile V-loops are nested levels (``_vloop_extent``).
         self.vloops = vloops
         self.renames = rename_groups or {}
+        # Where the packets that lead a guarded branch may move
+        # (``_guarded_packets``); None where they stay.
+        self.guarded = guarded
+        # Every pure candidate of the nest by its name, for the names a
+        # guard or an address reads through the statements it moves.
+        self.definitions: dict[str, ast.Assign] = {}
+        self.loop = loop
         # Names written anywhere in the nest (``visit_For`` skips loop
         # targets, so lane variables are not counted here).
         self.write_counts: dict[str, int] = dict(ReadWrites.from_ast(loop).writes)
@@ -496,17 +790,32 @@ class _Planner:
         self.read_before: dict[int, set[str]] = {}
         self.written_before: dict[int, dict[str, int]] = {}
         self.written: Counter[str] = Counter()
-        self._record(loop.body, set(), self.written)
+        # For each statement of the nest, the counters of the loops around
+        # it: what a trip of those loops gives it, whatever the lane wrote.
+        self.enclosing: dict[int, frozenset[str]] = {}
+        self._record(loop.body, set(), self.written, self._counters(loop))
 
     def _final(self, name: str) -> str:
         return self.renames.get(name, name)
 
+    def _counters(self, loop: ast.For) -> frozenset[str]:
+        return frozenset(
+            self._final(name.id)
+            for name in ast.walk(loop.target)
+            if isinstance(name, ast.Name)
+        )
+
     def _record(
-        self, body: list[ast.stmt], read: set[str], written: Counter[str]
+        self,
+        body: list[ast.stmt],
+        read: set[str],
+        written: Counter[str],
+        enclosing: frozenset[str],
     ) -> None:
         """Note what ``body`` reads and what is written by then: ``written`` is
         the count at its start, and at its end when this returns."""
         for stmt in body:
+            self.enclosing[id(stmt)] = enclosing
             rw = ReadWrites.from_ast(stmt)
             reads = set(map(self._final, rw.reads))
             self.read_before[id(stmt)] = {*read, *reads}
@@ -514,6 +823,11 @@ class _Planner:
             writes: Counter[str] = Counter()
             for name, count in rw.writes.items():
                 writes[self._final(name)] += count
+            # A loop writes its counter, which ``ReadWrites`` does not count:
+            # a statement behind the loop, or ahead of it in the next lane,
+            # reads the value that the last trip left.
+            for name in loop_target_names(stmt):
+                writes[self._final(name.id)] += 1
             if isinstance(stmt, ast.For):
                 inner = written.copy()
                 if not _runs_once(stmt, _loop_trips(stmt, None)):
@@ -521,9 +835,94 @@ class _Planner:
                     # value from ahead of the loop.
                     for name in writes.keys() & written.keys():
                         inner[name] += writes[name]
-                self._record(stmt.body, read, inner)
+                counters = enclosing | self._counters(stmt)
+                self._record(stmt.body, read, inner, counters)
+            elif isinstance(stmt, ast.If):
+                # The statements of a guarded branch read behind its test.
+                tested = {
+                    *read,
+                    *map(self._final, ReadWrites.from_ast(stmt.test).reads),
+                }
+                self._record(stmt.body, tested, written.copy(), enclosing)
             read = self.read_before[id(stmt)]
             written.update(writes)
+
+    def _guarded_packets(self, branch: ast.If) -> list[tuple[ast.Assign, str]]:
+        """The packets that lead ``branch`` (a statement of a lane body whose
+        other arm, if any, runs the lanes the guard turns away), each with
+        its load predicated on the guard: what the load phase can issue for
+        every lane, whatever its guard.  Empty when the guard cannot be
+        evaluated for any values (``_defined_everywhere``); the list ends at
+        the first statement that is no such packet:
+
+        * one whose address cannot be evaluated for any values, or is not an
+          address of one tensor argument of the kernel (a predicated packet
+          loads global memory; an argument the body binds again is none);
+        * one without a predicated form (``_predicated_packet``);
+        * one of 16-bit words that the kernel reads other than as bf16
+          lanes, anywhere (``_reads_bf16_lanes``);
+        * one whose name the final rename merges with another, of any
+          carrier: the reads of that name are not known here."""
+        guarded = self.guarded
+        if guarded is None or not _defined_everywhere(branch.test, guarded.integers):
+            return []
+        found: list[tuple[ast.Assign, str]] = []
+        for stmt in branch.body:
+            if _candidate_target(stmt) is None:
+                break
+            assert isinstance(stmt, ast.Assign)
+            access = match_packet_access(stmt.value)
+            load = _predicated_packet(stmt, branch.test)
+            (target,) = stmt.targets
+            assert isinstance(target, ast.Name)
+            if load is None or access is None:
+                break
+            roots = _tensor_arg_roots(access.pointer, set(guarded.tensors))
+            if (
+                roots is None
+                or len(roots) != 1
+                or not _defined_everywhere(access.pointer, guarded.integers)
+                or target.id in guarded.renamed
+                or (
+                    access.carrier == "cutlass.Uint16"
+                    and not _reads_bf16_lanes(guarded.body, target.id)
+                )
+            ):
+                break
+            found.append((stmt, load))
+        return found
+
+    def _moves_an_undefined_read(self, names: Iterable[str]) -> bool:
+        """Whether a guard or the address of a packet under it reads, through
+        the pure statements that would move with it (``definitions``), a
+        value that is not defined for every lane as the guard and the
+        address themselves have to be (``_defined_everywhere``): an element
+        of a list or of a register tensor, which another name may write, or
+        a call that ``_defined_everywhere`` does not accept.  The load phase
+        would read another value than the branch."""
+        if self.guarded is None:
+            # (no packet moves)
+            return False
+        integers = self.guarded.integers
+        return any(
+            not _defined_everywhere(self.definitions[name].value, integers)
+            for name in self._moved_reads(names) & self.definitions.keys()
+        )
+
+    def _moved_reads(self, names: Iterable[str]) -> set[str]:
+        """``names`` and every name the pure statements that would move with
+        them read (``definitions``: the candidates of the nest)."""
+        seen: set[str] = set()
+        todo = list(names)
+        while todo:
+            name = todo.pop()
+            if name in seen:
+                continue
+            seen.add(name)
+            definition = self.definitions.get(name)
+            if definition is not None:
+                todo.extend(ReadWrites.from_ast(definition).reads)
+        return seen
 
     def plan(
         self,
@@ -558,6 +957,9 @@ class _Planner:
             # The one value that the lane gave the name by then, or one that no
             # lane changes; not the one that the lane before it left.
             final = self._final(name)
+            if final in self.enclosing[id(stmt)] and not self.write_counts.get(name):
+                # The counter of a loop around the statement.
+                return True
             before = self.written_before[id(stmt)][final]
             if not before:
                 return not self.written[final]
@@ -611,6 +1013,33 @@ class _Planner:
                 if not _is_effect_free(stmt):
                     effect_seen = True
                 continue
+            if isinstance(stmt, ast.If) and not effect_seen:
+                guard_reads = ReadWrites.from_ast(stmt.test).reads
+                if all(
+                    reachable(name, stmt) for name in guard_reads
+                ) and not self._moves_an_undefined_read(guard_reads):
+                    for packet, predicated in self._guarded_packets(stmt):
+                        (name,) = packet.targets
+                        assert isinstance(name, ast.Name)
+                        reads = {*guard_reads, *ReadWrites.from_ast(packet).reads}
+                        assert self.guarded is not None
+                        if (
+                            not hoistable(packet, name.id)
+                            or self._moved_reads(reads) & self.guarded.renamed
+                            or self._moves_an_undefined_read(reads)
+                        ):
+                            break
+                        pull(guard_reads)
+                        pull(ReadWrites.from_ast(packet).reads)
+                        # The packet's name is not one the load phase has
+                        # defined (it binds the predicated load to a name
+                        # of its own): outside the branch its value depends
+                        # on the guard, so a statement that reads it keeps
+                        # its place.
+                        items.append(
+                            _Hoisted(packet, name.id, self.next_list, predicated)
+                        )
+                        self.next_list += 1
             target = _candidate_target(stmt)
             if target is not None:
                 assert isinstance(stmt, ast.Assign)
@@ -618,6 +1047,7 @@ class _Planner:
                 if not has_load:
                     if hoistable(stmt, target):
                         pending[target] = stmt
+                        self.definitions[target] = stmt
                     continue
                 if effect_seen or not hoistable(stmt, target):
                     continue
@@ -650,25 +1080,38 @@ def _emit_load_phase(
     lists: list[str],
     index_vars: list[tuple[str, int]],
     lane_var: str | None,
+    new_var: Callable[[str], str],
 ) -> ast.For:
     """The load-phase loop of one level: hoisted statements in order, loads
-    bound under their own names and appended to their lists."""
+    bound under their own names and appended to their lists.  The packet of
+    a guarded branch is bound to a fresh name: its own is bound under the
+    branch alone, in the compute phase as in the kernel, so no read of it
+    outside the branch, in the lane loop or behind it, sees a lane's
+    predicated load."""
     loop_var = lane_var or plan.loop.target.id  # type: ignore[union-attr]
     body: list[ast.stmt] = []
     for item in plan.items:
         if isinstance(item, _Hoisted):
-            body.append(_clone_setup(item.stmt))
+            name = item.name
+            if item.predicated is None:
+                body.append(_clone_setup(item.stmt))
+            else:
+                assert item.list_index is not None
+                name = new_var(f"{lists[item.list_index]}_lane")
+                body.append(statement_from_string(f"{name} = {item.predicated}"))
             if item.list_index is not None:
                 body.append(
-                    statement_from_string(
-                        f"{lists[item.list_index]}.append({item.name})"
-                    )
+                    statement_from_string(f"{lists[item.list_index]}.append({name})")
                 )
         else:
             nested_var = item.loop.target.id  # type: ignore[union-attr]
             body.append(
                 _emit_load_phase(
-                    item, lists, [*index_vars, (nested_var, item.extent)], None
+                    item,
+                    lists,
+                    [*index_vars, (nested_var, item.extent)],
+                    None,
+                    new_var,
                 )
             )
     loop = statement_from_string(
@@ -706,6 +1149,14 @@ def _rewrite_compute_phase(
             _rewrite_compute_phase(
                 level, lists, [*index_vars, (nested_var, level.extent)]
             )
+        elif isinstance(stmt, ast.If):
+            # The packets that led a guarded branch: read back under it.
+            stmt.body = [
+                statement_from_string(replacements[id(inner)])
+                if id(inner) in replacements
+                else inner
+                for inner in stmt.body
+            ]
         new_body.append(stmt)  # type: ignore[arg-type]
     plan.loop.body = new_body
     iterator = expr_from_string(f"cutlass.range_constexpr({plan.extent})")
@@ -744,6 +1195,7 @@ def _plan_unroll(
     require_full: bool,
     vloops: bool,
     rename_groups: Mapping[str, str] | None,
+    guarded: _Guarded | None = None,
 ) -> tuple[_Planner, _LevelPlan, int] | None:
     """A plan of ``loop``'s loads-first unroll and its factor, or ``None``
     when it hoists no load or no factor within ``unroll`` keeps its copies,
@@ -752,7 +1204,9 @@ def _plan_unroll(
     around the two phases) applies only when a V-loop's loads split from
     the writes that follow them (``_LevelPlan.vloop_split``), which needs
     V-loop levels (``vloops``), never planned for a forced unroll."""
-    planner = _Planner(loop, vloops=vloops, rename_groups=rename_groups)
+    planner = _Planner(
+        loop, vloops=vloops, rename_groups=rename_groups, guarded=guarded
+    )
     plan, _deps = planner.plan(loop, extent, set(), [])
     smallest = 1 if plan.vloop_split() else 2
     factor = _unroll_factor(
@@ -775,6 +1229,8 @@ def _unroll_one(
     require_full: bool = False,
     constexpr_values: Mapping[str, int] | None = None,
     rename_groups: Mapping[str, str] | None = None,
+    guarded: _Guarded | None = None,
+    forced: frozenset[str] = frozenset(),
 ) -> list[ast.stmt] | None:
     extent = _ascending_range_extent(loop)
     if (
@@ -810,6 +1266,7 @@ def _unroll_one(
             require_full=False,
             vloops=True,
             rename_groups=rename_groups,
+            guarded=guarded,
         )
     planned = planned or _plan_unroll(
         loop,
@@ -819,15 +1276,20 @@ def _unroll_one(
         require_full=require_full,
         vloops=False,
         rename_groups=rename_groups,
+        # A forced unroll runs whatever the knob says: it leaves the packets
+        # of a guarded branch where they are, as it leaves the V-loops.
+        guarded=None if require_full else guarded,
     )
     if planned is None:
         return None
     planner, plan, factor = planned
+    if not require_full and _leaves_forced_loop(loop, plan, forced):
+        return None
     lists = [new_var(f"{_LIST_PREFIX}{i}") for i in range(planner.next_list)]
     lane_var = loop.target.id  # type: ignore[union-attr]
     list_inits = [statement_from_string(f"{name} = []") for name in lists]
     if factor == extent:
-        load_loop = _emit_load_phase(plan, lists, [(lane_var, extent)], None)
+        load_loop = _emit_load_phase(plan, lists, [(lane_var, extent)], None, new_var)
         _rewrite_compute_phase(plan, lists, [(lane_var, extent)])
         _drop_lane_attr(loop)
         return [*list_inits, load_loop, loop]
@@ -836,7 +1298,7 @@ def _unroll_one(
     outer_var = new_var(f"{lane_var}_blk")
     inner_var = new_var(f"{lane_var}_u")
     plan.extent = factor
-    load_loop = _emit_load_phase(plan, lists, [(inner_var, factor)], inner_var)
+    load_loop = _emit_load_phase(plan, lists, [(inner_var, factor)], inner_var, new_var)
     load_loop.body.insert(
         0, statement_from_string(f"{lane_var} = {outer_var} * {factor} + {inner_var}")
     )
@@ -853,6 +1315,44 @@ def _unroll_one(
     outer.body = [*list_inits, load_loop, loop]
     _drop_lane_attr(loop)
     return [outer]
+
+
+def _is_forced(node: ast.AST, forced: frozenset[str]) -> bool:
+    """Whether ``node`` is a lane loop that a cross-lane fold must unroll: a
+    recorded one (``forced``) of more than one trip.  A loop of one trip
+    stays rolled without the knob too, and the fold leaves it
+    (``fold_lane_reductions.folds_lane_loop``)."""
+    return (
+        _is_lane_loop(node)
+        and _lane_loop_var(node) in forced
+        and _ascending_range_extent(node) != 1
+    )
+
+
+def _leaves_forced_loop(
+    loop: ast.For, plan: _LevelPlan, forced: frozenset[str]
+) -> bool:
+    """Whether the unroll of ``loop`` by ``plan`` would leave rolled a lane
+    loop nested in it that a cross-lane fold must unroll (``forced``): one
+    that is no level of the plan (it stands behind a memory effect of the
+    lane body).  The rewritten nest is not visited again and loses its lane
+    markers, so the fold would find that loop rolled and reject the config;
+    the knob declines the nest instead, and the forced loop is unrolled as
+    without the knob."""
+    if not forced:
+        return False
+    levels: set[int] = set()
+
+    def collect(level: _LevelPlan) -> None:
+        levels.add(id(level.loop))
+        for item in level.items:
+            if isinstance(item, _LevelPlan):
+                collect(item)
+
+    collect(plan)
+    return any(
+        _is_forced(node, forced) and id(node) not in levels for node in ast.walk(loop)
+    )
 
 
 def _drop_lane_attr(loop: ast.For) -> None:
@@ -921,6 +1421,7 @@ def unroll_lane_loads(
     forced_full: Collection[str] = (),
     constexpr_values: Mapping[str, int] | None = None,
     rename_groups: Mapping[str, str] | None = None,
+    guarded_packets: GuardedPackets | None = None,
 ) -> tuple[list[ast.stmt], bool]:
     """Apply the loads-first lane unroll to every lane loop reachable from
     ``body``; returns the new body and whether the knob transformed any loop.
@@ -932,9 +1433,29 @@ def unroll_lane_loads(
     whose per-lane reductions ``cute/fold_lane_reductions.py`` folds across
     trace-time lanes): loads first when that form applies, in place
     otherwise.  Those unrolls do not count as the knob firing.
+
+    ``guarded_packets`` lets the knob move the packets that lead a guarded
+    branch of a lane body, as predicated loads (``GuardedPackets``); without
+    it they stay where they are.  So they do in a lane loop that holds a
+    forced loop, and the knob declines a nest in which its unroll would
+    leave a forced loop rolled (``_leaves_forced_loop``).
     """
     fired = False
     forced = frozenset(forced_full)
+    guarded = None
+    if guarded_packets is not None and unroll > 1:
+        bound = binding_names(ast.Module(body=body, type_ignores=[]))
+        guarded = _Guarded(
+            guarded_packets.tensor_names - bound,
+            frozenset(merged_names(guarded_packets.rename_groups)),
+            _integer_names(body),
+            body,
+        )
+
+    def holds_forced_loop(loop: ast.AST) -> bool:
+        return bool(forced) and any(
+            node is not loop and _is_forced(node, forced) for node in ast.walk(loop)
+        )
 
     def visit(statements: list[ast.stmt], knob: int) -> list[ast.stmt]:
         nonlocal fired
@@ -966,6 +1487,8 @@ def unroll_lane_loads(
                         new_var,
                         constexpr_values=constexpr_values,
                         rename_groups=rename_groups,
+                        guarded=None if holds_forced_loop(stmt) else guarded,
+                        forced=forced,
                     )
                     if replacement is not None:
                         fired = True

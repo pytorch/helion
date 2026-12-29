@@ -1815,11 +1815,24 @@ class ConfigSpec:
         # (``lane_quotients.has_lane_quotient_sites``), so
         # ``cute_lane_quotients`` is tunable.
         self.cute_lane_quotient_sites = False
+        # Set by DeviceIR analysis: an fp64 sum or mean
+        # (``owner_epilogue.has_owner_epilogue_sites``), so
+        # ``cute_owner_epilogue`` is tunable.
+        self.cute_owner_epilogue_sites = False
+        # Set by DeviceIR analysis: a load of a bf16 or 32-bit tensor through
+        # a computed or gathered coordinate or with an ``extra_mask``
+        # (``unrolled_lane_packets.has_unrolled_lane_packet_sites``), so
+        # ``cute_unrolled_lane_packets`` is tunable.
+        self.cute_unrolled_lane_packet_sites = False
         # Set by DeviceIR analysis: a load through a computed or gathered
         # coordinate or with an ``extra_mask``
         # (``guarded_lanes.has_guarded_lane_sites``), so
         # ``cute_guarded_lanes`` is tunable at every extent.
         self.cute_guarded_lane_sites = False
+        # Set by DeviceIR analysis: a store through a computed or gathered
+        # coordinate (``guarded_lanes.has_gathered_store_sites``), which
+        # with a reduction beside it opens ``cute_lane_unroll``.
+        self.cute_gathered_store_sites = False
         # Set by DeviceIR analysis: a load along a reduced or copied row through an
         # index tensor or, in a row that ``reduction_loops`` can roll, under a mask
         # (``reduction_coordinates.loads_rows_by_index``), so

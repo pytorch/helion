@@ -372,10 +372,17 @@ def test_strided_seeds_of_integers_get_the_twins_of_floats_of_their_size(
 @pytest.mark.parametrize(
     ("kernel", "shape", "dtype"),
     [
-        # 1536 CTAs of 64 fp32 columns take eleven a SM, past the counts the
-        # search offers; the 768 of 128 columns take six, at 256 threads
-        # each more than the 1024 threads a bound is seeded for.
+        # 1536 CTAs of 64 fp32 columns take eleven a SM, past the counts a
+        # bound is seeded at (``MAX_BOUND``; the search offers one more,
+        # 32); the 768 of 128 columns take six, at 256 threads each more
+        # than the 1024 threads a bound is seeded for.
         (_column_partial_sums, (128, 128, 768), torch.float32),
+        # Narrow tiles, whose seeds are one warp a CTA (four tile threads
+        # by eight reduction threads): 14 and 11 CTAs an SM, which the
+        # count for a one-warp CTA (32) would hold within the 1024
+        # threads.  No twin under it was timed, so none is seeded.
+        (_column_partial_sums, (2048, 128, 32), torch.bfloat16),
+        (_column_partial_sums, (1536, 256, 16), torch.float32),
         # A 16-row reduction: its threads walk two rows each.
         (_column_partial_sums, (64, 16, 768), torch.bfloat16),
         # Rows of 770 bf16 columns are 4-byte aligned: packets of two
@@ -395,6 +402,8 @@ def test_strided_seeds_of_integers_get_the_twins_of_floats_of_their_size(
     ],
     ids=[
         "waves",
+        "one_warp_bf16",
+        "one_warp_fp32",
         "short_rows",
         "narrow_packets",
         "column_operand",
@@ -686,6 +695,41 @@ def test_the_bound_renders_and_keeps_the_loads_ahead(tmp_path: Path) -> None:
     skip_unless_nvdisasm_runs()
     assert without.sass is not None and under.sass is not None
     assert _loads_in_flight(without.sass) < _loads_in_flight(under.sass) == 8
+
+
+# Two offline compiles: about four seconds each.
+def test_a_one_warp_cta_has_a_count_that_caps_its_registers(tmp_path: Path) -> None:
+    """A CTA of one warp reaches no register cap by the counts up to 10 (they
+    leave it more than 200 registers a thread).  32, the most CTAs an SM
+    holds, is a choice of the knob: under it the assembler keeps the kernel
+    at the 64 registers that 32 one-warp CTAs fit with, where under 10 it
+    takes more for the sixteen rows a thread loads per trip.  The count
+    changes the launch alone."""
+    shape = (8, 680, 48)
+    args = (torch.empty(shape, dtype=torch.bfloat16),)
+    layout = {
+        "block_sizes": [1, 8],
+        "num_threads": [0, 8, 4],
+        "reduction_loops": [256],
+        "cute_lane_unroll": 16,
+    }
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound = _bound(_column_partial_sums, shape)
+        spec = bound.config_spec
+        assert spec._flat_fields()[KEY].choices == (0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 32)
+        granted, capped = (
+            bound.to_code(
+                spec.normalized_config(helion.Config(**layout, **{KEY: count}))
+            )
+            for count in (10, 32)
+        )
+    declared = "_helion__column_partial_sums._helion_cute_min_blocks_per_mp = "
+    assert granted.count(declared + "10\n") == capped.count(declared + "32\n") == 1
+    assert granted.replace(declared + "10\n", declared + "32\n") == capped
+    under_10 = compile_offline(bound, args, granted, tmp_path / "granted")
+    under_32 = compile_offline(bound, args, capped, tmp_path / "capped")
+    assert under_10.threads == under_32.threads == 32
+    assert under_32.launch_registers <= 65536 // (32 * 32) < under_10.launch_registers
 
 
 @helion.kernel(

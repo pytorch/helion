@@ -103,7 +103,8 @@ class CuteStridedLaunchBoundHeuristic(AutotunerHeuristic):
     - one grid loop.  Two loops on the same registered block sizes are one
       tile-loop path, and their launch is the sum of their grids, which the
       count below would take for one of them.
-    - a grid that one wave holds at a count the search offers, at
+    - a grid that one wave holds at a count the search offers, up to
+      ``MAX_BOUND`` (the counts the twins were measured at), at
       ``BOUND_THREADS`` threads an SM or fewer: a budget of 64 registers,
       twice what these seeds take unbounded.  Past it the bound has little to
       give, and a count under the registers a thread needs is paid in
@@ -193,6 +194,13 @@ class CuteStridedLaunchBoundHeuristic(AutotunerHeuristic):
     KEY = MIN_BLOCKS_KEY
     # Resident threads an SM holds under the bound at most: 64 registers each.
     BOUND_THREADS = 1024
+    # The largest count seeded: the twins were measured at the counts the
+    # search offered then, up to 10.  The count for a one-warp CTA (32,
+    # which the search offers too) would bound a seed of a tile of 32
+    # columns or fewer (four tile threads by eight reduction threads) whose
+    # grid takes 11 to 32 CTAs an SM; no such twin was timed, and a twin is
+    # a lead seed, the compiler's pick.
+    MAX_BOUND = 10
     # Rows of loads a seed issues ahead of its first add, at least, and the
     # bytes of each (the widest packet a tile thread loads).
     UNROLL = 8
@@ -409,7 +417,9 @@ class CuteStridedLaunchBoundHeuristic(AutotunerHeuristic):
         ):
             return []
         choices = sorted(
-            choice for choice in fragment.choices if type(choice) is int and choice > 0
+            choice
+            for choice in fragment.choices
+            if type(choice) is int and 0 < choice <= cls.MAX_BOUND
         )
         match = CuteStridedReductionHeuristic._match(env, device_ir)
         if match is None or not choices:

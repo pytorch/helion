@@ -1620,12 +1620,59 @@ def _wants_lane_unroll(s: _DeviceBodyState) -> bool:
     return s.knob_unroll > 1 or bool(s.folded_lanes)
 
 
+def _named_like_a_packet_load_helper() -> bool:
+    """Whether the kernel's host function has the name of a packet load
+    helper (``cache_policy_loads.PACKET_LOAD_HELPERS``) or of the module a
+    packet reads its vector type from (``ir``).  The generated
+    module defines the host function, by the user's name for it, after its
+    imports, so a call of the helper that a pass writes into such a kernel
+    reaches the kernel's function, and so does ``ir.VectorType``.  (A
+    parameter of that name is no such case: the device function has
+    another name for it.)"""
+    from ..cache_policy_loads import PACKET_LOAD_HELPERS
+
+    name = HostFunction.current().name
+    return name == "ir" or any(name == helper.name for helper in PACKET_LOAD_HELPERS)
+
+
+def _guarded_packets_lead(s: _DeviceBodyState) -> bool:
+    """Whether the lane unroll issues the packets that lead a guarded branch
+    in its load phase, predicated on the branch's guard
+    (``unroll_lane_loads.GuardedPackets``).  Not
+
+    - in code that an unversioned AOT bundle may hold
+      (``_unversioned_aot_holds_the_code``: the binding's own, or a stage of
+      a kernel that such a bundle holds): the predicated load is a helper of
+      ``masked_packet_load``, an import that a standalone export of such a
+      bundle does not take (as for ``cute_masked_packets``,
+      ``_vectorize_affine_tile_lanes``);
+    - for a kernel whose host function has that helper's name
+      (``_named_like_a_packet_load_helper``);
+    - where a tensor the kernel stores through is not proven apart, for
+      every call the code serves, from every other tensor of the device
+      function (``MemoryFacts.proven_apart``): a later lane's packet then
+      loads ahead of an earlier lane's stores, and a call that hands the
+      kernel one memory under two names (an Inductor graph's buffers, a
+      module exported without its storage facts) would read what the
+      rolled lanes had stored over.
+
+    There the guarded packets stay in their branch, and the unroll takes
+    what else it can (a load ahead of the branch, another loop); the
+    knob-off code is generated when nothing takes it."""
+    return (
+        not _unversioned_aot_holds_the_code(s)
+        and not _named_like_a_packet_load_helper()
+        and _lane_memory_facts(s).proven_apart()
+    )
+
+
 def _unroll_lane_loads(s: _DeviceBodyState) -> None:
     # Issue all of a lane loop's loads before its first store (ptxas
     # cannot prove the store doesn't alias the next iteration's load,
     # so unsplit loops keep only ONE load in flight per thread; the
     # triton backend and handwritten CuTe kernels both load the whole
     # tile fragment first).
+    from ..unroll_lane_loads import GuardedPackets
     from ..unroll_lane_loads import LaneUnrollNotApplied
     from ..unroll_lane_loads import unroll_lane_loads
 
@@ -1636,6 +1683,9 @@ def _unroll_lane_loads(s: _DeviceBodyState) -> None:
         forced_full=s.folded_lanes,
         constexpr_values=s.ctx.constexpr_values,
         rename_groups=s.ctx.rename_groups,
+        guarded_packets=GuardedPackets(s.ctx.tensor_arg_names, s.ctx.rename_groups)
+        if s.knob_unroll > 1 and _guarded_packets_lead(s)
+        else None,
     )
     # With sinking the knob belongs to the sunk nest's lane loops
     # (``_normalize_cute_lane_knobs``); a nest that offers none
@@ -1991,6 +2041,44 @@ def _launch_extents(s: _DeviceBodyState | _KernelDefState) -> LaunchExtents:
             if s.ctx.exact_grid and None not in grid
             else None
         ),
+    )
+
+
+def _wants_unrolled_lane_packets(s: _DeviceBodyState) -> bool:
+    # Not in code that an unversioned AOT bundle may hold
+    # (``_unversioned_aot_holds_the_code``: the binding's own, or a stage of
+    # a kernel that such a bundle holds): the packets rest on the tensors'
+    # base residues and may load predicated, a helper of
+    # ``masked_packet_load`` that a standalone export of such a bundle does
+    # not take (as for ``cute_masked_packets``, ``_vectorize_affine_tile_lanes``).
+    # Nor for a kernel whose host function has the name of a packet load
+    # helper, which the packets call (``_named_like_a_packet_load_helper``).
+    if _unversioned_aot_holds_the_code(s) or _named_like_a_packet_load_helper():
+        return False
+    return s.ctx.config.config.get("cute_unrolled_lane_packets") is True
+
+
+def _pack_unrolled_lane_loads(s: _DeviceBodyState) -> None:
+    from ..affine_vector_io import packet_tensor_facts
+    from ..unrolled_lane_packets import PacketTensors
+    from ..unrolled_lane_packets import pack_unrolled_lane_loads
+
+    strides, alignments, dtypes = packet_tensor_facts(s.fn)
+    s.kernel_body = pack_unrolled_lane_loads(
+        s.kernel_body,
+        s.ctx.new_var,
+        PacketTensors(
+            strides, alignments, dtypes, s.fn.cute_state.element_packet_policies
+        ),
+        # Not the host's last literal for a parameter's name, which is not
+        # what the launch passes where the host binds the name again.
+        constexpr_values={
+            name: value
+            for name, value in s.ctx.constexpr_values.items()
+            if name not in s.ctx.signature_names
+        },
+        rename_groups=s.ctx.rename_groups,
+        launch=_launch_extents(s),
     )
 
 
@@ -2495,6 +2583,45 @@ def _pack_half_extremum_folds(s: _KernelDefState) -> None:
     s.definition.body = pack_half_extremum_folds(
         s.definition.body,
         target_device_capability=s.ctx.target_device_capability,
+    )
+
+
+def _hoist_reload_barriers(s: _KernelDefState) -> None:
+    from ..hoist_reload_barriers import hoist_reload_barriers
+    from ..lane_memory_order import pairs_proven_for_the_calls
+
+    # The pass takes a barrier that was placed out of a loop, so the pairs it
+    # goes by are those proven for every call the code serves
+    # (``pairs_proven_for_the_calls``): the bind's own pairs say nothing of
+    # an Inductor graph's buffers or of a module exported without its
+    # storage facts, where a tensor of the caller's may be the reloaded one.
+    renamed = s.ctx.rename_groups
+    tensors = {
+        argument.name: argument.fake_value
+        for argument in s.param_args
+        if isinstance(argument, TensorArg)
+        and not isinstance(argument, TensorDescriptorArg)
+    }
+    disjoint = pairs_proven_for_the_calls(
+        s.ctx.env, tensors, s.ctx.proven_disjoint_tensor_pairs
+    )
+    s.definition.body = hoist_reload_barriers(
+        s.definition.body,
+        tensor_names={renamed.get(name, name) for name in tensors},
+        proven_disjoint_tensor_pairs={
+            frozenset(renamed.get(name, name) for name in pair) for pair in disjoint
+        },
+        renames=renamed,
+    )
+
+
+def _owner_epilogue(s: _KernelDefState) -> None:
+    from ..owner_epilogue import owner_epilogue
+
+    s.definition.body = owner_epilogue(
+        s.definition.body,
+        parameters={argument.arg for argument in s.definition.args.args},
+        thread_block_dims=s.ctx.exact_thread_block_dims,
     )
 
 
@@ -3240,6 +3367,17 @@ DEVICE_BODY_PASSES: tuple[DeviceBodyPass, ...] = (
         requires=(LAUNCH_SHAPE, "state_loads_pipelined", "fp32_loops_packed"),
     ),
     DeviceBodyPass(
+        "pack_unrolled_lane_loads",
+        _wants_unrolled_lane_packets,
+        _pack_unrolled_lane_loads,
+        # Behind every pass that reads or rewrites a load phase of the lane
+        # unroll as the unroll wrote it (the folds, the stashes and splits
+        # of lane loads, the pipelined loads), and ahead of
+        # ``divide_vector_bases`` and the bounds proofs, which then see a
+        # run's first lane where they saw every lane.
+        requires=(LAUNCH_SHAPE, "lane_loads_unrolled", "fp32_loops_packed"),
+    ),
+    DeviceBodyPass(
         "divide_vector_bases",
         _always,
         _divide_vector_bases,
@@ -3684,6 +3822,33 @@ KERNEL_DEF_PASSES: tuple[KernelDefPass, ...] = (
         _check_mixed_tile_order,
         # A check of the finished kernel: after every pass that could add a
         # reader of the block index.
+        requires=(RENAMED,),
+    ),
+    KernelDefPass(
+        "hoist_reload_barriers",
+        _always,
+        _hoist_reload_barriers,
+        # Behind every pass that reads a reload behind its barrier (the
+        # forwarding of a sweep's stores, the guards, the predicated and
+        # hinted loads, the word widening): each has given the load its
+        # form, and only the barrier moves.
+        requires=(RENAMED,),
+    ),
+    KernelDefPass(
+        "owner_epilogue",
+        _config_flag("cute_owner_epilogue"),
+        _owner_epilogue,
+        # After every pass that reads or rewrites the statements
+        # behind a fold where the lowering left them, in the kernel's own
+        # statement list (the fixed-point sums, the quotient pairs, the lane
+        # math), and after the barriers have left the loops behind them, so
+        # that a section holds the barrier it replaces.  The statements keep
+        # their form: the pass puts them under the fold's owner test, hands
+        # over what later statements read of them and marks the folds whose
+        # results only the owners read.  Ahead of ``share_sincos``: a sine
+        # and a cosine of one value go under the owner test as two calls
+        # and are shared there, where this pass would decline the tuple
+        # assignment that ``share_sincos`` writes.
         requires=(RENAMED,),
     ),
     KernelDefPass(

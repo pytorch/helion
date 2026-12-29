@@ -95,6 +95,7 @@ from typing import NamedTuple
 import torch
 
 from ...language.memory_ops import load
+from ...language.memory_ops import store as memory_store
 from ..ast_extension import expr_from_string
 from ._ast_pass_utils import _is_proven_relocatable_assignment
 from ._ast_pass_utils import _is_proven_relocatable_call
@@ -113,6 +114,17 @@ if TYPE_CHECKING:
     from ..device_ir import DeviceIR
 
 
+def _has_tensor_coordinate(node: torch.fx.Node) -> bool:
+    """Whether the load or store ``node`` indexes its tensor by a coordinate
+    that is a tensor: computed from tile indices or gathered from a tensor."""
+    index = node.args[1] if len(node.args) > 1 else None
+    return isinstance(index, (list, tuple)) and any(
+        isinstance(entry, torch.fx.Node)
+        and isinstance(entry.meta.get("val"), torch.Tensor)
+        for entry in index
+    )
+
+
 def has_guarded_lane_sites(device_ir: DeviceIR) -> bool:
     """Whether the kernel has a load whose mask is more than its tiles' own:
     a coordinate computed from tile indices or gathered from a tensor, or an
@@ -123,14 +135,22 @@ def has_guarded_lane_sites(device_ir: DeviceIR) -> bool:
         for node in info.graph.find_nodes(op="call_function", target=load):
             if len(node.args) > 2 and node.args[2] is not None:
                 return True
-            index = node.args[1] if len(node.args) > 1 else None
-            if isinstance(index, (list, tuple)) and any(
-                isinstance(entry, torch.fx.Node)
-                and isinstance(entry.meta.get("val"), torch.Tensor)
-                for entry in index
-            ):
+            if _has_tensor_coordinate(node):
                 return True
     return False
+
+
+def has_gathered_store_sites(device_ir: DeviceIR) -> bool:
+    """Whether the kernel stores through a coordinate computed from tile
+    indices or gathered from a tensor (``out[index] = ...`` with ``index``
+    a tensor): the store of a sweep that walks its tile by a gathered
+    coordinate, whose lanes may take packets under a guard.  Structure
+    only."""
+    return any(
+        _has_tensor_coordinate(node)
+        for info in device_ir.graphs
+        for node in info.graph.find_nodes(op="call_function", target=memory_store)
+    )
 
 
 def _conjunction(terms: list[ast.expr]) -> ast.expr:

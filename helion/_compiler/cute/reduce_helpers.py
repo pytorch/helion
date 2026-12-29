@@ -366,7 +366,8 @@ def _cute_grouped_reduce_shared_two_stage_body(
 
 # Serial cross-warp combine for whole-CTA groups with few warps: warp
 # reduce, lane 0 of each warp writes its partial to SMEM, one sync, then
-# EVERY thread folds the ``warps`` partials itself: a float sum in the
+# EVERY thread folds the ``warps`` partials itself (under ``owner_fold``,
+# every thread of the owner's warp): a float sum in the
 # two-stage form's tree order, any other combine in warp order
 # (``_cute_fold_warp_partials``).  Compared with the
 # two-stage form this drops the second warp shuffle reduce and its guards
@@ -386,6 +387,7 @@ def _cute_grouped_reduce_shared_serial_body(
     identity: cute.Numeric,
     lane_var: cutlass.Int32,
     group_span: int,
+    owner_fold: cutlass.Constexpr[bool],
 ) -> cute.Numeric:
     dtype = type(identity)
     warps = group_span // 32
@@ -399,9 +401,20 @@ def _cute_grouped_reduce_shared_serial_body(
     if lane_in_warp == 0:
         smem[warp] = warp_partial
     cute.arch.sync_threads()
-    result = _cute_fold_warp_partials(
-        smem, 0, combine, identity, stride=1, count=warps, serial=True
-    )
+    if cutlass.const_expr(owner_fold):
+        # The result is read on lane 0 alone (``owner_epilogue``): its warp
+        # folds, the same fold of the same partials, and the other warps
+        # keep the identity (a fold in fp64 would occupy the SM's fp64 unit
+        # once for each of them).
+        result = identity
+        if warp == 0:
+            result = _cute_fold_warp_partials(
+                smem, 0, combine, identity, stride=1, count=warps, serial=True
+            )
+    else:
+        result = _cute_fold_warp_partials(
+            smem, 0, combine, identity, stride=1, count=warps, serial=True
+        )
     cute.arch.sync_threads()
     return result
 
@@ -414,6 +427,7 @@ def _cute_grouped_reduce_shared_serial(
     *,
     group_span: int,
     fp32_redux: bool = False,
+    owner_fold: bool = False,
 ) -> cute.Numeric:
     warp_op, combine = _resolve_ops(reduction_type, fp32_redux=fp32_redux)
     return _cute_grouped_reduce_shared_serial_body(
@@ -423,6 +437,7 @@ def _cute_grouped_reduce_shared_serial(
         identity,
         lane_var,
         group_span,
+        owner_fold,
     )
 
 
@@ -1017,11 +1032,15 @@ def _cute_grouped_reduce_shared_two_stage(
     group_span: int,
     group_count: int,
     fp32_redux: bool = False,
+    owner_fold: bool = False,
 ) -> cute.Numeric:
     # Despite the name (kept for call-site stability) this dispatcher owns
     # ALL shared-memory cross-warp combines: small whole-CTA groups route
     # to the cheaper serial form, interleaved groups to the two-barrier
     # interleaved form, everything else to the two-stage form.
+    # ``owner_fold``: only the lanes below ``pre`` read the result
+    # (``owner_epilogue``).  The serial form then folds on their warp alone;
+    # the other forms fold on those lanes as it is.
     if use_serial_block_reduce(pre, group_span, group_count):
         return _cute_grouped_reduce_shared_serial(
             input_value,
@@ -1030,6 +1049,7 @@ def _cute_grouped_reduce_shared_two_stage(
             lane_var,
             group_span=group_span,
             fp32_redux=fp32_redux,
+            owner_fold=owner_fold,
         )
     if use_interleaved_shared_reduce(pre, group_span):
         return _cute_grouped_reduce_shared_interleaved(

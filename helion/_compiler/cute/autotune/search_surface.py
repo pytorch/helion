@@ -2287,11 +2287,22 @@ def guarded_lanes_offered(config_spec: ConfigSpec) -> bool:
     return config_spec.cute_guarded_lane_sites and not config_spec.matmul_facts
 
 
+def unrolled_lane_packets_offered(config_spec: ConfigSpec) -> bool:
+    """Whether ``cute_unrolled_lane_packets`` is offered: a kernel that
+    loads a bf16 or 32-bit tensor through a computed or gathered coordinate
+    or under an ``extra_mask``
+    (``unrolled_lane_packets.has_unrolled_lane_packet_sites``) and holds no
+    matmul, whose lowerings take the kernel's loads themselves (as for
+    ``guarded_lanes_offered``).  Structure only."""
+    return config_spec.cute_unrolled_lane_packet_sites and not config_spec.matmul_facts
+
+
 def pointwise_guarded_lane_sites(config_spec: ConfigSpec) -> bool:
     """A pointwise kernel (no reduction, matmul or atomic) with a load whose
     mask is more than its tiles' own or whose coordinate is computed or
-    gathered (``guarded_lanes.has_guarded_lane_sites``): the kernels whose
-    search opens ``cute_lane_unroll``.  The site is a structural proxy for
+    gathered (``guarded_lanes.has_guarded_lane_sites``): kernels whose
+    search opens ``cute_lane_unroll`` on such a site (the others are those
+    of ``reducing_gathered_store_sites``).  The site is a structural proxy for
     lanes of element loads, not their only cause: such a load is an element
     load wherever its mask or coordinate varies along the lane, and, like
     any load, wherever its rows take no packets (an unaligned row length).
@@ -2301,10 +2312,36 @@ def pointwise_guarded_lane_sites(config_spec: ConfigSpec) -> bool:
     would add the field to the search of every pointwise kernel.  Narrower
     than ``guarded_lanes_offered``, the offer of the ``cute_guarded_lanes``
     knob, which also takes a kernel that reduces or accumulates beside such
-    loads: the unroll was measured on pointwise kernels, and the lane loops
-    of a reduction have openers of their own (a strided reduction, a lone
-    or a carried row).  Structure only."""
+    loads: there the unroll was measured where the kernel also stores
+    through such a coordinate (``reducing_gathered_store_sites``), and the
+    lane loops of a reduction have openers of their own besides (a strided
+    reduction, a lone or a carried row).  Structure only."""
     return config_spec.cute_guarded_lane_sites and bool(config_spec.pointwise_facts)
+
+
+def reducing_gathered_store_sites(config_spec: ConfigSpec) -> bool:
+    """A kernel that is not pointwise (it reduces, accumulates, scans or
+    updates atomically) and stores through a computed or gathered
+    coordinate (``guarded_lanes.has_gathered_store_sites``) beside a load
+    with a guarded-lane site (``guarded_lanes_offered``: the store alone
+    opens nothing): with the pointwise kernels of
+    ``pointwise_guarded_lane_sites``, the kernels whose search opens
+    ``cute_lane_unroll`` on such a site.  A BatchNorm that takes a channel's
+    statistics and normalizes it in one kernel walks the channel's flat NCHW
+    elements twice (``x_flat[n * C * HW + c * HW + hw]``): the sweep that
+    stores takes a thread's lanes as packets under their bound, one lane a
+    trip, each behind the store of the lane before it, where the unroll
+    issues the packets of all of them first (63.5 to 58.3 us on a GB300 for
+    [128, 1024, 14, 14] bf16 with two packets a thread).  A reduction that
+    only loads through such a site (a row sum over a padded load) has no
+    sweep of that kind, and keeps the knob closed unless an opener of its
+    own applies (a strided reduction, a lone or a carried row).  Structure
+    only."""
+    return (
+        config_spec.cute_gathered_store_sites
+        and guarded_lanes_offered(config_spec)
+        and not config_spec.pointwise_facts
+    )
 
 
 def fmnmx_extrema_offered(config_spec: ConfigSpec) -> bool:
@@ -6354,6 +6391,25 @@ def normalize_knobs(
     )
     _normalize_gated_boolean(
         config,
+        "cute_owner_epilogue",
+        enabled=config_spec.cute_owner_epilogue_sites,
+        requirement="an fp64 sum or mean",
+        fix_invalid=fix_invalid,
+        fill=False,
+    )
+    _normalize_gated_boolean(
+        config,
+        "cute_unrolled_lane_packets",
+        enabled=unrolled_lane_packets_offered(config_spec),
+        requirement=(
+            "a load of a bf16 or 32-bit tensor through a computed or gathered "
+            "coordinate or with an extra_mask, in a kernel without a matmul"
+        ),
+        fix_invalid=fix_invalid,
+        fill=False,
+    )
+    _normalize_gated_boolean(
+        config,
         "cute_share_invariant_operands",
         enabled=config_spec.cute_share_invariant_operand_sites,
         requirement=(
@@ -8999,6 +9055,19 @@ def cute_flat_fields(
             # division, in the two halves of the group's lanes; the same
             # bits, one division's fp64 instructions less a warp.
             fields["cute_lane_quotients"] = BooleanFragment()
+        if config_spec.cute_owner_epilogue_sites:
+            # The statements behind a cross-warp fold on the fold's owner
+            # lanes; the same stores, and the warps without an owner lane
+            # skip the epilogue (its fp64 instructions among it).
+            fields["cute_owner_epilogue"] = BooleanFragment()
+        if unrolled_lane_packets_offered(config_spec):
+            # The lanes that ``cute_lane_unroll`` issues first as packets,
+            # where a thread's lanes are neighbours in memory (a gathered
+            # flat tile over an NCHW channel, a masked load along a
+            # contiguous dim); the same values, one load a run.  It acts on
+            # the unroll's load phase alone: its coverage group keeps it off
+            # in the random configs, on in witnesses that unroll.
+            fields["cute_unrolled_lane_packets"] = BooleanFragment()
         if config_spec.cute_pipeline_row_packet_sites:
             # A looped sweep's other row packets issued a trip ahead beside
             # its first (``pipeline_inner_loads._other_packets``); bitwise
@@ -9342,6 +9411,13 @@ def cute_flat_fields(
             # predicate says why their search stays closed.)  And so does a
             # row scanned in packets: the knob is the packets of a round
             # (``cute/packet_scans.py``), at the extents without a packet too.
+            # And so does a
+            # kernel that reduces beside a store through such a coordinate
+            # (``reducing_gathered_store_sites``): the sweep that stores
+            # along the tile it gathers takes the lanes of a thread as
+            # packets under a guard, one after the other, and the unroll
+            # issues those packets first too (``unroll_lane_loads``: the
+            # packets that lead a guarded branch).
             fields["cute_lane_unroll"] = EnumFragment(
                 _CUTE_LANE_UNROLL_CHOICES,
                 search_choices=_CUTE_LANE_UNROLL_CHOICES
@@ -9351,6 +9427,7 @@ def cute_flat_fields(
                 or carry_row
                 or pointwise_guarded_lane_sites(config_spec)
                 or config_spec.cute_packet_scan_block_ids
+                or reducing_gathered_store_sites(config_spec)
                 else (1,),
             )
         # A launch attribute plus one wait, live on every kernel of
@@ -9447,13 +9524,28 @@ def cute_flat_fields(
         # resident CTAs, than at 0; many assemble to the same code
         # (``CuteLaneCarryOneWaveHeuristic`` and
         # ``CuteStridedLaunchBoundHeuristic`` have the measurements).
+        # 32 is the count for a CTA of one warp, which the counts up to
+        # 10 leave more than 200 registers: an SM holds 32 CTAs at most
+        # (``MAX_RESIDENT_CTAS_PER_SM``), and 32 one-warp CTAs fit when a
+        # thread has 64 registers.  The row partials of a split BatchNorm
+        # over [401408, 144] bf16 (better-benchmark's
+        # var_mean_mean_e790938418f4: 8 channels by 4 row threads a CTA,
+        # 16 loads a trip ahead of their sums), which ptxas leaves at 77
+        # registers and 26 CTAs an SM, read 53.4 to 55.3 us under the
+        # counts from 0 to 28 and 51.9 to 52.3 under 32 on a GB300 (L2
+        # flushed before every call), the same results.  Five more
+        # one-warp statistics kernels of that suite read from 0.5 us less
+        # to 1.0 us more under it (of 28 and of 43 us): a choice, not a
+        # default.  It caps a two-warp CTA at 32 registers, which spills
+        # (two kernels: 7 us to 23, 28 to 55), and ptxas ignores it for
+        # larger ones.
         if (
             config_spec.supports_config_key("cute_min_blocks_per_mp")
             and len(config_spec.cute_lane_layouts) > 0
             and not config_spec.matmul_facts
         ):
             fields["cute_min_blocks_per_mp"] = EnumFragment(
-                choices=(0, 1, 2, 3, 4, 5, 6, 7, 8, 10)
+                choices=(0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 32)
             )
         # Several one-element grid tiles per CTA (thread sub-groups):
         # tiny-tile kernels are CTA-dispatch bound.

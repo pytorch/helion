@@ -766,6 +766,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     from .compensated_sums import has_compensated_sum_sites
     from .early_sweep_loads import has_late_read_operands
     from .fixed_point_sums import has_fixed_point_sum_sites
+    from .guarded_lanes import has_gathered_store_sites
     from .guarded_lanes import has_guarded_lane_sites
     from .half_extremum_folds import has_half_extremum_reduction
     from .handler_ops import has_fp32_extrema
@@ -773,6 +774,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     from .idle_blocks import has_idle_blocks
     from .lane_quotients import has_lane_quotient_sites
     from .materialized_fission_codegen import is_single_consumer_row_stats_fission
+    from .owner_epilogue import has_owner_epilogue_sites
     from .pair_lane_math import has_fp32_arithmetic
     from .pair_lane_math import has_pairable_calls
     from .pipeline_inner_loads import has_row_packet_pairs
@@ -782,6 +784,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     from .share_row_invariant_operands import has_row_invariant_operands
     from .signed_bitfield import has_signed_byte_field
     from .tile_packing import tile_pack_counts
+    from .unrolled_lane_packets import has_unrolled_lane_packet_sites
     from .unswitch_selects import has_invariant_select_sites
 
     config_spec.tcgen05.multi_root_kernel = len(
@@ -815,6 +818,10 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     # guard is tunable at every extent (on kernels without a matmul,
     # ``guarded_lanes_offered``).
     config_spec.cute_guarded_lane_sites = has_guarded_lane_sites(device_ir)
+    # A store through such a coordinate: beside a reduction, the sweep that
+    # stores takes its lanes as packets under a guard, which the lane unroll
+    # issues first (``reducing_gathered_store_sites``).
+    config_spec.cute_gathered_store_sites = has_gathered_store_sites(device_ir)
     # A load along a row through an index tensor, or along one that can roll under
     # a mask: whether it takes packets where they are proven is tunable.
     config_spec.cute_indexed_row_sites = loads_rows_by_index(device_ir)
@@ -888,6 +895,17 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     # Two fp64 divisions: taking a pair of them behind a reduction's fold by
     # one division is tunable.
     config_spec.cute_lane_quotient_sites = has_lane_quotient_sites(device_ir)
+
+    # An fp64 sum or mean: running what follows a cross-warp fold on the
+    # fold's owner lanes is tunable.
+    config_spec.cute_owner_epilogue_sites = has_owner_epilogue_sites(device_ir)
+
+    # A load of a bf16 or 32-bit tensor through a computed or gathered
+    # coordinate or under an extra mask: packets for the lanes that the lane
+    # unroll issues first are tunable.
+    config_spec.cute_unrolled_lane_packet_sites = has_unrolled_lane_packet_sites(
+        device_ir
+    )
 
     # A reduction over a strided full slice beside a contiguous grid tile:
     # sinking its V-loop and unrolling its lanes are tunable at every extent,

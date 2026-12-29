@@ -2934,14 +2934,19 @@ def test_strided_reduction_heuristic_seeds_narrow_tiles_for_a_small_grid(
 ) -> None:
     """128 images of 144 channels: the 128-column seeds launch 256 CTAs that
     each walk 3136 rows, so a 16-column seed (1152 CTAs) with 64 reduction
-    threads joins them."""
+    threads joins them.  That grid has nearly twice the 4 CTAs per SM the
+    narrow tile was sized for, so a twin with half the reduction threads
+    (the target's threads over the grid's CTAs) follows the narrow seed."""
     x = torch.empty(128, 3136, 144, dtype=torch.bfloat16)
     shift = torch.empty(144, dtype=torch.float32)
     bound = cpu_bind(_relu_and_spatial_mean, (x, shift))
     spec = bound.config_spec
-    seeds = _sunk_seeds(spec, "block_sizes", "reduction_threads", "reduction_loops")
-    assert ([1, 16], 64, [512]) in seeds, seeds
-    assert ([1, 128], 8, [128]) in seeds, seeds
+    seeds = _sunk_seeds(
+        spec, "block_sizes", "reduction_threads", "reduction_loops", "cute_lane_unroll"
+    )
+    assert ([1, 128], 8, [128], 8) in seeds, seeds
+    narrow = seeds.index(([1, 16], 64, [512], 8))
+    assert seeds[narrow + 1] == ([1, 16], 32, [256], 8), seeds
 
 
 @pytest.mark.parametrize(
@@ -3423,11 +3428,13 @@ def test_strided_reduction_heuristic_seeds_every_kernel_of_a_batchnorm_chain(
     found from these seeds ran the chain in 25.3 us, against 32.3 us for
     those found without them (B200).  The two kernels over bf16 rows (1408
     channels, on line boundaries) each add one line-per-warp twin, and the
-    49-row spatial mean a second one with a single reduction thread."""
+    49-row spatial mean a second one with a single reduction thread.  The
+    partials' narrow tile (64 columns: 1078 CTAs for the 592 it was sized
+    for) also adds its twin with half the reduction threads."""
     partials = torch.empty(49, 1408, dtype=torch.float32)
     channels = torch.empty(1408, dtype=torch.float32)
     for kernel, args, count in (
-        (_bn_welford_partials, (torch.empty(49, 128, 1408, dtype=torch.bfloat16),), 5),
+        (_bn_welford_partials, (torch.empty(49, 128, 1408, dtype=torch.bfloat16),), 6),
         (_bn_welford_combine, (partials, partials, partials), 4),
         (
             _bn_relu_spatial_mean,

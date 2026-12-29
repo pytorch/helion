@@ -577,6 +577,7 @@ class _Rewriter:
         named_masks: bool = False,
         chunks: bool = False,
         strides: Mapping[tuple[str, int], int] | None = None,
+        inspect: Callable[[ast.For, _Facts], None] | None = None,
     ) -> None:
         self.facts = facts
         # ``cute_merged_flat_packets`` (``uniform_load_predicates`` for the
@@ -584,6 +585,9 @@ class _Rewriter:
         # dim.  Set, a vector loop's pointers and masks take the remainders
         # of its lane offsets where its coordinates join (``flat_coordinates``).
         self.strides = strides
+        # ``lane_run_facts``: called behind each vector loop's body with the
+        # facts that hold there (the loop, its statements rewritten).
+        self.inspect = inspect
         # ``divide_vector_bases``: whether a vector loop's lane offsets may
         # be chunked (``_LaneOffset``).
         self.chunks = chunks
@@ -776,6 +780,8 @@ class _Rewriter:
                 self.rewritten_loops.add(id(loop))
             if flat is not None and flat.rewrites:
                 self.joined_loops.add(id(loop))
+            if self.inspect is not None:
+                self.inspect(loop, self.facts)
         else:
             self.body(loop.body)
 
@@ -1280,6 +1286,59 @@ def divide_vector_bases(
         facts = _starting_facts(constexpr_values, rename_groups, compare_bases, launch)
         _Rewriter(facts, chunks=True).body(body)
     return body
+
+
+def lane_run_facts(
+    body: list[ast.stmt],
+    *,
+    constexpr_values: Mapping[str, int],
+    rename_groups: Mapping[str, str] | None = None,
+    launch: LaunchExtents | None = None,
+    inspect: Callable[
+        [
+            ast.For,
+            ast.For,
+            Callable[[ast.expr], int],
+            Callable[[ast.expr], bool],
+            frozenset[str],
+        ],
+        None,
+    ],
+) -> None:
+    """Hand ``inspect`` each vector loop of ``body`` with its proved form.
+
+    The proof of ``divide_vector_bases`` runs over a copy of ``body`` with
+    every comparison of a lane offset compared at its base (``compare_bases``,
+    whatever ``cute_uniform_lane_compares`` says: the copy is read, not
+    emitted).  Behind the body of each vector loop of the copy, ``inspect``
+    gets the loop of ``body`` it is the copy of, the copy with its statements
+    rewritten (each an integer identity, so every name holds the value it
+    holds in ``body``), ``factor_of``: a positive integer dividing every
+    value an integer expression takes there (1 when nothing is known),
+    ``is_integer``: whether an expression is integer arithmetic of the names
+    known to hold integers there (``factor_of`` is 1 for any other, of
+    which a factor says nothing: an integer conversion of a float product
+    is no multiple of the product's constant), and those names.  All three
+    are of the facts at the end of the loop's body, read before ``inspect``
+    returns; the facts move on with the walk.
+
+    ``body`` is left as it was, and no loop is handed over when the proof
+    cannot model it (``_supported_body``).
+    """
+    if not _supported_body(body):
+        return
+    copies = [deep_clone(statement) for statement in body]
+    originals = {id(copy): loop for loop, copy in _paired_loops(body, copies)}
+
+    def visit(copy: ast.For, facts: _Facts) -> None:
+        loop = originals.get(id(copy))
+        if loop is not None:
+            inspect(
+                loop, copy, facts.factor_of, facts.is_integer, frozenset(facts.integer)
+            )
+
+    facts = _starting_facts(constexpr_values, rename_groups, True, launch)
+    _Rewriter(facts, chunks=True, inspect=visit).body(copies)
 
 
 def _starting_facts(
