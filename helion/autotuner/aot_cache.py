@@ -56,6 +56,7 @@ from ..runtime.kernel import _FloatValueKey
 from ..runtime.kernel import _FragmentSetValueKey
 from ..runtime.kernel import _FragmentValueKey
 from ..runtime.kernel import _resolve_index_widths
+from ..runtime.kernel import _TensorKeyReads
 from ..runtime.kernel import _without_default_dtype
 from ..runtime.structural_policy import StructuralConfig
 from ..runtime.structural_policy import StructuralPolicyError
@@ -2035,13 +2036,15 @@ class AOTAutotuneCache(AutotuneCacheBase):
         # dtype is no metadata of the inputs, and the key of a binding from another
         # mode holds it (``Kernel._default_dtype_key``).
         saved = self.kernel._base_spec_key
+        reads = _TensorKeyReads()
         present = self.kernel.kernel._base_specialization_key(
-            normalized_args, custom_key=saved[-1]
+            normalized_args, custom_key=saved[-1], _reads=reads
         )
         if _without_default_dtype(present) != _without_default_dtype(saved):
             raise exc.InvalidAPIUsage(
                 "Standalone inputs no longer match the static bound input metadata"
             )
+        reads.require_stable_layouts(normalized_args)
         export_options: dict[str, Any] = {}
         tensor_descriptor_guards = False
         if policy is not None:
@@ -2063,6 +2066,7 @@ class AOTAutotuneCache(AutotuneCacheBase):
             call_key = _standalone_call_key(
                 normalized_args, tensor_descriptor_guards=tensor_descriptor_guards
             )
+        reads.require_stable_layouts(normalized_args)
         variant = _StaticVariant(config_fingerprint, code, tensor_descriptor_guards)
 
         # The compile workflow runs in one process. Serialize concurrent calls
@@ -2170,12 +2174,8 @@ class AOTAutotuneCache(AutotuneCacheBase):
 
     def _get_cache_key(self) -> BoundKernelInMemoryCacheKey:
         """Return a cache key for compatibility."""
-        return self.kernel.kernel._create_bound_kernel_cache_key(
-            self.kernel,
-            tuple(self.args),
-            self.kernel.kernel._base_specialization_key(self.args),
-            persistent=True,
-        )
+        with self.kernel._persistent_cache_key(self.args) as key:
+            return key
 
     def _list_cache_entries(self) -> Sequence[tuple[str, LooseAutotuneCacheKey]]:
         """List cache entries for compatibility.

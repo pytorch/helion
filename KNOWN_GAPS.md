@@ -9588,31 +9588,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   `test_the_proofs_mode_question_asks_builtin_objects_alone` (the
   predicate's answers; it binds no kernel).
 
-## bind-kept-under-a-shorter-key-that-disagrees-with-its-own
-
-- Area: lookup of a call that leaves a fixed-key default out
-  (`Kernel._bind`, `_specialization_aliases`), every backend.
-- What is wrong: such a call is keyed before and after the default is
-  applied, and the bind is kept under both keys without comparing them.
-  Reading a key runs caller code (`_dynamo_static_indices`, a subclass
-  `__torch_function__`, a `key=` function). If that code moves one of
-  two overlapping views onto its own storage between readings, a later
-  call with overlapping views gets a bind traced for disjoint tensors.
-  Measured on CPU under Triton is which bind the later call gets. With
-  `flag: hl.constexpr = False` left out and dynamic shapes, a 16-element
-  tensor resized to 32 by the second reading leaves the 32-element bind
-  under the 16 key, on Triton and CuTe CPU. A device change between
-  readings does the same with modelled devices. No kernel was run to a
-  wrong result.
-- Since: on `main` when the entry was added.
-- Why deferred: agreement of the two keys covers passed arguments,
-  overlaps, device, distribution and cache-key extras, and `_bind` does
-  not hand the selecting key to the shorter signature. The fix reworks
-  `_bind` on every backend.
-- Pinned by: `test/test_specialize_runtime_metadata.py`,
-  `test_a_bind_is_kept_under_a_shorter_key_that_its_own_key_disagrees_with`
-  (the views; the two other forms have no test).
-
 ## exact-metadata-does-not-ask-a-captured-tensor-through-caller-code
 
 - Area: the key of a bind that registers the `input_tensor_metadata`
@@ -9631,11 +9606,11 @@ inputs with two seeds, six element layouts and three loop layouts.
   Measured on CPU under Triton and CuTe are the bind chosen and the
   trace's stride. No kernel was run to a wrong result.
 - Since: on `main` when the entry was added.
-- Why deferred: asking would run more caller code in every key reading,
-  which waits for the `Kernel._bind` rework of
-  bind-kept-under-a-shorter-key-that-disagrees-with-its-own. Refusing
-  the fact for such binds changes code and seeds of working CuTe
-  kernels and needs that backend's lanes and timings.
+- Why deferred: reading captured strides through Python can mutate an
+  argument whose metadata the key already holds, even on calls that
+  pass every argument. Refusing the fact for such binds changes code
+  and seeds of working CuTe kernels and needs that backend's lanes and
+  timings.
 - Pinned by: `test/test_binding_guard_schema.py`,
   `test_exact_input_metadata_leaves_out_a_captured_tensor_of_a_subclass`
   (the subclass) and
