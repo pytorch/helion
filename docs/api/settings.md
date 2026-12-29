@@ -690,6 +690,12 @@ See :class:`helion.autotuner.LocalAutotuneCache` for details on cache keys and b
    ``(fns: list[Callable[[], object]], *, repeat: int, desc: str | None = None) -> list[float]``.
    If ``None`` (default), uses the built-in benchmark function.
    Pass a replacement callable via ``@helion.kernel(..., autotune_benchmark_fn=...)`` at definition time.
+   The winners of searches with such a function, or with an ``autotune_config_filter``, get
+   autotune cache keys of their own. The key does not say which function it is. After a
+   change of one, tune the kernel again with ``kernel.autotune(args)``, and collect AOT
+   shapes again into an empty data directory. The key holds the source of the kernel's
+   function, so one function wrapped into two kernels with different filters has one entry
+   for both: give each kernel a function with a name of its own.
 ```
 
 Built-in values for ``HELION_AUTOTUNER`` include ``"LFBOTreeSearch"`` (default; on the CuTe backend at ``quick`` effort the default is ``"HeuristicSearch"`` with the budget of ``full`` effort, see {doc}`autotuner`), ``"LFBOPatternSearch"``, ``"DESurrogateHybrid"``, ``"PatternSearch"``, ``"DifferentialEvolutionSearch"``, ``"FiniteSearch"``, ``"HeuristicSearch"``, and ``"RandomSearch"``.
