@@ -336,7 +336,7 @@ def test_old_seed_prefix_default_and_owned_lists_are_preserved() -> None:
     family = _family(bound)
     # One seed per tail choice and coarse tile (the host's sums, the two
     # helper layouts and the kernel's own sum): the lattice's sixteen rows
-    # and, for 64 rows on a 128-SM device, the occupancy seed's four.
+    # and, for 64 rows on 148 SMs, the occupancy seed's four.
     tails = list(host_sum_choices(spec))
     assert tails == ["off", "mapped", "narrow", "epilogue"]
     assert len(family) % len(tails) == 0

@@ -23,6 +23,7 @@ from helion._compiler.device_function import DeviceFunction
 from helion._compiler.device_function import TensorArg
 from helion._testing import cpu_render_target
 from helion._testing import import_example
+from helion._testing import patch_target_facts
 from helion._testing.binding_state import with_binding_state
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import mock_cuda_unavailable
@@ -69,6 +70,7 @@ def test_original_normalization_seeds_survive_search_and_emit_resident_pipeline(
 ) -> None:
     kernel, args = _kernel_and_arguments(kind, dtype, static_shapes=static_shapes)
     with (
+        patch_target_facts(num_sm=148),
         mock_cuda_unavailable(),
         patch("torch.cuda._lazy_init", side_effect=AssertionError("CPU-only test")),
         patch(
@@ -104,7 +106,7 @@ def test_original_normalization_seeds_survive_search_and_emit_resident_pipeline(
         assert {g for g in geometries if g[0][0] >= 16} == lattice
         # 64 rows leave most SMs idle at 16-32 rows per CTA: the same thread /
         # row-group / schedule choices are repeated at an occupancy-filling
-        # coarse tile (one row per CTA for a 128-SM device).
+        # coarse tile (one row per CTA for 148 SMs).
         occupancy = {g for g in geometries if g[0][0] < 16}
         assert occupancy
         assert {g[1:] for g in occupancy} <= {g[1:] for g in lattice}
@@ -254,6 +256,7 @@ def test_narrow_features_seed_one_8_wide_vector_per_thread(kind: str) -> None:
     # one row that 64 rows get (a larger group would only stage masked rows).
     kernel, args = _kernel_and_arguments(kind, torch.bfloat16, hidden=256)
     with (
+        patch_target_facts(num_sm=148),
         mock_cuda_unavailable(),
         patch(
             "helion._compiler.cute.thread_budget.shared_memory_budget_bytes",

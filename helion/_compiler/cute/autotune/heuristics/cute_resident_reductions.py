@@ -13,7 +13,6 @@ from typing import cast
 import sympy
 import torch
 
-from ....._compat import num_compute_units
 from .....language import _tracing_ops
 from .....language.inline_asm_ops import inline_asm_elementwise
 from .....language.memory_ops import load as language_load
@@ -29,6 +28,7 @@ from ...resident_windows import _SECTOR_BYTES
 from ...thread_budget import MAX_THREADS_PER_BLOCK
 from ..search_surface import host_sum_choices
 from .cute import CuteStridedReductionHeuristic
+from .cute import _device_num_sm
 from .cute import _seq_config_list
 from .cute_nest_storage import block_dims
 from .cute_nest_storage import host_tensor_accesses
@@ -389,7 +389,7 @@ def _widest_threads(features: int, vector: int) -> int | None:
     )
 
 
-def _occupancy_coarse(rows: int, coarse: int) -> int | None:
+def _occupancy_coarse(rows: int, coarse: int, num_sm: int | None) -> int | None:
     """The power-of-two coarse tile that gives about one CTA per SM, when the
     lattice's ``coarse`` would leave SMs idle.
 
@@ -397,14 +397,12 @@ def _occupancy_coarse(rows: int, coarse: int) -> int | None:
     148 SMs, and the search has to halve the coarse tile several times from
     any seed to reach the occupancy-filling geometry (4 rows per CTA won the
     layer_norm / rms_norm backward kernels at that size). ``None`` when the
-    lattice already fills the machine or the row count is unknown.
+    lattice already fills the ``num_sm`` SMs, or when their number or the row
+    count is unknown.
     """
-    if rows <= 0:
+    if rows <= 0 or not num_sm or -(-rows // coarse) >= num_sm:
         return None
-    units = max(1, num_compute_units())
-    if -(-rows // coarse) >= units:
-        return None
-    per_cta = max(1, -(-rows // units))
+    per_cta = max(1, -(-rows // num_sm))
     occupancy = 1 << (per_cta - 1).bit_length()
     return occupancy if occupancy < coarse else None
 
@@ -559,7 +557,7 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
     name = "cute_resident_reduction"
     backend = "cute"
     priority = 32
-    CACHE_SPECIALIZATION_FACTS = frozenset({"input_tensor_metadata"})
+    CACHE_SPECIALIZATION_FACTS = frozenset({"device_num_sm", "input_tensor_metadata"})
 
     @staticmethod
     def _plan(env: CompileEnvironment, device_ir: DeviceIR) -> _ResidentPlan | None:
@@ -670,6 +668,9 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
                 and cls._seeds_resident(env, device_ir)
             ):
                 coarse.drop_occupancy_floor()
+        if env.settings.disable_autotuner_heuristics:
+            # No seed asks for the tile that fills the device.
+            return frozenset({"input_tensor_metadata"})
         return cls.CACHE_SPECIALIZATION_FACTS
 
     @staticmethod
@@ -887,13 +888,14 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
             if isinstance(coarse_size, (int, torch.SymInt))
             else 0
         )
+        num_sm = _device_num_sm(env)
         for entries, fit in (
             (tiled, True),
             (_SEED_LATTICE, False),
             (vector_rows, True),
         ):
             for coarse, threads, vector, rows, schedule in entries:
-                occupancy = _occupancy_coarse(coarse_count, coarse)
+                occupancy = _occupancy_coarse(coarse_count, coarse, num_sm)
                 seed_vector = _seed_vector(plan.features, threads, vector)
                 if occupancy is None or seed_vector is None:
                     continue
@@ -943,7 +945,7 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
                 for coarse, threads, vector, rows, schedule in _any_length_entries(
                     plan.features, itemsize
                 ):
-                    fill = _occupancy_coarse(coarse_count, coarse) or coarse
+                    fill = _occupancy_coarse(coarse_count, coarse, num_sm) or coarse
                     add(fill, threads, vector, rows, schedule, True)
         # The same layouts with the row's second pass reading the row again
         # instead of holding its values in registers
