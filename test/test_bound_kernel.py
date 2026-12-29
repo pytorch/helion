@@ -1017,5 +1017,27 @@ class TestToCodePallas(TestCase):
             _pallas_to_code(pallas_matmul, (x, y), _JAX)
 
 
+@pytest.mark.cpu_only
+@skipIfRefEagerMark("renders an exported module")
+@onlyBackends(["triton"])
+def test_standalone_computed_subscript_keeps_rank_check(
+    cpu_codegen: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def read(x: torch.Tensor, at: int) -> torch.Tensor:
+        coordinates = ((0,), (2,))
+        row = x[coordinates[at]]
+        out = torch.empty_like(row)
+        for t in hl.tile(row.size(0)):
+            out[t] = row[t] + 1
+        return out
+
+    x = torch.arange(32).reshape(4, 8)
+    bound = bind_on_cpu("triton", read, (x, 1))
+    code = bound.to_code(bound.config_spec.default_config(), options=_FREE)
+    assert "import helion" not in code and "from helion" not in code
+    out = run_on_cpu("triton", code, (x, 0), tmp_path, monkeypatch)
+    torch.testing.assert_close(out, x[0] + 1)
+
+
 if __name__ == "__main__":
     unittest.main()

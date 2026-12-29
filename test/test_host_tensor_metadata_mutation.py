@@ -124,6 +124,47 @@ def test_conditional_metadata_refuses_changed_reduction_bucket_before_launch():
         assert not launches
 
 
+def _bound_mutation(x, src, flag: int, form: hl.constexpr):
+    value = torch.zeros_like(x)
+    if form == "set":
+        if flag > 0:
+            getattr(value, "set_")(src)  # noqa: B009
+    elif form == "getattr":
+        if flag > 0:
+            getattr(value, "t_")()  # noqa: B009
+    else:
+        transpose = torch.Tensor.transpose_.__get__(value)
+        if flag > 0:
+            transpose(0, dim1=1)
+    out = value.new_empty((value.size(0),))
+    for row in hl.tile(value.size(0), block_size=1):
+        out[row] = value.size(1)
+    return value, out
+
+
+@pytest.mark.parametrize("form", ["set", "getattr", "descriptor"])
+def test_bound_tensor_method_tracks_receiver_metadata_and_storage(form):
+    x = torch.empty(5, 7)
+    src = torch.empty(9, 3)
+    kernel = helion.kernel(_bound_mutation, static_shapes=True)
+    with cpu_render_target(fake_device_sm_count=148):
+        bound = cpu_bind(kernel, (x, src, 1, form))
+        assert bound.env.host_changed_tensor_storage == (form == "set")
+        grids = []
+        entry = load_host_function(
+            bound,
+            bound.config_spec.default_config(),
+            lambda fn, grid, *args, **kwargs: grids.append(grid),
+        )
+        for flag in (1, 0):
+            value, out = entry(x, src, flag, form)
+            expected = (src if form == "set" else x.t()) if flag else x
+            assert value.shape == expected.shape
+            assert value.stride() == expected.stride()
+            assert out.shape == grids.pop() == (expected.size(0),)
+            _check_metadata(bound, ("value", "out"), {"value": value, "out": out})
+
+
 def _owner_mutation(x, src, choose: int, mutation: hl.constexpr):
     first = torch.zeros(x.shape, dtype=x.dtype, device=x.device)
     second = torch.zeros(x.shape, dtype=x.dtype, device=x.device)
@@ -481,3 +522,32 @@ def test_distinct_mutation_sites_keep_earlier_allocation_metadata():
             assert grid_dim == 0
         assert grid == ((first.size(0) + block_size - 1) // block_size,)
         _check_metadata(bound, ("x", "first"), {"x": x, "first": first})
+
+
+def test_python_tensor_method_replays_the_receivers_layout():
+    @helion.kernel(static_shapes=True)
+    def apply(x, flag: int):
+        if flag > 0:
+            x.t_()
+        unflatten = getattr(x, "unflatten")  # noqa: B009
+        view = unflatten(1, (1, -1))
+        out = x.new_empty((view.size(0),))
+        for t in hl.tile(view.size(0), block_size=1):
+            out[t] = view.size(2)
+        return view, out
+
+    x = torch.empty(4, 8)
+    with cpu_render_target(fake_device_sm_count=148):
+        bound = cpu_bind(apply, (x, 1))
+        launches = []
+        entry = load_host_function(
+            bound,
+            bound.config_spec.default_config(),
+            lambda fn, grid, *a, **kw: launches.append(grid),
+        )
+        for flag in (1, 0):
+            arg = x.clone()
+            view, out = entry(arg, flag)
+            assert view.shape == (arg.size(0), 1, arg.size(1))
+            assert view.untyped_storage() is arg.untyped_storage()
+            assert launches.pop() == out.shape == (arg.size(0),)

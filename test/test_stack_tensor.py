@@ -1687,6 +1687,12 @@ class TestStackTensor(RefEagerTestDisabled, TestCase):
             publish(dev_ptrs, example_tensor, x)
             return x
 
+        def zero_then_publish(dev_ptrs, example_tensor, x):
+            # Functionalization can copy this update back over the first
+            # row, even when an ordered effect keeps the launch alive.
+            example_tensor.zero_()
+            return step(dev_ptrs, example_tensor, x)
+
         tensor_list = [
             torch.full([8], -1.0, device=DEVICE, dtype=torch.float32) for _ in range(3)
         ]
@@ -1701,16 +1707,18 @@ class TestStackTensor(RefEagerTestDisabled, TestCase):
             compiled(tensor_ptrs, tensor_list[0], x)
             torch.testing.assert_close(torch.stack(tensor_list), x)
 
-            torch._dynamo.reset()
-            compiled = torch.compile(step, backend="aot_eager", fullgraph=True)
-            with self.assertRaisesRegex(
-                BackendCompilerFailed,
-                "stores through a stack tensor, returns no tensor and has no "
-                "argument that the capture records as written in place is not "
-                "supported with torch.compile where the backend makes the "
-                "captured graph functional",
-            ):
-                compiled(tensor_ptrs, tensor_list[0], x)
+            for fn in (step, zero_then_publish):
+                torch._dynamo.reset()
+                compiled = torch.compile(fn, backend="aot_eager", fullgraph=True)
+                with self.assertRaisesRegex(
+                    BackendCompilerFailed,
+                    "stores through a stack tensor, returns no tensor and has no "
+                    "argument that the capture records as written in place is not "
+                    "supported with torch.compile where the backend makes the "
+                    "captured graph functional",
+                ):
+                    compiled(tensor_ptrs, tensor_list[0], x)
+                torch.testing.assert_close(torch.stack(tensor_list), x)
         finally:
             torch._dynamo.reset()
 

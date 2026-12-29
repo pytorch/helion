@@ -408,7 +408,7 @@ class TestPallasSubscriptValueDims(TestCase):
                 dtype=table.dtype,
             )
             for m in hl.tile(idx.size(0)):
-                out[m, :, None] = table[idx[m, :], None]
+                out[m, :, torch.newaxis] = table[idx[m, :], None]
             return out
 
         # Both subscripts leave the column slice implicit. The new axis

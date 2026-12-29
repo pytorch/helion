@@ -411,6 +411,7 @@ def _reduce_other(node: object) -> float | bool | None:
 def _(state: CodegenState) -> ast.AST | list[ast.AST]:
     from ..ast_extension import expr_from_string
     from ..compile_environment import CompileEnvironment
+    from .reduction_emitter import CutePersistentReductionEmitter
 
     combine_graph_id = cast("int", state.proxy_arg(0))
     dim = state.proxy_arg(2)
@@ -551,6 +552,16 @@ def _(state: CodegenState) -> ast.AST | list[ast.AST]:
         width = state.device_function.resolved_block_size(strategy.block_index)
         if type(width) is int:
             mask = f"({position} < {width})"
+    elif (
+        filled
+        and isinstance(strategy.emitter, CutePersistentReductionEmitter)
+        and strategy.emitter.computed_extent
+    ):
+        # A computed row's winning fill can be anywhere in the current
+        # bucket, including on a thread outside the unpadded tensor.
+        padded = strategy.block_size_var(strategy.block_index)
+        assert padded is not None
+        mask = f"({position} < {padded})"
     with env.fake_mode:
         fake_positions = torch.empty_like(proxy_input[0], dtype=torch.int32)
 

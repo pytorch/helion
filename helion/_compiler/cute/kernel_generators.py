@@ -450,6 +450,10 @@ KERNEL_GENERATORS: tuple[KernelGenerator, ...] = (
 )
 
 
+class FragmentLayoutDeclined(exc.InvalidConfig):
+    """The scalar lowering refused a root after the fragment owner declined."""
+
+
 @dataclasses.dataclass(frozen=True)
 class CuteRegeneration(RetryPolicy):
     """Generate the kernel again when a before-the-body decision is revisited.
@@ -509,6 +513,13 @@ class CuteRegeneration(RetryPolicy):
       downward (``LanesTurned``), the kernel is generated again with these lanes
       turned from the first one on (``CuteEnvState.turned_lane_loops``), which copies
       the row if it now has to.  The config and a caller's graphs stay as they are.
+    - A computed full slice may need a different number of lanes on each
+      call. When the lane split cannot prove a multi-pass schedule (e.g.
+      possibly aliasing writes), keep a previously legal fixed layout and
+      guard its capacity. An optional fragment owner can have declined
+      this root earlier. Its packing or capacity error also permits the
+      fixed-layout retry. Rollable overrides get their normal rolled retry.
+
     - A config gives a scanned row to its threads in runs of packets
       (``cute/packet_scans.py``); where the lowering refuses the kernel with such a
       row (a lane loop over several elements, where the lanes of the other scans may
@@ -529,7 +540,7 @@ class CuteRegeneration(RetryPolicy):
     a kernel twice.
     """
 
-    signals: tuple[type[BaseException], ...] = (
+    explicit_signals = (
         RegisterTileUnsupported,
         VloopSinkNotApplied,
         FragmentMmaNotApplied,
@@ -540,6 +551,14 @@ class CuteRegeneration(RetryPolicy):
         PacketScanRefused,
         LanesTurned,
         PhysicalViewRequired,
+    )
+    # A computed row may still admit a fixed-layout scalar lowering
+    # after the fragment owner declined. Preserve the configuration
+    # error if no retry applies or the fixed layout fails too.
+    signals: tuple[type[BaseException], ...] = (
+        *explicit_signals,
+        exc.BackendUnsupported,
+        FragmentLayoutDeclined,
     )
 
     def _run_without_refused_packets(
@@ -636,6 +655,8 @@ class CuteRegeneration(RetryPolicy):
         turned_loops = env_state.turned_lane_loops
         env_state.scalar_whole_tile_roots = frozenset()
         env_state.turned_lane_loops = frozenset()
+        runtime_lanes = env_state.runtime_reduction_lanes
+        env_state.runtime_reduction_lanes = None
         packet_scans_disabled = env_state.packet_scans_disabled
         physical_views = env_state.physical_view_sites
         env_state.physical_view_sites = frozenset()
@@ -647,6 +668,7 @@ class CuteRegeneration(RetryPolicy):
             env_state.vloop_sink_reduction_layout_disabled = layout_disabled
             env_state.scalar_whole_tile_roots = scalar_roots
             env_state.turned_lane_loops = turned_loops
+            env_state.runtime_reduction_lanes = runtime_lanes
             env_state.packet_scans_disabled = packet_scans_disabled
             env_state.physical_view_sites = physical_views
 
@@ -663,6 +685,21 @@ class CuteRegeneration(RetryPolicy):
             return config
         # Another layout may have other lanes.
         env_state.turned_lane_loops = frozenset()
+        if type(signal) in (exc.BackendUnsupported, FragmentLayoutDeclined):
+            if caller_graphs or env_state.runtime_reduction_lanes is not True:
+                return None
+            if any(
+                slot.runtime_extent and slot.override_persistent and chunk is None
+                for slot, chunk in zip(
+                    env.config_spec.reduction_loops,
+                    config.reduction_loops,
+                    strict=False,
+                )
+            ):
+                return None
+            log.debug("regenerating with guarded reduction lanes: %s", signal)
+            env_state.runtime_reduction_lanes = False
+            return config
         if isinstance(signal, RegisterTileUnsupported):
             if env_state.register_tile_disabled:
                 return None
@@ -704,7 +741,8 @@ class CuteRegeneration(RetryPolicy):
                 return None
             env_state.physical_view_sites |= {signal.site}
             return config
-        assert isinstance(signal, VloopSinkLayoutRefused)
+        if not isinstance(signal, VloopSinkLayoutRefused):
+            return None
         if caller_graphs or env_state.vloop_sink_reduction_layout_disabled:
             return None
         log.debug("regenerating with the default thread layout: %s", signal)

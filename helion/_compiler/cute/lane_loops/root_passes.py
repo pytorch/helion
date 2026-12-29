@@ -20,6 +20,7 @@ suppressed (``CuteBackend.after_device_codegen``).
 from __future__ import annotations
 
 import dataclasses
+import itertools
 from typing import TYPE_CHECKING
 from typing import cast
 
@@ -28,6 +29,9 @@ from ...ast_read_writes import ReadWrites
 from ...ast_read_writes import dead_assignment_elimination
 from ...ast_read_writes import dead_expression_elimination
 from ...compile_environment import CompileEnvironment
+from ...device_function import TensorArg
+from ...host_function import HostFunction
+from ...runtime_tensor_guards import tensors_have_proven_disjoint_storage
 from ...tile_strategy import _rename_groups
 from .. import target_facts
 from .._ast_pass_utils import helpers_trusted
@@ -56,7 +60,44 @@ if TYPE_CHECKING:
     import ast
 
     from ...backend import Backend
+    from ...device_function import DeviceFunction
     from ...generate_ast import GenerateAST
+
+
+def _observed_disjoint_pairs(fn: DeviceFunction) -> set[frozenset[str]]:
+    """Prove the read and write sweeps of a computed row independent.
+
+    A subscript or reshape observes a view of its base or an independent
+    copy. For disjointness either may use a proof about the base. A host
+    factory has the allocation itself as its base. Neither its representative
+    strides nor the proxy's synthetic storage prove anything here.
+    """
+    env = CompileEnvironment.current()
+    if not env.host_layout_bases or env.host_changed_tensor_storage:
+        return set()
+    host = HostFunction.current()
+    roots = {}
+    bases = {}
+    observed = set()
+    for arg in fn.arguments:
+        if not isinstance(arg, TensorArg):
+            continue
+        value = arg.fake_value
+        origin = host.tensor_to_origin.get(value)
+        if origin is None or (root := origin.root_rw_name()) is None:
+            continue
+        roots[arg.name] = root
+        if (base := env.host_layout_bases.get(value.untyped_storage())) is not None:
+            observed.add(arg.name)
+            value = base
+        bases[arg.name] = value
+    return {
+        frozenset((left, right))
+        for left, right in itertools.combinations(bases, 2)
+        if (left in observed or right in observed)
+        and roots[left] != roots[right]
+        and tensors_have_proven_disjoint_storage(env, bases[left], bases[right])
+    }
 
 
 def run_root_lane_passes(codegen: GenerateAST) -> None:
@@ -153,6 +194,7 @@ def run_root_lane_passes(codegen: GenerateAST) -> None:
             _rename_groups(codegen.device_function),
             proven_disjoint_pairs,
         )
+        proven_disjoint_pairs.update(_observed_disjoint_pairs(fn))
         resolve_pruned_lane_owners(
             list(codegen.device_function.body),
             codegen.device_function.cute_state.lanes.reshape_lane_fallbacks,
@@ -318,7 +360,6 @@ def sink_root_vector_loops(codegen: GenerateAST) -> None:
     """Interchange a grid constexpr vector loop into the serial reduction nest
     it wraps (``cute_vloop_sink``); raises ``VloopSinkNotApplied`` when the knob
     shaped the code (``vloop_sink_shaped_code``) but nothing was sunk."""
-    from ...device_function import TensorArg
     from ..sink_vector_loops import VloopSinkNotApplied
 
     cute_state = codegen.device_function.cute_state

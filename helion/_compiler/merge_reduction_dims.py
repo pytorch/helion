@@ -28,6 +28,7 @@ from torch.fx.experimental import proxy_tensor
 
 from .. import exc
 from ..language._decorators import args_to_proxies
+from ..language._decorators import is_api_func
 from ..language._tracing_ops import _host_tensor
 from ..language.memory_ops import load
 from .compile_environment import CompileEnvironment
@@ -330,7 +331,15 @@ def _new_node(
     ``meta`` copied and its fake value recomputed."""
     node = graph.call_function(target, args, kwargs)
     vals, kwvals = map_arg((args, kwargs), lambda a: a.meta["val"])
-    node.meta = {**_source_meta(meta), "val": target(*vals, **kwvals)}
+    # A cloned load already has its device IR indices. Preparing it as
+    # a user call a second time would reinterpret a tile (now a block
+    # symbol) as an explicit scalar tile.block_size subscript.
+    if target is load:
+        assert is_api_func(target) and target._fake_fn is not None
+        value = target._fake_fn(*vals, **kwvals)
+    else:
+        value = target(*vals, **kwvals)
+    node.meta = {**_source_meta(meta), "val": value}
     if isinstance(target, torch._ops.OpOverload):
         node.meta["original_aten"] = target
     return node

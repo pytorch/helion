@@ -6584,35 +6584,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   holds where the print of a text stands under the promoted worklist and
   under the generic config.
 
-## bound-tensor-builtin-typed-as-any-callable
-
-- Area: Host type propagation (`CallableType.propagate_call`) for a
-  tensor method called through a value, under every backend.
-- What is wrong: `getattr(x, name)(...)` is typed as any callable, with
-  the receiver not among the call's tensors, where `x.name(...)` is
-  typed as a method call. `getattr(out, "set_")(a)` ahead of a device
-  loop raises `TorchOpTracingError` because the builtin's `__module__`
-  is None, on Triton and CuTe. With `value = torch.zeros_like(x)` for a
-  5x7 `x` and `if flag > 0: getattr(value, "t_")()`, a static-shape bind at
-  `flag == 1` launches 7 rows for a `flag == 0` call, where `value.t_()`
-  launches 5. Measured on a CPU with 25 cases not in the tree, 12 fail
-  under CuTe and 10 of 21 under Triton.
-- Since: on `main` when the entry was added.
-- Why deferred: The fix merges two typing paths that differ in argument
-  handling, checks and layout tracking
-  (`TensorAttributeType.propagate_call` and the callable path). Local
-  corrections leave other differences in place. Unifying the paths affects
-  typing and diagnostics for both spellings.
-- Pinned by: for the grouped CuTe schedules, three tests of
-  test/test_cute_grouped_read_sink.py,
-  `test_a_method_called_through_a_value_proves_nothing`,
-  `test_a_method_called_through_a_value_is_held_under_no_index_type` and
-  `test_a_result_with_its_receivers_storage_is_no_fresh_output`. A bind
-  that calls a method through a value is not held
-  (`cute_mma._held_bind_proven`), under 32-bit row indices or 64-bit ones:
-  it keeps the plan it had and takes nothing that asks for a held bind. No
-  test holds the abort or the launch.
-
 ## triton-native-nested-range-width
 
 - Area: Ordinary nested `hl.grid` and `hl.tile` on Triton, Gluon and
@@ -6959,63 +6930,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   in `test/test_cute_role_local_renders.py` (the three writes, the new
   tensor and the torch write, on a CPU).
 
-## tile-block-size-subscript-read-as-the-tile
-
-- Area: tracing of `tile_block_size` in `helion/language/tile_ops.py`,
-  every backend, for a subscript that is a tile's `block_size`.
-- What is wrong: `tile.block_size` is traced as the tile's own symbol (the
-  fake of `tile_block_size` returns its argument), so the subscript
-  `x[tile.block_size]` reaches the lowerings as the tile, and they address
-  the tile where the source names one index, the block size. In a root of
-  tiles one batch wide,
-
-      for batch, tile_m, tile_n in hl.tile(
-          [b, m, n], block_size=[1, None, None]
-      ):
-          acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
-          for tile_k in hl.tile(k):
-              acc = torch.addmm(
-                  acc,
-                  a[batch.begin, tile_m, tile_k],
-                  w[batch.begin, tile_k, tile_n],
-              )
-          out[batch.block_size, tile_m, tile_n] = acc.to(out.dtype)
-
-  every tile names `out[1]`. Rendered without a device (BF16 operands of
-  4 x 512 x 256 and 4 x 256 x 512, an output of five batches), each
-  lowering stores the tile's own batch. The CuTe tcgen05 pipeline of the
-  default config (the kernel is a tcgen05 candidate) takes the batch of
-  the store box from `tile_offset_0`, and so does the pipeline under
-  `Config(block_sizes=[16, 16, 16])`. CuTe's generic lowering, on a
-  target without tensor cores, stores at `indices_0`, which is
-  `tile_offset_0`. Triton's default config stores at
-  `indices_0 = offset_0 + tl.zeros([1], tl.int32)`. A kernel whose compile
-  ends in an error for another reason reaches the gap once that reason is
-  fixed. With the stored value scaled by one entry of a table,
-  `(acc * scale[batch.end]).to(out.dtype)`, Triton stores at the same
-  `indices_0`; under CuTe the table's load ends the bind
-  (cute-batch-tile-scalars-refused), so the kernel does not reach the
-  store there. Launched on a GB300 with that kernel's contraction under
-  `if batch.end < 2:`, so that one tile runs and names `out[1]` alone,
-  Triton's default config writes `out[0]` and leaves `out[1]` as it was.
-  Reference mode (`HELION_INTERPRET=1`) runs the source: it writes
-  `out[1]` alone and does not show the gap.
-- Since: on `main` at `a157afaba` when the entry was added.
-- Why deferred: The trace cannot tell the two forms apart, and kernels
-  rely on the shared symbol for sizes such as
-  `hl.arange(tile.block_size)`. A separate symbol or a subscript mark
-  changes generated code of working kernels on every backend, some of
-  which run only on their own hardware.
-- Pinned by: in `test/test_cute_mma_batch_scalars.py`,
-  `test_a_block_size_subscript_stores_the_tiles_own_batch_pin` (the two
-  CuTe renders) and
-  `test_a_block_size_subscript_under_a_scaled_value_ends_the_bind_pin`
-  (the scaled kernel's bind under CuTe); in
-  `test/test_tile_block_size_subscript.py`,
-  `test_a_block_size_subscript_stores_the_tiles_own_batch_under_triton_pin`
-  (both kernels under Triton; skipped in reference mode, which generates
-  no code).
-
 ## cute-batch-tile-scalars-refused
 
 - Area: the CuTe tensor-core lowerings of a batched GEMM over a batch tile
@@ -7032,9 +6946,9 @@ inputs with two seeds, six element layouts and three loop layouts.
   `out[batch.end, tile_m, tile_n]` with `b + 1` output batches, is
   refused under the default and under the 60 of 150 other configs that
   render the pipeline. The other 90 render the generic lowering. Second,
-  `(acc * scale[batch.end]).to(out.dtype)` ends the bind with
-  `BackendUnsupported` on every target, and at the tile's begin too
-  except for split-panel programs. Third, a load at `batch.begin + 1`
+  storing `(acc * scale[batch.end]).to(out.dtype)` at `out[batch.begin]`
+  ends the bind with `BackendUnsupported` on every target. The load at
+  `scale[batch.begin]` does too except in split-panel programs. Third, a load at `batch.begin + 1`
   under a rank 3 accumulator is refused under the default and all 150
   configs. Fourth, a rank 2 epilogue value such as
   `(acc * torch.exp(scale[address])).to(out.dtype)` stored at the tile's
@@ -8884,10 +8798,9 @@ inputs with two seeds, six element layouts and three loop layouts.
   The second case is no dropped call: the kernel runs, and its write is
   overwritten. The capture clones the arguments that it records as written in
   place, among them each one that it adds to that record because a returned
-  tensor shares its storage (the argument itself, or a view of it). An
-  argument that the kernel writes and the capture does not record
-  (torch-compile-drops-keyword-stores) is not cloned. The functional call runs
-  the kernel on the clones and copies each clone back. A row's address still
+  tensor shares its storage (the argument itself, or a view of it). The
+  functional call runs the kernel on the clones and copies each clone
+  back. A row's address still
   points into the argument itself: the store lands there, and the copy back of
   the clone, which the store never reached, overwrites it. With a table whose
   first row is the address of `out`, a kernel that stores `x` through the rows
@@ -8897,6 +8810,23 @@ inputs with two seeds, six element layouts and three loop layouts.
   of `out`, and `backend="aot_eager"` and `backend="inductor"` returned the
   sentinel in all eight, while the two members behind the other rows held
   their stored values.
+
+  A row can also name a graph input `r` absent from the kernel arguments.
+  With `_store_and_return` from `test/test_stack_tensor_store_call.py`
+  and its return kept, the Inductor scheduler on CPU fused two reads
+  of `r + 1` on opposite sides of the call into one node before it.
+  With `r.zero_()` before the call instead, Triton's CPU interpreter
+  under `aot_eager` stored [2, ..., 9] in another row but copied eight
+  zeros back over `r`. The eager graph backend stored [2, ..., 9] in
+  both rows.
+
+  A store through a stack tensor also prevents the capture from using
+  the effect token for writes to ordinary tensors. For example, add a
+  `dst` parameter to `_store_and_return` and call the module helper
+  `_put_by_keyword(dst, tile, x[tile])` inside the loop. The capture
+  still reports no written inputs. An unrecorded host branch selecting
+  the destination can also hide the write. Discarding the result can
+  drop both stores. Computed views retain their ordinary input owners.
 
   A kernel that returns no tensor (nothing, or numbers alone, which are
   constants of the capture) and of which the capture records no param as
@@ -8917,37 +8847,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   the capture declares of the two kernels: the returned value or the
   written param, and nothing of the store. None holds the store through a
   row at a cloned argument, which shows in a launch alone.
-
-## torch-compile-drops-keyword-stores
-
-- Area: AOT backends (`aot_eager`, `inductor`) capturing a Helion call
-  that writes caller storage by keyword outside the direct-input case.
-- What is wrong: the mutation record can omit a write behind a helper, a
-  computed destination, a layout observation such as `out.stride(0)`, or a
-  runtime-selected return. If the result is then discarded, AOT can remove
-  the write. Take `out = items[0]`, write `src + 1` with
-  `hl.store(tensor=out, ...)`, and return a dict holding either `out` or a
-  separate `src + 2`. With `src=[1,2,3,4]` at offset one, a caller that
-  consumes the dict gets [3,4,5,6] and the backing holds [2,3,4,5]. A
-  caller that discards the dict can leave four zeros.
-- Since: the loss and the correct live-return case reproduce on
-  `71bc64699` and `29e7a08e8`. A direct keyword store or atomic is
-  recorded for supplied tensor operands when the wrapper contains grids,
-  scalar shape expressions (including fixed `torch.numel` and
-  `hl.register_block_size`), and a constant or direct input return, if any.
-  Calls reached through user-module attributes or bare global aliases use
-  the ordinary path because those references can change between calls. Tensor uses must be logical
-  memory accesses or shape/type metadata. Multiple formals for the same
-  graph value use one functional clone.
-- Why deferred: a computed destination, an omitted tensor default or a
-  dynamic result alias can need cloning that differs from the existing
-  HOP. All paths need a return-alias and effect contract that survives AOT
-  dead-code elimination.
-- Pinned by: `test_unrecorded_resultless_keyword_layout_observer`,
-  `test_runtime_selected_output_keeps_the_existing_capture` and
-  `test_discarded_runtime_selected_output_can_lose_a_keyword_write` in
-  `test/test_stack_tensor_store_call.py`. The direct store, atomic, argument
-  identity and overlap controls in the same module cover the corrected case.
 
 ## torch-compile-positional-clone-can-escape-through-a-view
 
@@ -9246,45 +9145,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   covers the working conditional reassignment. The two incorrect
   numerical examples above were run separately.
 
-## host-subscript-short-of-the-tensors-rank-is-an-internal-error
-
-- Area: host tensor subscripts with computed keys that still reach device
-  padding, such as call results, container selections, scalar index
-  tensors and boolean masks.
-- What is wrong: On a matrix, `coordinate = (0,) if choose else (1,)`
-  followed by `row = x[coordinate]` ends in an internal error at bind.
-  Padding builds a tuple holding the selected tuple and a trailing slice.
-  In a root header this can turn a basic row into an advanced selection
-  with extent one instead of the matrix width.
-- Since: padding a lone index dates to "Support tensor value assignment in
-  subscript indexing (#3324)". A direct integer, native integer math,
-  a tensor's shape field or non-scalar integer index at the first
-  direct host lookup, and
-  a once-bound tuple of basic coordinates now keep Python's indexing.
-- Why deferred: A traced key can differ in kind from the next call's value
-  (integer or boolean, tuple or list), and a symbolic integer can get an
-  unbacked sample index of 8192. Helpers, squeezes, starred expansions and
-  `idx.unsqueeze_(0)` can change rank or mutate storage, so admission
-  needs kind, dimension and effect tracking at each host use.
-- Pinned by: `test/test_host_tensor_slices.py::
-  test_computed_host_tuple_index_still_requires_index_kind_provenance`.
-
-## host-comparison-record-length-uses-the-representative-arity
-
-- Area: host `min` and `max` over records of unequal length that size an
-  allocation or a device grid, all backends.
-- What is wrong: With `p = 0 if choose else 2` and
-  `record = min((p, True), (1, 0, 0))`, a host allocation of `len(record)`
-  takes sizes two and three on the two calls. A one-element tile over that
-  size launches three programs on both calls.
-- Since: reproduced on main at `64b6f8405`, before the change to host
-  tensor subscripts.
-- Why deferred: The comparison picks a whole record by runtime
-  lexicographic order, so arity and projected fields vary together. A
-  bind-time representative cannot establish either, and the fix reaches
-  general Python call and collection inference on every backend.
-- Pinned by: none.
-
 ## device-selected-host-tensor-metadata
 
 - Area: Triton and CuTe device control flow that selects a host tensor
@@ -9307,55 +9167,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   name one host expression, so a local alias rewrite cannot do this.
 - Pinned by: `test/test_device_host_tensor_alias.py::test_an_unproven_branch_does_not_acquire_a_storage_reference`
   checks the explicit refusal of a dynamic memory operand. The metadata query above was run separately.
-
-## torch-compile-names-no-argument-for-a-host-branchs-pick
-
-- Area: `torch.compile` capture of a kernel call, every backend, in the
-  `mutated_inputs` reported by `helion/_compiler/_dynamo/variables.py`.
-- What is wrong: A kernel whose host code picks, in a branch, the tensor
-  that it stores into
-
-  ```python
-  import torch
-
-  import helion
-  from helion._compiler._dynamo.variables import infer_output_spec
-  from helion._testing import cpu_render_target
-  import helion.language as hl
-
-
-  @helion.kernel(backend="triton")
-  def into_a_branch(
-      x: torch.Tensor, given: torch.Tensor, fresh: bool
-  ) -> torch.Tensor:
-      out = torch.empty_like(given) if fresh else given
-      for tile in hl.tile(out.size(0)):
-          out[tile] = x[tile] + 1
-      return out
-
-
-  x = torch.zeros([8])
-  with cpu_render_target():
-      spec = infer_output_spec(into_a_branch, (x, x.clone(), False))
-  print(spec["mutated_inputs"])
-  ```
-
-  prints `[]` on a CPU for a call that stores into `given`. The capture
-  matches written tensors by traced storage identity, and a branch's pick
-  gets a storage of its own. After functionalization, a function calling
-  the kernel only for its store holds no kernel call. One that reads the
-  result runs the kernel on the graph's own buffer for `given` with no
-  clone. Both were measured on a CPU in the graph handed to Inductor.
-- Since: on `main` when the entry was added; reproduced at `be6510b7b`.
-- Why deferred: Naming every possible pick makes each a written argument
-  at every call, with clones copied back even when another tensor is
-  picked. That changes results and copies of compiled functions that work
-  today and must be judged in the `torch.compile` integration.
-- Pinned by: `test/test_cute_output_in_operand_memory.py::
-  test_inductors_render_of_an_output_that_a_host_branch_picks_carries_the_guard`
-  (the empty `mutated_inputs` of a grouped worklist kernel; CuTe's render
-  of such a kernel for Inductor does not take the pick for apart from the
-  tensors it loads).
 
 ## precompile-released-process-group-identity
 
@@ -10046,25 +9857,27 @@ inputs with two seeds, six element layouts and three loop layouts.
 
 ## torch-compile-unmarked-output-layout
 
-- Area: the Triton and CuTe mutation HOP fake for ordinary tensor results
-  outside the newly resolved local reference accesses.
-- What is wrong: the fake allocates `torch.empty(shape)` for each output
-  leaf. A result from `empty_strided((1, n), (2*n, 1))` at `n=4` has eager
-  strides (8, 1) and fake strides (4, 1), and a transposed output is
-  reported contiguous, so a consumer can choose another layout. A kernel
-  returning a module-global tensor loses Python identity, True in eager
-  and False under AOT. A host choice on storage offset can change an
-  output dtype. Eager reports int32 where the HOP bind assumes offset 0.
-- Since: main at `64b6f8405` uses `torch.empty(shape)` for each of these
-  output leaves, without storing their object or storage relationships.
-- Why deferred: accurate fake layouts change native fusion for all
-  captured kernels. A prototype removed a GPU launch, so the change needs
-  Dynamo, Inductor and performance checks. Identity needs support in the
-  fake and in multi-output lowering.
-- Pinned by: `test_unmarked_output_fake_keeps_its_singleton_stride` in
-  and `test_unmarked_global_result_keeps_python_identity` (identity),
-  and `test_unmarked_offset_selected_dtype_matches_eager` (offset-
-  dependent dtype), all in `test/test_device_host_tensor_alias.py`.
+- Area: ordinary Triton and CuTe HOP results that refer to globals or
+  depend on an input's storage offset.
+- What is wrong: returning a module-global tensor loses Python identity.
+  A comparison with the global gives True in eager and False under AOT.
+  When a kernel chooses a result by storage offset, eager can report
+  int32 where the isolated HOP binding assumes offset zero and reports
+  float32. Fake outputs now use the captured strides, including transposed
+  layouts and noncanonical singleton strides. For an unmodified input
+  versus another tensor of matching shape, dtype and device, capture
+  can guard a choice on whether the input offset is zero. Other choices
+  can still be refused for nonstandard strides, or an apparently
+  contiguous result can conceal a different layout when neither arm
+  is a direct input.
+- Since: main at `64b6f8405`.
+- Why deferred: global results need a guardable reference to the caller's
+  object. The host choice needs to agree across capture, functionalization
+  and native lowering even when the functional copy starts at a different
+  offset.
+- Pinned by: `test_unmarked_global_result_keeps_python_identity` and
+  `test_unmarked_offset_selected_dtype_matches_eager` in
+  `test/test_device_host_tensor_alias.py`.
 
 ## augmented-assignment-does-not-reach-a-views-aliases
 
@@ -11272,67 +11085,39 @@ inputs with two seeds, six element layouts and three loop layouts.
 
 ## torch-compile-loses-the-leaves-of-container-arguments
 
-- Area: `torch.compile` under `aot_eager` or Inductor, writes to a leaf
-  of a flat tensor container (`infer_output_spec`, `_container_writes` in
-  `helion/_compiler/_dynamo/variables.py`).
-- What is wrong: a kernel with a runtime choice of return alias can lose
-  an unrecorded write when the caller discards the tensor result, as
-  reproduced in `torch-compile-drops-keyword-stores`. Nested Dynamo
-  traces, omitted tensor defaults, opaque operations, host mutations and
-  unproven write destinations stay on the old path. An omitted tuple
-  default `fallback=(held,)` that holds a tensor is not a graph input. On
-  a B200, Inductor writes its repr into the call and raises `NameError:
-  name 'tensor' is not defined`. Resultless writes that the device graph
-  shows are now refused.
-- Since: on `main` at `4c10a917f`.
-- Why deferred: the functional call clones written values, and a clone
-  can differ in stride, offset, identity or aliasing outside the graph.
-  A general fix must represent shared backing storage through capture and
-  functionalization and keep the runtime choice of return alias.
-- Pinned by: `test_container_writes_reach_aot`,
-  `test_container_writes_reach_inductor`,
-  `test_refuse_resultless_unrecorded_container_store`,
-  `test_container_capture_unproven_effects`,
-  `test_container_fallback_preserves_live_writes` and
-  `test_discarded_runtime_selected_output_can_lose_a_keyword_write` in
-  `test/test_stack_tensor_store_call.py`, plus
-  `test_nested_container_tracks_dynamic_input_shape` and
-  `test_container_and_separate_constant_with_compound_result` in
-  `test/test_torch_compile.py`.
-
-## inductor-rejects-a-named-tuple-constant-of-a-kernel
-
-- Area: a named tuple as a constant kernel argument under `torch.compile`
-  with Inductor, on every backend that captures the Helion HOP.
-- What is wrong: with a CUDA tensor `x` of shape (4, 8), the repro raises
-  `InductorError: AssertionError: <class '__main__.Cols'> is not an
-  OpOverload`. A named tuple with a list field fails the same way.
+- Area: using a runtime-selected return alias inside a compiled function
+  with a tensor container argument, reproduced with Triton and `aot_eager`.
+- What is wrong: the kernel's write now survives a discarded result and
+  omitted tensor defaults are graph operands. A later in-place PyTorch
+  operation through the result can still lose its write. With
+  `_existing_runtime_result` from
+  `test/test_stack_tensor_store_call.py`, call the following function on
+  `torch.zeros(4)` and `torch.arange(4.0)`.
 
   ```python
-  class Cols(NamedTuple):
-      n: int
-
-  @helion.kernel(autotune_effort="none")
-  def k(x: torch.Tensor, spec: Cols) -> torch.Tensor:
-      out = torch.empty_like(x)
-      for tile in hl.tile(x.size()):
-          out[tile] = x[tile] + 1.0
-      return out
-
-  torch.compile(lambda x: k(x, Cols(8)), backend="inductor", fullgraph=True)(x)
+  def change(out, src):
+      r = _existing_runtime_result((out,), src)["value"]
+      r.fill_(9)
+      return out.clone(), r is out
   ```
 
-  FX's `Tracer.create_arg` turns the named tuple into a `call_function`
-  node that Inductor cannot lower. `backend="aot_eager"` returns the right
-  result. Measured on an MI350. In a probe with lowerings added,
-  `_call_order_and_constant_repr` wrote `Cols(n=8)` into the wrapper,
-  which raised `NameError`.
-- Since: on `main` (`4c10a917f`) when this entry was added.
-- Why deferred: the constant of a user's class must reach Inductor's
-  wrapper source, which caches load in other processes where `repr()` is
-  not runnable. That is a redesign of how HOP constants reach generated
-  code.
-- Pinned by: none.
+  Eager returns four nines and True. Under
+  `torch.compile(change, backend="aot_eager", fullgraph=True)` the Triton
+  CPU interpreter returns [1, 2, 3, 4] and False. At offset one the kernel
+  returns an independent tensor, so substituting `out` unconditionally
+  would publish a write to the wrong object.
+- Since: the missing identity and later write reproduce at `8a9046071`,
+  where even the kernel's own write could disappear and leave four zeros.
+- Why deferred: both Dynamo's identity checks and AOT's handling of later
+  mutations need a proven runtime choice of alias, including the caller's
+  storage metadata. Preserving the actual result at execution time alone
+  cannot restore a write the graph has already removed.
+- Pinned by: none for `fill_` or in-graph identity. In
+  `test/test_stack_tensor_store_call.py`,
+  `test_runtime_selected_output_preserves_identity_and_writes` covers the
+  returned object outside the graph and
+  `test_selected_result_and_its_owner_both_see_later_writes` covers
+  subsequent Helion writes.
 
 ## mean-and-var-beside-a-padded-factory-tensor-divide-by-its-padded-size
 

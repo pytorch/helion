@@ -209,6 +209,9 @@ def _reverse_lane_loop_iter(loop: ast.For) -> bool:
 # those loads too, not only the vector packets hoisted above the V-loop.
 HELION_REDUCTION_VLOOP_ATTR = "_helion_reduction_vloop"
 
+# A wrapper-checked constexpr trip count for an opaque producer snapshot.
+HELION_SNAPSHOT_LANES_ATTR = "_helion_snapshot_lanes"
+
 
 def _create_lane_loop(
     lane_var: str, extent: int, body: list[ast.AST], *, constexpr: bool = False

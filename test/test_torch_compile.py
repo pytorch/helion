@@ -10,6 +10,7 @@ import re
 import tempfile
 from typing import Any
 from typing import Callable
+from typing import NamedTuple
 import unittest
 from unittest.mock import patch
 
@@ -228,6 +229,15 @@ def k_add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
 
 def k_add_ref(x, y):  # noqa: FURB118
     return x + y
+
+
+class _RowOptions(NamedTuple):
+    widths: list[int]
+    addend: int
+
+
+def _local_option_width(kind, n):
+    return kind(n).width
 
 
 @helion.kernel(autotune_effort="none")
@@ -6799,7 +6809,8 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
             rtol=1e-2,
             atol=1e-3,
             allow_torch_compile_fusion=allow_torch_compile_fusion,
-            expected_num_kernels=3 if allow_torch_compile_fusion else None,
+            # Both outputs retain the transposed strides, so the final T is a view.
+            expected_num_kernels=2 if allow_torch_compile_fusion else None,
             kernels_ref=[k_add_ref, k_scale_with_param_ref],
             expected_num_kernels_ref=1,
         )
@@ -6872,6 +6883,58 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
             result, same = compiled(x)
             self.assertTrue(same)
             torch.testing.assert_close(result, x + 1)
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_local_named_tuple_constant_keeps_property(self):
+        if not _captured_as_hop():
+            self.skipTest("fullgraph capture requires the Helion kernel HOP")
+
+        class Options(NamedTuple):
+            n: int
+
+            @property
+            def width(self) -> int:
+                return 2 * self.n
+
+        default = Options(3)
+
+        @helion.kernel(static_shapes=True, autotune_effort="none")
+        def add(x, spec=default):
+            width = _local_option_width(type(spec), spec.n)
+            out = torch.empty_like(x)
+            for t in hl.tile(x.numel(), block_size=4):
+                out[t] = x[t] + width
+            return out
+
+        def call(x):
+            return add(x, Options(2)), add(x)
+
+        x = torch.arange(4.0, device=DEVICE)
+        got = torch.compile(call, backend="inductor", fullgraph=True)(x)
+        torch.testing.assert_close(got, (x + 4, x + 6))
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_named_tuple_constant_with_dynamic_result(self):
+        if not _captured_as_hop():
+            self.skipTest("fullgraph capture requires the Helion kernel HOP")
+
+        @helion.kernel(static_shapes=False, autotune_effort="none")
+        def rows(x, options):
+            assert type(options) is _RowOptions
+            assert x.size(1) == options.widths[0]
+            out = torch.empty_like(x)
+            for t in hl.tile(x.size(), block_size=[4, 8]):
+                out[t] = x[t] + options.addend
+            return out, x.size(0) + 1
+
+        def call(x):
+            value, count = rows(x, _RowOptions([8], 2))
+            return value + count
+
+        compiled = torch.compile(call, fullgraph=True, dynamic=True)
+        for n in (3, 4):
+            x = torch.randn(n, 8, device=DEVICE)
+            torch.testing.assert_close(compiled(x), x + 2 + (n + 1))
 
     @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_container_and_separate_constant_with_compound_result(self):

@@ -3457,6 +3457,13 @@ class CuteBackend(Backend):
         from .search_surface import admit_register_tile_reduction
 
         admit_register_tile_reduction(env, DeviceIR.current(), block_id)
+        extent = env.block_sizes[block_id].numel
+        if isinstance(extent, sympy.Expr) and not extent.free_symbols.isdisjoint(
+            env.host_layout_samples
+        ):
+            for slot in env.config_spec.reduction_loops:
+                if slot.block_id == block_id:
+                    slot.runtime_extent = True
 
     def pre_codegen(
         self,
@@ -7607,7 +7614,11 @@ class CuteBackend(Backend):
         kernel, failed: the overflow is the actionable message. Callers wrap the
         statement visit and the device function finalization.
 
-        A regeneration signal (``CuteRegeneration.signals``: the register
+        A computed row can still retry the scalar lowering with fixed
+        lanes. FragmentLayoutDeclined keeps the config error available
+        when that retry is disabled or fails too.
+
+        A regeneration signal (``CuteRegeneration.explicit_signals``: the register
         tile's ``RegisterTileUnsupported``, the planned layout's
         ``VloopSinkLayoutRefused``, ...) is not a refusal: ``generate_ast``
         generates the kernel again without what raised it, so it passes
@@ -7615,15 +7626,16 @@ class CuteBackend(Backend):
         scanned in packets becomes one (``PacketScanRefused``).
         """
         from .kernel_generators import CuteRegeneration
+        from .kernel_generators import FragmentLayoutDeclined
         from .packet_scans import PacketScanRefused
 
-        if isinstance(error, CuteRegeneration.signals):
+        if isinstance(error, CuteRegeneration.explicit_signals):
             return error
         plans = codegen.device_function.cute_state.root_plans
         if plans.packet_scan:
             return PacketScanRefused("cute", str(error))
         if plans.fragment_packed_decline:
-            return exc.InvalidConfig(
+            return FragmentLayoutDeclined(
                 "packed grid tiles cannot share a complete fragment CTA, "
                 f"and no other lowering owns this root: {error}"
             )
@@ -7631,7 +7643,7 @@ class CuteBackend(Backend):
         if declined is None:
             return error
         needed, capacity = declined
-        return exc.InvalidConfig(
+        return FragmentLayoutDeclined(
             f"computed fragments need {needed} shared bytes, exceeding {capacity}, "
             f"and no other lowering owns this root: {error}"
         )

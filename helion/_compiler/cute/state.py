@@ -182,6 +182,9 @@ class CuteEnvState:
     hint_sized_reduction_extents: set[sympy.Expr] = dataclasses.field(
         default_factory=set
     )
+    # None before planning a computed row, True while trying its
+    # variable-length lane walk, False on the guarded fixed-layout retry.
+    runtime_reduction_lanes: bool | None = None
     # The descriptors of the hint-sized reduction extents of the configs that
     # the binding's search has compiled (``runtime_hooks.register_compiled``;
     # ``CuteBackend.autotune`` empties it), for the search that ends without
