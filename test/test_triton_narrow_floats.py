@@ -1230,6 +1230,9 @@ def test_interpreted_bfloat16_direct_casts() -> None:
 
     x = torch.tensor([-0.0, 1.5, -2.75, 0.125, 255], dtype=torch.bfloat16)
     src = TensorHandle(x.view(torch.uint16).numpy(), tl.bfloat16)
+    # No unsigned number stands for -2.75: NumPy's cast gives 0 for it on Arm, and
+    # torch's wraps.
+    positive = x[x >= 0]
     with _interpret_bfloat16():
         for ty, dtype in (
             (tl.int1, torch.bool),
@@ -1238,9 +1241,11 @@ def test_interpreted_bfloat16_direct_casts() -> None:
             (tl.float16, torch.float16),
             (tl.float64, torch.float64),
         ):
-            got = builder.cast_impl(src, ty)
+            own = positive if dtype == torch.uint8 else x
+            words = TensorHandle(own.view(torch.uint16).numpy(), tl.bfloat16)
+            got = builder.cast_impl(words, ty)
             assert got.dtype == ty
-            assert torch.equal(torch.from_numpy(got.data), x.to(dtype))
+            assert torch.equal(torch.from_numpy(got.data), own.to(dtype))
         bits = builder.create_bitcast(src, tl.uint16)
         assert torch.equal(torch.from_numpy(bits.data), x.view(torch.uint16))
 
