@@ -355,8 +355,7 @@ class CuteLaneCarryRowHeuristic(AutotunerHeuristic):
             # packet has one thread, and the warp 32 splits: block=(32, 1, 1).
             # Their packets rest on where each tensor starts, also a view of an argument:
             # ``x.as_strided(size, stride, 5)`` starts at another element where ``x``
-            # itself is a view (``KNOWN_GAPS.md``,
-            # cute-packet-base-proof-places-views-on-the-stand-in).
+            # itself is a view. Keep only placements the wrapper proves.
             accesses = host_tensor_accesses(device_ir, include_atomics=True)
             if (
                 # Several splits share a warp, so the lowering has to know where each store

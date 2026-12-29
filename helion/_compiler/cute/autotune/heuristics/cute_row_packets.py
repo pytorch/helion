@@ -419,21 +419,10 @@ def _row_packet_elements(
     tensors' bases, unless the seed requires the full packet at the base
     (``require_aligned_base``). Codegen proves each base where it loads the packet
     (``cute_tensor_base_is_aligned``) and loads elements where it cannot, as
-    for the warp rows of the same plan.  That proof can misplace a view
-    that the wrapper takes of an argument (``KNOWN_GAPS.md``,
-    cute-packet-base-proof-places-views-on-the-stand-in), and this seed is
-    the first with packets for most of its kernels, timed right after the
-    default.  So a kernel that loads from such a view or stores to one,
-    whatever the dtype and the index (the row, a slice swept beside it,
-    ``slice_packet_entries``, an ``hl.arange`` of a block's extent, a bool
-    store's bytes), gets no packet here (``_reads_own_base``), as for the
-    column-per-SM seeds, and neither does one that reads or writes a stack
-    tensor.  The trace does not tell a view at an
-    absolute storage offset, which the proof misplaces, from one placed by
-    its argument, for which it is right, and the rule declines both: a
-    kernel that reshapes an argument in its wrapper
-    (``residual.view(rows, channels)``, the rows of a measured kernel)
-    keeps the seeds it had.
+    for the warp rows of the same plan. The seed keeps the same scope as
+    the column-per-SM seeds (``_reads_own_base``). It leaves out accesses
+    through a stack tensor and through a wrapper view of an argument,
+    including a reshape whose alignment codegen can prove.
     """
     # The plan has one root grid (``_row_plan``).
     (root_axes,) = device_ir.grid_block_ids

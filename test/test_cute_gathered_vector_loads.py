@@ -6,6 +6,7 @@ from __future__ import annotations
 import ast
 import functools
 import math
+from types import ModuleType
 from typing import cast
 
 import numpy as np
@@ -1718,7 +1719,9 @@ def _stores_beside_a_host_selection(
     a = torch.zeros_like(x)
     b = torch.zeros_like(x)
     seen = torch.zeros_like(x)
-    if form == "opaque_selection":
+    if form == "by_offset":
+        picked = a if x.storage_offset() else b
+    elif form == "opaque_selection":
         picked = _pick_by_storage_offset(x, a, b)
     elif form == "opaque_copy":
         picked = _view_or_copy(x, a, b)
@@ -1752,6 +1755,7 @@ def _stores_beside_a_host_selection(
     [
         "selected_store",
         "selected_load",
+        "by_offset",
         "opaque_selection",
         "opaque_copy",
         "opaque_allocations",
@@ -1775,6 +1779,44 @@ def test_lane_chosen_store_beside_a_host_selection_is_refused(form: str) -> None
     x = torch.empty(4, 32, dtype=torch.int32)
     with pytest.raises(helion.exc.BackendUnsupported, match="torch.gather input"):
         _generate(kernel, (x, 1, form), block_sizes=[4])
+
+
+_selection = ModuleType("selection")
+
+
+@pytest.mark.parametrize("bounded", [False, True])
+def test_lane_chosen_store_checks_untraced_load_owners(
+    monkeypatch, bounded: bool
+) -> None:
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def gather(x: torch.Tensor, fixed_choices: hl.constexpr) -> torch.Tensor:
+        a = torch.zeros_like(x)
+        b = torch.zeros_like(x)
+        if fixed_choices:
+            picked = (b, x)[_selection.index]
+        else:
+            picked = b
+            if _selection.index:
+                picked = a
+        seen = torch.zeros_like(x)
+        for lane, row in hl.tile([32, x.size(0)], block_size=[32, None]):
+            c = lane.index
+            r = row.index[:, None]
+            v = x[row, lane] ^ 0x12345678
+            w = torch.gather(v, 1, (c ^ 5)[None, :].expand_as(v).to(torch.int64))
+            hl.store(a, [r ^ 1, c[None, :]], w)
+            seen[row, lane] = picked[row, lane]
+        return seen
+
+    # Both traces read b. Only the skipped assignment can make one warp
+    # read a row written by another on reuse.
+    monkeypatch.setattr(_selection, "index", 0, raising=False)
+    args = torch.empty(4, 32, dtype=torch.int32), bounded
+    if bounded:
+        assert len(_shuffles(_generate(gather, args, block_sizes=[4]))) == 1
+    else:
+        with pytest.raises(helion.exc.BackendUnsupported, match="torch.gather input"):
+            _generate(gather, args, block_sizes=[4])
 
 
 def _stores_into_views(

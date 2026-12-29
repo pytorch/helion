@@ -711,7 +711,9 @@ def _with_fresh_tensor(
     )
     env = with_binding_state(
         SimpleNamespace(
-            input_sources={}, compiler_fact_specialization_facts=frozenset()
+            input_sources={},
+            compiler_fact_specialization_facts=frozenset(),
+            tensor_storage_is_compiler_allocated=lambda value: value is tensor,
         )
     )
     with patch.object(CompileEnvironment, "current", return_value=env):

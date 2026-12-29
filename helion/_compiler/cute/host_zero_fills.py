@@ -90,6 +90,7 @@ from ..variable_origin import BlockSizeOrigin
 from ..variable_origin import TileIdOrigin
 from .host_sum_site import _constant_condition
 from .host_sum_site import fold_constexpr_branches
+from .state import cute_env_state
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -120,7 +121,9 @@ class ZeroFill:
 _F = TypeVar("_F", bound="_ProvenFill")
 
 
-def _zero_factory(statement: ast.AST) -> tuple[str, str, ast.Call] | None:
+def _zero_factory(
+    statement: ast.AST, env: CompileEnvironment
+) -> tuple[str, str, ast.Call] | None:
     """``(target, factory, call)`` for ``target = <zero factory>(...)``."""
     if not (
         isinstance(statement, ast.Assign)
@@ -147,7 +150,14 @@ def _zero_factory(statement: ast.AST) -> tuple[str, str, ast.Call] | None:
         # ``out=`` fills another name's storage; ``requires_grad`` wants the
         # zeros to be a leaf of the autograd graph.
         return None
-    if target_type.fake_value.ndim == 0:
+    # An unproved row width can leave a suffix unwritten on reuse, and
+    # a changed dtype invalidates the fill kernel's own packet width.
+    fake = target_type.fake_value
+    if (
+        fake.ndim == 0
+        or not env.tensor_placement_is_known(fake)
+        or fake in cute_env_state(env).variable_extents
+    ):
         return None
     return target.id, call.func.attr, call
 
@@ -736,7 +746,7 @@ def _host_owned_fills(
     body = analysis.body
     result: list[tuple[ast.Assign, str, str, torch.Tensor]] = []
     for index, statement in enumerate(body[:last_device_loop]):
-        found = _zero_factory(statement)
+        found = _zero_factory(statement, analysis.env)
         if found is None:
             continue
         name, factory, _call = found

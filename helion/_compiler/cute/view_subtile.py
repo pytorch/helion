@@ -1094,6 +1094,8 @@ def _compressed_split_store(
         if (
             env.tensor_input_source(tensor) is not None
             and env.tensor_input_source(output) is not None
+            and not env.tensor_may_select_storage(tensor)
+            and not env.tensor_may_select_storage(output)
         ):
             return False
         return not output_origins.isdisjoint(env.tensor_storage_alternatives(tensor))

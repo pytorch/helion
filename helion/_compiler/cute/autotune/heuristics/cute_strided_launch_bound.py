@@ -256,11 +256,7 @@ class CuteStridedLaunchBoundHeuristic(AutotunerHeuristic):
                 and CuteStridedReductionHeuristic._loads_packets(
                     env, tensor, tile_dim, packet
                 )
-                # A twin is timed for certain, its seed within an allowance:
-                # no twin of packets at a view that the wrapper takes of an
-                # argument, whose base the proof can misplace
-                # (``KNOWN_GAPS.md``,
-                # cute-packet-base-proof-places-views-on-the-stand-in).
+                # The measured twins exclude views of arguments.
                 and _reads_own_base(env, tensor)
                 for tensor, tile_dim in tile_loads
             ):

@@ -1252,7 +1252,19 @@ class CompileEnvironment:
         # code reaches tensors beyond its arguments: one that an earlier call
         # kept, or one held by a callable that it is given (a bound method,
         # ``functools.partial``).
-        self._host_tensors: dict[torch.Tensor, None] = {}
+        # The value distinguishes the allocating tensor itself from views
+        # of its storage (including views that happen to trace at offset 0).
+        self._host_tensors: dict[torch.Tensor, bool] = {}
+        self._unplaced_host_tensors: set[torch.Tensor] = set()
+        # A wrapper selection can reuse the selected arm's fake tensor
+        # instead of creating a synthetic join. Its views share the same
+        # uncertainty. None means that the alternatives are not enumerable.
+        self._host_storage_choices: dict[
+            torch.UntypedStorage, set[torch.UntypedStorage] | None
+        ] = {}
+        self._host_storage_witnesses: dict[torch.UntypedStorage, None] = {}
+        # Indirect native calls with owners tracked by type propagation.
+        self.tracked_host_calls: set[ast.Call] = set()
         # Whether the trace holds a selection: a tensor that is one of
         # several tensors at a launch (``register_tensor_storage_join``).
         self._host_selected_tensor = False
@@ -2398,7 +2410,9 @@ class CompileEnvironment:
     ) -> tuple[Source, int] | None:
         """The input whose runtime base ``fake_tensor`` starts a fixed number of bytes past.
 
-        A direct input is its own owner at offset zero.  A statically exact
+        After a backend records host tensor placements, a wrapper that may
+        move the base at launch leaves the tensor without an owner. Otherwise
+        a direct input is its own owner at offset zero. A statically exact
         view of the storage of exactly one input starts the difference of
         their byte storage offsets past that input's base, so its base residue
         follows from the owner's bound residue whenever that difference is a
@@ -2410,6 +2424,20 @@ class CompileEnvironment:
         sizes and static strides (a dynamic kernel's ``x.view(m, ...)``):
         no size enters the base, which only the register-MMA DAG's
         callers (``cute_tensor_base_is_aligned``) read this way so far.
+        """
+        if not self.tensor_placement_is_known(fake_tensor):
+            return None
+        return self.traced_tensor_alignment_owner(
+            fake_tensor, symbolic_sizes=symbolic_sizes
+        )
+
+    def traced_tensor_alignment_owner(
+        self, fake_tensor: torch.Tensor, *, symbolic_sizes: bool = False
+    ) -> tuple[Source, int] | None:
+        """The owner and displacement in the trace, for launch-guarded copies.
+
+        A wrapper view may have a different displacement at launch. Callers
+        without their own pointer guard must use tensor_alignment_owner.
         """
         owner = self._tensor_alignment_owner(fake_tensor, symbolic_sizes=symbolic_sizes)
         if owner is None or len(owner[2]) > 1:
@@ -2669,6 +2697,21 @@ class CompileEnvironment:
             return v
         return None
 
+    def tensor_may_select_storage(self, tensor: torch.Tensor) -> bool:
+        """Whether a host selection may reuse this tensor's traced storage."""
+        # A pick of a view of x does not make x itself a pick. A placed
+        # host tensor has a path to its input or allocation with no
+        # intervening selection. Its input span can still prove that
+        # every possible owner of the view is apart from another input.
+        return (
+            bool(self._host_storage_choices)
+            and tensor.untyped_storage() in self._host_storage_choices
+            and (
+                tensor not in self._host_tensors
+                or not self.tensor_placement_is_known(tensor)
+            )
+        )
+
     def tensor_storage_provenance(
         self, tensor: torch.Tensor
     ) -> tuple[tuple[torch.UntypedStorage, bool], ...] | None:
@@ -2679,11 +2722,26 @@ class CompileEnvironment:
         source can establish disjointness for that origin.
         """
         storage = tensor.untyped_storage()
-        origins = self._joined_tensor_storage_origins.get(storage, (storage,))
-        if storage in self._invalidated_storage_provenance or any(
-            origin in self._invalidated_storage_provenance for origin in origins
+        joins = self._joined_tensor_storage_origins
+        if self._host_storage_choices and (
+            storage in joins or self.tensor_may_select_storage(tensor)
         ):
-            return None
+            # A choice can feed a join or be a join itself. Check even
+            # the intermediate storages before dropping synthetic ones.
+            alternatives = self.tensor_storage_alternatives(tensor, known_only=True)
+            if any(
+                self._host_storage_choices.get(s, ()) is None
+                or s in self._invalidated_storage_provenance
+                for s in alternatives
+            ):
+                return None
+            origins = tuple(s for s in alternatives if s not in joins)
+        else:
+            origins = joins.get(storage, (storage,))
+            if storage in self._invalidated_storage_provenance or any(
+                origin in self._invalidated_storage_provenance for origin in origins
+            ):
+                return None
         return tuple(
             (origin, origin in self._fresh_allocation_storages) for origin in origins
         )
@@ -2704,6 +2762,7 @@ class CompileEnvironment:
             allocation_storage != input_storage
             and allocation_storage not in self._joined_tensor_storage_origins
             and input_storage not in self._joined_tensor_storage_origins
+            and not self.tensor_may_select_storage(tensor)
             and self.tensor_storage_provenance(allocation)
             == ((allocation_storage, True),)
             and any(
@@ -2746,7 +2805,82 @@ class CompileEnvironment:
         """Record a tensor that the host code holds:
         ``track_runtime_layout_mutations`` watches the storage of each
         across every call of the host code."""
-        self._host_tensors.setdefault(tensor)
+        self._host_tensors.setdefault(tensor, False)
+
+    def record_host_tensor_selection(
+        self, tensor: torch.Tensor, choices: typing.Iterable[torch.Tensor] | None
+    ) -> None:
+        """Record additional possible storage owners of a traced selection.
+
+        Unlike a synthetic join, the result may be one of the candidates
+        itself. Multiple selections can therefore add edges to one storage.
+        """
+        storage = tensor.untyped_storage()
+        if choices is None:
+            self._host_storage_choices[storage] = None
+            return
+        others = {t.untyped_storage() for t in choices}
+        others.discard(storage)
+        # A symbolic index may already have joined all the candidates.
+        others.difference_update(self._joined_tensor_storage_origins.get(storage, ()))
+        if others:
+            existing = self._host_storage_choices.setdefault(storage, set())
+            if existing is not None:
+                existing.update(others)
+
+    def record_host_tensor_placements(
+        self,
+        views: typing.Mapping[torch.Tensor, torch.Tensor],
+        moved: set[torch.Tensor],
+    ) -> None:
+        """Require a proved path from each host tensor to its runtime base.
+
+        A backend supplies the view operations whose traced displacement
+        holds at launch, and tensors that a wrapper may move in place even
+        when the trace sees no change. Storage identity alone cannot tell
+        a relative slice from a view at an absolute storage offset.
+        """
+        # A selection may be the very same Tensor as one of its operands.
+        # The same holds for two arguments passed the same object, even
+        # when the static trace made a distinct stand-in for each. The
+        # binding keys that identity partition.
+        for tensor in tuple(moved):
+            moved.update(self._joined_tensor_metadata_owners.get(tensor, ()))
+        moved_inputs = moved.intersection(self.input_sources)
+        if moved_inputs:
+            identities = {id(self.runtime_value_for_tensor(t)) for t in moved_inputs}
+            moved.update(
+                t
+                for t in self.input_sources
+                if id(self.runtime_value_for_tensor(t)) in identities
+            )
+        # The trace registers a view after its base. A caller can supply
+        # the edges in any order, including for nested view expressions.
+        placed: set[torch.Tensor] = set()
+        for tensor, allocated in self._host_tensors.items():
+            if (
+                tensor in moved
+                or tensor.untyped_storage() in self._invalidated_storage_provenance
+            ):
+                continue
+            if allocated or tensor in self.input_sources or views.get(tensor) in placed:
+                placed.add(tensor)
+        self._unplaced_host_tensors = self._host_tensors.keys() - placed
+        if None in self._host_storage_choices.values():
+            # A skipped assignment can name any input or local, including
+            # one never read through its own name by the device code.
+            self._host_storage_witnesses = dict.fromkeys(
+                t.untyped_storage() for t in self._host_tensors
+            )
+
+    def tensor_placement_is_known(self, tensor: torch.Tensor) -> bool:
+        """Whether a host tensor's traced offset can be used for alignment.
+
+        For a view of an input only its displacement from the input counts.
+        The caller still proves the root's alignment and the displacement's
+        residue. Compiler temporaries are outside the host trace.
+        """
+        return tensor not in self._unplaced_host_tensors
 
     def register_tensor_storage_join(
         self,
@@ -2840,26 +2974,40 @@ class CompileEnvironment:
         return tuple(leaves) or None
 
     def tensor_storage_alternatives(
-        self, tensor: torch.Tensor
+        self, tensor: torch.Tensor, *, known_only: bool = False
     ) -> tuple[torch.UntypedStorage, ...]:
         """Storages that ``tensor`` can have at a launch of a kernel whose
         host code points no tensor at another storage
         (``host_changed_tensor_storage``): its own and, where a host
         selection merged tensors into it, the storage of each of them,
-        through nested selections. Include possible bases of computed
-        subscripts and reshapes even if the example took a copy.
+        through nested selections. Include wrapper choices that reused
+        one arm's storage and possible bases of computed subscripts and
+        reshapes even if the example took a copy.
 
         A view of a selection shares them, and they stay recorded behind a
         call of the host code at which ``tensor_storage_provenance`` discards
-        what it knew.
+        what it knew. An unknown choice may overlap every host tensor.
+        Only ask for ``known_only`` when separately rejecting unknown choices
+        or checking actual overlap at launch.
         """
         found: dict[torch.UntypedStorage, None] = {}
-        pending = [tensor.untyped_storage()]
+        storage = tensor.untyped_storage()
+        if storage in self._host_storage_choices and not self.tensor_may_select_storage(
+            tensor
+        ):
+            return (storage,)
+        pending = [storage]
+        unknown = False
         while pending:
             storage = pending.pop()
             if storage in found:
                 continue
             found[storage] = None
+            choices = self._host_storage_choices.get(storage, ())
+            if choices is None:
+                unknown = True
+            elif choices:
+                pending.extend(choices)
             if storage not in self._fresh_allocation_storages:
                 pending.extend(self.host_subscript_bases.get(storage, ()))
             pending.extend(
@@ -2868,6 +3016,8 @@ class CompileEnvironment:
                     storage, ()
                 )
             )
+        if unknown and not known_only:
+            found.update(self._host_storage_witnesses)
         return tuple(found)
 
     def tensor_storage_is_compiler_allocated(self, fake_tensor: torch.Tensor) -> bool:
@@ -2878,7 +3028,11 @@ class CompileEnvironment:
         source is not enough: input views and dtype-punning aliases lack one
         too while inheriting an arbitrary runtime base.
         """
-        return fake_tensor.untyped_storage() in self._fresh_allocation_storages
+        storage = fake_tensor.untyped_storage()
+        return (
+            storage in self._fresh_allocation_storages
+            and not self.tensor_may_select_storage(fake_tensor)
+        )
 
     def register_compiler_allocation_replacement(
         self, original: torch.Tensor, replacement: torch.Tensor
@@ -2975,6 +3129,10 @@ class CompileEnvironment:
             result.as_strided_(shape, tuple(reversed(strides)), result.storage_offset())
         return True
 
+    def forget_allocation_fill(self, tensor: torch.Tensor) -> None:
+        """Retain the proof of fresh storage when the initial value can vary."""
+        self._zero_filled_allocation_storages.discard(tensor.untyped_storage())
+
     def tensor_storage_is_zero_filled_allocation(
         self, fake_tensor: torch.Tensor
     ) -> bool:
@@ -2985,7 +3143,11 @@ class CompileEnvironment:
         the storage's initial contents only; what the host and the kernel do
         to it afterwards is the caller's proof.
         """
-        return fake_tensor.untyped_storage() in self._zero_filled_allocation_storages
+        storage = fake_tensor.untyped_storage()
+        return (
+            storage in self._zero_filled_allocation_storages
+            and not self.tensor_may_select_storage(fake_tensor)
+        )
 
     def allocation_is_non_overlapping(self, tensor: torch.Tensor) -> bool:
         """Whether ``tensor`` is a fresh wrapper allocation whose layout torch
@@ -3483,6 +3645,8 @@ class CompileEnvironment:
         result = torch.as_strided(
             tensor, tensor.size(), strides, tensor.storage_offset()
         )
+        if self._host_tensors.get(tensor):
+            self._host_tensors[result] = True
         if tensor in self._joined_tensor_metadata_owners:
             # This is an internal representation change, not a runtime view.
             self._joined_tensor_metadata_owners[result] = (
@@ -3531,6 +3695,7 @@ class CompileEnvironment:
         if result_storage in argument_storages:
             return
         self._fresh_allocation_storages.add(result_storage)
+        self._host_tensors[result] = True
         if factory not in (torch.empty_strided, torch.Tensor.new_empty_strided):
             self._torch_laid_out_allocations[result] = (
                 tuple(result.size()),
@@ -3590,6 +3755,7 @@ class CompileEnvironment:
         ):
             return
         self._fresh_allocation_storages.add(result.untyped_storage())
+        self._host_tensors[result] = True
 
     def runtime_value_for_tensor(self, fake_tensor: torch.Tensor) -> object | None:
         """Replay a traced tensor's input source against the current real arguments."""

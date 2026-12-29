@@ -242,8 +242,9 @@ def _staged_rows(
 
     It shapes the seeds only (``_tiled_entries``, and the row groups that
     ``_seed_configs`` plants).  The lowering charges the stage of each config
-    exactly, loads the rows that do not fit from global memory, and refuses a
-    config that stages none (``resident_reductions._plan``).
+    exactly and loads the rows that do not fit from global memory. A saved
+    pipeline can also run without a stage when the wrapper places its rows
+    at a runtime offset (``resident_reductions._plan``).
     """
     capacity = target_facts.per_cta_smem_capacity_bytes(env.device)
     limit = target_facts.static_smem_limit(env.config_spec.target_device_capability)
@@ -270,11 +271,13 @@ def _starts_on_4_bytes(env: CompileEnvironment, tensor: torch.Tensor) -> bool:
     """Whether the resident lowering knows that a tensor of the kernel starts on a
     multiple of 4 bytes (``proven_resident_tensor_alignments``).  Of a view of an argument
     it knows nothing."""
-    storage = tensor.untyped_storage()
-    if any(source.untyped_storage() == storage for source in env.input_sources):
+    if not env.tensor_storage_is_compiler_allocated(tensor):
         return env.tensor_input_source(tensor) is not None and base_aligned_for_seed(
             env, tensor, 4
         )
+    # A fresh storage base does not fix where the wrapper puts a view of it.
+    if not env.tensor_placement_is_known(tensor) or not env.traced_strides_hold(tensor):
+        return False
     offset = tensor.storage_offset()
     return _is_static(offset) and int(offset) * tensor.dtype.itemsize % 4 == 0
 

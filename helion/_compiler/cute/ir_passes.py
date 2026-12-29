@@ -58,6 +58,9 @@ def judge_host_values_pass(
     output promotion below turns an allocation's ``dtype=`` into a
     ``torch.float32`` that the trace never typed, which is no construct of
     the list."""
+    from .input_view_layout import record_view_placements
+
+    record_view_placements()
     cute_env_state(
         CompileEnvironment.current()
     ).unlisted_host_code = unheld_host_value()

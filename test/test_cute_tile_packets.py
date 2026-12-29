@@ -576,9 +576,9 @@ def test_elements_that_share_an_address_take_no_seed() -> None:
 
 
 def test_a_view_that_the_wrapper_places_takes_no_seed() -> None:
-    """The proof of a packet's base may place such a view elsewhere (KNOWN_GAPS.md,
-    cute-packet-base-proof-places-views-on-the-stand-in), and the kernel may have no
-    other packets.  A cache of AOT bundles ranks the seeds of the others again."""
+    """An absolute storage offset of 5 gives no fixed displacement from the
+    input pointer (``input_view_layout.record_view_placements``). A cache of
+    AOT bundles ranks the seeds that depend on addresses again."""
     for kernel in (_copy_of_a_view, _add_to_a_view):
         assert not _seeds(cpu_bind(kernel, (torch.empty(256 * 64 + 5),)))
     bound = cpu_bind(_transposed, (torch.empty(256, 64), torch.empty(256, 64)))

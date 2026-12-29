@@ -602,6 +602,7 @@ def owned_writes(grid: LaneGrid, lane_chosen: list[Node], nodes: list[Node]) -> 
         return env.tensor_storage_provenance(tensor) is None or not (
             env.tensor_storage_is_compiler_allocated(tensor)
             or tensor.untyped_storage() in inputs
+            and not env.tensor_may_select_storage(tensor)
         )
 
     writes: dict[Node, tuple[torch.Tensor, np.ndarray, np.ndarray]] = {}

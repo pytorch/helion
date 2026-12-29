@@ -1919,9 +1919,8 @@ def _plan(
     # alignment still includes z*B at *every* CTA. Never round B down to a
     # whole number of rows.
     # A tensor that the wrapper places, ``buf.as_strided(size, stride, 5)``, may start
-    # elsewhere than the trace has it (KNOWN_GAPS.md,
-    # cute-packet-base-proof-places-views-on-the-stand-in and
-    # cute-packet-base-proof-reads-a-wrapper-offset-at-the-trace), and so may an
+    # elsewhere than the trace has it (see input_view_layout.record_view_placements).
+    # The same applies to an
     # argument of an unversioned AOT bundle.  ``addresses_are_traced`` keeps this and
     # the rows above to kernels that have no such tensor, not even one that they store
     # to: how the loads are staged also decides which stores are.
@@ -3461,12 +3460,10 @@ def transposed_sum_sites(
     can have elsewhere than the trace: the packets that fill the image rely on its
     place.  Only arguments, new tensors and views of these count, if the host code ahead
     of the loop makes them of literals and of the arguments' layouts, which the key of a
-    binding holds (``pointer_preserving_views``).  (KNOWN_GAPS.md has four entries on
-    other tensors:
-    cute-packet-base-proof-places-views-on-the-stand-in,
-    cute-packet-base-proof-reads-a-wrapper-offset-at-the-trace,
-    cute-view-proof-follows-slice-bounds-the-key-does-not-hold and
-    dispatch-does-not-key-guarded-values.)"""
+    binding holds (``pointer_preserving_views``).  See
+    ``input_view_layout.record_view_placements`` for the placement proof and
+    ``dispatch-does-not-key-guarded-values`` in KNOWN_GAPS.md for limits on what a
+    binding holds."""
     from ...language import memory_ops
     from ...language.atomic_ops import ATOMIC_OPS
     from .analysis.match_common import node_tensor

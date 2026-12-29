@@ -146,7 +146,7 @@ def _admitted_fill(
     kernel's device of a dtype the kernel spells, of fewer than
     ``MAX_FILL_NUMEL`` elements when its element count is static (a dynamic
     count is checked on the host at launch, ``zero_fill_kernel_launch``)."""
-    found = _zero_factory(statement)
+    found = _zero_factory(statement, env)
     if found is None:
         return None
     target, factory, call = found

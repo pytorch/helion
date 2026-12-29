@@ -1017,7 +1017,10 @@ def test_seed_pointer_offset_uses_each_aliased_dtype_in_bytes() -> None:
     assert owner.data_ptr() % 16 == 0
     alias = owner.view(torch.bfloat16)
     env = Mock()
-    env.input_sources = (owner,)
+    env.input_sources = {owner: env.tensor_input_source.return_value}
+    env.tensor_storage_is_compiler_allocated.return_value = False
+    env.tensor_placement_is_known.return_value = True
+    env.traced_strides_hold.return_value = True
     registered = Mock()
     registered.sources = (env.tensor_input_source.return_value,)
     env.runtime_input_specializations = {
@@ -1031,7 +1034,7 @@ def test_seed_pointer_offset_uses_each_aliased_dtype_in_bytes() -> None:
     # An unaligned input and an offset can cancel for this one example.
     # The binding only proves individually aligned input and view offsets.
     misaligned = torch.empty(32, dtype=torch.bfloat16)[1:]
-    env.input_sources = (misaligned,)
+    env.input_sources = {misaligned: env.tensor_input_source.return_value}
     env.live_example_input.return_value = misaligned
     assert misaligned[7:].data_ptr() % 16 == 0
     assert not _seed_base_is_aligned(env, misaligned[7:], 16)
@@ -1039,7 +1042,7 @@ def test_seed_pointer_offset_uses_each_aliased_dtype_in_bytes() -> None:
     # An int64 input may be viewed as BF16, but the binding does not
     # register an int64 input's pointer residue in its cache key.
     integer_owner = torch.empty(32, dtype=torch.int64)
-    env.input_sources = (integer_owner,)
+    env.input_sources = {integer_owner: env.tensor_input_source.return_value}
     env.live_example_input.return_value = integer_owner
     registered.sources = ()
     assert not _seed_base_is_aligned(env, integer_owner.view(torch.bfloat16), 16)

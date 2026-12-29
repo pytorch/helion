@@ -34,19 +34,14 @@ if TYPE_CHECKING:
 
 
 def _reads_own_base(env: CompileEnvironment, tensor: torch.Tensor) -> bool:
-    """Whether codegen's base proof (``cute_tensor_base_is_aligned``) reads
-    the base of ``tensor`` from no other tensor: a kernel argument is its own
-    owner there, and a tensor the kernel allocates has none.
+    """Keep these seeds on direct arguments and wrapper allocations.
 
-    A view that the wrapper takes of an argument is placed by the argument's
-    stand-in in the trace, which is at the start of its storage, so a view
-    at an absolute storage offset of an argument that is itself an offset
-    view can be proven aligned where it is not (``KNOWN_GAPS.md``,
-    cute-packet-base-proof-places-views-on-the-stand-in), and the trace does
-    not tell that view from a slice of the argument.  Codegen may take the
-    loads and stores of such a view as packets; a seed counts on none.  It
-    is a config the search times, the lead seed right after the default, and
-    a packet at a base that is not aligned faults."""
+    Codegen can also prove a relative view of an argument. Seeding such
+    layouts would change which configs are timed first, so retain the
+    narrower seed policy. An unplaced view has no alignment owner either.
+    """
+    if not env.tensor_placement_is_known(tensor):
+        return False
     owner = env.tensor_alignment_owner(tensor)
     return owner is None or owner[0] == env.tensor_input_source(tensor)
 
@@ -384,7 +379,7 @@ class CuteColumnPerSmHeuristic(AutotunerHeuristic):
         ``register_persistent_vec_alignment_specializations``), the base of
         a kernel argument or of a tensor the kernel allocates
         (``_reads_own_base``: no packet at a view that the wrapper takes of
-        an argument, where the proof can be wrong).
+        an argument).
 
         That goes for each load of the tile's columns, not for the slab's
         alone: rendered on CPU, a second operand that is no packet (fp64, at

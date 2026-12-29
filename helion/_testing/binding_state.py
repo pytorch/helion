@@ -25,6 +25,7 @@ _READERS = (
     "keyed_hint",
     "live_example_input",
     "input_residues_hold_modulo",
+    "tensor_placement_is_known",
     "traced_strides_hold",
 )
 
@@ -42,6 +43,7 @@ def with_binding_state(env: _Env) -> _Env:
     stub = cast("Any", env)
     stub.guard_facts_enforced = True
     stub.input_dtypes_enforced = True
+    stub._unplaced_host_tensors = set()
     if isinstance(env, CompileEnvironment):
         stub._dispatch_guards_enforced = contextvars.ContextVar(
             f"stub_dispatch_guards_enforced_{id(env)}", default=True

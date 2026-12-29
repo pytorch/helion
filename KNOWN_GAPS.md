@@ -1480,8 +1480,7 @@ inputs with two seeds, six element layouts and three loop layouts.
 ## tensor-storage-property-taken-at-trace-time
 
 - Area: Host tracing of `x.storage_offset()`, `x.data_ptr()` and
-  `x.is_contiguous()` on all backends, including CuTe's proof of which
-  thread writes each element (`lane_functions.owned_writes`).
+  `x.is_contiguous()` on all backends.
 - What is wrong: The read is evaluated on the trace tensor and held as a
   constant.
 
@@ -1502,9 +1501,9 @@ inputs with two seeds, six element layouts and three loop layouts.
   interpreter, CuTe thread by thread) the 9 of 12 calls per backend with a
   view not at offset 0 compute with 0, and `x.data_ptr() % 1024` adds 0.
 
-  On CuTe a folded offset can also select the wrong tensor for the
-  ownership proof. With `picked = a if x.storage_offset() else b`, the
-  compiler can prove writes for `b` beside a load of `a`.
+  CuTe now checks both possible owners for a store through
+  `picked = a if x.storage_offset() else b` beside a load of `a`.
+  See `test_lane_chosen_store_beside_a_host_selection_is_refused`.
 
   With dynamic shapes, reading a symbolic offset before the loop can
   use the current offset. In a loop or subscript it can raise
@@ -8027,118 +8026,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   last writes the file, which serves the calls of other shapes), and
   `test_dynamic_standalone_checks_baked_inputs` its two checks.
 
-## cute-view-proof-follows-slice-bounds-the-key-does-not-hold
-
-- Area: CuTe input-view proof (`input_view_copy_facts`) for relative slices
-  with module-global bounds in static-shape kernels, read by the collective
-  matmul and tcgen05 alignment checks.
-- What is wrong: the proof follows any subscript with non-tensor values and
-  proves the view from the slice's traced offset, but the binding key does
-  not hold module globals read by host code.
-
-  ```python
-  limits = types.ModuleType("limits")
-  limits.start, limits.stop = 0, 64
-
-  @helion.kernel(backend="cute", static_shapes=True)
-  def sliced(w):
-      w1 = w[:, limits.start : limits.stop]
-      out = torch.empty_like(w1)
-      for tile_m, tile_n in hl.tile(w1.size()):
-          out[tile_m, tile_n] = w1[tile_m, tile_n]
-      return out
-  ```
-
-  For a bf16 `w` of `[64, 72]` with `input_tensor_metadata` registered and
-  base alignment given, the view at `0:64` gets 16-byte copy facts. With
-  bounds `1:65` the `specialization_key` is the same and `Kernel.bind`
-  returns the first binding, while the view starts 2 bytes into the input.
-  Measured on CPU. No kernel ran on a device, and the readers' use of the
-  facts is from code reading.
-- Since: on `main` when the entry was added.
-- Why deferred: declining bounds that read unkeyed values, or all
-  non-literal bounds, changes the copies and TMA loads of collective matmul
-  and tcgen05 kernels, which only GPU lanes and timings can judge.
-- Pinned by: none.
-
-## cute-packet-base-proof-places-views-on-the-stand-in
-
-- Area: CuTe packet base-pointer proof (`tensor_alignment_owner`,
-  `cute_tensor_base_is_aligned`), static-shape wrapper views at an absolute
-  storage offset of an offset input.
-- What is wrong: the proof adds the input's keyed residue to the traced
-  offset difference, but the static-shape stand-in sits at storage offset
-  0, so an absolute view is misplaced by the input's own offset.
-
-  ```python
-  @helion.kernel(
-      backend="cute",
-      static_shapes=True,
-      ignore_warnings=[helion.exc.TensorOperationInWrapper],
-  )
-  def column_sum(b):
-      v = b.as_strided((2048, 764), (768, 1), 5)
-      out = torch.empty([764], dtype=torch.float32, device=b.device)
-      for tile_c in hl.tile(764):
-          out[tile_c] = torch.sum(v[:, tile_c], 0)
-      return out
-
-  b = torch.randn(2048 * 768 + 8, device="cuda")[3:]
-  ```
-
-  `b` starts 12 bytes into its storage and `v` 20 bytes, yet the proof
-  reads `(12 + 20) % 16 == 0`. The first `CuteStridedReductionHeuristic`
-  seed emits eight `_cute_load_v16b_if` loads of `v` and the call stops
-  with `CUDA error: misaligned address`, measured on a B200. Other readers
-  of the proof are inferred, not measured.
-- Since: on `main` when the entry was added.
-- Why deferred: the trace cannot tell a slice from an absolute view.
-  Guarding the input's storage offset or moving the stand-in changes
-  bindings, generated code and timing of kernels whose slice packets are
-  right today.
-- Pinned by: none.
-
-## cute-packet-base-proof-reads-a-wrapper-offset-at-the-trace
-
-- Area: CuTe packet base-pointer proofs in `memory_ops.py`
-  (`cute_tensor_base_is_aligned`, `tensor_proven_base_alignment`,
-  `tensor_has_specialized_base_alignment`) and `resident_reductions.py`
-  (`proven_resident_tensor_alignments`), static-shape wrappers that
-  place a tensor by a run-time input value.
-- What is wrong: the wrapper computes with each call's tensors while the
-  trace reads stand-ins at storage offset 0.
-
-  ```python
-  @helion.kernel(
-      backend="cute",
-      static_shapes=True,
-      ignore_warnings=[helion.exc.TensorOperationInWrapper],
-  )
-  def clone_view_sum(x):
-      v = x.clone().as_strided((2048, 764), (768, 1), x.storage_offset())
-      out = torch.empty([764], dtype=torch.float32, device=x.device)
-      for tile_c in hl.tile(764):
-          out[tile_c] = torch.sum(v[:, tile_c], 0)
-      return out
-
-  x = torch.randn(2048 * 768 + 8, device="cuda")[1:]
-  ```
-
-  The trace places `v` at offset 0 of an allocation no input owns and takes
-  it as 16-byte aligned, while the call places it 4 bytes into the clone.
-  Bound on CPU, config `block_sizes=[64], num_threads=[16, 8],
-  cute_vector_widths=[1, 4], reduction_loops=[128], cute_vloop_sink=True`
-  renders one `_cute_load_v16b_if` load of `v` with no launched pointer
-  test. Not run on a GPU. The in-place `as_strided_` input form is not
-  measured. Fragment packet routes test the launched pointer and are
-  unaffected.
-- Since: on `main` when the entry was added.
-- Why deferred: a sound proof needs offsets in the binding key or a
-  launched pointer test at each packet. Either changes bindings or
-  generated code and timing across about 60 call sites, which needs GPU
-  measurements of each lowering.
-- Pinned by: none.
-
 ## dispatch-does-not-key-guarded-values
 
 - Area: binding dispatch (`BoundKernel._guarded_input_facts`,
@@ -8235,50 +8122,37 @@ inputs with two seeds, six element layouts and three loop layouts.
 
 ## cute-packets-trust-what-the-wrapper-read
 
-- Area: CuTe packets into or beside a tensor that the wrapper makes, picks or
-  resizes by a value the binding's key does not hold. That is every packet that
-  does not ask `launches_traced_tensors()`: those of a kernel's first root loop,
-  of any root loop whose tiles are whole packets, of the rows of a reduction,
-  and those that `cute_asm_packets=True` brings around inline assembly.
-- What is wrong: the trace has that value as a literal, and a later call with
-  another one runs the same code. The key holds a plain number by its type
-  alone, and no attribute of a module
-  (`dispatch-does-not-key-guarded-values`).
+- Area: CuTe reductions over rows whose length the wrapper changes after
+  binding. See `dispatch-does-not-key-guarded-values`.
+- What is wrong: the alignment proof now keeps packets off an unproved
+  row. The reduction can still count the columns it saw at bind. Let
+  `limits` be a module with a mutable integer `which`.
 
   ```python
-  CONFIG = helion.Config(
-      block_sizes=[1, 64], num_threads=[0, 16], cute_vector_widths=[1, 4]
-  )
-
-  @helion.kernel(backend="cute", static_shapes=True, config=CONFIG)
-  def doubled(x: torch.Tensor, n: int) -> torch.Tensor:
-      rows = x.new_zeros((8, 64 + (n > 64)))
-      for i, j in hl.tile([8, 64]):
-          rows[i, j] = 2 * x[i, j]
-      return rows
+  @helion.kernel(backend="cute", static_shapes=True, config=helion.Config(
+      block_sizes=[2], num_threads=[2, 16], cute_vector_widths=[4, 1],
+      reduction_loops=[64],
+  ))
+  def total(x, given, out):
+      shape = x.new_empty((8, 64 + limits.which)).shape
+      v = (given.view, given.resize_)[limits.which](shape)
+      for i in hl.tile(8):
+          out[i] = given[i, :].sum(-1)
+      return out
   ```
 
-  With an fp32 `x` of `[8, 64]`, `n=16` is right and `n=65` after it stops
-  with `CUDA error: misaligned address`: the second row starts 4 bytes off a
-  packet's boundary. The same loop behind another root loop does so too, and
-  so does `x.new_zeros((8, 64), dtype=limits.dtype)` once `limits.dtype` goes
-  from float32 to bfloat16. With int32, 507 of 512 values are wrong, as the
-  packets hold the bits of floats. With
-  `rows = (x.new_zeros((8, 64)), x)[limits.which]` and a second store
-  `out[i, j] = x[i, j] + 1` in the loop, 507 values of `out` are wrong once
-  `limits.which` is 1: `x` is loaded ahead of the store that then writes it.
-
-  The packets of `rows[i, :].sum(-1)` stop the GPU at `n=65` in the same way,
-  also in a later root loop. So do those of an argument `given` that the
-  wrapper changes with `(given.view, given.resize_)[limits.which](shape)`, once
-  `limits.which` is 1 and `shape` has 65 values in a row.
-  Measured on a B200 with CuTe DSL 4.8.1.
-- Since: on `main` when the entry was added, and at `c8be4f830`.
-- Why deferred: these packets are those of most kernels whose wrapper makes
-  its output, and without them such kernels get slower. A proof of where the
-  wrapper places a tensor does not answer it, since the length, the type or
-  the pick is what the trace read. A test of the layout at the launch has to
-  go around every route that makes packets.
+  Bind with `limits.which = 0` and reuse with 1. Give each call an fp32
+  `x` of shape `[8, 64]`, a fresh `torch.ones(1024)[:512].view(8, 64)`
+  as `given` and an `out` of length 8. The second call has 65 ones per
+  row. The CPU thread model sums 64 in every row, also after another
+  root loop. The generated code on `8d0f08a77` has the same constant
+  extent and can also issue misaligned loads. The original packet
+  failures for a folded width, a mutable dtype and a selected output
+  are covered by `test/test_cute_input_view_layout.py`.
+- Since: on `main` at `8d0f08a77`.
+- Why deferred: the input's keyed shape predates the indirect metadata
+  write. Fixing the extent requires tracking the effect of the selected
+  method across aliases and specializing or re-planning the reduction.
 - Pinned by: none.
 
 ## a-pick-between-arguments-launches-on-the-traced-one

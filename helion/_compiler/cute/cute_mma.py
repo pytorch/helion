@@ -2053,14 +2053,18 @@ def _grouped_sink_can_be_read(
     """
     if env.host_changed_tensor_storage:
         return True
+    # This rejects known conflicts. Unknown choices already lose the fresh
+    # sink proof, so the launcher's alias guard checks the actual tensors.
     kept = {id(tensor.untyped_storage()) for tensor in env.input_sources}
     for read in _grouped_worklist_load_bases(cg):
         if read is not None:
             kept.update(
-                id(storage) for storage in env.tensor_storage_alternatives(read)
+                id(storage)
+                for storage in env.tensor_storage_alternatives(read, known_only=True)
             )
     return any(
-        id(storage) in kept for storage in env.tensor_storage_alternatives(output)
+        id(storage) in kept
+        for storage in env.tensor_storage_alternatives(output, known_only=True)
     )
 
 
@@ -2818,7 +2822,7 @@ def _tcgen05_tma_tensor_is_aligned(
     and the TMA-store destination.
     """
     from .input_view_layout import input_view_copy_facts
-    from .memory_ops import tensor_has_specialized_tma_alignment
+    from .memory_ops import input_had_tma_alignment
     from .promote_output_axis import _fresh_tensors
 
     if tensor in cute_env_state(env).proven_tma_inputs:
@@ -2829,7 +2833,11 @@ def _tcgen05_tma_tensor_is_aligned(
         # ``register_captured_tma_alignment_specialization``)
         or env.captured_tensor_source(tensor) is not None
     ):
-        return tensor_has_specialized_tma_alignment(env, tensor)
+        # A host call may have moved a direct argument. Dense and worklist
+        # TensorMaps check the actual pointer and layout again at launch.
+        return input_had_tma_alignment(env, tensor)
+    if not env.tensor_placement_is_known(tensor):
+        return False
     # Integer helpers in the host code (``helion.cdiv``, a registered
     # tunable) and zero-argument ``hl.barrier()`` phase separators cannot
     # reach or re-seat tensor storage, so fresh factory allocations keep
@@ -26268,7 +26276,7 @@ def plan_tcgen05_pipeline(
         rhs_rank3_grouped_proof.k_mask if rhs_rank3_grouped_proof is not None else None
     )
     if requested_schedule is not None:
-        from .memory_ops import tensor_has_specialized_base_alignment
+        from .memory_ops import input_base_was_aligned
 
         lhs_source_fake = (
             lhs_info.logical_fake
@@ -26380,7 +26388,7 @@ def plan_tcgen05_pipeline(
             "aligned_shared_rhs_bases": (
                 not tcgen05_shared_rhs
                 or all(
-                    tensor_has_specialized_base_alignment(env, tensor, 16)
+                    input_base_was_aligned(env, tensor, 16)
                     for tensor in (lhs_source_fake, rhs_source_fake)
                 )
             ),

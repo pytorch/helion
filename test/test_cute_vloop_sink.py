@@ -1604,14 +1604,14 @@ def _memory_order(loop: ast.For, bases: dict[str, str]) -> list[str]:
             "packet y",
             "packet u, load rows, flush y, packet u, masked_packet z, flush out",
         ),
-        # The lanes load and store ``y`` one by one: the wrapper can make ``other`` a
-        # second name of it.
+        # The wrapper can make other a second name of y. Its placement
+        # is unknown, so the lanes store it one by one before reading y.
         (
             _load_a_row_behind_a_second_name,
             False,
             "packet x",
             (
-                "flush other, packet u, load rows, load y, store y, packet u, "
+                "store other, packet u, load rows, load y, store y, packet u, "
                 "masked_packet z, flush out"
             ),
         ),
@@ -2801,8 +2801,7 @@ def test_no_packet_seed_beside_the_register_tile_for_a_view_of_the_wrapper(
     cpu_only: None, kernel: helion.Kernel
 ) -> None:
     """Where such a view starts is what codegen's proof can get wrong
-    (``KNOWN_GAPS.md``, cute-packet-base-proof-places-views-on-the-stand-in and
-    cute-packet-base-proof-reads-a-wrapper-offset-at-the-trace), and no other seed of
+    (see ``input_view_layout.record_view_placements``), and no other seed of
     this kernel loads packets."""
     flat = torch.empty(512 * 8226 + 16)[1:]
     spec = cpu_bind(kernel, (flat,)).config_spec

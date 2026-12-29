@@ -1819,14 +1819,9 @@ def rows_flagged_into_a_view(
 
 
 def test_slices_of_a_wrapper_view_get_no_packet_rows() -> None:
-    # The base proof places a view that the wrapper takes of an argument by
-    # the argument's stand-in, which starts its storage (``KNOWN_GAPS.md``,
-    # cute-packet-base-proof-places-views-on-the-stand-in), and the packet
-    # row is timed for certain, the first seed with packets for most of its
-    # kernels.  A kernel that walks such a view in a packet dtype gets none,
-    # along the row and along a slice swept beside it, however the view is
-    # placed (the trace does not tell); the same rows in arguments of their
-    # own are seeded.
+    # Keep the packet row seed off wrapper views of arguments, both on
+    # the row itself and on a slice swept beside it. The same rows in
+    # arguments of their own are seeded.
     name = CuteFlooredPacketRowHeuristic.name
 
     def bind(fn: Callable[..., object], *args: torch.Tensor) -> BoundKernel:

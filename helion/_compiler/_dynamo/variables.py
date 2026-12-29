@@ -449,7 +449,7 @@ def _bound_memory_destinations(
     # views as an inlined device store, without leaving any FX node.
     for receiver in bound.env.host_written_tensors:
         owners = {name for name, tensor in arguments.items() if tensor is receiver}
-        if owners:
+        if owners and not bound.env.tensor_may_select_storage(receiver):
             actual.update(owners)
         else:
             record_view_write(receiver)
@@ -485,7 +485,8 @@ def _bound_memory_destinations(
                 unknown_write = True
                 continue
             direct = [name for name, v in arguments.items() if v is value]
-            if direct:
+            # A wrapper selection may have reused an argument's fake tensor.
+            if direct and not bound.env.tensor_may_select_storage(value):
                 actual.update(direct)
                 if keyword_sites and isinstance(
                     location := node.meta.get("location"), SourceLocation

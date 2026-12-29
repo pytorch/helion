@@ -10,7 +10,7 @@ from typing import cast
 import torch
 
 from ..ast_extension import statement_from_string
-from .memory_ops import tensor_has_specialized_base_alignment
+from .memory_ops import input_base_was_aligned
 from .published_scalars import _integer_slot
 from .published_scalars import immutable_publications
 
@@ -199,7 +199,7 @@ def materialize_packet_load(
     if (
         not value.shape
         or value.dtype not in PACKET_DTYPES
-        or not tensor_has_specialized_base_alignment(compiler.env, tensor.value, 16)
+        or not input_base_was_aligned(compiler.env, tensor.value, 16)
     ):
         return None
     # One packet is four scalars: 16, 8, or 4 bytes. Four lanes keep the loop

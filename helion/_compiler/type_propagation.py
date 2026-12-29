@@ -330,6 +330,7 @@ class TypePropagation(ast.NodeVisitor):
         self.range_symbols: set[sympy.Basic] = set()
         self.host_reads: dict[ast.AST, tuple[str, int | None]] = {}
         self.host_read_names: set[str] = set()
+        self._tracked_selected_results: set[torch.Tensor] = set()
         self.untraced_host_unpack = False
         # Stack of (is_hl_grid, ast id, literal-one-extent) for enclosing
         # device loops, used by the nested-loop collapse diagnostic below.
@@ -1549,7 +1550,8 @@ class TypePropagation(ast.NodeVisitor):
         else:
             result = func.propagate_call(tuple(args), kwargs, self.origin())  # pyrefly: ignore [bad-argument-type]
         if not self.device_loop_depth and isinstance(result, TensorType):
-            owners = self._selected_call_owners(node)
+            kind, native = self._host_callee_kind(node.func)
+            owners = self._selected_call_owners(node, kind)
             if (
                 owners is None
                 and isinstance(func, NestedFunctionType)
@@ -1558,6 +1560,7 @@ class TypePropagation(ast.NodeVisitor):
             ):
                 # Observe the nested result in the caller's scope. Its
                 # storage already links to the inner call's operands.
+                native = result.fake_value in self._tracked_selected_results
                 owners = []
             if owners is not None:
                 result = self._runtime_tensor_result(
@@ -1568,6 +1571,14 @@ class TypePropagation(ast.NodeVisitor):
                 # launch. The other supported calls always allocate or always
                 # alias, so their sample already identifies the storage owner.
                 result = self._runtime_tensor_result(node, result, base=reshape_input)
+            if native:
+                env = CompileEnvironment.current()
+                if owners is not None:
+                    self._tracked_selected_results.add(result.fake_value)
+                if owners is not None or env.tensor_storage_is_compiler_allocated(
+                    result.fake_value
+                ):
+                    env.tracked_host_calls.add(node)
         if (
             approximate_expansion
             and not isinstance(result, CollectionType)
@@ -2292,8 +2303,13 @@ class TypePropagation(ast.NodeVisitor):
 
     def _host_callee_kind(
         self, callee: ast.expr
-    ) -> Literal["direct", "lookup", "selected"]:
-        """Follow aliases and constexpr choices to the expression called at launch."""
+    ) -> tuple[Literal["direct", "lookup", "selected"], bool]:
+        """Follow local aliases and constexpr choices to the runtime callee.
+
+        Also keep whether an indirect call resolves to native operations
+        whose possible storage owners typing can account for. A user
+        function can return a captured tensor outside its operands.
+        """
         lookup = False
         seen: set[str] = set()
         while True:
@@ -2306,7 +2322,7 @@ class TypePropagation(ast.NodeVisitor):
                     and isinstance(callee.value, ExtendedAST)
                     and isinstance(callee.value._type_info, TensorType)
                 ):
-                    return "direct"
+                    return "direct", False
                 callee = callee.value
             elif isinstance(callee, ast.Name):
                 assert isinstance(callee, ExtendedAST)
@@ -2315,7 +2331,7 @@ class TypePropagation(ast.NodeVisitor):
                     isinstance(info, NestedFunctionType)
                     and info.func_node.name == callee.id
                 ):
-                    return "direct"
+                    return "direct", False
                 if callee.id not in self._host_index_bindings[2]:
                     # A local alias of a user module attribute reads it again
                     # at launch. Framework imports have a fixed GlobalOrigin.
@@ -2324,22 +2340,28 @@ class TypePropagation(ast.NodeVisitor):
                         and info is not None
                         and isinstance(info.origin, AttributeOrigin)
                     ):
-                        return "selected"
-                    return "lookup" if lookup else "direct"
+                        return "selected", False
+                    return ("lookup" if lookup else "direct"), (
+                        (bool(seen) or lookup) and self._native_host_receiver(callee)
+                    )
                 source = self._host_call_source(callee.id)
                 if source is None or callee.id in seen:
-                    return "selected"
+                    return "selected", False
                 seen.add(callee.id)
                 callee = source
-            elif (
-                isinstance(callee, ast.IfExp)
-                and (truth := self._fixed_host_test(callee.test)) is not None
-            ):
+            elif isinstance(callee, ast.IfExp):
+                truth = self._fixed_host_test(callee.test)
+                if truth is None:
+                    return "selected", all(
+                        isinstance(arm, ast.Attribute)
+                        and self._native_host_receiver(arm.value)
+                        for arm in (callee.body, callee.orelse)
+                    )
                 callee = callee.body if truth else callee.orelse
             elif isinstance(callee, ast.Subscript):
                 item = self._fixed_host_item(callee)
                 if item is None:
-                    return "selected"
+                    return "selected", False
                 lookup = True
                 callee = item
             elif (
@@ -2357,7 +2379,22 @@ class TypePropagation(ast.NodeVisitor):
                 lookup = True
                 callee = callee.args[0]
             else:
-                return "selected"
+                return "selected", False
+
+    @staticmethod
+    def _native_host_receiver(node: ast.expr) -> bool:
+        # A module attribute can supply a different bound receiver on reuse.
+        if not isinstance(node, ast.Name) or not isinstance(node, ExtendedAST):
+            return False
+        info = node._type_info
+        if isinstance(info, TensorType):
+            return isinstance(info.origin, ArgumentOrigin)
+        return (
+            isinstance(info, LiteralType)
+            and info.value is torch
+            and isinstance(info.origin, GlobalOrigin)
+            and info.origin.name == "torch"
+        )
 
     @staticmethod
     def _host_operand_tensors(node: ast.AST) -> list[torch.Tensor]:
@@ -2392,9 +2429,10 @@ class TypePropagation(ast.NodeVisitor):
             arm = arm.operand
         return isinstance(arm, ast.Constant) and type(arm.value) in (int, float, bool)
 
-    def _selected_call_owners(self, call: ast.Call) -> list[torch.Tensor] | None:
+    def _selected_call_owners(
+        self, call: ast.Call, kind: Literal["direct", "lookup", "selected"]
+    ) -> list[torch.Tensor] | None:
         """Collect tensor operands and bound receivers without replaying the call."""
-        kind = self._host_callee_kind(call.func)
         if kind == "direct":
             return None
         # Even a fixed lookup can apply a view to a runtime choice of inputs.

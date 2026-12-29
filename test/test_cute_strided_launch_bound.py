@@ -741,34 +741,29 @@ def _column_partial_sums_copied_to_a_view(
 
 
 def test_packets_of_a_wrapper_view_get_no_twin(render_target: None) -> None:
-    """The base proof places a view that the wrapper takes of an argument
-    by the argument's stand-in, which starts its storage (``KNOWN_GAPS.md``,
-    cute-packet-base-proof-places-views-on-the-stand-in).  A twin is timed
-    for certain where its seed is timed within an allowance, so a kernel
-    that loads or stores its tile's packets through such a view gets none,
-    however the view is placed (the trace does not tell); the strided seeds
-    stay."""
+    """No twin for a wrapper view. Only an aligned slab gets a packet seed."""
     elements = 64 * 128 * 768
     assert _twins(_bound(_column_partial_sums, (64, 128, 768)))
-    # 14 bytes into its storage and 2 more for the view: read as 16 bytes
-    # in, and 2 bytes into a packet.
+    # The view is two bytes into storage, irrespective of the input's
+    # fourteen-byte offset.
     odd = torch.empty(elements + 8, dtype=torch.bfloat16)[7:]
     assert odd.as_strided((64, 128, 768), (98304, 768, 1), 1).data_ptr() % 16 == 2
     for kernel, args in (
-        # The slab reshaped from an argument that starts its storage, where
-        # the proof is right,
+        # A reshape preserves its argument's pointer.
         (
             _column_partial_sums_of_a_view,
             (torch.empty(elements, dtype=torch.bfloat16),),
         ),
-        # loaded through the view at an offset of the wrapper's choosing,
+        # The absolute slab starts two bytes into storage.
         (_column_partial_sums_of_an_absolute_view, (odd,)),
-        # and stored to one.
+        # The slab is aligned and only the destination is unplaced.
         (
             _column_partial_sums_copied_to_a_view,
             (torch.empty(64, 128, 768, dtype=torch.bfloat16), odd),
         ),
     ):
         spec = cpu_bind(kernel, args).config_spec
-        assert "cute_strided_reduction" in spec.autotuner_heuristics
+        assert ("cute_strided_reduction" in spec.autotuner_heuristics) is (
+            kernel is not _column_partial_sums_of_an_absolute_view
+        )
         _check_bound_without_a_twin(spec)

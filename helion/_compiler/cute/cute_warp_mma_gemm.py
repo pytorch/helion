@@ -1141,7 +1141,7 @@ def codegen_warp_mma_gemm(cg: GenerateAST) -> bool:
     """Replace the device body by the register-MMA GEMM of the recorded match."""
     from .cute_mma import grouped_sink_alias_plan
     from .cute_mma import grouped_sink_compiled_strides
-    from .memory_ops import cute_tensor_base_is_aligned
+    from .memory_ops import traced_base_is_aligned
 
     df = cg.device_function
     match = df.cute_state.root_plans.warp_mma_gemm_plan
@@ -1150,8 +1150,11 @@ def codegen_warp_mma_gemm(cg: GenerateAST) -> bool:
     env = CompileEnvironment.current()
     a_arg = df.tensor_arg(match.lhs_fake)
     b_arg = df.tensor_arg(match.rhs_fake)
+    # The wrapper checks the actual A/B pointers and every paired
+    # transfer (emit_warp_mma_gemm). Keep these schedules even if an
+    # opaque call could have moved a tensor since entry.
     for fake, what in ((match.lhs_fake, "A"), (match.rhs_fake, "B")):
-        if not cute_tensor_base_is_aligned(env, fake, 16):
+        if not traced_base_is_aligned(env, fake, 16):
             raise _decline(f"the {what} base must be provably 16-byte aligned")
     out_args = []
     aux_args: list[list[str]] = []
@@ -1169,7 +1172,7 @@ def codegen_warp_mma_gemm(cg: GenerateAST) -> bool:
         out_arg = df.tensor_arg(store.fake)
         out_args.append(out_arg.name)
         out_pairs.append(
-            cute_tensor_base_is_aligned(env, store.fake, 2 * store.fake.dtype.itemsize)
+            traced_base_is_aligned(env, store.fake, 2 * store.fake.dtype.itemsize)
         )
         if out_pairs[-1]:
             pair_bytes[out_arg.name] = 2 * store.fake.dtype.itemsize
@@ -1179,7 +1182,7 @@ def codegen_warp_mma_gemm(cg: GenerateAST) -> bool:
             aux_arg = df.tensor_arg(aux.fake)
             names.append(aux_arg.name)
             pairs.append(
-                cute_tensor_base_is_aligned(env, aux.fake, 2 * aux.fake.dtype.itemsize)
+                traced_base_is_aligned(env, aux.fake, 2 * aux.fake.dtype.itemsize)
             )
             # (a column vector moves element by element whatever its base)
             if pairs[-1] and aux.kind != "colvec":

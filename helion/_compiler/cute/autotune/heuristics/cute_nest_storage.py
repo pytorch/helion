@@ -164,8 +164,7 @@ def addresses_are_traced(env: CompileEnvironment, device_ir: DeviceIR) -> bool:
 
     Where a tensor starts that the wrapper places, ``buf.as_strided(size, stride, 5)`` or
     ``a.as_strided_(size, stride, a.storage_offset() // 4)``, the trace may not know
-    (KNOWN_GAPS.md, cute-packet-base-proof-places-views-on-the-stand-in and
-    cute-packet-base-proof-reads-a-wrapper-offset-at-the-trace), and an unversioned AOT
+    (see ``input_view_layout.record_view_placements``), and an unversioned AOT
     bundle launches the code for inputs at any address.  Seeds that rest on this set
     ``ConfigSpec.seeds_rest_on_addresses``: a cache of such bundles that takes the binding
     later has the seeds ranked again."""
@@ -232,15 +231,13 @@ def host_calls(device_ir: DeviceIR, names: frozenset[str]) -> bool:
 def tensors_lie_as_traced(
     env: CompileEnvironment, device_ir: DeviceIR, accesses: HostTensorAccesses
 ) -> bool:
-    """Whether every call has the tensors of ``accesses`` where the trace has them.  The
-    host code can place one by a number that is 0 in the trace alone, and a packet proven
-    aligned is then off its boundary (``KNOWN_GAPS.md``,
-    cute-packet-base-proof-reads-a-wrapper-offset-at-the-trace)::
+    """Keep row seeds off wrappers that may move their tensors at launch.
 
-        rows = x.clone().as_strided(size, stride, x.storage_offset())
-
-    So it reads no such number (``_PLACING_CALLS``).  A function that the trace cannot
-    look into can: beside one, each tensor is an argument or a whole allocation.
+    The lowering proves placement per tensor (``record_view_placements``).
+    The seed policy skips wrappers that read offsets directly, as in
+    ``x.clone().as_strided(size, stride, x.storage_offset())``. An opaque
+    call can also read an offset, so in its presence the seeds require
+    direct arguments or whole allocations.
     """
     host = device_ir.host_function
     if host is None or host_calls(device_ir, _PLACING_CALLS):

@@ -470,22 +470,21 @@ def written_storage_ids(ir: DeviceIR) -> set[int]:
     config, as far as its accesses tell (``launch_storage_ids``). What a device
     pointer leads to is not known: a store to a stack tensor names the pointers and
     the tensor that they are like, and writes neither."""
-    tensors: dict[int, torch.Tensor] = {}
+    from .device_ir import codegen_node_order
+
+    # Expand each written tensor before merging by storage. A selected view
+    # can share the traced storage of a later read of its base, but only
+    # the view can reach the other owners at launch.
     stored = {
-        access.storage
-        for root_id in ir.root_ids
-        for access in graph_accesses(ir.graphs, root_id, tensors=tensors).accesses
-        if access.kind != "read"
-        and (
-            access.reach == "opaque"
-            or not reaches_through_pointers(access.node.args[0])
+        tensor
+        for graph_id, node in codegen_node_order(
+            ir.graphs, ir.root_ids, repeat_conditions=False, unreached=False
         )
+        for effect in memory_effects(node)
+        if effect.kind != "read" and target_tensor(effect.target) is not None
+        for tensor in _storage_tensors(ir.graphs, graph_id, effect.target).values()
     }
-    return {
-        storage
-        for written in stored - {_THROUGH_POINTERS}
-        for storage in launch_storage_ids(tensors[written])
-    }
+    return {storage for tensor in stored for storage in launch_storage_ids(tensor)}
 
 
 def reaches_past_arguments(ir: DeviceIR) -> bool:

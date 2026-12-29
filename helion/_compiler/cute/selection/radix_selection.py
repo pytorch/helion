@@ -83,6 +83,8 @@ def register_radix_packet_alignment(
 
 
 def radix_packet_base_is_aligned(env: CompileEnvironment, tensor: torch.Tensor) -> bool:
+    if not env.tensor_placement_is_known(tensor):
+        return False
     owner = env.tensor_alignment_owner(tensor)
     if owner is not None:
         source, offset_bytes = owner
