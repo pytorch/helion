@@ -30,12 +30,15 @@ from helion._compiler.cute.tcgen05_config import surface
 from helion._compiler.cute.tcgen05_constants import (
     tcgen05_flat_pdl_wait_before_tmem_applies,
 )
+from helion._testing.cute_flash_kernels import flash_unscaled_exp2
 from helion._testing.cute_mma_dag import bias_gemm as _bias_gemm
 from helion._testing.cute_mma_dag import bind_cpu_gemm as _bind_gemm
 from helion._testing.cute_mma_dag import flat_bmm as _flat_bmm
 from helion._testing.cute_mma_dag import normalized_source as _source
 from helion._testing.cute_mma_dag import persistent_gemm_config as _persistent_config
 from helion._testing.cute_mma_dag import residual_gemm as _residual_gemm
+from helion._testing.cute_operand_prologue_kernels import k_chan_nk_b
+from helion._testing.cute_operand_prologue_kernels import k_rmsnorm_a
 import helion.language as hl
 
 # The B200 model with tcgen05 MMA support, CUDA hidden, the inputs traced
@@ -551,6 +554,37 @@ cute.arch.prefetch_descriptor(tma_atom_a)
     assert not covered(
         "cute.arch.atomic_add((c.iterator + 0).llvm_ptr, val=v, sem='relaxed')"
     )
+    # Reads through a kernel argument or a view of one. Views, addresses,
+    # layouts and prefetches touch no memory.
+    names = {"norm", "x", "tma_tensor_a"}
+    for read in (
+        "scale = cutlass.Float32(norm[cutlass.min(row, 255)])",
+        "cute.autovec_copy(cute.local_tile(norm, (8,), (chunk,)), r_scale)",
+        "row = x[i, None]\nv = row[k]",
+        "tile = cute.local_tile(x, (8,), (chunk,))\ncute.autovec_copy(tile, r)",
+        "p = cute.recast_ptr(x.iterator, dtype=cutlass.Uint8)\nv = helper(p, 4)",
+        "for k in cutlass.range(4):\n    v = norm[k]",
+        "if norm[0] > 0:\n    pass",
+        "cute.arch.prefetch((x.iterator + norm[0]).llvm_ptr, cache_level='L2')",
+    ):
+        assert not waits_cover_global_reads(ast.parse(read).body, names), read
+        waited = f"cute.arch.griddepcontrol_wait()\n{read}"
+        assert waits_cover_global_reads(ast.parse(waited).body, names)
+    for view in (
+        "row = x[i, None]",
+        "address = x.iterator.toint() + i * x.layout.stride[0]",
+        "tile = tma_thr_mma.partition_A(cute.local_tile(tma_tensor_a, (128, 64), c))",
+        "cute.arch.prefetch((x.iterator + i).llvm_ptr, cache_level='L2')",
+        "part = copy.partition_S(cute.flat_divide(cute.local_tile(x, (8, 8), c), t))",
+        "bits = min(x.iterator.alignment, 16) * 8",
+        "v = smem_ring[k]",
+    ):
+        assert waits_cover_global_reads(ast.parse(view).body, names), view
+    # A read through such a view.
+    read = (
+        "part = copy.partition_S(cute.flat_divide(x, t))\ncute.copy(copy, part, smem)"
+    )
+    assert not waits_cover_global_reads(ast.parse(read).body, names)
     # a loop body: a wait inside covers only what follows it inside
     assert not covered("""
 for k in cutlass.range(4):
@@ -889,3 +923,94 @@ def test_direct_multicast_clc_epilogue_waits_even_when_cute_pdl_false() -> None:
     )
     epi_tail = src[epi_idx : epi_idx + 1200]
     assert "cute.arch.griddepcontrol_wait()" in epi_tail
+
+
+CLC = {
+    "block_sizes": [256, 256, 64],
+    "pid_type": "persistent_interleaved",
+    "tcgen05_cluster_m": 2,
+    "tcgen05_persistence_model": "clc_persistent",
+    "tcgen05_strategy": "role_local_with_scheduler",
+    "tcgen05_warp_spec_scheduler_warps": 1,
+}
+
+
+def _reads_after_a_wait(kernel: ast.FunctionDef, name: str) -> list[bool]:
+    """For every use of ``name``, whether its warps have waited before it."""
+    found = []
+
+    def visit(statements: list[ast.stmt], waited: bool) -> None:
+        for statement in statements:
+            blocks = [getattr(statement, part, []) for part in ("body", "orelse")]
+            for inner in blocks:
+                visit(inner, waited)
+            if any(blocks):
+                continue
+            for node in ast.walk(statement):
+                if isinstance(node, ast.Name) and node.id == name:
+                    found.append(waited)
+            waited |= ast.unparse(statement) == WAIT
+
+    visit(kernel.body, False)
+    return found
+
+
+@pytest.mark.parametrize("clc", [False, True])
+@pytest.mark.parametrize("cute_pdl", [False, True])
+@pytest.mark.parametrize("side", ["a", "b"])
+def test_warps_that_scale_an_operand_read_the_scale_after_a_wait(
+    clc: bool, cute_pdl: bool, side: str
+) -> None:
+    """(x * r * g) @ w scales x, and x @ (w * s).T int8 weights, in warps of
+    their own.
+
+    The kernel before may still write r or s when this one starts. Without a
+    wait ahead of those warps, a part of the product used the old scale. Cluster
+    launch control starts early with cute_pdl off too."""
+    x = torch.empty(4096, 64).bfloat16()
+    if side == "a":
+        w = torch.empty(64, 1024).bfloat16()
+        args = (x, torch.empty(4096), torch.empty(64).bfloat16(), w)
+        bound, scales = k_rmsnorm_a.bind(args), ("rstd", "gamma")
+    else:
+        w = torch.empty(1024, 64, dtype=torch.int8)
+        bound, scales = k_chan_nk_b.bind((x, w, torch.empty(1024))), ("s",)
+    config = {
+        "block_sizes": [128, 128, 64],
+        "cute_matmul_family": "tcgen05",
+        "cute_pdl": cute_pdl,
+        **(CLC if clc else {}),
+    }
+    source = _source(bound, helion.Config.from_dict(config))
+    assert ("PipelineClcFetchAsync" in source) == clc
+    early = clc or cute_pdl
+    assert ("'use_pdl': True" in source) == early
+    (kernel,) = ast.parse(_kernel_body(source)).body
+    assert isinstance(kernel, ast.FunctionDef)
+    # The other warps start on the kernel before without waiting for it.
+    assert ast.unparse(kernel.body[0]) != WAIT
+    for scale in scales:
+        waits = _reads_after_a_wait(kernel, scale)
+        assert waits, scale
+        assert all(waits) == early, scale
+
+
+@pytest.mark.parametrize("early", [False, True])
+def test_flash_attention_that_starts_early_waits_for_its_inputs(early: bool) -> None:
+    """Its cluster launch control can ask for an early launch, and its body has
+    no wait of its own."""
+    args = tuple(torch.empty(1, 2, 512, 64, dtype=torch.float16) for _ in range(3))
+    config = helion.Config.from_dict(
+        {
+            "block_sizes": [1, 128, 128],
+            "cute_flash_pipeline_family": "fa4_clc_local_tma_4d",
+            "cute_flash_clc_heads_per_batch": 2,
+            "cute_flash_clc_stages": 3,
+            "cute_flash_clc_pdl": early,
+        }
+    )
+    source = _source(flash_unscaled_exp2.bind(args), config)
+    assert ("'use_pdl': True" in source) == early
+    (kernel,) = ast.parse(_kernel_body(source)).body
+    assert isinstance(kernel, ast.FunctionDef)
+    assert (ast.unparse(kernel.body[0]) == WAIT) == early

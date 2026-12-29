@@ -38404,7 +38404,6 @@ def _emit_mma_pipeline(
                             df, side_k_red.post_scalars, plan.n_offset_var
                         )
                     ):
-                        df.cute_state.tcgen05.prologue_xform_role_pdl_wait = True
                         sk_hit_smem_ptr = df.new_var("tcgen05_side_k_hit_smem")
                         prefix.append(
                             statement_from_string(

@@ -82,7 +82,15 @@ def prepare_device_body(
     dependent_launch: list[ast.stmt] = []
     dependent_release: list[ast.stmt] = []
     late: LateWait | None = None
-    if pdl_applies(fn):
+    if needs_entry_wait(fn):
+        # Cluster launch control launches early with cute_pdl off as well. A
+        # body that places its own waits, but not ahead of every read, gets
+        # one at the top. It releases its dependents where it did before.
+        with SyntheticLocation():
+            dependent_launch = [
+                statement_from_string("cute.arch.griddepcontrol_wait()")
+            ]
+    elif pdl_applies(fn):
         # Programmatic dependent launch (``cute_pdl``): the launch and
         # this prologue overlap the previous kernel in the stream; wait
         # for it before the first global memory access.  ``cute_pdl_release``
@@ -849,6 +857,21 @@ def whole_root_host_call(fn: DeviceFunction) -> str | None:
     return None
 
 
+def needs_entry_wait(fn: DeviceFunction) -> bool:
+    """Whether a kernel that ``cute_pdl`` does not shape starts early and reads
+    global memory ahead of its own waits."""
+    from ..pdl_coverage import global_names
+    from ..pdl_coverage import reads_need_a_wait
+    from ..pdl_coverage import waits_cover_global_reads
+
+    return (
+        not pdl_applies(fn)
+        and whole_root_host_call(fn) is None
+        and reads_need_a_wait(fn)
+        and not waits_cover_global_reads([*fn.preamble, *fn.body], global_names(fn))
+    )
+
+
 def pdl_applies(fn: DeviceFunction) -> bool:
     """Whether ``cute_pdl`` shapes this kernel.
 
@@ -908,9 +931,10 @@ def pdl_applies(fn: DeviceFunction) -> bool:
         # grouped persistent builder without role waits, a root-body
         # load ahead of the K loop) it gets this wait at the top of the
         # body instead. Its releases all follow either wait.
+        from ..pdl_coverage import global_names
         from ..pdl_coverage import waits_cover_global_reads
 
-        return not waits_cover_global_reads([*fn.preamble, *fn.body])
+        return not waits_cover_global_reads([*fn.preamble, *fn.body], global_names(fn))
     if any(
         plan.get("use_pdl") for plan in cute_codegen_state(fn.codegen).wrapper_plans
     ):

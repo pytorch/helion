@@ -55,13 +55,15 @@ def _predicate(
     extra: bool = False,
     stack: bool = False,
     routing: str = "ordinary",
+    gather_k: int | None = None,
 ) -> str:
     shape_env = ShapeEnv()
     axes = [shape_env.create_unbacked_symint() for _ in range(4)]
     unknown = shape_env.create_unbacked_symint()
+    shape = (unknown,) if routing == "unknown" else (axes[0], axes[2])
     with FakeTensorMode(shape_env=shape_env):
         index = torch.empty(
-            (unknown,) if routing == "unknown" else (axes[0], axes[2]),
+            (axes[2],) if gather_k is not None else shape,
             dtype=torch.int64,
         )
 
@@ -73,18 +75,25 @@ def _predicate(
             )
         return None
 
-    # M/N/K have the same logical extent but independent symbolic provenance.
-    # The unknown shape also has that extent, without belonging to any axis.
+    # M/N/K can have the same extent with independent symbolic provenance.
+    # An unknown shape can have that extent without belonging to any axis.
+    sizes = [64, 64, gather_k or 64, 8]
+
+    def extent(size: object) -> object:
+        bid = block_id(size)
+        if bid is None:
+            return 64 if isinstance(size, torch.SymInt) else size
+        return sizes[bid]
+
     def equal_extent(left: object, right: object) -> bool:
-        if isinstance(right, torch.SymInt):
-            return left == (8 if block_id(right) == 3 else 64)
-        return left == right
+        return extent(left) == extent(right)
 
     env = SimpleNamespace(
         get_block_id=block_id,
+        canonical_block_id=lambda bid: bid,
         known_equal=equal_extent,
         block_sizes=[
-            SimpleNamespace(block_id=i, size=8 if i == 3 else 64, var=axis)
+            SimpleNamespace(block_id=i, size=sizes[i], var=axis)
             for i, axis in enumerate(axes)
         ],
         is_jagged_tile=lambda bid: jagged and bid == 0,
@@ -103,8 +112,13 @@ def _predicate(
             fx_node=None,
             ast_args=[None, [ast.Name(id="address", ctx=ast.Load())], None],
             codegen=SimpleNamespace(
+                current_grid_state=None,
                 active_device_loops={
-                    i: [SimpleNamespace(strategy=_MaskStrategy(mask))]
+                    i: [
+                        SimpleNamespace(
+                            strategy=_MaskStrategy(mask), block_thread_axes={i: i}
+                        )
+                    ]
                     for i, mask in enumerate(("mask_m", "mask_n", k_mask, "mask_s"))
                 },
                 backend_state=CuteCodegenState(),
@@ -118,7 +132,7 @@ def _predicate(
             ),
         ),
     )
-    tensor = torch.empty(4096)
+    tensor = torch.empty(4096 if gather_k is None else 64)
     user_mask = ast.Name(id="user_mask", ctx=ast.Load()) if extra else None
     with patch.object(CompileEnvironment, "current", return_value=env):
         if stack:
@@ -179,6 +193,69 @@ def test_index_axes_follow_provenance_and_active_overrides(routing: str) -> None
         if routing != "unknown":
             expected = expected and m and (routing != "remap" or n)
         assert bool(eval(predicate, {}, values)) == expected
+
+
+@pytest.mark.parametrize(
+    ("k", "routing", "axis"),
+    [
+        (64, "ordinary", 2),
+        (64, "override", None),
+        (128, "ordinary", None),
+        (64, "remap", 1),
+    ],
+)
+def test_gather_lane_bound_follows_the_index_tile(
+    k: int, routing: str, axis: int | None
+) -> None:
+    # w[ids[k], n], with w.size(0) == M == N == 64. The address is
+    # always bounded by 64, even when K has more lanes than table rows.
+    predicate = _predicate(jagged=False, routing=routing, gather_k=k)
+    for high, address, valid in itertools.product(range(4), (2, 64), (False, True)):
+        lanes = tuple(64 if a == high else 0 for a in range(3))
+        values = {
+            "mask_n": valid,
+            "mask_k": valid,
+            "address": address,
+            "cutlass": SimpleNamespace(Int32=int),
+            "cute": SimpleNamespace(
+                arch=SimpleNamespace(thread_idx=lambda lanes=lanes: lanes)
+            ),
+        }
+        expected = address < 64 and high != axis and (valid or routing == "override")
+        assert bool(eval(predicate, {}, values)) == expected
+
+
+def _indexed_weight(
+    x: torch.Tensor, w: torch.Tensor, ids: torch.Tensor
+) -> torch.Tensor:
+    out = torch.empty((x.size(0), w.size(1)), dtype=x.dtype, device=x.device)
+    for i, j in hl.tile(out.size()):
+        acc = hl.zeros([i, j], dtype=torch.float32)
+        for k in hl.tile(x.size(1)):
+            which = ids[k]
+            rows = torch.where(which < 0, which + w.size(0), which)
+            acc = torch.addmm(acc, x[i, k], w[rows, j])
+        out[i, j] = acc.to(x.dtype)
+    return out
+
+
+def test_indexed_weight_load_precedes_the_m_loop() -> None:
+    with mock_cuda_unavailable():
+        kernel = helion.kernel(_indexed_weight, backend="cute", static_shapes=True)
+        args = (
+            torch.empty(512, 256, dtype=torch.bfloat16),
+            torch.empty(512, 384, dtype=torch.bfloat16),
+            torch.empty(256, dtype=torch.int64),
+        )
+        bound = cpu_bind(kernel, args)
+        source = bound.to_code(next(iter(bound.config_spec.compiler_seed_configs)))
+    # The epilogue of a collective kernel defines indices_0, after the
+    # loop over K. The old predicate of the load from w also read
+    # indices_0 - tile_offset_0, inside the loop.
+    assert source.index("cute.gemm(") < source.index("indices_0 =")
+    assert source.index("indices_0") == source.index("indices_0 =")
+    load = next(line for line in source.splitlines() if ".load() if " in line)
+    assert " < 512 else cutlass.BFloat16(0)" in load
 
 
 def test_flattened_jagged_load_keeps_its_k_tail_mask() -> None:

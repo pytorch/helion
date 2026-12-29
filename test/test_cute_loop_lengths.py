@@ -956,53 +956,37 @@ def test_loops_as_long_as_the_number_of_tiles_of_one_another() -> None:
 
 
 @helion.kernel(**_KERNEL)
-def _a_byte_as_bool(a, ids, x, out):
+def _the_byte_of_a_comparison(a, ids, x, out):
     for i in hl.tile(8, block_size=1):
         for c in hl.tile(8):
-            true = x[i, c].to(torch.uint8).view(torch.bool)
-            out[i, c] = torch.where(true, 1, 0)
+            out[i, c] = (x[i, c] > 3).view(torch.int8).to(torch.int32)
     return out
 
 
 @helion.kernel(**_KERNEL)
-def _a_byte_as_bool_in_an_uneven_loop(a, ids, x, out):
+def _the_byte_of_a_comparison_in_an_uneven_loop(a, ids, x, out):
     for i in hl.tile(8, block_size=1):
         for c in hl.tile(8):
             for _ in hl.grid(ids[c]):
-                true = x[i, c].to(torch.uint8).view(torch.bool)
-                out[i, c] = torch.where(true, 1, 0)
+                out[i, c] = (x[i, c] > 3).view(torch.int8).to(torch.int32)
     return out
 
 
 @pytest.mark.parametrize(
     ("kernel", "tiles", "barriers"),
     [
-        (_a_byte_as_bool, 1, 1),
+        (_the_byte_of_a_comparison, 1, 1),
         # The memory between the two types would be that of one tile.
-        (_a_byte_as_bool, 4, 0),
-        (_a_byte_as_bool_in_an_uneven_loop, 1, 0),
+        (_the_byte_of_a_comparison, 4, 0),
+        (_the_byte_of_a_comparison_in_an_uneven_loop, 1, 0),
     ],
 )
-def test_a_byte_as_bool_takes_a_barrier_only_where_all_threads_meet(
+def test_a_bool_as_byte_takes_a_barrier_only_where_all_threads_meet(
     kernel: helion.Kernel, tiles: int, barriers: int
 ) -> None:
     code = _code(kernel, tiles=tiles)
     assert code.count("cute.arch.sync_threads()") == barriers, code
     assert ("view_dtype_smem" in code) == bool(barriers), code
-
-
-@helion.kernel(**_KERNEL)
-def _the_byte_of_a_comparison(a, ids, x, out):
-    for i in hl.grid(8):
-        for c in hl.tile(8):
-            out[i, c] = (x[i, c] > 3).view(torch.int8).to(torch.int32)
-    return out
-
-
-def test_the_view_of_a_bool_is_refused() -> None:
-    # ``cute.arch.alloc_smem`` fails for the type: the launch raised a TypeError.
-    with pytest.raises(exc.BackendUnsupported, match="view.dtype of a bool"):
-        _code(_the_byte_of_a_comparison)
 
 
 # Kernels that one more barrier can hang.

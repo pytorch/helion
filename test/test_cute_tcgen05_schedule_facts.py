@@ -74,6 +74,7 @@ from helion._testing.cute_dense_tcgen05 import bf16_mm_args
 from helion._testing.cute_dense_tcgen05 import bias_mm_into
 from helion._testing.cute_dense_tcgen05 import bind_bmm
 from helion._testing.cute_dense_tcgen05 import blackwell_capability
+from helion._testing.cute_dense_tcgen05 import clustered_edge_config
 from helion._testing.cute_dense_tcgen05 import cpu_codegen_target
 from helion._testing.cute_dense_tcgen05 import extra_store_mm
 from helion._testing.cute_dense_tcgen05 import gb300_target
@@ -3573,6 +3574,43 @@ def test_ragged_batched_pair_scheduler_splits_tiles_as_the_consumers_decode(
         assert bool(eval(full_tile, scope)) is decoded_full, tile_idx
     # each of the two matrices' 2 x 2 tiles, once per CTA of its pair
     assert sorted(decoded) == sorted(list(itertools.product(range(2), repeat=3)) * 2)
+
+
+@pytest.mark.parametrize("grouping", [1, 2])
+def test_scheduler_publishes_multicast_peers_in_the_same_phase(grouping: int) -> None:
+    # Three whole tiles on each axis. Only the first pair of columns
+    # can enter the full-tile phase, on each of the first three rows.
+    with gb300_target(), forbid_cuda_work():
+        a, b, out = bf16_mm_args(1000, 1000, 488)
+        bias = torch.empty(1000, dtype=a.dtype)
+        bound = bias_mm_into._bind_isolated((a, b, bias, out))
+        code = bound.to_code(clustered_edge_config(grouping))
+    predicates = [
+        node.value
+        for node in ast.walk(ast.parse(code))
+        if isinstance(node, ast.Assign)
+        and ast.unparse(node.targets[0]) == "tcgen05_scheduler_warp_full_tile"
+    ]
+    assert len(predicates) == 2
+    for predicate in predicates:
+        full = compile(ast.Expression(predicate), "<full-tile>", "eval")
+        count = 0
+        for row, col in itertools.product(range(4), range(0, 4, 2)):
+            phases = set()
+            for rank, lane in itertools.product(range(2), repeat=2):
+                work = SimpleNamespace(tile_idx=(2 * row + rank, col + lane, 0, 1))
+                scope = {
+                    "__builtins__": {},
+                    "cutlass": SimpleNamespace(Int32=int),
+                    "min": min,
+                    "_BLOCK_SIZE_0": 256,
+                    "_BLOCK_SIZE_1": 256,
+                    "tcgen05_scheduler_warp_work_tile": work,
+                }
+                phases.add(bool(eval(full, scope)))
+            assert len(phases) == 1, (row, col)
+            count += phases.pop()
+        assert count == 3
 
 
 def test_a_batch_of_unaligned_matrices_keeps_one_cta_tiles() -> None:

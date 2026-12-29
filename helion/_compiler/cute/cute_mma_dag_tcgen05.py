@@ -491,6 +491,22 @@ def _tma_dims(access: Access) -> tuple[int, ...]:
     return tuple(dims)
 
 
+def fits_tensor_map(access: Access) -> bool:
+    """Whether a tensor map can describe ``access``.
+
+    A map has at most ``TMA_MAX_RANK`` dims and takes the innermost one of
+    ``_tma_dims`` as contiguous. The rows of ``b = row.expand(384, -1)`` have
+    stride 0 and sort ahead of its columns, so the copies would fetch b[1]
+    from the bytes behind ``row``. The windows of ``x.unfold(0, 64, 1)`` have
+    two dims of stride 1.
+    """
+    strides = [access.strides[d] for d in _tma_dims(access)]
+    return len(strides) <= TMA_MAX_RANK and all(
+        stride == 1 if position == 0 else stride > 1
+        for position, stride in enumerate(strides)
+    )
+
+
 def operand_k_major(operand: Operand) -> bool:
     """Whether the operand's K dim runs along its shared tile's columns."""
     return not operand.trans
@@ -2288,7 +2304,7 @@ def plan_tcgen05(
         route = routes[(dot.node, operand.role)]
         load = operand.load
         assert load is not None
-        if route != ROUTE_SYNC and len(_tma_dims(load)) > TMA_MAX_RANK:
+        if route != ROUTE_SYNC and not fits_tensor_map(load):
             route = ROUTE_SYNC
         rows, cols = sizes[operand.rows.index], sizes[operand.cols.index]
         es = operand.dtype.itemsize
@@ -2462,7 +2478,7 @@ def plan_tcgen05(
                 (warps == TCGEN05_EPILOGUE_WARPS or pass_warps)
                 and not aliased
                 and (row_bytes in (16, 32, 64) or row_bytes % ATOM_MAX_BYTES == 0)
-                and len(_tma_dims(store.access)) <= TMA_MAX_RANK
+                and fits_tensor_map(store.access)
                 and len(tma) < TMA_MAX_MAPS
                 # Rows wider than one atom are staged as 128-byte slabs
                 # (``staging_address``): one box per slab; the swizzle

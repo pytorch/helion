@@ -31,6 +31,10 @@ import numpy as np
 from ... import exc
 from ..compile_environment import CompileEnvironment
 from ..tile_strategy import FlattenedTileStrategy
+from ..tile_strategy import PerThreadNDTileStrategy
+from .lane_loops.owner_guards import thread_axes_read_by
+from .thread_budget import launch_axis_extents
+from .thread_budget import refuse_row_of_ranks
 
 if TYPE_CHECKING:
     from ..generate_ast import GenerateAST
@@ -243,10 +247,60 @@ class _IndexEvaluator:
         return None
 
 
+def tile_thread_limits(cg: GenerateAST, index: str) -> dict[int, int]:
+    """Thread axes indexing this slot that are wider than their tile.
+
+    A sibling can widen a (16, 16) tile's launch to (32, 32). Then
+    smem[x * 16 + y] runs past 256 slots, and a split that wraps y
+    modulo 16 aliases a live writer. Test the thread before the wrap,
+    independently of the tensor's tail mask. A split of [row, 2] reads
+    smem[2 * row] on *every* column, including the extra columns.
+    """
+    grid = cg.current_grid_state
+    if grid is None:
+        return {}
+    extents = cg.active_thread_axis_sizes() | grid.root_axis_sizes
+    names: dict[str, frozenset[int]] = {}
+    for block, loops in cg.active_device_loops.items():
+        if not loops or (axis := loops[-1].block_thread_axes.get(block)) is None:
+            continue
+        loop = loops[-1]
+        strategy = loop.strategy
+        # A kernel argument can size an axis at launch. Leave that axis
+        # to the launcher's check for cross-thread operations.
+        if (size := loop.thread_axis_sizes.get(axis)) is None:
+            continue
+        if isinstance(strategy, PerThreadNDTileStrategy):
+            size = strategy.thread_extent_for_masking(block, size)
+        extents[axis] = min(extents[axis], size)
+        names[strategy.index_var(block)] = frozenset({axis})
+    launch = launch_axis_extents(cg)
+    wider = {axis: extent for axis, extent in extents.items() if launch[axis] > extent}
+    if not wider:
+        return {}
+    # Flattened tiles can address shared memory through a flat offset
+    # instead of an index. Follow the same definitions as the split proof.
+    definitions = emitted_definitions(cg, grid)
+
+    def axes(expr: ast.AST) -> frozenset[int]:
+        for node in ast.walk(expr):
+            if isinstance(node, ast.Name) and node.id not in names:
+                if (value := definitions.pop(node.id, None)) is not None:
+                    names[node.id] = axes(value)
+        return frozenset(thread_axes_read_by(expr, names))
+
+    used = axes(ast.parse(index, mode="eval").body)
+    limits = {axis: size for axis, size in wider.items() if axis in used}
+    for block, loops in cg.active_device_loops.items():
+        if loops and loops[-1].block_thread_axes.get(block) in limits:
+            refuse_row_of_ranks(cg, loops[-1].strategy, "an exchange between threads")
+    return limits
+
+
 def _thread_ids(
-    grid_state: DeviceGridState,
+    extents: dict[int, int],
 ) -> tuple[tuple[int, ...], dict[int, np.ndarray]]:
-    sizes = tuple(grid_state.thread_axis_sizes.get(axis, 1) for axis in range(3))
+    sizes = tuple(extents.get(axis, 1) for axis in range(3))
     thread_ids: dict[int, np.ndarray] = {}
     for axis, size in enumerate(sizes):
         shape = [1, 1, 1]
@@ -287,7 +341,11 @@ def verify_split_smem_exchange(
             strategy.block_size, int
         ):
             constants[strategy.block_size_var(-1)] = strategy.block_size
-    grid_shape, thread_ids = _thread_ids(grid_state)
+    # Only shrink the proof on axes the generated exchange guards.
+    extents = grid_state.thread_axis_sizes.copy()
+    for index in (write_index, *read_indices):
+        extents.update(tile_thread_limits(cg, index))
+    grid_shape, thread_ids = _thread_ids(extents)
     evaluator = _IndexEvaluator(
         emitted_definitions(cg, grid_state), constants, thread_ids
     )

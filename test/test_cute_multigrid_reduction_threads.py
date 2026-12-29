@@ -15,7 +15,11 @@ from helion._testing import DEVICE
 from helion._testing import cpu_render_target
 from helion._testing import skipIfNotCUDA
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.cute_dense_tcgen05 import gb300_target
+from helion._testing.cute_sibling_roots import ROW_MAXIMA_CONFIG
+from helion._testing.cute_sibling_roots import row_maxima_beside_a_matmul
 from helion._testing.cute_sibling_roots import row_sums_beside_a_wider_tile
 from helion._testing.cute_sibling_roots import sibling_config
 import helion.language as hl
@@ -727,3 +731,18 @@ def test_cuda_device_loops_of_three_roots_match_eager() -> None:
     for out, arg in zip(kernel(*args), args, strict=True):
         ref = arg.float() - arg.float().sum(-1, keepdim=True)
         torch.testing.assert_close(out.float(), ref, rtol=2e-2, atol=2e-1)
+
+
+def test_a_sibling_loop_sits_above_its_reduction() -> None:
+    """The rows and the columns that their amax reads take two thread axes.
+    On one axis a thread would only compare the elements of a diagonal."""
+    args = (
+        torch.empty(513, 8, dtype=torch.float16),
+        torch.empty(8, 15, dtype=torch.float16),
+        torch.empty(32, 31),
+    )
+    with gb300_target(), forbid_cuda_work():
+        code = row_maxima_beside_a_matmul.bind(args).to_code(ROW_MAXIMA_CONFIG)
+    assert "cute.gemm(" in code
+    row, column = re.findall(r"indices_[34] = .*?thread_idx\(\)\[(\d)\]", code)
+    assert (row, column) == ("1", "0")

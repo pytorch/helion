@@ -39,6 +39,7 @@ from typing import TYPE_CHECKING
 from typing import cast
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 import sympy
 import torch
@@ -56,6 +57,7 @@ from helion._compiler.ast_read_writes import HELION_RAW_BARRIER_TENSORS_ATTR
 from helion._compiler.ast_read_writes import HELION_UNORDERED_STORES_ATTR
 from helion._compiler.ast_read_writes import HELION_VEC_LANE_OF_ATTR
 from helion._compiler.ast_read_writes import ReadWrites
+from helion._compiler.cute import cute_reshape
 from helion._compiler.cute.address_maps import AddressMaps
 from helion._compiler.cute.address_maps import _tighter
 from helion._compiler.cute.address_maps import uniform_symbol
@@ -82,16 +84,21 @@ from helion._compiler.cute.lane_loops.statements import _is_packet_call
 from helion._compiler.cute.lane_loops.statements import _packets
 from helion._compiler.cute.lane_loops.statements import _tensor_mentions
 from helion._compiler.cute.lane_loops.statements import read_placeholders
+from helion._compiler.cute.split_exchange import _collect_definitions
+from helion._compiler.cute.split_exchange import _IndexEvaluator
 from helion._compiler.device_ir import ReductionLoopGraphInfo
 from helion._testing import DEVICE
 from helion._testing import code_and_output
 from helion._testing import cpu_render_target
+from helion._testing import default_cute_mma_support
 from helion._testing import import_example
+from helion._testing import patch_cute_mma_support
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import is_barrier
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.cute_codegen import smem_allocations
 from helion._testing.cute_thread_model import execute_thread_program
 from helion._testing.cute_thread_simulator import execute_pointwise_thread_program
 import helion.language as hl
@@ -2238,6 +2245,1163 @@ def _matmul_with_bias(
     return out
 
 
+@pytest.mark.parametrize("impl", ["universal", "warp"])
+def test_universal_mma_single_thread_axis(
+    impl: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HELION_CUTE_MMA_IMPL", impl)
+    dtype = torch.float16 if impl == "warp" else torch.float32
+    with patch_cute_mma_support(default_cute_mma_support()):
+        code = _generate(
+            _matmul_with_bias,
+            (
+                torch.ones(64, 128, dtype=dtype),
+                torch.ones(128, 64, dtype=dtype),
+                torch.ones(64, dtype=dtype),
+            ),
+            block_sizes=[16, 64, 16],
+            num_threads=[1, 32, 0],
+        )
+    # The warp atom requires N=8. Even when warp is requested, this
+    # wider output uses the universal atom with a serial row axis.
+    assert "cute.nvgpu.MmaUniversalOp(" in code
+    read = next(line for line in code.splitlines() if "= smem_c_t[" in line)
+    assert "cutlass.Int32(lane_0)" in read
+
+
+@pytest.mark.parametrize(
+    ("tile", "threads", "axis", "prefetch"),
+    [
+        ([8, 32, 8], [1, 32, 0], 0, True),
+        ([32, 8, 8], [32, 1, 0], 1, True),
+        ([8, 16, 128], [8, 1, 0], 1, False),
+    ],
+)
+def test_simt_gemm_single_thread_axis(
+    tile: list[int], threads: list[int], axis: int, prefetch: bool
+) -> None:
+    code = _generate(
+        helion.kernel(
+            _matmul_with_bias.fn,
+            backend="cute",
+            static_shapes=True,
+            dot_precision="ieee",
+            autotune_effort="none",
+        ),
+        (torch.ones(64, 256), torch.ones(256, 64), torch.ones(64)),
+        block_sizes=tile,
+        num_threads=threads,
+        cute_simt_mma=True,
+    )
+    # The GEMM runs once. Each lane adds the bias to its own result.
+    assert code.index("cute.math.fma(") < code.index(f"for lane_{axis} in range(")
+    read = next(line for line in code.splitlines() if "= simt_sC[" in line)
+    assert f"cutlass.Int32(lane_{axis})" in read
+    assert ("simt_stage_a" in code) == prefetch
+    if not prefetch:
+        assert "simt_sA[_simt_k, _simt_i] =" in code
+        assert "simt_sB[_simt_k, _simt_i] =" in code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _matmul_and_copy(
+    a: torch.Tensor, b: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = a.size()
+    n = b.size(1)
+    out = torch.empty([m, n], device=a.device, dtype=torch.float32)
+    copy = torch.empty_like(a)
+    for i, j in hl.tile([m, n]):
+        acc = hl.zeros([i, j], dtype=torch.float32)
+        for r in hl.tile(k):
+            acc = torch.addmm(acc, a[i, r], b[r, j])
+        out[i, j] = acc + 1.0
+    for i, j in hl.tile([m, k]):
+        copy[i, j] = a[i, j]
+    return out, copy
+
+
+_MATMUL_AND_COPY: dict[str, object] = {
+    "block_sizes": [32, 16, 16, 32, 32],
+    "num_threads": [16, 16, 0, 32, 32],
+    "epilogue_subtile": 2,
+}
+
+
+def test_split_exchange_uses_the_matmul_threads() -> None:
+    # x >= 16 writes past the allocation. y >= 16 wraps onto a live writer.
+    args = (torch.empty(32, 32, dtype=torch.bfloat16),) * 2
+    code = _generate(_matmul_and_copy, args, **_MATMUL_AND_COPY)
+    assert "block=(32, 32, 1)" in code
+    assert (
+        "tile_active = cutlass.Int32(cute.arch.thread_idx()[0]) < 16 and "
+        "cutlass.Int32(cute.arch.thread_idx()[1]) < 16" in code
+    )
+    (lane,) = _loops(_kernel_function(code), "lane_0")
+    barrier = _index_of(lane.body, "cute.arch.sync_threads()")
+    stage = lane.body[barrier - 1]
+    assert isinstance(stage, ast.If) and ast.unparse(stage.test) == "tile_active"
+    for read in lane.body[barrier + 1 : barrier + 3]:
+        assert isinstance(read, ast.Assign) and isinstance(read.value, ast.IfExp)
+        assert ast.unparse(read.value.test) == "tile_active"
+
+    # Check the emitted addresses of every participating lane against alloc_smem.
+    ((_, nbytes, _),) = smem_allocations(code)
+    assert nbytes == 512 * 4
+    definitions = _collect_definitions([list(ast.walk(ast.parse(code)))])
+    indices = _IndexEvaluator(
+        definitions,
+        {"tile_offset_0": 0, "tile_offset_1": 0},
+        {0: np.arange(16)[:, None], 1: np.arange(16)[None, :]},
+    )
+    slots = [
+        node.slice
+        for node in ast.walk(lane)
+        if isinstance(node, ast.Subscript) and ast.unparse(node.value) == "split_smem"
+    ]
+    assert len(slots) == 3
+    assert isinstance(lane.iter, ast.Call)
+    for step in range(ast.literal_eval(lane.iter.args[0])):
+        indices.set_lanes({"lane_0": step})
+        for slot in slots:
+            values = indices.eval(slot)
+            assert isinstance(values, np.ndarray)
+            assert values.min() >= 0 and values.max() < nbytes // 4
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_split_exchange_beside_a_wider_copy_matches_eager() -> None:
+    torch.manual_seed(0)
+    a, b = (
+        torch.randint(-4, 5, (32, 32), device=DEVICE, dtype=torch.bfloat16)
+        for _ in range(2)
+    )
+    code, result = code_and_output(_matmul_and_copy, (a, b), **_MATMUL_AND_COPY)
+    assert "split_smem" in code
+    torch.testing.assert_close(result, (a.float() @ b.float() + 1.0, a), rtol=0, atol=0)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _full_rows(
+    x: torch.Tensor, y: torch.Tensor, second: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    first = torch.empty_like(x)
+    for r in hl.tile(x.size(0)):
+        first[r, :] = x[r, :] * 2
+    for s in hl.tile(y.size(0)):
+        second[s, 4 : y.size(1) + 4] = y[s, :] * 2
+    return first, second
+
+
+@pytest.mark.parametrize(("trip", "threads"), [(None, 0), (8, 0), (None, 8)])
+def test_narrow_full_row_preserves_both_margins(trip: int | None, threads: int) -> None:
+    # In a two-trip row, thread 8 of the first trip aliases thread 0
+    # of the next trip even where its column is inside the row.
+    x = torch.randn(2, 32)
+    y = torch.randn(3, 16)
+    second = torch.full((3, 24), -99.0)
+    expected = second.clone()
+    expected[:, 4:-4] = y * 2
+    args = (x, y, second)
+    code = _generate(
+        _full_rows,
+        args,
+        block_sizes=[1, 1],
+        reduction_loops=[None, trip],
+        num_threads=[0, 0, 32, threads],
+    )
+    if threads:
+        assert "cutlass.Int32(synthetic_lane_3) * 8" in code
+    assert "block=(32, 1, 1)" in code
+    actual, _ = execute_pointwise_thread_program(
+        code, args, expected_writes=x.numel() + y.numel()
+    )
+    torch.testing.assert_close(actual, (x * 2, expected))
+
+
+def test_narrow_full_row_guards_hoisted_packets() -> None:
+    # Even a whole packet inside the tensor can belong to another trip:
+    # thread 16 of trip 0 would read and store the first pair of trip 1.
+    code = _generate(
+        _full_rows,
+        tuple(
+            torch.empty(*shape, dtype=torch.bfloat16)
+            for shape in [(2, 64), (3, 128), (3, 136)]
+        ),
+        block_sizes=[1, 1],
+        reduction_loops=[None, 32],
+        num_threads=[0, 0, 64, 16],
+        cute_vector_widths=[1, 2, 1, 1],
+    )
+    assert "block=(64, 1, 1)" in code
+    guard = (
+        "cutlass.Int32(cute.arch.thread_idx()[0]) < 16 and reduction_lane_base_3 < 128"
+    )
+    assert f"mask_3 = {guard}" in code
+    assert re.search(
+        r"_unroll_vec_0 = cute.arch.load\(y.iterator .*"
+        + re.escape(f" if {guard} else y.iterator"),
+        code,
+    )
+    assert re.search(
+        r"if mask_3:\s+\(second\.iterator .*4 \+ rindex_3.*\.store\(", code
+    )
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _ranks_beside_a_wider_row(
+    x: torch.Tensor, y: torch.Tensor, ranks: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    first = torch.empty_like(x)
+    for r in hl.tile(x.size(0)):
+        first[r, :] = x[r, :] * 2
+    for s in hl.tile(y.size(0)):
+        values, _indices = torch.topk(y[s, :], ranks.size(1), -1)
+        ranks[s, :] = values
+    return first, ranks
+
+
+_RANKS_CONFIG: dict[str, object] = {
+    "block_sizes": [4, 1],
+    "num_threads": [4, 0, 0, 0],
+}
+
+
+def test_ranks_stay_on_the_threads_of_the_sorted_row() -> None:
+    # Rank 9 of 24 sits on thread 9 of the sorted row, while a row of 24
+    # has 8 threads. The store must reach that thread.
+    args = torch.empty(4, 32), torch.empty(1, 32), torch.empty(1, 24)
+    code = _generate(_ranks_beside_a_wider_row, args, **_RANKS_CONFIG)
+    assert "cutlass.Int32(synthetic_lane_3) * 8" in code
+    assert "mask_3 = indices_3 < 24" in code
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_ranks_beside_a_wider_row_match_eager() -> None:
+    torch.manual_seed(0)
+    x, y = torch.randn(4, 32, device=DEVICE), torch.randn(1, 32, device=DEVICE)
+    ranks = torch.full((1, 24), -99.0, device=DEVICE)
+    _code, result = code_and_output(
+        _ranks_beside_a_wider_row, (x, y, ranks), **_RANKS_CONFIG
+    )
+    torch.testing.assert_close(result, (x * 2, y.topk(24, -1)[0]), rtol=0, atol=0)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _flags_beside_ranks(
+    x: torch.Tensor, y: torch.Tensor, z: torch.Tensor, ranks: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    first = torch.empty_like(x)
+    flags = torch.empty_like(z, dtype=torch.uint8)
+    for r in hl.tile(x.size(0)):
+        first[r, :] = x[r, :] * 2
+    for t in hl.tile(z.size(0)):
+        flags[t, :] = (z[t, :] > 0).view(torch.uint8)
+    for s in hl.tile(y.size(0)):
+        values, _indices = torch.topk(y[s, :], ranks.size(1), -1)
+        ranks[s, :] = values
+    return first, flags, ranks
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _flags_and_ranks(
+    x: torch.Tensor, y: torch.Tensor, z: torch.Tensor, ranks: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    first = torch.empty_like(x)
+    flags = torch.empty_like(z, dtype=torch.uint8)
+    for r in hl.tile(x.size(0)):
+        first[r, :] = x[r, :] * 2
+    for s in hl.tile(y.size(0)):
+        values, _indices = torch.topk(y[s, :], ranks.size(1), -1)
+        ranks[s, :] = values
+        flags[s, :] = (z[s, :] > 0).view(torch.uint8)
+    return first, flags, ranks
+
+
+_FLAGS_CONFIG: dict[str, object] = {
+    "block_sizes": [1, 1, 1],
+    "num_threads": [0, 0, 0, 0, 8],
+}
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _counts_and_ranks(
+    x: torch.Tensor, y: torch.Tensor, z: torch.Tensor, ranks: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    first = torch.empty_like(x)
+    counts = torch.zeros_like(z)
+    for r in hl.tile(x.size(0)):
+        first[r, :] = x[r, :] * 2
+    for s in hl.tile(y.size(0)):
+        values, _indices = torch.topk(y[s, :], ranks.size(1), -1)
+        ranks[s, :] = values
+        hl.atomic_add(counts, [s, slice(None)], z[s, :])
+    return first, counts, ranks
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _prefix_and_ranks(
+    x: torch.Tensor, y: torch.Tensor, z: torch.Tensor, ranks: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    first = torch.empty_like(x)
+    prefix = torch.empty_like(z)
+    for r in hl.tile(x.size(0)):
+        first[r, :] = x[r, :] * 2
+    for s in hl.tile(y.size(0)):
+        values, _indices = torch.topk(y[s, :], ranks.size(1), -1)
+        ranks[s, :] = values
+        prefix[s, :] = torch.cumsum(z[s, :], -1)
+    return first, prefix, ranks
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _shares_and_ranks(
+    x: torch.Tensor, y: torch.Tensor, z: torch.Tensor, ranks: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    first = torch.empty_like(x)
+    shares = torch.empty_like(z)
+    for r in hl.tile(x.size(0)):
+        first[r, :] = x[r, :] * 2
+    for s in hl.tile(y.size(0)):
+        values, _indices = torch.topk(y[s, :], ranks.size(1), -1)
+        ranks[s, :] = values
+        shares[s, :] = z[s, :] / z[s, :].sum(-1)[:, None]
+    return first, shares, ranks
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _prefix_of_products_and_ranks(
+    x: torch.Tensor, y: torch.Tensor, z: torch.Tensor, ranks: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    first = torch.empty_like(x)
+    prefix = torch.empty_like(z)
+    for r in hl.tile(x.size(0)):
+        first[r, :] = x[r, :] * 2
+    for s in hl.tile(y.size(0)):
+        values, _indices = torch.topk(y[s, :], ranks.size(1), -1)
+        ranks[s, :] = values
+        prefix[s, :] = torch.cumsum(z[s, :] * 2, -1)
+    return first, prefix, ranks
+
+
+_SCAN_CONFIG: dict[str, object] = {"block_sizes": [1, 1], "num_threads": [0, 0, 0, 8]}
+
+
+def test_a_row_of_ranks_stores_the_scan_of_its_own_threads() -> None:
+    # Of 32 threads, 24 hold a rank of 24 and 8 a prefix of the row. Thread 8
+    # adds up from z[s, 8] on, and must not store that over prefix[s, 8].
+    args = tuple(torch.empty(64, n) for n in (32, 32, 24, 24))
+    for kernel in (_prefix_and_ranks, _prefix_of_products_and_ranks):
+        code = _generate(kernel, args, **_SCAN_CONFIG)
+        guards = re.findall(r"if (.*):\n +\((ranks|prefix)\.iterator", code)
+        assert guards == [
+            ("mask_3 and indices_1 - 0 < 24", "ranks"),
+            ("mask_3 and cutlass.Int32(cute.arch.thread_idx()[0]) < 8", "prefix"),
+        ]
+    with pytest.raises(exc.BackendUnsupported, match="spans 8 lanes"):
+        _generate(_shares_and_ranks, args, **_SCAN_CONFIG)
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize(
+    ("kernel", "factor"), [(_prefix_and_ranks, 1), (_prefix_of_products_and_ranks, 2)]
+)
+def test_a_prefix_beside_ranks_matches_eager(kernel: object, factor: int) -> None:
+    torch.manual_seed(0)
+    x, y = torch.randn(10, 32, device=DEVICE), torch.randn(64, 32, device=DEVICE)
+    z = torch.randint(1, 9, (64, 24), device=DEVICE).float()
+    ranks = torch.empty(64, 24, device=DEVICE)
+    _code, result = code_and_output(kernel, (x, y, z, ranks), **_SCAN_CONFIG)
+    expected = x * 2, (z * factor).cumsum(-1), y.topk(24, -1)[0]
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
+def test_a_row_as_long_as_the_ranks_keeps_its_guard() -> None:
+    # z has 24 columns, one for each rank of the top-k in the next loop. Its
+    # 8 threads exchange bytes, so thread 9 must not store flags[t, 9].
+    args = tuple(torch.empty(4, n) for n in (32, 32, 24, 24))
+    code = _generate(_flags_beside_ranks, args, **_FLAGS_CONFIG)
+    row = "cutlass.Int32(cute.arch.thread_idx()[0]) < 8 and indices_3 < 24"
+    assert re.findall(r"mask_3 = (.*)", code) == [row, "indices_3 < 24"]
+    # In one loop the ranks need 24 threads, the exchange or atomic add 8.
+    for kernel in (_flags_and_ranks, _counts_and_ranks):
+        with pytest.raises(exc.BackendUnsupported, match="the results of a top-k"):
+            _generate(kernel, args, block_sizes=[1, 1], num_threads=[0, 0, 0, 8])
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _ranks_and_ones(
+    x: torch.Tensor, y: torch.Tensor, ranks: torch.Tensor, ones: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    first = torch.empty_like(x)
+    for r in hl.tile(x.size(0)):
+        first[r, :] = x[r, :] * 2
+    for s in hl.tile(y.size(0)):
+        values, _indices = torch.topk(y[s, :], ranks.size(1), -1)
+        ranks[s, :] = values
+        ones[s] = hl.zeros([s], dtype=torch.float32) + 1.0
+    return first, ranks, ones
+
+
+def test_ranks_as_long_as_a_block_hint_take_their_threads() -> None:
+    # hl.zeros([s]) has the size of a block. Its hint is 64, but it is no row
+    # of 64 ranks.
+    args = torch.empty(4, 128), torch.empty(4, 128), torch.empty(4, 64), torch.empty(4)
+    code = _generate(
+        _ranks_and_ones, args, block_sizes=[1, 1], num_threads=[0, 0, 0, 16]
+    )
+    assert "mask_3 = indices_3 < 64" in code
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_flags_beside_ranks_match_eager() -> None:
+    torch.manual_seed(0)
+    x, y = torch.randn(10, 32, device=DEVICE), torch.randn(64, 32, device=DEVICE)
+    z = torch.ones(64, 24, device=DEVICE)
+    ranks = torch.full((64, 24), -99.0, device=DEVICE)
+    code, result = code_and_output(
+        _flags_beside_ranks, (x, y, z, ranks), **_FLAGS_CONFIG
+    )
+    assert "view_dtype_smem" in code
+    expected = x * 2, (z > 0).view(torch.uint8), y.topk(24, -1)[0]
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _view_narrow_row(
+    x: torch.Tensor, y: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    first = torch.empty_like(x)
+    second = torch.empty_like(y, dtype=torch.uint8)
+    for r in hl.tile(x.size(0)):
+        first[r, :] = x[r, :] * 2
+    for s in hl.tile(y.size(0)):
+        second[s, :] = (y[s, :] > 0).view(torch.uint8)
+    return first, second
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_narrow_full_row_view_matches_eager() -> None:
+    # Idle threads read zero from the guarded exchange. They must not
+    # overwrite the ones in the next row with that zero.
+    x = torch.randn(10, 32, device=DEVICE)
+    y = torch.ones(64, 16, device=DEVICE)
+    code, result = code_and_output(_view_narrow_row, (x, y), block_sizes=[1, 1])
+    assert "view_dtype_smem" in code
+    torch.testing.assert_close(result, (x * 2, (y > 0).view(torch.uint8)))
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _view_flags(y: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(y, dtype=torch.uint8)
+    for s in hl.tile(y.size(0)):
+        out[s, :] = (y[s, :] > 0).view(torch.uint8)
+    return out
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_single_root_boolean_view_matches_eager() -> None:
+    y = torch.randn(4, 16, device=DEVICE)
+    code, result = code_and_output(_view_flags, (y,), block_sizes=[1])
+    assert "tile_active" not in code
+    assert "cute.arch.alloc_smem(cutlass.Uint8, 16)" in code
+    torch.testing.assert_close(result, (y > 0).view(torch.uint8))
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _view_bool_storage(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    data = torch.empty_like(x, dtype=torch.uint8)
+    mask = torch.empty_like(x, dtype=torch.int32)
+    for t in hl.tile(x.size(0)):
+        row = x[t, :]
+        data[t, :] = row.view(torch.uint8)
+        mask[t, :] = row.int()
+    return data, mask
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _view_reshaped_bool(x: torch.Tensor) -> torch.Tensor:
+    data = torch.empty_like(x, dtype=torch.uint8)
+    for t in hl.tile(x.size(0)):
+        row = x[t, :].clone().unsqueeze(1).view(torch.bool)
+        data[t, :] = row.view(torch.uint8).squeeze(1)
+    return data
+
+
+@pytest.mark.parametrize("kernel", [_view_bool_storage, _view_reshaped_bool])
+def test_boolean_view_uses_one_load(kernel: object) -> None:
+    code = _generate(kernel, (torch.empty(17, 16, dtype=torch.bool),), block_sizes=[4])
+    assert code.count(".load()") == 1
+    assert "bool_byte != cutlass.Uint8(0)" in code
+    assert "view_dtype_smem" not in code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _view_bool_member(x: torch.Tensor, ptrs: torch.Tensor) -> torch.Tensor:
+    data = torch.empty_like(x, dtype=torch.uint8)
+    for t in hl.tile(x.size(0)):
+        member = hl.stacktensor_like(x, ptrs[0].to(torch.uint64))
+        data[t, :] = member[t, :].view(torch.uint8)
+    return data
+
+
+def test_boolean_view_reads_member_bytes() -> None:
+    x = torch.empty(17, 16, dtype=torch.bool)
+    ptrs = torch.empty(1, dtype=torch.int64)
+    code = _generate(_view_bool_member, (x, ptrs), block_sizes=[4])
+    read = next(line for line in code.splitlines() if "bool_byte = " in line)
+    assert "cute.make_ptr(cutlass.Uint8," in read
+    assert " if " in read and " else cutlass.Uint8(0)" in read
+    assert "view_dtype_smem" not in code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _view_uint8_via_bool(x: torch.Tensor) -> torch.Tensor:
+    data = torch.empty_like(x)
+    for t in hl.tile(x.size(0)):
+        data[t, :] = x[t, :].view(torch.bool).view(torch.uint8)
+    return data
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _view_bytes_twice(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    data = torch.empty_like(x)
+    mask = torch.empty_like(x, dtype=torch.int32)
+    for t in hl.tile(x.size(0)):
+        signed = x[t, :].view(torch.bool).view(torch.int8)
+        flags = signed.view(torch.bool)
+        data[t, :] = flags.view(torch.uint8)
+        mask[t, :] = flags.int()
+    return data, mask
+
+
+@pytest.mark.parametrize("kernel", [_view_uint8_via_bool, _view_bytes_twice])
+def test_uint8_round_trip_uses_one_load(kernel: object) -> None:
+    code = _generate(kernel, (torch.empty(17, 16, dtype=torch.uint8),), block_sizes=[4])
+    assert code.count(".load()") == 1
+    assert "view_dtype_smem" not in code
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_repeated_boolean_views_keep_bytes_and_predicates() -> None:
+    raw = torch.tensor([0, 2, 128, 255], device=DEVICE, dtype=torch.uint8).repeat(17, 4)
+    _, single = code_and_output(_view_uint8_via_bool, (raw,), block_sizes=[4])
+    _, repeated = code_and_output(_view_bytes_twice, (raw,), block_sizes=[4])
+    torch.testing.assert_close(single, raw)
+    torch.testing.assert_close(repeated, (raw, (raw != 0).int()))
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _view_fp8_bytes(
+    x: torch.Tensor, ptrs: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    plain = torch.empty_like(x, dtype=torch.uint8)
+    table = torch.empty_like(plain)
+    for t in hl.tile(x.size(0)):
+        member = hl.stacktensor_like(x, ptrs[0].to(torch.uint64))
+        plain[t, :] = x[t, :].view(torch.uint8)
+        table[t, :] = member[t, :].view(torch.bool).view(torch.uint8)
+    return plain, table
+
+
+def test_fp8_views_bitcast_scalar_and_member_loads() -> None:
+    x = torch.empty(16, 16, dtype=torch.float8_e4m3fn)
+    ptrs = torch.empty(1, dtype=torch.int64)
+    code = _generate(
+        _view_fp8_bytes, (x, ptrs), block_sizes=[4], cute_vector_widths=[1, 1]
+    )
+    assert "cute.arch.load(x.iterator" in code
+    assert "cute.make_ptr(cutlass.Float8E4M3FN," in code
+    assert "cutlass.Float8E4M3FN(" not in code
+    assert code.count(".bitcast(cutlass.Uint8)") == 2
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _joined_fp8_members(
+    x: torch.Tensor, ptrs: torch.Tensor, mode: hl.constexpr
+) -> torch.Tensor:
+    last = 2 if mode == "carry" else 0
+    out = torch.empty(
+        (last + 1, x.size(0), x.size(1)), device=x.device, dtype=torch.uint8
+    )
+    for t in hl.tile(x.size(0)):
+        first = hl.stacktensor_like(x, ptrs[0].to(torch.uint64))
+        row = first[t, :]
+        if mode == "carry":
+            for j in hl.grid(2):
+                out[j, t, :] = row.view(torch.uint8)
+                member = hl.stacktensor_like(x, ptrs[j + 1].to(torch.uint64))
+                row = member[t, :]
+        elif t.begin == 0:
+            if mode == "mixed":
+                row = x[t, :]
+            else:
+                other = hl.stacktensor_like(x, ptrs[1].to(torch.uint64))
+                row = other[t, :]
+        out[last, t, :] = row.view(torch.uint8)
+    return out
+
+
+@pytest.mark.parametrize("mode", ["branch", "carry", "mixed"])
+def test_joined_fp8_members(mode: str) -> None:
+    # A table member loads Float8E4M3FN. Only the plain load brings a Uint8.
+    x = torch.empty(16, 16, dtype=torch.float8_e4m3fn)
+    ptrs = torch.empty(3, dtype=torch.int64)
+    with mock_cuda_unavailable():
+        bound = cpu_bind(_joined_fp8_members, (x, ptrs, mode))
+        config = helion.Config(block_sizes=[4])
+        if mode == "mixed":
+            with pytest.raises(exc.BackendUnsupported, match="E4M3"):
+                bound.to_code(config)
+            return
+        code = bound.to_code(config)
+    assert "cute.make_ptr(cutlass.Float8E4M3FN," in code
+    assert code.count(".bitcast(cutlass.Uint8)") == (2 if mode == "carry" else 1)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _captured_fp8_view(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty((2, x.size(0), x.size(1)), device=x.device, dtype=torch.uint8)
+    for t in hl.tile(x.size(0)):
+        row = x[t, :]
+        for j in hl.grid(2):
+            out[j, t, :] = row.view(torch.uint8)
+    return out
+
+
+def test_captured_fp8_view_keeps_raw_byte() -> None:
+    x = torch.empty(17, 16, dtype=torch.float8_e4m3fn)
+    code = _generate(_captured_fp8_view, (x,), block_sizes=[4])
+    assert "cutlass.Float8E4M3FN(" not in code
+    assert ".bitcast(cutlass.Uint8)" in code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _view_carried_fp8_after(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x, dtype=torch.uint8)
+    for t in hl.tile(x.size(0)):
+        row = y[t, :].to(x.dtype)
+        for _j in hl.grid(2):
+            row = x[t, :]
+        out[t, :] = row.view(torch.uint8)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _view_carried_fp8_inside(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    out = torch.empty((2, x.size(0), x.size(1)), device=x.device, dtype=torch.uint8)
+    for t in hl.tile(x.size(0)):
+        row = x[t, :]
+        for j in hl.grid(2):
+            out[j, t, :] = row.view(torch.uint8)
+            row = y[t, :].to(x.dtype)
+    return out
+
+
+@pytest.mark.parametrize("kernel", [_view_carried_fp8_inside, _view_carried_fp8_after])
+def test_carried_fp8_view_needs_a_known_byte(kernel: object) -> None:
+    x = torch.empty(17, 16, dtype=torch.float8_e4m3fn)
+    y = torch.empty(17, 16, dtype=torch.float32)
+    with pytest.raises(exc.BackendUnsupported, match="(?i)e4m3|fp8"):
+        _generate(kernel, (x, y), block_sizes=[4])
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _fp8_rows_through_loops(
+    x: torch.Tensor, y: torch.Tensor, mask: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    out = torch.empty((3, x.size(0), x.size(1)), device=x.device, dtype=x.dtype)
+    selected = torch.empty((2, x.size(0), x.size(1)), device=x.device, dtype=x.dtype)
+    for t in hl.tile(x.size(0)):
+        row = x[t, :]
+        for j in hl.grid(2):
+            out[j, t, :] = row
+            selected[j, t, :] = torch.where(mask[t, :], row, y[t, :])
+        if t.begin == 0:
+            row = y[t, :]
+        out[2, t, :] = row
+    return out, selected
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _fp8_pairs(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    joined = torch.empty_like(x)
+    swapped = torch.empty_like(x)
+    raw = torch.empty_like(x, dtype=torch.uint8)
+    for t in hl.tile(x.size(0)):
+        lo, hi = hl.split(x[t, :, :])
+        swapped[t, :, 0] = hi
+        swapped[t, :, 1] = lo
+        raw[t, :, 0] = lo.view(torch.uint8)
+        raw[t, :, 1] = hi.view(torch.uint8)
+        joined[t, :, :] = hl.join(x[t, :, 0], x[t, :, 1])
+    return joined, swapped, raw
+
+
+def _fp8_row_inputs(device: str | torch.device) -> tuple[torch.Tensor, ...]:
+    raw = torch.arange(17 * 16, device=device).to(torch.uint8).reshape(17, 16)
+    mask = torch.arange(17 * 16, device=device).reshape(17, 16) % 3 == 0
+    dtype = torch.float8_e4m3fn
+    return raw.view(dtype), raw.flip(0).contiguous().view(dtype), mask
+
+
+def test_fp8_rows_through_loops_keep_raw_bytes() -> None:
+    # Each path holds the Uint8 of a load. Float8E4M3FN(row) would ask
+    # for the number 1 of a stored 0x01.
+    code = _generate(_fp8_rows_through_loops, _fp8_row_inputs("cpu"), block_sizes=[4])
+    assert not re.search(r"cutlass\.Float8E4M3FN\((?:row|load)", code)
+    byte = r"row\w*\.bitcast\(cutlass\.Float8E4M3FN\)"
+    assert len(re.findall(rf"\.store\({byte}\)", code)) == 2
+    assert len(re.findall(rf"where = {byte} if ", code)) == 1
+
+    pairs = torch.empty(16, 8, 2, dtype=torch.float8_e4m3fn)
+    code = _generate(_fp8_pairs, (pairs,), block_sizes=[4])
+    assert not re.search(r"cutlass\.Float8E4M3FN\((?:split|join)", code)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _mixed_fp8_rows(
+    x: torch.Tensor, y: torch.Tensor, select: hl.constexpr
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for t in hl.tile(x.size(0)):
+        row = x[t, :]
+        if t.begin == 0:
+            row = y[t, :].to(x.dtype)
+        out[t, :] = torch.where(y[t, :] > 0, row, x[t, :]) if select else row
+    return out
+
+
+@pytest.mark.parametrize("select", [False, True])
+def test_a_mixed_fp8_row_is_declined(select: bool) -> None:
+    x = torch.empty(17, 16, dtype=torch.float8_e4m3fn)
+    with pytest.raises(exc.BackendUnsupported, match="on some paths only"):
+        _generate(_mixed_fp8_rows, (x, torch.empty(17, 16), select), block_sizes=[4])
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _sorted_fp8_bytes(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x, dtype=torch.uint8)
+    for t in hl.tile(x.size(0)):
+        values, _ = torch.sort(x[t, :], -1)
+        out[t, :] = values.view(torch.uint8)
+    return out
+
+
+def test_a_sorted_fp8_row_is_a_value() -> None:
+    x = torch.empty(17, 16, dtype=torch.float8_e4m3fn)
+    code = _generate(_sorted_fp8_bytes, (x,), block_sizes=[4])
+    assert "cutlass.Float8E4M3FN(sorted_vals).bitcast(cutlass.Uint8)" in code
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_fp8_views_keep_storage_bytes() -> None:
+    raw = torch.arange(256, device=DEVICE).to(torch.uint8).reshape(16, 16)
+    x = raw.view(torch.float8_e4m3fn)
+    ptrs = torch.tensor([x.data_ptr()], device=DEVICE, dtype=torch.int64)
+    _, result = code_and_output(_view_fp8_bytes, (x, ptrs), block_sizes=[4])
+    torch.testing.assert_close(result, (raw, raw))
+    _, captured = code_and_output(_captured_fp8_view, (x,), block_sizes=[4])
+    torch.testing.assert_close(captured, raw.expand(2, -1, -1))
+
+    x, y, mask = _fp8_row_inputs(DEVICE)
+    a, b = x.view(torch.uint8), y.view(torch.uint8)
+    _, (rows, selected) = code_and_output(
+        _fp8_rows_through_loops, (x, y, mask), block_sizes=[4]
+    )
+    last = torch.cat((b[:4], a[4:]))
+    torch.testing.assert_close(rows.view(torch.uint8), torch.stack((a, a, last)))
+    picked = torch.where(mask, a, b)
+    torch.testing.assert_close(
+        selected.view(torch.uint8), picked.expand(2, -1, -1).contiguous()
+    )
+    pairs = raw.reshape(16, 8, 2)
+    _, (joined, swapped, split) = code_and_output(
+        _fp8_pairs, (pairs.view(torch.float8_e4m3fn),), block_sizes=[4]
+    )
+    torch.testing.assert_close(joined.view(torch.uint8), pairs)
+    torch.testing.assert_close(swapped.view(torch.uint8), pairs.flip(-1))
+    torch.testing.assert_close(split, pairs)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _captured_bool_view(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty((2, x.size(0), x.size(1)), device=x.device, dtype=torch.uint8)
+    for t in hl.tile(x.size(0)):
+        flags = x[t, :].view(torch.bool)
+        for j in hl.grid(2):
+            out[j, t, :] = flags.view(torch.uint8)
+    return out
+
+
+@pytest.mark.parametrize("dtype", [torch.bool, torch.uint8])
+def test_captured_bool_view_needs_its_byte(dtype: torch.dtype) -> None:
+    with pytest.raises(exc.BackendUnsupported, match="captured bool"):
+        _generate(
+            _captured_bool_view, (torch.empty(17, 16, dtype=dtype),), block_sizes=[4]
+        )
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _captured_predicate_view(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty((2, x.size(0), x.size(1)), device=x.device, dtype=torch.uint8)
+    for t in hl.tile(x.size(0)):
+        flags = (x[t, :] > 0) & (x[t, :] < 255)
+        for j in hl.grid(2):
+            out[j, t, :] = flags.view(torch.uint8)
+    return out
+
+
+def test_captured_predicate_view_keeps_canonical_bytes() -> None:
+    code = _generate(
+        _captured_predicate_view,
+        (torch.empty(17, 16, dtype=torch.uint8),),
+        block_sizes=[4],
+    )
+    assert "view_dtype_smem" in code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _view_carried_bool_inside(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    out = torch.empty((2, x.size(0), x.size(1)), device=x.device, dtype=torch.uint8)
+    mask = torch.empty_like(x)
+    for t in hl.tile(x.size(0)):
+        flags = x[t, :] > 0
+        for j in hl.grid(2):
+            out[j, t, :] = flags.view(torch.uint8)
+            flags = x[t, :].view(torch.bool)
+        mask[t, :] = flags.to(torch.uint8)
+    return out, mask
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _view_carried_bool_after(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for t in hl.tile(x.size(0)):
+        flags = x[t, :] > 0
+        for _j in hl.grid(2):
+            flags = x[t, :].view(torch.bool)
+        out[t, :] = flags.view(torch.uint8)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _computed_fp8_carry(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty((3, x.size(0), x.size(1)), device=x.device, dtype=torch.uint8)
+    for t in hl.tile(x.size(0)):
+        row = x[t, :].to(torch.float8_e4m3fn)
+        for j in hl.grid(2):
+            out[j, t, :] = row.view(torch.uint8)
+            row = (row.float() * 0.5).to(torch.float8_e4m3fn)
+        out[2, t, :] = row.view(torch.uint8)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _computed_fp8_branch(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x, dtype=torch.uint8)
+    for t in hl.tile(x.size(0)):
+        if t.begin == 0:
+            row = x[t, :].to(torch.float8_e4m3fn)
+        else:
+            row = (-x[t, :]).to(torch.float8_e4m3fn)
+        out[t, :] = row.view(torch.uint8)
+    return out
+
+
+@pytest.mark.parametrize(
+    "kernel, views", [(_computed_fp8_carry, 2), (_computed_fp8_branch, 1)]
+)
+def test_computed_fp8_views_keep_the_conversion(kernel: object, views: int) -> None:
+    code = _generate(kernel, (torch.ones(17, 16),), block_sizes=[4])
+    casts = re.findall(r"cutlass\.Float8E4M3FN\(\w+\)\.bitcast\(cutlass\.Uint8\)", code)
+    assert len(casts) == views
+
+
+def _whole_row(x: torch.Tensor) -> torch.Tensor:
+    # A helper's x[:, :] traces as aten.slice. Call it directly to keep
+    # FakeTensor indexing from requiring a CUDA driver on the CPU lane.
+    return torch.ops.aten.slice.Tensor(x, 0, 0, 2**63 - 1)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _fp8_slice_views(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty((3, x.size(0), x.size(1)), device=x.device, dtype=torch.uint8)
+    for t in hl.tile(x.size(0)):
+        row = x[t, :]
+        out[0, t, :] = _whole_row(row).view(torch.uint8)
+        for j in hl.grid(2):
+            out[j + 1, t, :] = _whole_row(row).view(torch.uint8)
+    return out
+
+
+def test_full_fp8_slice_views_keep_raw_bytes() -> None:
+    x = torch.empty(17, 16, dtype=torch.float8_e4m3fn)
+    code = _generate(_fp8_slice_views, (x,), block_sizes=[4])
+    assert "cutlass.Float8E4M3FN(" not in code
+    assert code.count(".bitcast(cutlass.Uint8)") == 2
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _view_captured_bool_slice(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty((2, x.size(0), x.size(1)), device=x.device, dtype=torch.uint8)
+    for t in hl.tile(x.size(0)):
+        flags = _whole_row(x[t, :].view(torch.bool))
+        for j in hl.grid(2):
+            out[j, t, :] = flags.view(torch.uint8)
+    return out
+
+
+@pytest.mark.parametrize(
+    "kernel",
+    [_view_carried_bool_inside, _view_carried_bool_after, _view_captured_bool_slice],
+)
+def test_carried_bool_view_needs_the_update_byte(kernel: object) -> None:
+    with pytest.raises(exc.BackendUnsupported, match="captured bool"):
+        _generate(kernel, (torch.empty(17, 16, dtype=torch.uint8),), block_sizes=[4])
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _split_predicate_bytes(x: torch.Tensor) -> torch.Tensor:
+    out = x.new_empty([x.size(0)], dtype=torch.uint8)
+    for i, j in hl.tile(x.shape, block_size=[None, 2]):
+        lo, hi = hl.split(x[i, j] > 0)
+        out[i] = lo.view(torch.uint8) + hi.view(torch.uint8)
+    return out
+
+
+def test_split_predicate_view_keeps_canonical_bytes() -> None:
+    code = _generate(_split_predicate_bytes, (torch.empty(16, 2),), block_sizes=[16])
+    assert "view_dtype_smem" in code
+
+
+def _combine_segment_flags(
+    left: tuple[torch.Tensor, torch.Tensor],
+    right: tuple[torch.Tensor, torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    both = torch.where(left[0], right[0], left[0])
+    return torch.where(right[1], right[0], both), torch.where(
+        left[1], left[1], right[1]
+    )
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _scan_predicate_bytes(x: torch.Tensor, other: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x, dtype=torch.uint8)
+    for t in hl.tile(x.size(0)):
+        row = x[t, :]
+        flags, _ = hl.associative_scan(
+            _combine_segment_flags, (row > 0, other[t, :]), dim=1
+        )
+        out[t, :] = flags.view(torch.uint8)
+    return out
+
+
+def test_scan_predicate_view_keeps_canonical_bytes() -> None:
+    code = _generate(
+        _scan_predicate_bytes,
+        (torch.empty(4, 16), torch.empty(4, 16, dtype=torch.bool)),
+        block_sizes=[1],
+    )
+    assert "view_dtype_smem" in code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _carried_predicate_view(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for t in hl.tile(x.size(0)):
+        flags = x[t, :].to(torch.bool)
+        for _j in hl.grid(2):
+            flags = flags | (x[t, :] < 255)
+        out[t, :] = flags.view(torch.uint8)
+    return out
+
+
+def test_carried_predicate_view_keeps_canonical_bytes() -> None:
+    code = _generate(
+        _carried_predicate_view,
+        (torch.empty(17, 16, dtype=torch.uint8),),
+        block_sizes=[4],
+    )
+    assert "view_dtype_smem" in code
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_boolean_view_through_singleton_axis() -> None:
+    raw = torch.tensor([0, 1, 128, 255], device=DEVICE, dtype=torch.uint8).repeat(17, 4)
+    x = raw.view(torch.bool)
+    _, data = code_and_output(_view_reshaped_bool, (x,), block_sizes=[4])
+    torch.testing.assert_close(data, x.view(torch.uint8))
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_boolean_view_keeps_storage_bytes() -> None:
+    # A dtype view reads 0x80 unchanged. A numeric cast reads True as 1.
+    raw = torch.tensor([0, 2, 128, 255], device=DEVICE, dtype=torch.uint8).repeat(17, 4)
+    x = raw.view(torch.bool)
+    _, result = code_and_output(_view_bool_storage, (x,), block_sizes=[4])
+    torch.testing.assert_close(result, (raw, (raw != 0).int()))
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _split_flags(x: torch.Tensor) -> torch.Tensor:
+    out = x.new_empty([x.size(0)], dtype=torch.bool)
+    for i, j in hl.tile(x.shape, block_size=[None, 2]):
+        lo, hi = hl.split(x[i, j] > 0)
+        out[i] = lo | hi
+    return out
+
+
+def test_split_flags_stages_bytes() -> None:
+    code = _generate(_split_flags, (torch.empty(16, 2),), block_sizes=[16])
+    assert "cute.arch.alloc_smem(cutlass.Uint8, 32)" in code
+    assert "split_lo = split_smem[" in code
+    assert "split_hi = split_smem[" in code
+    assert code.count("!= cutlass.Uint8(0)") == 2
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_split_flags_matches_eager() -> None:
+    x = torch.tensor(
+        [[1.0, -1.0], [-1.0, -1.0], [-1.0, 1.0], [1.0, 1.0]], device=DEVICE
+    ).repeat(4, 1)
+    _, result = code_and_output(_split_flags, (x,), block_sizes=[16])
+    torch.testing.assert_close(result, (x > 0).any(-1))
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _split_narrow_row(
+    x: torch.Tensor, y: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    first = torch.empty_like(x)
+    second = y.new_empty([y.size(0), 8])
+    for r in hl.tile(x.size(0)):
+        first[r, :] = x[r, :] * 2
+    for s in hl.tile(y.size(0)):
+        row = y[s, :].reshape(s.block_size, 2, 8)
+        _, right = hl.split(row.permute(0, 2, 1))
+        second[s, :] = right
+    return first, second
+
+
+def test_narrow_full_row_split_store_uses_the_source_mask() -> None:
+    args = (torch.empty(2, 32), torch.empty(3, 16))
+    code = _generate(_split_narrow_row, args, block_sizes=[1, 1])
+    assert "mask_3 = indices_3 < 16" in code
+    # Store at x % 8, the source row's coordinate, on its live threads.
+    assert re.search(r"if mask_3:\s+\(second.iterator .*\.store\(", code)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _tile_argmax_and_flags(
+    a: torch.Tensor, b: torch.Tensor, x: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    indices = torch.empty([16, 1], device=a.device, dtype=torch.int64)
+    flags = torch.empty([16], device=a.device, dtype=torch.uint8)
+    copy = torch.empty_like(x)
+    for i in hl.tile(16):
+        for j in hl.tile(16):
+            acc = hl.zeros([i, j], dtype=torch.float32)
+            for k in hl.tile(16):
+                acc = hl.dot(a[i, k], b[k, j], acc=acc)
+            indices[i, j.begin // 16] = torch.argmax(acc, dim=1)
+            flags[j] = (b[0, j] > 0).view(torch.uint8)
+    for i, j in hl.tile(x.shape):
+        copy[i, j] = x[i, j]
+    return indices, flags, copy
+
+
+def test_shared_tile_guards_follow_the_address_axes() -> None:
+    code = _generate(
+        _tile_argmax_and_flags,
+        (torch.empty(16, 16), torch.empty(16, 16), torch.empty(32, 32)),
+        block_sizes=[16, 16, 16, 32, 32],
+        num_threads=[16, 16, 1, 32, 32],
+    )
+    # Both axes index the argmax input. The scan produces one result per
+    # row, the bit view one per column. A mask on the other axis would
+    # let a replica overwrite the result with the inactive thread's zero.
+    row = "cutlass.Int32(cute.arch.thread_idx()[0]) < 16"
+    col = "cutlass.Int32(cute.arch.thread_idx()[1]) < 16"
+    assert f"tile_active = {row} and {col}\n" in code
+    assert re.search(
+        r"if tile_active:\s+argreduce_smem\[.*\n\s+argreduce_valid_smem\[", code
+    )
+    assert f"tile_active_1 = {row}\n" in code
+    assert re.search(r"if tile_active_1:\s+argmax_best_index =", code)
+    assert f"tile_active_2 = {col}\n" in code
+    assert re.search(r"if tile_active_2:\s+view_dtype_smem\[", code)
+    assert "if tile_active_2 else cutlass.Uint8(0)" in code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _split_columns(
+    a: torch.Tensor, x: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    out = torch.empty([a.size(0)], device=a.device)
+    copy = torch.empty_like(x)
+    for i, j in hl.tile(a.shape, block_size=[None, 2]):
+        lo, hi = hl.split(a[i, j] * 2.0)
+        out[i] = hi - lo
+    for i, j in hl.tile(x.shape):
+        copy[i, j] = x[i, j]
+    return out, copy
+
+
+def test_split_replicates_reads_across_the_pair_axis() -> None:
+    code = _generate(
+        _split_columns,
+        (torch.empty(16, 2), torch.empty(32, 32)),
+        block_sizes=[16, 16, 16],
+        num_threads=[16, 16, 16],
+    )
+    # Only two threads stage each row. Every thread reads the same pair.
+    assert "tile_active = cutlass.Int32(cute.arch.thread_idx()[1]) < 2\n" in code
+    assert re.search(r"if tile_active:\s+split_smem\[", code)
+    for name in ("split_lo", "split_hi"):
+        assert f"{name} = split_smem[" in code
+
+
+@helion.kernel(backend="cute", static_shapes=False, autotune_effort="none")
+def _column_flags(x: torch.Tensor, bsz: int) -> torch.Tensor:
+    out = torch.empty_like(x, dtype=torch.uint8)
+    for i, j in hl.tile(x.shape, block_size=[bsz, 16]):
+        out[i, j] = (x[0, j] > 0).view(torch.uint8)[None, :]
+    return out
+
+
+def test_tile_exchange_beside_an_argument_sized_axis() -> None:
+    # A symbolic row count still reaches the launcher's normal rejection
+    # of a shared-memory operation beside a dynamic axis.
+    with mock_cuda_unavailable():
+        bound = cpu_bind(_column_flags, (torch.empty(32, 16), 8))
+        with pytest.raises(exc.BackendUnsupported, match="body combines threads"):
+            bound.to_code(helion.Config())
+
+
+def test_shared_reshape_beside_a_wider_copy() -> None:
+    # Exercise the shared-memory fallback when a shape chain cannot be folded.
+    args = (torch.empty(32, 32, dtype=torch.bfloat16),) * 2
+    config = {**_MATMUL_AND_COPY, "block_sizes": [16, 16, 16, 32, 32]}
+    with patch.object(cute_reshape, "_resolve_shape_chain_expr", return_value=None):
+        code = _generate(_matmul_and_copy, args, **config)
+    assert re.search(r"if tile_active:\s+reshape_smem\[", code)
+    assert re.search(
+        r"reshape_smem\[.*\) if tile_active else cutlass.Float32\(0\)", code
+    )
+
+
 def _statement_lists(function: ast.FunctionDef) -> list[list[ast.stmt]]:
     lists: list[list[ast.stmt]] = []
     for node in ast.walk(function):
@@ -2263,6 +3427,7 @@ def test_epilogue_subtile_staging_through_shared_memory_keeps_the_nest(
     )
     function = _kernel_function(code)
     _defined_before_use(function)
+    assert "tile_active" not in code
     assert code.count(".store(") == subtile, code
     views = sorted(
         {

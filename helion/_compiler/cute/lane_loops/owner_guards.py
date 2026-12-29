@@ -305,7 +305,7 @@ def _update_proven_uniform_names(
     )
 
 
-def _thread_axes_read_by(
+def thread_axes_read_by(
     node: ast.AST,
     thread_axis_names: dict[str, frozenset[int]],
 ) -> set[int]:
@@ -413,7 +413,7 @@ def _update_thread_axis_names(
     writes = set(rw.writes)
     if not writes:
         return
-    axes = _thread_axes_read_by(stmt, thread_axis_names)
+    axes = thread_axes_read_by(stmt, thread_axis_names)
     marker = _is_lane_reduce_marker_assign(stmt)
     if marker is not None:
         reduce_axis = _lane_reduce_axis(marker)
@@ -422,7 +422,7 @@ def _update_thread_axis_names(
     grouped = _grouped_shared_reduce(stmt, scalar_definitions)
     if grouped is not None:
         value, reduced = grouped
-        axes = _thread_axes_read_by(value, thread_axis_names) - reduced
+        axes = thread_axes_read_by(value, thread_axis_names) - reduced
     frozen_axes = frozenset(axes)
     for name in writes:
         thread_axis_names[name] = frozen_axes
@@ -849,7 +849,7 @@ def _thread_axis_linear_coefficient(
     seen: set[str] | None = None,
 ) -> int | None:
     """Return the integer coefficient of one thread axis, when affine."""
-    if axis not in _thread_axes_read_by(node, thread_axis_names):
+    if axis not in thread_axes_read_by(node, thread_axis_names):
         return 0
     if isinstance(node, ast.Name):
         if node.id not in scalar_definitions:
@@ -1057,7 +1057,7 @@ def _loop_body_scalar_definitions(
         and ast.unparse(call.func) in ("range", "cutlass.range_constexpr")
         and not call.keywords
         and 1 <= len(call.args) <= 3
-        and not any(_thread_axes_read_by(arg, thread_axis_names) for arg in call.args)
+        and not any(thread_axes_read_by(arg, thread_axis_names) for arg in call.args)
     ):
         return definitions
     start = ast.Constant(0) if len(call.args) == 1 else call.args[0]
@@ -1092,7 +1092,7 @@ def _predicate_accepts_zero_thread_axis(
     when that coordinate is replaced by zero. Other predicate forms fail
     closed rather than risk adding an owner condition that makes them empty.
     """
-    if axis not in _thread_axes_read_by(predicate, thread_axis_names):
+    if axis not in thread_axes_read_by(predicate, thread_axis_names):
         return True
     resolved = _resolve_scalar_definition(predicate, scalar_definitions)
     if resolved is not predicate:
@@ -1130,7 +1130,7 @@ def _predicate_accepts_zero_thread_axis(
         and _scalar_integer_bounds(lhs, scalar_definitions) is not None
     )
     return (
-        axis not in _thread_axes_read_by(rhs, thread_axis_names)
+        axis not in thread_axes_read_by(rhs, thread_axis_names)
         and (
             _is_generated_block_extent(rhs, scalar_definitions)
             or (require_bounded and bounded_coordinate)
@@ -1222,14 +1222,14 @@ def _store_thread_axes(
         marker_mask = store.args[5]
         if not (isinstance(marker_mask, ast.Constant) and marker_mask.value is None):
             predicates.append(marker_mask)
-    value_axes = _thread_axes_read_by(value, thread_axis_names)
+    value_axes = thread_axes_read_by(value, thread_axis_names)
     predicate_axes = [
-        _thread_axes_read_by(predicate, thread_axis_names) for predicate in predicates
+        thread_axes_read_by(predicate, thread_axis_names) for predicate in predicates
     ]
     all_predicate_axes = set().union(*predicate_axes)
     return _StoreThreadAxes(
         value_axes,
-        _thread_axes_read_by(pointer, thread_axis_names),
+        thread_axes_read_by(pointer, thread_axis_names),
         all_predicate_axes,
         set().union(
             *(_uniquely_predicated_thread_axes(predicate) for predicate in predicates)

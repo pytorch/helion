@@ -298,6 +298,10 @@ class CuteCodegenState:
     gather_device_range_guards: dict[
         int, tuple[ast.AST | None, dict[str, int | None]]
     ] = dataclasses.field(default_factory=dict)
+    # The storage byte behind a boolean load or dtype view.
+    bool_storage_bytes: dict[torch.fx.Node, str] = dataclasses.field(
+        default_factory=dict
+    )
     # Original offset and bounds of a source read replayed by a pointer-table copy.
     table_load_coordinates: dict[torch.fx.Node, tuple[str, str | None]] = (
         dataclasses.field(default_factory=dict)
@@ -680,7 +684,6 @@ class CuteTcgen05State:
     grouped_pre_rows: Tcgen05GroupedPreRowsSpec | None = None
     grouped_a_coop_fwd_role_stmt_ids: set[int] = dataclasses.field(default_factory=set)
     prologue_xform_role_stmt_ids: set[int] = dataclasses.field(default_factory=set)
-    prologue_xform_role_pdl_wait: bool = False
     prologue_coop_fwd_role_stmt_ids: set[int] = dataclasses.field(default_factory=set)
     prologue_suppressed_nodes: set[Node] = dataclasses.field(default_factory=set)
     # Verified side K-reduction handoff and suppressed root/loop nodes
