@@ -27,8 +27,10 @@ from ..language._tracing_ops import _phi
 from ..language._tracing_ops import _while_loop
 from ..language._tracing_ops import is_for_loop_target
 from ..language.creation_ops import full
+from ..language.memory_ops import load
 from .compile_environment import CompileEnvironment
 from .compile_environment import _symint_expr
+from .fill_value import fill_masked_value
 
 if TYPE_CHECKING:
     from collections.abc import Collection
@@ -136,7 +138,6 @@ def _same_masked_value(left: object, right: object) -> bool:
 
 def remove_unnecessary_masking(graph: torch.fx.Graph) -> None:
     """Remove unnecessary _mask_to nodes from the graph."""
-    from ..language.memory_ops import load
     from ..language.reduce_ops import _reduce
     from .inductor_lowering import ReductionLowering
 
@@ -186,6 +187,7 @@ def remove_unnecessary_masking(graph: torch.fx.Graph) -> None:
     # The device loops around ``graph``, found for the first mask that needs
     # them.
     loops: _EnclosingLoops | None = None
+    holding: set[torch.fx.Node] = set()
     for node in graph.find_nodes(op="call_function", target=_mask_to):
         input_node, masked_value0 = node.args
         assert isinstance(input_node, torch.fx.Node)
@@ -223,9 +225,27 @@ def remove_unnecessary_masking(graph: torch.fx.Graph) -> None:
                 loops = _EnclosingLoops(graph)
             if _reduces_stale_carry_lanes(node, input_node, loops):
                 continue
+            # A mask with a number that an integer dtype does not hold is not kept: with
+            # an ``other`` of -1 for a uint8 row it is ``tl.full([], -1, tl.uint8)``,
+            # which does not compile.
+            dtype = node.meta["val"].dtype
+            if (
+                dtype.is_floating_point
+                or fill_masked_value(masked_value0, dtype) is not None
+            ) and not _holds_in_every_pass(input_node, holding):
+                _mask_along_reduced_blocks(node, [*node.users], loops)
+                if node.users:
+                    continue
         else:
-            for user in _dots_zeroed_by_partner(node, masked_value1):
-                user.replace_input_with(node, input_node)
+            changed = []
+            for user, partner in _dots_zeroed_by_partner(node, masked_value1):
+                if _holds_in_every_pass(partner, holding):
+                    user.replace_input_with(node, input_node)
+                else:
+                    changed.append(user)
+            if changed:
+                loops = loops or _EnclosingLoops(graph)
+                _mask_along_reduced_blocks(node, changed, loops)
             if node.users:
                 continue
         node.replace_all_uses_with(  # pyrefly: ignore [missing-attribute]
@@ -418,6 +438,43 @@ def _reduced_blocks(user: torch.fx.Node, operand: torch.fx.Node) -> set[int] | N
     }
 
 
+def _mask_along_reduced_blocks(
+    mask: torch.fx.Node, users: Sequence[torch.fx.Node], loops: _EnclosingLoops
+) -> None:
+    """For ``users``, leave out of ``mask`` the blocks of the loops around it that they
+    do not reduce.  Past a partial tile of such a loop a carry has an earlier tile's
+    values:
+
+        row = carry * 2.0                               # carry: [rows, width]
+        while step < 2:
+            total = total + row.sum(0, keepdim=True)    # of all width columns
+            row = row + 1.0
+
+    On a backend without such a mask they read the value as it is.  An ``hl.reduce``, a
+    ``torch.mm`` or a ``torch.bmm`` keeps the whole mask, as ``_reduced_blocks`` does
+    not know what it reduces: beside such a carry ``_reduces_stale_carry_lanes`` keeps
+    it already."""
+    env = loops.env
+    source, other = mask.args
+    assert isinstance(source, torch.fx.Node)
+    assert isinstance(other, (int, float, bool))
+    blocks = {
+        env.canonical_block_id(block_id)
+        for size in mask.meta["val"].shape
+        if (block_id := env.resolve_block_id(size)) is not None
+    }
+    for user in users:
+        reduced = _reduced_blocks(user, mask)
+        if reduced is None or not (kept := (blocks & loops.blocks) - reduced):
+            continue
+        unmasked = source
+        if env.backend.lowers_mask_select:
+            unmasked = _select_ahead_of(
+                user, source, other, tuple(sorted(blocks - kept))
+            )
+        user.replace_input_with(mask, unmasked)
+
+
 def _spanned_blocks(node: torch.fx.Node, blocks: frozenset[int]) -> set[int]:
     """The canonical ids among ``blocks`` of the blocks whose lanes the dims
     of ``node``'s value hold, for ``_reduces_stale_carry_lanes``: those whose
@@ -533,9 +590,10 @@ def _placeholder_sources(
 
 def _dots_zeroed_by_partner(
     mask: torch.fx.Node, masked_value: float | bool | None
-) -> list[torch.fx.Node]:
+) -> list[tuple[torch.fx.Node, torch.fx.Node]]:
     """The ``hl.dot`` users taking ``mask`` as a matrix whose partner is
-    already 0 past the K tile, so their padded lanes' products are 0 without it.
+    already 0 past the K tile, so their padded lanes' products are 0 without it,
+    each with that partner.
 
     That fails only for a lane holding inf or NaN.  A known one (a constant
     fill) keeps the mask; an unknown value (such as attention's probabilities,
@@ -573,7 +631,7 @@ def _dots_zeroed_by_partner(
         if isinstance(partner, torch.fx.Node) and partner.target is _mask_to:
             partner = partner.args[0]
         if isinstance(partner, torch.fx.Node) and cached_masked_value(partner) == 0:
-            dots.append(user)
+            dots.append((user, partner))
     return dots
 
 
@@ -837,7 +895,6 @@ class LaneReads:
         block's dim (``x[tile_m, tile_n].reshape([tile_m, bn // 2, 2])``):
         what it reads keeps its fill values in the padded lanes, as does a
         carry dim of a literal size."""
-        from ..language.memory_ops import load
         from ..language.tile_ops import tile_index
 
         leaves: list[torch.fx.Node] = []
@@ -1321,17 +1378,27 @@ def _mask_operand(
     """Make operand ``position`` of ``node`` take ``identity``, a value of
     its op's identity or of the carry's chain, in the masked lanes of
     ``blocks``' tiles (``LaneReads.mask_tile_operands``)."""
-    from .inductor_lowering import APIFuncLowering
-
     operand = node.args[position]
     assert isinstance(operand, torch.fx.Node)
+    node.update_arg(position, _select_ahead_of(node, operand, identity, blocks))
+
+
+def _select_ahead_of(
+    node: torch.fx.Node,
+    operand: torch.fx.Node,
+    other: float | bool | torch.fx.Node,
+    blocks: tuple[int, ...],
+) -> torch.fx.Node:
+    """A ``_mask_select`` of ``operand`` ahead of ``node``, which reads it."""
+    from .inductor_lowering import APIFuncLowering
+
     with node.graph.inserting_before(node):
-        select = node.graph.call_function(_mask_select, (operand, identity, blocks), {})
+        select = node.graph.call_function(_mask_select, (operand, other, blocks), {})
     select.meta["location"] = node.meta["location"]
     with proxy_tensor.disable_proxy_modes_tracing():
         select.meta["val"] = operand.meta["val"].clone()
     select.meta["lowering"] = APIFuncLowering(_mask_select)
-    node.update_arg(position, select)
+    return select
 
 
 def _graph_outputs(graph: torch.fx.Graph) -> list[object]:
@@ -1382,6 +1449,85 @@ def cached_masked_value(
         return None
     node.meta["masked_value"] = result = node.meta["lowering"].get_masked_value(node)
     return result
+
+
+def _holds_in_every_pass(node: torch.fx.Node, holding: set[torch.fx.Node]) -> bool:
+    """Whether the masked value that ``cached_masked_value`` found for ``node`` is right
+    in every pass of the loops around and ahead of it.
+
+    An input of a ``while`` loop has the value there that the loop starts with:
+
+        while step < 3:
+            row = row - row.sum(-1, keepdim=True)    # 0 past the end, then -sum
+            step = step + 1
+
+    An input of a ``for`` loop has it only if the loop gives it back.  But if it does
+    not, what was found from it until then stays, for other inputs of the loop, in the
+    loops and branches inside, and behind the loop.
+
+    So all that the value is made from is checked again.  ``holding`` keeps the nodes
+    with a value that holds."""
+    made_from, pending = {node}, [node]
+    while pending:
+        sources = _masked_value_sources(pending.pop())
+        if sources is None:
+            return False
+        for source in sources:
+            if source not in made_from and source not in holding:
+                made_from.add(source)
+                pending.append(source)
+    holding |= made_from
+    return True
+
+
+def _masked_value_sources(node: torch.fx.Node) -> list[torch.fx.Node] | None:
+    """The nodes that the masked value of ``node`` is made from, or None if their own
+    values, as they are now, do not give it in every pass of a loop."""
+    from .device_ir import DeviceIR
+    from .device_ir import ForLoopGraphInfo
+    from .device_ir import NodeArgsGraphInfo
+
+    value = node.meta.get("masked_value")
+    if value is None or node.target is load:
+        return []
+    if node.target is _mask_to:
+        # It may still go, or lose a block (``_mask_along_reduced_blocks``), if its
+        # input has the value already.
+        source = node.args[0]
+        assert isinstance(source, torch.fx.Node)
+        return [source] if source.meta.get("masked_value") == value else []
+    if node.op != "placeholder":
+        if node.meta["lowering"].get_masked_value(node) != value:
+            return None
+        source = _getitem_source(node) if node.target is operator.getitem else None
+        return node.all_input_nodes if source is None else [source]
+    for info in DeviceIR.current().graphs:
+        if info.graph is node.graph and isinstance(info, NodeArgsGraphInfo):
+            outer = info.placeholder_to_outer_arg(node)
+            sources = [outer]
+            if isinstance(info, ForLoopGraphInfo):
+                sources += [user for user in outer.users if user.target is _phi]
+            elif _is_changed_by_its_loop(info, outer):
+                return None
+            is_given = all(n.meta.get("masked_value") == value for n in sources)
+            return sources if is_given else None
+    # An input of a copy of the graphs.
+    return None
+
+
+def _is_changed_by_its_loop(info: GraphInfo, outer: torch.fx.Node) -> bool:
+    """Whether the ``while`` loop with the body or the test ``info`` gives its input
+    ``outer`` another value for the next pass."""
+    from .device_ir import DeviceIR
+    from .device_ir import control_flow_child_graph_ids
+    from .device_ir import statements_that_rebind
+
+    graphs = DeviceIR.current().graphs
+    return any(
+        statement.target is not _if
+        and info.graph_id in control_flow_child_graph_ids(statement)
+        for statement in statements_that_rebind(outer, graphs.__getitem__)
+    )
 
 
 def recompute_masked_values(graph: torch.fx.Graph) -> None:
@@ -1438,7 +1584,6 @@ def defer_pallas_load_masks(graph: torch.fx.Graph) -> None:
     Pallas-only: Triton masks loads as real data (``tl.load(..., other=0)``), so
     relayout never moves unmasked lanes and there is nothing to defer.
     """
-    from ..language.memory_ops import load as load_op
     from .aten_lowering import passthrough_masked_value
 
     env = CompileEnvironment.current()
@@ -1529,7 +1674,7 @@ def defer_pallas_load_masks(graph: torch.fx.Graph) -> None:
         return result
 
     changed = False
-    for node in graph.find_nodes(op="call_function", target=load_op):
+    for node in graph.find_nodes(op="call_function", target=load):
         val = node.meta.get("val")
         if not isinstance(val, torch.Tensor):
             continue
@@ -1576,13 +1721,8 @@ def defer_pallas_load_masks(graph: torch.fx.Graph) -> None:
         recompute_masked_values(graph)
 
 
-def getitem_masked_value(
-    getitem_node: torch.fx.Node,
-) -> float | bool | None:
-    """
-    Retrieve the masked value for a node that is a getitem operation.
-    This handles loop outputs, since the `_for` node has multiple outputs.
-    """
+def _getitem_source(getitem_node: torch.fx.Node) -> torch.fx.Node | None:
+    """The value that the loop or branch ahead of ``getitem_node`` gives it."""
     from .device_ir import DeviceIR
 
     assert not getitem_node.kwargs, "getitem kwargs not supported"
@@ -1599,12 +1739,23 @@ def getitem_masked_value(
         return None
     if not isinstance(source, tuple):
         # The outer value one branch passes through unchanged.
-        return cached_masked_value(source) if source is not None else None
+        return source
     graph_id, output_index = source
     (output_node,) = DeviceIR.current().graphs[graph_id].graph.find_nodes(op="output")
     outputs, _ = pytree.tree_flatten(output_node.args)
     output = outputs[output_index]
-    if isinstance(output, torch.fx.Node):
+    return output if isinstance(output, torch.fx.Node) else None
+
+
+def getitem_masked_value(
+    getitem_node: torch.fx.Node,
+) -> float | bool | None:
+    """
+    Retrieve the masked value for a node that is a getitem operation.
+    This handles loop outputs, since the `_for` node has multiple outputs.
+    """
+    output = _getitem_source(getitem_node)
+    if output is not None:
         # TODO(jansel): need to pass cached_masked_value through to the inputs
         return cached_masked_value(output)
     return None
