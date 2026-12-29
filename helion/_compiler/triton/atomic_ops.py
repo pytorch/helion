@@ -123,25 +123,12 @@ def _codegen_common(
         if text is not None:
             value_exprs = [expr_from_string(text)]
     _sync_before(state, target)
-    fx_node = state.fx_node
-    epilogue_subtile_group_id = (
-        None if fx_node is None else fx_node.meta.get("epilogue_subtile_group_id")
-    )
-    if epilogue_subtile_group_id is None:
-        indexing_idx = device_fn.atomic_op_index
-        device_fn.atomic_op_index += 1
-    elif fx_node is not None and fx_node.meta.get(
-        "epilogue_subtile_primary_output", False
-    ):
-        indexing_idx = device_fn.atomic_op_index
-        device_fn.atomic_op_index += 1
-        device_fn.epilogue_subtile_atomic_indices[epilogue_subtile_group_id] = (
-            indexing_idx
-        )
+    slot_override = device_fn.resolve_memory_op_slot_override(state.fx_node)
+    if slot_override is not None and slot_override.indexing_index is not None:
+        indexing_idx = slot_override.indexing_index
     else:
-        indexing_idx = device_fn.epilogue_subtile_atomic_indices[
-            epilogue_subtile_group_id
-        ]
+        indexing_idx = device_fn.atomic_op_index
+        device_fn.atomic_op_index += 1
     strategy = device_fn.get_atomic_indexing_strategy(indexing_idx)
     # (The mask as hl.store takes it: without the dims of one element ahead of
     # the region's.)
@@ -213,7 +200,8 @@ def _(state: CodegenState) -> ast.AST:
     # CAS always uses pointer (not a TMA reduction op, two values),
     # but increment the counter to keep per-op atomic_indexing aligned.
     device_fn = state.device_function
-    device_fn.atomic_op_index += 1
+    if device_fn.resolve_memory_op_slot_override(state.fx_node) is None:
+        device_fn.atomic_op_index += 1
     _sync_before(state, target)
 
     indices = SubscriptIndexing.create(state, target, index, for_store=True)
