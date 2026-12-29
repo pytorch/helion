@@ -94,6 +94,7 @@ if TYPE_CHECKING:
     from .gdn_recurrence import CuteGdnRecurrencePlan
     from .host_partial_sums import PartialSumStatement
     from .host_remainder_fills import RemainderFill
+    from .idle_blocks import IdleTest
     from .iota_utils import FreeArangeLanes
     from .materialized_fission import MaterializedFissionPlan
     from .nvfp4_attention_sm120 import Nvfp4AttentionMatch
@@ -1100,6 +1101,9 @@ class CuteLaneState:
     # miscompiled (the mma_dag emitter's hinted ``cp.async`` packets);
     # emitted as the kernel's ``_helion_cute_sass_checks`` attribute.
     sass_checks: tuple[str, ...] = ()
+    # The tests that end the blocks without work of each root loop, for the
+    # finished program (``idle_blocks.insert_idle_tests``).
+    idle_tests: list[IdleTest] = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass

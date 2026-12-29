@@ -780,6 +780,7 @@ PTX_ROW_EXPORTS: dict[str, tuple[str, ...]] = {
     # (``sm120_block_scaled_entry``).
     "device.ptx": (
         "bf16x4_to_f32x4",
+        "end_thread",
         "exact_div_fast_f32x2",
         "exp_f32x2_parts",
         "fp16x4_to_f32x4",
@@ -987,6 +988,7 @@ PTX_ROW_FINGERPRINTS: dict[str, _Fingerprint] = {
         None,
         None,
     ),
+    "end_thread": ("exit;", "", True, (), None, None),
     "exact_div_fast_f32x2": (
         (
             "{.reg .f32 nb; .reg .b64 a, yy, nbb, q, e, r;"

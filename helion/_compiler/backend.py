@@ -3036,6 +3036,14 @@ class Backend(abc.ABC):
         overrides this."""
         return None
 
+    def end_root_loop(
+        self, codegen: GenerateAST, root: GraphInfo, owner: RootEmitter | None
+    ) -> None:
+        """Called behind a root loop: the statements on top of
+        ``codegen.statements_stack`` are its tile offsets and its body, which ``owner``
+        emitted, or the ordinary lowering (None)."""
+        return
+
     def rewrite_lowered_root(
         self, codegen: GenerateAST, grid_state: DeviceGridState, body: list[ast.AST]
     ) -> bool:

@@ -1746,5 +1746,9 @@ def bind_companion_roots(
                 _slice_function(fn, source, facts.first_line, role),
                 settings=env.settings,
             )
-            bound.append(root._bind_isolated(args))
+            own = root._bind_isolated(args)
+            # A block of the launch runs many tasks of the producers, and the consumer's
+            # beside them: none of these programs may end it (``idle_blocks``).
+            own.config_spec.cute_idle_block_sites = False
+            bound.append(own)
     return CompanionRoots(producers=bound[:-1], consumer=bound[-1])

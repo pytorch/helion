@@ -27,6 +27,7 @@ import ast
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
     from collections.abc import Sequence
 
 _WAIT = "cute.arch.griddepcontrol_wait"
@@ -79,6 +80,15 @@ def _calls_outside_bodies(statement: ast.AST) -> list[ast.Call]:
         for node in ast.walk(statement)
         if isinstance(node, ast.Call) and id(node) not in skip
     ]
+
+
+def holds_wait(statements: Iterable[ast.AST]) -> bool:
+    """Whether a wait stands anywhere in ``statements``."""
+    return any(
+        isinstance(node, ast.Call) and _is_wait(node)
+        for statement in statements
+        for node in ast.walk(statement)
+    )
 
 
 def waits_cover_global_reads(statements: Sequence[ast.AST]) -> bool:

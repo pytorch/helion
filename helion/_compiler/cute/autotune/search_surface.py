@@ -455,6 +455,7 @@ _CUTE_MXFP8_ROOT_LOWERING_KEYS = frozenset(
         "cute_pdl_spread",
         "cute_min_blocks_per_mp",
         "cute_tiles_per_block",
+        "cute_end_idle_blocks",
         "epilogue_subtile",
     }
 )
@@ -5981,6 +5982,19 @@ def normalize_knobs(
     )
     _normalize_gated_boolean(
         config,
+        "cute_end_idle_blocks",
+        enabled=config_spec.cute_idle_block_sites,
+        requirement=(
+            "a loop with stores alone, all of them under masks that a block can "
+            "tell to be false for its whole tile"
+        ),
+        fix_invalid=fix_invalid,
+        fill=False,
+        # On where a config leaves it out (``idle_blocks.may_end_idle_blocks``).
+        default=True,
+    )
+    _normalize_gated_boolean(
+        config,
         "cute_share_invariant_operands",
         enabled=config_spec.cute_share_invariant_operand_sites,
         requirement=(
@@ -8272,6 +8286,11 @@ def cute_flat_fields(
             # leaves the knob out (``register_pair_lane_math_coverage`` has
             # the measurements).
             fields["cute_pair_lane_math"] = EnumFragment(choices=(True, False))
+        if config_spec.cute_idle_block_sites:
+            # A block past the end of its list ends at once, for a wait on the
+            # list's length in every block that has work. On unless a config says
+            # otherwise (``register_idle_blocks_coverage`` has the measurements).
+            fields["cute_end_idle_blocks"] = EnumFragment(choices=(True, False))
         if config_spec.cute_pipeline_row_packet_sites:
             # A looped sweep's other row packets issued a trip ahead beside
             # its first (``pipeline_inner_loads._other_packets``); bitwise

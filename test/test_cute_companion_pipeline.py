@@ -1724,6 +1724,10 @@ def test_roots_are_the_two_loops_as_kernels_of_their_own() -> None:
         (state.roots.consumer, _project, (dense, offsets, weight), CONSUMER_MN),
     ):
         alone = _bind(kernel, args)
+        # A launch of its own ends the blocks that store nothing; a root's program is
+        # a part of one.
+        assert not root.config_spec.cute_idle_block_sites
+        alone.config_spec.cute_idle_block_sites = False
         assert sorted(root.config_spec.default_config().config) == sorted(
             alone.config_spec.default_config().config
         )
