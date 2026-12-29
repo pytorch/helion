@@ -9,8 +9,10 @@ from typing import TYPE_CHECKING
 
 import sympy
 from torch._inductor.codegen.simd_kernel_features import EnableReduction
+from torch._inductor.ir import ComputedBuffer
 from torch._inductor.loop_body import MemoryUsageType
 from torch._inductor.scheduler import SchedulerNode
+from torch._inductor.utils import sympy_product
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import FloorDiv
@@ -589,3 +591,39 @@ def reduction_runs(
     if runs is None or run is None or not 2 <= runs <= max_runs:
         return None
     return runs, run
+
+
+def rereads_rdim(features: SIMDKernelFeatures, reduction_type: str) -> bool:
+    """Whether a kernel with a reduction of ``reduction_type`` (an online
+    softmax or a Welford reduction) reads each rdim again after it: another
+    reduction over the rdim or a value of each element of it that depends on
+    the reduction's results, as the output of softmax(x, -1) or the sum of it,
+    or a LayerNorm's normalized values. Its loop then reads the rdim twice,
+    where one block reads it once; a kernel that only reduces the rdim, as
+    cross-entropy's max and log-sum-exp, reads it once either way, and one
+    block of 262144 lanes is slower than the loop for them. So does one that
+    also writes a value of each element the reduction's results do not reach,
+    as the logits y = x * 2 that a cross-entropy of y returns beside its loss:
+    the loop writes it in the pass that reduces the rdim."""
+    total = sympy.Mul(features.numel, features.reduction_numel)
+    nodes = features.scheduler_nodes()
+    # The buffers the reduction's results reach, in kernel order: its own, then
+    # those of the nodes that read one of them.
+    reached = OrderedSet(
+        name
+        for node in nodes
+        if isinstance(node.node, ComputedBuffer)
+        and node.node.get_reduction_type() == reduction_type
+        for name in node.get_buffer_names()
+    )
+    for node in nodes:
+        if not isinstance(node.node, ComputedBuffer) or not any(
+            dep.name in reached for dep in node.read_writes.reads
+        ):
+            continue
+        if node.is_reduction() or V.graph.sizevars.statically_known_equals(
+            sympy_product(node.get_ranges()[0]), total
+        ):
+            return True
+        reached.update(node.get_buffer_names())
+    return False

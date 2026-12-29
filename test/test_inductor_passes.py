@@ -2417,6 +2417,66 @@ class TestPaddedFactoryRdim(TestCase):
         self.assertIn("rdim = hl.zeros([tile_x, 3000]).size(1)", source)
         self.assertNotIn("for tile_r", source)
 
+    def test_a_searched_strided_rdim_has_its_operands_name(self):
+        # The sum over the outer dim beside the stores of its terms, whose
+        # rdim of 512 Helion rolls under that name only.  A factory's dim of
+        # 768 rolls too, and without a search the default is better known.
+        def fn(x, m):
+            y = x - m[:, None]
+            return y, y.sum(0)
+
+        for backend in ("cute", "triton"):
+            for rows, effort, name in (
+                (512, "full", "in0[:, tile_x].size(0)"),
+                (512, "none", "hl.zeros([tile_x, 512]).size(1)"),
+                (768, "full", "hl.zeros([tile_x, 768]).size(1)"),
+            ):
+                args = cuda_tensor(rows, 4096), cuda_tensor(rows)
+                (source,) = helion_sources(
+                    fn,
+                    *args,
+                    backend=backend,
+                    autotune_effort=effort,
+                    split_reductions=False,
+                )
+                self.assertIn(f"rdim = {name}\n", source)
+
+    def test_an_rdim_that_a_kernel_reads_again_keeps_the_factorys_name(self):
+        def normalized(x, m):
+            y = x - x.mean(0) + m[:, None]
+            return y, (y * y).sum(0)
+
+        args = cuda_tensor(512, 4096), cuda_tensor(512)
+        (source,) = helion_sources(
+            normalized, *args, autotune_effort="full", split_reductions=False
+        )
+        self.assertIn("rdim = hl.zeros([tile_x, 512]).size(1)\n", source)
+
+    def test_a_part_of_a_cat_does_not_name_a_strided_rdim(self):
+        # Behind the sum over 512 rows, the kernel stores the two halves of the
+        # cat by themselves.  The first one reads in1[:, tile_x], of 256 rows.
+        def fn(x, a, b):
+            z = x.roll(3, 0)
+            return z.sum(0), torch.cat((a, b), 0) + z
+
+        args = cuda_tensor(512, 4096), cuda_tensor(256, 4096), cuda_tensor(256, 4096)
+        (source,) = helion_sources(
+            fn, *args, autotune_effort="full", split_reductions=False
+        )
+        self.assertIn("in1[:, tile_x]", source)
+        self.assertIn("rdim = hl.zeros([tile_x, 512]).size(1)\n", source)
+
+    def test_a_contiguous_rdim_keeps_the_factorys_name(self):
+        def fn(x, m):
+            y = x - m[None, :].flip(-1)
+            return y, y.sum(-1)
+
+        args = cuda_tensor(4096, 512), cuda_tensor(512)
+        (source,) = helion_sources(
+            fn, *args, autotune_effort="full", split_reductions=False
+        )
+        self.assertIn("rdim = hl.zeros([tile_x, 512]).size(1)\n", source)
+
 
 @skipUnlessBackends(["cute"])
 class TestSingletonMatmul(TestCase):

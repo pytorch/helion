@@ -78,6 +78,7 @@ from .tiling import broadcast_run_loads
 from .tiling import broadcast_runs
 from .tiling import contiguous_reads
 from .tiling import reduction_runs
+from .tiling import rereads_rdim
 from .tiling import static_int
 from .unroll_runs import unroll_runs
 
@@ -1874,9 +1875,8 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                 out0[tile_x, :] = tmp9
         reads x once and computes the exp once, where three loops over tile_r
         read x in each and compute the exp in the last two. Helion can still roll
-        the rdim into a loop (Config.reduction_loops), unless a factory's dim
-        names it (rdim_code(): an rdim of up to UNROLLED_RDIM_MAX the kernel
-        names)."""
+        the rdim into a loop (Config.reduction_loops), unless a factory's dim of
+        a power of two names it (codegen_rdim())."""
         # An rdim that rdim_code() cannot name keeps its loop, whatever the
         # InductorChoices class in use decides; with its runs a tile
         # (rdim_runs()), one block holds one run. A short rdim, which no
@@ -3202,6 +3202,35 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         ]
         return TILE_NAMES[(axes or list(self.outer_axes))[-1]]
 
+    def rolls_strided_rdim(self, extent: int) -> bool:
+        """Whether codegen_rdim() names an rdim of `extent` elements after its operand,
+        so that Helion can roll it: a strided one (reads_strided_rdim()) that the kernel
+        goes through once, as in the sum over r beside the stores of its terms:
+            for tile_x in hl.tile(159744):
+                rdim = in0[:, tile_x].size(0)
+                tmp0 = in0[:, tile_x].to(torch.float32)
+                tmp2 = tmp0 - in1[:].reshape([rdim, 1])
+                out0[:, tile_x] = tmp2
+                out1[tile_x] = torch.sum(tmp2, -2)
+        No packet runs along such an rdim. Rolled, its loop goes around the lanes of
+        tile_x, which then read and write packets; under the factory's name each lane
+        goes through r by itself, an element at a time. A kernel that goes through r
+        again after the sum (rereads_rdim()), as a normalization does, keeps it in
+        registers under the factory's name, where a loop would load it again.
+
+        Not for an rdim that is no power of two, whose factory's dim rolls too
+        (CompileEnvironment.padded_extent_dim()), nor without a search: the default
+        config is not always the faster one of the two."""
+        return (
+            helion_config.autotune_effort != "none"
+            and extent == next_power_of_2(extent)
+            and self.reads_strided_rdim(self.features)
+            and not any(
+                rereads_rdim(self.features, cast("str", kind))
+                for kind in reduction_types(self.features)
+            )
+        )
+
     def codegen_rdim(self, code: IndentedBuffer, tile: str) -> None:
         """Define rdim (rdim_code()): for an rdim of more than UNROLLED_RDIM_MAX
         elements, or one no factory's dim names (factory_names_rdim(): under 16
@@ -3209,9 +3238,10 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         as in rdim = in0[tile_x, :].size(1), whose load Helion drops as only its
         size is used; else the dim of a factory beside `tile`, hl.zeros([tile_x,
         1024]).size(1), which the rdim shares, but which Helion cannot roll
-        where it is a power of two. A mix-order kernel defines rdim outside its
-        loop over tile_x, where an rdim of an operand has no tile_x to read it
-        at."""
+        where it is a power of two. A strided rdim that Helion had better roll
+        (rolls_strided_rdim()) has its operand's name too. A mix-order kernel
+        defines rdim outside its loop over tile_x, where an rdim of an operand
+        has no tile_x to read it at."""
         if not self.uses_rdim:
             return
         # One run in a kernel whose runs are a tile (rdim_runs()).
@@ -3226,7 +3256,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         if (
             self.rdim_anchor is not None
             and not self.mix_order_reduction
-            and (rolled or short)
+            and (rolled or short or self.rolls_strided_rdim(int(extent)))
         ):
             ref, coordinates = self.rdim_anchor
             dim = coordinates.index(":")
