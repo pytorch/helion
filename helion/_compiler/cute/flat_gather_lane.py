@@ -1155,11 +1155,28 @@ def lane_gather_stores(
     return found
 
 
+def _varies_along(
+    index: object, block_ids: Collection[int], env: CompileEnvironment
+) -> bool:
+    """Whether the index tensor ``index`` has a dim of the size of one of the
+    blocks' tiles, as every index that reads the block's ``tile.index`` has."""
+    value = node_tensor(index)
+    assert value is not None
+    tiles = {env.block_sizes[block_id].var._sympy_() for block_id in block_ids}
+    return any(
+        isinstance(size, torch.SymInt)
+        and not tiles.isdisjoint(size._sympy_().free_symbols)
+        for size in value.shape
+    )
+
+
 def flat_gather_sink_vec_width(
     env: CompileEnvironment,
     device_ir: DeviceIR,
     lane_block_ids: Collection[int],
     loop_block_ids: Collection[int],
+    *,
+    lane_invariant_loads: bool = False,
 ) -> int | None:
     """The packet width the V-loop sink can give every gather of the inner loops.
 
@@ -1172,7 +1189,11 @@ def flat_gather_sink_vec_width(
     (:func:`match_flat_gather_lane`) with the lane in ``lane_block_ids`` on
     the tensor's stride-1 dim.  V is one 16-byte packet of the widest such
     dtype; ``row`` must be a multiple of V and every tensor's base aligned
-    for it.  None when any access fails or none exists.
+    for it.  None when any access fails or none exists.  With
+    ``lane_invariant_loads`` a load whose index does not vary along the lane
+    is none of them: ``mask[tile_r.index + n * tile_s.index]`` beside
+    ``x[tile_c.index + ...]`` is one load beside the lane's packets, which the
+    sink leaves where it is.
     """
     from ..device_ir import ForLoopGraphInfo
     from .emitters.lane_packets import _CUTE_VECTOR_MAX_BYTES
@@ -1212,8 +1233,15 @@ def flat_gather_sink_vec_width(
             tensor_dim = sum(1 for item in subscript[:position] if item is not None)
             if tensor_dim >= tensor.ndim:
                 return None
+            index = subscript[position]
+            if (
+                lane_invariant_loads
+                and node.target is memory_ops.load
+                and not _varies_along(index, lane_block_ids, env)
+            ):
+                continue
             stride = tensor.stride(tensor_dim)
-            split = match_flat_gather_lane(subscript[position], env)
+            split = match_flat_gather_lane(index, env)
             if (
                 split is None
                 or split.lane_block_id not in lane_block_ids

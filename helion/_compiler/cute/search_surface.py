@@ -484,6 +484,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     from .pipeline_inner_loads import has_row_packet_pairs
     from .predicated_element_loads import has_masked_gather_sites
     from .predicated_element_loads import has_window_taps
+    from .reduction_coordinates import loads_rows_by_index
     from .share_row_invariant_operands import has_row_invariant_operands
     from .signed_bitfield import has_signed_byte_field
     from .tile_packing import tile_pack_counts
@@ -519,6 +520,9 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     # guard is tunable at every extent (on kernels without a matmul,
     # ``guarded_lanes_offered``).
     config_spec.cute_guarded_lane_sites = has_guarded_lane_sites(device_ir)
+    # A load along a row through an index tensor, or along one that can roll under
+    # a mask: whether it takes packets where they are proven is tunable.
+    config_spec.cute_indexed_row_sites = loads_rows_by_index(device_ir)
     # An fp32 maximum or minimum of two computed values: its one-instruction
     # form is tunable (it can lose on a memory-bound gather; on pointwise
     # kernels, ``fmnmx_extrema_offered``).

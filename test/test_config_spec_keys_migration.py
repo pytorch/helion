@@ -119,7 +119,7 @@ _BASE_VALID_KEYS = """
     cute_grid_lane_jam
     cute_grouped_ab_stages cute_grouped_ctas_per_sm cute_grouped_descriptor_policy
     cute_grouped_prefix_scan cute_grouped_rna_block_k cute_grouped_rna_warps
-    cute_guarded_lanes
+    cute_guarded_lanes cute_indexed_packets
     cute_host_paired_sum cute_independent_reduction cute_integer_loop_reduction
     cute_lane_layouts cute_lane_unroll cute_masked_packets
     cute_materialized_operand_schedule
@@ -350,7 +350,7 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     cute_grid_lane_jam
     cute_grouped_ab_stages cute_grouped_ctas_per_sm cute_grouped_descriptor_policy
     cute_grouped_prefix_scan cute_grouped_rna_block_k cute_grouped_rna_warps
-    cute_guarded_lanes
+    cute_guarded_lanes cute_indexed_packets
     cute_host_paired_sum cute_independent_reduction cute_integer_loop_reduction
     cute_lane_layouts cute_lane_unroll cute_masked_packets
     cute_materialized_operand_schedule
@@ -527,7 +527,7 @@ _BASE_CUTE_IMPLICIT_DEFAULT_KEYS = """
     cute_fragment_warp_producer_regions cute_fragment_warp_results
     cute_fragment_warp_scan cute_gathered_mma_n cute_gathered_mma_stages
     cute_grid_lane_jam
-    cute_guarded_lanes
+    cute_guarded_lanes cute_indexed_packets
     cute_host_paired_sum cute_independent_reduction cute_integer_loop_reduction
     cute_lane_unroll cute_masked_packets
     cute_materialized_operand_schedule cute_materialized_schedule
@@ -663,7 +663,7 @@ _BASE_CUTE_ACCEPTED = """
     cute_grid_lane_jam
     cute_grouped_ab_stages cute_grouped_ctas_per_sm cute_grouped_descriptor_policy
     cute_grouped_prefix_scan cute_grouped_rna_block_k cute_grouped_rna_warps
-    cute_guarded_lanes
+    cute_guarded_lanes cute_indexed_packets
     cute_host_paired_sum cute_independent_reduction cute_integer_loop_reduction
     cute_lane_layouts cute_lane_unroll cute_masked_packets
     cute_materialized_operand_schedule

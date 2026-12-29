@@ -90,12 +90,14 @@ from ...host_function import HostFunction
 from ..autotune.config_keys import PIPELINE_ROW_PACKETS_KEY
 from ..autotune.config_keys import ROW_LOOKAHEAD_KEY
 from ..autotune.search_surface import cute_fragment_mma_fact
+from ..dtypes import CUTLASS_INTEGER_TYPE_NAMES
 from ..fragment_mma_dot import FRAGMENT_MMA_KEY
 from ..ring_mma_dot import RING_MMA_KEY
 from ..state import cute_codegen_state
 from ..state import cute_env_state
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
     from collections.abc import Iterable
 
     from ....runtime.config import Config
@@ -513,6 +515,10 @@ def _has_bounded_cache_request(s: _DeviceBodyState) -> bool:
     return s.bounded_cache_request is not None
 
 
+def _has_indexed_rows(s: _DeviceBodyState) -> bool:
+    return bool(_indexed_lanes(s))
+
+
 def _has_exact_thread_block_dims(s: _DeviceBodyState) -> bool:
     return s.ctx.exact_thread_block_dims is not None
 
@@ -690,6 +696,7 @@ def _fuse_two_pass_loads(s: _DeviceBodyState) -> None:
         # rolled vector sums and the rolled cluster online pair.
         carry_vector_values=not (_independent_reduction(s) or _cluster_warp_online(s)),
         cache_gathers=ctx.config.get("cute_cached_gathers", False) is True,
+        predicated_tensors=_only_loaded(s).keys(),
     )
     if early:
         s.kernel_body = drop_unused_early_loads(s.kernel_body)
@@ -729,6 +736,12 @@ def _drop_scratch_stores(s: _DeviceBodyState) -> None:
         s.kernel_body = drop_scratch_stores(s.kernel_body, names)
 
 
+def _integer_parameter_names(ctx: PassContext) -> frozenset[str]:
+    return frozenset(ctx.constexpr_values) | (
+        ctx.param_uniform_names - ctx.float_scalar_names
+    )
+
+
 def _vectorize_branch_local_persistent_fragments(s: _DeviceBodyState) -> None:
     # Some exact persistent fragments have addresses defined only
     # inside a runtime branch (for example a loaded state-slot index),
@@ -737,8 +750,42 @@ def _vectorize_branch_local_persistent_fragments(s: _DeviceBodyState) -> None:
     # fuser; place one vector transaction beside the earliest surviving
     # constexpr sweep and erase every unhandled marker here.
     from ..cache_policy_loads import hint_wide_packets
+    from ..hoist_lane_invariant_loads import integral_bound_names
+    from ..hoist_lane_invariant_reductions import _rmem_declaration
+    from ..memory_ops import _cute_address_is_traced
     from ..persistent_branch_vec import vectorize_branch_local_persistent_fragments
 
+    ctx = s.ctx
+    indexed_lanes = _indexed_lanes(s)
+    predicated_lanes = {
+        **s.fn.cute_state.lanes.vector_row_lanes,
+        **s.fn.cute_state.lanes.unrolled_masked_row_lanes,
+    }
+    integer_tensors = frozenset(
+        name
+        for name, dtype in ctx.tensor_dtypes_str_skip.items()
+        if dtype in CUTLASS_INTEGER_TYPE_NAMES
+    )
+    # A loaded base that the load fuser keeps for the next sweep of the row.
+    integer_caches = {
+        declaration[0]
+        for statement in iter_statements(s.kernel_body)
+        if (declaration := _rmem_declaration(statement)) is not None
+        and declaration[1].dtype in CUTLASS_INTEGER_TYPE_NAMES
+    }
+    integers = (
+        integral_bound_names(
+            s.kernel_body,
+            integer_names=_integer_parameter_names(ctx),
+            noninteger_names=ctx.float_scalar_names,
+            integer_tensors=set(integer_tensors),
+            rename_groups=ctx.rename_groups,
+            integer_tables=integer_caches,
+            comparisons=True,
+        )
+        if predicated_lanes or indexed_lanes
+        else ()
+    )
     s.kernel_body = vectorize_branch_local_persistent_fragments(
         s.kernel_body,
         proven_disjoint_tensor_pairs=s.ctx.proven_disjoint_tensor_pairs,
@@ -746,11 +793,28 @@ def _vectorize_branch_local_persistent_fragments(s: _DeviceBodyState) -> None:
         wide_packet_hints=hint_wide_packets(s.ctx.config.cute_wide_packet_hints),
         rename_groups=s.ctx.rename_groups,
         chunked_lanes=s.fn.cute_state.lanes.chunked_reduction_lanes,
-        predicated_lanes={
-            **s.fn.cute_state.lanes.vector_row_lanes,
-            **s.fn.cute_state.lanes.unrolled_masked_row_lanes,
+        predicated_lanes=predicated_lanes,
+        integers=frozenset(integers),
+        integer_tensors=integer_tensors,
+        only_loaded={
+            name: _cute_address_is_traced(ctx.env, tensor)
+            for name, tensor in _only_loaded(s).items()
         },
+        indexed_lanes=indexed_lanes,
     )
+
+
+def _only_loaded(s: _DeviceBodyState) -> dict[str, torch.Tensor]:
+    """The tensor arguments that the kernel never writes, by name
+    (``memory_ops._cute_only_loaded``)."""
+    from ..memory_ops import _cute_only_loaded
+
+    return {
+        argument.name: argument.fake_value
+        for argument in s.fn.arguments
+        if isinstance(argument, TensorArg)
+        and _cute_only_loaded(s.fn.codegen, argument.fake_value)
+    }
 
 
 def _hoist_warp_reduce_from_vloop(s: _DeviceBodyState) -> None:
@@ -834,22 +898,12 @@ def _copied_rows(s: _DeviceBodyState) -> frozenset[str]:
     (``ConfigSpec.unversioned_aot_code``): the bundle launches the code for
     inputs at any base residue, and its export has no import of the packet
     stores."""
-    from ...matmul_utils import matmul_contraction_block_ids
-    from ..reduction_coordinates import reduced_block_ids
+    from ..reduction_coordinates import combined_block_ids
 
     env = s.ctx.env
-    spec = env.config_spec
-    if spec.unversioned_aot_code:
+    if env.config_spec.unversioned_aot_code:
         return frozenset()
-    combined = {
-        env.canonical_block_id(block_id)
-        for block_id in (
-            *reduced_block_ids(s.fn.codegen),
-            *spec.cute_user_reduce_block_ids,
-            *spec.cute_scanned_block_ids,
-            *matmul_contraction_block_ids(),
-        )
-    }
+    combined = combined_block_ids(s.fn.codegen)
     return frozenset(
         lane
         for lane, block_id in s.fn.cute_state.lanes.full_slice_lanes.items()
@@ -857,10 +911,41 @@ def _copied_rows(s: _DeviceBodyState) -> frozenset[str]:
     )
 
 
+def _indexed_lanes(s: _DeviceBodyState) -> dict[str, str]:
+    """The lanes of the rows whose packets ``cute_indexed_packets`` adds, each with
+    the lane's index.  The affine packet pass takes the copies that an index places
+    (``rows_stored_by_index``), their stores too."""
+    lanes = s.fn.cute_state.lanes
+    rows = {
+        **lanes.vector_row_lanes,
+        **lanes.indexed_row_lanes,
+        **lanes.unrolled_masked_row_lanes,
+    }
+    if (
+        not rows
+        or not _config_flag("cute_indexed_packets")(s)
+        or s.ctx.env.config_spec.unversioned_aot_code
+    ):
+        return {}
+    from ..reduction_coordinates import rows_stored_by_index
+
+    env = s.ctx.env
+    placed = rows_stored_by_index(s.fn.codegen)
+    return {
+        lane: index
+        for lane, index in rows.items()
+        if (block := lanes.full_slice_lanes.get(lane)) is None
+        or env.canonical_block_id(block) not in placed
+    }
+
+
 def _vectorize_affine_tile_lanes(s: _DeviceBodyState) -> None:
     from ..affine_vector_io import vectorize_affine_tile_lanes
 
     copied_rows = _copied_rows(s)
+    # The rows of ``cute_indexed_packets`` load packets with a predicate, and store
+    # as they do without the option.
+    predicated_tensors = _only_loaded(s).keys() if _indexed_lanes(s) else frozenset()
     store_tiers = bool(s.ctx.config.get("cute_store_packet_tiers", False))
     # ``cute_pointer_packets`` acts in a kernel with static shapes and
     # ``index_dtype=torch.int32`` only (``register_search_surface`` offers
@@ -901,6 +986,7 @@ def _vectorize_affine_tile_lanes(s: _DeviceBodyState) -> None:
             inline_asm=inline_asm,
             masked_packets=masked_packets,
             copied_rows=copied_rows,
+            predicated_tensors=predicated_tensors,
         )
     else:
         s.kernel_body = vectorize_affine_tile_lanes(
@@ -914,6 +1000,7 @@ def _vectorize_affine_tile_lanes(s: _DeviceBodyState) -> None:
             inline_asm=inline_asm,
             masked_packets=masked_packets,
             copied_rows=copied_rows,
+            predicated_tensors=predicated_tensors,
         )
 
 
@@ -980,7 +1067,16 @@ def _hoist_lane_invariant_reductions(s: _DeviceBodyState) -> None:
     )
 
 
-def _hoist_lane_invariant_loads(s: _DeviceBodyState) -> None:
+def _hoist_indexed_row_bases(s: _DeviceBodyState) -> None:
+    # A row at a gathered base (``x[1024 * idx[tile_y][:, None] + r]``): each
+    # sweep loads the base once per lane.  Its packets read it in front of the
+    # lane loop, and sweeps that read one base share their packets.
+    _hoist_lane_invariant_loads(s, indexed_lanes=_indexed_lanes(s))
+
+
+def _hoist_lane_invariant_loads(
+    s: _DeviceBodyState, *, indexed_lanes: Collection[str] | None = None
+) -> None:
     # A lane-invariant scalar load (a dropout seed read from a tensor) that
     # a lane split left in its sweep is issued once per lane, and LLVM keeps
     # the integer arithmetic on it (the Philox key schedule) in the loop as
@@ -993,9 +1089,10 @@ def _hoist_lane_invariant_loads(s: _DeviceBodyState) -> None:
         tensor_dtypes=ctx.tensor_dtypes_str_skip,
         proven_disjoint_tensor_pairs=ctx.proven_disjoint_tensor_pairs,
         rename_groups=ctx.rename_groups,
-        integer_names=frozenset(ctx.constexpr_values)
-        | (ctx.param_uniform_names - ctx.float_scalar_names),
+        integer_names=_integer_parameter_names(ctx),
         float_names=ctx.float_scalar_names,
+        indexed_lanes=indexed_lanes,
+        only_loaded=() if indexed_lanes is None else _only_loaded(s),
     )
 
 
@@ -1313,6 +1410,11 @@ def _pipeline_inner_loads(s: _DeviceBodyState) -> None:
             else None
         ),
         disjoint_pairs=s.ctx.proven_disjoint_tensor_pairs,
+        predicated=(
+            _only_loaded(s).keys()
+            if s.ctx.config.get("cute_guarded_lanes", False)
+            else frozenset()
+        ),
         issued=issued,
     )
     if issued:
@@ -1710,7 +1812,9 @@ def _cut_carried_values(s: _DeviceBodyState) -> None:
     # the sweep now reads the fragment, and what only fed the value goes.
     from ..cut_carried_values import cut_carried_values
 
-    s.kernel_body = cut_carried_values(s.kernel_body, s.ctx.rename_groups)
+    s.kernel_body = cut_carried_values(
+        s.kernel_body, s.ctx.rename_groups, _only_loaded(s).keys()
+    )
 
 
 def _hoist_exact_invariant_divisions(s: _DeviceBodyState) -> None:
@@ -1737,8 +1841,30 @@ def _hoist_exact_invariant_divisions(s: _DeviceBodyState) -> None:
         tensor_dtypes=ctx.tensor_dtypes_str_skip,
         argument_names=set(ctx.signature_names),
         proven_disjoint_tensor_pairs=ctx.proven_disjoint_tensor_pairs,
-        unselected_packets=frozenset(ctx.fn.cute_state.lanes.unselected_packets),
+        unselected_packets=(
+            ctx.fn.cute_state.lanes.unselected_packets | _zero_filled_packets(s)
+        ),
     )
+
+
+def _zero_filled_packets(s: _DeviceBodyState) -> set[str]:
+    """The packets of tensors that the kernel never writes that hold zeros where
+    their predicate fails, as the masked select of a lane would leave."""
+    from .._ast_pass_utils import assigned_name
+    from .._ast_pass_utils import names_read
+    from ..packet_access import match_packet_access
+
+    only_loaded = _only_loaded(s)
+    found = set()
+    for statement in iter_statements(s.kernel_body):
+        name = assigned_name(statement)
+        if name is None:
+            continue
+        access = match_packet_access(cast("ast.Assign", statement).value)
+        if access is not None and access.kind == "masked_packet":
+            if names_read(access.pointer) & only_loaded.keys():
+                found.add(name)
+    return found
 
 
 def _issue_packets_first(s: _DeviceBodyState) -> None:
@@ -2394,6 +2520,13 @@ DEVICE_BODY_PASSES: tuple[DeviceBodyPass, ...] = (
         _has_exact_thread_block_dims,
         _finalize_shared_reduce_groups,
         requires=(LAUNCH_SHAPE,),
+    ),
+    DeviceBodyPass(
+        "hoist_indexed_row_bases",
+        _has_indexed_rows,
+        _hoist_indexed_row_bases,
+        # Ahead of the load fuser, which caches a base in registers, and of
+        # the vectorizer, whose packets read it in front of the lane loop.
     ),
     DeviceBodyPass(
         "fuse_two_pass_loads",

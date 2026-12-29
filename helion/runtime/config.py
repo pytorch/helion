@@ -205,6 +205,7 @@ class Config(Mapping[str, object]):
         cute_uniform_lane_compares: bool | None = None,
         cute_tail_peel: bool | None = None,
         cute_guarded_lanes: bool | None = None,
+        cute_indexed_packets: bool | None = None,
         cute_fmnmx_extrema: bool | None = None,
         cute_predicated_element_loads: bool | None = None,
         cute_early_sweep_loads: bool | None = None,
@@ -604,9 +605,12 @@ class Config(Mapping[str, object]):
                 predicated: the assembler widens the wrong half of a
                 predicated packet's word for an fp16 lane without a select,
                 so it keeps its plain load and the selects the guard does
-                not imply); and a gathered coordinate that
-                the masks of its tiles keep inside its dim carries no bound
-                of its own.  Every stored value is computed as before from
+                not imply), as do the masked packets of a row that
+                ``reduction_loops`` rolls, only packets of 8 bytes or more, of
+                tensors that no store or atomic of the kernel may write, and in
+                rows whose length is a known multiple of the packet; and a
+                gathered coordinate that the masks of its tiles keep inside its
+                dim carries no bound of its own.  Every stored value is computed as before from
                 the same elements; like ``cute_uniform_lane_compares`` its
                 only possible numeric effects are FMA contraction where
                 per-lane selects kept products unfused, and which NaN (its
@@ -617,6 +621,26 @@ class Config(Mapping[str, object]):
                 have a load through a computed or gathered coordinate or
                 with an ``extra_mask``, and elsewhere rejected (an explicit
                 False is dropped).
+            cute_indexed_packets: Load a packet instead of single elements
+                wherever the lowered index is proven to step by one over a
+                vector's lanes from a multiple of its width, whatever the
+                index is made of: a transposed row
+                (``x[64 * (r // 32) + r % 32]``), a row at a loaded base
+                (``x[1024 * idx[tile_y][:, None] + r]``, also where a
+                negative ``idx`` wraps), and in a row that
+                ``reduction_loops`` rolls a part of a cat, whose mask
+                (``r < 4096``, ``r // 256 < 16``) is one value for the
+                packet.  (A tile and a persistent row under a mask load such
+                packets without it.)  Only for tensors that no store or atomic
+                of the kernel may write: every other one keeps its loads.  The
+                same elements are read, so every value is unchanged.  A packet
+                that is mostly masked off (one small part of a wide cat) can
+                cost more than the elements it replaces, which the branch
+                around each of them skips.  Off by default; offered to the
+                autotuner on kernels that load along a reduced or copied row
+                through an index tensor or, in a row that ``reduction_loops``
+                can roll, with an ``extra_mask``, and elsewhere rejected (an
+                explicit False is dropped).
             cute_fmnmx_extrema: Lower an fp32 ``torch.maximum`` /
                 ``torch.minimum`` (and the ``relu`` and ``clamp`` beside it)
                 to the single NaN-propagating instruction the extremum
@@ -1386,6 +1410,7 @@ class Config(Mapping[str, object]):
             "cute_uniform_lane_compares": cute_uniform_lane_compares,
             "cute_tail_peel": cute_tail_peel,
             "cute_guarded_lanes": cute_guarded_lanes,
+            "cute_indexed_packets": cute_indexed_packets,
             "cute_fmnmx_extrema": cute_fmnmx_extrema,
             "cute_predicated_element_loads": cute_predicated_element_loads,
             "cute_early_sweep_loads": cute_early_sweep_loads,
