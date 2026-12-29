@@ -19,7 +19,18 @@ three kernels:
   computes the scaled-and-masked scores in fp32 (no bf16 rounding of the
   graph's ``mul``/``add``/``sub``), the row ``max`` (stored as a bf16
   ``[H, Q]`` buffer), ``amax(x - max)`` and ``sum(exp(x - max - amax))`` (both
-  from the unrounded fp32 max, stored as fp32 ``[H, Q]`` buffers).
+  from the unrounded fp32 max, stored as fp32 ``[H, Q]`` buffers), while its
+  third kernel subtracts the stored bf16 one. The graph has one ``max``, the
+  bf16 value, so the port's second kernel subtracts the value it stores
+  (PORTING.md, "Same math": a graph value has one value). With a causal mask
+  of 0 or bf16's minimum the maximum of a row of finite scores is an
+  unmasked score times 0.125 or the sink: a bf16 value, but for a score of
+  a magnitude below 2**-123, whose scaled value is subnormal in bf16 and
+  loses less than 2**-133 there, which no ``exp`` can see. Not so in a row
+  whose unmasked scores are all ``-inf`` and whose sink is below its masked
+  columns: its maximum is the fp32 sum of a masked score and the mask, which
+  need not be a bf16 value for a score above 2**106, and two copies of it
+  can make the row ``inf`` or 0.
 - ``triton_poi_fused_add_cat_clone_convert_element_type_div_exp_expand_mul_slice_sub_view_2``,
   a pointwise kernel over the ``H*Q*K`` sliced outputs that recomputes the
   scaled-and-masked scores from the scores and the mask buffer and stores
@@ -71,8 +82,11 @@ def sink_softmax_stats(
         # The concatenated sink column of each row: [tile_h, 1].
         sink = sinks[tile_h].to(torch.float32)[:, None]
         # max(cat([x, sink], -1), -1)
-        peak = torch.maximum(torch.amax(x, dim=-1), sink)
-        row_max[tile_h, tile_q] = peak.to(row_max.dtype)
+        stored = torch.maximum(torch.amax(x, dim=-1), sink).to(row_max.dtype)
+        row_max[tile_h, tile_q] = stored
+        # The graph's max is this bf16 value, which the third kernel reads
+        # back: the statistics subtract it too, not the fp32 maximum.
+        peak = stored.to(torch.float32)
         # sub(cat, max) and its amax
         shifted = x - peak[:, :, None]
         shifted_sink = sink - peak

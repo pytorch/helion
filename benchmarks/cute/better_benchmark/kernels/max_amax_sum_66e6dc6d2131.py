@@ -13,8 +13,12 @@ cloned to a contiguous ``[H, Q, K]`` output. Inductor emits two kernels:
   ``H*Q`` rows. It computes the scaled-and-masked scores in fp32 (no bf16
   rounding of the graph's ``mul``/``add``/``sub``), the row ``max`` (stored
   as a bf16 ``[H, Q]`` buffer), ``amax(x - max)`` and
-  ``sum(exp(x - max - amax))`` (both from the unrounded fp32 max, stored as
-  fp32 ``[H, Q]`` buffers).
+  ``sum(exp(x - max - amax))`` (stored as fp32 ``[H, Q]`` buffers).
+  Inductor's kernel takes both from the unrounded fp32 max, while its second
+  kernel subtracts the stored bf16 one: its rows are the softmax times
+  ``exp(max - bf16(max))``, up to 1.016 on the harness's inputs, 2976 at
+  logits of 4e3 and an overflow from 32768. The graph has one ``max``, the
+  bf16 value, so the port's first kernel subtracts the value it stores.
 - ``triton_poi_fused_add_cat_clone_convert_element_type_div_exp_expand_mul_slice_sub_view_1``,
   a pointwise kernel over the ``H*Q*K`` sliced outputs that recomputes the
   scaled-and-masked scores and stores
@@ -53,8 +57,11 @@ def sink_softmax_stats(
         # The concatenated sink column of each row: [tile_h, 1].
         sink = sinks[tile_h].to(torch.float32)[:, None]
         # max(cat([x, sink], -1), -1)
-        peak = torch.maximum(torch.amax(x, dim=-1), sink)
-        row_max[tile_h, tile_q] = peak.to(row_max.dtype)
+        stored = torch.maximum(torch.amax(x, dim=-1), sink).to(row_max.dtype)
+        row_max[tile_h, tile_q] = stored
+        # The graph's max is this bf16 value, which the second kernel reads
+        # back: the statistics subtract it too, not the fp32 maximum.
+        peak = stored.to(torch.float32)
         # sub(cat, max) and its amax
         shifted = x - peak[:, :, None]
         shifted_sink = sink - peak

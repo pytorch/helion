@@ -15,13 +15,20 @@ per process so configs can be pinned independently per implementation.
   python benchmarks/cute/example_case_bench.py --module paged_attention \
       --shape 3 --provider cute --mode default --drop-configs
 
-``--pin KERNEL=JSON`` pins one Helion kernel (``examples.<module>.<fn>``,
+``--pin KERNEL=JSON`` pins one Helion kernel to a config. KERNEL is the name
+``bound_kernels`` gives it (``examples.<module>.<fn>``, or
 ``examples.linear.linear_attention_engine.<fn>`` for a kernel of the
-linear-attention examples, or the bare function name) to a config;
-``--pin-from`` reads the ``bound_kernels`` of a saved comparison record and
-pins every kernel it lists. Pins apply under ``--provider cute`` and
-``triton``, where one that reached no kernel the case ran stops the run.
-HELION_BACKEND is set from ``--provider`` before the example is imported.
+linear-attention examples) or any dotted suffix of that, down to the bare
+function name; the module's own name (``helion._testing.examples.<module>.<fn>``,
+``helion.experimental.linear_attention.<fn>``), under which some saved records
+list a kernel, names the same kernel.
+``--pin-from`` takes a saved record (a ``raw/NNNNN.json`` of
+``compare_example_backends.py run`` or this tool's ``--json``) and pins every
+kernel it lists: to the configs its ``bound_kernels`` ran, else to the winners
+of its searches (``autotunes[*].selected_config``). Pins apply under
+``--provider cute`` and ``triton``, where one that reached no kernel the case
+ran stops the run. HELION_BACKEND is set from ``--provider`` before the
+example is imported.
 """
 
 from __future__ import annotations
@@ -47,8 +54,9 @@ if __name__ == "__main__":
     sys.path.insert(0, str(REPO_ROOT))
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    # A flag this tool does not have is an error, not a prefix of one it has.
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--module", required=True)
     parser.add_argument(
         "--shape",
@@ -109,7 +117,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--print-code", action="store_true")
     parser.add_argument("--json", type=Path, default=None, help="Write result here")
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def configure_environment(args: argparse.Namespace) -> None:
@@ -144,6 +152,27 @@ def example_kernels(module: str) -> dict[str, Any]:
     return found
 
 
+def pin_identity(name: str) -> str:
+    """The identity ``live_example_kernels`` gives the kernel a pin names.
+
+    Saved records also list a kernel under its function's module:
+    ``helion._testing.examples.<module>.<fn>`` for an example and
+    ``helion.experimental.linear_attention.<fn>`` for the engine of the
+    linear-attention examples. Other names are returned as they are."""
+    from benchmarks.cute.example_baselines import LINEAR_ENGINE_IDENTITY
+    from benchmarks.cute.example_baselines import LINEAR_ENGINE_MODULE
+
+    from helion._testing import EXAMPLES_PACKAGE
+
+    for module, identity in (
+        (EXAMPLES_PACKAGE, "examples"),
+        (LINEAR_ENGINE_MODULE, LINEAR_ENGINE_IDENTITY),
+    ):
+        if name.startswith(f"{module}."):
+            return identity + name.removeprefix(module)
+    return name
+
+
 def pin_configs(
     args: argparse.Namespace, kernels: dict[str, Any]
 ) -> dict[str, list[str]]:
@@ -162,6 +191,14 @@ def pin_configs(
             distinct = list(dict.fromkeys(c for c in bound["configs"] if c))
             if distinct:
                 pins[bound["kernel"]] = [json.loads(c) for c in distinct]
+        if not pins:
+            # A sweep record that lists no kernel still has the winner of
+            # each search it ran, as a dict under the bare function name.
+            for search in record.get("autotunes") or []:
+                if search.get("selected_config") is not None:
+                    pins.setdefault(search["kernel_name"], []).append(
+                        search["selected_config"]
+                    )
     for item in args.pin:
         name, _, text = item.partition("=")
         pins.setdefault(name, []).append(json.loads(text))
@@ -173,12 +210,14 @@ def pin_configs(
         # ``name@2`` marks a second kernel built from the same function; every
         # kernel of that function takes the pin, and a pin read from a record
         # that named the kernel ``name@2`` (which kernel gets the suffix
-        # depends on the collector's order) applies the same way.
-        base = name.split("@")[0]
+        # depends on the collector's order) applies the same way. A pin
+        # names a function by its identity or by a dotted suffix of it, down
+        # to the bare function name of an ``autotunes`` entry.
+        base = pin_identity(name.split("@")[0])
         matches = [
             k
             for k in kernels
-            if k.split("@")[0] == base or k.split("@")[0].rsplit(".", 1)[-1] == base
+            if (function := k.split("@")[0]) == base or function.endswith(f".{base}")
         ]
         if not matches:
             raise ValueError(f"Pin {name!r} matches nothing among {list(kernels)}")
@@ -195,7 +234,8 @@ def pin_configs(
     if not applied:
         raise SystemExit(
             "--mode pinned pinned no kernel: the record has no bound_kernels "
-            "configs and no --pin was given (a full autotune would run instead)"
+            "configs and no autotunes winner, and no --pin was given (a full "
+            "autotune would run instead)"
         )
     return applied
 
@@ -250,8 +290,8 @@ def pinned_kernels_run(
             )
 
 
-def main() -> None:
-    args = parse_args()
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
     configure_environment(args)
     from benchmarks.cute import example_baselines as baseline
     from benchmarks.cute.example_cases import collect
@@ -269,9 +309,11 @@ def main() -> None:
     case = next(c for c in cases if c.name == args.case)
     case = case.for_impl(args.provider, args.impl)
     torch.set_grad_enabled(case.mode == "backward")
-    kernels = example_kernels(args.module)
+    # Only a Helion reading scans the process for the example's kernels.
+    kernels: dict[str, Any] = {}
     applied: dict[str, list[str]] = {}
     if args.provider in {"cute", "triton"}:
+        kernels = example_kernels(args.module)
         if args.drop_configs:
             for kernel in kernels.values():
                 kernel.configs = []

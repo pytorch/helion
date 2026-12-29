@@ -10,11 +10,18 @@ output, in three regimes: ``steady_ms`` is the sustained regime the
 autotuner's final selection and a deployed kernel sequence run in (three
 seconds of back-to-back flushed calls drive the power-capped GPU to its
 sustained clock, then the median of five 500 ms + 500 ms flushed steady
-windows); ``bench_ms`` is the autotuner's cold-L2 burst regime
+windows; a call under ``STEADY_BATCH_US`` is timed in graphs long enough
+for the event timer to resolve it, ``steady_window_ms``, and
+``steady_short_ms`` keeps the reading of ``do_bench``'s own batches beside
+it); ``bench_ms`` is the autotuner's cold-L2 burst regime
 (``interleaved_bench``: one CUDA-graph replay of [L2 flush; call], flush
 subtracted, median of five 100-sample runs at boost clocks); ``event_ms`` is
-a warm ``do_bench`` median. Ratios prefer ``steady_ms`` when both records
-have it (``summarize --timer`` picks one explicitly). Compiled torch
+the median of Triton's ``do_bench``: eager launches between events, each
+behind an L2 flush as well. Ratios prefer ``steady_ms`` when both records
+have it (``summarize --timer`` picks one explicitly); a record made before
+the long batches holds ``do_bench``'s reading under that name and is compared
+by ``steady_short_ms`` (``timer_ms``). A window that could not be resolved is
+no reading and ``null`` in the record (``json_text``). Compiled torch
 baselines are compiled before timing. Autotunes are cold: fresh random seed,
 private cache directories, ``HELION_FORCE_AUTOTUNE=1``, and the autotuner's
 own regimes, which the harness does not name: the search times its candidates
@@ -44,8 +51,9 @@ Cell ids are ``<family>-<dtype>-<layout>-<shape>``; shapes read ``MxNxK``
 from __future__ import annotations
 
 import argparse
-import contextlib
 import dataclasses
+import fcntl
+from itertools import starmap
 import json
 import math
 import os
@@ -62,6 +70,8 @@ import time
 import traceback
 from typing import Any
 from typing import Callable
+from typing import Sequence
+from typing import TypeGuard
 from typing import cast
 
 import torch
@@ -755,7 +765,7 @@ def check_correct(actual: Any, expected: Any, cell: Cell) -> dict[str, Any]:
     return result
 
 
-TIMER_KEYS = ("steady_ms", "bench_ms", "event_ms")
+TIMER_KEYS = ("steady_ms", "steady_short_ms", "bench_ms", "event_ms")
 # The autotuner's final-selection steady window (``FinalSelectionConfig``:
 # 500 + 500 ms flushed windows) after a thermal warmup of back-to-back
 # launches that settles the B200 power limiter; the harness warms for 3 s
@@ -764,12 +774,111 @@ TIMER_KEYS = ("steady_ms", "bench_ms", "event_ms")
 STEADY_WARMUP_MS = 500
 STEADY_REP_MS = 500
 STEADY_THERMAL_MS = 3000
+# A steady sample of a short call is one replay of a graph of ``calls`` x
+# [L2 flush; call] between two CUDA events, less a replay of the same flushes
+# (``do_bench``'s batched timer). What a replay of the first graph costs
+# more than one of the second, beyond its calls, is fixed per pair of graphs
+# and differs between pairs and processes by a microsecond or two (the
+# events sit on a 1.024 us grid on GB300, and the kernels repeat to 32 ns,
+# so nothing dithers a sample across a step). ``do_bench`` sizes the batch
+# to 64 us of its single-replay estimate: six or seven calls of a 5 us
+# kernel, where that microsecond is 3% of the sample. bf16 relu
+# 1024x1024x1024 on GB300, one kernel in three processes, us per call at 6 /
+# 7 / 64 calls a graph: helion-cute 5.12 / 5.26 / 5.52, 5.59 / 5.37 / 5.52,
+# 5.55 / 5.30 / 5.42; cuBLAS 5.46 / 5.38 / 5.49, 5.56 / 5.48 / 5.49, 5.40 /
+# 5.30 / 5.44: at the short batch the ratio of two level kernels reads 0.92
+# to 1.07 by the pair of graphs each side drew. The steady timer therefore
+# holds ``STEADY_BATCH_US`` of the single-replay estimate in a sample, up to
+# ``STEADY_BATCH_MAX_CALLS`` calls (a 5 us kernel: about 100 calls, 500 us
+# of calls a sample, a microsecond 0.2% of it). ``do_bench`` stops batching
+# at an estimate of 64 us and times single flushed replays from there, the
+# graph's launch latency (4 to 6 us) in every sample: torch.matmul on bf16
+# 256x32768x4096, whose estimate sits at that bound, read 64.3 us in four
+# windows and 59.6 in the one that was batched. Here every call under
+# ``STEADY_BATCH_US`` is batched (two calls a graph from 512 us), and a
+# longer one keeps its single replays, where that latency is about 0.5%.
+STEADY_BATCH_US = 1024.0
+STEADY_BATCH_MAX_CALLS = 128
 
 
 def steady_window_ms(fn: Callable[[], Any]) -> float:
     """One sustained-regime window: ``STEADY_WARMUP_MS`` of flushed calls then
     the median call time over ``STEADY_REP_MS`` more (CUDA-graph replays of
-    [L2 flush; call])."""
+    [L2 flush; call]), a short call in batches of ``steady_batch_calls``."""
+    return steady_window(fn)[0]
+
+
+def steady_batch_calls(estimate_us: float) -> int:
+    """Calls per graph of a steady sample, from the time of one flushed
+    single replay (``STEADY_BATCH_US``); 1 for a call that fills a sample by
+    itself, which keeps its single flushed replays."""
+    if not math.isfinite(estimate_us) or estimate_us <= 0:
+        return 1
+    return max(1, min(STEADY_BATCH_MAX_CALLS, math.ceil(STEADY_BATCH_US / estimate_us)))
+
+
+def steady_window(fn: Callable[[], Any]) -> tuple[float, int]:
+    """``steady_window_ms`` and the calls per graph it timed: 1 for the
+    single flushed replays of a call that fills a sample by itself, 0 where
+    the batched graphs could not be captured and ``do_bench``'s own batches
+    timed the window (``steady_short_window_ms``, either way)."""
+    from triton import runtime
+
+    from helion.autotuner import benchmarking as hb
+
+    di = runtime.driver.active.get_device_interface()  # pyrefly: ignore
+    clear_cache = hb._make_l2_cache_clearer()
+    single = hb._make_cudagraph_replay(fn)
+    # (the first flush and the first replay of a fresh graph pay one-time
+    # costs, as in ``do_bench``)
+    clear_cache()
+    single()
+    di.synchronize()
+    calls = steady_batch_calls(hb._single_replay_estimate_us(single, clear_cache, di))
+    batched = (
+        hb._batched_flushed_replays([fn], clear_cache, calls) if calls > 1 else None
+    )
+    if batched is None:
+        return steady_short_window_ms(fn), 1 if calls == 1 else 0
+    (replay,), flush_replay = batched
+    assert flush_replay is not None
+    batch_ms = (
+        hb._single_replay_estimate_us(replay, hb._no_cache_clear, di, samples=2)
+        / 1000.0
+    )
+    n_warmup, n_repeat = hb._batched_repetitions(
+        STEADY_WARMUP_MS, STEADY_REP_MS, batch_ms
+    )
+    for _ in range(n_warmup):
+        replay()
+    starts = [di.Event(enable_timing=True) for _ in range(n_repeat)]
+    ends = [di.Event(enable_timing=True) for _ in range(n_repeat)]
+    flushes: list[tuple[Any, Any]] = []
+    for index in range(n_repeat):
+        if index % hb._BATCHED_FLUSH_EVERY == 0:
+            # the flush-only graph next to the samples it corrects
+            flush_start = di.Event(enable_timing=True)
+            flush_end = di.Event(enable_timing=True)
+            flush_start.record()
+            flush_replay()
+            flush_end.record()
+            flushes.append((flush_start, flush_end))
+        starts[index].record()
+        replay()
+        ends[index].record()
+    di.synchronize()
+    flush_ms = [start.elapsed_time(end) for start, end in flushes]
+    samples = [
+        (start.elapsed_time(end) - flush_ms[index // hb._BATCHED_FLUSH_EVERY]) / calls
+        for index, (start, end) in enumerate(zip(starts, ends, strict=True))
+    ]
+    return float(hb._positive_median(samples)), calls
+
+
+def steady_short_window_ms(fn: Callable[[], Any]) -> float:
+    """A steady window by ``do_bench``'s own batch (``steady_short_ms``:
+    ``_BATCHED_REPLAY_BELOW_US`` of the single-replay estimate a sample, and
+    single flushed replays from that estimate on)."""
     from helion.autotuner.benchmarking import do_bench as helion_do_bench
 
     return float(
@@ -842,24 +951,116 @@ def time_fn(fn: Callable[[], Any], reps: int) -> dict[str, Any]:
         return result
     try:
         steady_thermal_warmup([fn])
-        steady = [steady_window_ms(fn) for _ in range(reps)]
-        result.update(steady_ms=statistics.median(steady), steady_runs_ms=steady)
+        windows = [steady_window(fn) for _ in range(reps)]
+        # A window whose batched graphs could not be captured was timed by
+        # ``do_bench``'s own batches: a reading of the other timer, which
+        # stays out of this one's statistics (a record without a long-batch
+        # window has no ``steady_ms``, and is compared by the short reading).
+        long = [(ms, calls) for ms, calls in windows if calls]
+        if long:
+            steady = [ms for ms, _calls in long]
+            result.update(
+                steady_ms=statistics.median(steady),
+                steady_runs_ms=steady,
+                steady_calls=[calls for _ms, calls in long],
+            )
+        if len(long) < len(windows):
+            result["steady_fallback_windows"] = len(windows) - len(long)
+        short = [steady_short_window_ms(fn) for _ in range(reps)]
+        result.update(
+            steady_short_ms=statistics.median(short), steady_short_runs_ms=short
+        )
     except Exception as error:
         result["steady_error"] = f"{type(error).__name__}: {error}"
     return result
 
 
+def timer_ms(record: dict[str, Any], key: str) -> float | None:
+    """The record's reading of timer ``key`` (None: it has none).
+
+    ``steady_ms`` changed its meaning with ``steady_window``: a record that
+    lists its windows' ``steady_calls`` holds the long-batch reading there
+    and ``do_bench``'s own batches as ``steady_short_ms``; a record made
+    before that holds only the latter, under the name ``steady_ms``. Such a
+    record has no ``steady_ms`` in the present sense and answers
+    ``steady_short_ms`` with what it has, so two records are never compared
+    across the two timers (a directory of both kinds, or ``summarize
+    --baseline-out`` over an older run). Nor has a record whose every window
+    fell back to ``do_bench``'s batches (``time_fn``): it lists no
+    ``steady_calls`` and holds ``steady_short_ms`` alone.
+
+    A reading that is no positive, finite time is none: a window whose
+    every flush-corrected sample was zero or negative reads infinity
+    (``benchmarking._positive_median``; ``null`` in the record,
+    ``json_text``), which a ratio must not take."""
+    long_batches = "steady_calls" in record
+    if key == "steady_ms":
+        value = record.get(key) if long_batches else None
+    elif key == "steady_short_ms":
+        value = record.get(key) or (None if long_batches else record.get("steady_ms"))
+    else:
+        value = record.get(key)
+    return float(value) if _is_reading(value) else None
+
+
+def _is_reading(value: object) -> TypeGuard[float]:
+    """Whether ``value`` is a time: positive and finite (``timer_ms``)."""
+    return isinstance(value, (int, float)) and 0 < value < math.inf
+
+
+def json_text(value: Any, indent: int | None = None) -> str:
+    """``value`` as JSON, for everything the sweep writes: its records,
+    ``summary.json`` and the JSON in the lines it prints.
+
+    JSON has no token for a float that is not finite, and ``json.dumps``
+    writes ``Infinity`` and ``NaN`` for one, which Python reads back and a
+    standard parser refuses. Such a float is written as ``null`` in its
+    place, so a list of runs or rounds keeps its positions: a window that
+    could not be resolved (``benchmarking._positive_median``), and
+    ``max_abs_err`` where no element is finite on both sides. A ``null``
+    is no reading to ``timer_ms`` and ``paired_medians``, as the
+    ``Infinity`` of a record written before this is."""
+    return json.dumps(_json_value(value), indent=indent, default=str, allow_nan=False)
+
+
+def _json_value(value: Any) -> Any:
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {key: _json_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_value(item) for item in value]
+    return value
+
+
+def paired_medians(
+    rounds: Sequence[Sequence[float | None]],
+) -> tuple[float | None, float | None, float | None, list[float]]:
+    """``(cute ms, torch ms, torch / cute, the rounds' ratios)`` of ``abab``'s
+    rounds of ``[cute, torch]`` readings, over the rounds in which both
+    sides are readings (``_is_reading``: a window that could not be
+    resolved reads infinity, and is ``null`` in a record); no median and no
+    ratio without such a round."""
+    valid = [(c, t) for c, t in rounds if _is_reading(c) and _is_reading(t)]
+    if not valid:
+        return None, None, None, []
+    cute_ms = statistics.median(c for c, _ in valid)
+    torch_ms = statistics.median(t for _, t in valid)
+    return cute_ms, torch_ms, torch_ms / cute_ms, [t / c for c, t in valid]
+
+
 def preferred_ms(
     record: dict[str, Any] | None, timer: str | None = None
 ) -> float | None:
-    """The record's time from ``timer`` (``steady_ms`` / ``bench_ms`` /
-    ``event_ms``), or from the first timer of ``TIMER_KEYS`` it has."""
+    """The record's time from ``timer`` (one of ``TIMER_KEYS``, read by
+    ``timer_ms``), or from the first timer of ``TIMER_KEYS`` it has."""
     if record is None or record.get("status") not in ("ok", "wrong"):
         return None
     keys = (timer,) if timer else TIMER_KEYS
     for key in keys:
-        if record.get(key):
-            return float(record[key])
+        value = timer_ms(record, key)
+        if value:
+            return value
     return None
 
 
@@ -919,6 +1120,10 @@ def gpu_info() -> dict[str, Any]:
         info["nvidia_smi"] = lines
         if visible.isdigit() and int(visible) < len(lines):
             info["nvidia_smi_visible"] = lines[int(visible)]
+        # A sweep lane names its GPU by UUID (``gpu_uuid``).
+        for line in lines:
+            if visible and line.split(",")[0].strip() == visible:
+                info["nvidia_smi_visible"] = line
     except Exception as error:
         info["nvidia_smi_error"] = str(error)
     return info
@@ -995,7 +1200,7 @@ def worker(args: argparse.Namespace) -> None:
             for bound in record["bound_kernels"]:
                 for config in bound["configs"]:
                     print(
-                        f"config {bound['kernel']}: {json.dumps(config)}",
+                        f"config {bound['kernel']}: {json_text(config)}",
                         file=sys.stderr,
                     )
         record.update(time_fn(fn, args.reps))
@@ -1023,10 +1228,10 @@ def worker(args: argparse.Namespace) -> None:
         )
         if record.get(k) is not None
     }
-    print(f"RESULT {cell.id} {args.provider} {json.dumps(summary)}", flush=True)
+    print(f"RESULT {cell.id} {args.provider} {json_text(summary)}", flush=True)
     if args.json is not None:
         Path(args.json).parent.mkdir(parents=True, exist_ok=True)
-        Path(args.json).write_text(json.dumps(record, indent=2, default=str) + "\n")
+        Path(args.json).write_text(json_text(record, indent=2) + "\n")
     if record["status"] == "error":
         print(record["traceback"], file=sys.stderr)
 
@@ -1078,20 +1283,37 @@ def abab(args: argparse.Namespace) -> None:
                 fns, repeat=100, default_cudagraph=True, l2_flush_mode="call"
             )
         )
-    cute_ms = statistics.median(r[0] for r in rounds)
-    torch_ms = statistics.median(r[1] for r in rounds)
+    cute_ms, torch_ms, ratio, paired_ratios = paired_medians(rounds)
     # Sustained regime: alternate one steady window of each implementation
     # per round, flipping the order every round so clock drift cancels.
     steady_thermal_warmup(fns)
     steady_rounds: list[list[float]] = []
+    steady_calls: list[list[int]] = []
+    steady_short_rounds: list[list[float]] = []
     for index in range(args.rounds):
         order = [0, 1] if index % 2 == 0 else [1, 0]
         readings = [0.0, 0.0]
+        calls = [0, 0]
+        short = [0.0, 0.0]
         for which in order:
-            readings[which] = steady_window_ms(fns[which])
+            readings[which], calls[which] = steady_window(fns[which])
+        for which in order:
+            short[which] = steady_short_window_ms(fns[which])
         steady_rounds.append(readings)
-    steady_cute_ms = statistics.median(r[0] for r in steady_rounds)
-    steady_torch_ms = statistics.median(r[1] for r in steady_rounds)
+        steady_calls.append(calls)
+        steady_short_rounds.append(short)
+    # (a round with a window that fell back to ``do_bench``'s batches is a
+    # reading of the other timer on that side: kept in the record, out of
+    # the ratio)
+    long_rounds = [
+        readings
+        for readings, calls in zip(steady_rounds, steady_calls, strict=True)
+        if all(calls)
+    ]
+    steady_cute_ms, steady_torch_ms, steady_ratio, steady_paired_ratios = (
+        paired_medians(long_rounds)
+    )
+    short_ratio = paired_medians(steady_short_rounds)[2]
     record = {
         "cell": cell.id,
         "mode": "abab",
@@ -1099,24 +1321,36 @@ def abab(args: argparse.Namespace) -> None:
         "rounds": rounds,
         "cute_ms": cute_ms,
         "torch_ms": torch_ms,
-        "ratio": torch_ms / cute_ms,
-        "paired_ratios": [r[1] / r[0] for r in rounds],
+        "ratio": ratio,
+        "paired_ratios": paired_ratios,
         "steady_rounds": steady_rounds,
         "steady_cute_ms": steady_cute_ms,
         "steady_torch_ms": steady_torch_ms,
-        "steady_ratio": steady_torch_ms / steady_cute_ms,
-        "steady_paired_ratios": [r[1] / r[0] for r in steady_rounds],
+        "steady_ratio": steady_ratio,
+        "steady_paired_ratios": steady_paired_ratios,
+        "steady_calls": steady_calls,
+        "steady_short_rounds": steady_short_rounds,
+        "steady_short_ratio": short_ratio,
         "gpu": gpu_info(),
         "commit": _git_commit(),
         **correctness,
     }
+
+    def shown(value: float | None) -> str:
+        # (no reading: every round had a window that could not be resolved)
+        return "n/a" if value is None else f"{value:.4f}"
+
     print(
-        f"ABAB {cell.id} burst: cute {cute_ms:.4f} ms torch {torch_ms:.4f} ms ratio {record['ratio']:.4f}"
-        f" | steady: cute {steady_cute_ms:.4f} ms torch {steady_torch_ms:.4f} ms ratio {record['steady_ratio']:.4f}"
+        f"ABAB {cell.id} burst: cute {shown(cute_ms)} ms torch {shown(torch_ms)} ms ratio {shown(ratio)}"
+        + (
+            f" | steady: cute {shown(steady_cute_ms)} ms torch {shown(steady_torch_ms)} ms ratio {shown(steady_ratio)}"
+            if steady_ratio is not None
+            else f" | steady: no long-batch round with a reading on both sides; short ratio {shown(short_ratio)}"
+        )
     )
     if args.json is not None:
         Path(args.json).parent.mkdir(parents=True, exist_ok=True)
-        Path(args.json).write_text(json.dumps(record, indent=2, default=str) + "\n")
+        Path(args.json).write_text(json_text(record, indent=2) + "\n")
 
 
 # --------------------------------------------------------------------------
@@ -1129,6 +1363,7 @@ def worker_environment(
 ) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith("HELION_")}
     env.update(
+        # ``gpu`` is the UUID a lane resolved (``gpu_uuid``).
         CUDA_VISIBLE_DEVICES=gpu,
         HELION_BACKEND=provider if provider in ("cute", "triton") else "triton",
         HELION_AUTOTUNE_RANDOM_SEED=str(seed),
@@ -1147,15 +1382,39 @@ def worker_environment(
     return env
 
 
-def foreign_processes(gpu: str) -> list[str]:
+def gpu_uuid(gpu: str) -> str:
+    """UUID of the GPU that nvidia-smi calls ``gpu`` (an index or a UUID). A
+    lane names its GPU by it from then on, for the process checks and for the
+    worker's ``CUDA_VISIBLE_DEVICES``: CUDA's index need not be nvidia-smi's,
+    and nvidia-smi's can change while a lane runs."""
+    uuid = subprocess.run(
+        ["nvidia-smi", "-i", gpu, "--query-gpu=uuid", "--format=csv,noheader"],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=20,
+    ).stdout.strip()
+    if not uuid.startswith("GPU-") or len(uuid.splitlines()) != 1:
+        raise RuntimeError(f"nvidia-smi names no single GPU for {gpu!r}: {uuid!r}")
+    return uuid
+
+
+def read_record(path: Path) -> dict[str, Any] | None:
+    """The record in ``path``, or None when there is none to read: no file,
+    or one left truncated by a worker that was killed while writing it."""
     try:
-        uuid = subprocess.run(
-            ["nvidia-smi", "-i", gpu, "--query-gpu=uuid", "--format=csv,noheader"],
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=20,
-        ).stdout.strip()
+        return json.loads(path.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return None
+
+
+def foreign_processes(uuid: str) -> list[str] | None:
+    """The compute processes nvidia-smi lists on the GPU with ``uuid``; None
+    when it does not answer: the GPU is then not known to be free. A lane
+    waits and asks again before a job (unless ``--share-gpus``), and a record
+    keeps a None from the check after its job: unknown, which ``summarize``
+    shows, not clean."""
+    try:
         apps = subprocess.run(
             [
                 "nvidia-smi",
@@ -1167,8 +1426,8 @@ def foreign_processes(gpu: str) -> list[str]:
             check=True,
             timeout=20,
         ).stdout
-    except Exception:
-        return []
+    except (OSError, subprocess.SubprocessError):
+        return None
     return [line for line in apps.splitlines() if line.startswith(uuid)]
 
 
@@ -1182,25 +1441,67 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+def _require_default_sigchld() -> None:
+    """Refuse to run workers with ``SIGCHLD`` ignored or handled (an ignored
+    one is inherited from the process that started the driver): the system,
+    or the handler, can then reap a worker before its group is signalled,
+    which ``_wait_unreaped`` rests on."""
+    if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+        raise RuntimeError(
+            "the sweep ends each worker's process group before it reaps the "
+            "worker, which needs the default SIGCHLD disposition"
+        )
+
+
+def _wait_unreaped(proc: subprocess.Popen[bytes], timeout: float) -> None:
+    """Wait until ``proc`` has exited and leave it unreaped; raise
+    ``subprocess.TimeoutExpired`` after ``timeout`` seconds.  A worker leads
+    its session, so its process id is its group's: until it is reaped
+    (``proc.wait()``) the id is taken, and a signal to the group reaches the
+    worker's descendants and nobody else's processes.  With the default
+    ``SIGCHLD`` (``_require_default_sigchld``) nothing else reaps it."""
+    deadline = time.monotonic() + timeout
+    exited = os.WEXITED | os.WNOHANG | os.WNOWAIT
+    while os.waitid(os.P_PID, proc.pid, exited) is None:
+        if time.monotonic() >= deadline:
+            raise subprocess.TimeoutExpired(proc.args, timeout)
+        time.sleep(0.05)
+
+
 def record_path(out: Path, cell: Cell, provider: str) -> Path:
     return out / f"{cell.id}__{provider}.json"
 
 
 def run(args: argparse.Namespace) -> None:
+    # The workers run in the repository root: paths they are given must not
+    # depend on the directory the driver was started in.
+    args.out = str(Path(args.out).resolve())
+    if args.pin_dir is not None:
+        args.pin_dir = Path(args.pin_dir).resolve()
     out = Path(args.out)
+    if args.pin_dir == out:
+        # A job removes its old record before its worker starts.
+        raise ValueError(f"--pin-dir is --out ({out}): a job would delete its pin")
+    _require_default_sigchld()
     (out / "logs").mkdir(parents=True, exist_ok=True)
     (out / "pids").mkdir(exist_ok=True)
     (out / "claims").mkdir(exist_ok=True)
     # A claim file hands a job to one lane of one driver; claims of drivers
     # that are gone (a killed or crashed run over the same directory) would
-    # otherwise keep every retried job skipped.
-    for claim in (out / "claims").iterdir():
-        try:
-            owner = int(claim.read_text().split()[0])
-        except (OSError, ValueError, IndexError):
-            continue
-        if not _pid_alive(owner):
-            claim.unlink(missing_ok=True)
+    # otherwise keep every retried job skipped.  One driver at a time: of two
+    # that start together, the second would else remove, by what it read
+    # of a stale claim, the claim that the first has linked in its place
+    # since.  (A claim is not replaced before it is unlinked, so linking
+    # one needs no lock.)
+    with open(out / "claims.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for claim in (out / "claims").iterdir():
+            try:
+                owner = int(claim.read_text().split()[0])
+            except (OSError, ValueError, IndexError):
+                continue
+            if not _pid_alive(owner):
+                claim.unlink(missing_ok=True)
     (out / "pids" / f"driver-{os.getpid()}.pid").write_text(f"{os.getpid()}\n")
     cells = select_cells(args.cells)
     providers = args.providers.split(",")
@@ -1209,7 +1510,8 @@ def run(args: argparse.Namespace) -> None:
         for provider in providers:
             path = record_path(out, cell, provider)
             if path.exists() and not args.redo:
-                status = json.loads(path.read_text()).get("status")
+                # (An unreadable record is a job to run again.)
+                status = (read_record(path) or {}).get("status")
                 if (
                     status == "ok"
                     or (status == "wrong" and not args.retry_wrong)
@@ -1231,13 +1533,76 @@ def run(args: argparse.Namespace) -> None:
             log_file.flush()
 
     def lane(gpu: str) -> None:
-        while True:
+        # ``gpu`` stays the lane's name (logs, claims, stop files).
+        device = devices[gpu]
+
+        def stop_requested() -> bool:
+            return (out / "stop").exists() or (out / f"stop-gpu{gpu}").exists()
+
+        def claimed(cell: Cell, provider: str) -> bool:
+            # (A hint: the claim at launch decides.)
+            return (out / "claims" / f"{cell.id}__{provider}").exists()
+
+        def skip_reason(cell: Cell, provider: str) -> str | None:
+            if (
+                args.pin_dir is not None
+                and provider != "torch"
+                and not record_path(Path(args.pin_dir), cell, provider).exists()
+            ):
+                return f"no record to pin in {args.pin_dir}"
+            if claimed(cell, provider):
+                return "claimed by another lane"
+            return None
+
+        def arrive() -> bool:
+            """Drops the jobs at the head of the list that a lane taking one
+            now would skip, so that it never waits for its GPU in front of a
+            job it would not run; whether a job is left for this lane and no
+            stop was asked for.  A job further back is looked at when a lane
+            comes for it: its record to pin may appear while earlier jobs run.
+            """
+            skipped = []
             with lock:
-                if (
-                    not jobs
-                    or (out / "stop").exists()
-                    or (out / f"stop-gpu{gpu}").exists()
-                ):
+                stopped = stop_requested()
+                while not stopped and jobs:
+                    reason = skip_reason(*jobs[0])
+                    if reason is None:
+                        break
+                    cell, provider = jobs.pop(0)
+                    skipped.append(f"{cell.id}__{provider}: {reason}")
+                go_on = bool(jobs) and not stopped
+            for message in skipped:
+                log(f"SKIP  gpu{gpu} {message}")
+            return go_on
+
+        while True:
+            # The GPU first, a job second: a lane that waits holds no job
+            # and no claim, so a stop takes the GPU out of the sweep and
+            # leaves every job to the lanes and drivers that go on.  While
+            # it waits it takes nothing off the list either.
+            if not arrive():
+                return
+            foreign_at_start = foreign_processes(device)
+            # Busy, or not known to be free: nvidia-smi did not answer.
+            waiting = foreign_at_start != [] and not args.share_gpus
+            while waiting:
+                if foreign_at_start is None:
+                    log(f"gpu{gpu}: nvidia-smi did not answer; waiting")
+                else:
+                    log(f"gpu{gpu} busy with a foreign process; waiting")
+                time.sleep(60)
+                with lock:
+                    # Nothing to wait for once a stop was asked for or other
+                    # drivers have claimed every job that is left (a claim
+                    # stays): ``arrive`` settles either.
+                    if stop_requested() or all(starmap(claimed, jobs)):
+                        break
+                foreign_at_start = foreign_processes(device)
+                waiting = foreign_at_start != []
+            if waiting:
+                continue
+            with lock:
+                if not jobs or stop_requested():
                     return
                 cell, provider = jobs.pop(0)
             if args.pin_dir is not None and provider != "torch":
@@ -1248,27 +1613,25 @@ def run(args: argparse.Namespace) -> None:
                     )
                     continue
             # Several drivers may share one output directory (lanes added
-            # later): a claim file hands each job to exactly one lane.
+            # later): a claim file hands each job to exactly one lane. It
+            # appears under its name complete, by a link to a file that
+            # already holds the owner: a driver that died between creating
+            # an empty claim and writing its process id left a claim that
+            # no later run could tell from a live one.
+            pending = out / "pids" / f"claim-{os.getpid()}-gpu{gpu}"
+            pending.write_text(f"{os.getpid()} gpu{gpu}\n")
             try:
-                claim = os.open(
-                    out / "claims" / f"{cell.id}__{provider}",
-                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
-                )
+                os.link(pending, out / "claims" / f"{cell.id}__{provider}")
             except FileExistsError:
                 log(f"SKIP  gpu{gpu} {cell.id}__{provider}: claimed by another lane")
                 continue
-            os.write(claim, f"{os.getpid()} gpu{gpu}\n".encode())
-            os.close(claim)
-            foreign_at_start = foreign_processes(gpu)
-            while foreign_at_start and not args.share_gpus:
-                log(f"gpu{gpu} busy with a foreign process; waiting")
-                time.sleep(60)
-                foreign_at_start = foreign_processes(gpu)
+            finally:
+                pending.unlink()
             seed = secrets.randbits(31)
             name = f"{cell.id}__{provider}"
             with tempfile.TemporaryDirectory(prefix="matmul-sweep-") as cache:
                 env = worker_environment(
-                    gpu,
+                    device,
                     provider,
                     Path(cache),
                     seed,
@@ -1320,13 +1683,13 @@ def run(args: argparse.Namespace) -> None:
                     )
                     (out / "pids" / f"gpu{gpu}.pid").write_text(f"{proc.pid}\n")
                     try:
-                        code = proc.wait(timeout=args.timeout)
+                        _wait_unreaped(proc, args.timeout)
                     except subprocess.TimeoutExpired:
                         os.killpg(proc.pid, signal.SIGKILL)
                         proc.wait()
                         code = "timeout"
                         record_path(out, cell, provider).write_text(
-                            json.dumps(
+                            json_text(
                                 {
                                     "cell": cell.id,
                                     "provider": provider,
@@ -1341,25 +1704,27 @@ def run(args: argparse.Namespace) -> None:
                     else:
                         # A worker that crashed can leave autotuner children
                         # behind; their CUDA contexts would look like foreign
-                        # tenants to every lane. The group is gone already
-                        # when the worker exited cleanly.
-                        with contextlib.suppress(ProcessLookupError):
-                            os.killpg(proc.pid, signal.SIGKILL)
+                        # tenants to every lane. The worker is reaped behind
+                        # the signal: its id names the group until then.
+                        os.killpg(proc.pid, signal.SIGKILL)
+                        code = proc.wait()
                 elapsed = time.monotonic() - started
                 path = record_path(out, cell, provider)
                 status = "missing"
-                if path.exists():
+                record = read_record(path)
+                if record is not None:
                     # Annotate the record with the GPU's other tenants: a
                     # reading taken beside a foreign process is suspect.
-                    record = json.loads(path.read_text())
                     record["foreign_at_start"] = foreign_at_start
-                    record["foreign_at_end"] = foreign_processes(gpu)
+                    record["foreign_at_end"] = foreign_processes(device)
                     record["driver_gpu"] = gpu
-                    path.write_text(json.dumps(record, indent=2, default=str) + "\n")
+                    record["driver_gpu_uuid"] = device
+                    path.write_text(json_text(record, indent=2) + "\n")
                     status = record.get("status")
-                if not path.exists():
+                else:
+                    # No record, or one cut short by the worker's death.
                     path.write_text(
-                        json.dumps(
+                        json_text(
                             {
                                 "cell": cell.id,
                                 "provider": provider,
@@ -1376,14 +1741,36 @@ def run(args: argparse.Namespace) -> None:
                     f"DONE  gpu{gpu} {name} status={status} exit={code} {elapsed / 60:.1f} min"
                 )
 
+    # Before any job: a GPU that nvidia-smi cannot name stops the sweep here,
+    # and so do two names for one GPU (two lanes on it).
+    devices = {gpu: gpu_uuid(gpu) for gpu in args.gpus.split(",")}
+    if len(set(devices.values())) != len(args.gpus.split(",")):
+        raise ValueError(f"--gpus names a GPU twice: {args.gpus}")
+    failed: list[tuple[str, BaseException]] = []
+
+    def guarded(gpu: str) -> None:
+        try:
+            lane(gpu)
+        except BaseException as error:
+            failed.append((gpu, error))
+            log(f"LANE  gpu{gpu} failed: {type(error).__name__}: {error}")
+            raise
+
     threads = [
-        threading.Thread(target=lane, args=(gpu,), name=f"gpu{gpu}")
-        for gpu in args.gpus.split(",")
+        threading.Thread(target=guarded, args=(gpu,), name=f"gpu{gpu}")
+        for gpu in devices
     ]
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join()
+    if failed:
+        # A lane that raised left its jobs behind: not a finished sweep.
+        log_file.close()
+        gpu, error = failed[0]
+        raise RuntimeError(
+            f"{len(failed)} of {len(threads)} lanes failed; gpu{gpu}: {error!r}"
+        ) from error
     log("ALL LANES DONE")
     log_file.close()
 
@@ -1396,7 +1783,11 @@ def run(args: argparse.Namespace) -> None:
 def load_records(out: Path) -> dict[tuple[str, str], dict[str, Any]]:
     records: dict[tuple[str, str], dict[str, Any]] = {}
     for path in sorted(out.glob("*__*.json")):
-        record = json.loads(path.read_text())
+        record = read_record(path)
+        if record is None:
+            # Keeps its place, so that no other directory's record fills it.
+            cell, _, provider = path.stem.rpartition("__")
+            record = {"cell": cell, "provider": provider, "status": "unreadable"}
         record["_path"] = str(path)
         records[(record["cell"], record["provider"])] = record
     return records
@@ -1423,15 +1814,18 @@ def _ratio(
 
     Both records must have run correctly (a wrong result is not a timing),
     and both must come from the same regime: ``timer`` when given, else the
-    first of ``TIMER_KEYS`` (sustained, cold burst, warm) both records have.
+    first of ``TIMER_KEYS`` (sustained in long batches, sustained in
+    ``do_bench``'s batches, cold burst, eager launches behind a flush) both
+    records have (``timer_ms``).
     """
     if baseline is None or cute is None:
         return None, None
     if baseline.get("status") != "ok" or cute.get("status") != "ok":
         return None, None
     for key in (timer,) if timer else TIMER_KEYS:
-        if baseline.get(key) and cute.get(key):
-            return baseline[key] / cute[key], key
+        baseline_ms, cute_ms = timer_ms(baseline, key), timer_ms(cute, key)
+        if baseline_ms and cute_ms:
+            return baseline_ms / cute_ms, key
     return None, None
 
 
@@ -1448,10 +1842,41 @@ def summarize(args: argparse.Namespace) -> None:
         cute_rec = records.get((cell.id, "cute"))
         triton_rec = records.get((cell.id, "triton"))
         ratio, timer = _ratio(torch_rec, cute_rec, args.timer)
-        # Every column of a row reads the ratio's timer, so a row never mixes
-        # regimes (an old record lacking that timer shows no time).
-        row_timer = timer or args.timer or TIMER_KEYS[0]
-        ratio_triton, _ = _ratio(triton_rec, cute_rec, row_timer)
+        ratio_triton, triton_timer = _ratio(triton_rec, cute_rec, args.timer or timer)
+        # Every column of a row reads one timer, so a row never mixes regimes
+        # (a record lacking that timer shows no time): the torch ratio's,
+        # else the one the Triton pair shares (a run without a torch record),
+        # else the first that every record of the row with a right result
+        # has (a row without a cute ratio still shows its baselines, beside
+        # a cute record that is missing, failed or wrong), else the first
+        # that some record of the row has.
+        row_records = (cute_rec, torch_rec, triton_rec)
+        right = [
+            record
+            for record in row_records
+            if record is not None and record.get("status") == "ok"
+        ]
+        row_timer = (
+            args.timer
+            or timer
+            or triton_timer
+            or next(
+                (
+                    key
+                    for key in TIMER_KEYS
+                    if right and all(timer_ms(record, key) for record in right)
+                ),
+                None,
+            )
+            or next(
+                (
+                    key
+                    for key in TIMER_KEYS
+                    if any(preferred_ms(record, key) for record in row_records)
+                ),
+                TIMER_KEYS[0],
+            )
+        )
         torch_ms, cute_ms, triton_ms = (
             preferred_ms(torch_rec, row_timer),
             preferred_ms(cute_rec, row_timer),
@@ -1476,6 +1901,7 @@ def summarize(args: argparse.Namespace) -> None:
                 "cute_ms": cute_ms,
                 "ratio": ratio,
                 "ratio_timer": timer,
+                "row_timer": row_timer,
                 "ratio_vs_triton": ratio_triton,
                 "cute_tflops": (cell.flops / cute_ms / 1e9) if cute_ms else None,
                 "torch_tflops": (cell.flops / torch_ms / 1e9) if torch_ms else None,
@@ -1497,6 +1923,14 @@ def summarize(args: argparse.Namespace) -> None:
                     or (rec or {}).get("foreign_at_end")
                     for rec in (torch_rec, cute_rec, triton_rec)
                 ),
+                # A check nvidia-smi did not answer (the record holds None):
+                # not known to be clean. Records without the fields (a crash
+                # the driver wrote, an older sweep) say nothing either way.
+                "gpu_check_unknown": any(
+                    rec is not None and key in rec and rec[key] is None
+                    for rec in (torch_rec, cute_rec, triton_rec)
+                    for key in ("foreign_at_start", "foreign_at_end")
+                ),
             }
         )
     ratios: list[float] = [r["ratio"] for r in rows if r["ratio"]]
@@ -1516,19 +1950,20 @@ def summarize(args: argparse.Namespace) -> None:
             f"| {r['cell']} | {r['note']} | {_fmt_ms(r['torch_ms'])} | {_fmt_ms(r['triton_ms'])} | "
             f"{_fmt_ms(r['cute_ms'])} | {_fmt_ratio(r['ratio'])} | {_fmt_ratio(r['ratio_vs_triton'])} | "
             f"{(r['cute_tflops'] or 0):.0f} | {r['status']}{' (shared GPU)' if r['shared_gpu'] else ''}"
+            f"{' (GPU check unknown)' if r['gpu_check_unknown'] and not r['shared_gpu'] else ''}"
             f"{' ' + r['cute_error'] if r['cute_error'] else ''} |"
         )
     text = "\n".join(lines) + "\n"
     (out / "summary.md").write_text(text)
     (out / "summary.json").write_text(
-        json.dumps({"geomean": geomean, "rows": rows}, indent=2, default=str) + "\n"
+        json_text({"geomean": geomean, "rows": rows}, indent=2) + "\n"
     )
     print(text)
     counts: dict[str, int] = {}
     for r in rows:
         status = str(r["status"])
         counts[status] = counts.get(status, 0) + 1
-    print("status counts:", json.dumps(counts))
+    print("status counts:", json_text(counts))
 
 
 # --------------------------------------------------------------------------

@@ -85,8 +85,9 @@ edit as well until its point is autotuned again.
   BatchNorm-statistics ports do (next rule, "The fast-math mode"). Integer
   index math (iota, fmod, floor-divide)
   uses the same formulas as the graph. The split statistics of the next
-  rule and one port's split sums in the rule after it are the exceptions:
-  they are taken in fp64.
+  rule, and one port's split sums and the online softmax's running sum
+  with its rescale factor in the rule after it, are the exceptions: they
+  are taken in fp64.
   Keep the fusion of the captured shape point at every shape: which values
   stay in fp32 between the graph's bf16 casts and which pass through a bf16
   store that more math reads back. Where Inductor compiles another shape
@@ -94,6 +95,28 @@ edit as well until its point is autotuned again.
   port's differs from it by that rounding, which is not an approximation
   (`var_mean_mean_e790938418f4`'s pooled mean at 128x32x112x112, where
   Inductor averages the stored bf16 activations in kernels of their own).
+  That fusion ends where it gives one graph value two values and the
+  kernel that reads them amplifies their difference. Where Inductor's
+  kernel stores a value through a narrowing cast and goes on computing
+  with the unrounded copy, the two copies differ by up to half a unit of
+  the narrow dtype. A reader that joins what it reads back with results
+  of the unrounded copy by a subtraction or a sum carries that rounding
+  into its result as it is, and the port keeps Inductor's statements
+  (`amax_sum_sum_04ddf882ff17` subtracts the row maximum and the log-sum
+  of the fp32 logits from the bf16 logits it stored: its
+  log-probabilities are off by up to half a bf16 unit at the magnitude of
+  the row's largest logits before their bf16 store, which can add one
+  step at the output's magnitude; step 4's gate bounds that by Inductor's
+  own error).
+  A reader that takes `exp` of the join multiplies its result by `exp` of
+  the difference, which has no bound: Inductor's kernels for
+  `max_amax_sum_66e6dc6d2131` and `max_amax_sum_bbcd2529e855` subtract
+  the fp32 row maximum in the statistics and the stored bf16 one in the
+  softmax, which scales each row by `exp` of their difference (1.016 on
+  the harness's inputs of the first, 2976 at logits of 4e3, an overflow
+  from 32768). There the graph value has one value in the port, the
+  stored one, on both sides (`v.to(buf.dtype).to(torch.float32)`), and
+  the port's docstring says so.
   The order in which a reduction adds its terms is not an algorithm
   difference under this rule, at any length and for any inputs, also where
   one order's rounding error is larger than that of Inductor's order: the
@@ -439,7 +462,8 @@ edit as well until its point is autotuned again.
 - **Long split sums.** The order of a sum's adds is the search's ("Same
   math"), and step 4's gate bounds it: where an fp32 sum fails the gate at
   a config the search can pick, the port accumulates it in fp64 and rounds
-  once. One port does, `kernels/sum_sum_sum_ca662cf33758.py`, whose split
+  once. One port's split kernels do, and every port that folds an online
+  softmax. `kernels/sum_sum_sum_ca662cf33758.py`'s split
   kernels sum blocks of 55797 elements in Inductor's accumulator structure
   (accumulators with a dim on an `hl.register_block_size`, a lane's term
   added to its accumulator in every step, one `torch.sum` after the loop).
@@ -455,6 +479,33 @@ edit as well until its point is autotuned again.
   ulp, so every config stores each block's sum within an fp64 rounding of
   its correctly rounded fp32 value. The fp64 additions are work that
   Inductor's kernels do not do and part of the port's time.
+  The online softmax's running sum is such a sum
+  (`new_sum = run_sum * run_scale + block_sum * block_scale`, Inductor's
+  `online_softmax_combine`, one fold per `hl.tile` block of the row): in
+  fp32 it rounds once per block and rounds away every block below half an
+  ulp of it, so its error grows with the number of blocks, which the
+  config sets. Inductor's kernel folds a row in 31 to 64 blocks; a port at
+  its default block of 32 folds a 262144-column row 8192 times, and was 7
+  times outside the gate on rows of equal blocks and returned a log-sum of
+  0 for a row whose peak comes first (the audit's `two_level_columns`,
+  `g_tiny_1e-4`, `logits_peak_first_column`). So the running sum is fp64
+  in every port that folds
+  (`hl.zeros([tile_r], dtype=torch.float64)`, rounded with
+  `.to(torch.float32)` where the log, the division or the store reads
+  it). So is the factor that rescales it when the row maximum rises
+  (`exp(-|run_max - block_max|)`, the difference and its `exp` taken in
+  fp64): an fp32 factor just below 1 is off by up to 2**-25 and
+  multiplies the sum once per rise, up to once a block, and a row whose
+  maximum rises by 2**-25 in each of its last 512 blocks of 32 was 1.5
+  times the gate's floor of 1e-5 from eager with it (`exp(-2**-25)`
+  rounds to 1 in fp32).
+  The block's maximum, the `exp` of its elements and its sum stay fp32:
+  their rounding is of one block's terms and does not grow with the
+  number of blocks. The cost is an fp64 `exp` and an fp64 multiply-add
+  per block and row. A port that returns the sum or its log returns NaN
+  for a row that is all `-inf`, as eager's `exp(x - amax)` is there: the
+  fold's guard for a block that is all `-inf` counts its elements, which
+  a later finite block scales to 0 and a row without one would return.
 - **Let the autotuner tile.** `@helion.kernel(static_shapes=True)` with no
   config. Tile parallel dimensions with `hl.tile`, and express reductions as
   torch reductions over full slices (`x[tile_m, :].sum(-1)`, `torch.amax`,

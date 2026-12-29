@@ -48,7 +48,10 @@ def online_log_softmax_stats(
     row_log_sum = torch.empty([rows], dtype=torch.float32, device=logits.device)
     for tile_r in hl.tile(rows):
         run_max = hl.full([tile_r], float("-inf"), dtype=torch.float32)
-        run_sum = hl.zeros([tile_r], dtype=torch.float32)
+        # The running sum and the factor that rescales it are fp64
+        # (PORTING.md, "Long split sums"): neither rounds in fp32, however
+        # many blocks the row is folded in.
+        run_sum = hl.zeros([tile_r], dtype=torch.float64)
         for tile_v in hl.tile(vocab):
             x = logits[tile_r, tile_v].to(torch.float32)
             # online_softmax_reduce: the block's max and sum of exp(x - max);
@@ -60,14 +63,17 @@ def online_log_softmax_stats(
             block_sum = torch.sum(torch.exp(delta), dim=-1)
             # online_softmax_combine_with_sum
             new_max = torch.maximum(run_max, block_max)
-            scale = torch.exp(-torch.abs(run_max - block_max))
+            scale = torch.exp(-torch.abs(run_max.to(torch.float64) - block_max))
             run_scale = torch.where(run_max == new_max, 1.0, scale)
             block_scale = torch.where(block_max == new_max, 1.0, scale)
             new_sum = run_sum * run_scale + block_sum * block_scale
             run_sum = torch.where(new_max == float("inf"), float("nan"), new_sum)
             run_max = new_max
         row_max[tile_r] = run_max
-        row_log_sum[tile_r] = torch.log(run_sum)
+        # A row that is still all -inf has no sum: eager's exp(x - amax) is
+        # NaN there, where the blocks above counted the row's elements.
+        run_sum = torch.where(run_max == float("-inf"), float("nan"), run_sum)
+        row_log_sum[tile_r] = torch.log(run_sum.to(torch.float32))
     return row_max, row_log_sum
 
 

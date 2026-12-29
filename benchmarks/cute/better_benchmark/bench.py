@@ -184,8 +184,10 @@ baseline, which judges the outputs that depend on random numbers by
 and substituted into the float64 reference (tier B); the record's
 ``anchored`` verdict says which (``draws``). The default compile goes
 through it too: judged against itself,
-it fails only where its output is not finite and the reference is, which
-fails every other implementation as well. The oracle's random outputs are
+it fails where its output is not finite and the reference is (or its
+difference from a float64 reference overflows), which
+fails every other implementation as well, and where its output differs from
+an infinity or a NaN of the reference. The oracle's random outputs are
 recorded but not gated, as
 better-benchmark does: the dropout oracles draw Inductor's random numbers
 under capture but round them like eager, so about 2**-12 of their mask

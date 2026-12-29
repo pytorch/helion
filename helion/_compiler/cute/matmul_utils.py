@@ -32,6 +32,7 @@ from ... import exc
 from ...language._tracing_ops import _for_loop
 from ...language._tracing_ops import _for_loop_step
 from ...language._tracing_ops import _if
+from ...language._tracing_ops import _phi
 from ...language._tracing_ops import _while_loop
 from ...language.atomic_ops import ATOMIC_OPS
 from ...language.atomic_ops import atomic_add
@@ -998,7 +999,6 @@ def loop_carries(
     ``graph`` is not such a body or its loop statement is not among
     ``graphs``.
     """
-    from ...language._tracing_ops import _phi
     from ..device_ir import ForLoopGraphInfo
     from ..device_ir import control_flow_parent_entries
 
@@ -1033,6 +1033,60 @@ def loop_carries(
                 if outer is phi.args[0]:
                     carries[results[index]] = placeholder
     return carries
+
+
+def _placeholder_receives_loop_carry(
+    placeholder: Node, graphs: Sequence[GraphInfo]
+) -> bool:
+    """Whether ``placeholder`` can hold a value other than its outer argument.
+
+    A loop hands each value its body reads to a placeholder.  One that the
+    body rebinds (``state = state + x``) is carried: the placeholder holds
+    the outer argument in the first iteration and the previous iteration's
+    result afterwards, and the phi after the loop merges the two.  True for
+    such a placeholder of a ``for`` body or of a ``while`` loop's body or
+    condition, and for a loop graph that no statement among ``graphs`` runs
+    (the carries cannot be told).  An ``if`` branch or a helper reads the
+    values it was given.
+
+    Reduction rolling lists one graph under two infos (``_apply_rolling``):
+    the statements are found by every id the graph has, each counted once,
+    and the placeholder is carried when one of them carries it.
+    """
+    from ..device_ir import ForLoopGraphInfo
+    from ..device_ir import WhileConditionGraphInfo
+    from ..device_ir import WhileLoopGraphInfo
+    from ..device_ir import control_flow_child_graph_ids
+
+    graph = placeholder.graph
+    infos = [info for info in graphs if info.graph is graph]
+    loop_types = (ForLoopGraphInfo, WhileLoopGraphInfo, WhileConditionGraphInfo)
+    if not any(isinstance(info, loop_types) for info in infos):
+        return False
+    graph_ids = {info.graph_id for info in infos}
+    loops = {
+        node
+        for info in graphs
+        for node in info.graph.nodes
+        if graph_ids.intersection(control_flow_child_graph_ids(node))
+    }
+    position = list(graph.find_nodes(op="placeholder")).index(placeholder)
+
+    def carries(loop: Node) -> bool:
+        # ``_for_loop(body, begin, end, inputs)`` and
+        # ``_while_loop(condition, body, inputs, ...)``.
+        inputs = loop.args[2 if loop.target is _while_loop else 3]
+        if not isinstance(inputs, (list, tuple)) or position >= len(inputs):
+            return True
+        initial = inputs[position]
+        return any(
+            phi.target is _phi and phi.args[0] is initial and phi.args[1] is result
+            for result in loop.users
+            if result.target is operator.getitem
+            for phi in result.users
+        )
+
+    return not loops or any(carries(loop) for loop in loops)
 
 
 # Reads of a tensor's metadata, not its values.
@@ -1895,14 +1949,18 @@ def _cute_trace_matmul_operand_load(
     source dim the contraction axis comes from), element-type conversions and
     ``_new_var``/placeholder pass-throughs, crossing subgraph boundaries via
     ``placeholder_to_outer_arg``. Returns None when the operand is not a simple
-    scaled/permuted direct load.
+    scaled/permuted direct load: also for a value a loop carries
+    (``_placeholder_receives_loop_carry``), which is no element of the loaded
+    tensor.
     """
     from ...language._tracing_ops import _new_var
     from ..device_ir import NodeArgsGraphInfo
     from ..inductor_lowering import PointwiseLowering
 
+    graphs: Sequence[GraphInfo] = getattr(cg, "codegen_graphs", ())
+
     def graph_info_for(graph: torch.fx.Graph) -> object | None:
-        for graph_info in getattr(cg, "codegen_graphs", ()):
+        for graph_info in graphs:
             if getattr(graph_info, "graph", None) is graph:
                 return graph_info
         return None
@@ -2005,6 +2063,10 @@ def _cute_trace_matmul_operand_load(
         if current.op == "placeholder":
             graph_info = graph_info_for(current.graph)
             if isinstance(graph_info, NodeArgsGraphInfo):
+                # A carried value is its outer argument in the first
+                # iteration only: no load of any tensor holds it afterwards.
+                if _placeholder_receives_loop_carry(current, graphs):
+                    return None
                 current = graph_info.placeholder_to_outer_arg(current)
                 continue
             return None

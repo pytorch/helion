@@ -38,7 +38,10 @@ def online_softmax_stats(logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tens
     row_sum = torch.empty([rows], dtype=torch.float32, device=logits.device)
     for tile_r in hl.tile(rows):
         running_max = hl.full([tile_r], float("-inf"), dtype=torch.float32)
-        running_sum = hl.zeros([tile_r], dtype=torch.float32)
+        # The running sum and the factor that rescales it are fp64
+        # (PORTING.md, "Long split sums"): neither rounds in fp32, however
+        # many blocks the row is folded in.
+        running_sum = hl.zeros([tile_r], dtype=torch.float64)
         for tile_v in hl.tile(vocab):
             x = logits[tile_r, tile_v].to(torch.float32)
             # online_softmax_reduce: the block's max and sum of exp(x - max);
@@ -50,14 +53,14 @@ def online_softmax_stats(logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tens
             block_sum = torch.sum(torch.exp(delta), dim=-1)
             # online_softmax_combine_with_sum
             new_max = torch.maximum(running_max, block_max)
-            scale = torch.exp(-torch.abs(running_max - block_max))
+            scale = torch.exp(-torch.abs(running_max.to(torch.float64) - block_max))
             running_scale = torch.where(running_max == new_max, 1.0, scale)
             block_scale = torch.where(block_max == new_max, 1.0, scale)
             new_sum = running_sum * running_scale + block_sum * block_scale
             running_sum = torch.where(new_max == float("inf"), float("nan"), new_sum)
             running_max = new_max
         row_max[tile_r] = running_max
-        row_sum[tile_r] = running_sum
+        row_sum[tile_r] = running_sum.to(torch.float32)
     return row_max, row_sum
 
 

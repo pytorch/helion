@@ -64,6 +64,7 @@ from helion._testing import skipIfRefEagerMark
 from helion._testing.cute_codegen import codegen_skip_reason
 from helion.autotuner import benchmark_prelude
 from helion.autotuner import benchmarking
+import helion.language as hl
 import helion.runtime
 from helion.runtime.settings import _get_backend
 
@@ -137,6 +138,43 @@ def test_baseline_not_finite_where_the_reference_is_fails(bad: float) -> None:
         assert fields["baseline_nonfinite"] == 1
 
 
+def test_a_baseline_whose_error_overflows_fails_like_one_that_is_not_finite() -> None:
+    # Baseline and reference are finite and their float64 difference is not:
+    # the threshold would be infinite, as for an infinite baseline.
+    top = torch.finfo(torch.float64).max
+    for candidate in ([0.0], [top]):
+        fields, passed = leaf(candidate, [-top], [top], dtype=torch.float64)
+        assert not passed and fields["baseline_nonfinite"] == 1
+    tier_b = rng_check._tier_b_leaf(
+        *(torch.tensor([v], dtype=torch.float64) for v in (top, top, -top, top))
+    )
+    assert not tier_b[1] and tier_b[0]["baseline_nonfinite"] == 1
+
+
+def test_an_error_that_is_not_finite_never_passes() -> None:
+    # Three times a baseline error of half the largest float64 is infinite.
+    # The threshold stays finite: the baseline and every candidate with a
+    # finite error pass (none is past three times the baseline's), and a
+    # candidate that is infinite, or whose error overflows, fails.
+    top = torch.finfo(torch.float64).max
+    fields, passed = leaf([top / 2], [top / 2], [top], dtype=torch.float64)
+    assert passed and fields["threshold"] == top
+    for bad in (float("inf"), -top):
+        fields, passed = leaf([bad], [top / 2], [top], dtype=torch.float64)
+        assert not passed and fields["err_candidate"] == float("inf")
+    # An fp32 output of a graph without a cast has a float64 reference.
+    _, passed = leaf([float("inf")], [3e38], [top], dtype=torch.float32)
+    assert not passed
+    # Tier B of the drawn outputs has the same threshold.
+    reference, baseline = (
+        torch.tensor([v], dtype=torch.float64) for v in (top, top / 2)
+    )
+    fields, passed = rng_check._tier_b_leaf(baseline, reference, baseline, reference)
+    assert passed and fields["threshold"] == top
+    _, passed = rng_check._tier_b_leaf(-reference, reference, baseline, reference)
+    assert not passed
+
+
 def test_non_finite_reference_elements_must_match() -> None:
     reference = [1.0, float("inf"), float("nan")]
     baseline = [1.0, float("inf"), float("nan")]
@@ -155,6 +193,58 @@ def test_one_bf16_ulp_is_allowed_when_the_baseline_is_exact() -> None:
     assert passed and fields["one_ulp_flips"] == 1
     _, passed = leaf([1.015625], [1.0], [1.0], dtype=torch.bfloat16)
     assert not passed
+
+
+def _spacings(dtype: torch.dtype, device: torch.device) -> tuple[Any, Any]:
+    """Every positive finite value of a 16-bit float ``dtype`` but the
+    largest, in float64, and its distance to the next value."""
+    bits = torch.arange(1, 1 << 15, dtype=torch.int16, device=device)
+    values = bits.view(dtype).double()
+    finite = torch.isfinite(values[1:])
+    return values[:-1][finite], (values[1:] - values[:-1])[finite]
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_a_unit_in_the_last_place_is_the_spacing_of_the_dtype(
+    dtype: torch.dtype,
+) -> None:
+    values, spacing = _spacings(dtype, torch.device("cpu"))
+    assert torch.equal(common.ulp_of(dtype, values), spacing)
+
+
+def test_a_reference_just_below_a_power_of_two_has_the_unit_of_its_binade() -> None:
+    # The float64 below 8.0 lies in the binade of 4.0, whose bf16 values are
+    # 0.03125 apart. Its log2 rounds to 3.0, where a unit taken from the floor
+    # was 8.0's, and a candidate two units from the reference passed.
+    below = math.nextafter(8.0, 0.0)
+    reference = torch.tensor([below, 8.0], dtype=torch.float64)
+    assert common.ulp_of(torch.bfloat16, reference).tolist() == [0.03125, 0.0625]
+    fields, passed = leaf([7.96875], [8.0], [below], dtype=torch.bfloat16)
+    assert passed and fields["one_ulp_flips"] == 1
+    _, passed = leaf([7.9375], [8.0], [below], dtype=torch.bfloat16)
+    assert not passed
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_a_unit_in_the_last_place_is_the_spacing_of_the_dtype_on_the_device(
+    dtype: torch.dtype,
+) -> None:
+    # CUDA's float64 log2 is just below the exponent at some powers of two
+    # (8.0 gives 2.9999999999999996), where a unit taken from its floor was
+    # half the spacing: at 24 of the 32639 bf16 values.
+    values, spacing = _spacings(dtype, DEVICE)
+    assert torch.equal(common.ulp_of(dtype, values), spacing)
+    # The audit's amax_sum_1f95724cbf96: eager -8.0, the port one step below
+    # (-8.0625 in bf16).
+    step = 8.0 * torch.finfo(dtype).eps
+    fields, passed = common._anchored_leaf(
+        torch.tensor([-8.0 - step], dtype=dtype, device=DEVICE),
+        torch.tensor([-8.0], dtype=dtype, device=DEVICE),
+        torch.tensor([-8.0], dtype=torch.float64, device=DEVICE),
+    )
+    assert passed and fields["one_ulp_flips"] == 1
 
 
 def test_the_gate_falls_back_to_eager_with_its_reason_but_not_when_out_of_memory(
@@ -5660,7 +5750,10 @@ def test_the_better_benchmark_revision_is_checked_once_wherever_it_is(
             common.bb_path()
         assert not caught and revisions == ["0" * 40]
         common._check_bb_revision.cache_clear()
-        with pytest.warns(UserWarning, match="were made against"):
+        # The warning names the commit as the one selection.json pins: the
+        # ports were made against earlier commits that hold the same repros.
+        message = f"is at {'0' * 40}; selection.json pins {pinned}, and the ports read"
+        with pytest.warns(UserWarning, match=re.escape(message)):
             common.bb_path()
     finally:
         common._check_bb_revision.cache_clear()
@@ -6018,7 +6111,7 @@ def _toy_checkout(
     }
     (tmp_path / "sweep.json").write_text(json.dumps(sweep))
     monkeypatch.setattr(common, "BB_ROOT", repo)
-    monkeypatch.setattr(common, "_check_bb_revision", lambda: None)
+    monkeypatch.setattr(common, "_check_bb_revision", lambda own: None)
     monkeypatch.syspath_prepend(str(repo))
     oracle_harness = types.SimpleNamespace(has_stochastic_ops=lambda path: False)
     monkeypatch.setitem(sys.modules, "oracle_harness", oracle_harness)
@@ -8963,6 +9056,253 @@ def test_a_statistics_port_defines_its_kernels_by_the_fast_math_setting(
         )
 
 
+def _reference_port(repro: str, monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
+    """The port of ``repro`` with its kernels in Helion's reference mode
+    (``HELION_INTERPRET=1``), which runs their statements in eager PyTorch on
+    the tensors they are given: on the CPU here, without a compile."""
+    if not _has_cute_dsl():
+        pytest.skip("binding a cute-backend kernel requires the CuTe DSL")
+    monkeypatch.setenv("HELION_INTERPRET", "1")
+    # Settings refuse the reference mode beside either of these.
+    monkeypatch.delenv("TRITON_INTERPRET", raising=False)
+    monkeypatch.delenv("HELION_PRINT_OUTPUT_CODE", raising=False)
+    return common.load_port(repro, "cute")
+
+
+def _fold_in_blocks_of_32(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cut the reference mode's tiles into blocks of 32, the ports' default.
+    The reference mode takes a dim in one tile, where a compiled kernel folds
+    a row into its running sum once per block of its config."""
+    whole = hl.tile._ref_fn
+    assert whole is not None
+    monkeypatch.setattr(
+        hl.tile,
+        "_ref_fn",
+        lambda begin_or_end, end_or_none=None, block_size=None: whole(
+            begin_or_end, end_or_none, 32 if block_size is None else block_size
+        ),
+    )
+
+
+def test_an_online_softmax_port_rounds_its_running_sum_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # PORTING.md, "Long split sums": the running sum of the fold is fp64.
+    port = _reference_port("amax_sum_sum_8621de4c2766", monkeypatch)
+    _fold_in_blocks_of_32(monkeypatch)
+    # Rows whose peak comes first, 64 blocks long. Every later block adds
+    # 32 * exp(tail) to a running sum of 1: 2.4e-8 and 4.0e-8, below half an
+    # fp32 ulp of 1 (6.0e-8), so an fp32 running sum stays 1 and the row's
+    # log-sum is 0, where it is 1.55e-6 and 2.56e-6.
+    logits = torch.empty([2, 64 * 32], dtype=torch.bfloat16)
+    logits[0] = -21.0
+    logits[1] = -20.5
+    logits[:, 0] = 0.0
+    row_max, row_log_sum = port.online_log_softmax_stats(logits)
+    assert row_max.tolist() == [0.0, 0.0]
+    exact = torch.logsumexp(logits.double(), dim=-1)
+    assert exact.tolist() == pytest.approx([1.552e-6, 2.559e-6], rel=1e-3)
+    # Within an fp32 ulp of the sum. (The first block's own fp32 sum rounds
+    # its 31 small terms away, on either dtype.)
+    assert (row_log_sum.double() - exact).abs().max().item() < 2.0**-23
+
+
+def test_an_online_softmax_port_rescales_its_running_sum_in_fp64(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # PORTING.md, "Long split sums": the factor that rescales the running
+    # sum when the row maximum rises is fp64 too.
+    port = _reference_port("amax_sum_sum_2df7bcca6b5d", monkeypatch)
+    _fold_in_blocks_of_32(monkeypatch)
+    # A row whose maximum rises by 2**-25 from each of its 64 blocks to the
+    # next. exp(-2**-25) rounds to 1 in fp32, so an fp32 factor leaves the
+    # running sum as it is at every rise and the row sums to 2048, 16 fp32
+    # ulps above the sum of exp(x - max).
+    step = torch.arange(64, dtype=torch.float64).repeat_interleave(32) * 2.0**-25
+    logits = step.to(torch.bfloat16)[None, :]
+    assert torch.equal(logits.double()[0], step)
+    row_max, row_sum = port.online_softmax_stats(logits)
+    assert row_max.tolist() == [63 * 2.0**-25]
+    exact = torch.exp(step - step[-1]).sum().item()
+    assert 2048 - exact == pytest.approx(16 * 2.0**-13, rel=0.02)
+    assert abs(row_sum.item() - exact) <= 2.0**-13
+
+
+def test_a_row_of_minus_infinity_has_no_log_sum(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The fold's guard counts the elements of a block that is all -inf. A
+    # later finite block scales that count to 0; a row without one is NaN
+    # in eager (exp(-inf - -inf)), and in the ports that return the sum or
+    # its log.
+    port = _reference_port("amax_sum_sum_8621de4c2766", monkeypatch)
+    _fold_in_blocks_of_32(monkeypatch)
+    logits = torch.full([2, 4 * 32], float("-inf"), dtype=torch.bfloat16)
+    logits[1, 3 * 32 :] = 0.5
+    row_max, row_log_sum = port.online_log_softmax_stats(logits)
+    assert row_max.tolist() == [float("-inf"), 0.5]
+    assert math.isnan(row_log_sum[0].item())
+    assert row_log_sum[1].item() == pytest.approx(math.log(32.0), abs=1e-6)
+
+
+def _rescaled_sums(path: Path) -> dict[str, tuple[str, list[str]]]:
+    """What the kernels of the port at ``path`` say about the values they
+    start with ``hl.zeros`` and multiply, a sum that is carried from block
+    to block and rescaled as the next block is folded in (the online
+    softmax's ``run_sum * run_scale``) or as partials are combined (the
+    split statistics' moments): ``{"<kernel>.<name>": (dtype, exps)}``, the
+    sum's dtype and the arguments of the ``torch.exp`` calls its factor is
+    made of, through the names the kernel assigns once."""
+    found: dict[str, tuple[str, list[str]]] = {}
+    for function in ast.walk(ast.parse(path.read_text())):
+        if not isinstance(function, ast.FunctionDef):
+            continue
+        zeros: dict[str, str] = {}
+        assigned: dict[str, list[ast.expr]] = {}
+        for node in ast.walk(function):
+            if not isinstance(node, ast.Assign):
+                continue
+            assigned.setdefault(ast.unparse(node.targets[0]), []).append(node.value)
+            if (
+                isinstance(node.value, ast.Call)
+                and ast.unparse(node.value.func) == "hl.zeros"
+            ):
+                # The dtype as the call names it; none is hl.zeros's fp32.
+                named = [k.value for k in node.value.keywords if k.arg == "dtype"]
+                named += node.value.args[1:2]
+                dtype = ast.unparse(named[0]) if named else "torch.float32"
+                zeros[ast.unparse(node.targets[0])] = dtype
+
+        def exps(
+            factor: ast.expr,
+            assigned: dict[str, list[ast.expr]],
+            followed: frozenset[str] = frozenset(),
+        ) -> list[str]:
+            arguments = []
+            for node in ast.walk(factor):
+                if isinstance(node, ast.Call) and ast.unparse(node.func) == "torch.exp":
+                    arguments.append(ast.unparse(node.args[0]))
+                elif (
+                    isinstance(node, ast.Name)
+                    and node.id not in followed
+                    and len(assigned.get(node.id, ())) == 1
+                ):
+                    # A name is followed once on a path: one that is
+                    # assigned from itself ends there.
+                    (value,) = assigned[node.id]
+                    arguments += exps(value, assigned, followed | {node.id})
+            return arguments
+
+        for node in ast.walk(function):
+            if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+                for carried, factor in (
+                    (node.left, node.right),
+                    (node.right, node.left),
+                ):
+                    name = ast.unparse(carried)
+                    if name in zeros:
+                        found[f"{function.name}.{name}"] = (
+                            zeros[name],
+                            exps(factor, assigned),
+                        )
+    return found
+
+
+def test_a_port_holds_the_sums_it_rescales_in_fp64() -> None:
+    # PORTING.md, "Long split sums" and "Counts and statistics": the tests
+    # above run two ports; this one reads the statements in every port.
+    sums = {
+        path.stem: _rescaled_sums(path)
+        for path in sorted(common.KERNELS_DIR.glob("*.py"))
+    }
+    # Both forms of the online softmax's fold are found, with the factor
+    # that rescales the sum: Inductor's combine (run_sum * run_scale, a
+    # where of 1 and the exp) and the T5 ports' shift.
+    assert sums["amax_sum_sum_8621de4c2766"] == {
+        "online_log_softmax_stats.run_sum": (
+            "torch.float64",
+            ["-torch.abs(run_max.to(torch.float64) - block_max)"],
+        )
+    }
+    assert sums["amax_sum_57fd7ff76261"] == {
+        "bias_add_online_softmax.row_sum": (
+            "torch.float64",
+            ["row_max.to(torch.float64) - shift"],
+        )
+    }
+    narrow = {
+        repro: found
+        for repro, found in sums.items()
+        if any(dtype != "torch.float64" for dtype, _ in found.values())
+    }
+    assert not narrow
+    # The folds are the sums whose factor is an exp, and the exp is of an
+    # fp64 difference. A fold written in a form that the reading above
+    # misses would leave their number.
+    folds = {
+        repro: [exp for _, exps in found.values() for exp in exps]
+        for repro, found in sums.items()
+        if any(exps for _, exps in found.values())
+    }
+    assert len(folds) == 28
+    for repro, arguments in folds.items():
+        assert len(arguments) == 1 and ".to(torch.float64) - " in arguments[0], repro
+
+
+def test_the_sink_softmax_subtracts_the_row_maximum_it_stores(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # PORTING.md, "Same math": a graph value has one value. The first kernel
+    # stores the row maximum in bf16 and the second subtracts what it reads
+    # back, so the first one's statistics are of the stored value too.
+    port = _reference_port("max_amax_sum_66e6dc6d2131", monkeypatch)
+    heads, q_len, k_len = 2, 3, 40
+    generator = torch.Generator().manual_seed(0)
+    # Every score is 32768, 4096 after the graph's 0.125, where bf16 values
+    # are 32 apart; the mask spreads a row over a few units, so its fp32
+    # maximum lies between two bf16 values: 1.9, 3.4 and 2.3 above the
+    # stored 4096 in the three rows. Statistics of the fp32 maximum make
+    # the rows the softmax times exp of that: 6, 30 and 10.
+    scores = torch.full([heads, q_len, k_len], 32768.0, dtype=torch.bfloat16)
+    mask = torch.randn([1, 1, q_len, k_len], generator=generator).to(torch.bfloat16)
+    sinks = torch.full([heads], 4096.0, dtype=torch.bfloat16)
+    shape = [heads, q_len, k_len]
+    (out,) = port.forward([scores, mask, sinks, None, None, None, shape])
+    x = scores.double() * 0.125 + mask.double().view(q_len, k_len)
+    sink = sinks.double()[:, None, None].expand(heads, q_len, 1)
+    exact = torch.softmax(torch.cat([x, sink], dim=-1), dim=-1)[..., :k_len]
+    assert out.dtype == torch.bfloat16 and out.shape == exact.shape
+    # A bf16 store of an fp32 softmax: within a bf16 step of the exact one.
+    assert ((out.double() - exact).abs() <= 2.0**-7 * exact).all()
+    assert 0.05 < exact.max().item() < 0.5
+
+
+def test_the_causal_sink_softmax_subtracts_the_row_maximum_it_stores(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The same two kernels behind a causal mask of 0 or bf16's minimum. On
+    # finite inputs a row's maximum is an unmasked score times 0.125 or the
+    # sink, a bf16 value (but for a score of a magnitude below 2**-123,
+    # whose scaled value is subnormal in bf16). Here the unmasked scores and
+    # the sink are -inf, so the maximum is a masked column: 1e35 * 0.125 +
+    # bf16's minimum in fp32, 1.25e34 above the bf16 value it is stored as.
+    # Statistics of the fp32 maximum make every masked column exp(1.25e34) =
+    # inf.
+    port = _reference_port("max_amax_sum_bbcd2529e855", monkeypatch)
+    heads, q_len, k_len = 1, 3, 4
+    scores = torch.full([heads, q_len, k_len], 1e35, dtype=torch.bfloat16)
+    for q in range(q_len):
+        scores[:, q, : q + 1] = float("-inf")
+    sinks = torch.full([heads], float("-inf"), dtype=torch.bfloat16)
+    shape = [heads, q_len, k_len]
+    _, out = port.forward([scores, sinks, None, None, None, None, shape])
+    # Eager's softmax over the masked columns of each row: three, two and
+    # one of them.
+    assert out[0, 0].tolist() == pytest.approx([0.0, 1 / 3, 1 / 3, 1 / 3], abs=2e-3)
+    assert out[0, 1].tolist() == [0.0, 0.0, 0.5, 0.5]
+    assert out[0, 2, :3].tolist() == [0.0, 0.0, 0.0] and out[0, 2, 3].item() == 1.0
+
+
 def test_a_bench_pins_a_record_of_its_own_mode(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -11574,6 +11914,528 @@ def test_the_report_says_which_processes_name_no_inductor_kernel() -> None:
     ]
 
 
+# Two points of a GB300 campaign, each implementation's cold_us in its three
+# bench processes (rounded): the oracle of the first is in the suite's
+# exclusion record, that of the second is not.
+_EXCLUDED_ORACLE = (
+    "amax_sum_ac4bab3e35d2",
+    "b78c8bdf",
+    {
+        "inductor": [84.752, 84.96, 84.7307],
+        "inductor_cd": [78.624, 78.5173, 79.9947],
+        "inductor_max": [78.7067, 79.0187, 80.0053],
+        "oracle": [44.3893, 44.3493, 44.3707],
+        "helion_cute": [69.648, 69.056, 69.4693],
+    },
+)
+_GENERAL_ORACLE = (
+    "sum_sum_sum_907cbb3d9f19",
+    "356087b1",
+    {
+        "inductor": [114.832, 114.816, 106.576],
+        "inductor_cd": [101.456, 98.368, 100.464],
+        "inductor_max": [101.44, 101.776, 101.48],
+        "oracle": [90.56, 90.552, 90.56],
+        "helion_cute": [76.888, 77.232, 77.232],
+    },
+)
+# The new fields of a row: its two bars and what the record says of its point.
+_BAR_FIELDS = {
+    "cute_vs_best",
+    "best_baseline",
+    "cute_vs_best_general",
+    "best_baseline_general",
+    "deciding_bar",
+    "excluded_baselines",
+    "excluded_us",
+}
+
+
+def _repeated_bench(
+    run: Path,
+    point: tuple[str, str, dict[str, list[float]]],
+    **impls: dict[str, object] | None,
+) -> dict[str, Any]:
+    """The aggregate record of a repeated bench of ``point`` (repro, shape
+    and each implementation's cold_us by process), written to ``run`` beside
+    its processes' records and the port's autotune record. ``impls``
+    overrides an implementation's fields in every process, and None leaves
+    one out of the bench."""
+    repro, shape, by_impl = point
+    timed = {
+        impl: values
+        for impl, values in by_impl.items()
+        if impls.get(impl, {}) is not None
+    }
+    overrides = {impl: fields for impl, fields in impls.items() if fields}
+    processes = {}
+    for repeat in range(3):
+        times = {impl: values[repeat] for impl, values in timed.items()}
+        _toy_bench(run, repro, shape, times, **overrides)  # type: ignore[arg-type]
+        path = common.bench_repeat_path(run / "bench", repro, shape, repeat + 1)
+        common.bench_record_path(run / "bench", repro, shape).replace(path)
+        processes[path.name] = json.loads(path.read_text())
+    record = common.aggregate_bench_records(processes, dict.fromkeys(processes, "sha"))
+    common.bench_record_path(run / "bench", repro, shape).write_text(json.dumps(record))
+    _toy_tuned(run, repro, shape, "cute")
+    return record
+
+
+if TYPE_CHECKING:
+    _ExclusionRecord = Callable[[list[dict[str, str]] | None], None]
+
+
+@pytest.fixture
+def exclusion_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[_ExclusionRecord]:
+    """Puts a record of these entries (class ``toy``) in the place of the
+    suite's exclusion record for the test; None puts the suite's back."""
+    suite = common.EXCLUDED_BASELINES_PATH
+    path = tmp_path / "excluded_baselines.json"
+
+    def write(excluded: list[dict[str, str]] | None) -> None:
+        record = {"schema": 1, "classes": {"toy": "a class"}, "excluded": excluded}
+        path.write_text(json.dumps(record))
+        monkeypatch.setattr(
+            common, "EXCLUDED_BASELINES_PATH", suite if excluded is None else path
+        )
+        common.excluded_baselines.cache_clear()
+
+    yield write
+    # The next reader takes the suite's file again (monkeypatch puts the
+    # path back after this).
+    common.excluded_baselines.cache_clear()
+
+
+def _listed(repro: str, shape: str, baseline: str = "oracle") -> dict[str, str]:
+    return {
+        "harness": "better_benchmark",
+        "repro": repro,
+        "shape": shape,
+        "baseline": baseline,
+        "class": "toy",
+        "reason": "wrong on other input values",
+    }
+
+
+def test_the_exclusion_record_names_baselines_of_the_selections_points() -> None:
+    excluded = common.excluded_baselines()
+    selection = json.loads(common.SELECTION_PATH.read_text())
+    points = {(k["repro"], k["shape"]) for k in selection["kernels"]}
+    assert excluded and set(excluded) <= points
+    # A baseline is one of Inductor's compiles or the oracle, each of which a
+    # bench can time.
+    named = {impl for point in excluded.values() for impl in point}
+    assert named <= set(common.BASELINE_IMPLS)
+    assert set(common.BASELINE_IMPLS) <= {*common.ALL_IMPLS, common.NOASSERT_IMPL}
+    assert all(
+        set(entry) == {"class", "reason"}
+        for point in excluded.values()
+        for entry in point.values()
+    )
+    # The oracles were read at the commit the selection pins: one that moves
+    # the pin reads the listed oracles again (README, Excluded baselines).
+    record = json.loads(common.EXCLUDED_BASELINES_PATH.read_text())
+    assert record["better_benchmark_commit"] == selection["better_benchmark_commit"]
+
+
+def test_an_exclusion_record_that_breaks_the_format_is_refused(
+    tmp_path: Path, exclusion_record: _ExclusionRecord
+) -> None:
+    point = _listed("sum_000000000001", "s1")
+    variant = {"harness": "attngym", "variant": "document", "baseline": "flex-triton"}
+    module = {"harness": "example_catalogue", "module": "m", "baseline": "p:impl"}
+    rest = {"class": "toy", "reason": "a reason"}
+    good = [point, {**variant, **rest}, {**module, **rest}]
+    path = tmp_path / "record.json"
+
+    def read(excluded: list[dict[str, Any]], **fields: object) -> list[dict[str, str]]:
+        record = {"schema": 1, "classes": {"toy": "a class"}, "excluded": excluded}
+        path.write_text(json.dumps({**record, **fields}))
+        return common.read_excluded_baselines(path)
+
+    assert read(good) == good
+    # The same baseline of another point, and another baseline of the point.
+    assert len(read([point, {**point, "shape": "s2"}, {**point, "baseline": "x"}])) == 3
+    refused = {
+        "schema": (good, {"schema": 2}),
+        "unknown harness": ([{**point, "harness": "matmul"}], {}),
+        "must have the keys": ([{**point, "note": "x"}], {}),
+        "must hold non-empty strings": ([{**point, "shape": ""}], {}),
+        "names a class": ([{**point, "class": "other"}], {}),
+        "two entries": ([point, {**point, "reason": "another"}], {}),
+    }
+    for message, (excluded, fields) in refused.items():
+        with pytest.raises(ValueError, match=message):
+            read(excluded, **fields)
+    # A key too few, and the scope of another harness.
+    for entry in (
+        {key: value for key, value in point.items() if key != "shape"},
+        {**variant, **rest, "module": "m"},
+        {**module, **rest, "harness": "attngym"},
+    ):
+        with pytest.raises(ValueError, match="must have the keys"):
+            read([entry])
+    for reason in ("two\nlines", "a line\n", " ", "x" * 301):
+        with pytest.raises(ValueError, match="one line of at most 300"):
+            read([{**point, "reason": reason}])
+    # A record of another structure is refused the same way, with the file:
+    # no KeyError, AttributeError or TypeError of the reader's own. True and
+    # 1.0 equal 1 and are not schema 1.
+    whole = {"schema": 1, "classes": {"toy": "a class"}, "excluded": good}
+    lists = 'an object "classes" and a list "excluded"'
+    structure: list[tuple[str, object]] = [
+        ("the record must be an object", good),
+        ("schema True, not 1", {**whole, "schema": True}),
+        ("schema 1.0, not 1", {**whole, "schema": 1.0}),
+        ("schema None, not 1", {"classes": {}, "excluded": []}),
+        (lists, {"schema": 1, "excluded": good}),
+        (lists, {"schema": 1, "classes": {"toy": "a class"}}),
+        (lists, {**whole, "classes": ["toy"]}),
+        (lists, {**whole, "excluded": {"first": point}}),
+        ("must explain each class", {**whole, "classes": {"toy": None}}),
+        ("must explain each class", {**whole, "classes": {"toy": "a", "more": ""}}),
+        ("the entry [", {**whole, "excluded": [[point]]}),
+        ("the entry 'oracle'", {**whole, "excluded": ["oracle"]}),
+        ("unknown harness", {**whole, "excluded": [{**point, "harness": ["x"]}]}),
+        ("unknown harness", {**whole, "excluded": [{"baseline": "oracle"}]}),
+    ]
+    texts = [(message, json.dumps(record)) for message, record in structure]
+    for message, text in [*texts, ("not JSON", '{"schema": 1,'), ("not JSON", "\xff")]:
+        path.write_text(text, encoding="latin-1")
+        with pytest.raises(ValueError, match=re.escape(message)) as refusal:
+            common.read_excluded_baselines(path)
+        assert str(path) in str(refusal.value)
+    # The suite's own record lists baselines of the suite alone.
+    exclusion_record([point])
+    assert common.excluded_baselines() == {
+        ("sum_000000000001", "s1"): {
+            "oracle": {"class": "toy", "reason": "wrong on other input values"}
+        }
+    }
+    for entry in ({**variant, **rest}, {**point, "baseline": "helion_triton"}):
+        exclusion_record([entry])
+        with pytest.raises(ValueError, match="names no baseline of this suite"):
+            common.excluded_baselines()
+
+
+def test_an_excluded_baseline_is_timed_and_does_not_set_the_bar(
+    tmp_path: Path, exclusion_record: _ExclusionRecord
+) -> None:
+    # The oracle is the fastest baseline in every process (44.4 us against
+    # 69.1 to 69.6 us for the port), and the fastest Inductor compile takes
+    # 78.5 to 80.0 us: 0.64 of the bar with every baseline, 1.14 of the bar
+    # without the oracle, which the record excludes.
+    repro, shape, _ = _EXCLUDED_ORACLE
+    reason = common.excluded_baselines()[repro, shape]["oracle"]
+    row = report.summarize(_repeated_bench(tmp_path, _EXCLUDED_ORACLE), "cold_us")
+    assert row["excluded_baselines"] == {"oracle": reason}
+    assert row["cute_vs_best"] == pytest.approx(0.638709, abs=5e-7)
+    assert row["best_baseline"] == "oracle"
+    assert row["cute_vs_best_general"] == pytest.approx(1.137009, abs=5e-7)
+    assert row["best_baseline_general"] == "inductor_cd"
+    assert row["deciding_bar"] == "cute_vs_best_general"
+    # It stays timed, and the two ratios there were stay what they were.
+    assert row["oracle"] == 44.3707 and row["excluded_us"] == {"oracle": 44.3707}
+    assert row["cute_vs_oracle"] == row["cute_vs_best"]
+    assert row["cute_vs_inductor"] == row["cute_vs_best_general"]
+    # The bars count where the port does: not without its autotune record.
+    assert report.ratio(row, "helion_cute", "best") is None
+    tuned = common.config_record_path(tmp_path / "configs", repro, shape, "cute")
+    counted = report.summarize(
+        _repeated_bench(tmp_path, _EXCLUDED_ORACLE),
+        "cold_us",
+        {"cute": json.loads(tuned.read_text())},
+    )
+    assert "helion_cute" in counted["counted"]
+    assert report.ratio(counted, "helion_cute", "best") == row["cute_vs_best"]
+    assert (
+        report.ratio(counted, "helion_cute", "best_general")
+        == (row["cute_vs_best_general"])
+    )
+
+    # An oracle that the record does not list sets both bars.
+    general = _repeated_bench(tmp_path, _GENERAL_ORACLE)
+    row = report.summarize(general, "cold_us")
+    assert row["excluded_baselines"] == {} and row["excluded_us"] == {}
+    assert row["cute_vs_best"] == pytest.approx(1.172571, abs=5e-7)
+    assert row["cute_vs_best_general"] == row["cute_vs_best"]
+    assert row["best_baseline"] == row["best_baseline_general"] == "oracle"
+    # Listed, it leaves the bar to Inductor: inductor_max is the fastest
+    # compile of the first process, and the bar is named after the median
+    # process, the third, whose fastest is inductor_cd.
+    exclusion_record([_listed(*_GENERAL_ORACLE[:2])])
+    listed = report.summarize(general, "cold_us")
+    assert listed["cute_vs_best"] == row["cute_vs_best"]
+    assert listed["best_baseline"] == "oracle"
+    assert listed["cute_vs_best_general"] == pytest.approx(1.300808, abs=5e-7)
+    assert listed["best_baseline_general"] == "inductor_cd"
+    assert listed["fastest_compile"][0] == "inductor_max"
+    # Every field the row had before the record is what it was, the speedups
+    # that ratio() reads apart, which gain the two bars.
+    for key in set(row) - _BAR_FIELDS - {"speedups"}:
+        assert listed[key] == row[key], key
+    assert listed["speedups"]["helion_cute"].pop("best_general") != (
+        row["speedups"]["helion_cute"].pop("best_general")
+    )
+    assert listed["speedups"] == row["speedups"]
+    # Every baseline of a point excluded: no bar that decides.
+    exclusion_record(
+        [_listed(*_GENERAL_ORACLE[:2], baseline) for baseline in common.BASELINE_IMPLS]
+    )
+    listed = report.summarize(general, "cold_us")
+    assert listed["cute_vs_best"] == row["cute_vs_best"]
+    assert listed["cute_vs_best_general"] is None
+    assert listed["best_baseline_general"] is None
+    assert set(listed["excluded_us"]) == {"inductor", "inductor_cd", "inductor_max"} | {
+        "oracle"
+    }
+
+
+@pytest.mark.parametrize(
+    "oracle", [{"numerics_pass": False}, {"status": "error", "cold_us": None}, None]
+)
+def test_an_excluded_oracle_without_a_timing_leaves_both_bars_to_inductor(
+    tmp_path: Path, oracle: dict[str, object] | None
+) -> None:
+    # Failed the gate, failed its run, or not in the listing: such an oracle
+    # is in no comparison, excluded or not.
+    record = _repeated_bench(tmp_path, _EXCLUDED_ORACLE, oracle=oracle)
+    row = report.summarize(record, "cold_us")
+    assert row["oracle"] is None and row["cute_vs_oracle"] is None
+    assert row["cute_vs_inductor"] == pytest.approx(1.137009, abs=5e-7)
+    assert row["cute_vs_best"] == row["cute_vs_best_general"] == row["cute_vs_inductor"]
+    assert row["best_baseline"] == row["best_baseline_general"] == "inductor_cd"
+    # The record still says what it says of the point; the bench timed none
+    # of it.
+    assert set(row["excluded_baselines"]) == {"oracle"} and row["excluded_us"] == {}
+
+
+@pytest.mark.parametrize("point", [_EXCLUDED_ORACLE, _GENERAL_ORACLE])
+def test_an_oracle_that_one_process_did_not_time_sets_no_bar(
+    tmp_path: Path, point: tuple[str, str, dict[str, list[float]]]
+) -> None:
+    # An oracle counts in every process of a repeated bench or in none
+    # (impl_times): a reading that is no timing in one process (the median of
+    # flush-subtracted samples none of which stayed positive is infinite)
+    # takes it out of the row and out of both bars, listed or not. Its
+    # readings of the other two processes are the fastest of every baseline.
+    repro, shape, times = point
+    oracle = [*times["oracle"][:2], math.inf]
+    record = _repeated_bench(tmp_path, (repro, shape, {**times, "oracle": oracle}))
+    assert record["impls"]["oracle"]["per_process"]["cold_us"] == oracle
+    assert report.impl_times(record, "oracle", "cold_us") == [None, None, None]
+    row = report.summarize(record, "cold_us")
+    assert row["oracle"] is None and row["cute_vs_oracle"] is None
+    assert row["cute_vs_inductor"] is not None
+    assert row["cute_vs_best"] == row["cute_vs_best_general"] == row["cute_vs_inductor"]
+    assert row["best_baseline"] == row["best_baseline_general"] == "inductor_cd"
+    assert row["excluded_us"] == {}
+
+
+def test_equal_timings_name_the_first_baseline_in_the_suites_order(
+    tmp_path: Path,
+) -> None:
+    # Equal timings name an Inductor compile before the oracle, and of two
+    # compiles the first in common.INDUCTOR_IMPLS, which is the one that the
+    # Inductor baseline names (fastest_compile).
+    repro, shape = "sum_000000000001", "s1"
+    path = common.bench_record_path(tmp_path / "bench", repro, shape)
+
+    def row(**times: float) -> dict[str, Any]:
+        _toy_bench(tmp_path, repro, shape, {**times, "helion_cute": 40.0})
+        return report.summarize(json.loads(path.read_text()), "cold_us")
+
+    tied = row(inductor=90.0, inductor_cd=80.0, inductor_max=80.0, oracle=80.0)
+    assert tied["cute_vs_best"] == tied["cute_vs_best_general"] == 2.0
+    assert tied["best_baseline"] == tied["best_baseline_general"] == "inductor_cd"
+    assert tied["fastest_compile"] == ["inductor_cd"]
+    assert row(inductor=80.0, oracle=80.0)["best_baseline"] == "inductor"
+    assert row(inductor=80.0, oracle=79.0)["best_baseline"] == "oracle"
+    # The bar is named after the median process: of an even number of
+    # processes the one with the lower ratio of the two in the middle, and of
+    # processes with one ratio the first.
+    port: list[float | None] = [10.0, 10.0]
+    bar = report.fastest_baseline
+    assert bar(port, {"a": [30.0, 25.0], "b": [40.0, 20.0]}) == (2.5, "b")
+    assert bar(port, {"a": [20.0, 30.0], "b": [30.0, 20.0]}) == (2.0, "a")
+    # A process's bar is of the baselines it timed, and there is none unless
+    # every process timed the port and a baseline.
+    assert bar(port, {"a": [20.0, None], "b": [None, 30.0]}) == (2.5, "a")
+    assert bar(port, {"a": [20.0, None], "b": [15.0, None]}) == (None, None)
+    assert bar([10.0, None], {"a": [20.0, 20.0]}) == (None, None)
+    assert bar(port, {}) == (None, None)
+
+
+def test_a_point_without_an_excluded_baseline_reads_as_before(
+    tmp_path: Path, exclusion_record: _ExclusionRecord
+) -> None:
+    # An aggregate and a record of one process, by both timers: each row is
+    # what it is with no baseline listed at all, and its two bars are one.
+    record = _repeated_bench(tmp_path, _GENERAL_ORACLE)
+    repro, shape, _ = _GENERAL_ORACLE
+    first = common.bench_repeat_path(tmp_path / "bench", repro, shape, 1)
+    cases = [
+        (timed, metric)
+        for timed in (record, json.loads(first.read_text()))
+        for metric in ("cold_us", "bb_us")
+    ]
+    rows = list(itertools.starmap(report.summarize, cases))
+    exclusion_record([])
+    assert common.excluded_baselines() == {}
+    for row, (timed, metric) in zip(rows, cases, strict=True):
+        assert report.summarize(timed, metric) == row
+        assert row["excluded_baselines"] == {} and row["excluded_us"] == {}
+        assert row["cute_vs_best_general"] == row["cute_vs_best"] is not None
+        assert row["best_baseline_general"] == row["best_baseline"] == "oracle"
+
+
+def test_the_report_marks_an_excluded_baseline_and_shows_both_bars(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    exclusion_record: _ExclusionRecord,
+) -> None:
+    run = tmp_path / "run"
+    _repeated_bench(run, _EXCLUDED_ORACLE)
+    _repeated_bench(run, _GENERAL_ORACLE)
+    repro, shape, _ = _EXCLUDED_ORACLE
+    reason = common.excluded_baselines()[repro, shape]["oracle"]
+    goal = tmp_path / "goal.json"
+    monkeypatch.setattr(sys, "argv", ["report.py", str(run), "--goal", str(goal)])
+
+    def reported() -> tuple[dict[str, Any], str]:
+        report.main()
+        return (
+            json.loads((run / "report.json").read_text()),
+            (run / "report.md").read_text(),
+        )
+
+    found, text = reported()
+    rows = {row["repro"]: row for row in found["rows"]["cold_us"]}
+    row = rows[repro]
+    assert row["excluded_baselines"] == {"oracle": reason}
+    assert row["excluded_us"] == {"oracle": 44.3707}
+    assert row["cute_vs_best"] == pytest.approx(0.638709, abs=5e-7)
+    assert row["cute_vs_best_general"] == pytest.approx(1.137009, abs=5e-7)
+    assert (row["best_baseline"], row["best_baseline_general"]) == (
+        "oracle",
+        "inductor_cd",
+    )
+    assert row["deciding_bar"] == "cute_vs_best_general"
+    other = rows[_GENERAL_ORACLE[0]]
+    assert (
+        other["excluded_baselines"] == {}
+        and other["cute_vs_best"] == (other["cute_vs_best_general"])
+    )
+    # Every row of every timer has the fields.
+    assert all(
+        set(row) >= _BAR_FIELDS for table in found["rows"].values() for row in table
+    )
+    every = found["aggregates"]["cold_us"]["all kernels"]
+    assert every["excluded_baseline_kernels"] == 1
+    assert every["cute_vs_best"] == pytest.approx(math.sqrt(0.638709 * 1.172571), 1e-6)
+    assert every["cute_vs_best_general"] == pytest.approx(
+        math.sqrt(1.137009 * 1.172571), 1e-6
+    )
+    assert every["cute_vs_best_kernels"] == every["cute_vs_best_general_kernels"] == 2
+    # The oracle's geomean stays over every oracle, and has one without the
+    # excluded ones beside it.
+    assert every["cute_vs_oracle"] == every["cute_vs_best"]
+    assert every["cute_vs_oracle_kernels"] == 2
+    assert every["cute_vs_oracle_general"] == pytest.approx(1.172571, abs=5e-7)
+    assert every["cute_vs_oracle_general_kernels"] == 1
+    # The headline and the goal are over Inductor, as they were.
+    assert every["cute_vs_inductor"] == pytest.approx(
+        math.sqrt(1.137009 * 1.300808), 1e-6
+    )
+    shapes = {s["name"]: s["ratio"] for s in json.loads(goal.read_text())["shapes"]}
+    assert shapes[f"{repro}[{shape}]"] == pytest.approx(1.137009, abs=5e-7)
+    # The excluded oracle's time is marked, the two bars have their columns
+    # and geomeans, and the section gives the reason.
+    assert "| h.ind/ind | oracle | cute/best | cute/best general | memcopy |" in text
+    assert "| 44.37* | 0.639 | 1.137 | - |" in text
+    assert "| 90.56 | 1.173 | 1.173 | - |" in text
+    assert (
+        "| Helion+CuTe vs the fastest baseline, geomean (kernels) | 0.865x (2) |"
+    ) in text
+    assert (
+        "| the same without the excluded baselines, geomean (kernels) | 1.155x (2) |"
+    ) in text
+    assert (
+        "| Helion+CuTe vs oracle without the excluded oracles, geomean (kernels) "
+        "| 1.173x (1) |"
+    ) in text
+    assert (
+        "| kernels that timed an excluded baseline (Excluded baselines) | 1 |" in text
+    )
+    assert "## Excluded baselines\n" in text
+    assert (
+        f"| {repro} | {shape} | oracle | index_range | cold_us | 44.37 "
+        f"| 0.639 (oracle) | 1.137 (inductor_cd) | {reason['reason']} |\n"
+    ) in text
+    assert text.count(f"| {repro} | {shape} | oracle | index_range |") == 1
+    lines = text.splitlines()
+    for at, line in enumerate(lines):
+        if line.startswith("| repro | shape | MB |"):
+            assert line.count("|") == lines[at + 1].count("|")
+            assert line.count("|") == lines[at + 2].count("|")
+
+    # With no baseline excluded the report is the one of before: no column,
+    # no mark, no section. The rows keep their fields.
+    exclusion_record([])
+    plain, before = reported()
+    assert "cute/best" not in before and "Excluded baselines" not in before
+    assert "44.37*" not in before and "| 44.37 | - |" in before
+    row = next(row for row in plain["rows"]["cold_us"] if row["repro"] == repro)
+    assert (
+        row["excluded_baselines"] == {}
+        and row["cute_vs_best_general"] == (row["cute_vs_best"])
+    )
+    assert (
+        plain["aggregates"]["cold_us"]["all kernels"]["cute_vs_best_general"]
+        == (every["cute_vs_best"])
+    )
+    # A run that timed no excluded baseline prints that report whatever the
+    # record lists: the listed oracle failed the gate here.
+    exclusion_record(None)
+    assert (repro, shape) in common.excluded_baselines()
+    _repeated_bench(run, _EXCLUDED_ORACLE, oracle={"numerics_pass": False})
+    _, failed = reported()
+    assert "cute/best" not in failed and "Excluded baselines" not in failed
+    exclusion_record([])
+    assert reported()[1] == failed
+    # A timer marks what it timed, and the section lists what either timed:
+    # here bb_us alone has a timing of the listed oracle.
+    exclusion_record(None)
+    _repeated_bench(run, _EXCLUDED_ORACLE, oracle={"cold_us": math.inf})
+    found, text = reported()
+    timed = [
+        found["aggregates"][metric]["all kernels"]["excluded_baseline_kernels"]
+        for metric in ("cold_us", "bb_us")
+    ]
+    assert timed == [0, 1]
+    by_cold, by_bb = text.split("## bb_us\n")
+    assert "cute/best" not in by_cold and "*" not in by_cold
+    assert "| h.ind/ind | oracle | cute/best | cute/best general | memcopy |" in by_bb
+    assert "| 88.74* | 0.639 | 1.137 | - |" in by_bb
+    assert (
+        f"| {repro} | {shape} | oracle | index_range | bb_us | 88.74 "
+        f"| 0.639 (oracle) | 1.137 (inductor_cd) | {reason['reason']} |\n"
+    ) in by_bb
+    # A port without a timing has no speedup over either bar: the section
+    # names no baseline for it.
+    _repeated_bench(run, _EXCLUDED_ORACLE, helion_cute={"status": "error"})
+    found, text = reported()
+    row = next(row for row in found["rows"]["cold_us"] if row["repro"] == repro)
+    assert row["helion_cute"] is None and row["excluded_us"] == {"oracle": 44.3707}
+    assert row["cute_vs_best"] is None and row["best_baseline"] is None
+    assert (
+        f"| {repro} | {shape} | oracle | index_range | cold_us | 44.37 "
+        f"| - | - | {reason['reason']} |\n"
+    ) in text
+
+
 def test_a_campaign_queues_every_repeat_and_aggregates_the_finished_ones(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -11748,7 +12610,8 @@ def test_a_failing_inductor_baseline_leaves_the_comparisons(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # bench.py gates the default Inductor compile too (against itself it
-    # fails only an output not finite where the reference is): when it
+    # fails an output whose error is not finite where the reference is, or
+    # that differs from an infinity or a NaN of the reference): when it
     # failed, the coordinate-descent compile stands for Inductor, and the
     # numerics column says so.
     assert "inductor" in bench.GATED_IMPLS

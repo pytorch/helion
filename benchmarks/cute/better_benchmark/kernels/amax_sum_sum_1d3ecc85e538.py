@@ -49,7 +49,10 @@ def bias_add_online_softmax_stats(
     biased = torch.empty([rows, vocab], dtype=logits.dtype, device=logits.device)
     for tile_r in hl.tile(rows):
         run_max = hl.full([tile_r], float("-inf"), dtype=torch.float32)
-        run_sum = hl.zeros([tile_r], dtype=torch.float32)
+        # The running sum and the factor that rescales it are fp64
+        # (PORTING.md, "Long split sums"): neither rounds in fp32, however
+        # many blocks the row is folded in.
+        run_sum = hl.zeros([tile_r], dtype=torch.float64)
         for tile_v in hl.tile(vocab):
             x = logits[tile_r, tile_v].to(torch.float32) + bias[tile_v].to(
                 torch.float32
@@ -63,7 +66,7 @@ def bias_add_online_softmax_stats(
             block_sum = torch.sum(torch.exp(delta), dim=-1)
             # online_softmax_combine_with_sum
             new_max = torch.maximum(run_max, block_max)
-            scale = torch.exp(-torch.abs(run_max - block_max))
+            scale = torch.exp(-torch.abs(run_max.to(torch.float64) - block_max))
             run_scale = torch.where(run_max == new_max, 1.0, scale)
             block_scale = torch.where(block_max == new_max, 1.0, scale)
             new_sum = run_sum * run_scale + block_sum * block_scale
@@ -71,7 +74,7 @@ def bias_add_online_softmax_stats(
             run_max = new_max
             biased[tile_r, tile_v] = x.to(biased.dtype)
         row_max[tile_r] = run_max
-        row_sum[tile_r] = run_sum
+        row_sum[tile_r] = run_sum.to(torch.float32)
     return row_max, row_sum, biased
 
 

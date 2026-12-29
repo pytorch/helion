@@ -1311,7 +1311,10 @@ def _tier_b_leaf(
         err_base = max(err_base, part_err)
         absmax = max(absmax, part_absmax)
     if baseline_nonfinite:
-        fields = {"error": "Inductor's output is not finite where its reference is"}
+        fields = {
+            "error": "Inductor's output or its error is not finite where its "
+            "reference is"
+        }
         return {
             **fields,
             "baseline_nonfinite": baseline_nonfinite,
@@ -1319,7 +1322,7 @@ def _tier_b_leaf(
         }, False
     if nan_differs:
         return {"error": "NaN pattern differs from the reference", "pass": False}, False
-    threshold = max(3.0 * err_base, 1e-5 * max(absmax, 1.0))
+    threshold = common._gate_threshold(err_base, absmax)
     err_candidate = 0.0
     one_ulp_flips = 0
     passed = True

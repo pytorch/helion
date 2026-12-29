@@ -1,0 +1,111 @@
+{
+ "schema": 1,
+ "description": "Baselines of the comparison harnesses in benchmarks/cute/ that are incorrect in the general case: of the attention-gym harness (compare_attngym_backends.py) and of the example catalogue (compare_example_backends.py, example_baselines.py). Each one is still timed and shown, and is no bar for the standing of its variant or module. The attention-gym harness marks its rows with the entry; the catalogue's entries are a record alone so far (example_report.py does not read them). The better-benchmark suite keeps its own list (better_benchmark/excluded_baselines.json, same format).",
+ "standard": "The general case of a variant is any input values with the shapes and dtypes of the benchmarked variant for which the harness's own reference is defined; the inputs include the tables a Helion kernel takes per call. A baseline is listed when on such an input it returns something else than the reference beyond the harness's own tolerance, or reads or writes memory it must not, while the Helion kernels pass that input.",
+ "classes": {
+  "mask_structure_precomputed_from_table_values": "the BlockMask is built once before timing from mask tables that the Helion kernel takes per call, so the timed call is specialised to those values",
+  "constant_baked_from_captured_offsets": "a size read from the case's offsets when the baseline is built is baked into its closure",
+  "one_pass_variance": "variance as E[x^2] - mean^2 where the reference centres: it cancels when the mean is large against the spread",
+  "empty_segment_nan": "the mean of an empty segment is NaN where the reference returns 0"
+ },
+ "excluded": [
+  {
+   "harness": "attngym",
+   "variant": "document",
+   "baseline": "flex-triton",
+   "class": "mask_structure_precomputed_from_table_values",
+   "reason": "the BlockMask is built once from document_id before timing: with another document layout the timed call is wrong in 16.5M of 33.6M elements (max abs 4.1) and right again with a rebuilt mask; flex-triton-general builds it in the timed call"
+  },
+  {
+   "harness": "attngym",
+   "variant": "document",
+   "baseline": "flex-triton-ma",
+   "class": "mask_structure_precomputed_from_table_values",
+   "reason": "the same wrapper and prebuilt BlockMask as flex-triton (only torch.compile's mode differs): with another document layout the timed call is wrong in 16.5M of 33.6M elements (max abs 4.1); flex-triton-ma-general, which builds the mask in the timed call, is right"
+  },
+  {
+   "harness": "attngym",
+   "variant": "shared-prefix",
+   "baseline": "flex-triton",
+   "class": "mask_structure_precomputed_from_table_values",
+   "reason": "the BlockMask is built once from the document tables before timing: with another prefix_document_id the timed call returns the bit-identical output, wrong in 9.7M elements (max abs 3.87), and is right again with a rebuilt mask; flex-triton-general builds it in the timed call"
+  },
+  {
+   "harness": "attngym",
+   "variant": "shared-prefix",
+   "baseline": "flex-triton-ma",
+   "class": "mask_structure_precomputed_from_table_values",
+   "reason": "the same wrapper and prebuilt BlockMask as flex-triton (only torch.compile's mode differs): with another prefix_document_id the timed call is wrong in 9.7M of 33.6M elements (max abs 3.87); flex-triton-ma-general, which builds the mask in the timed call, is right"
+  },
+  {
+   "harness": "attngym",
+   "variant": "flamingo",
+   "baseline": "flex-triton",
+   "class": "mask_structure_precomputed_from_table_values",
+   "reason": "the BlockMask is built once from the interval tables before timing: with shifted intervals the timed call returns the bit-identical output, wrong in 20.2M elements (max abs 1.0), and is right again with a rebuilt mask; flex-triton-general builds it in the timed call"
+  },
+  {
+   "harness": "attngym",
+   "variant": "flamingo",
+   "baseline": "flex-triton-ma",
+   "class": "mask_structure_precomputed_from_table_values",
+   "reason": "the same wrapper and prebuilt BlockMask as flex-triton (only torch.compile's mode differs): with shifted intervals the timed call is wrong in 20.2M of 67.1M elements (max abs 1.0); flex-triton-ma-general, which builds the mask in the timed call, is right"
+  },
+  {
+   "harness": "attngym",
+   "variant": "global-sw",
+   "baseline": "flex-triton",
+   "class": "mask_structure_precomputed_from_table_values",
+   "reason": "the BlockMask is built once from is_global before timing: with the table rolled by 500 positions the timed call is wrong in 6.8M elements (max abs 0.476) and right again with a rebuilt mask; flex-triton-general builds it in the timed call"
+  },
+  {
+   "harness": "attngym",
+   "variant": "global-sw",
+   "baseline": "flex-triton-ma",
+   "class": "mask_structure_precomputed_from_table_values",
+   "reason": "the same wrapper and prebuilt BlockMask as flex-triton (only torch.compile's mode differs): with is_global rolled by 500 positions the timed call is wrong in 6.8M of 67.1M elements (max abs 0.476); flex-triton-ma-general, which builds the mask in the timed call, is right"
+  },
+  {
+   "harness": "example_catalogue",
+   "module": "jagged_dense_bmm",
+   "baseline": "baselines:aten.padded_bmm",
+   "class": "constant_baked_from_captured_offsets",
+   "reason": "the padded buffer's width is the longest segment of the case's offsets, read when the baseline is built: one element moved into the longest segment makes the timed call write out of range (CUDA device-side assert)"
+  },
+  {
+   "harness": "example_catalogue",
+   "module": "jagged_dense_bmm",
+   "baseline": "baselines:compile.padded_bmm",
+   "class": "constant_baked_from_captured_offsets",
+   "reason": "torch.compile of aten.padded_bmm's closure: the same baked width and the same CUDA device-side assert"
+  },
+  {
+   "harness": "example_catalogue",
+   "module": "jagged_layer_norm",
+   "baseline": "baselines:aten.vectorized",
+   "class": "one_pass_variance",
+   "reason": "variance as E[x^2] - mean^2 from two segment_reduce passes: x = 100 + 0.1 * randn puts 5% of the elements outside the harness's gate (max abs 0.57)"
+  },
+  {
+   "harness": "example_catalogue",
+   "module": "jagged_layer_norm",
+   "baseline": "baselines:compile.vectorized",
+   "class": "one_pass_variance",
+   "reason": "torch.compile of aten.vectorized: the same formula puts 6% to 7% of the elements outside the harness's gate (max abs 0.61)"
+  },
+  {
+   "harness": "example_catalogue",
+   "module": "jagged_mean",
+   "baseline": "baselines:aten.vectorized",
+   "class": "empty_segment_nan",
+   "reason": "torch.segment_reduce(x, 'mean') of an empty segment is NaN where the reference returns 0: an empty row, which the catalogue never generates, gives NaN in its output row"
+  },
+  {
+   "harness": "example_catalogue",
+   "module": "jagged_mean",
+   "baseline": "baselines:compile.vectorized",
+   "class": "empty_segment_nan",
+   "reason": "torch.compile of aten.vectorized: the same NaN for an empty row"
+  }
+ ]
+}

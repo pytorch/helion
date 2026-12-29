@@ -4,10 +4,13 @@ Inductor emits one looped reduction,
 ``triton_red_fused_convert_element_type_full_gather_log_ne_neg_prepare_softmax_online_squeeze_sub_unsqueeze_where_0``:
 the per-row cross-entropy loss (no reduction, ``ignore_index=-100``) of bf16
 logits ``[N, V]`` against int64 targets ``[N]``. One loop over V blocks folds
-each block into a per-row fp32 (max, sum) state the way Inductor's
+each block into a per-row (max, sum) state the way Inductor's
 ``online_softmax_reduce_scalar_combine`` does: reduce the block to its own max
 and its sum of ``exp(x - block_max)``, then combine with the running state,
 rescaling whichever side has the smaller max by ``exp(-|max_a - max_b|)``.
+Inductor's state is fp32; the port's running sum and the factor that rescales
+it are fp64, and the sum is rounded to fp32 after the loop (PORTING.md, "Long
+split sums").
 After the loop the kernel gathers the target logit at
 ``where(target != -100, target, 0)``, computes
 ``-((x[target] - max) - log(sum))``, zeroes the ignored rows and stores the
@@ -30,7 +33,10 @@ def cross_entropy_loss(logits: torch.Tensor, target: torch.Tensor) -> torch.Tens
     out = torch.empty([n], dtype=logits.dtype, device=logits.device)
     for tile_n in hl.tile(n):
         row_max = hl.full([tile_n], float("-inf"), dtype=torch.float32)
-        row_sum = hl.zeros([tile_n], dtype=torch.float32)
+        # The running sum and the factor that rescales it are fp64
+        # (PORTING.md, "Long split sums"): neither rounds in fp32, however
+        # many blocks the row is folded in.
+        row_sum = hl.zeros([tile_n], dtype=torch.float64)
         for tile_v in hl.tile(v):
             x = logits[tile_n, tile_v].to(torch.float32)
             # online_softmax_reduce: the block's max and sum of exp(x - max);
@@ -42,7 +48,7 @@ def cross_entropy_loss(logits: torch.Tensor, target: torch.Tensor) -> torch.Tens
             block_sum = torch.sum(torch.exp(delta), dim=-1)
             # online_softmax_combine_with_sum
             new_max = torch.maximum(row_max, block_max)
-            scale = torch.exp(-torch.abs(row_max - block_max))
+            scale = torch.exp(-torch.abs(row_max.to(torch.float64) - block_max))
             row_scale = torch.where(row_max == new_max, 1.0, scale)
             block_scale = torch.where(block_max == new_max, 1.0, scale)
             new_sum = row_sum * row_scale + block_sum * block_scale
@@ -55,7 +61,7 @@ def cross_entropy_loss(logits: torch.Tensor, target: torch.Tensor) -> torch.Tens
         # the one target logit of each row.
         picked = logits[tile_n.index[:, None], safe_label[:, None]].squeeze(1)
         picked = picked.to(torch.float32)
-        loss = -((picked - row_max) - torch.log(row_sum))
+        loss = -((picked - row_max) - torch.log(row_sum.to(torch.float32)))
         out[tile_n] = torch.where(valid, loss, 0.0).to(out.dtype)
     return out
 

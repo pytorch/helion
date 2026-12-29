@@ -1,0 +1,184 @@
+{
+ "schema": 1,
+ "description": "Baselines of the better-benchmark suite that are incorrect in the general case. Each one is still timed and shown, is marked with its reason, and does not set the bar that decides a point's standing (README.md, Excluded baselines).",
+ "standard": "The general case of a point is any input values with the shapes, dtypes, strides and shape parameters of the benchmarked point for which eager Repro.forward is defined. A baseline is listed when, on such an input of ordinary or large finite values or of index values the operator accepts, it returns something else than eager beyond the suite's own gate (common.AnchoredGate), omits an output, or reads or writes memory it must not, while the Helion port passes that input. A deviation that exists only where an fp32 or bf16 intermediate overflows, or only for NaN or infinite inputs, lists nothing; neither do shape specialisation, fused kernels or skipped intermediates.",
+ "better_benchmark_commit": "7dbded25ee47dd1b2446b67383424a7a3b7e93e0",
+ "classes": {
+  "value_specialisation": "the baseline does not read an input whose generated values it assumes",
+  "index_range": "index values the operator accepts (negative indices) are used unwrapped, so the baseline reads or writes out of bounds",
+  "reassociation_precision": "a reassociated formula loses the result in fp32 at large magnitudes",
+  "fitted_constant": "a constant fitted to the generated values is part of the result",
+  "fitted_correction": "a correction term whose constants are fitted to the generated values",
+  "one_pass_variance": "variance as E[x^2] - mean^2 in fp32 where the graph accumulates squared deviations: it cancels when the mean is large against the spread"
+ },
+ "excluded": [
+  {
+   "harness": "better_benchmark",
+   "repro": "sum_cf864ca94168",
+   "shape": "b721890d",
+   "baseline": "oracle",
+   "class": "value_specialisation",
+   "reason": "registered with CONST_OFFSET_3=True: never loads the pool offsets (input 1) and places every gradient at offset 3, the constant the harness generates; with offsets 0, 1 or 2 it returns the offset-3 result (51.4M of 205.5M elements wrong)"
+  },
+  {
+   "harness": "better_benchmark",
+   "repro": "amax_sum_821fb95bd167",
+   "shape": "b57df06f",
+   "baseline": "oracle",
+   "class": "index_range",
+   "reason": "the relative-position index is used unwrapped as an offset into the 169-row bias table: a negative index, which aten.index accepts, reads in front of the table (NaN in all 19.7M live elements)"
+  },
+  {
+   "harness": "better_benchmark",
+   "repro": "amax_sum_ac4bab3e35d2",
+   "shape": "b78c8bdf",
+   "baseline": "oracle",
+   "class": "index_range",
+   "reason": "the relative-position index is used unwrapped as an offset into the 169-row bias table: a negative index, which aten.index accepts, reads in front of the table (NaN in all 19.7M live elements)"
+  },
+  {
+   "harness": "better_benchmark",
+   "repro": "amax_sum_sum_a184947064f0",
+   "shape": "038e722e",
+   "baseline": "oracle",
+   "class": "index_range",
+   "reason": "expert ids and the permutation are used unwrapped as offsets: negative values, which aten.index and aten.index_put accept, read before the expert table and write before the inverse buffer (off by up to 2.9e38, CUDA illegal memory access)"
+  },
+  {
+   "harness": "better_benchmark",
+   "repro": "amax_sum_sum_4bf8a79efec4",
+   "shape": "68a9ca47",
+   "baseline": "oracle",
+   "class": "reassociation_precision",
+   "reason": "the row loss is computed as (row_max + log(denom)) - target: in fp32 the log term is rounded away for logits of large common magnitude (28 times the gate at 65536, 1620 times at 1e7)"
+  },
+  {
+   "harness": "better_benchmark",
+   "repro": "amax_sum_sum_fb4ae0eb915f",
+   "shape": "c1ee6cd0",
+   "baseline": "oracle",
+   "class": "reassociation_precision",
+   "reason": "the row loss is computed as row_max + log(denom) - target: in fp32 the log term is rounded away for logits of large common magnitude (the loss is off by its whole value at 2**30)"
+  },
+  {
+   "harness": "better_benchmark",
+   "repro": "sum_sum_sum_127fc8edd5da",
+   "shape": "953b9872",
+   "baseline": "oracle",
+   "class": "fitted_constant",
+   "reason": "a constant fitted to the generated values is added to every row sum: with x = 0 the output is 0.137 where eager returns 0"
+  },
+  {
+   "harness": "better_benchmark",
+   "repro": "var_mean_49afc8635b79",
+   "shape": "f401aecd",
+   "baseline": "oracle",
+   "class": "fitted_correction",
+   "reason": "a rounding correction scaled by a fitted 0.25 is added where |output| < 0.75: 4.8 to 7.0 times outside the gate where the sums all round the same way (values up to 258)"
+  },
+  {
+   "harness": "better_benchmark",
+   "repro": "var_mean_42fad1ece813",
+   "shape": "652894ae",
+   "baseline": "oracle",
+   "class": "one_pass_variance",
+   "reason": "variance as E[x^2] - mean^2 in fp32: a per-channel offset puts 352 of 384 outputs outside the gate (2.2e5 times)"
+  },
+  {
+   "harness": "better_benchmark",
+   "repro": "var_mean_mean_5a1b8c788e4b",
+   "shape": "765e4345",
+   "baseline": "oracle",
+   "class": "one_pass_variance",
+   "reason": "variance as E[x^2] - mean^2 in fp32: values of 256 or 258 put all 120 outputs outside the gate (460 times)"
+  },
+  {
+   "harness": "better_benchmark",
+   "repro": "var_mean_mean_e790938418f4",
+   "shape": "46238279",
+   "baseline": "oracle",
+   "class": "one_pass_variance",
+   "reason": "variance as E[x^2] - mean^2 in fp32: values of 256 or 258 put 142 of 144 outputs outside the gate (789 times)"
+  },
+  {
+   "harness": "better_benchmark",
+   "repro": "var_mean_var_mean_5cc92f5d49c1",
+   "shape": "ec58f56f",
+   "baseline": "oracle",
+   "class": "one_pass_variance",
+   "reason": "variance as E[x^2] - mean^2 in fp32 (the point is registered without USE_WELFORD): x = 256 + randn puts all 256 outputs outside the gate (601 times)"
+  },
+  {
+   "harness": "better_benchmark",
+   "repro": "var_mean_var_mean_mean_0efb69a14422",
+   "shape": "e1dd88f2",
+   "baseline": "oracle",
+   "class": "one_pass_variance",
+   "reason": "variance as E[x^2] - mean^2 in fp32: x = 256 + randn puts all 1408 outputs outside the gate (513 times)"
+  },
+  {
+   "harness": "better_benchmark",
+   "repro": "var_mean_02476d05a5a4",
+   "shape": "b9dd6ddf",
+   "baseline": "oracle",
+   "class": "one_pass_variance",
+   "reason": "variance as E[x^2] - mean^2 in fp32: a channel of 256 with one outlier is off by up to 395 (1.7e5 times the gate)"
+  },
+  {
+   "harness": "better_benchmark",
+   "repro": "var_mean_129ad79a9b02",
+   "shape": "b9dd6ddf",
+   "baseline": "oracle",
+   "class": "one_pass_variance",
+   "reason": "variance as E[x^2] - mean^2 in fp32: a bulk of 1024 with sparse 1032 is off by up to 2.5e3 (2.9e6 times the gate; confirmed at large values only)"
+  },
+  {
+   "harness": "better_benchmark",
+   "repro": "var_mean_1af9add64387",
+   "shape": "63bebcf6",
+   "baseline": "oracle",
+   "class": "one_pass_variance",
+   "reason": "variance as mean_square - mean^2 in fp32 without a clamp: rows of 1024 with sparse 1032 put 10.5M of 12.6M outputs outside the gate (confirmed at large values only)"
+  },
+  {
+   "harness": "better_benchmark",
+   "repro": "var_mean_2e254a2827d8",
+   "shape": "46238279",
+   "baseline": "oracle",
+   "class": "one_pass_variance",
+   "reason": "variance as E[x^2] - mean^2 in fp32: x + 256 puts all 144 outputs outside the gate (645 times)"
+  },
+  {
+   "harness": "better_benchmark",
+   "repro": "var_mean_302622e401f9",
+   "shape": "9b65830c",
+   "baseline": "oracle",
+   "class": "one_pass_variance",
+   "reason": "variance as E[x^2] - mean^2 in fp32: x + 256 puts all 192 outputs outside the gate (714 times)"
+  },
+  {
+   "harness": "better_benchmark",
+   "repro": "var_mean_841c9dfd6146",
+   "shape": "e3b6f6ad",
+   "baseline": "oracle",
+   "class": "one_pass_variance",
+   "reason": "variance as E[x^2] - mean^2 in fp32 (registered without USE_D9_HEURISTIC): near-constant channels put all 192 outputs outside the gate (3.4e3 times)"
+  },
+  {
+   "harness": "better_benchmark",
+   "repro": "var_mean_88858c55c3b4",
+   "shape": "42a503b0",
+   "baseline": "oracle",
+   "class": "one_pass_variance",
+   "reason": "variance as E[x^2] - mean^2 in fp32: a mean offset of 100 puts all 256 outputs outside the gate (113 times)"
+  },
+  {
+   "harness": "better_benchmark",
+   "repro": "var_mean_ceb5c315290a",
+   "shape": "8026229d",
+   "baseline": "oracle",
+   "class": "one_pass_variance",
+   "reason": "variance as E[x^2] - mean^2 in fp32: a mean offset of 100 puts all 96 outputs outside the gate (142 times)"
+  }
+ ]
+}

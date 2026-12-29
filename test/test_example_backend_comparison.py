@@ -13,6 +13,9 @@ from unittest.mock import patch
 import weakref
 
 from benchmarks.cute import compare_example_backends as compare
+from benchmarks.cute import compare_linattn_backends as linattn
+from benchmarks.cute import compare_matmul_backends as matmul
+from benchmarks.cute import example_abab_verify as abab
 from benchmarks.cute import example_baselines as baselines
 from benchmarks.cute import example_case_bench as case_bench
 from benchmarks.cute import example_cases as cases
@@ -23,7 +26,9 @@ import torch
 import torch._dynamo.exc
 
 import helion
+from helion._testing import EXAMPLES_PACKAGE
 from helion._testing import import_example
+from helion.autotuner.metrics import AutotuneMetrics
 
 pytestmark = pytest.mark.cpu_only
 
@@ -469,6 +474,40 @@ def test_worker_keeps_the_eager_timing_of_a_host_syncing_baseline(
     assert result["graph_capturable"] is False
 
 
+@torch.no_grad()
+def test_worker_fails_a_job_whose_batched_graph_failed(monkeypatch, tmp_path):
+    case = cases.Case(
+        "test",
+        "00_forward",
+        (torch.ones(2, 3),),
+        {"helion": lambda value: value.clone()},
+        {"aten": lambda value: value.clone()},
+        auto_compile=False,
+    )
+
+    # ``measure_batched`` times the graph of GRAPH_CALLS calls before it
+    # captures and checks the grown one: a record whose grown graph failed
+    # still has the first time, on which the report would compare the row.
+    def grown_failed(fn, repetitions, calls, expected, case, *, output_dtype):
+        return {"graph_calls_ms": 1.0, "graph_calls_error": "AssertionError: wrong"}
+
+    for provider, impl in (("cute", "helion"), ("baselines", "aten")):
+        result = cpu_worker(
+            monkeypatch,
+            tmp_path,
+            case,
+            provider,
+            impl,
+            measure=captured,
+            batched=grown_failed,
+            cold=cold,
+        )
+        assert result["status"] == "error"
+        assert "A batched CUDA graph failed: AssertionError: wrong" in result["error"]
+        assert result["graph_correctness"] == "pass"
+        assert result["graph_calls_ms"] == 1.0
+
+
 @pytest.mark.parametrize(
     ("error", "status"),
     [
@@ -590,7 +629,10 @@ def test_worker_environment_removes_inherited_budget_and_config(monkeypatch, tmp
     monkeypatch.setenv("HELION_AUTOTUNE_CONFIG_OVERRIDES", '{"block_sizes": [1]}')
     monkeypatch.setenv("HELION_AUTOTUNE_EFFORT", "none")
     monkeypatch.delenv("HELION_BENCHMARK_GRAPH_WARMUP", raising=False)
+    monkeypatch.setenv("CUDA_DEVICE_ORDER", "FASTEST_FIRST")
     env = compare.worker_environment("2", "cute", tmp_path, 1234)
+    # "2" is nvidia-smi's index: CUDA has to number the devices as it does.
+    assert env["CUDA_DEVICE_ORDER"] == "PCI_BUS_ID"
     assert env["HELION_AUTOTUNE_EFFORT"] == "full"
     assert env["HELION_FORCE_AUTOTUNE"] == "1"
     assert env["HELION_AUTOTUNE_RANDOM_SEED"] == "1234"
@@ -854,6 +896,319 @@ def test_pins_that_reach_one_kernel_all_apply():
     # kernel would search among them instead of running the pin as given.
     repeated = 'add={"block_sizes": [16]}'
     assert pinned(repeated, repeated) == ([small], ["add"])
+
+
+def search_record(kernel, config):
+    """One search as the sweep worker's ``autotunes`` records it."""
+    return AutotuneMetrics(kernel_name=kernel, selected_config=config).to_dict()
+
+
+def test_pin_from_applies_the_winners_a_sweep_record_names(tmp_path):
+    import_example("add")
+    import_example("rms_norm")
+    # The names the tool finds its kernels under, with stand-ins for the
+    # kernels: a pin replaces a kernel's configs for the life of the process.
+    kernels = {
+        name: SimpleNamespace(configs=None) for name in baselines.live_example_kernels()
+    }
+    add, fwd, bwd = (
+        kernels[f"examples.{name}"]
+        for name in ("add.add", "rms_norm.rms_norm_fwd", "rms_norm.rms_norm_bwd")
+    )
+    record = tmp_path / "00007.json"
+
+    def pin_from(contents, pin=()):
+        compare.write_json(record, contents)
+        args = SimpleNamespace(pin_from=record, pin=list(pin))
+        case_bench.pin_configs(args, kernels)
+
+    small, medium, large = ({"block_sizes": [size]} for size in (16, 32, 64))
+    # A sweep job's record names each search's winner as a dict under the
+    # bare function name. This backward job searched the forward kernel once
+    # and the backward kernel for two specializations, one of them twice;
+    # a search that selected nothing pins nothing.
+    pin_from(
+        {
+            "bound_kernels": [],
+            "autotunes": [
+                search_record("rms_norm_fwd", small),
+                search_record("rms_norm_bwd", medium),
+                search_record("rms_norm_bwd", large),
+                search_record("rms_norm_bwd", medium),
+                search_record("rms_norm_bwd", None),
+            ],
+        }
+    )
+    assert fwd.configs == [helion.Config(**small)]
+    assert bwd.configs == [helion.Config(**medium), helion.Config(**large)]
+    assert add.configs is None
+
+    # A record that lists the kernels it bound pins what they ran, as the
+    # JSON text ``active_kernel_configs`` writes; its searches are not added.
+    # Two kernels built from one function share that function's pins.
+    pin_from(
+        {
+            "bound_kernels": [
+                {
+                    "kernel": f"examples.add.add{suffix}",
+                    "backend": "cute",
+                    "configs": [helion.Config(**config).to_json(), None],
+                }
+                for suffix, config in (("", large), ("@2", medium))
+            ],
+            "autotunes": [search_record("add", small)],
+        },
+        # Some saved records name a kernel by its function's module
+        # (``helion._testing.examples.<module>.<fn>``); ``--pin`` takes that.
+        pin=[f"{EXAMPLES_PACKAGE}.rms_norm.rms_norm_fwd={json.dumps(medium)}"],
+    )
+    assert add.configs == [helion.Config(**large), helion.Config(**medium)]
+    assert fwd.configs == [helion.Config(**medium)]
+
+    with pytest.raises(SystemExit, match="pinned no kernel"):
+        pin_from({"bound_kernels": [], "autotunes": []})
+
+
+def test_a_kernel_takes_the_pins_of_every_name_it_goes_by(tmp_path, capsys):
+    import_example("add")
+    import_example("linear.example_kda")
+    add_name = "examples.add.add"
+    step_name = f"{baselines.LINEAR_ENGINE_IDENTITY}.recurrent_step_fused"
+    kernels = {
+        name: SimpleNamespace(configs=None) for name in baselines.live_example_kernels()
+    }
+    small, large = ({"block_sizes": [size]} for size in (16, 64))
+    # A record that names its kernels by their functions' modules: an example
+    # is loaded as ``helion._testing.examples.<module>``, and the kernels the
+    # examples/linear scripts call are the engine's.
+    record = tmp_path / "00003.json"
+    compare.write_json(
+        record,
+        {
+            "bound_kernels": [
+                {"kernel": name, "backend": "cute", "configs": [json.dumps(small)]}
+                for name in (
+                    f"{EXAMPLES_PACKAGE}.add.add",
+                    f"{baselines.LINEAR_ENGINE_MODULE}.recurrent_step_fused",
+                )
+            ]
+        },
+    )
+    # ``--pin`` adds a config to the record's, whichever name it gives the
+    # kernel, and stderr lists the configs the kernel was left with.
+    spellings = (add_name, f"{EXAMPLES_PACKAGE}.add.add", "add.add", "add", "add@2")
+    for spelling in spellings:
+        for kernel in kernels.values():
+            kernel.configs = None
+        pin = [f"{spelling}={json.dumps(large)}"]
+        case_bench.pin_configs(SimpleNamespace(pin_from=record, pin=pin), kernels)
+        assert kernels[add_name].configs == [
+            helion.Config(**small),
+            helion.Config(**large),
+        ]
+        assert kernels[step_name].configs == [helion.Config(**small)]
+        pinned = capsys.readouterr().err.splitlines()
+        assert [line for line in pinned if line.startswith(f"pinned {add_name}:")] == [
+            f"pinned {add_name}: {json.dumps(config)}" for config in (small, large)
+        ]
+    # The engine's module names the engine alone: no ``add`` is there.
+    with pytest.raises(ValueError, match="matches nothing"):
+        pin = [f"{baselines.LINEAR_ENGINE_MODULE}.add={json.dumps(large)}"]
+        case_bench.pin_configs(SimpleNamespace(pin_from=None, pin=pin), kernels)
+
+
+@torch.no_grad()
+def test_case_bench_pins_a_sweep_records_winner_and_scans_for_no_baseline(
+    monkeypatch, tmp_path
+):
+    def add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        out = torch.empty_like(x)
+        for tile in helion.language.tile(out.size()):
+            out[tile] = x[tile] + y[tile]
+        return out
+
+    kernel = helion.kernel(add)
+    kernels = {"examples.add.add": kernel}
+    monkeypatch.setattr(helion.Kernel, "__call__", lambda self, x, y: x + y)
+    case = cases.Case(
+        "add",
+        "00_forward",
+        (torch.ones(2, 3), torch.ones(2, 3)),
+        {"helion": lambda x, y: kernel(x, y)},
+        {"aten": torch.add},
+    )
+    # A sweep job's record, as taken while it listed no bound kernel.
+    winner = {"block_sizes": [128]}
+    sweep = tmp_path / "00002.json"
+    compare.write_json(
+        sweep, {"bound_kernels": [], "autotunes": [search_record("add", winner)]}
+    )
+    result = cpu_case_bench(
+        monkeypatch, tmp_path, case, kernels, "--pin-from", str(sweep)
+    )
+    assert result["mode"] == "pinned" and result["eager_correctness"] == "pass"
+    assert kernel.configs == [helion.Config(**winner)]
+
+    # A baseline's reading looks for no Helion kernel; the tool takes its
+    # command line as an argument.
+    scans = []
+    monkeypatch.setattr(
+        case_bench, "example_kernels", lambda module: scans.append(module) or kernels
+    )
+    output = tmp_path / "baseline.json"
+    command = "--module add --shape 0 --no-graph --provider baselines --impl aten"
+    case_bench.main([*command.split(), "--json", str(output)])
+    assert json.loads(output.read_text())["eager_correctness"] == "pass"
+    assert not scans
+    case_bench.main(["--module", "add", "--shape", "0", "--no-graph"])
+    assert scans == ["add"]
+
+
+def abab_argv(tmp_path, *argv):
+    # An empty --gpu: a reading this file fails to replace finds no device.
+    return [
+        *("--gpu", "", "--module", "add", "--shape", "0"),
+        *("--a", "cute:helion", "--b", "baselines:aten", "--rounds", "2"),
+        *("--output", str(tmp_path / "abab.jsonl"), *argv),
+    ]
+
+
+def test_abab_fails_without_a_reading_of_both_sides(monkeypatch, tmp_path, capsys):
+    traceback = "Traceback (most recent call last):\nRuntimeError: no kernels\n"
+    crashed = {"returncode": 1, "stderr_tail": traceback}
+    uncaptured = {"returncode": 0, "graph_calls_error": "RuntimeError: sync"}
+    outcome = {}
+
+    def timed(ms):
+        return {"returncode": 0, "graph_long_ms": ms, "graph_state_warmup": "steady"}
+
+    def run_side(args, side, spec, pin_from):
+        return {"side": side, "spec": spec, **outcome[side]}
+
+    monkeypatch.setattr(abab, "run_side", run_side)
+
+    def summary():
+        return json.loads((tmp_path / "abab.jsonl").read_text().splitlines()[-1])
+
+    outcome.update(a=crashed, b=uncaptured)
+    with pytest.raises(SystemExit) as failed:
+        abab.main(abab_argv(tmp_path))
+    assert failed.value.code == (
+        "FAILED: no ratio: a cute:helion has no reading (exit status 1: "
+        "RuntimeError: no kernels); b baselines:aten has no reading "
+        "(graph_calls_error: RuntimeError: sync)"
+    )
+    assert summary() == {
+        "summary": True,
+        "error": failed.value.code.removeprefix("FAILED: "),
+        "readings_a": [],
+        "readings_b": [],
+    }
+    assert "FAILED reading of a cute:helion" in capsys.readouterr().err
+
+    # One side's readings are not a ratio either.
+    outcome.update(a=timed(1.0), b=crashed)
+    with pytest.raises(SystemExit, match="b baselines:aten has no reading"):
+        abab.main(abab_argv(tmp_path))
+    assert summary()["readings_a"] == [1.0, 1.0]
+    assert "ratio" not in summary()
+
+    outcome.update(a=timed(1.0), b=timed(2.0))
+    abab.main(abab_argv(tmp_path))
+    assert summary()["ratio"] == 2.0
+    assert "error" not in summary()
+
+
+def test_abab_compares_the_grown_graphs_alone(monkeypatch, tmp_path, capsys):
+    # ``measure_batched`` times the --graph-calls graph before it captures and
+    # checks the grown one. A record whose grown graph failed still has the
+    # first time, which is no reading: not the quantity the other side's
+    # median is of, and of a call whose longer graph may have been wrong.
+    # Whatever a record timed, its ``graph_calls_error`` leaves it out, and
+    # so does the ``graph_error`` of a single-call graph that failed its
+    # output check, after which the tool still times the batched graphs.
+    long = {"graph_calls_ms": 1.25, "graph_long_ms": 1.0, "graph_long_calls": 256}
+    error = {"graph_calls_error": "AssertionError: not close"}
+    short = {"graph_calls_ms": 0.5, **error}
+    single = {**long, "graph_error": "AssertionError: single call not close"}
+    slower = {**long, "graph_long_ms": 2.0}
+    records = {"a": [long, short, {**long, **error}, single], "b": [slower] * 4}
+
+    def run_side(args, side, spec, pin_from):
+        state = {"returncode": 0, "graph_state_warmup": "steady"}
+        return {"side": side, "spec": spec, **state, **records[side].pop(0)}
+
+    monkeypatch.setattr(abab, "run_side", run_side)
+    abab.main(abab_argv(tmp_path, "--rounds", "4"))
+    summary = json.loads((tmp_path / "abab.jsonl").read_text().splitlines()[-1])
+    assert summary["field"] == "graph_long_ms"
+    assert (summary["readings_a"], summary["readings_b"]) == ([1.0], [2.0] * 4)
+    assert summary["ratio"] == 2.0 and not summary["balanced"]
+    reported = capsys.readouterr().err
+    failed = "FAILED reading of a cute:helion: "
+    assert reported.count(f"{failed}graph_calls_error: AssertionError: not close") == 2
+    assert f"{failed}graph_error: AssertionError: single call not close" in reported
+    assert "unbalanced readings (1 vs 4)" in reported
+
+    records.update(a=[short, short], b=[long, long])
+    with pytest.raises(SystemExit) as no_ratio:
+        abab.main(abab_argv(tmp_path))
+    assert no_ratio.value.code == (
+        "FAILED: no ratio: a cute:helion has no reading "
+        "(graph_calls_error: AssertionError: not close)"
+    )
+
+
+def test_abab_readings_are_case_bench_runs_of_the_named_records(
+    monkeypatch, tmp_path, capsys
+):
+    record = tmp_path / "raw" / "00002.json"
+    record.parent.mkdir()
+    record.write_text("{}")
+    # The readings run from the repository root: a relative record is
+    # resolved here, and a missing one fails before any reading starts.
+    monkeypatch.chdir(tmp_path)
+    args = abab.parse_args(abab_argv(tmp_path, "--a-pin-from", "raw/00002.json"))
+    assert args.a_pin_from == record.resolve()
+    assert args.b_pin_from is None
+    with pytest.raises(SystemExit):
+        abab.parse_args(abab_argv(tmp_path, "--b-pin-from", "raw/missing.json"))
+    assert "--b-pin-from: no file" in capsys.readouterr().err
+    # ``--a-pin`` is not this tool's flag, nor a short form of --a-pin-from.
+    with pytest.raises(SystemExit):
+        abab.parse_args(abab_argv(tmp_path, "--a-pin", "raw/00002.json"))
+    assert "unrecognized arguments: --a-pin" in capsys.readouterr().err
+    # Nor does the tool a reading runs take ``--pin-f`` for its --pin-from.
+    with pytest.raises(SystemExit):
+        case_bench.parse_args(["--module", "add", "--shape", "0", "--pin-f", "x.json"])
+    assert "unrecognized arguments: --pin-f" in capsys.readouterr().err
+    # A reading is the time of a batched graph, which the tool a reading runs
+    # times from two calls on: fewer would fail every reading of the run.
+    with pytest.raises(SystemExit):
+        abab.parse_args(abab_argv(tmp_path, "--graph-calls", "1"))
+    assert "--graph-calls must be at least 2" in capsys.readouterr().err
+
+    monkeypatch.setenv("HELION_FORCE_AUTOTUNE", "1")
+
+    def run(command, *, env, cwd, capture_output, text):
+        assert command[:2] == [sys.executable, str(abab.BENCH)]
+        child = case_bench.parse_args(command[2:])
+        assert (child.module, child.shape, child.case) == ("add", 0, "00_forward")
+        assert (child.provider, child.impl) == ("cute", "helion")
+        assert (child.pin_from, child.graph_calls) == (record.resolve(), 16)
+        assert env["CUDA_VISIBLE_DEVICES"] == ""
+        assert "HELION_FORCE_AUTOTUNE" not in env
+        child.json.write_text(
+            json.dumps({"graph_calls_error": "RuntimeError: sync", "event_ms": 1.0})
+        )
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr(abab.subprocess, "run", run)
+    reading = abab.run_side(args, "a", args.a, args.a_pin_from)
+    assert reading["pin_from"] == str(record.resolve())
+    assert reading["graph_long_ms"] is None
+    assert abab.failure(reading) == "graph_calls_error: RuntimeError: sync"
+    assert abab.failure({"returncode": 0}) == "its result has no graph_long_ms"
 
 
 def test_pins_match_a_kernel_recorded_with_a_duplicate_suffix(tmp_path):
@@ -1179,15 +1534,36 @@ def test_run_restricts_jobs_to_requested_cases(monkeypatch, tmp_path):
             ]
         else:
             launched.append((option["--case"], option["--provider"]))
+        # The worker gets the GPU that was checked, by UUID: CUDA's index
+        # need not be nvidia-smi's "0".
+        assert kwargs["env"]["CUDA_VISIBLE_DEVICES"] == "GPU-0"
+        if option["--provider"] == "triton":
+            # Killed while it wrote its result: a round that failed, not the
+            # end of the run.
+            Path(option["--output"]).write_text(json.dumps(result)[:9])
+            return SimpleNamespace(
+                returncode=-9, pid=-1, wait=lambda: reaped.append("reaped")
+            )
         Path(option["--output"]).write_text(json.dumps(result))
         assert kwargs["start_new_session"]
-        return SimpleNamespace(returncode=0, pid=-1, wait=lambda: 0)
+        return SimpleNamespace(
+            returncode=0, pid=-1, wait=lambda: reaped.append("reaped")
+        )
 
     reaped = []
+    checked = []
+
+    def fake_check(gpu, **kwargs):
+        checked.append(gpu)
+        return "GPU-0"
+
     monkeypatch.setattr(compare.subprocess, "run", fake_run)
     monkeypatch.setattr(compare.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(
+        compare, "_wait_unreaped", lambda process: reaped.append("exited")
+    )
     monkeypatch.setattr(compare.os, "killpg", lambda pid, sig: reaped.append(pid))
-    monkeypatch.setattr(compare, "check_gpu_idle", lambda gpu, **kwargs: "GPU-0")
+    monkeypatch.setattr(compare, "check_gpu_idle", fake_check)
     monkeypatch.setattr(compare, "provenance", lambda gpu: {})
     monkeypatch.setattr(
         compare_attention_backends, "_git_source_snapshot", lambda *args: None
@@ -1217,8 +1593,16 @@ def test_run_restricts_jobs_to_requested_cases(monkeypatch, tmp_path):
         ("01_backward", "cute"),
         ("01_backward", "triton"),
     ]
-    # Every worker's session (inventory included) is reaped.
-    assert len(reaped) == 4
+    # Every worker's session (inventory included) is ended, and the worker
+    # reaped behind the signal: its process id names the group until then.
+    assert reaped == ["exited", -1, "reaped"] * 4
+    # --gpu names the GPU once; every later check is of the recorded UUID.
+    assert checked == ["0", "GPU-0", "GPU-0", "GPU-0", "GPU-0"]
+    statuses = [job["status"] for job in record["jobs"]]
+    assert statuses.count("process_error") == 1
+    (failed,) = (job for job in record["jobs"] if job["status"] == "process_error")
+    result = json.loads((tmp_path / "run" / failed["path"]).read_text())
+    assert (result["provider"], result["returncode"]) == ("triton", -9)
 
 
 def test_run_filters_jobs_and_marks_a_crashed_baseline_unavailable(
@@ -1261,6 +1645,7 @@ def test_run_filters_jobs_and_marks_a_crashed_baseline_unavailable(
         compare.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=1)
     )
     monkeypatch.setattr(compare.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(compare, "_wait_unreaped", lambda process: None)
     monkeypatch.setattr(compare.os, "killpg", lambda pid, sig: None)
     monkeypatch.setattr(compare, "check_gpu_idle", lambda gpu, **kwargs: "GPU-0")
     monkeypatch.setattr(compare, "provenance", lambda gpu: {})
@@ -1345,3 +1730,473 @@ def test_gpu_idle_check_waits_out_a_departing_process(monkeypatch):
     apps = iter(["GPU-0, 123\n"] * 2)
     with pytest.raises(RuntimeError, match="busy"):
         compare.check_gpu_idle("0", grace_seconds=5.0)
+
+
+def _linattn_job(impl: str, status: str, ms: float | None, **fields: object) -> dict:
+    job = {"variant": "vanilla", "shape": "s0", "impl": impl, "status": status}
+    if ms is not None:
+        job.update(fwd_ms=ms, fb_ms=3 * ms, fwd_error=0.0, bwd_errors={})
+    return {**job, **fields}
+
+
+def _linattn_record(**fields: object) -> dict:
+    return {
+        "variants": ["vanilla"],
+        "shapes": {"s0": [8, 8, 1024, 64, 64]},
+        "impls": ["helion-cute", "helion-triton", "aten-chunked"],
+        "abab": 2,
+        "effort": "full",
+        "status": "complete",
+        "source_commit": "0" * 40,
+        "timer": "timer",
+        "gpu_properties": {"name": "GPU"},
+        **fields,
+    }
+
+
+def test_linattn_summary_keeps_failed_rounds_out_of_the_ranking():
+    """A cell with a failed round is marked, whichever round failed, and
+    neither sets the best baseline nor gets a ratio."""
+    jobs = [
+        _linattn_job("helion-cute", "ok", 1.0),
+        _linattn_job("helion-cute", "ok", 1.0),
+        _linattn_job("helion-triton", "error", None),
+        _linattn_job("helion-triton", "ok", 0.5),
+        # Wrong numbers, with timings: the fastest one must not win.
+        _linattn_job("aten-chunked", "numerics", 0.1, fwd_error="nan"),
+        _linattn_job("aten-chunked", "process_error", None),
+    ]
+    record = _linattn_record()
+    summary = linattn.summarize(record, jobs)
+    (row,) = summary["rows"]
+    statuses = {impl: cell["status"] for impl, cell in row["impls"].items()}
+    assert statuses == {
+        "helion-cute": "ok",
+        "helion-triton": "error",
+        "aten-chunked": "numerics",
+    }
+    assert row["impls"]["aten-chunked"]["fwd_error"] == "nan"
+    assert (row["best_fwd_ms"], row["ratio_fwd_ms"]) == (None, None)
+    assert (summary["geomean_fwd"], summary["geomean_fb"]) == (None, None)
+    text = linattn.markdown(record, summary)
+    assert "| 1.000 | 0.500! | 0.100! | n/a | n/a |" in text
+    # With the failed baselines gone the remaining one ranks.
+    jobs[2] = _linattn_job("helion-triton", "ok", 0.5)
+    (row,) = linattn.summarize(record, jobs)["rows"]
+    assert (row["best_fwd_ms"], row["ratio_fwd_ms"]) == ("helion-triton", 0.5)
+    # A failing helion-cute gets no ratio either.
+    jobs[0] = _linattn_job("helion-cute", "error", None)
+    (row,) = linattn.summarize(record, jobs)["rows"]
+    assert row["impls"]["helion-cute"]["status"] == "error"
+    assert (row["best_fwd_ms"], row["ratio_fwd_ms"]) == ("helion-triton", None)
+
+
+def test_linattn_report_marks_an_interrupted_run():
+    """A run that stopped early says so, and a cell with fewer rounds than
+    asked for is not `ok`."""
+    record = _linattn_record(status="running")
+    jobs = [
+        _linattn_job("helion-cute", "ok", 1.0),
+        _linattn_job("helion-cute", "ok", 1.0),
+        _linattn_job("helion-triton", "ok", 2.0),
+    ]
+    summary = linattn.summarize(record, jobs)
+    (row,) = summary["rows"]
+    assert row["impls"]["helion-triton"]["status"] == "incomplete"
+    assert row["impls"]["aten-chunked"]["status"] == "missing"
+    assert row["ratio_fwd_ms"] is None
+    text = linattn.markdown(record, summary)
+    assert "**The run did not finish** (status `running`)" in text
+    assert "| 1.000 | 2.000! | missing |" in text
+    assert "did not finish" not in linattn.markdown(_linattn_record(), summary)
+
+
+def test_linattn_errors_are_json_numbers_or_text():
+    assert linattn.json_error(0.25) == 0.25
+    assert linattn.json_error(float("nan")) == "nan"
+    assert linattn.json_error(float("inf")) == "inf"
+    assert linattn.worst_error([0.5, 2.0, 1.0]) == 2.0
+    assert linattn.worst_error([0.5, "nan", 3.0]) == "nan"
+    assert linattn.worst_error([]) is None
+    # The result file takes them (write_json refuses a NaN number).
+    compare.json.dumps({"fwd_error": linattn.json_error(float("nan"))}, allow_nan=False)
+
+
+def test_linattn_gpu_node_cpus(monkeypatch, tmp_path):
+    """The CPUs of the GPU's NUMA node, read from sysfs; None where it names
+    none."""
+    props = SimpleNamespace(pci_domain_id=9, pci_bus_id=6, pci_device_id=0)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: props)
+    device = tmp_path / "bus/pci/devices/0009:06:00.0"
+    device.mkdir(parents=True)
+    for node, cpulist in ((0, "0-3,8,10-11\n"), (1, "\n")):
+        directory = tmp_path / f"devices/system/node/node{node}"
+        directory.mkdir(parents=True)
+        (directory / "cpulist").write_text(cpulist)
+    assert linattn.gpu_node_cpus(0, tmp_path) is None  # no numa_node file
+    (device / "numa_node").write_text("0\n")
+    assert linattn.gpu_node_cpus(0, tmp_path) == {0, 1, 2, 3, 8, 10, 11}
+    (device / "numa_node").write_text("1\n")  # a node without CPUs
+    assert linattn.gpu_node_cpus(0, tmp_path) is None
+    (device / "numa_node").write_text("-1\n")  # the host names no node
+    assert linattn.gpu_node_cpus(0, tmp_path) is None
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux CPU affinity")
+def test_matmul_timing_cpus(monkeypatch):
+    """The matmul comparison restricts its process to the CPUs of the GPU's
+    node that it is allowed to run on, and records what the request came
+    to."""
+    allowed = os.sched_getaffinity(0)
+    first, outside = min(allowed), max(allowed) + 1
+    restricted: list[set[int]] = []
+    monkeypatch.setattr(linattn, "restrict_threads", restricted.append)
+
+    def request(timing_cpus: str, node: set[int] | None) -> list[int] | None:
+        monkeypatch.setattr(linattn, "gpu_node_cpus", lambda device: node)
+        args = SimpleNamespace(timing_cpus=timing_cpus)
+        matmul._restrict_timing_cpus(args)
+        return args.timing_cpu_list
+
+    assert request("gpu-node", {first, outside}) == [first]
+    assert restricted == [{first}]
+    # The host names no node for the GPU, or none of its CPUs is allowed.
+    assert request("gpu-node", None) is None
+    assert request("gpu-node", {outside}) is None
+    assert request("inherit", {first}) is None
+    assert len(restricted) == 1
+    assert os.sched_getaffinity(0) == allowed
+
+
+def test_matmul_do_bench_records_every_event_on_one_stream():
+    """The matmul comparison's timing loop is do_bench's (an estimate of five
+    flushed calls, the warmup, then flush, event, call, event per sample),
+    and it asks for the current stream once: no stream object per record."""
+    log: list[str] = []
+    now = [0.0]
+    stream, cache = object(), object()
+    streams_fetched: list[object] = []
+
+    class FakeEvent:
+        def __init__(self, enable_timing: bool) -> None:
+            assert enable_timing
+            self.at = float("nan")
+
+        def record(self, on: object) -> None:
+            assert on is stream
+            log.append("record")
+            self.at = now[0]
+
+        def elapsed_time(self, end: FakeEvent) -> float:
+            return end.at - self.at
+
+    class Interface:
+        Event = FakeEvent
+
+        def synchronize(self) -> None:
+            log.append("sync")
+
+        def current_stream(self) -> object:
+            streams_fetched.append(stream)
+            return stream
+
+    class Driver:
+        def get_device_interface(self) -> Interface:
+            return Interface()
+
+        def get_empty_cache_for_benchmark(self) -> object:
+            return cache
+
+        def clear_cache(self, flushed: object) -> None:
+            assert flushed is cache
+            log.append("clear")
+            now[0] += 1.0
+
+    # The first call, five for the estimate and four of warmup take 0.5 ms
+    # each; the three timed ones 0.5, 0.5 and 2 ms.
+    durations = iter([0.5] * 12 + [2.0])
+
+    def fn() -> None:
+        log.append("fn")
+        now[0] += next(durations)
+
+    # Five flushed calls take 7.5 ms: 1.5 ms per call, so 4 warmup calls
+    # and 3 samples. Their mean is 1 ms (the median and the minimum 0.5).
+    mean = matmul._do_bench(fn, warmup_ms=6, rep_ms=5, driver=Driver())
+    assert mean == 1.0
+    assert streams_fetched == [stream]
+    sample = ["clear", "record", "fn", "record"]
+    assert log == [
+        "fn",
+        "sync",
+        "record",
+        *["clear", "fn"] * 5,
+        "record",
+        "sync",
+        *["fn"] * 4,
+        *sample * 3,
+        "sync",
+    ]
+
+
+def test_matmul_main_restricts_only_the_processes_that_launch(monkeypatch, capsys):
+    """The matmul comparison restricts the processes whose launches are
+    timed or profiled (one implementation, the Nsight Compute target, the
+    diagnostic sweep). The parent of `--impl all` and a mode that prints a
+    command need no CUDA device, and the profiled child is told the choice."""
+    restricted: list[str] = []
+    monkeypatch.setattr(
+        matmul, "_restrict_timing_cpus", lambda args: restricted.append(args.impl)
+    )
+    for runner in (
+        "_run_impl",
+        "_run_all",
+        "_run_helion_two_cta_ncu_target",
+        "_run_helion_two_cta_diagnostic_sweep",
+    ):
+        # Each runner reports what was restricted by the time it starts.
+        monkeypatch.setattr(matmul, runner, lambda args: {"restricted": [*restricted]})
+
+    def run(*argv: str) -> dict[str, object]:
+        restricted.clear()
+        monkeypatch.setattr(
+            sys, "argv", ["compare_matmul_backends.py", *argv, "--json"]
+        )
+        matmul.main()
+        return json.loads(capsys.readouterr().out)
+
+    assert run("--impl", "aten") == {"restricted": ["aten"]}
+    assert run("--helion-two-cta-ncu-target") == {"restricted": ["all"]}
+    assert run("--helion-two-cta-diagnostic-sweep") == {"restricted": ["all"]}
+    assert run("--impl", "all") == {"restricted": []}
+    command = run(
+        "--helion-two-cta-ncu-report", "--ncu-command-only", "--timing-cpus", "inherit"
+    )["command"]
+    assert restricted == []
+    assert isinstance(command, list)
+    assert command[command.index("--timing-cpus") + 1] == "inherit"
+
+
+# The shapes: a general one, then one row (M = 1), one column (N = 1, where
+# the bias is a single element), one K slice, and a bias of two elements
+# that are each other's negatives. Reversing an input along its first
+# dimension leaves the singleton ones as they were, and reversing and
+# negating it leaves that bias.
+@pytest.mark.parametrize(
+    "m, n, k", [(4, 6, 5), (1, 6, 5), (4, 1, 5), (4, 6, 1), (4, 2, 5)]
+)
+def test_matmul_input_check_names_the_input_a_call_prepared_ahead(m, n, k):
+    """The matmul comparison's input check passes a call that reads its
+    inputs when it is called, and names the input of which a call uses
+    values it took while it was prepared; the inputs keep their values."""
+    args = SimpleNamespace(epilogue="bias_residual_gelu")
+    dtype = torch.float32
+    generator = torch.Generator().manual_seed(0)
+    inputs = (
+        torch.randn(m, k, generator=generator),
+        torch.randn(k, n, generator=generator),
+        torch.randn(n, generator=generator),
+        torch.randn(m, n, generator=generator),
+    )
+    if n == 2:
+        inputs[2].copy_(torch.tensor([1.0, -1.0]))
+    prepared_values = [tensor.clone() for tensor in inputs]
+    expected = matmul._matmul_expected(args, *inputs, dtype)
+
+    def reads_its_inputs() -> torch.Tensor:
+        return matmul._matmul_expected(args, *inputs, dtype)
+
+    matmul._check_reads_call_inputs(
+        args, "reads", reads_its_inputs, inputs, expected, dtype
+    )
+    for index, name in enumerate(("a", "b", "bias", "residual")):
+        # As the quack-direct wrapper once took half the residual ahead of
+        # its timed call: this call reads one input from an earlier copy.
+        operands = list(inputs)
+        operands[index] = prepared_values[index]
+
+        def prepared_ahead(operands: list[torch.Tensor] = operands) -> torch.Tensor:
+            return matmul._matmul_expected(args, *operands, dtype)
+
+        with pytest.raises(AssertionError, match=f"`{name}` made after"):
+            matmul._check_reads_call_inputs(
+                args, "prepared", prepared_ahead, inputs, expected, dtype
+            )
+    for tensor, prepared in zip(inputs, prepared_values, strict=True):
+        assert torch.equal(tensor, prepared)
+
+
+def test_matmul_input_check_names_an_input_inside_the_gate_tolerance():
+    """A call that leaves out an input which is smaller than the gate's
+    tolerance passes the gate on the prepared values. The check moves the
+    input until no result can pass against both references, so the call is
+    named all the same."""
+    args = SimpleNamespace(epilogue="bias")
+    dtype = torch.bfloat16
+    a = torch.eye(2, dtype=dtype)
+    b = torch.eye(2, dtype=dtype)
+    bias = torch.full((2,), 0.375, dtype=dtype)
+    expected = matmul._matmul_expected(args, a, b, bias, None, dtype)
+
+    def without_bias() -> torch.Tensor:
+        return a @ b
+
+    matmul._check_close(without_bias(), expected, dtype)
+    with pytest.raises(AssertionError, match="`bias` made after"):
+        matmul._check_reads_call_inputs(
+            args, "no bias", without_bias, (a, b, bias, None), expected, dtype
+        )
+    matmul._check_reads_call_inputs(
+        args,
+        "reads",
+        lambda: matmul._matmul_expected(args, a, b, bias, None, dtype),
+        (a, b, bias, None),
+        expected,
+        dtype,
+    )
+    assert torch.equal(bias, torch.full((2,), 0.375, dtype=dtype))
+
+
+def test_matmul_input_check_moves_an_input_behind_an_activation_both_ways():
+    """A product that ReLU holds at zero stays there when the input moves
+    the wrong way, whatever the input's size: the check moves it the other
+    way too, and then tells the call that reads it from the one that does
+    not."""
+    args = SimpleNamespace(epilogue="relu")
+    dtype = torch.bfloat16
+    # relu(-0.5) = 0. Reversed and negated: relu(0.5), inside the gate's two
+    # tolerances; `a` moved up: -16.5, -128.5, -1024.5, all zero.
+    a = torch.full((1, 128), 0.125, dtype=dtype)
+    b = torch.full((128, 1), -0.03125, dtype=dtype)
+    prepared = a.clone()
+    expected = matmul._matmul_expected(args, a, b, None, None, dtype)
+    assert expected.item() == 0.0
+    matmul._check_reads_call_inputs(
+        args,
+        "reads",
+        lambda: matmul._matmul_expected(args, a, b, None, None, dtype),
+        (a, b, None, None),
+        expected,
+        dtype,
+    )
+    with pytest.raises(AssertionError, match="`a` made after"):
+        matmul._check_reads_call_inputs(
+            args,
+            "prepared",
+            lambda: matmul._matmul_expected(args, prepared, b, None, None, dtype),
+            (a, b, None, None),
+            expected,
+            dtype,
+        )
+    assert torch.equal(a, prepared)
+
+
+def test_matmul_input_check_refuses_an_input_the_reference_does_not_read():
+    """An input that no change makes visible in the reference cannot be
+    checked (here a bias handed to a problem without one): that is reported
+    as the check's own error, and no call is blamed for it."""
+    args = SimpleNamespace(epilogue="none")
+    dtype = torch.float32
+    generator = torch.Generator().manual_seed(0)
+    a = torch.randn(3, 4, generator=generator)
+    b = torch.randn(4, 2, generator=generator)
+    bias = torch.randn(2, generator=generator)
+    prepared = bias.clone()
+    expected = matmul._matmul_expected(args, a, b, bias, None, dtype)
+    with pytest.raises(RuntimeError, match="no change of `bias` moves the reference"):
+        matmul._check_reads_call_inputs(
+            args,
+            "reads",
+            lambda: matmul._matmul_expected(args, a, b, bias, None, dtype),
+            (a, b, bias, None),
+            expected,
+            dtype,
+        )
+    assert torch.equal(bias, prepared)
+
+
+# The precision a process may have set: the default, TF32 allowed (what the
+# harness's aten baseline sets), and bf16 allowed as well.
+@pytest.mark.parametrize("precision", ["highest", "high", "medium"])
+def test_matmul_reference_is_strict_fp32(precision):
+    """The matmul comparison's reference is computed with TF32 off, also in
+    a process that has allowed it, and leaves the precision as it was."""
+    seen: list[tuple[str, bool]] = []
+
+    class Operand:
+        def __matmul__(self, other: object) -> torch.Tensor:
+            seen.append(
+                (
+                    torch.get_float32_matmul_precision(),
+                    torch.backends.cuda.matmul.allow_tf32,
+                )
+            )
+            return torch.zeros(2, 2)
+
+    args = SimpleNamespace(epilogue="none")
+    before = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision(precision)
+    try:
+        matmul._matmul_expected(args, Operand(), Operand(), None, None, torch.float32)
+        assert seen == [("highest", False)]
+        assert torch.get_float32_matmul_precision() == precision
+    finally:
+        torch.set_float32_matmul_precision(before)
+
+
+def test_matmul_fixed_config_has_tcgen05_fields_for_cute_only(monkeypatch):
+    """`--helion-force-config 1` builds a tcgen05 config for the CuTe
+    backend; helion-triton, which `--impl all` hands the same arguments,
+    gets the fields that are not tcgen05's."""
+    monkeypatch.setattr(sys, "argv", ["compare_matmul_backends.py"])
+    args = matmul.parse_args()
+    args.helion_backend = "cute"
+    cute = matmul._make_helion_config_from_args(args).config
+    args.helion_backend = "triton"
+    triton = matmul._make_helion_config_from_args(args).config
+    assert cute["tcgen05_cluster_m"] == args.helion_cluster_m
+    assert not [key for key in triton if key.startswith("tcgen05_")]
+    assert triton == {
+        key: value for key, value in cute.items() if not key.startswith("tcgen05_")
+    }
+    assert triton["block_sizes"] == [128, 256, 128]
+
+
+def test_matmul_fp8_gate_rejects_a_nan_result():
+    """The fp8 gate of the matmul comparison compares a relative error with
+    its limit; a NaN in the result must not pass as within it."""
+    expected = torch.tensor([1.0, -2.0, 4.0])
+    fp8 = torch.float8_e4m3fn
+    matmul._check_close(expected * 1.02, expected, fp8)
+    with pytest.raises(AssertionError, match="fp8 mismatch"):
+        matmul._check_close(expected * 1.5, expected, fp8)
+    with pytest.raises(AssertionError, match="fp8 mismatch"):
+        matmul._check_close(torch.tensor([1.0, float("nan"), 4.0]), expected, fp8)
+
+
+def test_linattn_report_names_jobs_that_kept_their_affinity():
+    """A job that asked for the GPU's node and timed with the inherited
+    affinity is counted in the summary and named in the header."""
+    record = _linattn_record(sustain_ms=2000, timing_cpus="gpu-node")
+    bound = _linattn_job(
+        "helion-cute", "ok", 1.0, timing_cpus="gpu-node", timing_cpu_list=[0, 1]
+    )
+    loose = _linattn_job(
+        "helion-triton", "ok", 2.0, timing_cpus="gpu-node", timing_cpu_list=None
+    )
+    summary = linattn.summarize(record, [bound, loose])
+    assert summary["timing_cpus_not_applied"] == 1
+    header = linattn.markdown(record, summary).splitlines()[0]
+    assert "timing_cpus=gpu-node (inherited affinity in 1 jobs" in header
+    summary = linattn.summarize(record, [bound])
+    assert summary["timing_cpus_not_applied"] == 0
+    header = linattn.markdown(record, summary).splitlines()[0]
+    assert "sustain_ms=2000, timing_cpus=gpu-node, commit=" in header
+    # A record from before the option: nothing asked for, nothing to name.
+    old = _linattn_record()
+    summary = linattn.summarize(old, [_linattn_job("helion-cute", "ok", 1.0)])
+    assert (summary["timing_cpus"], summary["timing_cpus_not_applied"]) == (
+        "inherit",
+        0,
+    )
+    assert summary["timer"] == "timer"  # says which statistic the cells rank

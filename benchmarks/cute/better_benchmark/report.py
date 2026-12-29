@@ -101,6 +101,27 @@ which records were timed that way, why the others were not, and that the two
 speedups bracket the hint-free one only where the CuTe config has no such
 hints (``ROTATION_CAVEAT``). Every other number is computed as without them.
 
+A point's bar is the fastest of its baselines, Inductor's compiles and the
+repro's oracle, in each bench process (``fastest_baseline``). Every row
+holds the port's speedup over it two ways: over every baseline
+(``cute_vs_best``, with the baseline that sets it, ``best_baseline``) and
+over those that are correct in the general case (``cute_vs_best_general``,
+``best_baseline_general``), which is the bar that decides a point's
+standing (``deciding_bar``). The baselines that are not are listed in
+``excluded_baselines.json`` (``common.excluded_baselines``; README, Excluded
+baselines): they are timed and shown like the others, and a row names its
+own with their reasons (``excluded_baselines``). The two bars are one where
+a point has no such baseline or its bench did not time it. A timer
+(``cold_us``, ``bb_us``) by which the run timed one marks an excluded
+oracle's time with an asterisk in its table (a compile has no column of its
+own), shows both speedups per kernel there (``cute/best``,
+``cute/best general``) and their geomeans, the oracle's geomean without the
+excluded oracles as well; the run's report lists each such baseline once
+with its reason, by ``cold_us`` where that timed it and else by ``bb_us``
+(Excluded baselines). The report of any other run is what it was. The
+speedups over Inductor, the aggregates over them and the ``--goal`` file do
+not change.
+
 Inductor's time is the minimum of its compiles' readings, which reads
 low where they are close. Where bench records hold the figure or the rounds
 and kernel configs to take it from (``common.fastest_inductor``: the
@@ -158,6 +179,11 @@ IMPLS = (
     "memcopy",
 )
 PORTS = {"helion_cute": "cute", "helion_triton": "triton"}
+# The bars that a row holds Helion+CuTe's speedup over (``summarize``): the
+# fastest baseline of each process, of every baseline and of those that are
+# correct in the general case. They are no implementation with a timing of
+# its own, and count wherever the port does (``ratio``).
+BARS = ("best", "best_general")
 # The numerics column names an implementation by its name's last part
 # (cd=, max=, cute=, pretuned=, ...), but for helion.inductor compiled cold
 # ("helion=" would read as a verdict on the ports) and for the ports'
@@ -557,9 +583,11 @@ def impl_times(
     (``impl_time``'s rule; an aggregate record's are its ``per_process``
     values).
 
-    A port, an oracle or the memory copy of an aggregate record is usable
-    in every process or in none: what one process does not reproduce is not
-    the point's result. An Inductor compile is the baseline, and is taken
+    A port, an oracle, the pinned helion.inductor code or the memory copy
+    of an aggregate record is usable in every process or in none: what one
+    process does not reproduce is not the point's result, and a reading
+    that is no timing in one process (``common.is_timing``) leaves it
+    without one in all. An Inductor compile is the baseline, and is taken
     process by process, as that process's own record gives it: usable where
     it ran and passed in that process. One that failed in a single process
     is then missing from that process's baseline alone, and the others
@@ -581,7 +609,8 @@ def impl_times(
             )
         ]
     else:
-        counts = [usable(info, stale_ok)] * count
+        every = usable(info, stale_ok) and all(map(common.is_timing, values))
+        counts = [every] * count
     return [
         value if counted and common.is_timing(value) else None
         for value, counted in zip(values, counts, strict=True)
@@ -667,6 +696,31 @@ def fastest_compiles(
     return baseline, fastest
 
 
+def fastest_baseline(
+    port: list[float | None], baselines: dict[str, list[float | None]]
+) -> tuple[float | None, str | None]:
+    """A port's speedup over the bar of ``baselines`` (their usable timings
+    by process, ``impl_times``; ``port``: the port's), and the baseline that
+    sets it: in each process the smallest of the baselines' timings over
+    the port's, then the median of those ratios, the rule of the speedup
+    over Inductor's compiles alone (``summarize``). The baseline is the
+    fastest one of the median process (of an even number of processes, of
+    the lower of the two in the middle), and equal timings name the first
+    baseline in the order of ``baselines`` (``fastest_compiles``, which
+    takes each process's). Neither unless every process has a timing of the
+    port and of a baseline."""
+    if not baselines:
+        return None, None
+    bar, fastest = fastest_compiles(baselines)
+    if any(time is None for time in (*port, *bar)):
+        return None, None
+    ratios = [
+        cast("float", b) / cast("float", t) for t, b in zip(port, bar, strict=True)
+    ]
+    by_ratio = sorted(range(len(ratios)), key=ratios.__getitem__)
+    return statistics.median(ratios), fastest[by_ratio[(len(ratios) - 1) // 2]]
+
+
 def fastest_compile_counts(names: list[str | None]) -> str:
     """The compiles that were the fastest in a record's processes, in a
     cell: the compile's name for one process or where every process agrees,
@@ -679,6 +733,65 @@ def fastest_compile_counts(names: list[str | None]) -> str:
     return ", ".join(
         f"{name} {count}/{len(names)}" for name, count in counts.most_common()
     )
+
+
+def excluded_baseline_lines(rows: dict[str, list[dict[str, Any]]]) -> list[str]:
+    """The report's section on the baselines that are incorrect in the
+    general case (``common.excluded_baselines``) and that the run timed by
+    ``cold_us`` or by ``bb_us``, the timers whose tables mark them
+    (``rows``: each timer's): each once, by ``cold_us`` where that timed it
+    and else by ``bb_us``, with its class, that timer, its time, the port's
+    speedup over the bar with every baseline and over the bar without the
+    excluded ones, the baseline that sets each (no speedup where the port
+    or a process's baselines have no timing), and its reason. Nothing for a
+    run that timed none."""
+    timed: dict[tuple[str, str, str], tuple[str, dict[str, Any]]] = {}
+    for metric in ("cold_us", "bb_us"):
+        for row in rows[metric]:
+            for impl in row["excluded_us"]:
+                timed.setdefault((row["repro"], row["shape"], impl), (metric, row))
+    if not timed:
+        return []
+
+    def bar(row: dict[str, Any], name: str, fastest: str) -> str:
+        if row[name] is None:
+            return "-"
+        return f"{fmt(row[name], '.3f')} ({row[fastest]})"
+
+    lines = [
+        "## Excluded baselines",
+        "",
+        (
+            "Baselines that are incorrect in the general case "
+            "(`excluded_baselines.json`; README, Excluded baselines). They are "
+            "timed and shown like the others, an oracle with an asterisk at its "
+            "time in the tables above, and do not set the bar that decides a "
+            "point's standing: `cute/best general`, in each bench process the fastest "
+            "of the other baselines (Inductor's compiles, the oracle) over the "
+            "port, then the median over the processes. `cute/best` is the same "
+            "over every baseline. Each line is by the timer it names, `cold_us` "
+            "where that timed the baseline and else `bb_us`, each bar with the "
+            "baseline that sets it:"
+        ),
+        "",
+        (
+            "| repro | shape | excluded | class | timer | its time | cute/best"
+            " | cute/best general | reason |"
+        ),
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    for (repro, shape, impl), (metric, row) in sorted(timed.items()):
+        entry = row["excluded_baselines"][impl]
+        reason = entry["reason"].replace("|", "\\|")
+        lines.append(
+            f"| {repro} | {shape} | {impl} | {entry['class']} | {metric}"
+            f" | {fmt(row['excluded_us'][impl])}"
+            f" | {bar(row, 'cute_vs_best', 'best_baseline')}"
+            f" | {bar(row, 'cute_vs_best_general', 'best_baseline_general')}"
+            f" | {reason} |"
+        )
+    lines.append("")
+    return lines
 
 
 def fastest_compile_lines(rows: dict[str, list[dict[str, Any]]]) -> list[str]:
@@ -909,6 +1022,38 @@ def summarize(
         row["speedups"].setdefault(impl, {})[base] = row[key]
         if key == "cute_vs_inductor" and len(per_process) > 1:
             row["cute_vs_inductor_per_process"] = per_process
+    # The bar: the fastest baseline of each process, one of Inductor's
+    # compiles or the repro's oracle, and the port's speedup over it
+    # (fastest_baseline). The baselines of the point that are incorrect in
+    # the general case (common.excluded_baselines) are timed and shown like
+    # the others; the bar that decides the point's standing is the one
+    # without them. A point that has none, or whose bench did not time
+    # them, has one bar.
+    excluded = common.excluded_baselines().get((record["repro"], record["shape"]), {})
+    baselines = {
+        impl: compiles[impl] if impl in compiles else times[impl]
+        for impl in common.BASELINE_IMPLS
+    }
+    general = {
+        impl: values for impl, values in baselines.items() if impl not in excluded
+    }
+    for bar, sets_it, pool in (
+        ("best", "best_baseline", baselines),
+        ("best_general", "best_baseline_general", general),
+    ):
+        row[f"cute_vs_{bar}"], row[sets_it] = fastest_baseline(
+            times["helion_cute"], pool
+        )
+        row["speedups"]["helion_cute"][bar] = row[f"cute_vs_{bar}"]
+    row["deciding_bar"] = "cute_vs_best_general"
+    row["excluded_baselines"] = dict(excluded)
+    # Those of them that the record has a usable timing of, in some process
+    # at least: the median over the processes (None unless in every one).
+    row["excluded_us"] = {
+        impl: middle(baselines[impl])
+        for impl in excluded
+        if any(value is not None for value in baselines[impl])
+    }
     cute = row["helion_cute"]
     if cute and row["total_bytes"]:
         row["cute_gbps"] = row["total_bytes"] / cute / 1e3
@@ -1003,8 +1148,9 @@ def summarize(
 def ratio(row: dict[str, Any], impl: str, base: str) -> float | None:
     """``base`` time over ``impl`` time, when the aggregates count both: of
     a record of several processes, the median of the ratios in each
-    (``summarize``)."""
-    if impl in row["counted"] and base in row["counted"]:
+    (``summarize``). ``base`` may be a bar of Helion+CuTe (``BARS``), which
+    counts wherever the port does."""
+    if impl in row["counted"] and (base in row["counted"] or base in BARS):
         return row["speedups"][impl][base]
     return None
 
@@ -1110,10 +1256,25 @@ def aggregate(
         ("cute_vs_oracle", "helion_cute", "oracle"),
         ("helion_inductor_vs_inductor", "inductor_helion_pretuned", "inductor"),
         ("helion_inductor_vs_cute", "inductor_helion_pretuned", "helion_cute"),
+        # Over the fastest baseline of each process, and over the fastest
+        # of those that are correct in the general case (summarize).
+        ("cute_vs_best", "helion_cute", "best"),
+        ("cute_vs_best_general", "helion_cute", "best_general"),
     ):
         values = [v for row in rows if (v := ratio(row, impl, base)) is not None]
         out[key] = geomean(values)
         out[f"{key}_kernels"] = len(values)
+    # The oracle's geomean over the oracles that are correct in the general
+    # case, and how many kernels timed a baseline that is not.
+    values = [
+        v
+        for row in rows
+        if "oracle" not in row["excluded_baselines"]
+        and (v := ratio(row, "helion_cute", "oracle")) is not None
+    ]
+    out["cute_vs_oracle_general"] = geomean(values)
+    out["cute_vs_oracle_general_kernels"] = len(values)
+    out["excluded_baseline_kernels"] = sum(1 for row in rows if row["excluded_us"])
     same = [
         (baseline[row["repro"], row["shape"]], value)
         for row, value in timed
@@ -1388,6 +1549,32 @@ def aggregate_lines(
             ),
         ),
     ]
+    if any(a["excluded_baseline_kernels"] for a in columns.values()):
+        # A run that timed a baseline that is incorrect in the general case
+        # (excluded_baseline_lines): the bar over Inductor and the oracle
+        # both ways.
+        entries += [
+            (
+                "kernels that timed an excluded baseline (Excluded baselines)",
+                lambda a: str(a["excluded_baseline_kernels"]),
+            ),
+            (
+                "Helion+CuTe vs the fastest baseline, geomean (kernels)",
+                lambda a: times(a["cute_vs_best"], a["cute_vs_best_kernels"]),
+            ),
+            (
+                "the same without the excluded baselines, geomean (kernels)",
+                lambda a: times(
+                    a["cute_vs_best_general"], a["cute_vs_best_general_kernels"]
+                ),
+            ),
+            (
+                "Helion+CuTe vs oracle without the excluded oracles, geomean (kernels)",
+                lambda a: times(
+                    a["cute_vs_oracle_general"], a["cute_vs_oracle_general_kernels"]
+                ),
+            ),
+        ]
     if any("rot_us" in a for a in columns.values()):
         entries += [
             (
@@ -1675,17 +1862,23 @@ def main() -> None:
         # The speedup over the de-biased baseline, where records have it.
         debiased = any(r["cute_vs_inductor_debiased"] is not None for r in table)
         debiased_column = " | cute/ind de-biased" if debiased else ""
+        # The speedup over the fastest baseline, Inductor or oracle, with
+        # and without the baselines that are incorrect in the general case,
+        # in a run that timed one (such an oracle's time has an asterisk).
+        marked = any(r["excluded_us"] for r in table)
+        bar_columns = " | cute/best | cute/best general" if marked else ""
         lines += [
             "",
             (
                 "| repro | shape | MB | inductor | helion-cute | cute/ind"
                 f"{debiased_column}{spread_column}{rot_column}{baseline_column}"
                 " | helion-triton"
-                " | triton/ind | helion.inductor | h.ind/ind | oracle | memcopy"
+                " | triton/ind | helion.inductor | h.ind/ind | oracle"
+                f"{bar_columns} | memcopy"
                 " | ind %SOL | cute %SOL | numerics"
                 " | left out of the aggregates |"
             ),
-            f"|{'---|' * (16 + debiased + repeated + rot_column.count('|') + bool(baseline_column))}",
+            f"|{'---|' * (16 + debiased + repeated + rot_column.count('|') + bool(baseline_column) + 2 * marked)}",
         ]
         for r in sorted(table, key=lambda r: r["cute_vs_inductor"] or 0):
             num = ",".join(
@@ -1718,6 +1911,12 @@ def main() -> None:
             other = (
                 f" | {fmt(r['cute_vs_inductor_debiased'], '.3f')}" if debiased else ""
             )
+            bars = (
+                f" | {fmt(r['cute_vs_best'], '.3f')}"
+                f" | {fmt(r['cute_vs_best_general'], '.3f')}"
+                if marked
+                else ""
+            )
             lines.append(
                 f"| {r['repro']} | {r['shape']} | {fmt((r['total_bytes'] or 0) / 1e6, '.1f')}"
                 f" | {fmt(r['inductor'])} | {fmt(r['helion_cute'])}"
@@ -1725,7 +1924,8 @@ def main() -> None:
                 f" | {fmt(r['helion_triton'])} | {fmt(r['triton_vs_inductor'], '.3f')}"
                 f" | {fmt(r['inductor_helion_pretuned'])}"
                 f" | {fmt(r['helion_inductor_vs_inductor'], '.3f')}"
-                f" | {fmt(r['oracle'])} | {fmt(r['memcopy'])}"
+                f" | {fmt(r['oracle'])}{'*' if 'oracle' in r['excluded_us'] else ''}"
+                f"{bars} | {fmt(r['memcopy'])}"
                 f" | {fmt(100 * r['inductor_of_sol'] if r.get('inductor_of_sol') else None, '.0f')}"
                 f" | {fmt(100 * r['cute_of_sol'] if r.get('cute_of_sol') else None, '.0f')}"
                 f" | {num} | {left_out or '-'} |"
@@ -1819,6 +2019,7 @@ def main() -> None:
         if not left:
             lines.append("- none")
         lines += ["", ROTATION_CAVEAT, ""]
+    lines += excluded_baseline_lines(rows)
     lines += fastest_compile_lines(rows)
     picks = inductor_config_lines(rows["cold_us"])
     if picks:

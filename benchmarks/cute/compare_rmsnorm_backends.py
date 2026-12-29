@@ -12,7 +12,8 @@ Implementations:
   its per-call host overhead)
 - ``quack-tuned``: same kernel, but sweeps Quack's full fwd config space
   (``get_all_fwd_configs``) with a short do_bench each and reports the best —
-  the strongest baseline
+  the strongest baseline. A config is timed once its output has passed the
+  check the reported kernel gets (``--skip-correctness`` skips both)
 - ``helion-triton``: ``examples/rms_norm.py`` fwd kernel under
   ``HELION_BACKEND=triton``
 - ``helion-cute``: same kernel under ``HELION_BACKEND=cute``
@@ -30,8 +31,8 @@ Methodology (same as ``benchmarks/cute/compare_layernorm_backends.py``):
 
 Examples::
 
-    # Full comparison, one shape
-    python benchmarks/cute/compare_rmsnorm_backends.py --m 32768 --n 8192
+    # Full comparison, one shape (--m/--n are the shape of a single --impl)
+    python benchmarks/cute/compare_rmsnorm_backends.py --shapes 32768x8192
 
     # Single impl with cold full autotune, JSON to stdout
     python benchmarks/cute/compare_rmsnorm_backends.py --impl helion-cute \\
@@ -40,12 +41,19 @@ Examples::
     # Fixed Helion config (skip autotune) for A/B experiments
     python benchmarks/cute/compare_rmsnorm_backends.py --impl helion-cute \\
         --m 32768 --n 8192 --helion-config '{"block_sizes": [1], ...}'
+
+    # Fixed Quack config (the "config_json" of a quack-tuned record), so an
+    # interleaved ABAB run replays the winner instead of sweeping again
+    python benchmarks/cute/compare_rmsnorm_backends.py --impl quack \\
+        --m 32768 --n 8192 --quack-config '{"num_threads": 128, ...}'
 """
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
+import operator
 import os
 from pathlib import Path
 import statistics
@@ -274,7 +282,17 @@ def _run_impl(args: argparse.Namespace) -> dict[str, Any]:
         fn = lambda: compiled(x, weight)  # noqa: E731
         y, rstd = fn()
     elif args.impl == "quack":
-        fn, y, rstd = _quack_compiled_kernel(x, weight)
+        pinned = None
+        if args.quack_config:
+            sys.path.insert(0, str(QUACK_PATH))
+            from quack.rmsnorm_config import (  # pyrefly: ignore [missing-import]
+                RmsNormFwdConfig,
+            )
+
+            pinned = RmsNormFwdConfig(**json.loads(args.quack_config))
+            config_used = repr(pinned)
+            extra["config_json"] = json.dumps(dataclasses.asdict(pinned))
+        fn, y, rstd = _quack_compiled_kernel(x, weight, config=pinned)
         fn()
     elif args.impl == "quack-tuned":
         sys.path.insert(0, str(QUACK_PATH))
@@ -286,22 +304,50 @@ def _run_impl(args: argparse.Namespace) -> dict[str, Any]:
         t0 = time.time()
         best_cfg = None
         best_ms = float("inf")
+        sweep: list[dict[str, Any]] = []
+        wrong: list[dict[str, Any]] = []
         for cfg in get_all_fwd_configs():
             if cfg.threads_per_row * cfg.cluster_n > n:
                 continue
             try:
-                cand_fn, *_ = _quack_compiled_kernel(x, weight, config=cfg)
+                cand_fn, cand_y, cand_rstd = _quack_compiled_kernel(
+                    x, weight, config=cfg
+                )
                 cand_fn()
                 torch.cuda.synchronize()
             except Exception:
                 continue
+            # A config that computes other values is no candidate: it is
+            # listed, and neither timed nor able to win (the grid also holds
+            # layouts that Quack's own tuner prunes).
+            if not args.skip_correctness:
+                try:
+                    _check(x, weight, cand_y, cand_rstd)
+                except AssertionError:
+                    wrong.append(dataclasses.asdict(cfg))
+                    continue
             ms = float(do_bench(cand_fn, warmup=10, rep=50, return_mode="median"))  # pyrefly: ignore [bad-argument-type]
+            sweep.append({"config": dataclasses.asdict(cfg), "ms": ms})
             if ms < best_ms:
                 best_ms, best_cfg = ms, cfg
         extra["tune_s"] = round(time.time() - t0, 1)
+        # The short reading of every config that was timed: which of Quack's
+        # knobs carry its speed at this shape (the readings are short, so not
+        # a ranking of near-ties). "sweep_wrong" is in the record when the
+        # outputs were checked.
+        extra["sweep"] = sorted(sweep, key=operator.itemgetter("ms"))
+        if not args.skip_correctness:
+            extra["sweep_wrong"] = wrong
         fn, y, rstd = _quack_compiled_kernel(x, weight, config=best_cfg)
         fn()
         config_used = repr(best_cfg)
+        if best_cfg is not None:
+            extra["config_json"] = json.dumps(dataclasses.asdict(best_cfg))
+        else:
+            # No config fits the shape, compiled and passed the output
+            # check: the kernel timed below is Quack's heuristic one, not a
+            # tuned one.
+            extra["untuned"] = True
     elif args.impl in ("helion-triton", "helion-cute"):
         backend = args.impl.split("-")[1]
         assert os.environ.get("HELION_BACKEND", backend) == backend, (
@@ -336,10 +382,15 @@ def _run_impl(args: argparse.Namespace) -> dict[str, Any]:
             config_used = config.to_json()
         else:
             bound = kernel.bind(kernel_args)
-            cfg = getattr(bound, "_config", None)
-            config_used = cfg.to_json() if cfg is not None else None
         fn = lambda: bound(*kernel_args)  # noqa: E731
         y, rstd = fn()
+        if config_used is None:
+            # --autotune cache and none: a binding has no config before its
+            # first call, which takes a cached winner, the example's own
+            # config or the default one. Read it from the binding that call
+            # ran.
+            ran = kernel.bind(kernel_args)._config
+            config_used = ran.to_json() if ran is not None else None
     else:
         raise SystemExit(f"unknown impl {args.impl!r}")
 
@@ -405,6 +456,8 @@ def _spawn_impl(args: argparse.Namespace, impl: str, shape: str) -> dict[str, An
         cmd.extend(["--helion-config", args.helion_config])
     if args.helion_config_triton:
         cmd.extend(["--helion-config-triton", args.helion_config_triton])
+    if args.quack_config:
+        cmd.extend(["--quack-config", args.quack_config])
     if args.skip_correctness:
         cmd.append("--skip-correctness")
     env = dict(os.environ)
@@ -489,6 +542,12 @@ def main() -> None:
         "--helion-config-triton",
         default=None,
         help="JSON helion.Config kwargs for helion-triton; skips autotune",
+    )
+    parser.add_argument(
+        "--quack-config",
+        default=None,
+        help="JSON RmsNormFwdConfig fields for the quack impl, instead of "
+        "Quack's heuristic config (quack-tuned always sweeps)",
     )
     parser.add_argument("--num-runs", type=int, default=5)
     parser.add_argument("--warmup-ms", type=int, default=100)
