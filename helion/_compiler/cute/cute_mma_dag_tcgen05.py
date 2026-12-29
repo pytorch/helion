@@ -142,6 +142,7 @@ from .cute_mma_dag import tensor_memory_folded_pass_reason
 from .cute_mma_dag_codegen import emit_mma_dag_module_statements
 from .cute_mma_dag_codegen import mma_dag_alias_plan
 from .cute_mma_dag_emitter_base import _RUNTIME
+from .cute_mma_dag_emitter_base import PAIR_PACKS
 from .cute_mma_dag_emitter_base import SCALAR_STORES
 from .cute_mma_dag_emitter_base import TMA_KIND
 from .cute_mma_dag_emitter_base import Coords
@@ -2420,10 +2421,9 @@ def plan_tcgen05(
         slot = slots[program.frag_slots[store.frag]]
         if store_mode != MMA_DAG_STORE_STAGED:
             continue
-        if store.region == "loop" and store.source == "carry_in":
-            reason = staged_store_reason(env, store, slot.cols)
-        else:
-            reason = epilogue_staged_reason(env, store, slot.cols)
+        reason = tensor_memory_staged_reason(
+            env, store, slot.cols, tcgen05_thread_cols(slot.rows, slot.cols)
+        )
         if reason is not None:
             continue
         staged.append(store)
@@ -2534,6 +2534,21 @@ def plan_tcgen05(
         store_tma=store_tma,
         pass_warps=pass_warps,
     )
+
+
+def tensor_memory_staged_reason(
+    env: CompileEnvironment, store: Store, bn: int, thread_cols: int
+) -> str | None:
+    """Why ``store``, a loop-entry snapshot or an epilogue's, cannot be written
+    as 16-byte packets from the shared staging tile (None: it can).  One thread
+    holds ``thread_cols`` of the ``bn`` columns and writes whole packets of them."""
+    if (thread_cols * store.access.dtype.itemsize) % 16:
+        # (Eight columns of a half row fill a packet of 16-bit elements, and
+        # half a packet of fp8.)
+        return "a thread holds a part of a packet"
+    if store.region == "loop" and store.source == "carry_in":
+        return staged_store_reason(env, store, bn)
+    return epilogue_staged_reason(env, store, bn)
 
 
 def epilogue_staged_reason(
@@ -2790,7 +2805,12 @@ class _PassEvaluator(_Evaluator):
         if node is self.round_root:
             val = node.meta.get("val")
             dtype = val.dtype if isinstance(val, torch.Tensor) else None
-            if dtype is not None and dtype in (torch.bfloat16, torch.float16):
+            # (The packs take fp32: an fp64 value would round twice.)
+            if dtype in PAIR_PACKS and not any(
+                isinstance(value := source.meta.get("val"), torch.Tensor)
+                and value.dtype == torch.float64
+                for source in node.all_input_nodes
+            ):
                 cast_name = em.env.backend.dtype_str(dtype)
                 # The cast is the result expression, or the last statement
                 # the result names.
@@ -4909,7 +4929,6 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
             row_base = self.bind("md_srow", f"{base} + {row} * {row_bytes}")
         else:
             row_base = self.bind("md_srow", f"{base} + {row} * {ATOM_MAX_BYTES}")
-        pack = "pack_f16x2" if dtype == torch.float16 else "pack_bf16x2"
         if evaluate:
             self.fold_root(store.value)
             self.hoist_scalars(store.value)
@@ -4938,8 +4957,10 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
             if dtype == torch.float32:
                 self.emit(f"{_RT}.sts_v4_f32({address}, {', '.join(values)})")
             else:
+                step = per_packet // 4
+                pack = PAIR_PACKS[dtype] if step == 2 else "pack_e4m3x4"
                 words = [
-                    f"{_RUNTIME}.{pack}({values[2 * q]}, {values[2 * q + 1]})"
+                    f"{_RUNTIME}.{pack}({', '.join(values[step * q : step * (q + 1)])})"
                     for q in range(4)
                 ]
                 self.emit(f"{_RUNTIME}.sts_v4_b32({address}, {', '.join(words)})")
@@ -5024,6 +5045,9 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
         access = store.access
         positions = access.tile_positions
         paired = self.pairs_aligned(access, 1) and not store.swap
+        if access.dtype.itemsize == 1:
+            # (The stores round fp32 values: no byte is widened back.)
+            self.fold_root(store.value)
         self.hoist_scalars(store.value)
         self.evaluator.enter_frag(slot)
         row = self.row_var(slot)

@@ -492,6 +492,18 @@ stg_bf16 = ptx_op(
     doc="One fp32 value rounded (RN) to bf16 and stored (2-byte aligned).",
 )
 
+stg_e4m3 = ptx_op(
+    "stg_e4m3",
+    "{ .reg .b16 h; cvt.rn.satfinite.e4m3x2.f32 h, $1, $1; st.global.b8 [$0], h; }",
+    (cutlass.Int64, cutlass.Float32),
+    side_effects=True,
+    memory=True,
+    doc=(
+        "One fp32 value rounded (RN, finite values saturated, as "
+        "``cutlass.Float8E4M3FN(x)`` converts it) to fp8 e4m3 and stored."
+    ),
+)
+
 stg_cs_f32 = ptx_op(
     "stg_cs_f32",
     "st.global.cs.f32 [$0], $1;",
@@ -1476,6 +1488,30 @@ mma_s8 = ptx_op(
         "halves (the same 32 bytes of K per row), so the ldmatrix words of a "
         "16-bit tile feed it unchanged."
     ),
+)
+
+pack_e4m3x2 = ptx_op(
+    "pack_e4m3x2",
+    "{ .reg .b16 h; cvt.rn.satfinite.e4m3x2.f32 h, $2, $1; cvt.u32.u16 $0, h; }",
+    (cutlass.Float32, cutlass.Float32),
+    (cutlass.Uint32,),
+    side_effects=False,
+    memory=False,
+    doc=(
+        "Two fp32 values rounded to fp8 e4m3 (``stg_e4m3``), the first in the "
+        "low byte of the word's low half."
+    ),
+)
+
+pack_e4m3x4 = ptx_op(
+    "pack_e4m3x4",
+    "{ .reg .b16 l, h; cvt.rn.satfinite.e4m3x2.f32 l, $2, $1; "
+    "cvt.rn.satfinite.e4m3x2.f32 h, $4, $3; mov.b32 $0, {l, h}; }",
+    (cutlass.Float32, cutlass.Float32, cutlass.Float32, cutlass.Float32),
+    (cutlass.Uint32,),
+    side_effects=False,
+    memory=False,
+    doc="Four fp32 values rounded to fp8 e4m3, the first in the low byte.",
 )
 
 pack_s8x4 = ptx_op(

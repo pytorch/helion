@@ -1376,6 +1376,12 @@ _STORE_DTYPES: tuple[torch.dtype, ...] = (
     torch.float16,
     torch.float32,
 )
+# What a fragment is stored as besides (a quantized result; ``vec_stores`` and
+# the carries' seeds take the dtypes above only).
+_FRAGMENT_STORE_DTYPES: tuple[torch.dtype, ...] = (
+    *_STORE_DTYPES,
+    torch.float8_e4m3fn,
+)
 AXIS_ROOT = "root"
 AXIS_RDIM = "rdim"
 AXIS_LOOP = "loop"
@@ -6383,12 +6389,27 @@ def _is_pointwise(node: Node) -> bool:
 
     if isinstance(node.meta.get("lowering"), PointwiseLowering):
         return True
+    if _bit_view(node):
+        return True
     return node.op == "call_function" and node.target in (
         torch.ops.aten.where.self,
         torch.ops.aten.scalar_tensor.default,
         _gelu_tanh_approx,
         _gelu_erf,
     )
+
+
+def _bit_view(node: Node) -> bool:
+    """Whether ``node`` reads fp32 values as int32 words or back
+    (``x.view(torch.int32)``: the exponent of a power-of-two scale)."""
+    if node.op != "call_function" or node.target is not torch.ops.aten.view.dtype:
+        return False
+    source = node.args[0]
+    assert isinstance(source, torch.fx.Node)
+    return {source.meta["val"].dtype, node.meta["val"].dtype} == {
+        torch.float32,
+        torch.int32,
+    }
 
 
 def _uniform_input(node: Node) -> bool:
@@ -10266,13 +10287,13 @@ class _Matcher:
 
         graphs = self.graphs
         self.aliases.update(
-            # (``v[:, None]`` of a computed value slices the whole dim first.)
+            # (``x.view(torch.int32)`` traces as the view and its alias, and
+            # ``v[:, None]`` of a computed value slices the whole dim first.)
             (node, cast("Node", node.args[0]))
             for graph in graphs
-            for node in graph.graph.find_nodes(
-                op="call_function", target=torch.ops.aten.slice.Tensor
-            )
-            if _is_whole_slice(node)
+            for target in (torch.ops.aten.alias.default, torch.ops.aten.slice.Tensor)
+            for node in graph.graph.find_nodes(op="call_function", target=target)
+            if target is torch.ops.aten.alias.default or _is_whole_slice(node)
         )
         roots = [graph for graph in graphs if isinstance(graph, RootGraphInfo)]
         loops = [
@@ -11894,7 +11915,7 @@ class _Matcher:
             if vec is None:
                 raise _NotMine
             return VecStore(access=access, value=value, vec=vec, loop=loop)
-        if len(access.tile_dims) != 2 or access.dtype not in _STORE_DTYPES:
+        if len(access.tile_dims) != 2 or access.dtype not in _FRAGMENT_STORE_DTYPES:
             raise _NotMine
         vecs: list[Node] = []
         leaf, swap, _aux = self.frag_value(value, vecs)
@@ -12324,8 +12345,12 @@ def element_store(store: Store) -> bool:
     instruction 32 consecutive elements of one row (``WarpMmaDagEmitter.
     emit_element_store``), where the tile fits (``plan_mma_dag``). Window attention's 49 x 49 bf16 scores (98-byte
     rows), 4096 matrices on 64x64 tiles: 29.0 us with the fragment stores,
-    6.5 us without any store."""
+    6.5 us without any store.
+
+    An fp8 store into rows of whole 16-byte packets goes the same way, as
+    packets: its fragment pairs would store two bytes per lane."""
     access = store.access
+    fp8 = access.dtype == torch.float8_e4m3fn
     return (
         store.region == "epilogue"
         and not store.swap
@@ -12333,9 +12358,20 @@ def element_store(store: Store) -> bool:
         and access.index_map is None
         and len(access.tile_dims) == 2
         and access.tile_dim_strides[1] == 1
-        and access.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and (fp8 or access.dtype in (torch.bfloat16, torch.float16, torch.float32))
         and not access.windows
-        and contiguous_granule_bytes(access) == access.dtype.itemsize
+        and contiguous_granule_bytes(access) == (16 if fp8 else access.dtype.itemsize)
+    )
+
+
+def packet_store(env: CompileEnvironment, store: Store, cols: int) -> bool:
+    """Whether the ``cols``-wide rows of an ``element_store`` are written as
+    16-byte packets: from an aligned base, a whole number per row."""
+    from .memory_ops import cute_tensor_base_is_aligned
+
+    access = store.access
+    return cols * access.dtype.itemsize % 16 == 0 and cute_tensor_base_is_aligned(
+        env, access.fake, 16, symbolic_sizes=True
     )
 
 
@@ -13936,6 +13972,10 @@ def plan_mma_dag(graphs: Sequence[GraphInfo], config: object) -> MmaDagPlan | No
         for store in program.stores
         if store_mode in (MMA_DAG_STORE_STAGED, MMA_DAG_STORE_TMA)
         and element_store(store)
+        and (
+            store.access.dtype.itemsize != 1
+            or packet_store(env, store, sizes[store.access.tile_dims[1].index])
+        )
     )
     if element_stores and facts.smem_capacity:
         # The staging tiles take shared memory the estimate does not charge
