@@ -603,6 +603,23 @@ class TestGluon(TestCase):
         code_and_output(mm_add, (x, y, out), block_sizes=[4, 8, 128], num_warps=2)
         torch.testing.assert_close(out, x.float() @ y.float(), rtol=1e-2, atol=1e-1)
 
+    def test_a_batch_of_matrices_by_a_column(self) -> None:
+        # Four matrices in each warp.
+        @helion.kernel(
+            backend="gluon",
+            static_shapes=True,
+            config=helion.Config(block_sizes=[16], num_warps=4),
+        )
+        def product(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
+            for h in hl.tile(a.size(0)):
+                out[h, :, :] = torch.bmm(a[h, :, :], b[h, :, :])
+
+        a = torch.randint(-3, 4, (32, 16, 32), device=DEVICE).float()
+        b = torch.randint(-3, 4, (32, 32, 1), device=DEVICE).float()
+        out = torch.full((32, 16, 1), -1.0, device=DEVICE)
+        product(a, b, out)
+        self.assertTrue(torch.equal(out, a @ b))
+
     def test_load_read_once(self) -> None:
         # A small tile's load stays one load: its second use does not re-read
         # memory behind the store between them.
