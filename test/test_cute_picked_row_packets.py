@@ -434,6 +434,12 @@ def test_an_unversioned_bundle_checks_the_address_of_a_shifted_load() -> None:
         assert "_cute_load_v16b_if(" not in bound.to_code(config)
         bound.config_spec.unversioned_aot_owner = True
         code = bound.to_code(config)
+        # (a stage of that kernel, a binding of its own that is rendered
+        # while the kernel's environment waits, gets the kernel's code)
+        stage = cpu_bind(kernel, _case("eight", "cpu"))
+        assert not stage.config_spec.unversioned_aot_code
+        with bound.env, bound.env.suspend():
+            assert stage.to_code(config) == code
     assert code.count("_cute_load_v16b_if(") == 2
 
 
@@ -462,7 +468,13 @@ def test_an_unversioned_bundle_loads_behind_a_store_as_before() -> None:
         config = helion.Config.from_dict(LANES["behind"])
         assert bound.to_code(config).count("_tile_unroll_vec_1_1 = ") == 1
         bound.config_spec.unversioned_aot_owner = True
-        assert "_tile_unroll_vec_1_1 = " not in bound.to_code(config)
+        code = bound.to_code(config)
+        assert "_tile_unroll_vec_1_1 = " not in code
+        # (and so does a stage of that kernel)
+        stage = cpu_bind(kernel, _case("behind", "cpu"))
+        assert not stage.config_spec.unversioned_aot_code
+        with bound.env, bound.env.suspend():
+            assert stage.to_code(config) == code
 
 
 @skipIfNotCUDA()

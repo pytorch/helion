@@ -168,10 +168,14 @@ def takes_slice_packets(config_spec: ConfigSpec, block_id: int) -> bool:
     """Whether threads can move the full slice over ``block_id`` in packets
     (``ConfigSpec.cute_packed_slices``), and share the thread axis of another such slice
     at any count.  Not in the code of an unversioned AOT bundle, which launches at any
-    address."""
+    address: the binding's own, or a stage of a kernel that such a bundle holds, whose
+    config spec says so where the stage's does not
+    (``lane_memory_order.unversioned_aot_holds_the_code_of``)."""
+    from .lane_memory_order import unversioned_aot_holds_the_code_of
+
     return (
         block_id in config_spec.cute_packed_slices
-        and not config_spec.unversioned_aot_code
+        and not unversioned_aot_holds_the_code_of(config_spec)
     )
 
 

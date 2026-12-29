@@ -150,6 +150,8 @@ class CudaGraphResources:
         for owner, attribute, key, value in self.cache_entries.values():
             cache = getattr(owner, attribute, None)
             if isinstance(cache, dict) and cache.get(key) is value:
+                # (the cache's owner may drop the entry meanwhile, on another
+                # thread than this finalizer's: ``CaptureGuard.record``)
                 cache.pop(key, None)
         self.cache_entries.clear()
         self.tensors.clear()

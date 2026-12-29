@@ -289,6 +289,7 @@ class Config(Mapping[str, object]):
         cute_early_sweep_loads: bool | None = None,
         cute_cached_gathers: bool | None = None,
         cute_store_packet_tiers: bool | None = None,
+        cute_realign_packet_loads: bool | None = None,
         cute_defer_tile_reduce: bool | None = None,
         cute_accumulate_stores: bool | None = None,
         cute_staged_store: bool | None = None,
@@ -306,6 +307,7 @@ class Config(Mapping[str, object]):
         cute_pdl_release: CutePdlReleaseLiteral | None = None,
         cute_pdl_spread: bool | None = None,
         cute_pdl_defer_wait: bool | None = None,
+        cute_pdl_detach: bool | None = None,
         cute_warp_aggregated_atomics: bool | None = None,
         cute_privatize_atomics: bool | None = None,
         cute_packet_prefetch: int | None = None,
@@ -603,7 +605,10 @@ class Config(Mapping[str, object]):
                 kernel's second division costs what its first does whatever
                 the number of lanes that need it. Disabled by default;
                 offered to the autotuner for kernels with two fp64
-                divisions.
+                divisions. A binding whose code an AOT bundle without
+                versions may hold keeps its two divisions under the option:
+                the pair is a call of a runtime module that the bundle's
+                export does not take.
             cute_lane_unroll: Unroll factor (1, 2, 4, 8, 16) for per-thread
                 lane loops: every unrolled lane's loads, the scalar loads of
                 its vector loop included, issue before the first of them
@@ -889,6 +894,46 @@ class Config(Mapping[str, object]):
                 default; offered to the autotuner on kernels with a reduction
                 and no matmul that load through a value they load, and
                 elsewhere rejected (an explicit False is dropped).
+            cute_realign_packet_loads: Load a vector lane loop's elements in
+                packets where a row does not start on a packet boundary (an
+                input whose row stride is not a multiple of the packet, such
+                as ``[N, C, 3025]`` bf16), instead of one element at a time:
+                the two aligned packets that cover the lanes, shifted into
+                place.  The loaded values are unchanged and only bytes
+                between the tensor's first and last element are read (in
+                a view with gaps between its rows, such as ``buf[:,
+                :1021]``, also bytes of the gaps, whose values are
+                dropped).  A loop whose loads are masked to
+                complementary ranges of an index (the inputs of a
+                concatenation; an index the kernel computes, not a value
+                it loads) is split on the bound first where a part
+                then takes such packets, so that each part loads its own
+                input in packets.  Off by default;
+                offered to the autotuner on pointwise kernels (no reduction,
+                matmul or atomic) whose ``hl.tile`` loop loads along its
+                tile from a float16, bfloat16, float32, int32 or uint32
+                tensor of two or more dimensions, and elsewhere rejected (an
+                explicit False is dropped).  It has an effect where the
+                tensor's sizes and strides are static, the lanes hold
+                eight bytes or more and some stride is not a multiple of
+                the lanes: sixteen bytes for a loop of one sixteen-byte
+                packet, the lanes' bytes for a loop of two (its fragments
+                are aligned as a whole).  A loop gets such packets only
+                where every tensor the kernel stores through is proven
+                not to share storage with any other tensor of the kernel
+                (not a kernel with a stack tensor): its loads then all
+                run ahead of its stores, where the element loop ran them
+                in turn.  And only in a kernel whose tensors every call
+                has with the layout that was traced: arguments, passed
+                on as they came, and tensors that the kernel makes ahead
+                of its device loops by sizes that its binding is keyed
+                by (a literal, a size of a tensor; ``torch.empty_like``),
+                in host code that does no more than that and name
+                sizes.  The packets rest on a tensor's base, strides and
+                extent as they were traced, and a tensor that the kernel
+                sizes by a number of the call or a module's value, picks
+                or resizes there can differ from the trace at a later
+                call.
             cute_store_packet_tiers: Store a vector lane loop's elements in
                 narrower packets where a row fails the full packet's
                 alignment check at run time (an output whose row stride is
@@ -1435,6 +1480,53 @@ class Config(Mapping[str, object]):
                 kernels, with a random number stream or scratch arguments,
                 and kernels whose writes cannot all be named. The autotuner
                 does not search it: a kernel's isolated timing cannot see it.
+            cute_pdl_detach: Let a ``cute_pdl_defer_wait`` kernel that is
+                captured into a CUDA graph leave the launches ahead of it
+                that it is independent of: neither writes a storage the
+                other reads or writes. A stream orders every kernel behind
+                the one launched before it, so a kernel behind two small
+                kernels it has nothing to do with is launched by the second
+                of them, also with the deferred wait. With this option the
+                launcher makes the captured launch depend, in the graph, on
+                the nearest earlier launches that read or write a storage
+                it writes, or write one it reads (and on any node the
+                launcher has no record of), instead of on the launches it
+                is independent of, which then run beside it. Only launches
+                of kernels whose effects are loads and stores of their
+                tensor arguments leave one another this way (no atomic, no
+                distributed operation, no device print), judged by the
+                allocations of the tensors the launches were given:
+                distinct address ranges are taken for distinct memory, so
+                tensors that map one physical allocation at two addresses
+                must not be passed to such kernels. Every kernel of the
+                graph that writes a storage of such a launch, or reads one
+                that it writes, is ordered with it as the stream ordered
+                them, so replays return what the stream's order returns
+                (two launches that only read a tensor may leave each
+                other); what changes is the
+                order in which launches that are independent write, which
+                only a reader outside the graph that does not wait for it
+                could see. The launch is captured on a stream of the
+                launcher's own and the capturing stream then depends on it
+                as well as on the launches it left, so an event recorded on
+                the capturing stream by any thread covers everything
+                submitted before it. A launch during whose capture another
+                thread submits to the capturing stream is ordered behind
+                what that thread submitted. The launcher looks at the
+                stream once ahead of joining the launch to it and once
+                behind; a capture in which another thread changes what
+                the stream depends on between those two looks (it captures
+                a node there, or makes the stream wait on a node it did
+                not follow) raises ``RuntimeError`` instead of leaving a
+                graph to replay (ahead of the join that is not ordered
+                with the launch, and behind it a wait cannot be told from
+                one ahead). As with ``cute_pdl_defer_wait``, the captured
+                graph's topology and parameter addresses must stay as
+                captured. Off by default; inert without
+                ``cute_pdl_defer_wait``, on the kernels that option cannot
+                shape, for eager launches, and where the launch conflicts
+                with every launch ahead of it. The autotuner does not
+                search it.
             cute_warp_aggregated_atomics: Combine relaxed Int32 zero/one ticket
                 reservations for equal addresses within each active warp. Each
                 lane retains its own valid fetch-add return value. Off by default.
@@ -1661,6 +1753,7 @@ class Config(Mapping[str, object]):
             "cute_early_sweep_loads": cute_early_sweep_loads,
             "cute_cached_gathers": cute_cached_gathers,
             "cute_store_packet_tiers": cute_store_packet_tiers,
+            "cute_realign_packet_loads": cute_realign_packet_loads,
             "cute_defer_tile_reduce": cute_defer_tile_reduce,
             "cute_accumulate_stores": cute_accumulate_stores,
             "cute_staged_store": cute_staged_store,
@@ -1678,6 +1771,7 @@ class Config(Mapping[str, object]):
             "cute_pdl_release": cute_pdl_release,
             "cute_pdl_spread": cute_pdl_spread,
             "cute_pdl_defer_wait": cute_pdl_defer_wait,
+            "cute_pdl_detach": cute_pdl_detach,
             "cute_warp_aggregated_atomics": cute_warp_aggregated_atomics,
             "cute_privatize_atomics": cute_privatize_atomics,
             "cute_packet_prefetch": cute_packet_prefetch,

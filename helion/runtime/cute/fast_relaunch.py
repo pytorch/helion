@@ -11,8 +11,8 @@ guards (the one-call C++ tensor guard, the compiled metadata lambda, the
 packed-argument copy), and :class:`FastRelaunchTable`, the bounded set of
 states a kernel keeps, one per launch metadata; the probe itself stays with
 the launcher because it reads the launcher's test seams.  Leaf module:
-imports ``arg_signature``, ``exchange_workspace``, ``stream_capture`` and
-the Triton launcher's ``PER_THREAD_STREAM``.
+imports ``arg_signature``, ``capture_pdl_launch``, ``exchange_workspace``,
+``stream_capture`` and the Triton launcher's ``PER_THREAD_STREAM``.
 """
 
 from __future__ import annotations
@@ -36,6 +36,7 @@ import torch
 
 from ..triton.launcher import PER_THREAD_STREAM
 from .arg_signature import scalar_of_cache_value
+from .capture_pdl_launch import side_launch_stream
 from .exchange_workspace import new_exchange_workspace
 from .stream_capture import stream_capturing
 
@@ -659,6 +660,13 @@ class CuteFastRelaunch:
                 return FASTPATH_MISS
             if workspaces.resident:
                 workspaces.vouch(raw)
+        if self.capture_contract:
+            # A detached launch of a captured graph goes to its side stream
+            # (``capture_pdl_launch.PendingCaptureLaunch.enqueuing``). It is
+            # captured, so a kernel with workspaces has left above.
+            side = side_launch_stream()
+            if side is not None:
+                raw = side
         with self.lock:
             # The slots are poked in the pre-packed C array of a CuTe DSL
             # ``JitExecutor``; an executor that is not one (test doubles,
@@ -1267,10 +1275,18 @@ def compile_relaunch(
             ]
         else:
             lines.append("        return miss")
-    lines += [
-        "    raw = torch._C._cuda_getCurrentRawStream(device_index)",
-        "    with lock:",
-    ]
+    lines.append("    raw = torch._C._cuda_getCurrentRawStream(device_index)")
+    if state.capture_contract:
+        # A detached launch of a captured graph goes to its side stream
+        # (``capture_pdl_launch.PendingCaptureLaunch.enqueuing``), as in the
+        # general method.
+        namespace["side_launch_stream"] = side_launch_stream
+        lines += [
+            "    side = side_launch_stream()",
+            "    if side is not None:",
+            "        raw = side",
+        ]
+    lines.append("    with lock:")
     for position, writer in state.pointer_writers:
         namespace[f"writer{position}"] = writer
         lines.append(f"        writer{position}.value = pointer{position}")

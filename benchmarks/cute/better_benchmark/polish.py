@@ -377,8 +377,8 @@ def searched_choices(fragment: object) -> tuple[str, ...] | None:
     """The policies a field of a search space offers its search (None: the
     search space has no such field): an enum's ``search_choices`` where it
     narrows them. A backend leaves a value out of the search that its code
-    cannot tell from another (``nc_l2_first`` where the load's source is not
-    read-only)."""
+    cannot tell from another (``nc_l2_first`` on a target that has no
+    read-only packet load)."""
     if not isinstance(fragment, EnumFragment):
         return None
     active = fragment.search_values()
@@ -1411,10 +1411,11 @@ def polished(
     The polish starts from the searches' picks: a record that an earlier
     polish moved is taken back to them first (``searched_record``), and its
     entry names what that polish had accepted (``replaces``).
-    Behind ``autotune.py``'s launch forms (``launch_policy.py``) the picks
-    are the record's ``kernels`` as that pass left them: the kernels in the
-    chosen forms where a variant replaced the searches' picks, which stay
-    under ``tuned_kernels``.
+    Behind ``autotune.py``'s cache forms, launch forms and grid forms
+    (``cache_policy.py``, ``launch_policy.py``, ``grid_policy.py``) the
+    picks are the record's ``kernels`` as those passes left them: the
+    kernels in the chosen forms where a variant replaced the searches'
+    picks, which stay under ``tuned_kernels``.
 
     The returned record is that one with a ``polish`` entry (the log of
     ``polish``, with the GPU, the calls of a sample, what other processes

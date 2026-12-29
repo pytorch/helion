@@ -23,12 +23,14 @@ from helion._testing.cute_grid_lane_jam_kernels import HEAD_ROWS_CONFIG
 from helion._testing.cute_grid_lane_jam_kernels import ROW_NORM_CONFIG
 from helion._testing.cute_grid_lane_jam_kernels import SCALAR_ROWS_CONFIG
 from helion._testing.cute_grid_lane_jam_kernels import SCATTER_CONFIG
+from helion._testing.cute_grid_lane_jam_kernels import SHARED_LOADS_CONFIG
 from helion._testing.cute_grid_lane_jam_kernels import TRANSPOSED_SUM_CONFIG
 from helion._testing.cute_grid_lane_jam_kernels import bias_softmax
 from helion._testing.cute_grid_lane_jam_kernels import bucket_grad_scatter
 from helion._testing.cute_grid_lane_jam_kernels import centered_rows
 from helion._testing.cute_grid_lane_jam_kernels import centered_rows_transposed
 from helion._testing.cute_grid_lane_jam_kernels import doubled_rows_plus_one
+from helion._testing.cute_grid_lane_jam_kernels import gathered_bias_softmax
 from helion._testing.cute_grid_lane_jam_kernels import head_bias
 from helion._testing.cute_grid_lane_jam_kernels import head_bias_softmax_bwd
 from helion._testing.cute_grid_lane_jam_kernels import head_quotients
@@ -449,3 +451,55 @@ def test_jammed_column_stores_are_bitwise_the_rolled_lanes(
     assert torch.equal(total1, total0)
     torch.testing.assert_close(out1.float(), (x.float() * 0.5).to(dtype).float())
     torch.testing.assert_close(total1, (x.float() * 0.5).sum(1), rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize(
+    "knobs",
+    [
+        {},
+        {"num_threads": [1, 1, 1, 32], "reduction_loops": [32]},
+        {"block_sizes": [8, 2, 1], "num_threads": [2, 2, 1, 16]},
+    ],
+    ids=["four_lanes", "eight_lanes", "two_heads_a_cta"],
+)
+def test_lanes_that_share_caches_are_bitwise_the_rolled_lane_loop(
+    knobs: dict[str, object],
+) -> None:
+    # Swin's window softmax over rows of 49 keys: the batches a thread holds
+    # share the position index, which the jam loads once into one register
+    # cache, and the bias gathered through it, which each sweep gathers once
+    # for them; each lane keeps the caches of its own scores and mask row.
+    # The mask rows hold ``-inf``.
+    torch.manual_seed(0)
+    scores = torch.randn(8, 4, 6, 49, device=DEVICE, dtype=torch.bfloat16) * 4
+    index = torch.randint(0, 13, (6, 49), device=DEVICE)
+    table = torch.randn(13, 4, device=DEVICE, dtype=torch.bfloat16)
+    mask = torch.zeros(4, 6, 49, device=DEVICE, dtype=torch.bfloat16)
+    mask[1:, :, ::5] = float("-inf")
+    config = {**SHARED_LOADS_CONFIG, **knobs}
+
+    def run(jam: bool) -> torch.Tensor:
+        kernel = helion.kernel(
+            gathered_bias_softmax,
+            backend="cute",
+            static_shapes=True,
+            config=helion.Config(**config, cute_grid_lane_jam=jam),
+        )
+        code, out = code_and_output(kernel, (scores, index, table, mask))
+        # The jam ran and kept the shared caches whole, or the comparison
+        # would be of the rolled loop with itself.
+        assert ("_fuse_cache_2_lane0" in code) is jam
+        assert "_fuse_cache_0 = cute.make_rmem_tensor(" in code
+        return out
+
+    expected = run(False)
+    actual = run(True)
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+    logits = (
+        scores.float()
+        + table.float()[index].permute(2, 0, 1)[None]
+        + mask.float()[torch.arange(8, device=DEVICE) % 4][:, None]
+    )
+    torch.testing.assert_close(
+        actual.float(), torch.softmax(logits, dim=-1), rtol=2e-2, atol=1e-3
+    )

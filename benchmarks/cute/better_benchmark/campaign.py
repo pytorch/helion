@@ -41,7 +41,8 @@ The jobs:
   ``<run>/logs/search/<repro>__<shape>__<backend>/search.csv`` (``SEARCH_LOG``;
   ``--no-search-logs`` keeps none), so a campaign's searches can be analysed
   afterwards without replaying them. A CuTe autotune in the port regime
-  chooses the port's launch forms behind its searches (``launch_policy.py``,
+  chooses the port's cache forms, launch forms and grid forms behind its
+  searches (``cache_policy.py``, ``launch_policy.py``, ``grid_policy.py``,
   within ``--autotune-timeout-s``) and
   ends with the polish of the port's cache hints (``polish.py``), for which
   the job may run ``--polish-timeout-s`` beyond ``--autotune-timeout-s``;

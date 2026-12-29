@@ -47,7 +47,9 @@ from .ring_mma_dot import RingMmaNotApplied
 from .ring_mma_dot import ring_mma_off_config
 from .sink_vector_loops import VloopSinkNotApplied
 from .sink_vector_loops import vloop_sink_off_config
+from .state import collect_lane_reduces
 from .state import cute_env_state
+from .state import lane_reduce_lists
 from .tcgen05.merged_phase_sync import build_stage_sync_plans
 from .tcgen05_constants import TCGEN05_MERGE_ROOTS_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_PROLOGUE_PRECOPY_CONFIG_KEY
@@ -668,7 +670,11 @@ class CuteRegeneration(RetryPolicy):
         physical_views = env_state.physical_view_sites
         env_state.physical_view_sites = frozenset()
         try:
-            yield
+            with collect_lane_reduces() as functions:
+                yield
+            # The device functions of a call that returns are its caller's.
+            if lists := lane_reduce_lists():
+                lists[-1].extend(functions)
         finally:
             env_state.register_tile_disabled = register_tiles_disabled
             env_state.vloop_sink_reduction_layout_planned = layout_planned
@@ -686,6 +692,8 @@ class CuteRegeneration(RetryPolicy):
         env = CompileEnvironment.current()
         env_state = cute_env_state(env)
         env_state.vloop_sink_reduction_layout_planned = False
+        # (the pass that raised is no part of the kernel)
+        lane_reduce_lists()[-1].clear()
         if isinstance(signal, ScanViewsUnplaced):
             if signal.root_id in env_state.unplaced_scan_views:
                 return None

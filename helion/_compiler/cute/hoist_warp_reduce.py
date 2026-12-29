@@ -35,6 +35,28 @@ mi update) run once instead of V times.
 The pass is conservative: it only triggers for the well-defined "V-loop
 contains a warp_reduction" pattern, and bails out if the structure is
 unexpected.
+
+Per-element statements behind the last reduce (``out[tile] = x`` behind the
+reductions over ``x``, ``out[tile] = v - v.sum()``) run in a V-loop of
+their own behind the hoisted reduces and the scalar statements, with the
+lane values they read recomputed: where the tile program runs them.
+``_trailing_vloop_members`` says when that loop computes what the
+statements compute in place; otherwise the V-loop is left alone, as it is
+when a per-lane statement between two reduces would have no place in the
+form with a trailing loop, or when a reduce statement holds, beside its
+reduce call's input, more than values that are the same in every lane by
+their form (``_reduce_statement_is_plain``).  A V-loop with no per-lane
+statement behind its last reduce is hoisted without that loop: its
+per-lane statements ahead of the first reduce that no reduction reads (the
+elements of a store) run in the first reduction's fold loop
+(``_is_side_computation``, ``element_store``), and one between two reduces
+keeps the loop.  A loop with both, a per-lane statement ahead of the first
+reduce that no reduction reads and one behind the last reduce, is left
+alone, also where only the statements behind the last reduce read the
+first: the trailing loop asks that every per-lane statement ahead of the
+first reduce be register work that a reduction reads, and every one
+between two reduces register work that a reduction or a trailing
+statement reads (``_trailing_vloop_keeps_the_body``).
 """
 
 from __future__ import annotations
@@ -48,16 +70,33 @@ from typing import cast
 
 from ... import exc
 from ..ast_extension import statement_from_string
+from ..ast_read_writes import HELION_ATOMIC_ADD_VALUE_LANES_ATTR
 from ..ast_read_writes import HELION_VEC_LANE_OF_ATTR
+from ..ast_read_writes import binding_field
+from ..ast_read_writes import binding_targets
+from ..ast_read_writes import target_leaves
+from ..ast_read_writes import target_names
 from ._ast_pass_utils import _is_proven_relocatable_assignment
 from ._ast_pass_utils import _is_proven_relocatable_call
 from ._ast_pass_utils import assigned_name
 from ._ast_pass_utils import constexpr_v_loop
 from ._ast_pass_utils import loop_extent
-from ._ast_pass_utils import names_read
 from ._ast_pass_utils import names_written
 from ._ast_pass_utils import tensor_roots_may_alias
+from .fold_lane_reductions import _IDEMPOTENT_OPS
+from .fold_lane_reductions import _appended_lists
+from .fold_lane_reductions import _is_pure
+from .fold_lane_reductions import _reduce_calls
+from .fold_lane_reductions import _reduce_helper
+from .fold_lane_reductions import _reduce_op
 from .fold_lane_reductions import fold_site_identity
+from .lane_memory_order import _SPELLED_MODULES
+from .lane_memory_order import INDEX_CALLS
+from .lane_memory_order import MemoryFacts
+from .lane_memory_order import stores_by_lane_list
+from .lane_statements import emitted_forms_only
+from .packet_access import is_store_call
+from .packet_access import store_pointer
 from .reduce_call import CLUSTER_REDUCES
 from .reduce_call import LANE_FOLD_REDUCES
 from .reduce_call import direct_reduction_op
@@ -68,6 +107,9 @@ from .unroll_lane_loads import _loop_trips
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Collection
+    from collections.abc import Iterable
+    from collections.abc import Iterator
     from collections.abc import Mapping
     from collections.abc import Sequence
 
@@ -166,6 +208,145 @@ def _find_warp_reduce_in_expr(
     return None
 
 
+# What a reduce statement may hold beside its reduce call's input where the
+# hoist forms a trailing loop (``_PlainScalars``): the calls of the DSL's
+# modules that only compute a value, calls of these builtins, and the
+# components of the device's indices.
+_PLAIN_CALLEE_ROOTS = frozenset({"cutlass", "cute"})
+_PLAIN_BUILTINS = frozenset({"float", "int", "bool"})
+
+
+class _PlainScalars:
+    """Which expressions of a V-loop's ``body`` are the same in every V
+    lane by their form alone: arithmetic and comparisons over constants,
+    components of the device's indices (``cute.arch.thread_idx()[0]``),
+    calls of the DSL's modules that only compute a value
+    (``cutlass.Float32(...)``, ``cute.arch.fmax(...)``: no load, and
+    nothing with an effect, which would run once where the loop ran it
+    per lane) and of ``float``, ``int`` and ``bool``, and names: one the
+    loop does not bind, or one that every statement of the loop that may
+    bind it binds by a plain assignment, as a statement of the body
+    itself, of such an expression.  Any other subscript, an attribute
+    read, any other call and the lane variable are not: a name's text
+    does not say what a cache holds or what a helper returns."""
+
+    def __init__(self, body: list[ast.stmt], vec_lane_var: str | None) -> None:
+        self.writers: dict[str, list[ast.stmt]] = {}
+        for stmt in body:
+            for name in names_written(stmt):
+                self.writers.setdefault(name, []).append(stmt)
+        self.lane = vec_lane_var
+        # (a name found on a cycle of bindings is not plain from wherever
+        # it is asked for, so what was found once holds)
+        self.names: dict[str, bool] = {}
+
+    def name(self, name: str, active: frozenset[str]) -> bool:
+        if name == self.lane or name in active:
+            return False
+        if name not in self.names:
+            self.names[name] = all(
+                isinstance(stmt, ast.Assign)
+                and len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Name)
+                and self.expression(stmt.value, None, active | {name})
+                for stmt in self.writers.get(name, ())
+            )
+        return self.names[name]
+
+    def expression(
+        self,
+        node: ast.AST,
+        hole: ast.AST | None = None,
+        active: frozenset[str] = frozenset(),
+    ) -> bool:
+        """Whether ``node`` is such an expression; its subtree ``hole`` is
+        not looked into."""
+        if node is hole or isinstance(node, ast.Constant):
+            return True
+        if isinstance(node, ast.Name):
+            return isinstance(node.ctx, ast.Load) and self.name(node.id, active)
+        if isinstance(node, ast.UnaryOp):
+            operands: list[ast.expr] = [node.operand]
+        elif isinstance(node, ast.BinOp):
+            operands = [node.left, node.right]
+        elif isinstance(node, ast.BoolOp):
+            operands = node.values
+        elif isinstance(node, ast.Compare):
+            operands = [node.left, *node.comparators]
+        elif isinstance(node, ast.IfExp):
+            operands = [node.test, node.body, node.orelse]
+        elif isinstance(node, ast.Subscript):
+            # A component of a device index.
+            index = node.value
+            return (
+                isinstance(node.slice, ast.Constant)
+                and isinstance(index, ast.Call)
+                and not index.args
+                and not index.keywords
+                and ast.unparse(index.func) in INDEX_CALLS
+                and not self.writers.keys() & _PLAIN_CALLEE_ROOTS
+            )
+        elif isinstance(node, ast.Call):
+            callee = node.func
+            if isinstance(callee, ast.Name):
+                roots = _PLAIN_BUILTINS
+            else:
+                roots = _PLAIN_CALLEE_ROOTS
+                while isinstance(callee, ast.Attribute):
+                    callee = callee.value
+            if (
+                not isinstance(callee, ast.Name)
+                or callee.id not in roots
+                or callee.id in self.writers
+                or any(keyword.arg is None for keyword in node.keywords)
+                or not _is_proven_relocatable_call(node, allow_load=False)
+            ):
+                return False
+            operands = [*node.args, *(keyword.value for keyword in node.keywords)]
+        else:
+            # (an attribute read, a starred argument, a lambda ...)
+            return False
+        return all(self.expression(operand, hole, active) for operand in operands)
+
+
+def _reduce_statement_is_plain(
+    body: list[ast.stmt], reduce_stmt_indices: set[int], vec_lane_var: str | None
+) -> bool:
+    """Whether every reduce statement of ``body`` is, beside its reduce
+    call's input, the same in every V lane by its form (``_PlainScalars``):
+    what stands around the call, and the call's other arguments.
+
+    A reduce statement is hoisted whole and runs once, behind its fold.
+    Anything of it that differs per V lane (``s = reduce(v) + v``, a value
+    the lane before left, an element of a register cache the loop fills)
+    would be the last lane's there, and the trailing loop would store what
+    is computed from it for every element.  The rule is by form: it asks
+    for no proof about a value it cannot read off the statements, and
+    declines such a statement."""
+    plain = _PlainScalars(body, vec_lane_var)
+    for index in sorted(reduce_stmt_indices):
+        rhs = _assignment_rhs(body[index])
+        assert rhs is not None
+        found = _find_warp_reduce_in_expr(rhs)
+        assert found is not None
+        call = found[2]
+        # Around the call (the call stands for a scalar of its own), and
+        # inside it everything but the input, which the fold reduces.
+        if (
+            not plain.expression(rhs, hole=call)
+            or any(keyword.arg is None for keyword in call.keywords)
+            or not all(
+                plain.expression(argument)
+                for argument in (
+                    *call.args[1:],
+                    *(keyword.value for keyword in call.keywords),
+                )
+            )
+        ):
+            return False
+    return True
+
+
 def _names_written(node: ast.stmt) -> set[str]:
     """Collect names written by an assignment statement (LHS Name targets)."""
     written: set[str] = set()
@@ -244,6 +425,7 @@ def _reduce_reads_a_partial(
     body: list[ast.stmt],
     reduce_inputs: Mapping[int, str],
     rename_groups: Mapping[str, str],
+    unfolded_inputs: Mapping[int, set[str]] | None = None,
 ) -> bool:
     """Whether a reduce of the lane body ``body`` takes an input computed
     from a reduce's result (``reduce_inputs``: the name each reduce
@@ -269,6 +451,11 @@ def _reduce_reads_a_partial(
     of its elements, and an ``if``, whether or not every path of it binds
     the name).  The names only grow from lane to lane, so that ends.
 
+    ``unfolded_inputs`` holds, by the statement's index, the names that the
+    reduces the hoist does not fold read as their inputs: such a reduce
+    reads a partial like any other, and its own result starts none here
+    (it is a value of the lane to the statements behind it).
+
     Not followed: a result that leaves the names, through memory (a store
     to a tensor that a later statement loads) or through a call that
     changes one of its arguments.  A statement other than an assignment
@@ -284,6 +471,8 @@ def _reduce_reads_a_partial(
         carried = set(partials)
         for index, stmt in enumerate(body):
             written = final(names_written(stmt))
+            if final(set((unfolded_inputs or {}).get(index, ()))) & partials:
+                return True
             if index in reduce_inputs:
                 if final({reduce_inputs[index]}) & partials:
                     return True
@@ -294,6 +483,714 @@ def _reduce_reads_a_partial(
                 isinstance(stmt, ast.AnnAssign) and stmt.value is not None
             ):
                 partials -= written
+    return False
+
+
+def _lambda_parameters(node: ast.Lambda) -> set[str]:
+    """The names of ``node``'s own parameters: not those of a lambda that
+    one of its defaults holds, which the enclosing scope evaluates."""
+    args = node.args
+    own = (*args.posonlyargs, *args.args, args.vararg, *args.kwonlyargs, args.kwarg)
+    return {arg.arg for arg in own if arg is not None}
+
+
+def _nodes_in_scope(
+    node: ast.AST, own: frozenset[str] = frozenset()
+) -> list[tuple[ast.AST, frozenset[str]]]:
+    """Each node under ``node``, once for each place it stands at, with
+    the parameters of the lambdas in whose body that place is: a name
+    among them reads the lambda's parameter there, no value of a kernel
+    that is spelled the same (``_names_by_place``).  By the place and not
+    by the node, since one node may stand at several places of a tree,
+    inside a lambda and outside it; a lambda's defaults stand outside."""
+    found: list[tuple[ast.AST, frozenset[str]]] = []
+    pending = [(node, own)]
+    while pending:
+        node, own = pending.pop()
+        found.append((node, own))
+        if isinstance(node, ast.Lambda):
+            inside = own | _lambda_parameters(node)
+            pending.extend(((node.args, own), (node.body, inside)))
+        else:
+            pending.extend((child, own) for child in ast.iter_child_nodes(node))
+    return found
+
+
+def names_read(node: ast.AST) -> set[str]:
+    """The names read anywhere under ``node`` (``_ast_pass_utils``'s, for
+    this module), but for a lambda's reads of its own parameters: the
+    combiner that a product or an ``any`` on one warp is emitted with
+    (``lambda a, b: a * b``) reads no value of a kernel that is spelled
+    ``a`` or ``b``."""
+    return {
+        child.id
+        for child, own in _nodes_in_scope(node)
+        if isinstance(child, ast.Name)
+        and isinstance(child.ctx, ast.Load)
+        and child.id not in own
+    }
+
+
+def _names_by_place(
+    node: ast.AST,
+    without: Collection[str] = (),
+    unread: Callable[[ast.Call], int | None] | None = None,
+) -> tuple[set[str], set[str], set[str]]:
+    """The names ``node`` reads, those it binds and those whose element or
+    attribute it stores into, each by the place the name stands at and
+    whatever context it carries there: a generated target may carry Load
+    (``binding_field``), and binds its name and is no read of it all the
+    same.  The base of a target that is an element or an attribute
+    (``scratch[0] = m``) is stored into, and read.  A ``case`` binds the
+    names its pattern captures.  A lambda's parameters are its own names:
+    of its body the other names are read, and its defaults.  ``without``
+    names the fields of ``node`` itself that are left out: the statement
+    lists of a compound statement, where its header alone is read.
+    ``unread`` gives, for a call, the first of its positional arguments
+    that is left out with those behind it (None: all are read): a place
+    is left out once, however many such calls stand around it."""
+    read: set[str] = set()
+    bound: set[str] = set()
+    stored: set[str] = set()
+
+    def walk(node: ast.AST, target: bool, without: Collection[str] = ()) -> None:
+        if target:
+            for leaf in target_leaves(node):
+                if isinstance(leaf, ast.Name):
+                    bound.add(leaf.id)
+                    continue
+                base = leaf
+                while isinstance(base, (ast.Subscript, ast.Attribute)):
+                    base = base.value
+                if isinstance(base, ast.Name):
+                    stored.add(base.id)
+                walk(leaf, False)
+            return
+        if isinstance(node, ast.Name):
+            read.add(node.id)
+            return
+        if isinstance(node, ast.Lambda):
+            # The combiner of an emitted reduce (``lambda a, b: a * b``, a
+            # product or an ``any`` on one warp) reads its parameters, not
+            # the kernel's values spelled the same: a kernel's ``a`` that
+            # takes the reduce's result is not computed from itself.
+            for default in (*node.args.defaults, *node.args.kw_defaults):
+                if default is not None:
+                    walk(default, False)
+            body = _names_by_place(node.body, unread=unread)[0]
+            read.update(body - _lambda_parameters(node))
+            return
+        if (
+            unread is not None
+            and isinstance(node, ast.Call)
+            and (first := unread(node)) is not None
+        ):
+            for child in (node.func, *node.args[:first], *node.keywords):
+                walk(child, False)
+            return
+        if isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+            bound.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            bound.add(node.rest)
+        targets = binding_field(node)
+        for field, value in ast.iter_fields(node):
+            if field in without:
+                continue
+            for child in value if isinstance(value, list) else (value,):
+                if isinstance(child, ast.AST):
+                    walk(child, field == targets)
+
+    walk(node, False, without)
+    return read, bound, stored
+
+
+# What a statement under a condition that holds a reduce reads, to
+# ``_stores_a_partial``: no name of a kernel.
+_PARTIAL_CONDITION = "<a condition that reduces>"
+
+
+def _copied_name(stmt: ast.AST) -> tuple[str, str] | None:
+    """The one name that the plain assignment ``stmt`` binds and the name
+    whose value it copies into it, or None: through dtype conversions, and
+    through the cast that ends a loop's body for a carried value whose type
+    the body may change (``joined = _cute_join_cast(value, before)``,
+    ``loop_carries._cast_carries``)."""
+    if not (
+        isinstance(stmt, ast.Assign)
+        and len(stmt.targets) == 1
+        and isinstance(target := stmt.targets[0], ast.Name)
+    ):
+        return None
+    value = _strip_dtype_wrap(stmt.value)
+    if (
+        isinstance(value, ast.Call)
+        and ast.unparse(value.func) == "_cute_join_cast"
+        and value.args
+    ):
+        value = _strip_dtype_wrap(value.args[0])
+    return (target.id, value.id) if isinstance(value, ast.Name) else None
+
+
+def _stores_a_partial(
+    vloop: ast.For,
+    rename_groups: Mapping[str, str],
+    own_block_sites: Mapping[str, set[tuple[str, str]]] | None = None,
+    running_sums: Collection[str] = (),
+) -> str | None:
+    """Why a vector lane loop (``vec_lane_*``) left in place stores its
+    lanes' partials over the block, or None: a statement of its body takes
+    a lane's entry of a store from a value computed from a lane's partial.
+    The entry is an append to a list (``_appends_to_a_list``: a lane of a
+    packet store), or a write to memory at an address that reads a value
+    of the lane (``_memory_writes``): the element that a tensor which
+    takes no packet store gets (a view of column stride 2, a store under
+    the mask of dynamic shapes), and the element an atomic adds to
+    (``hl.atomic_add(out, [tile_m, tile_n], total[:, None].expand_as(v))``).
+    So is an ``hl.atomic_add`` whose update value spans the loop's tile
+    axis (``_adds_for_each_element``), wherever it goes, in a loop that
+    holds a reduction over its own block (``_added_lane``, by
+    ``own_block_sites``): the program adds the value once for every
+    element of the tile, and each lane's adds would take that lane's
+    partial (``hl.atomic_add(count, [0], v - total[:, None])``,
+    ``hl.atomic_add(count, [0], top[:, None].expand_as(v))``).
+    A store at an address that is the same in every lane (a row output
+    written inside the sweep, ``row[tile_m] = top``) is no lane's entry:
+    every lane stores there and the last lane's store stands.  It is
+    refused for a partial as well, but for a value that is in the last
+    lane what the statement would store behind the loop: the carry as the
+    lane ends (``total = total + sum(v)``, then ``row[tile_m] = total``),
+    below.
+    An atomic at such an address counts every lane's value and is not
+    judged, which is right where the lanes' values make up the block's:
+    the scalar matmul fallback's ``hl.atomic_add`` of each K lane's own
+    partial sum, whose value does not span K, and an ``hl.atomic_max`` of
+    the lane's own maximum.  Another operation than an add of a value
+    that does not make up the block's is wrong and not asked here
+    (KNOWN_GAPS.md, vector-lane-reduction-hoist).
+
+    In a loop left in place a cross-thread reduce gives one lane's share of
+    the reduction over the block, and a lane's entry is stored once a lane.
+    Computed from a partial of its lane, the entry holds it where the
+    program stores the block's reduction
+    (``out[tile] = amax(v).expand_as(v)`` beside a store of ``v * 2`` that
+    keeps the loop).  Computed from a value the loop carries, it holds the
+    partials of the lanes before where the program stores the value from
+    ahead of the block (``out[tile] = total.expand_as(v)``, or ``v -
+    total``, ahead of ``total = total + sum(v)``).
+
+    A partial starts in the names of a statement that holds a reduce whose
+    input reads a value of the lane, or a reduce of any input whose op
+    does not give a value back from copies of it: a sum or a product of a
+    value that no lane feeds is short by the thread's lanes, where a
+    maximum, a minimum or an ``any`` of it is that value in every lane
+    (``_IDEMPOTENT_OPS``).
+
+    At an address that is the same in every lane the last lane's store
+    stands, so a value is right there where the last lane holds what the
+    statement would store behind the loop.  That is the value a carry has
+    as the lane ends, and a value computed from such values and from no
+    other partial.  A name holds it behind a plain assignment that computes
+    it from the value the name had when the lane began (``total = total +
+    sum(v)``, through the names in between, each element of an unpacking
+    assignment from its own value), once no statement that runs later in
+    the lane changes the name.  So does the value that a later statement of
+    its list casts into such a carry (``_copied_name``: ``carry =
+    _cute_join_cast(value, before)``, which ends a loop's body for a carry
+    whose type the body may change, a 16-bit float, an integer or a
+    boolean, and an arm of an ``if`` for every tensor that the other path
+    leaves alone; its second argument says the type and is no value read).
+    What the carry is worth is not asked: one that takes the reduce's
+    result another way than by the reduce's own combine (``total = total *
+    0.5 + sum(v)``, a maximum of sums) is the same value behind the loop,
+    where the program reads it too (KNOWN_GAPS.md,
+    vector-lane-reduction-hoist).  The reduce's result, a value computed
+    from it that is no carry, the carry ahead of its update (short of its
+    lane's share) and the carry between two updates are one lane's and are
+    refused.  So is the carry's new value spelled inline ahead of its
+    update (``row[tile_m] = total + part``, then ``total = total + part``),
+    which the last lane would store right: no name holds it as the lane
+    ends; bound to a name that the carry then takes (``new = total +
+    part``, ``row[tile_m] = new``, ``total = new``) it is the carry as the
+    lane ends.  A sum of one of ``running_sums`` (the scalar matmul
+    fallback's ``dot_acc``, a thread's sum of the products of every K lane
+    so far, which the fallback zeroes once ahead of the K loop) behind its
+    last update is in the last lane the sum that the hoisted form reduces
+    once behind the loop, and no lane's share to this: the products of
+    every K tile so far, the contraction where K is one tile and in the
+    last tile.  What a name holds this way is followed on every path.  The
+    lists of an ``if`` start from what the names hold ahead of it, and
+    behind it a name holds such a value where it does on each path, the one
+    past an ``if`` without an ``else`` among them, for whatever reason: a
+    carry that one arm updates (``if tile_n.begin < 256: total = total +
+    part``) or resets, a snapshot of the carry that one arm takes; a name
+    that is the reduce's result on one path does not.  In a loop a name
+    that the loop binds holds such a value where it does ahead of the loop
+    and behind every trip, and behind the loop where it does on the path
+    without a trip and behind the last one; a name that an ``if`` in the
+    loop changes on some trips alone is not followed.  The lists of any
+    other compound statement start without the names it binds, and behind
+    it nothing of them is known.  A value assigned under a condition is
+    computed from what the condition reads as well (``if part > best: best
+    = part`` is a carry), and under a condition on a lane's own partial, or
+    on a name that depends on the lane other than through a reduce (the
+    lane's index, its element, a condition computed from one), it is one
+    lane's unless it is the carry as the lane ends.  A store under a
+    condition on a partial, the carry among them, is refused whatever it
+    stores, and a store of a partial under a condition on a value of the
+    lane: the lanes ahead of the last would decide it, and the last lane
+    need not store at all.  The first takes a value that reads no partial
+    with it (a flag, ``if top > bound: row[tile_m] = 1.0``), which is
+    right where some lane's share meets the condition exactly where the
+    block's does (a maximum above a bound, a minimum below one) and wrong
+    for a sum or where every lane has to agree; the check does not tell
+    them apart.
+
+    The names that hold a value of the lane, and those that hold a value
+    computed from a partial, are found by running the body lane after
+    lane, names compared as the final rename leaves them
+    (``rename_groups``; the loop's lane variable among them), until a lane
+    ends with the names the lane before it ended with.  A statement that
+    reads such a name passes it on to every name it binds or stores an
+    element into; a plain assignment that reads none binds the names of its
+    targets anew.  What a statement reads and binds goes by the place of
+    each name (``_names_by_place``): a target binds its name and does not
+    read it, whatever context it carries.  The statements of a compound
+    statement are run in their order.  Each reads, beside its own names,
+    the names that the conditions and loop headers around it read (an
+    entry under a condition on a partial takes the partial), and a
+    condition that holds such a reduce itself is a partial to what stands
+    under it.  The arms of an ``if`` start from the names ahead of it; the
+    statement lists of any other compound statement start from those and
+    the names its earlier lists ended with, and a loop's body is run until
+    it ends with names it started from.  Behind an ``if`` with an ``else``
+    a name holds what it held at the end of one of the two arms; behind
+    any other compound statement, what it held ahead of it or at the end
+    of one of its lists.  A statement list is read to its end: a
+    ``break``, a ``continue`` or a ``raise`` that leaves it early is not
+    followed (the device walk rejects them in a kernel).
+    """
+    if not (
+        isinstance(vloop.target, ast.Name) and vloop.target.id.startswith("vec_lane")
+    ) or not any(
+        _appends_to_a_list(stmt) or _memory_writes(stmt) for stmt in vloop.body
+    ):
+        return None
+
+    def name_of(name: str) -> str:
+        return rename_groups.get(name, name)
+
+    def final(names: Collection[str]) -> set[str]:
+        return set(map(name_of, names))
+
+    def read_by(node: ast.AST) -> set[str]:
+        return final(_names_by_place(node)[0])
+
+    changes: dict[int, frozenset[str]] = {}
+
+    def changed_by(node: ast.AST) -> frozenset[str]:
+        """The names ``node`` binds or stores into, at any depth."""
+        if id(node) not in changes:
+            _read, bound, stored = _names_by_place(node)
+            changes[id(node)] = frozenset(final(bound | stored))
+        return changes[id(node)]
+
+    def changed_behind(statements: Sequence[ast.AST]) -> list[frozenset[str]]:
+        """For each of ``statements``, the names that those behind it
+        change."""
+        behind: list[frozenset[str]] = []
+        changed: frozenset[str] = frozenset()
+        for stmt in reversed(statements):
+            behind.append(changed)
+            changed |= changed_by(stmt)
+        return behind[::-1]
+
+    lane = _added_lane(vloop, own_block_sites or {})
+    running = final(running_sums)
+
+    def value_reads(node: ast.AST, reduced: bool = True) -> set[str]:
+        """The names from whose values ``node`` computes: those it reads,
+        but for a name that only says a type, in the second argument of
+        the cast of a value into a carry's type (``_cute_join_cast(value,
+        before)``).  Without ``reduced``, but for a name that only a
+        cross-thread reduce reads as well.  Each by the place it stands
+        at (``_names_by_place``): a name is left out where it stands in
+        such an argument, and read where it stands anywhere else."""
+
+        def unread(call: ast.Call) -> int | None:
+            if ast.unparse(call.func) == "_cute_join_cast":
+                return 1
+            return 0 if not reduced and _reduce_helper(call) is not None else None
+
+        return final(_names_by_place(node, unread=unread)[0])
+
+    def computed_from(
+        stmt: ast.AST, origins: Mapping[str, set[str]], ruled: frozenset[str]
+    ) -> dict[str, set[str]]:
+        """For each name that the plain assignment ``stmt`` binds, the names
+        from whose values at the start of the lane it is computed, each
+        element of a tuple from its own value: those its value reads, and
+        ``ruled``, those that the conditions around it were computed from
+        (``if part > best: best = part`` takes ``best`` or ``part``)."""
+        found: dict[str, set[str]] = {}
+        if not isinstance(stmt, ast.Assign):
+            return found
+        for target in stmt.targets:
+            pairs: list[tuple[ast.expr, ast.expr]] = [(target, stmt.value)]
+            if (
+                isinstance(target, (ast.Tuple, ast.List))
+                and isinstance(stmt.value, (ast.Tuple, ast.List))
+                and len(target.elts) == len(stmt.value.elts)
+                and not any(
+                    isinstance(elt, ast.Starred)
+                    for elt in (*target.elts, *stmt.value.elts)
+                )
+            ):
+                pairs = list(zip(target.elts, stmt.value.elts, strict=True))
+            for bound, value in pairs:
+                sources = ruled.union(
+                    *(origins.get(name, {name}) for name in value_reads(value))
+                )
+                for name in final(target_names(bound)):
+                    found[name] = found.get(name, set()) | sources
+        return found
+
+    def run(
+        statements: Sequence[ast.AST],
+        of_lane: set[str],
+        partials: set[str],
+        direct: set[str],
+        under: frozenset[str],
+        whole: set[str],
+        origins: dict[str, set[str]],
+        later: frozenset[str] = frozenset(),
+        cast_behind: Mapping[str, set[str]] | None = None,
+        ruled: frozenset[str] = frozenset(),
+    ) -> str | None:
+        """``direct`` holds the names that depend on the lane other than
+        through a reduce: the lane variable, and the names of a statement
+        that reads one outside a reduce's arguments, or under a condition
+        on one.  ``whole`` holds the names whose value is, in the last
+        lane, what they hold behind the loop, and ``origins`` the names
+        whose values from the start of the lane each name bound since was
+        computed from.  ``later`` are the names that a statement which runs
+        behind ``statements`` in the lane changes, ``cast_behind`` the
+        carries that such a statement casts a value into, by the value's
+        name, and ``ruled`` the names that the conditions around
+        ``statements`` were computed from."""
+        behind = changed_behind(statements)
+        # The carries that a statement of the list casts a value into (a
+        # carry whose type the list may change ends it with ``carry =
+        # _cute_join_cast(value, before)``), by the value's name and with
+        # the place of the cast: those that no later statement changes.
+        casts: dict[str, list[tuple[str, int]]] = {}
+        for index, stmt in enumerate(statements):
+            copy = _copied_name(stmt)
+            if copy is not None and name_of(copy[0]) not in later | behind[index]:
+                casts.setdefault(name_of(copy[1]), []).append((name_of(copy[0]), index))
+
+        def cast_into(name: str, index: int) -> set[str]:
+            """The carries that a cast behind the statement ``index`` copies
+            the value of ``name`` into."""
+            found = {carry for carry, at in casts.get(name, ()) if at > index}
+            return found | (cast_behind or {}).get(name, set())
+
+        def ends_the_lane(
+            name: str, held: Mapping[str, set[str]], after: frozenset[str], index: int
+        ) -> bool:
+            """Whether ``name`` holds the carry as the lane ends: no
+            statement that runs later in the lane changes it, and it is
+            computed (``held``) from the value that it had when the lane
+            began, or that the carry had which a later cast copies it
+            into."""
+            carries = {name} | cast_into(name, index)
+            return name not in after and bool(held.get(name, {name}) & carries)
+
+        for index, stmt in enumerate(statements):
+            # Of a compound statement its own expressions are read here (a
+            # condition, a loop's header), its statement lists below.
+            lists = [
+                children
+                for field in _STATEMENT_LISTS
+                if isinstance(children := getattr(stmt, field, None), list) and children
+            ]
+            own: list[ast.AST] = [stmt]
+            if lists:
+                own = [
+                    node
+                    for field, value in ast.iter_fields(stmt)
+                    if field not in _STATEMENT_LISTS
+                    for node in (value if isinstance(value, list) else [value])
+                    if isinstance(node, ast.AST)
+                ]
+            read, written, stored = map(
+                final, _names_by_place(stmt, _STATEMENT_LISTS if lists else ())
+            )
+            reads = under | read
+            # The names a plain assignment binds anew: its own targets.
+            anew: set[str] = set()
+            if isinstance(stmt, ast.Assign):
+                anew = final(set().union(*map(target_names, stmt.targets)))
+            # The names that a statement which runs behind this one in the
+            # lane changes.
+            after = later | behind[index]
+            # The reduces that start a partial.  Each gives one lane's
+            # share, but a sum of a matmul's running sum that no later
+            # statement changes: in the last lane, the sum that the hoisted
+            # form reduces once behind the loop.
+            shares = [
+                not (
+                    _reduce_op(call) == "sum"
+                    and call.args
+                    and isinstance(summed := call.args[0], ast.Name)
+                    and name_of(summed.id) in running - after
+                )
+                for node in own
+                for call in _reduce_calls(node)
+                if _reduce_op(call) not in _IDEMPOTENT_OPS
+                or (call.args and (read_by(call.args[0]) | under) & of_lane)
+            ]
+            reduces = bool(shares)
+            lanes_share = any(shares)
+            # The partials that the statement computes from and that are
+            # one lane's own, not the block's in the last lane; and those
+            # that the conditions around it read.
+            values = set().union(*map(value_reads, own))
+            lanes_own = (values & partials) - whole
+            decided = under & partials
+            if reduces or reads & partials:
+                if any(_appends_to_a_list(node) for node in own):
+                    return (
+                        "a lane's entry is appended to a list from one V "
+                        f"lane's partial ({ast.unparse(stmt)})"
+                    )
+                writes = [write for node in own for write in _memory_writes(node)]
+                for replaces, addresses in writes:
+                    if any(read_by(address) & of_lane for address in addresses):
+                        return (
+                            "an element is stored at an address of the lane from "
+                            f"one V lane's partial ({ast.unparse(stmt)})"
+                        )
+                    if replaces and (
+                        lanes_share or lanes_own or decided or under & of_lane
+                    ):
+                        return (
+                            "a value computed from one V lane's partial is "
+                            "stored at an address that is the same in every "
+                            f"lane ({ast.unparse(stmt)})"
+                        )
+                if lane is not None and any(
+                    _adds_for_each_element(node, lane) for node in own
+                ):
+                    return (
+                        "an atomic adds a value computed from one V lane's "
+                        f"partial for each element of the lane ({ast.unparse(stmt)})"
+                    )
+                partials |= written | stored
+            else:
+                partials -= anew
+            if reads & of_lane:
+                of_lane |= written | stored
+            else:
+                of_lane -= anew
+            outside = set().union(*(value_reads(node, False) for node in own))
+            if (under | outside) & direct:
+                direct |= written | stored
+            else:
+                direct -= anew
+            # What the names it binds anew were computed from, and whether
+            # they hold in the last lane what they hold behind the loop: a
+            # value computed from no partial that is a lane's own, under no
+            # condition on one or on a name that depends on the lane other
+            # than through a reduce, or the carry as the lane ends, under
+            # its own name or under the name of the value that a later cast
+            # gives it.
+            one_lanes = lanes_share or lanes_own or decided - whole or under & direct
+            computed = computed_from(stmt, origins, ruled)
+            whole -= written | stored
+            for name in written | stored:
+                origins[name] = computed.get(name, set())
+            for name in anew:
+                if not one_lanes or ends_the_lane(name, origins, after, index):
+                    whole.add(name)
+            if not lists:
+                continue
+            if reduces:
+                partials.add(_PARTIAL_CONDITION)
+                reads = reads | {_PARTIAL_CONDITION}
+            # One of an ``if``'s two arms runs; any other list may not.
+            branch = isinstance(stmt, ast.If)
+            both = branch and len(lists) == 2
+            ends = (
+                (set(), set(), set())
+                if both
+                else (set(of_lane), set(partials), set(direct))
+            )
+            # What a name holds is known on every path alone.  The lists of
+            # an ``if`` run once, from what the names hold ahead of it,
+            # where a carry that the other arm alone changes ends the lane
+            # as it is.  A list of a loop may run again, or not at all: a
+            # name that the loop binds holds in it what it holds ahead of
+            # the loop and behind every trip.  Behind either a name holds
+            # what it holds on every path: the one past an ``if`` without
+            # an ``else``, the one past a loop that makes no trip.  The
+            # lists of any other statement start without the names it
+            # binds, and behind it nothing of them is known.
+            changed = changed_by(stmt)
+            loop = isinstance(stmt, (ast.For, ast.While))
+            again = after if branch else after | changed
+            before = (set(whole), dict(origins))
+            if not (branch or loop):
+                whole -= changed
+                origins.update({name: set() for name in changed})
+            inner = {
+                name: cast_into(name, index)
+                for name in {*casts, *(cast_behind or {})}
+                if cast_into(name, index)
+            }
+            paths: list[tuple[set[str], dict[str, set[str]]]] = []
+            for arm in lists:
+                while True:
+                    start = (of_lane, partials, direct) if branch else ends
+                    lane_names, partial_names, direct_names = map(set, start)
+                    path = (set(whole), dict(origins))
+                    if branch:
+                        # A carry that only another arm changes ends the
+                        # lane on this path with what it holds here.
+                        path[0].update(
+                            name
+                            for name in changed.difference(*map(changed_by, arm))
+                            if ends_the_lane(name, origins, after, index)
+                        )
+                    reason = run(
+                        arm,
+                        lane_names,
+                        partial_names,
+                        direct_names,
+                        frozenset(reads),
+                        *path,
+                        again,
+                        inner,
+                        ruled.union(*(origins.get(name, {name}) for name in values)),
+                    )
+                    if reason is not None:
+                        return reason
+                    grew = not (
+                        lane_names <= ends[0]
+                        and partial_names <= ends[1]
+                        and direct_names <= ends[2]
+                    )
+                    ends[0].update(lane_names)
+                    ends[1].update(partial_names)
+                    ends[2].update(direct_names)
+                    if loop:
+                        kept = whole & path[0] & changed
+                        trips = {
+                            name: origins.get(name, {name}) & path[1].get(name, {name})
+                            for name in changed
+                        }
+                        grew = (
+                            grew
+                            or kept != whole & changed
+                            or any(
+                                trips[name] != origins.get(name, {name})
+                                for name in changed
+                            )
+                        )
+                        whole -= changed - kept
+                        origins.update(trips)
+                    if not (grew and loop):
+                        break
+                paths.append(path)
+            if branch or loop:
+                if loop or len(lists) == 1:
+                    paths.append(before)
+                for name in changed:
+                    if branch:
+                        origins[name] = set.intersection(
+                            *(held.get(name, {name}) for _names, held in paths)
+                        )
+                    if all(
+                        name in names or ends_the_lane(name, held, after, index)
+                        for names, held in paths
+                    ):
+                        whole.add(name)
+                    else:
+                        whole.discard(name)
+            of_lane.clear()
+            of_lane.update(ends[0])
+            partials.clear()
+            partials.update(ends[1])
+            direct.clear()
+            direct.update(ends[2])
+        return None
+
+    of_lane: set[str] = set()
+    partials: set[str] = set()
+    direct: set[str] = set()
+    carried: tuple[set[str], set[str], set[str]] | None = None
+    while carried != (of_lane, partials, direct):
+        carried = (set(of_lane), set(partials), set(direct))
+        of_lane |= final({vloop.target.id})
+        direct |= final({vloop.target.id})
+        reason = run(vloop.body, of_lane, partials, direct, frozenset(), set(), {})
+        if reason is not None:
+            return reason
+    return None
+
+
+def _reduces_a_result_alone(body: list[ast.stmt], vec_lane_var: str) -> bool:
+    """Whether a cross-thread reduce of the lane body ``body`` takes a value
+    computed from a reduce's result of the same lane and from no value of
+    the lane (the result itself, a conversion of it, an expression of it).
+
+    Every cross-thread reduce counts, also one this pass does not fold (a
+    combine that ``reduce_call.direct_reduction_op`` does not know, a
+    reduce that is not its statement's own).  The result of a reduce the
+    pass folds is the block's once the loop is hoisted; a reduce it does
+    not fold stays in a loop and gives a lane's partial.  A reduce the pass
+    folds has no fold loop for a value that no statement of a lane binds,
+    and one it does not fold would run once behind the hoisted reduces, on
+    one copy a thread; in a loop that stays in place either reduces a
+    lane's partial.
+
+    A name holds a value of the lane where the statement that binds it
+    reads the lane variable or such a name, and a result where that
+    statement holds a reduce, or reads a result and no value of the lane.
+    A plain assignment binds its names anew; any other statement that may
+    bind a name updates it (``top *= 2.0`` reads ``top``).
+    """
+    lane_values = {vec_lane_var}
+    whole: set[str] = set()  # the block's reduction once the loop is hoisted
+    partial: set[str] = set()  # one lane's
+    for stmt in body:
+        reads = names_read(stmt)
+        written = names_written(stmt)
+        plain = isinstance(stmt, ast.Assign) or (
+            isinstance(stmt, ast.AnnAssign) and stmt.value is not None
+        )
+        if not plain:
+            reads = reads | written
+        rhs = _assignment_rhs(stmt) if assigned_name(stmt) is not None else None
+        found = _find_warp_reduce_in_expr(rhs) if rhs is not None else None
+        kind: set[str] | None = None
+        for call in _reduce_calls(stmt):
+            reduced = names_read(call.args[0]) if call.args else set()
+            if reduced & (whole | partial) and not reduced & lane_values:
+                return True
+            if kind is not partial:
+                folds = found is not None and call is found[2]
+                kind = whole if folds and reduced & lane_values else partial
+        if kind is None:
+            kind = next(
+                (names for names in (lane_values, partial, whole) if reads & names),
+                None,
+            )
+        if plain:
+            lane_values -= written
+            whole -= written
+            partial -= written
+        if kind is not None:
+            kind |= written
     return False
 
 
@@ -390,6 +1287,10 @@ def _try_hoist_one_vloop(
     rename_groups: Mapping[str, str] | None = None,
     kept_by: list[str] | None = None,
     unwalked: bool = False,
+    own_block_sites: Mapping[str, set[tuple[str, str]]] | None = None,
+    memory: MemoryFacts | None = None,
+    list_stores: Mapping[str, Sequence[ast.Call]] | None = None,
+    own_loops: list[ast.For] | None = None,
 ) -> list[ast.stmt] | None:
     """Try to hoist warp reductions out of a single constexpr V-loop.
 
@@ -398,20 +1299,46 @@ def _try_hoist_one_vloop(
     deep-copied nodes, so a failed attempt leaves the original V-loop
     untouched.
 
-    A loop keeps its reduces for a statement of the lane that the hoisted
-    form has no place for: one behind the last reduce, one between two
-    reduces that no reduce reads, one ahead of the first that its fold loop
-    cannot take.  Where nothing else keeps a vector lane loop
+    The statements of the lane behind the last reduce run in a V-loop of
+    their own behind the hoisted reduces where that loop computes what they
+    compute in place (``_trailing_vloop_members``,
+    ``_reduce_statement_is_plain``, ``_trailing_vloop_keeps_the_body``,
+    which reads ``memory`` and ``list_stores``, the kernel's
+    ``stores_by_lane_list``).  A loop keeps its reduces for a statement of
+    the lane that the hoisted form has no place for: one behind the last
+    reduce that no such loop can run, one between two reduces that no
+    reduce reads, one ahead of the first that its fold loop cannot take or
+    that stands beside a trailing loop.  Where nothing else keeps a vector
+    lane loop
     (``vec_lane_*``) and one of its reduces reads a reduce's result
     (``_reduce_reads_a_partial``, which compares names as ``rename_groups``
     merges them), the reason is appended to ``kept_by``: the caller refuses
-    such a loop.
+    such a loop.  So it is where a reduce of a vector lane loop takes a
+    value computed from a reduce's result and from no value of a lane
+    (``_reduces_a_result_alone``), and where a reduce the pass does not
+    fold stands among the per-lane statements that one it folds takes its
+    input from: the loop keeps its reduces.  It keeps them too where they
+    would all hoist and a statement that reads no value of a lane appends
+    to a list (``_appends_to_a_list``: a lane of a packet store whose value
+    is the same in every lane) or adds a value for each element of the lane
+    (``_adds_for_each_element``: an ``hl.atomic_add`` of a value that is the
+    same in every lane, in a loop that holds a reduction over its own
+    block, ``_added_lane`` by ``own_block_sites``), which the hoisted form
+    would run once for all lanes; a vector lane loop is refused for it as
+    well.
 
     ``unwalked`` is set for a loop in a statement list the walk does not
     visit (``_refuse_unchecked_vloops``), which stays as it is written
     whatever the hoist would make of it: its place keeps its reduces as a
     statement of the lane would, so it is judged the same way and None is
-    returned for it.
+    returned for it.  A vector lane loop whose reduces would all hoist is
+    refused the same way (a reason in ``kept_by``) where the final rename
+    gives a lane value a second name in the loop and the hoist's order
+    could differ from the loop's (``_merges_a_moved_name``); a loop that
+    keeps its reduces for another reason is not asked.  ``own_loops`` takes
+    the V-loop of their
+    own that the returned statements hold for the statements behind the
+    last reduce, where there is one.
     """
     body = _name_explicit_reduce_inputs(vloop.body, acc_name_counter, running_sums)
     vec_lane_var: str | None = None
@@ -419,6 +1346,20 @@ def _try_hoist_one_vloop(
         vec_lane_var = vloop.target.id
 
     # ---- VALIDATION PHASE: no mutations yet. ----
+
+    if vec_lane_var is not None and _reduces_a_result_alone(body, vec_lane_var):
+        # No statement of a lane binds that reduce's input, so no fold loop
+        # would add a lane's value to its accumulator, which it would
+        # reduce at its identity (``sum(amax(v).expand_as(v))`` came out as
+        # 0).  Left in a vector lane loop the reduce runs once per lane on
+        # that lane's partial: the caller refuses the config.
+        if kept_by is not None and vec_lane_var.startswith("vec_lane"):
+            kept_by.append(
+                "a reduction of the loop reduces a value computed from "
+                "another reduction's result and from no value of a lane, a "
+                "lane's partial while the reductions stay in the loop"
+            )
+        return None
 
     # Find all warp_reduction calls. Each is (idx, op, input_name).
     reduce_validate: list[tuple[int, str, str]] = []
@@ -474,12 +1415,28 @@ def _try_hoist_one_vloop(
         if rhs is None:
             return None
 
-    # A V-dependent statement behind the last reduce has to run in every
-    # lane: the loop keeps its reduces (see the end).
+    # V-dependent statements behind the last reduce (a store of the elements
+    # the reductions folded) have to run in every lane. They run in a V-loop
+    # of their own behind the hoisted reduces where that loop computes what
+    # they compute in place (``_trailing_vloop_members``, and
+    # ``_trailing_vloop_keeps_the_body`` below); elsewhere the loop keeps
+    # its reduces (see the end).
     last_reduce_idx = reduce_validate[-1][0]
-    keeps_statement = any(
-        i in v_dependent for i in range(last_reduce_idx + 1, len(body))
+    trailing_members = _trailing_vloop_members(
+        body,
+        {idx: input_name for idx, _op, input_name in reduce_validate},
+        v_dependent,
+        vec_lane_var,
+        rename_groups or {},
+        vloop,
     )
+    keeps_statement = False
+    if trailing_members is None or (
+        trailing_members
+        and not _reduce_statement_is_plain(body, reduce_stmt_indices, vec_lane_var)
+    ):
+        keeps_statement = True
+        trailing_members = []
 
     # Stmts BEFORE first reduce that are V-dependent but not in any reduce's
     # closure: bail (we'd lose them).  Compute closure for each reduce's
@@ -496,6 +1453,26 @@ def _try_hoist_one_vloop(
     all_closures: set[int] = set()
     for c in closures:
         all_closures |= c
+    if (
+        vec_lane_var is not None
+        and vec_lane_var.startswith("vec_lane")
+        and any(
+            _reduce_calls(body[i])
+            for i in (all_closures & v_dependent) - reduce_stmt_indices
+        )
+    ):
+        # A reduce this pass does not fold, among the per-lane statements
+        # that a reduce it folds takes its input from: it would run once
+        # per lane in that reduce's fold loop, and the sum of ``v`` less
+        # its result would subtract each lane's share.  In the loop as it
+        # is the sum would read the same partial: the caller refuses the
+        # config.
+        if kept_by is not None:
+            kept_by.append(
+                "a reduction of the loop reads, lane by lane, the result of "
+                "a reduction that cannot be hoisted: a lane's partial"
+            )
+        return None
     # The per-element values the V-loop computes for something else than a
     # reduction ahead of the first one, such as the elements of a store that
     # follows the loop, run in the first reduction's fold loop, in their
@@ -526,6 +1503,13 @@ def _try_hoist_one_vloop(
         for i in range(reduce_validate[0][0])
         if i in v_dependent and i not in all_closures
     ]
+    if side and trailing_members:
+        # A loop with a trailing V-loop has no first-fold-loop statements:
+        # a per-lane statement ahead of the first reduce that no reduction
+        # reads keeps the loop, also where only the trailing statements
+        # read it (``w = ...; s = reduce(v); store(w - s)``).
+        keeps_statement = True
+        trailing_members = []
     stores = [i for i in side if element_store(body[i]) is not None]
     if not all(_is_side_computation(body[i]) or i in stores for i in side) or (
         stores
@@ -541,12 +1525,32 @@ def _try_hoist_one_vloop(
     #     _tile_store_vals_1_0.append(cutlass.BFloat16(b).bitcast(cutlass.Uint16))
     #     sum_2 = cutlass.Float32(cute.arch.warp_reduction_sum(c, ...))
     # lost the append, and the store after the loop wrote an empty list.  The
-    # loop keeps its per-element reduces.
+    # loop keeps its per-element reduces.  (One that the trailing V-loop
+    # runs has its place there.)
     if any(
-        i in v_dependent and i not in all_closures and i not in reduce_stmt_indices
+        i in v_dependent
+        and i not in all_closures
+        and i not in reduce_stmt_indices
+        and i not in trailing_members
         for i in range(reduce_validate[0][0] + 1, last_reduce_idx)
     ):
         keeps_statement = True
+    if (
+        not keeps_statement
+        and trailing_members
+        and not _trailing_vloop_keeps_the_body(
+            body,
+            last_reduce_idx,
+            v_dependent,
+            reduce_stmt_indices,
+            all_closures,
+            trailing_members,
+            memory or MemoryFacts(),
+            list_stores or {},
+        )
+    ):
+        keeps_statement = True
+        trailing_members = []
 
     # ---- COMMIT PHASE: build new statements. ----
     # A loop that a statement keeps (``keeps_statement``) is taken through
@@ -794,6 +1798,12 @@ def _try_hoist_one_vloop(
                 body,
                 {idx: input_name for idx, _op, input_name in reduce_validate},
                 rename_groups or {},
+                {
+                    i: set().union(*(names_read(call.args[0]) for call in calls))
+                    for i, stmt in enumerate(body)
+                    if i not in reduce_stmt_indices
+                    and (calls := [c for c in _reduce_calls(stmt) if c.args])
+                },
             )
         ):
             kept_by.append(
@@ -805,6 +1815,88 @@ def _try_hoist_one_vloop(
                 "reductions in it, where one of them reads a lane's partial"
             )
         return None
+    lane = _added_lane(vloop, own_block_sites or {})
+
+    def lane_entry(stmt: ast.stmt) -> str | None:
+        if _appends_to_a_list(stmt):
+            return "appends a lane's entry to a list"
+        if lane is not None and _adds_for_each_element(stmt, lane):
+            return "adds a value for each element of the lane"
+        return None
+
+    left_once = next(
+        (
+            (stmt, entry)
+            for i, stmt in enumerate(body)
+            if i not in v_dependent and (entry := lane_entry(stmt)) is not None
+        ),
+        None,
+    )
+    if left_once is not None:
+        # A statement that reads no value of a lane runs once in the
+        # statements built above, behind the fold loops.  One that appends
+        # to a list is a lane's entry of that list all the same: a value
+        # that is the same in every lane, stored over the tile
+        # (``out[tile] = amax(v).expand_as(v)``, a carry, a constant),
+        # reaches the packet store behind the loop as
+        #     _tile_store_vals_1_0.append(cutlass.Float32(amax).bitcast(cutlass.Uint32))
+        # which ran once, and the store took a list of one lane for the
+        # packet's.  An atomic add of such a value for each element of the
+        # lane (``hl.atomic_add(count, [0], amax(v)[:, None].expand_as(v))``)
+        # ran once a thread where the program adds once an element.  (The
+        # sum of a reduction over another block, a matmul's over K, is
+        # whole in every lane: added by each lane, or folded across the
+        # lanes and added once, it is the lanes' sums at one address.)  The
+        # loop keeps its reduces; in a vector lane loop each is then a
+        # lane's partial, and the caller refuses the config.  (A loop that
+        # is not replaced returned above: there the statement runs once a
+        # lane, and ``_stores_a_partial`` judges what it takes.)
+        if (
+            kept_by is not None
+            and vec_lane_var is not None
+            and vec_lane_var.startswith("vec_lane")
+        ):
+            stmt, entry = left_once
+            kept_by.append(
+                f"a statement that reads no value of a lane {entry} "
+                f"({ast.unparse(stmt)}), which the hoisted reductions would "
+                "leave to run once for all lanes"
+            )
+        return None
+    if _merges_a_moved_name(
+        body, v_dependent - reduce_stmt_indices, rename_groups or {}
+    ):
+        # Every reduce would hoist and nothing else keeps the loop, but the
+        # final rename gives a lane value a second name in it: the hoisted
+        # statements would not read the bindings that the loop's read
+        # (``_merges_a_moved_name``).  Left as it is, a vector lane loop
+        # would run each reduce once per lane, partials that no check has
+        # been asked about under those names: the caller refuses the config.
+        if (
+            kept_by is not None
+            and vec_lane_var is not None
+            and vec_lane_var.startswith("vec_lane")
+        ):
+            kept_by.append(
+                "the final rename gives a lane value of the loop a second "
+                "name, under which the hoisted reductions would not read "
+                "what the loop reads"
+            )
+        return None
+    if trailing_members:
+        trailing_vloop = ast.parse(
+            f"for {ast.unparse(vloop.target)} in {ast.unparse(vloop.iter)}:\n    pass"
+        ).body[0]
+        assert isinstance(trailing_vloop, ast.For)
+        trailing_vloop.body = [
+            ast.parse(ast.unparse(body[j])).body[0] for j in trailing_members
+        ]
+        ast.copy_location(trailing_vloop, vloop)
+        ast.fix_missing_locations(trailing_vloop)
+        new_stmts.append(trailing_vloop)
+        if own_loops is not None:
+            own_loops.append(trailing_vloop)
+
     return new_stmts
 
 
@@ -829,6 +1921,84 @@ def _is_side_computation(stmt: ast.stmt) -> bool:
             if isinstance(node, ast.Call)
         )
     )
+
+
+def _appends_to_a_list(stmt: ast.AST) -> bool:
+    """Whether ``stmt`` appends to a trace-time list (``vals.append(...)``)
+    at any depth: one entry of a collection, such as a lane of a packet
+    store."""
+    return any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "append"
+        for node in ast.walk(stmt)
+    )
+
+
+def _added_lane(
+    vloop: ast.For, own_block_sites: Mapping[str, set[tuple[str, str]]]
+) -> str | None:
+    """The lane loop that ``vloop`` walks, where the atomic adds recorded
+    for it (``_adds_for_each_element``) are judged, else None: where the
+    loop holds such an add and a reduction over its own block
+    (``_keeps_own_block_site``).  Such a reduce gives one value for the
+    tile, which the program adds for each element, and in a loop left in
+    place one lane's partial of it.  A reduction over another block alone
+    (the scalar matmul fallback's over K in a loop over the lanes of N) is
+    whole in every lane: a loop left in place adds each lane's own (the
+    reduction lowering keeps such a loop unfolded), and where the hoist
+    folds the lanes' sums into one it adds that once, which make up the
+    tile's at one address either way."""
+    if not isinstance(vloop.target, ast.Name):
+        return None
+    lane = getattr(vloop, HELION_VEC_LANE_OF_ATTR, vloop.target.id)
+    if _adds_for_each_element(vloop, lane) and _keeps_own_block_site(
+        vloop, own_block_sites
+    ):
+        return lane
+    return None
+
+
+def _adds_for_each_element(stmt: ast.AST, lane: str) -> bool:
+    """Whether ``stmt`` holds, at any depth, an atomic add whose update
+    value spans the tile axis of the lane loop ``lane``, by the lowering's
+    record on the call (``HELION_ATOMIC_ADD_VALUE_LANES_ATTR``): the program
+    adds the value once for every element of the tile along that axis, so
+    the add belongs to every lane and takes the tile's value in each.  A
+    call without the record is none."""
+    return any(
+        isinstance(node, ast.Call)
+        and lane in getattr(node, HELION_ATOMIC_ADD_VALUE_LANES_ATTR, ())
+        for node in ast.walk(stmt)
+    )
+
+
+def _memory_writes(stmt: ast.AST) -> list[tuple[bool, list[ast.expr]]]:
+    """The generated memory writes of ``stmt``, at any depth
+    (``packet_access.is_store_call``: an element store ``ptr.store(value)``,
+    an atomic ``cute.arch.atomic_add(ptr, val=...)``, a packet's flush).
+    For each: whether it replaces what stands at its address (a store, a
+    copy), where an atomic or a vector reduction into memory combines with
+    it; and the operands that say where it goes: the address it writes
+    through (``store_pointer``), beside it the index of a
+    ``tensor.__setitem__(index, value)``, and every operand of a write
+    that names its destination in no one operand."""
+    writes: list[tuple[bool, list[ast.expr]]] = []
+    for node in ast.walk(stmt):
+        if not (isinstance(node, ast.Call) and is_store_call(node)):
+            continue
+        func = node.func
+        name = func.attr if isinstance(func, ast.Attribute) else ast.unparse(func)
+        replaces = not name.startswith(("atomic_", "_cute_atomic_", "_cute_red_"))
+        pointer = store_pointer(node)
+        if pointer is None:
+            addresses = [*node.args, *(keyword.value for keyword in node.keywords)]
+        elif isinstance(func, ast.Attribute) and func.attr == "__setitem__":
+            addresses = [pointer, *node.args[:1]]
+        else:
+            addresses = [pointer]
+        writes.append((replaces, addresses))
+    return writes
 
 
 @dataclasses.dataclass(frozen=True)
@@ -907,6 +2077,345 @@ def element_store(stmt: ast.stmt) -> tuple[ast.expr, list[ast.expr]] | None:
     ):
         return None
     return store.func.value, [*store.args, *test]
+
+
+def _merges_a_moved_name(
+    body: list[ast.stmt], per_lane: set[int], rename_groups: Mapping[str, str]
+) -> bool:
+    """Whether the final rename gives a lane value of the loop (a name that
+    a per-lane statement of ``body`` binds; ``per_lane``: their indices) a
+    second name, as written, under which a statement of the loop binds or
+    reads it, where the hoist's order may hand a statement another binding
+    of that one variable than the loop's order does.  The hoist then takes
+    no reduce out of the loop, and refuses a vector lane loop that nothing
+    else keeps (``_try_hoist_one_vloop``).
+
+    The hoist reads names as written: it takes the statements for all
+    lanes and the reduces out of the lanes' loop and runs the per-lane
+    statements again in every loop that reads them.  Two names with one
+    final name are one variable of the emitted text.  A statement that
+    binds it and that the hoist moves (a statement for all lanes, a
+    reduce) comes to stand on the other side of the per-lane binding (a
+    reduce's lane index given the name of the lane's loaded value: the
+    reduce behind the fold loop would be called with the last lane's
+    value), and a statement that reads it under another name than the
+    per-lane binding's is taken for the same in every lane and moved
+    ahead of the loop that binds it.  Only one order is the loop's in both
+    forms: every moved binding of the variable stands ahead of its first
+    per-lane binding, and every statement of the loop that reads the
+    variable stands behind that one and spells it as the per-lane binding
+    that reaches it does.  A variable with one name in the loop is as
+    written.  Names are read by the places they stand at
+    (``_name_places``).  The emitters' renames merge the bindings of one
+    carried value; a loop that updates one per lane, from a reduce the
+    hoist does not fold, has its copy ahead of that update under the
+    carried name, and keeps its reduces for that reduce.
+    """
+    if not rename_groups:
+        return False
+    # final name -> (index of the statement, name as written) of each place
+    moved: dict[str, list[tuple[int, str]]] = {}
+    lane: dict[str, list[tuple[int, str]]] = {}
+    read: dict[str, list[tuple[int, str]]] = {}
+    for index, stmt in enumerate(body):
+        for name, is_bound in _name_places(stmt):
+            places = (lane if index in per_lane else moved) if is_bound else read
+            places.setdefault(rename_groups.get(name, name), []).append((index, name))
+    for merged, binds in lane.items():
+        moves = moved.get(merged, [])
+        readers = read.get(merged, [])
+        if len({name for _, name in (*moves, *binds, *readers)}) < 2:
+            continue
+        first = min(index for index, _ in binds)
+        if any(index >= first for index, _ in moves):
+            return True
+        for index, name in readers:
+            # (the per-lane bindings ahead of the reader: the last reaches it)
+            ahead = [bound for bound in binds if bound[0] < index]
+            if not ahead or name not in {n for i, n in ahead if i == max(ahead)[0]}:
+                return True
+    return False
+
+
+def _trailing_vloop_members(
+    body: list[ast.stmt],
+    reduce_inputs: Mapping[int, str],
+    v_dependent: set[int],
+    vec_lane_var: str | None,
+    rename_groups: Mapping[str, str],
+    loop: ast.For | None = None,
+) -> list[int] | None:
+    """The statements of the V-loop that runs the V-dependent statements
+    behind the last reduce of ``body`` once the reduces are hoisted: those
+    statements and the V-dependent ones they read, in order.  Empty when no
+    statement behind the last reduce is V-dependent; None when such a loop
+    would not compute what the statements compute in place.
+    ``reduce_inputs`` is the name each reduce statement reduces, by the
+    statement's index; ``loop`` is the V-loop whose statements ``body``
+    are, for its header.
+
+    The tile program runs such a statement (``out[tile] = x`` behind the
+    reductions over ``x``) once per element, after the tile's reductions and
+    the scalar statements behind them: where the hoisted form puts the
+    loop.  The loop recomputes the lane values its statements read (the
+    loads, casts and arithmetic the reduces' V-folds also run), so it is
+    only formed where that gives the same values:
+
+    - the loop walks the lanes of a packet (``vec_lane*``): another
+      constexpr loop reduces once per iteration by design
+      (``_per_lane_reduce_escape``);
+    - the body holds nothing but what the emitters write
+      (``lane_statements.emitted_forms_only``): everything below reads the
+      names the statements bind, and in such a body a name is bound by the
+      target of an assignment or of a ``for`` and in no other way;
+    - what the hoisted form runs more than once, or elsewhere than in
+      place, is register work that reads memory nothing in the loop writes
+      before the trailing statements (``_trailing_vloop_keeps_the_body``);
+    - every reduce folds a per-lane value: the statement that binds its
+      input is a per-lane statement.  The hoist adds a lane's value to a
+      reduce's fold where it meets that statement in the fold's loop, and
+      a reduce of a value that is the same in every lane (another reduce's
+      result, expanded over the tile) has no such statement: its fold
+      would stay at the identity.  The caller declines such a loop before
+      it asks for a loop of its own (``_reduces_a_result_alone``, and its
+      own check that a per-lane statement binds each reduce's input); the
+      rule stands here as the form's own condition;
+    - a statement of the loop reads no name that the body writes at or
+      behind it (a value carried from one V lane to the next, or a scalar
+      the statements behind the reduces update: the loop would read the
+      updated one);
+    - a trailing statement writes no name that an earlier statement reads
+      (the lane before's, which a fold loop would read as it stood ahead
+      of the loop);
+    - which statements are per lane is what the statements say.  The walk
+      that decides it, and the one that finds the per-lane statements a
+      statement reads, follow a lane value from the statement that binds
+      it, as the Name targets of an assignment (``_names_written``), to
+      the statements behind it; and the form runs a per-lane statement
+      in every loop that reads it (a fold's, the trailing loop, where the
+      statements a reduce's input reads run again), apart from the
+      statements for all lanes and the reduces that stand around it in
+      place.  So a per-lane statement binds its names as an assignment's
+      targets and no other way (a nested target, a ``for``: the reader of
+      such a name would run once, or in a loop without the statement that
+      binds it); no other statement of the body binds a name that a
+      per-lane statement binds (run again behind a statement for all
+      lanes, the per-lane statement would have the last word where in
+      place the other has it); no statement for all lanes reads such a
+      name (it would read the lane before's, and runs once); and no
+      per-lane statement reads a name that a statement for all lanes
+      binds at or behind it (hoisted, that statement runs ahead of the
+      folds, where in place the first lane reads what stood before the
+      loop);
+    - no statement of the body binds the loop's own target
+      (``vec_lane_1 = 0``): the loops this pass forms bind it lane by
+      lane, where in place the statements behind such a statement run
+      with what it left;
+    - the loop's header is its body's alone to repeat: the loop has no
+      ``else`` clause (the form is built from the body, and the clause
+      would be gone with what it holds), its iterator is of the emitters'
+      forms like its body (a name's context then says that it is read),
+      and no statement of the body
+      binds a name that the loop's iterator reads (in place the iterator
+      is evaluated once, ahead of the body; the form writes it again for
+      every loop, behind the statements for all lanes and the folds, where
+      ``cutlass.range_constexpr(0, n)`` behind ``n = 2`` would walk other
+      lanes).  The emitters write ``cutlass.range_constexpr(<int>)``;
+    - no statement for all lanes reads a name it binds (``n = n + 1``):
+      it would run once where the statements run it for every lane.  No
+      emitter writes one into a lane loop (a value the tile loop carries
+      is read under the name of its copy), so the form is declined, not
+      interpreted.
+
+    Names compare through ``rename_groups``: a value a loop carries is
+    written under its loop-output name, which the final rename folds into
+    the name its readers use.  A loop that reads or binds a name with
+    another spelling in the body is left alone, and so is every loop of a
+    body in which a lane value has one (which statements are per lane is
+    decided on the names as written).
+    """
+    last_reduce_idx = max(reduce_inputs)
+    trailing = [i for i in range(last_reduce_idx + 1, len(body)) if i in v_dependent]
+    if not trailing:
+        return []
+    if vec_lane_var is None or not vec_lane_var.startswith("vec_lane"):
+        return None
+    if not emitted_forms_only(body) or (
+        loop is not None and (loop.orelse or not emitted_forms_only([loop.iter]))
+    ):
+        return None
+    per_lane = sorted(v_dependent - reduce_inputs.keys())
+    for index, name in reduce_inputs.items():
+        binder = next(
+            (j for j in range(index - 1, -1, -1) if name in _names_written(body[j])),
+            None,
+        )
+        if binder not in per_lane:
+            return None
+    closure = _compute_dependency_closure(body, set(trailing))
+    members = sorted((closure & v_dependent) - reduce_inputs.keys())
+
+    def canonical(names: set[str]) -> set[str]:
+        return {rename_groups.get(name, name) for name in names}
+
+    bound = [names_written(stmt) for stmt in body]
+    writes = [canonical(names) for names in bound]
+    header = {vec_lane_var} | (names_read(loop.iter) if loop is not None else set())
+    if any(canonical(header) & names for names in writes):
+        return None
+    reads = [canonical(names_read(stmt)) for stmt in body]
+    # A name the loop reads or binds that the final rename folds together
+    # with another name of the body: which statements are per lane was
+    # decided on the names as written.
+    spellings: dict[str, set[str]] = {}
+    for stmt, names in zip(body, bound, strict=True):
+        for name in names_read(stmt) | names:
+            spellings.setdefault(rename_groups.get(name, name), set()).add(name)
+    lane_values = {rename_groups.get(vec_lane_var, vec_lane_var)}
+    for index in v_dependent:
+        lane_values |= writes[index]
+    if any(len(spellings.get(name, ())) > 1 for name in lane_values):
+        return None
+    # ``v_dependent`` and the closure above follow the names of
+    # ``_names_written`` from a per-lane statement to the statements behind
+    # it, and the loops run a per-lane statement apart from the statements
+    # for all lanes and the reduces around it: a per-lane statement binds
+    # no other name, no other statement binds a name it binds, no statement
+    # for all lanes reads one, and it reads no name that a statement for all
+    # lanes binds at or behind it.
+    for i in per_lane:
+        if bound[i] != _names_written(body[i]):
+            return None
+        if any(writes[i] & writes[k] for k in range(len(body)) if k != i):
+            return None
+        if any(reads[i] & writes[k] for k in range(i, len(body)) if k not in per_lane):
+            return None
+    lane_bound = set().union(*(writes[i] for i in per_lane))
+    for k in range(len(body)):
+        if k not in v_dependent and reads[k] & (lane_bound | writes[k]):
+            return None
+    for j in members:
+        if any(len(spellings[name]) > 1 for name in reads[j] | writes[j]):
+            return None
+        if any(reads[j] & writes[k] for k in range(j, len(body))):
+            return None
+    for i in trailing:
+        if any(writes[i] & reads[k] for k in range(i)):
+            return None
+    return members
+
+
+def _trailing_vloop_keeps_the_body(
+    body: list[ast.stmt],
+    last_reduce_idx: int,
+    v_dependent: set[int],
+    reduce_stmt_indices: set[int],
+    closures: set[int],
+    trailing_members: list[int],
+    memory: MemoryFacts,
+    list_stores: Mapping[str, Sequence[ast.Call]],
+) -> bool:
+    """Whether the hoisted form with a trailing V-loop runs every statement
+    of ``body`` to the effect it has in place.
+
+    The form runs a per-lane statement ahead of the last reduce in every
+    V-loop that reads it (the reduces' folds, the trailing loop), the scalar
+    statements between those loops, and the trailing loop's statements for
+    one lane after another.  So with a trailing loop:
+
+    - every per-lane statement has a place (one between two reduces that no
+      V-loop takes, a second store, would be dropped);
+    - the per-lane statements ahead of the last reduce are pure register
+      computations and loads bound to names
+      (``fold_lane_reductions._is_pure``): they run more than once;
+    - the statements that are not per lane are register computations that
+      read no memory: they run ahead of the trailing statements they may
+      follow in place, and between a load and its second run;
+    - a list the trailing statements append to is known by its uses
+      (``register_names``), and no statement but the trailing ones reads
+      or binds it: the appends move behind every other statement;
+    - the trailing statements are register work, tensor stores and the
+      appends that collect a packet store's lanes
+      (``_is_pure(..., stores=True)``: no atomic, no subscript store);
+    - every tensor the kernel may store through is proven disjoint from
+      every other tensor the device function can reach, the tensors of
+      the trailing statements' stores and of the packet stores that take
+      the lists they fill (``list_stores``: they stand behind the loop)
+      among them (``MemoryFacts.stores_proven_apart``).  Behind the loop of its own
+      the reductions need not stand between a thread's other accesses and
+      those stores any more (``_try_collapse_lane_reduce`` moves them
+      behind the lane loop), where on several warps a reduction is the
+      barrier that every thread's earlier loads and stores passed before
+      a thread stored; the loop runs every store of a lane ahead of the
+      next lane's, where the program finishes one store of a tile before
+      it begins the next; and the loads move too: the folds run every
+      lane's loads ahead of the first reduction and the loop of its own
+      runs them again behind the last, where a store that another
+      statement makes through another name of the loaded tensor may meet
+      them.  Nothing orders two tensor arguments that may share
+      storage under static shapes (``KNOWN_GAPS.md``,
+      cute-static-shapes-leave-overlapping-arguments-unordered,
+      cute-lane-loop-runs-accesses-lane-by-lane), so the question is of
+      the tensors the kernel's device IR stores through against all the
+      device function's tensor arguments, and not of what the generated
+      statements do with them: a load ahead of the tile loop, a store
+      through another argument there, a tensor named for its shape alone
+      are all the same to it.  A store whose address names no tensor
+      argument, or a kernel that reaches memory through an address it
+      reads on the device, has no such proof;
+    - no read of the body goes through a tensor the stores go through, or
+      through an address that names no tensor argument
+      (``MemoryFacts.reads_a_stored_tensor``): the loop reads a lane's
+      values again after the lanes before it stored.  The other accesses
+      of the stored tensor itself (a packet of it loaded ahead of the
+      loop, whose elements the thread stores; a second store through it)
+      are one name's: the barrier walk and the thread barriers, which ran
+      while the nest was lowered, put a ``cute.arch.sync_threads()``
+      between two of them that threads could race on and count no
+      reduction as a barrier, and this pass moves no barrier (one in the
+      body is no register work: the loop stays as it is).
+    """
+    placed = closures | set(trailing_members)
+    trailing = [body[index] for index in trailing_members if index > last_reduce_idx]
+    appended = set().union(*(_appended_lists(stmt) for stmt in trailing))
+    if not appended <= memory.registers:
+        # A list that is not known by its uses may be read under another
+        # name.
+        return False
+    for index, stmt in enumerate(body):
+        if (index <= last_reduce_idx or index not in v_dependent) and (
+            (names_read(stmt) | names_written(stmt)) & appended
+        ):
+            # A list the trailing statements fill, read or started by any
+            # other statement: the fills move behind all of them.
+            return False
+        if index in reduce_stmt_indices:
+            continue
+        if isinstance(stmt, ast.If) and index <= last_reduce_idx:
+            # (``_is_pure`` takes a branch of register work, for the lane
+            # fold's guarded packets: the names this pass follows are those
+            # of statements that bind them whenever they run)
+            return False
+        if index in v_dependent:
+            if index not in placed:
+                return False
+            if index <= last_reduce_idx and not _is_pure(stmt):
+                return False
+        elif (
+            isinstance(stmt, ast.If)
+            or not _is_pure(stmt, loads=False)
+            or memory.reads(stmt)
+        ):
+            return False
+    collected = [
+        store for name in sorted(appended) for store in list_stores.get(name, ())
+    ]
+    stores = [*trailing, *collected]
+    return (
+        all(_is_pure(stmt, stores=True) for stmt in trailing)
+        and memory.stores_proven_apart(stores)
+        and not memory.reads_a_stored_tensor(body, stores)
+    )
 
 
 def _rewrite_cast_wrapper(rhs: ast.expr, new_dtype: str) -> ast.expr:
@@ -1132,7 +2641,19 @@ def _per_lane_reduce_escape(
     partial as the block's.  So is a fold that merges only the splits it is
     defined on: an online softmax step is NaN for a lane that holds nothing
     but ``-inf`` (its ``exp(v - max)`` is ``exp(-inf - -inf)``) in a block
-    whose max is finite (KNOWN_GAPS.md, vector-lane-reduction-hoist).  (A
+    whose max is finite (KNOWN_GAPS.md, vector-lane-reduction-hoist).  A
+    reduce the hoist does not fold (a ``cute.arch.warp_reduction`` with a
+    combine that ``reduce_call.direct_reduction_op`` does not know) is a
+    statement of the lane to all of this, and its result a value of the
+    lane; only an element stored from it at an address of the lane, or
+    appended to a packet's list, by a statement of the lane body itself (a
+    store under its mask among them), is refused (``v`` less that result,
+    stored).  A store or an append under a branch is not looked at.  (An
+    append, or a store to an address of the lane, of a value computed from
+    a lane's partial of any reduce, of its lane or of the lanes before, is
+    refused behind this check, at any depth, and so is a store of one to an
+    address that is the same in every lane, but for the carry as the lane
+    ends: ``_stores_a_partial``.)  (A
     loop that only a statement of the lane keeps from hoisting is refused
     for such a reduce by the walk, ``_hoist_in_body()``, on what
     ``_try_hoist_one_vloop()`` reports, and so is a loop the walk does not
@@ -1156,6 +2677,16 @@ def _per_lane_reduce_escape(
     ):
         return None
     lane_values = {vloop.target.id}  # names that differ between the V lanes
+    # Beside that sorting, which it leaves as it is: the results of the
+    # reduces the hoist does not fold (lane values to the rest of this
+    # check) that reduce a lane's elements, and the names plain assignments
+    # compute from them.  Each is one lane's share of a reduction that no
+    # later pass folds; a store to an address of the lane, or a packet
+    # append, of it writes an element from its lane's.  ``of_lane`` is this
+    # check's own set of the values of the lane, in which a name bound anew
+    # from none of them is one no more.
+    unfolded: set[str] = set()
+    of_lane = {vloop.target.id}
     partials: set[str] = set()  # reduce results and names computed from them
     lane_partials: dict[str, bool] = {}  # lane-varying partial -> read since
     carried: set[str] = set()  # names the body reads before writing
@@ -1168,6 +2699,34 @@ def _per_lane_reduce_escape(
     for stmt in vloop.body:
         reads = names_read(stmt)
         writes = names_written(stmt)
+        store = element_store(stmt)
+        if reads & unfolded and (
+            (store is not None and names_read(store[0]) & of_lane)
+            or (
+                isinstance(stmt, ast.Expr)
+                and isinstance(stmt.value, ast.Call)
+                and isinstance(stmt.value.func, ast.Attribute)
+                and stmt.value.func.attr == "append"
+            )
+        ):
+            return (
+                "an element is stored from the result of a reduction that "
+                "cannot be hoisted, one V lane's partial"
+            )
+        if isinstance(stmt, ast.Assign):
+            if reads & unfolded or any(
+                _looks_like_warp_reduce_call(call) is None
+                and call.args
+                and names_read(call.args[0]) & of_lane
+                for call in _reduce_calls(stmt)
+            ):
+                unfolded |= writes
+            else:
+                unfolded -= writes
+            if not reads & of_lane:
+                of_lane -= writes
+        if reads & of_lane:
+            of_lane |= writes
         extents = {
             name
             for name in reads - partials
@@ -1279,9 +2838,11 @@ def _refuse_unchecked_vloops(
       statement of the lane kept them and one of them read a reduce's
       result.  Here the loop stays as written with a statement or without,
       each reduce once per lane, so it is refused wherever every reduce of
-      it would hoist and one reads a reduce's result (``kept_reason``, the
-      hoist of one loop tried without replacing it); a loop that a reduce
-      keeps from hoisting stays, as it does under the walk.
+      it would hoist and one reads a reduce's result, and wherever it
+      appends a lane's partial to a list or stores it to memory
+      (``kept_reason``: the hoist of one loop tried without replacing it,
+      then ``_stores_a_partial``); any other loop that a reduce keeps from
+      hoisting stays, as it does under the walk.
 
     ``walked`` says whether ``body`` is a list the walk visits."""
     known = set(extent_names)
@@ -1326,6 +2887,230 @@ def _refuse_unchecked_vloops(
                 )
 
 
+def _kept_vloop_refusal(
+    vloop: ast.For,
+    extents: frozenset[str],
+    kept_by: Sequence[str],
+    rename_groups: Mapping[str, str] | None,
+    own_block_sites: Mapping[str, set[tuple[str, str]]] | None,
+    running_sums: Collection[str],
+) -> str | None:
+    """Why the walk refuses a V-loop that it leaves in place, or None: what
+    the loop as it stands computes from a lane's partial
+    (``_per_lane_reduce_escape``, with the extents in view ahead of it),
+    else the hoist's own reason for a loop that only a statement of the
+    lane keeps (``kept_by``, of ``_try_hoist_one_vloop``), else a lane's
+    entry stored from a partial, or a value computed from a partial that
+    is stored at an address that is the same in every lane, unless it is
+    what the statement would store behind the loop (``_stores_a_partial``,
+    with the reductions recorded over the lane loops' own blocks and the
+    scalar matmul fallback's running sums).  One function
+    for the walk and for the refusal that a loop of its own stands in for
+    (``_LiftedRefusals.note``), which is the walk's of the loop without
+    that form: a reason added to one of the two is added to both."""
+    return (
+        _per_lane_reduce_escape(vloop, extents)
+        or next(iter(kept_by), None)
+        or _stores_a_partial(vloop, rename_groups or {}, own_block_sites, running_sums)
+    )
+
+
+@dataclasses.dataclass
+class _LiftedRefusals:
+    """What the loops of their own stand in for, in one device function.
+
+    The hoist gives the per-lane statements behind a loop's last reduce a
+    V-loop of their own where the parent of that form has no place for
+    them: it keeps such a loop as it is, with each reduce once per V lane,
+    and refuses the config where a statement reads the partial, stores a
+    lane's entry from it, or stores a value computed from it at an address
+    that is the same in every lane, unless it is what the statement would
+    store behind the loop (``_kept_vloop_refusal``: the walk's verdict of
+    a loop left in place) or, later, where the lanes of the loop around it
+    are not folded.  With the loop of its own the reduce is hoisted
+    instead, and is the block's only once every lane of its block is
+    folded into it, by a later pass.  So that refusal is not dropped; it is
+    kept here until the last rewrite of the device body has run, and is
+    raised again where the statements those rewrites leave keep a reduce in
+    a loop over its lanes (``refuse_reductions_left_in_their_lanes``, which
+    stands ahead of the entry that takes a bounded variant back), in this
+    device function or in another one of its kernel
+    (``refuse_reductions_left_in_a_kernel``).
+
+    For each loop of its own, in the order of the walk, the refusal it
+    stands in for: the message of the hoist without the form where that
+    refuses the loop (``hoist``), and the lane fold's where the loop holds
+    a reduction recorded over the block of a lane loop around it
+    (``fold``; ``sites``: lane variable -> the ``fold_site_identity`` of
+    each), which that pass does not fold across the lanes while it stands
+    in the V-loop.  ``refusals`` holds them as the device function met
+    them without the form: the hoist's of every loop, then the lane
+    fold's, whose pass runs behind the hoist.
+    """
+
+    sites: Mapping[str, set[tuple[str, str]]]
+    hoist: list[str] = dataclasses.field(default_factory=list)
+    fold: list[str] = dataclasses.field(default_factory=list)
+
+    @property
+    def refusals(self) -> list[str]:
+        return [*self.hoist, *self.fold]
+
+    def note(
+        self,
+        vloop: ast.For,
+        v: int,
+        extents: frozenset[str],
+        lanes: frozenset[str],
+        running_sums: set[str],
+        input_dtypes: Mapping[str, str | None],
+        tensors: KernelTensors | None,
+        rename_groups: Mapping[str, str] | None,
+        list_stores: Mapping[str, Sequence[ast.Call]] | None,
+    ) -> None:
+        """Record what the hoist says of ``vloop``, which got a loop of its
+        own, where nothing is proven of the kernel's memory: no such loop
+        is formed then, and the hoist is the parent's."""
+        kept_by: list[str] = []
+        _try_hoist_one_vloop(
+            vloop,
+            v,
+            [0],
+            running_sums,
+            input_dtypes,
+            tensors,
+            rename_groups,
+            kept_by,
+            own_block_sites=self.sites,
+            memory=MemoryFacts(),
+            list_stores=list_stores,
+        )
+        reason = _kept_vloop_refusal(
+            vloop, extents, kept_by, rename_groups, self.sites, running_sums
+        )
+        if reason is not None:
+            self.hoist.append(f"reduction left in a vector lane loop: {reason}")
+            return
+        for lane in sorted(lanes & self.sites.keys()):
+            if any(
+                call.args and fold_site_identity(call) in self.sites[lane]
+                for call in _reduce_calls(vloop)
+            ):
+                # (what ``fold_lane_reductions`` says of the loop of
+                # ``lane`` while the vector lane loop keeps the reduce)
+                self.fold.append(
+                    f"cross-lane reduction fold: reduction in {lane} is not a "
+                    "plain assignment of the lane body"
+                )
+                return
+
+
+def refuse_reductions_left_in_their_lanes(
+    body: list[ast.stmt],
+    sites: Mapping[str, Collection[str]],
+    lifted: Sequence[str] = (),
+    unfoldable_vec_lanes: Collection[str] = (),
+    earlier: Sequence[tuple[Sequence[str], bool]] = (),
+) -> bool:
+    """Refuse a device function that compiles only by a loop of its own
+    (``lifted``, ``_LiftedRefusals.refusals``, is not empty) and whose
+    statements behind every rewrite of the device body (``body``) keep a
+    cross-thread reduce in a loop over lanes of the block it reduces.
+    Returns whether they keep one, for the kernel's other device functions
+    (``refuse_reductions_left_in_a_kernel``).  ``earlier`` are the device
+    functions of the kernel rendered ahead of this one, as that function
+    reads them: the refusal raised is the kernel's first.
+
+    A reduce is one lane's partial while it stands
+
+    - in a loop of several trips over a lane whose block it reduces
+      (``sites``: the lane variables of the vectorized lane loops with
+      recorded reductions, ``cute_state.lane_fold_reduce_sites``).  It is
+      emitted once a lane; ``_try_collapse_lane_reduce`` folds the lanes
+      into it or leaves it for ``fold_lane_reductions``, and a pass
+      between the two that rewrites the lane loop leaves it where it is
+      (the bounded reduction sequence's variant walks ``for
+      _helion_cache_lane in ...: lane_1 =
+      cutlass.Int32(_helion_cache_lane)``, in which the lane fold finds
+      no loop of the lane);
+    - in a vector lane loop of several trips that the hoist left in place
+      (``vec_lane*``, but for ``unfoldable_vec_lanes``, whose lanes are
+      output elements of their own).
+
+    Without the loops of their own a vector lane loop whose store reads
+    such a partial is refused by the hoist, and what a carry or a later
+    reduce makes of one is taken for granted, as it was
+    (``_per_lane_reduce_escape``).  With a loop of its own the store has a
+    place ahead of that question, so it is asked again here, of the
+    statements that the rewrites of the device body leave (the table's
+    next entry rewrites nothing; the final rename and the passes of the
+    kernel definition behind it take no reduce into a loop): such a kernel
+    may keep no reduce in either kind of loop.  The refusal is lifted for a
+    kernel whose reductions are all the blocks', and is raised again for
+    any other.
+
+    A kernel without a loop of its own is as it was.  Its bounded variant
+    that keeps a reduce once a lane is taken back by the table's next entry
+    (``BoundedCacheRequest.decline_lane_partials``).
+    """
+
+    def left(node: ast.AST, in_lanes: bool) -> bool:
+        if isinstance(node, ast.For) and loop_extent(node, minimum=None) != 1:
+            # The lanes the loop walks: its target, and what its own
+            # assignments bind (``lane_1 = cutlass.Int32(_helion_cache_lane)``),
+            # each by the place it stands at (a generated target may carry
+            # no Store context).
+            walked = {
+                leaf.id
+                for binder in (node, *node.body)
+                if binder is node or isinstance(binder, ast.Assign)
+                for leaf in binding_targets(binder)
+                if isinstance(leaf, ast.Name)
+            }
+            in_lanes = (
+                in_lanes
+                or not walked.isdisjoint(sites)
+                or (
+                    isinstance(node.target, ast.Name)
+                    and node.target.id.startswith("vec_lane")
+                    and node.target.id not in unfoldable_vec_lanes
+                )
+            )
+        elif isinstance(node, ast.Call) and _reduce_helper(node) is not None:
+            if in_lanes:
+                return True
+        return any(left(child, in_lanes) for child in ast.iter_child_nodes(node))
+
+    kept = any(left(stmt, False) for stmt in body)
+    if lifted and kept:
+        refuse_reductions_left_in_a_kernel([*earlier, (lifted, kept)])
+    return kept
+
+
+def refuse_reductions_left_in_a_kernel(
+    functions: Iterable[tuple[Sequence[str], bool]],
+) -> None:
+    """``refuse_reductions_left_in_their_lanes`` of a kernel, whose device
+    functions may be several: one a launch of ordered phases, one a root
+    of the companion pipeline.  ``functions`` holds, for each of them in
+    the kernel's order, the refusals that its loops of their own stand in
+    for and whether its statements keep a reduce in a loop over its lanes
+    (what that check returns; ``state.rendered_lane_reduces`` while the
+    kernel is rendered).
+
+    The refusal that a loop of its own lifts is the kernel's, so what is
+    asked again is the kernel too: a launch that compiles only by a loop
+    of its own beside a launch that keeps a reduce in a loop over its
+    lanes, in either order, is the kernel that the hoist without that form
+    refuses.  It is refused with the first refusal of its first launch
+    that has one (``_LiftedRefusals.refusals``), which is where the kernel
+    was refused without the form."""
+    functions = list(functions)
+    lifted = [refusal for refusals, _ in functions for refusal in refusals]
+    if lifted and any(kept for _, kept in functions):
+        raise exc.BackendUnsupported("cute", lifted[0])
+
+
 def _hoist_in_body(
     body: list[ast.stmt],
     acc_counter: list[int],
@@ -1335,17 +3120,29 @@ def _hoist_in_body(
     extent_names: frozenset[str] = frozenset(),
     tensors: KernelTensors | None = None,
     rename_groups: Mapping[str, str] | None = None,
+    own_block_sites: Mapping[str, set[tuple[str, str]]] | None = None,
+    memory: MemoryFacts | None = None,
+    list_stores: Mapping[str, Sequence[ast.Call]] | None = None,
+    lifted: _LiftedRefusals | None = None,
+    lanes: frozenset[str] = frozenset(),
 ) -> list[ast.stmt]:
     """Walk ``body`` recursively; for each constexpr V-loop containing warp
     reductions, replace it with the V-fold + hoisted-reduce form.  A V-loop
     named in ``unfoldable_vec_lanes`` iterates another block than its
     reductions reduce (one output element per V lane) and is left alone.
     ``extent_names`` are the names the statements around ``body`` compute
-    from a tile's extent ahead of it (``_note_tile_extent()``), and
-    ``rename_groups`` maps a name to the one the final rename gives it.
+    from a tile's extent ahead of it (``_note_tile_extent()``),
+    ``rename_groups`` maps a name to the one the final rename gives it, and
+    ``own_block_sites`` holds the reductions recorded over each lane
+    loop's own block (``_added_lane``).
+    ``lifted`` takes what the loops of their own stand in for
+    (``_LiftedRefusals``); ``lanes`` are the targets of the loops of
+    several trips around ``body``.
     """
 
-    def walk(stmts: list[ast.stmt], extents: frozenset[str]) -> list[ast.stmt]:
+    def walk(
+        stmts: list[ast.stmt], extents: frozenset[str], around: frozenset[str] = lanes
+    ) -> list[ast.stmt]:
         return _hoist_in_body(
             stmts,
             acc_counter,
@@ -1355,6 +3152,11 @@ def _hoist_in_body(
             extents,
             tensors,
             rename_groups,
+            own_block_sites,
+            memory,
+            list_stores,
+            lifted,
+            around,
         )
 
     new_body: list[ast.stmt] = []
@@ -1365,7 +3167,10 @@ def _hoist_in_body(
         _note_tile_extent(stmt, known)
         if isinstance(stmt, ast.For):
             before = frozenset(known)
-            stmt.body = walk(stmt.body, before)
+            inside = lanes
+            if isinstance(stmt.target, ast.Name) and _is_static_range_loop(stmt) != 1:
+                inside = lanes | {stmt.target.id}
+            stmt.body = walk(stmt.body, before, inside)
             stmt.orelse = walk(stmt.orelse, before)
             match = constexpr_v_loop(stmt)
             if match is not None and not (
@@ -1374,6 +3179,7 @@ def _hoist_in_body(
             ):
                 vloop, v = match
                 kept_by: list[str] = []
+                own_loops: list[ast.For] = []
                 replacement = _try_hoist_one_vloop(
                     vloop,
                     v,
@@ -1383,12 +3189,28 @@ def _hoist_in_body(
                     tensors,
                     rename_groups,
                     kept_by,
+                    own_block_sites=own_block_sites,
+                    memory=memory,
+                    list_stores=list_stores,
+                    own_loops=own_loops,
                 )
                 if replacement is not None:
+                    if own_loops and lifted is not None:
+                        lifted.note(
+                            vloop,
+                            v,
+                            before,
+                            lanes,
+                            running_sums,
+                            input_dtypes,
+                            tensors,
+                            rename_groups,
+                            list_stores,
+                        )
                     new_body.extend(replacement)
                     continue
-                reason = _per_lane_reduce_escape(vloop, before) or next(
-                    iter(kept_by), None
+                reason = _kept_vloop_refusal(
+                    vloop, before, kept_by, rename_groups, own_block_sites, running_sums
                 )
                 if reason is not None:
                     raise exc.BackendUnsupported(
@@ -1416,6 +3238,8 @@ def hoist_warp_reduce_from_vloop(
     reduce_input_dtypes: Mapping[str, str | None] | None = None,
     tensors: KernelTensors | None = None,
     own_block_sites: Mapping[str, set[tuple[str, str]]] | None = None,
+    memory: MemoryFacts | None = None,
+    lifted: list[str] | None = None,
 ) -> list[ast.stmt]:
     """Apply the hoist pass to a list of kernel-body statements.
 
@@ -1438,8 +3262,11 @@ def hoist_warp_reduce_from_vloop(
     ``CuteLaneState.lane_fold_site_identities``) is refused wherever it
     stands, and so is a V-loop the walk does not reach (under a ``while``, a
     ``try`` or a ``match``) where the check of a loop left in place gives a
-    reason, or where its reduces would hoist and one of them reads a
-    reduce's result (``_refuse_unchecked_vloops``).
+    reason, where its reduces would hoist and one of them reads a reduce's
+    result, or where it appends a lane's partial to a list or stores it to
+    memory (``_refuse_unchecked_vloops``).  A vector lane loop the walk
+    leaves in place is refused for such an append or store too
+    (``_stores_a_partial``).
 
     ``reduce_input_dtypes`` maps the name of a value that a direct
     ``cute.arch.warp_reduction_*`` reduces to the dtype the reduction
@@ -1454,12 +3281,29 @@ def hoist_warp_reduce_from_vloop(
     to alias: a V-loop with two reductions and an element store folds when
     the store's tensor is apart from every tensor the loop reads
     (``KernelTensors.store_keeps_loads()``); without it such a loop stays.
+    ``memory`` holds the device function's tensor arguments and the pairs
+    of them proven disjoint (``MemoryFacts``), for the V-loop of the
+    statements behind a loop's last reduce; without it no store goes
+    through a tensor that is known, so a loop whose statements behind its
+    last reduce store, or fill the list of a packet store, is left alone.
 
     ``rename_groups`` maps a name to the one the final rename gives it: a
     loop-carried value is bound under one name and read under another until
-    then.  The collapse stage reads through it, and so does the refusal of a
+    then.  The collapse stage reads through it, and so do the refusal of a
     vector lane loop that only a statement of the lane keeps from hoisting,
-    or that the walk does not reach (``_reduce_reads_a_partial``).
+    or that the walk does not reach (``_reduce_reads_a_partial``), and the
+    refusal of a lane's entry stored from a partial (``_stores_a_partial``).
+    A vector lane loop in which it gives a lane value a second name is
+    refused where its reduces would hoist and the hoist's order of that
+    variable's bindings and readers could differ from the loop's
+    (``_merges_a_moved_name``).
+
+    ``lifted`` takes, for each V-loop of their own that the pass forms where
+    the hoist without that form refuses the config or leaves a reduction
+    that nothing folds across its lanes, that refusal's message
+    (``_LiftedRefusals``): the caller asks it again of the statements that
+    the rewrites of the device body leave
+    (``refuse_reductions_left_in_their_lanes``).
 
     After the per-V-loop hoist, a second walk collapses the remaining
     per-lane-iteration reduces: a static lane loop that runs ``REDUCE`` +
@@ -1468,6 +3312,11 @@ def hoist_warp_reduce_from_vloop(
     ONCE after the loop.  For multi-warp grouped reductions this removes
     ``L-1`` two-barrier shared-memory reductions per sweep.
     """
+
+    facts = memory or MemoryFacts.of(body)
+    # (read before the walk rewrites the loops: the stores of the kernel
+    # as it is handed over)
+    list_stores = stores_by_lane_list(body)
 
     def kept_reason(vloop: ast.For, v: int) -> str | None:
         # The hoist of a loop the walk does not reach, for its verdict
@@ -1483,12 +3332,20 @@ def hoist_warp_reduce_from_vloop(
             rename_groups,
             kept_by,
             unwalked=True,
+            own_block_sites=own_block_sites,
+            memory=facts,
+            list_stores=list_stores,
         )
-        return next(iter(kept_by), None)
+        # Such a loop stays as written, and so does a lane's entry stored
+        # from a partial.
+        return next(iter(kept_by), None) or _stores_a_partial(
+            vloop, rename_groups or {}, own_block_sites, running_sum_accumulators or ()
+        )
 
     _refuse_unchecked_vloops(
         body, unfoldable_vec_lanes or set(), own_block_sites or {}, kept_reason
     )
+    record = _LiftedRefusals(own_block_sites or {})
     new_body = _hoist_in_body(
         body,
         [0],
@@ -1497,7 +3354,13 @@ def hoist_warp_reduce_from_vloop(
         reduce_input_dtypes or {},
         tensors=tensors,
         rename_groups=rename_groups,
+        own_block_sites=own_block_sites,
+        memory=facts,
+        list_stores=list_stores,
+        lifted=record,
     )
+    if lifted is not None:
+        lifted += record.refusals
     return _collapse_in_body(new_body, new_body, rename_groups or {})
 
 
@@ -1516,6 +3379,13 @@ _COLLAPSE_UPDATE_OPS: dict[str, str] = {
     "warp_reduction_sum": "add",
     "warp_reduction_max": "max",
     "warp_reduction_min": "min",
+}
+
+
+# The calls that combine two values of an extremum.
+_COMBINE_CALLS: dict[str, tuple[str, ...]] = {
+    "max": ("max", "cute.math.max", "cute.arch.fmax"),
+    "min": ("min", "cute.math.min", "cute.arch.fmin"),
 }
 
 
@@ -1553,17 +3423,7 @@ def _match_carry_update(
         if isinstance(rhs, ast.BinOp) and isinstance(rhs.op, ast.Add):
             operands = [rhs.left, rhs.right]
     elif isinstance(rhs, ast.Call):
-        func_text = ast.unparse(rhs.func)
-        if (
-            (
-                op_kind == "max"
-                and func_text in ("max", "cute.math.max", "cute.arch.fmax")
-            )
-            or (
-                op_kind == "min"
-                and func_text in ("min", "cute.math.min", "cute.arch.fmin")
-            )
-        ) and len(rhs.args) == 2:
+        if ast.unparse(rhs.func) in _COMBINE_CALLS[op_kind] and len(rhs.args) == 2:
             operands = list(rhs.args)
     if operands is None:
         return None
@@ -1579,12 +3439,34 @@ def _match_carry_update(
     return carry_name, other
 
 
+def _is_fold(stmt: ast.stmt, acc: str, op_kind: str) -> bool:
+    """``acc = combine(acc, x)``: the statement that folds a lane's value
+    ``x`` into the accumulator by the combine of ``op_kind``, as the hoist
+    writes it."""
+    if assigned_name(stmt) != acc:
+        return False
+    assert isinstance(stmt, ast.Assign)
+    rhs = stmt.value
+    operands: list[ast.expr] = []
+    if op_kind == "add":
+        if isinstance(rhs, ast.BinOp) and isinstance(rhs.op, ast.Add):
+            operands = [rhs.left, rhs.right]
+    elif isinstance(rhs, ast.Call):
+        if ast.unparse(rhs.func) in _COMBINE_CALLS[op_kind] and len(rhs.args) == 2:
+            operands = list(rhs.args)
+    return any(isinstance(own, ast.Name) and own.id == acc for own in operands)
+
+
 def _count_name_reads(node: ast.AST | list[ast.stmt]) -> dict[str, int]:
     counts: dict[str, int] = {}
     nodes = node if isinstance(node, list) else [node]
     for n in nodes:
-        for sub in ast.walk(n):
-            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+        for sub, own in _nodes_in_scope(n):
+            if (
+                isinstance(sub, ast.Name)
+                and isinstance(sub.ctx, ast.Load)
+                and sub.id not in own
+            ):
                 counts[sub.id] = counts.get(sub.id, 0) + 1
     return counts
 
@@ -1612,6 +3494,22 @@ def _try_collapse_lane_reduce(
     reduce + carry update run once after the loop.  Valid because the
     grouped/warp reduce distributes over its own combine op (max of maxes,
     sum of sums).
+
+    The statements taken out of the loop run once where they ran once a
+    lane, and the statements that stay run ahead of those taken behind it.
+    So they are register work on names of their own: the loop is left as
+    it is where one of them reads memory or calls for an effect (an index
+    loaded through a tensor that a statement left in the loop stores to,
+    an atomic's old value), binds anything but names or reads a name that
+    none of them binds (a list's length), and where the move would change
+    which binding of a name a statement
+    reads (``_collapse_crosses_a_binding``): a reduce's lane index read
+    again behind the carry update, or by a statement of the V-loop that
+    ``_trailing_vloop_members`` forms for the per-lane statements behind
+    the last reduce, or bound again behind the reduce, or read from a
+    register cache or a list that a statement left in the loop fills; an
+    accumulator read in its V-loop by another statement than its fold,
+    which would read the lanes before as well.
     """
     body = loop.body
     assert isinstance(loop.target, ast.Name)
@@ -1649,8 +3547,13 @@ def _try_collapse_lane_reduce(
 
     remove_indices: set[int] = set()
     move_out: list[int] = []  # loop-invariant reduce-arg producers, in order
+    # A V-loop's index -> the index of a fold in its body -> the accumulator.
+    folds: dict[int, dict[int, str]] = {}
+    carries: set[tuple[int, int]] = set()  # (the carry's reader, its update)
     prefix: list[ast.stmt] = []
     tail: list[ast.stmt] = []
+    prefix_at: list[int] = []
+    tail_at: list[int] = []
 
     for idx, result_name, op, call_node, acc_name, reduced in reduce_entries:
         op_kind = _COLLAPSE_UPDATE_OPS.get(op)
@@ -1805,6 +3708,12 @@ def _try_collapse_lane_reduce(
             move_out.append(j)
 
         # Build the rewritten pieces.
+        for k, stmt in enumerate(cast("ast.For", body[vloop_idx]).body):
+            if _is_fold(stmt, acc_name, op_kind):
+                folds.setdefault(vloop_idx, {})[k] = acc_name
+        carries.add((copy_chain[-1] if copy_chain else update_idx, update_idx))
+        prefix_at.append(init_idx)
+        tail_at += [idx, *chain_indices, *sorted(copy_chain), update_idx]
         prefix.append(body[init_idx])
         remove_indices.add(init_idx)
         remove_indices.add(idx)
@@ -1823,10 +3732,270 @@ def _try_collapse_lane_reduce(
     new_loop_body = [s for i, s in enumerate(body) if i not in remove_indices]
     if not new_loop_body:
         return None
+    taken = [*prefix_at, *sorted(move_out), *tail_at]
+    reduces = [call for _, _, _, call, _, _ in reduce_entries]
+    if not _is_register_work([body[index] for index in taken], reduces):
+        return None
+    if _collapse_crosses_a_binding(
+        root,
+        body,
+        lane_var,
+        taken,
+        set(move_out),
+        folds,
+        carries,
+        rename_groups,
+        reduces,
+    ):
+        return None
     # Mutate the loop in place (preserves lane-loop marker attributes that
     # later passes key on).
     loop.body = new_loop_body
     return [*prefix, loop, *moved, *tail]
+
+
+def _is_register_work(statements: list[ast.stmt], reduces: list[ast.Call]) -> bool:
+    """Whether ``statements``, which the collapse of a lane loop takes out
+    of it, compute in registers alone, their reduce calls (``reduces``)
+    apart: each binds names and nothing else (an element or an attribute
+    is filled in place, under whatever name or expression holds the
+    object), none reads memory (a load, an element of anything but the
+    device's indices and a tensor's metadata, whatever it is an element
+    of) or calls for an effect (an atomic, a call that is not known).
+    Such a statement runs once where it ran once a lane, behind or ahead
+    of every statement that stays; one that reads memory would read it
+    behind the stores of every lane, and an effect would happen once."""
+    return all(
+        all(
+            isinstance(leaf, ast.Name)
+            for node in ast.walk(stmt)
+            for leaf in binding_targets(node)
+        )
+        and not MemoryFacts().reads(stmt)
+        and all(
+            any(node is reduce for reduce in reduces)
+            or _is_proven_relocatable_call(node, allow_load=False)
+            for node in ast.walk(stmt)
+            if isinstance(node, ast.Call)
+        )
+        for stmt in statements
+    )
+
+
+def _name_places(node: ast.AST) -> Iterator[tuple[str, bool]]:
+    """Each place a name stands at under ``node``: the name, and whether
+    the place binds it.  A target's place does, whatever context the name
+    carries there: one node may stand at several places of a tree, and a
+    generated target may carry no Store context.  So does a place that
+    changes what the name holds without binding it, which is a read of the
+    name as well: the base of a target that is an element or an attribute
+    (``c[0] = ...``, a register cache's fill) and the receiver of a method
+    call (``seen.append(...)``), a module the generated code spells apart
+    (``lane_memory_order._SPELLED_MODULES``: ``cutlass.Int32(...)`` changes
+    no ``cutlass``)."""
+    if isinstance(node, ast.Name):
+        yield node.id, False
+        return
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id not in _SPELLED_MODULES
+    ):
+        yield node.func.value.id, True
+    target_field = binding_field(node)
+    for field, value in ast.iter_fields(node):
+        for child in value if isinstance(value, list) else (value,):
+            if not isinstance(child, ast.AST):
+                continue
+            for leaf in target_leaves(child) if field == target_field else (child,):
+                if field == target_field and isinstance(leaf, ast.Name):
+                    yield leaf.id, True
+                    continue
+                base = leaf
+                while field == target_field and isinstance(
+                    base, (ast.Subscript, ast.Attribute)
+                ):
+                    base = base.value
+                if base is not leaf and isinstance(base, ast.Name):
+                    yield base.id, True
+                yield from _name_places(leaf)
+
+
+def _collapse_crosses_a_binding(
+    root: list[ast.stmt],
+    body: list[ast.stmt],
+    lane_var: str,
+    taken: list[int],
+    producers: set[int],
+    folds: dict[int, dict[int, str]],
+    carries: set[tuple[int, int]],
+    rename_groups: dict[str, str],
+    reduces: Sequence[ast.Call] = (),
+) -> bool:
+    """Whether the collapse of a lane loop with ``body``, in a kernel whose
+    statements are ``root``, would change which binding of a name a
+    statement reads.  ``taken`` are the indices of the statements it takes
+    out of the loop, in the order they then run: the accumulators' initial
+    values ahead of the loop; behind it the producers of the reduces' other
+    arguments (``producers``), then each reduce with its casts, the copies
+    of its carry and the carry update.  Each of them runs once where it ran
+    once a lane, and the statements that stay run ahead of those behind
+    the loop.  Names compare as the final rename spells them
+    (``rename_groups``: the emitted text has one name for a group), and a
+    statement binds and reads what the statements nested in it do, each
+    name by the place it stands at (``_name_places``; the collapse picks
+    the statements it takes by their targets' places).  Every statement
+    reads the bindings it read where
+
+    - one statement of ``taken`` binds each name they bind, and a statement
+      of ``taken`` that reads the name stands behind that statement in the
+      loop and runs behind it afterwards.  A name bound at or behind its
+      reader is a value carried from the lane before (``s = s + 1``), which
+      one run does not carry: only a reduce's carry is, between the
+      statement that reads it and its update (``carries``: their indices
+      in ``body``), which the reduce's combine allows.  An accumulator is
+      read by them at one place, its reduce's input: the folds change it
+      behind its initial value, so any other statement of ``taken`` that
+      read it would hold another value;
+    - the statements of ``taken`` read no name but those they bind: what
+      they compute is then the thread's position, constants and their
+      reduces' results, the same wherever they run, whatever a statement
+      that stays changes in place and under whatever name (a list's length
+      read through one name while a statement left in the loop appends to
+      it through another).  Apart from that stand the names a call is
+      spelled with (a module, a helper called bare) where no statement of
+      the kernel binds them, and the names that a reduce call
+      (``reduces``) takes whole as its arguments, which are that helper's
+      operands (an index bound outside the loop, a cluster reduce's
+      shared-memory scratch) and are held by the next item alone;
+    - a statement that stays neither reads nor binds a name that a
+      statement of ``taken`` binds, and binds no name that one reads, and
+      neither is the lane variable's.  Only the statements that fold a
+      lane's value into an accumulator read and bind it, at their target
+      and at one operand (``folds``: the index of a V-loop in ``body`` ->
+      the index of a fold in the V-loop's body -> its accumulator,
+      ``_is_fold``): any other place of the V-loop that reads the
+      accumulator would read the lanes before as well;
+    - no statement outside the loop reads a name that holds another value
+      behind the loop than as written: an accumulator, a reduce's result
+      and its casts (the last lane's as written, the tile's afterwards)
+      and the copies of a carry (the carry ahead of the last lane, then
+      ahead of the loop).  The producers' names and the carries hold what
+      they held.
+
+    The rule is of names, and a place that changes what a name holds
+    without binding it binds it here (``_name_places``: a register cache
+    filled by a statement that stays, a list it appends to).  Memory and
+    effects are the caller's: a statement of ``taken`` binds names alone,
+    reads no memory and calls nothing but register computations and its
+    own reduce (``_is_register_work``), so every value it reads is a
+    name's.  What is left to the calls the emitters write is a reduce's
+    own operand, and a module's own attributes: an operand that is an
+    object, or a module, which a statement left in the loop changes
+    through another name is not seen.
+
+    The names are those of the statements as the hoist left them.  Where
+    the final rename gives a lane value of a vector lane loop a second
+    name under which the hoist would move a binding or a reader across
+    it, the hoist refuses the loop (``_merges_a_moved_name``), so a
+    decline here does not leave such a pair moved.
+    """
+
+    def final(name: str) -> str:
+        return rename_groups.get(name, name)
+
+    def places(index: int) -> Counter[tuple[str, bool]]:
+        # How often the statement at ``index`` reads (False) and binds
+        # (True) each name, a fold's own two places apart.
+        found = Counter(
+            (final(name), is_bound) for name, is_bound in _name_places(body[index])
+        )
+        for acc in folds.get(index, {}).values():
+            found[final(acc), True] -= 1
+            found[final(acc), False] -= 1
+        return +found
+
+    def names(found: Counter[tuple[str, bool]]) -> tuple[set[str], set[str]]:
+        # (the names read, the names bound)
+        return (
+            {name for name, is_bound in found if not is_bound},
+            {name for name, is_bound in found if is_bound},
+        )
+
+    taken_places = [places(index) for index in taken]
+    reads, binds = zip(*map(names, taken_places), strict=True)
+    # The places at which a statement of ``taken`` reads a name as a value
+    # of its own: every place but a bare call's function and a reduce
+    # call's whole argument.
+    kernel_binds = {
+        final(name)
+        for stmt in root
+        for name, is_bound in _name_places(stmt)
+        if is_bound
+    }
+    spelled = {
+        name for name in map(final, _SPELLED_MODULES) if name not in kernel_binds
+    }
+    values: Counter[str] = Counter()
+    for index, found in zip(taken, taken_places, strict=True):
+        values.update(
+            {name: n for (name, is_bound), n in found.items() if not is_bound}
+        )
+        for node in ast.walk(body[index]):
+            if not isinstance(node, ast.Call):
+                continue
+            if isinstance(node.func, ast.Name):
+                called = final(node.func.id)
+                values[called] -= called not in kernel_binds
+            if any(node is reduce for reduce in reduces):
+                values.subtract(
+                    final(arg.id)
+                    for arg in (*node.args, *(k.value for k in node.keywords))
+                    if isinstance(arg, ast.Name)
+                )
+    if set(+values) - set().union(*binds) - spelled:
+        return True
+    accumulators = {final(acc) for fold in folds.values() for acc in fold.values()}
+    if any(
+        sum(found[acc, False] for found in taken_places) != 1 for acc in accumulators
+    ):
+        return True
+    for n in range(len(taken)):
+        for m in range(len(taken)):
+            if m != n and binds[m] & binds[n]:
+                return True
+            if (
+                binds[m] & reads[n]
+                and (m >= n or taken[m] >= taken[n])
+                and (taken[n], taken[m]) not in carries
+            ):
+                return True
+    taken_binds = set().union(*binds)
+    taken_reads = set().union(*reads)
+    if final(lane_var) in taken_binds | taken_reads:
+        return True
+    for index in range(len(body)):
+        if index in taken:
+            continue
+        stays_reads, stays_binds = names(places(index))
+        if (stays_reads | stays_binds) & taken_binds or stays_binds & taken_reads:
+            return True
+
+    def read_places(statements: list[ast.stmt]) -> Counter[str]:
+        return Counter(
+            final(name)
+            for stmt in statements
+            for name, is_bound in _name_places(stmt)
+            if not is_bound
+        )
+
+    same_behind = producers | {update for _, update in carries}
+    changed = set().union(
+        *(binds[n] for n, index in enumerate(taken) if index not in same_behind)
+    )
+    outside = read_places(root) - read_places(body)
+    return any(outside[name] for name in changed)
 
 
 def _names_written_recursive(node: ast.AST) -> set[str]:
@@ -1842,27 +4011,83 @@ def _collapse_in_body(
     root: list[ast.stmt],
     rename_groups: dict[str, str],
 ) -> list[ast.stmt]:
-    new_body: list[ast.stmt] = []
-    for stmt in body:
+    """Collapse the lane loops under ``body``, in place: a collapse reads
+    the kernel's statements (``root``) for the names it takes, so they hold
+    the statements that an earlier collapse took out of its loop while the
+    next loop is judged."""
+    i = 0
+    while i < len(body):
+        stmt = body[i]
         if isinstance(stmt, ast.For):
-            stmt.body = _collapse_in_body(stmt.body, root, rename_groups)
-            stmt.orelse = _collapse_in_body(stmt.orelse, root, rename_groups)
+            _collapse_in_body(stmt.body, root, rename_groups)
+            _collapse_in_body(stmt.orelse, root, rename_groups)
             if _is_static_range_loop(stmt) is not None:
                 replacement = _try_collapse_lane_reduce(stmt, root, rename_groups)
                 if replacement is not None:
-                    new_body.extend(replacement)
+                    body[i : i + 1] = replacement
+                    i += len(replacement)
                     continue
-            new_body.append(stmt)
         elif isinstance(stmt, ast.If):
-            stmt.body = _collapse_in_body(stmt.body, root, rename_groups)
-            stmt.orelse = _collapse_in_body(stmt.orelse, root, rename_groups)
-            new_body.append(stmt)
+            _collapse_in_body(stmt.body, root, rename_groups)
+            _collapse_in_body(stmt.orelse, root, rename_groups)
         elif isinstance(stmt, (ast.With, ast.FunctionDef)):
-            stmt.body = _collapse_in_body(stmt.body, root, rename_groups)
-            new_body.append(stmt)
-        else:
-            new_body.append(stmt)
-    return new_body
+            _collapse_in_body(stmt.body, root, rename_groups)
+        i += 1
+    return body
+
+
+def reduce_left_once_a_lane(
+    body: list[ast.stmt], sites: Mapping[str, Collection[str]]
+) -> ast.Call | None:
+    """A cross-thread reduce of ``body`` that stands in a loop of several
+    trips over a lane whose block it reduces (``sites``: the lane variables
+    of the vectorized lane loops with recorded reductions,
+    ``cute_state.lane_fold_reduce_sites``), or None.
+
+    Such a reduce is emitted once a lane and gives that lane's partial of
+    the reduction over the block.  ``_try_collapse_lane_reduce`` moves it
+    behind the loop where its own carry alone takes it (``carry =
+    combine(carry, result)`` with the reduce's op), and
+    ``fold_lane_reductions`` folds every other one across the lanes or
+    refuses the config, so none is left in a loop it finds: one whose
+    target is the lane variable.  The bounded reduction sequence's variant
+    walks a lane under a counter of its register cache,
+
+        for _helion_cache_lane in cutlass.range_constexpr(4):
+            lane_1 = cutlass.Int32(_helion_cache_lane)
+
+    which the lane fold does not find, and the reduce stays once a lane:
+    ``top = amax(v)`` then holds the last lane's maximum, and ``total =
+    total + amax(v)`` adds every lane's.  ``body`` is a kernel behind every
+    pass of the device body; a loop walks the lane of its target, and the
+    lane that a statement of its body binds to its target's value.  What
+    takes the result is not read: the lane fold leaves no reduce in a
+    lane's loop either, whatever takes it."""
+
+    def lanes(loop: ast.For) -> set[str | None]:
+        target = ast.unparse(loop.target)
+        return {target} | {
+            assigned_name(stmt)
+            for stmt in loop.body
+            if (value := _assignment_rhs(stmt)) is not None
+            and ast.unparse(_strip_dtype_wrap(value)) == target
+        }
+
+    for stmt in body:
+        if (
+            isinstance(stmt, ast.For)
+            and loop_extent(stmt, minimum=None) != 1
+            and lanes(stmt) & sites.keys()
+            and (calls := _reduce_calls(stmt))
+        ):
+            return calls[0]
+        for field in _STATEMENT_LISTS:
+            children = getattr(stmt, field, None)
+            if isinstance(children, list):
+                found = reduce_left_once_a_lane(cast("list[ast.stmt]", children), sites)
+                if found is not None:
+                    return found
+    return None
 
 
 def _static_trip_count(

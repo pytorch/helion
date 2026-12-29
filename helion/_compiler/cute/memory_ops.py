@@ -171,6 +171,7 @@ from .indexing import match_cute_lane_remainder
 from .indexing import match_cute_shifted_tile_index
 from .indexing import unwrap_cute_broadcast_index
 from .iota_utils import cute_free_arange_lanes
+from .lane_memory_order import unversioned_aot_holds_the_code
 from .scalar_integer import _integer_expression
 from .scalar_integer import integer_address_parameter_kinds
 from .split_exchange import tile_thread_limits
@@ -2072,7 +2073,7 @@ def _cute_register_unroll_vec_hoist(
     predicated = (
         width * tensor.dtype.itemsize > 4
         and _cute_tile_packet_loads_predicated(state, tensor, width)
-        and not CompileEnvironment.current().config_spec.unversioned_aot_code
+        and not unversioned_aot_holds_the_code(CompileEnvironment.current())
         and context.chunk_full_var is None
         and _noted_only_loaded(state.codegen, tensor)
     )
@@ -2651,12 +2652,13 @@ def _unversioned_aot_declines_store_packet(
     residue (KNOWN_GAPS.md, ``aot-export-serves-other-input-classes``).  Before
     tile-unroll packet stores for FP8, bool, integer, and float64 outputs (and
     looped-reduction FP8 packet stores), those stores wrote one element at a
-    time at any address; keep input-backed tensors scalar under
-    ``unversioned_aot_code`` so the gap does not widen.  Fresh
-    compiler-allocated outputs remain aligned to allocator granularity.
+    time at any address; keep input-backed tensors scalar in such a binding
+    and in a stage of one (``unversioned_aot_holds_the_code``) so the gap
+    does not widen.  Fresh compiler-allocated outputs remain aligned to
+    allocator granularity.
     """
     return (
-        env.config_spec.unversioned_aot_code
+        unversioned_aot_holds_the_code(env)
         and tensor.dtype in _CUTE_PACKET_STORE_DTYPES
         and not env.tensor_storage_is_compiler_allocated(tensor)
     )
@@ -10286,11 +10288,12 @@ def _cute_tile_packet_is_aligned(
     16-byte packet (``_CUTE_TILE_BYTE_PACKET_WIDTHS``).
 
     The word packet is not formed for a binding whose code an unversioned
-    AOT bundle may hold (``ConfigSpec.unversioned_aot_code``): the bundle
-    launches a binding's code for inputs at any base residue, and its
-    configs of that width loaded a byte at a time, at any address, before
-    the word packet.  When ``for_store`` is set, input-backed FP8 store
-    packets are declined under ``unversioned_aot_code`` for the same reason.
+    AOT bundle may hold, nor for a stage of one
+    (``unversioned_aot_holds_the_code``): the bundle launches a binding's
+    code for inputs at any base residue, and its configs of that width
+    loaded a byte at a time, at any address, before the word packet.  When
+    ``for_store`` is set, input-backed FP8 store packets are declined there
+    for the same reason.
     """
     vector_bytes = vec_width * tensor.dtype.itemsize
     capability = env.config_spec.target_device_capability
@@ -10299,10 +10302,8 @@ def _cute_tile_packet_is_aligned(
         return False
     if tensor.dtype.itemsize == 1 and vec_width not in _CUTE_TILE_BYTE_PACKET_WIDTHS:
         return False
-    if (
-        cute_is_byte_word_packet(tensor.dtype, vec_width)
-        and env.config_spec.unversioned_aot_code
-    ):
+    word_packet = cute_is_byte_word_packet(tensor.dtype, vec_width)
+    if word_packet and unversioned_aot_holds_the_code(env):
         return False
     if for_store and _unversioned_aot_declines_fp8_store_packet(env, tensor):
         return False
@@ -10474,10 +10475,11 @@ def _cute_unrolled_row_index_block(
 
 def _cute_address_is_traced(env: CompileEnvironment, tensor: torch.Tensor) -> bool:
     """Whether every launch has ``tensor`` at the residue that the trace has it at.
-    An unversioned AOT bundle launches a binding's code for inputs at any address."""
+    An unversioned AOT bundle launches a binding's code for inputs at any address,
+    the code of a stage of that binding with it (``unversioned_aot_holds_the_code``)."""
     from .promote_output_axis import traced_base_test
 
-    return not env.config_spec.unversioned_aot_code and traced_base_test(env)(tensor)
+    return not unversioned_aot_holds_the_code(env) and traced_base_test(env)(tensor)
 
 
 def _known_shift_multiple(

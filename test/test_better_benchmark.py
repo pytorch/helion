@@ -33,9 +33,11 @@ import weakref
 from benchmarks.cute.better_benchmark import audit_activity
 from benchmarks.cute.better_benchmark import autotune
 from benchmarks.cute.better_benchmark import bench
+from benchmarks.cute.better_benchmark import cache_policy
 from benchmarks.cute.better_benchmark import campaign
 from benchmarks.cute.better_benchmark import check_port
 from benchmarks.cute.better_benchmark import common
+from benchmarks.cute.better_benchmark import grid_policy
 from benchmarks.cute.better_benchmark import inductor_code
 from benchmarks.cute.better_benchmark import inductor_pretuned
 from benchmarks.cute.better_benchmark import launch_policy
@@ -52,6 +54,8 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 import helion
 from helion._compat import requires_torch_version
+from helion._compiler.cute.autotune.search_surface import CUTE_EVICTION_POLICIES
+from helion._compiler.cute.cache_hint_forms import L2_POLICY_FORMS
 from helion._testing import DEVICE
 from helion._testing import _has_cute_dsl
 from helion._testing import cpu_render_target
@@ -2428,8 +2432,10 @@ def test_an_autotune_record_names_the_outputs_it_judged_against_inductor(
             rtol=2e-2,
             atol=2e-2,
             regime=None,
+            cache_policy="tuned",
             launch_policy="port",
             no_polish=True,
+            grid_policy="tuned",
         )
         return autotune.run(job)
 
@@ -2473,7 +2479,9 @@ def test_an_autotune_hands_its_ok_record_to_the_cache_hint_polish(
             rtol=2e-2,
             atol=1e-3,
             regime=None,
+            cache_policy="tuned",
             launch_policy="port",
+            grid_policy="tuned",
             no_polish=False,
         )
         vars(job).update(fields)
@@ -3162,8 +3170,10 @@ def test_an_autotune_fails_a_pick_that_skips_part_of_its_output(
             rtol=2e-2,
             atol=2e-2,
             regime=None,
+            cache_policy="tuned",
             launch_policy="port",
             no_polish=True,
+            grid_policy="tuned",
         )
         return autotune.run(job)
 
@@ -3435,8 +3445,10 @@ def test_an_autotune_record_names_how_each_kernel_was_tuned(
             rtol=2e-2,
             atol=2e-2,
             regime=regime,
+            cache_policy="tuned",
             launch_policy="port",
             no_polish=True,
+            grid_policy="tuned",
         )
         return autotune.run(job)
 
@@ -3636,6 +3648,7 @@ def test_the_launch_policy_keeps_the_fastest_launch_forms_of_a_tuned_port(
             "block_sizes": [8],
             "cute_pdl": True,
             "cute_pdl_defer_wait": True,
+            "cute_pdl_detach": True,
             "cute_pdl_release": "auto",
             "cute_pdl_spread": True,
         },
@@ -3643,6 +3656,7 @@ def test_the_launch_policy_keeps_the_fastest_launch_forms_of_a_tuned_port(
             "block_sizes": [4],
             "cute_pdl": True,
             "cute_pdl_defer_wait": True,
+            "cute_pdl_detach": True,
             "cute_pdl_release": "auto",
             "cute_pdl_spread": False,
         },
@@ -3733,7 +3747,9 @@ def test_the_launch_policy_takes_no_variant_on_a_reading_that_is_no_timing(
     record = launch_policy.choose(port, "r", "s", "cute", 3)
     assert (record["status"], record["chosen"]) == ("kept", "tuned")
     assert "decorators" not in record and "candidate" not in record
-    # ... in the final comparison either, where the gain would read 100%.
+    assert "uniform: no timing for ['tuned']" in record["error"]
+    # ... in the final comparison either, where the gain would read 100%:
+    # a comparison with such a reading fails as a whole.
     readings = {"dependent": 88.0}
     port, _built = _shaped_port(monkeypatch, readings)
     time = launch_policy._time
@@ -3748,13 +3764,14 @@ def test_the_launch_policy_takes_no_variant_on_a_reading_that_is_no_timing(
     monkeypatch.setattr(launch_policy, "_time", unread)
     record = launch_policy.choose(port, "r", "s", "cute", 3)
     assert (record["status"], record["chosen"]) == ("kept", "tuned")
-    assert (record["candidate"], record["gain"]) == ("dependent", None)
-    assert "decorators" not in record
+    assert "decorators" not in record and "candidate" not in record
+    assert "final: no timing for ['tuned']" in record["error"]
     # A variant that reads no timing is no candidate.
     port, _built = _shaped_port(monkeypatch, {"dependent": math.inf})
     record = launch_policy.choose(port, "r", "s", "cute", 3)
     assert (record["status"], record["chosen"]) == ("kept", "tuned")
     assert "candidate" not in record
+    assert "uniform: no timing for ['dependent']" in record["error"]
 
 
 def test_a_gain_of_the_threshold_itself_replaces_nothing(
@@ -3999,8 +4016,10 @@ def test_an_autotune_record_holds_the_kernels_of_the_chosen_launch_forms(
         rtol=2e-2,
         atol=2e-2,
         regime=None,
+        cache_policy="tuned",
         launch_policy="port",
         no_polish=True,
+        grid_policy="tuned",
     )
     record = autotune.run(job)
     assert record["status"] == "ok", record.get("error")
@@ -4681,6 +4700,776 @@ def test_a_bench_record_names_the_config_each_inductor_kernel_ended_on(
         "triton_poi_fused_add_0: XBLOCK=2048 warps=2 stages=1; "
         "triton_per_1: XBLOCK=1 RSPLIT_SIZE=16 NUM_STAGES=1 warps=8 stages=1"
     )
+
+
+def _hinted_port(
+    monkeypatch: pytest.MonkeyPatch, readings: dict[str, float]
+) -> tuple[types.SimpleNamespace, list[dict[str, str]]]:
+    """A tuned port as ``cache_policy`` reads it: ``first`` hints its loads
+    and streams its stores, ``second`` pins one load and its stores,
+    ``third`` names the hint keys and no hint and ``bare`` names none, with
+    ``readings`` as each variant's time in every comparison (100 us where
+    it names none). Returns the port and the decorators of every port that
+    was built."""
+    kernels = {
+        "first": _ShapedKernel(
+            block_sizes=[8],
+            load_eviction_policies=[
+                "l2_last",
+                "l1_l2_first",
+                "nc_l2_first",
+                "first",
+                "streaming",
+            ],
+            cute_store_policy="streaming",
+        ),
+        "second": _ShapedKernel(
+            block_sizes=[4],
+            load_eviction_policies=["", "l1_l2_last"],
+            cute_store_policy="l2_evict_last",
+        ),
+        "third": _ShapedKernel(
+            block_sizes=[2],
+            load_eviction_policies=["", ""],
+            cute_store_policy="default",
+        ),
+        "bare": _ShapedKernel(block_sizes=[1]),
+    }
+    port = types.SimpleNamespace(forward=lambda inputs: "tuned", **kernels)
+    monkeypatch.setattr(
+        common,
+        "port_kernels",
+        lambda module: {
+            name: value
+            for name, value in vars(module).items()
+            if isinstance(value, _ShapedKernel)
+        },
+    )
+    monkeypatch.setattr(common, "_bound_kernel", lambda name, kernel: kernel)
+    monkeypatch.setattr(common, "make_inputs", lambda *args, **kwargs: [])
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    built: list[dict[str, str]] = []
+
+    def load_port(
+        repro: str, backend: str, pinned: dict[str, str]
+    ) -> types.SimpleNamespace:
+        built.append(pinned)
+        return types.SimpleNamespace(forward=lambda inputs: None)
+
+    monkeypatch.setattr(common, "load_port", load_port)
+    monkeypatch.setattr(launch_policy, "replays", lambda call: None)
+    monkeypatch.delenv("HELION_BENCHMARK_CUDAGRAPH", raising=False)
+
+    def time(
+        calls: dict[str, Callable[[], object]], rounds: int, repeat: int
+    ) -> dict[str, list[float]]:
+        return {name: [readings.get(name, 100.0)] * rounds for name in calls}
+
+    monkeypatch.setattr(launch_policy, "_time", time)
+    return port, built
+
+
+def test_the_cache_policy_takes_away_the_hints_a_port_does_not_gain_from(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Without the L2 part of its loads' policies the port gains 7%, and with
+    # the second kernel's stores at the default policy 5% more: that variant
+    # replaces the picks.
+    port, built = _hinted_port(
+        monkeypatch,
+        {
+            "unhinted": 104.0,
+            "retained_loads": 93.0,
+            "retained_loads+second=default_stores": 88.0,
+        },
+    )
+    record = cache_policy.choose(port, "r", "s", "cute", 3)
+    assert record["status"] == "chosen"
+    assert record["chosen"] == "retained_loads+second=default_stores"
+    assert record["gain"] == pytest.approx(0.12)
+    assert record["min_gain"] == cache_policy.MIN_GAIN == 0.05
+    assert record["forms"] == cache_policy.FORMS
+    # The kernels whose picks name a hint; the others keep their picks.
+    assert record["kernels"] == ["first", "second"]
+    chosen = {
+        name: json.loads(decorator[len("@helion.kernel(") : -1])
+        for name, decorator in record["decorators"].items()
+    }
+    assert chosen == {
+        # (the L1 priorities stay, also of the streaming load, which is
+        # evict-first at both levels, and so does the store policy)
+        "first": {
+            "block_sizes": [8],
+            "load_eviction_policies": ["", "first", "", "first", "first"],
+            "cute_store_policy": "streaming",
+        },
+        # (a kernel has one form: its loads are the pick's again)
+        "second": {
+            "block_sizes": [4],
+            "load_eviction_policies": ["", "l1_l2_last"],
+            "cute_store_policy": "default",
+        },
+        "third": {
+            "block_sizes": [2],
+            "load_eviction_policies": ["", ""],
+            "cute_store_policy": "default",
+        },
+        "bare": {"block_sizes": [1]},
+    }
+    assert [step["step"] for step in record["steps"]] == [
+        "uniform",
+        "kernel first",
+        "kernel second",
+        "final",
+    ]
+    assert set(record["steps"][0]["median_us"]) == {
+        "tuned",
+        "unhinted",
+        "retained_loads",
+        "default_stores",
+    }
+    unhinted = json.loads(built[0]["first"][len("@helion.kernel(") : -1])
+    assert unhinted == {
+        "block_sizes": [8],
+        "load_eviction_policies": ["", "", "", "", ""],
+        "cute_store_policy": "default",
+    }
+    # No form adds a key to a pick.
+    assert all(
+        pinned["bare"] == '@helion.kernel({"block_sizes": [1]})' for pinned in built
+    )
+    # Two or four percent is within what two readings of one port in one
+    # process differ by (gains the launch forms would take): the picks stay,
+    # whether every kernel or one kernel reads that much faster in a form.
+    for readings in (
+        {"retained_loads": 98.0},
+        {"retained_loads": 96.0},
+        {"first=unhinted": 98.0, "second=default_stores": 97.5},
+    ):
+        port, _built = _hinted_port(monkeypatch, readings)
+        record = cache_policy.choose(port, "r", "s", "cute", 3)
+        assert (record["status"], record["chosen"]) == ("kept", "tuned")
+        assert "decorators" not in record and "candidate" not in record
+    # ... and so does a step of 2% behind a form that won: it is not taken.
+    port, _built = _hinted_port(
+        monkeypatch,
+        {"retained_loads": 93.0, "retained_loads+second=default_stores": 91.0},
+    )
+    record = cache_policy.choose(port, "r", "s", "cute", 3)
+    assert record["chosen"] == "retained_loads"
+    # A reading exactly at the threshold is no gain of more than it (the
+    # clock reads whole microseconds): in a step, here the first one ...
+    port, _built = _hinted_port(monkeypatch, {"retained_loads": 95.0})
+    record = cache_policy.choose(port, "r", "s", "cute", 3)
+    assert (record["status"], record["chosen"]) == ("kept", "tuned")
+    port, _built = _hinted_port(monkeypatch, {"retained_loads": 94.0})
+    record = cache_policy.choose(port, "r", "s", "cute", 3)
+    assert (record["status"], record["chosen"]) == ("chosen", "retained_loads")
+    # ... and with the launch forms' 1%: in a step, and in a final
+    # comparison that reads 99 of 100 behind steps that read more.
+    port, _built = _shaped_port(monkeypatch, {"dependent": 99.0})
+    record = launch_policy.choose(port, "r", "s", "cute", 3)
+    assert (record["status"], record["chosen"]) == ("kept", "tuned")
+    port, _built = _shaped_port(monkeypatch, {"dependent": 98.0})
+    time = launch_policy._time
+
+    def final_at_the_threshold(
+        calls: dict[str, Callable[[], object]], rounds: int, repeat: int
+    ) -> dict[str, list[float]]:
+        timed = time(calls, rounds, repeat)
+        if set(calls) == {"tuned", "dependent"}:
+            timed["dependent"] = [99.0] * rounds
+        return timed
+
+    monkeypatch.setattr(launch_policy, "_time", final_at_the_threshold)
+    record = launch_policy.choose(port, "r", "s", "cute", 3)
+    assert record["steps"][-1]["step"] == "final"
+    assert record["candidate"] == "dependent"
+    assert (record["status"], record["chosen"]) == ("kept", "tuned")
+    # Behind a form for every kernel, a kernel is tried in the other forms
+    # and as its search left it.
+    port, _built = _hinted_port(monkeypatch, {"default_stores": 90.0})
+    record = cache_policy.choose(port, "r", "s", "cute", 3)
+    assert record["chosen"] == "default_stores"
+    assert set(record["steps"][1]["median_us"]) == {
+        "default_stores",
+        "default_stores+first=unhinted",
+        "default_stores+first=retained_loads",
+        "default_stores+first=tuned",
+    }
+
+
+def test_a_kernel_keeps_the_hints_its_port_gains_from(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # One form for every kernel wins by what it does to the first kernel;
+    # the second kernel's hints were worth 5% to the port, and it gets them
+    # back.
+    readings = {"retained_loads": 93.0, "retained_loads+second=tuned": 88.0}
+    port, _built = _hinted_port(monkeypatch, readings)
+    record = cache_policy.choose(port, "r", "s", "cute", 3)
+    assert record["chosen"] == "retained_loads+second=tuned"
+    assert record["variants"][record["chosen"]]["kernels"] == {
+        "first": "retained_loads"
+    }
+    chosen = {
+        name: json.loads(decorator[len("@helion.kernel(") : -1])
+        for name, decorator in record["decorators"].items()
+    }
+    assert chosen["first"]["load_eviction_policies"][1] == "first"
+    assert chosen["second"] == {
+        "block_sizes": [4],
+        "load_eviction_policies": ["", "l1_l2_last"],
+        "cute_store_policy": "l2_evict_last",
+    }
+    # A step that no trial wins is not taken, and the next kernel's step
+    # starts from the form as it was: the first kernel keeps the form's
+    # stores (none of its three trials reads faster), the second gets its
+    # pick back, and the record holds every step.
+    readings = {
+        "default_stores": 90.0,
+        "default_stores+second=tuned": 85.0,
+    }
+    port, _built = _hinted_port(monkeypatch, readings)
+    record = cache_policy.choose(port, "r", "s", "cute", 3)
+    assert [step["step"] for step in record["steps"]] == [
+        "uniform",
+        "kernel first",
+        "kernel second",
+        "final",
+    ]
+    assert record["chosen"] == "default_stores+second=tuned"
+    # (the launch forms take the same step)
+    port, _built = _shaped_port(
+        monkeypatch, {"dependent": 88.0, "dependent+second=tuned": 86.0}
+    )
+    record = launch_policy.choose(port, "r", "s", "cute", 3)
+    assert record["chosen"] == "dependent+second=tuned"
+    second = json.loads(record["decorators"]["second"][len("@helion.kernel(") : -1])
+    assert second == {
+        "block_sizes": [4],
+        "cute_pdl": True,
+        "cute_pdl_release": "auto",
+        "cute_pdl_spread": True,
+    }
+
+
+def test_a_kernel_back_at_its_pick_may_be_the_picks_themselves(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The first kernel goes back to its pick; with the second one back too
+    # nothing is left of the form, and that trial is the picks, which were
+    # timed before: it is compared under their name and not built again.
+    readings = {"default_stores": 90.0, "default_stores+first=tuned": 85.0}
+    port, built = _hinted_port(monkeypatch, readings)
+    record = cache_policy.choose(port, "r", "s", "cute", 3)
+    second = record["steps"][2]
+    assert second["step"] == "kernel second"
+    assert set(second["median_us"]) == {
+        "default_stores+first=tuned",
+        "default_stores+first=tuned+second=unhinted",
+        "default_stores+first=tuned+second=retained_loads",
+        "tuned",
+    }
+    twin = record["variants"]["default_stores+first=tuned+second=tuned"]
+    assert twin["same_as"] == "tuned" and "cold_us" not in twin
+    assert record["chosen"] == "default_stores+first=tuned"
+    # ... and where the picks read fastest in that step, they are what the
+    # step takes: the port stays as tuned, and nothing is left to confirm.
+    # (The picks read 100 us in the two comparisons before it, where the
+    # forms win, and 75 us in this one.)
+    port, _built = _hinted_port(monkeypatch, readings)
+    time = launch_policy._time
+    comparisons: list[set[str]] = []
+
+    def picks_win_the_third(
+        calls: dict[str, Callable[[], object]], rounds: int, repeat: int
+    ) -> dict[str, list[float]]:
+        comparisons.append(set(calls))
+        timed = time(calls, rounds, repeat)
+        if len(comparisons) == 3:
+            timed["tuned"] = [75.0] * rounds
+        return timed
+
+    monkeypatch.setattr(launch_policy, "_time", picks_win_the_third)
+    record = cache_policy.choose(port, "r", "s", "cute", 3)
+    assert [step["step"] for step in record["steps"]] == [
+        "uniform",
+        "kernel first",
+        "kernel second",
+    ]
+    assert comparisons[2] >= {"default_stores+first=tuned", "tuned"}
+    assert record["steps"][2]["median_us"]["tuned"] == 75.0
+    assert (record["status"], record["chosen"]) == ("kept", "tuned")
+    assert "decorators" not in record and "candidate" not in record
+
+
+def test_one_policy_for_every_load_stays_one_policy() -> None:
+    # ``Config`` takes one eviction policy for all loads of a kernel.
+    config = {"load_eviction_policies": "l2_last", "cute_store_policy": "streaming"}
+    assert cache_policy.hinted(config)
+    assert cache_policy.form_config(config, "retained_loads") == {
+        "load_eviction_policies": "",
+        "cute_store_policy": "streaming",
+    }
+    assert cache_policy.form_config(
+        {"load_eviction_policies": "streaming"}, "retained_loads"
+    ) == {"load_eviction_policies": "first"}
+    assert cache_policy.form_config(config, "unhinted") == {
+        "load_eviction_policies": "",
+        "cute_store_policy": "default",
+    }
+    assert cache_policy.form_config(config, "default_stores") == {
+        "load_eviction_policies": "l2_last",
+        "cute_store_policy": "default",
+    }
+    assert cache_policy.hinted({"load_eviction_policies": "first"})
+    assert not cache_policy.hinted({"load_eviction_policies": ""})
+
+
+def _side_by_side_port(
+    monkeypatch: pytest.MonkeyPatch, readings: dict[str, float]
+) -> tuple[types.SimpleNamespace, list[dict[str, str]]]:
+    """A tuned port as ``grid_policy`` reads it: ``first`` and ``second``
+    launch as detaching dependents and name loads, ``third`` launches plainly
+    and names none, ``walker`` is on a persistent grid already and ``own`` is
+    of the tcgen05 family, with ``readings`` as each variant's time in every
+    comparison (100 us where it names none). Returns the port and the
+    decorators of every port that was built."""
+    port, built = _hinted_port(monkeypatch, readings)
+    del port.first, port.second, port.third, port.bare
+    port.first = _ShapedKernel(
+        block_sizes=[8],
+        cute_pdl=True,
+        cute_pdl_defer_wait=True,
+        cute_pdl_detach=True,
+        cute_pdl_spread=True,
+        load_eviction_policies=["first", ""],
+    )
+    port.second = _ShapedKernel(
+        block_sizes=[4],
+        cute_pdl=True,
+        cute_pdl_defer_wait=True,
+        cute_pdl_detach=True,
+        load_eviction_policies="nc_l2_first",
+    )
+    port.third = _ShapedKernel(block_sizes=[2], cute_pdl=False)
+    port.walker = _ShapedKernel(
+        block_sizes=[1], cute_pdl=True, pid_type="persistent_blocked"
+    )
+    port.own = _ShapedKernel(block_sizes=[1], cute_pdl=True, tcgen05_ab_stages=2)
+    return port, built
+
+
+def test_the_grid_policy_puts_a_kernel_on_a_persistent_grid_with_pinned_loads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # With the first kernel on five persistent CTAs a SM, and the loads of
+    # the kernels beside it pinned, the port gains 15%: that variant
+    # replaces the picks. Pinned loads alone gain nothing.
+    port, built = _side_by_side_port(
+        monkeypatch, {"first=persistent_5": 85.0, "persistent_2": 140.0}
+    )
+    record = grid_policy.choose(port, "r", "s", "cute", 5)
+    assert record["status"] == "chosen"
+    assert record["chosen"] == "first=persistent_5"
+    assert record["gain"] == pytest.approx(0.15)
+    assert record["min_gain"] == grid_policy.MIN_GAIN == 0.01
+    assert record["final_gain"] == grid_policy.FINAL_GAIN == 0.05
+    assert record["forms"] == grid_policy.FORMS
+    assert list(grid_policy.FORMS) == [
+        "pinned",
+        *(f"persistent_{count}" for count in (1, 2, 3, 4, 5, 6, 8)),
+    ]
+    # The kernels a launch form can set that are on the flat grid.
+    assert record["kernels"] == ["first", "second", "third"]
+    chosen = {
+        name: json.loads(decorator[len("@helion.kernel(") : -1])
+        for name, decorator in record["decorators"].items()
+    }
+    assert chosen == {
+        # (the pad of a dependent's shared memory goes with either form)
+        "first": {
+            "block_sizes": [8],
+            "cute_pdl": True,
+            "cute_pdl_defer_wait": True,
+            "cute_pdl_detach": True,
+            "cute_pdl_spread": False,
+            "load_eviction_policies": ["l2_last", "l2_last"],
+            "pid_type": "persistent_interleaved",
+            "num_sm_multiplier": 5,
+        },
+        # A kernel beside a walking one is pinned without being named: one
+        # policy for every load stays one policy, and no grid key is named
+        # for a kernel that stays on the flat grid.
+        "second": {
+            "block_sizes": [4],
+            "cute_pdl": True,
+            "cute_pdl_defer_wait": True,
+            "cute_pdl_detach": True,
+            "load_eviction_policies": "l2_last",
+        },
+        # (a pick that names no load keeps none)
+        "third": {"block_sizes": [2], "cute_pdl": False},
+        "walker": {
+            "block_sizes": [1],
+            "cute_pdl": True,
+            "pid_type": "persistent_blocked",
+        },
+        "own": {"block_sizes": [1], "cute_pdl": True, "tcgen05_ab_stages": 2},
+    }
+    assert chosen in [
+        {
+            name: json.loads(decorator[len("@helion.kernel(") : -1])
+            for name, decorator in pinned.items()
+        }
+        for pinned in built
+    ]
+    # Pinned beside the walking kernel is what the second kernel is already.
+    assert record["variants"]["first=persistent_5+second=pinned"] == {
+        "kernels": {"first": "persistent_5", "second": "pinned"},
+        "same_as": "first=persistent_5",
+    }
+    assert [step["step"] for step in record["steps"]] == [
+        "uniform",
+        "kernel first",
+        "kernel second",
+        "kernel third",
+        "final",
+    ]
+    # Every kernel pinned and nothing else: no kernel is given a grid.
+    pinned = grid_policy.decorators_of(port, dict.fromkeys(record["kernels"], "pinned"))
+    assert "pid_type" not in pinned["first"] and '"l2_last"' in pinned["second"]
+
+
+def test_the_grid_policy_times_its_forms_behind_a_sweep_of_pinned_lines(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Every grid form pins its loads, and pinned lines outlive the L2 flush
+    # between two timed calls: a pinned variant would read its own earlier
+    # call's lines warm. The pass's comparisons sweep them out after every
+    # flush; the cache forms, which only take hints away, are timed as
+    # their caller says: as the bench times ``cold_us``, or behind a sweep
+    # the caller has entered.
+    port, _built = _side_by_side_port(monkeypatch, {"first=persistent_5": 85.0})
+    time = launch_policy._time
+    swept: list[bool] = []
+
+    def observed(
+        calls: dict[str, Callable[[], object]], rounds: int, repeat: int
+    ) -> dict[str, list[float]]:
+        swept.append(benchmarking.l2_flush_sweep_enabled())
+        return time(calls, rounds, repeat)
+
+    monkeypatch.setattr(launch_policy, "_time", observed)
+    record = grid_policy.choose(port, "r", "s", "cute", 5)
+    assert record["status"] == "chosen" and record["sweep"] is True
+    assert len(swept) == len(record["steps"]) and all(swept)
+    assert not benchmarking.l2_flush_sweep_enabled()
+    swept.clear()
+    record = cache_policy.choose(port, "r", "s", "cute", 5)
+    assert record["steps"] and "sweep" not in record
+    assert len(swept) == len(record["steps"]) and not any(swept)
+    swept.clear()
+    with benchmarking.l2_flush_sweep(True):
+        record = cache_policy.choose(port, "r", "s", "cute", 5)
+    assert swept and all(swept) and record["sweep"] is True
+
+
+def test_the_grid_policy_keeps_picks_that_gain_less_than_the_final_threshold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A step is taken at 1%; the picks are replaced at 5%.
+    port, _built = _side_by_side_port(
+        monkeypatch, {"pinned": 97.0, "pinned+first=persistent_5": 95.5}
+    )
+    record = grid_policy.choose(port, "r", "s", "cute", 5)
+    assert record["candidate"] == "pinned+first=persistent_5"
+    assert record["gain"] == pytest.approx(0.045)
+    assert (record["status"], record["chosen"]) == ("kept", "tuned")
+    assert "decorators" not in record
+
+
+def test_the_grid_policy_has_nothing_to_choose_where_no_kernel_detaches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    port, built = _side_by_side_port(monkeypatch, {"pinned": 50.0})
+    for backend, launches, reason in (
+        ("triton", 5, "the grid forms are the CuTe backend's"),
+        ("cute", 1, "launches one kernel"),
+    ):
+        record = grid_policy.choose(port, "r", "s", backend, launches)
+        assert record["status"] == "not applicable" and reason in record["reason"]
+    # Dependents that do not detach run behind the kernel before them: the
+    # knob off, and the knob without the deferred wait it rides on.
+    port.first = _ShapedKernel(block_sizes=[8], cute_pdl=True, cute_pdl_detach=False)
+    port.second = _ShapedKernel(block_sizes=[4], cute_pdl=True, cute_pdl_detach=True)
+    record = grid_policy.choose(port, "r", "s", "cute", 5)
+    assert record["status"] == "not applicable"
+    assert "no kernel of the port detaches" in record["reason"]
+    assert not built and "variants" not in record
+
+
+@pytest.mark.parametrize("family", ["cache", "launch"])
+def test_a_comparison_without_a_timing_keeps_the_picks(
+    monkeypatch: pytest.MonkeyPatch, family: str
+) -> None:
+    # A reading with no positive sample is infinite: a comparison that holds
+    # one is of a variant that was not timed, and it fails.
+    if family == "cache":
+        port, _built = _hinted_port(monkeypatch, {"tuned": math.inf})
+        record = cache_policy.choose(port, "r", "s", "cute", 3)
+    else:
+        port, _built = _shaped_port(monkeypatch, {"tuned": math.inf})
+        record = launch_policy.choose(port, "r", "s", "cute", 3)
+    assert (record["status"], record["chosen"]) == ("kept", "tuned")
+    assert "decorators" not in record and "gain" not in record
+    assert "uniform: no timing for ['tuned']" in record["error"]
+    # (the readings are in the record all the same)
+    assert record["steps"][0]["median_us"]["tuned"] == math.inf
+    # One round without a timing among rounds with one fails the comparison
+    # too, also where the median of the rounds is finite: the variant was
+    # not timed in it.
+    time = launch_policy._time
+
+    def one_round_unread(
+        calls: dict[str, Callable[[], object]], rounds: int, repeat: int
+    ) -> dict[str, list[float]]:
+        timed = time(calls, rounds, repeat)
+        timed["tuned"] = [100.0, 100.0, 102.0, 100.0, math.inf, 100.0]
+        return timed
+
+    monkeypatch.setattr(launch_policy, "_time", one_round_unread)
+    choose = cache_policy.choose if family == "cache" else launch_policy.choose
+    record = choose(port, "r", "s", "cute", 3, rounds=6)
+    assert math.isfinite(record["steps"][0]["median_us"]["tuned"])
+    assert (record["status"], record["chosen"]) == ("kept", "tuned")
+    assert "uniform: no timing for ['tuned']" in record["error"]
+
+
+def test_the_cache_policy_has_nothing_to_choose_without_a_hint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    port, _built = _hinted_port(monkeypatch, {"unhinted": 50.0})
+    # The forms are the CuTe backend's, and one launch has nothing behind it.
+    for backend, launches, reason in (
+        ("triton", 3, "the cache-hint forms are the CuTe backend's"),
+        ("cute", 1, "launches one kernel"),
+    ):
+        record = cache_policy.choose(port, "r", "s", backend, launches)
+        assert record["status"] == "not applicable" and reason in record["reason"]
+    monkeypatch.setenv("HELION_BENCHMARK_CUDAGRAPH", "0")
+    record = cache_policy.choose(port, "r", "s", "cute", 3)
+    assert record["status"] == "not applicable"
+    assert "HELION_BENCHMARK_CUDAGRAPH" in record["reason"]
+    monkeypatch.delenv("HELION_BENCHMARK_CUDAGRAPH")
+    # A port whose picks name no hint keeps them.
+    del port.first, port.second
+    record = cache_policy.choose(port, "r", "s", "cute", 3)
+    assert record["status"] == "not applicable"
+    assert record["reason"] == "no kernel's pick names a cache hint"
+    # What a hint is: a load's eviction policy, or a store policy other than
+    # the default.
+    assert not cache_policy.hinted({"block_sizes": [1]})
+    assert not cache_policy.hinted(
+        {"load_eviction_policies": ["", ""], "cute_store_policy": "default"}
+    )
+    assert cache_policy.hinted({"load_eviction_policies": ["", "first"]})
+    assert cache_policy.hinted({"cute_store_policy": "streaming"})
+    # The policies with an L2 part are the L2 families and ``streaming``
+    # (evict-first at both levels): each has the policy that is its L1
+    # priority alone, and every other policy a search can name is its own.
+    with_l2 = {*L2_POLICY_FORMS, "streaming"}
+    assert set(cache_policy.L1_PRIORITY) == with_l2
+    assert set(cache_policy.L1_PRIORITY.values()) == {"", "first", "last"}
+    assert set(CUTE_EVICTION_POLICIES) - with_l2 == {"", "first", "last"}
+
+
+def test_an_autotune_record_holds_the_kernels_of_the_chosen_cache_forms(
+    tie_order_repro: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    port, _seen, _kernels = _sequenced_port(monkeypatch)
+    monkeypatch.setattr(common, "make_inputs", lambda *args, **kw: [torch.arange(12.0)])
+    monkeypatch.setattr(
+        common,
+        "load_repro_module",
+        lambda repro_id: types.SimpleNamespace(Repro=lambda: lambda x: (x * 66.0,)),
+    )
+    monkeypatch.setattr(common, "stochastic_outputs", lambda *args: set())
+    monkeypatch.setattr(common, "inductor_outputs", lambda *args: None)
+    loaded: list[object] = []
+
+    def load_port(
+        repro_id: str, backend: str, pinned: object = None
+    ) -> types.SimpleNamespace:
+        loaded.append(pinned)
+        return types.SimpleNamespace(**vars(port), pinned=pinned)
+
+    monkeypatch.setattr(common, "load_port", load_port)
+    picks = _toy_kernels("cute")
+    unhinted = _toy_kernels("cute", version=2)
+    dependent = _toy_kernels("cute", version=3)
+    walked = _toy_kernels("cute", version=4)
+    records = iter((picks, unhinted, dependent, walked))
+    monkeypatch.setattr(common, "bound_kernel_records", lambda port: next(records))
+    monkeypatch.setattr(common, "pin_roundtrip", lambda port, kernels: {"k": True})
+    monkeypatch.setattr(
+        common,
+        "forward_on_poisoned_memory",
+        lambda port, *args: port.forward([torch.arange(12.0)]),
+    )
+    monkeypatch.setattr(common, "check_written", lambda outputs, rerun: None)
+    monkeypatch.setattr(autotune, "register_post_autotune_hook", lambda hook: None)
+    monkeypatch.setattr(
+        common,
+        "replay_on_poisoned_memory",
+        lambda call, inputs, fresh, byte: call(inputs),
+    )
+    cache_forms = {"k": "@helion.kernel(version=2)"}
+    launch_forms = {"k": "@helion.kernel(version=3, cute_pdl=True)"}
+    grid_forms = {"k": "@helion.kernel(version=4, cute_pdl=True)"}
+    chosen_from: list[tuple[str, object]] = []
+
+    def choose_cache(port: types.SimpleNamespace, *args: object) -> dict[str, object]:
+        chosen_from.append(("cache", port.pinned))
+        return {
+            "status": "chosen",
+            "chosen": "retained_loads",
+            "gain": 0.06,
+            "decorators": cache_forms,
+        }
+
+    def choose_launch(port: types.SimpleNamespace, *args: object) -> dict[str, object]:
+        chosen_from.append(("launch", port.pinned))
+        return {
+            "status": "chosen",
+            "chosen": "dependent",
+            "gain": 0.02,
+            "decorators": launch_forms,
+        }
+
+    def choose_grid(port: types.SimpleNamespace, *args: object) -> dict[str, object]:
+        chosen_from.append(("grid", port.pinned))
+        return {
+            "status": "chosen",
+            "chosen": "pinned+k=persistent_5",
+            "gain": 0.14,
+            "decorators": grid_forms,
+        }
+
+    monkeypatch.setattr(cache_policy, "choose", choose_cache)
+    monkeypatch.setattr(launch_policy, "choose", choose_launch)
+    monkeypatch.setattr(grid_policy, "choose", choose_grid)
+    job = argparse.Namespace(
+        repro_id="r",
+        shape="s",
+        backend="cute",
+        rtol=2e-2,
+        atol=2e-2,
+        regime=None,
+        cache_policy="port",
+        launch_policy="port",
+        grid_policy="port",
+        no_polish=True,
+    )
+
+    def ok() -> dict[str, Any]:
+        # (``run`` keeps "ok" for a record whose last step raised: the
+        # traceback is the only sign)
+        record = autotune.run(job)
+        assert record["status"] == "ok" and "error" not in record, record.get("error")
+        return record
+
+    record = ok()
+    # The cache hints are chosen on the searches' picks, the launch forms on
+    # the port that choice left and the grid forms on the port the launch
+    # forms left; the record holds the three choices, the kernels of the
+    # last and the searches' picks.
+    assert chosen_from == [
+        ("cache", None),
+        ("launch", cache_forms),
+        ("grid", launch_forms),
+    ]
+    assert record["cache_policy"] == {
+        "status": "chosen",
+        "chosen": "retained_loads",
+        "gain": 0.06,
+    }
+    assert record["launch_policy"]["chosen"] == "dependent"
+    assert record["grid_policy"] == {
+        "status": "chosen",
+        "chosen": "pinned+k=persistent_5",
+        "gain": 0.14,
+    }
+    assert record["kernels"] == walked and record["tuned_kernels"] == picks
+    assert loaded == [
+        None,
+        cache_forms,
+        launch_forms,
+        grid_forms,
+        {"k": walked["k"]["decorator"]},
+    ]
+    # ``--grid-policy tuned`` leaves the grid forms out and ``--cache-policy
+    # tuned`` the cache forms: the record's kernels are the launch forms'
+    # (the job runs without the polish, which would move cache hints).
+    records = iter((picks, dependent))
+    loaded.clear()
+    chosen_from.clear()
+    job.grid_policy = "tuned"
+    job.cache_policy = "tuned"
+    record = ok()
+    assert "cache_policy" not in record
+    assert "grid_policy" not in record
+    assert chosen_from == [("launch", None)]
+    assert record["kernels"] == dependent and record["tuned_kernels"] == picks
+    # Hints kept, launch forms kept: the picks are the record's kernels.
+    monkeypatch.setattr(
+        cache_policy, "choose", lambda *args: {"status": "kept", "chosen": "tuned"}
+    )
+    monkeypatch.setattr(
+        launch_policy, "choose", lambda *args: {"status": "kept", "chosen": "tuned"}
+    )
+    records = iter((picks,))
+    job.cache_policy = "port"
+    record = ok()
+    assert record["kernels"] == picks
+    assert record["cache_policy"] == {"status": "kept", "chosen": "tuned"}
+    assert "tuned_kernels" not in record
+    # The grid forms take the pad away and pin loads: ``--launch-policy
+    # tuned`` leaves that pass out, and so does ``--cache-policy tuned``.
+    job.grid_policy = "port"
+    job.launch_policy = "tuned"
+    records = iter((picks,))
+    chosen_from.clear()
+    record = ok()
+    assert record["kernels"] == picks
+    assert chosen_from == []
+    assert not {"launch_policy", "grid_policy"} & set(record)
+    job.launch_policy = "port"
+    job.cache_policy = "tuned"
+    records = iter((picks,))
+    record = ok()
+    assert record["kernels"] == picks
+    assert chosen_from == []
+    assert not {"cache_policy", "grid_policy"} & set(record)
+    job.cache_policy = "port"
+    job.grid_policy = "tuned"
+    # Chosen forms whose replay returns something else than their eager call
+    # fail the record.
+    monkeypatch.setattr(cache_policy, "choose", choose_cache)
+    monkeypatch.setattr(
+        common,
+        "replay_on_poisoned_memory",
+        lambda call, inputs, fresh, byte: tuple(out + 1.0 for out in call(inputs)),
+    )
+    records = iter((picks, unhinted))
+    record = autotune.run(job)
+    assert record["status"] == "error"
+    assert (
+        "the chosen cache-hint forms (retained_loads) return other outputs"
+        in record["error"]
+    )
+    assert "--cache-policy tuned leaves these forms out" in record["error"]
 
 
 def test_the_kernels_an_inductor_compile_launches_are_taken_at_their_launches(

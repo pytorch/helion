@@ -399,6 +399,16 @@ def test_unsigned_rows_and_rows_at_any_address_keep_their_lanes() -> None:
     assert plan_packet_scan(spec, row, 256, 8, 2) == (256, 8, 2, 1)
     spec.unversioned_aot_owner = True
     assert plan_packet_scan(spec, row, 256, 8, 2) is None
+    # A stage of that kernel is a binding of its own, planned while the
+    # kernel's environment waits: its config spec does not carry the flag.
+    stage = cpu_bind(
+        helion.kernel(_total, backend="cute", static_shapes=True),
+        (torch.empty(64, 4096), torch.empty(64, 4096)),
+    ).config_spec
+    assert not stage.unversioned_aot_code
+    with bound.env, bound.env.suspend():
+        assert plan_packet_scan(stage, row, 256, 8, 2) is None
+    assert plan_packet_scan(stage, row, 256, 8, 2) == (256, 8, 2, 1)
 
 
 def test_a_config_names_what_a_round_takes() -> None:

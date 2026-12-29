@@ -20,8 +20,12 @@ from helion._compiler.cute.jam_grid_lanes import _Decline
 from helion._compiler.cute.jam_grid_lanes import _ElideResidueBounds
 from helion._compiler.cute.jam_grid_lanes import _Jam
 from helion._compiler.cute.jam_grid_lanes import _LoadReuse
+from helion._compiler.cute.lane_memory_order import MemoryFacts
 
 pytestmark = pytest.mark.cpu_only
+
+# The memory facts of a kernel that stores through no tensor.
+_STORES_NOTHING = MemoryFacts(written=frozenset())
 
 
 @pytest.mark.parametrize(
@@ -191,9 +195,13 @@ def _lane_jam(
     source: str,
     tensors: dict[str, torch.Tensor],
     constexpr_values: dict[str, int] | None = None,
+    *,
+    stores_nothing: bool = False,
 ) -> _Jam:
     """The jam of ``source``'s last statement, an eight-lane loop, after the
-    statements before it."""
+    statements before it.  ``stores_nothing``: with the memory facts of a
+    kernel that stores through no tensor, under which a register cache that
+    every lane fills alike stays one cache (without facts none does)."""
     *preceding, loop = ast.parse(textwrap.dedent(source)).body
     return _Jam(
         cast("ast.For", loop),
@@ -205,6 +213,7 @@ def _lane_jam(
         constexpr_values=constexpr_values or {},
         env=cast("Any", None),
         new_var=str,
+        memory=_STORES_NOTHING if stores_nothing else None,
     )
 
 
@@ -956,13 +965,16 @@ def test_a_register_cache_is_each_lanes_own_when_written_before_read(
         f"""
         _fuse_cache_0 = cute.make_rmem_tensor(8, cutlass.Float32)
         for lane in range(8):
+            x = w + lane
             {update}
             y = _fuse_cache_0[k]
         """,
         {},
+        stores_nothing=True,
     )
     jam._find_private_caches(jam.loop.body)
     assert bool(jam.private_caches) == private
+    assert not jam.shared_caches
 
 
 @pytest.mark.parametrize(
@@ -984,6 +996,7 @@ def test_a_register_cache_named_outside_the_loop(
         "_fuse_cache_0 = cute.make_rmem_tensor(8, cutlass.Float32)\n"
         f"{before}\n"
         "for lane in range(8):\n"
+        "    x = w + lane\n"
         "    _fuse_cache_0[k] = x\n"
         "    y = _fuse_cache_0[k]\n"
     ).body
@@ -997,6 +1010,7 @@ def test_a_register_cache_named_outside_the_loop(
         constexpr_values={},
         env=cast("Any", None),
         new_var=str,
+        memory=_STORES_NOTHING,
     )
     jam._find_private_caches(jam.loop.body)
     assert bool(jam.private_caches) == private
@@ -1080,13 +1094,20 @@ def test_a_register_cache_named_outside_the_loop(
 def test_a_register_cache_is_written_before_read_on_every_path(
     body: str, private: bool
 ) -> None:
+    # The values stored differ per lane, so a cache written before it is
+    # read is each lane's own (one every lane fills alike would stay one
+    # cache).
     jam = _lane_jam(
         "_fuse_cache_0 = cute.make_rmem_tensor(8, cutlass.Float32)\n"
-        "for lane in range(8):\n" + textwrap.indent(body, "    "),
+        "for lane in range(8):\n"
+        "    x = w + lane\n"
+        "    z = w - lane\n" + textwrap.indent(body, "    "),
         {},
+        stores_nothing=True,
     )
     jam._find_private_caches(jam.loop.body)
     assert bool(jam.private_caches) == private
+    assert not jam.shared_caches
 
 
 def test_the_lanes_copies_of_a_register_cache_fit_its_budget() -> None:
@@ -1096,10 +1117,276 @@ def test_the_lanes_copies_of_a_register_cache_fit_its_budget() -> None:
         """
         _fuse_cache_0 = cute.make_rmem_tensor(16, cutlass.Float32)
         for lane in range(8):
+            x = w + lane
             _fuse_cache_0[k] = x
             y = _fuse_cache_0[k]
         """,
         {},
+        stores_nothing=True,
     )
     with pytest.raises(_Decline, match="register caches would not fit"):
         jam._find_private_caches(jam.loop.body)
+
+
+_SWEEPS = """
+    for k in range(4):
+        p = (index.iterator + cutlass.Int32(k) * cutlass.Int32(index.layout.stride[0])).load()
+        _fuse_cache_0[k] = p
+        s = (x.iterator + cutlass.Int32(i) * cutlass.Int32(x.layout.stride[0]) + cutlass.Int32(k) * cutlass.Int32(x.layout.stride[1])).load()
+        _fuse_cache_1[k] = s
+        acc = acc + (s + p)
+    for k in range(4):
+        e = _fuse_cache_1[k] + _fuse_cache_0[k]
+        (out.iterator + cutlass.Int32(i) * cutlass.Int32(out.layout.stride[0]) + cutlass.Int32(k) * cutlass.Int32(out.layout.stride[1])).store(e - acc)
+"""
+
+
+def _sweeps_jam(
+    caches: str,
+    body: str = _SWEEPS,
+    *,
+    lanes: int = 8,
+    unproven: frozenset[str] | None = None,
+    written: frozenset[str] | None = frozenset(),
+    facts: bool = True,
+) -> _Jam:
+    """A jam of ``lanes`` rows ``i`` of ``x`` whose two sweeps cache the
+    row-invariant ``index`` element and the row's own ``x`` element of each
+    slot ``k`` (``_SWEEPS``), after the allocations ``caches``.  The kernel
+    has a fourth tensor, ``other``, which no statement names; every pair of
+    its tensors is proven disjoint but ``unproven``; ``written`` names the
+    tensors the kernel stores through outside the loop (None: not known).
+    Without ``facts`` the jam is not handed the kernel's memory facts."""
+    source = (
+        textwrap.dedent(caches)
+        + f"for lane in range({lanes}):\n"
+        + "    i = base + cutlass.Int32(lane)\n"
+        + "    acc = cutlass.Float32(0)"
+        + textwrap.indent(textwrap.dedent(body), "    ")
+    )
+    *preceding, loop = ast.parse(source).body
+    tensors = {
+        "index": torch.empty(4),
+        "x": torch.empty(16, 4),
+        "out": torch.empty(16, 4),
+        "other": torch.empty(16),
+    }
+    proven = {frozenset(pair) for pair in itertools.combinations(tensors, 2)}
+    proven -= {unproven}
+    return _Jam(
+        cast("ast.For", loop),
+        preceding=preceding,
+        following=[],
+        rename_groups={},
+        tensors=tensors,
+        proven_disjoint_tensor_pairs=proven,
+        constexpr_values={},
+        env=cast("Any", None),
+        new_var=str,
+        memory=MemoryFacts(frozenset(tensors), proven, written=written)
+        if facts
+        else None,
+    )
+
+
+_TWO_CACHES = """
+    _fuse_cache_0 = cute.make_rmem_tensor(4, cutlass.Float32)
+    _fuse_cache_1 = cute.make_rmem_tensor(4, cutlass.Float32)
+"""
+
+
+def test_a_cache_every_lane_fills_alike_stays_one_cache() -> None:
+    # Every row stores the same ``index`` elements into the first cache and
+    # its own ``x`` elements into the second: the first stays one cache that
+    # the jam fills once, the second becomes a cache per lane.
+    jam = _sweeps_jam(_TWO_CACHES)
+    code = ast.unparse(ast.Module(body=jam.run(), type_ignores=[]))
+    assert jam.shared_caches == {"_fuse_cache_0"}
+    assert list(jam.private_caches) == ["_fuse_cache_1"]
+    assert [ast.unparse(stmt.targets[0]) for stmt in jam.dead_allocations] == [
+        "_fuse_cache_1"
+    ]
+    assert code.count("_fuse_cache_0[k] = p") == 1
+    assert "_fuse_cache_0_lane" not in code
+    # Each lane reads the shared slot beside its own.
+    for lane in range(8):
+        assert f"_fuse_cache_1_lane{lane}[k] = s_lane{lane}" in code
+        assert f"e_lane{lane} = _fuse_cache_1_lane{lane}[k] + _fuse_cache_0[k]" in code
+
+
+def test_a_shared_cache_takes_none_of_the_lanes_budget() -> None:
+    # Eight lanes' copies of the 8-element cache of their own values fill the
+    # budget (64 elements); the 64-element cache of the shared index, which
+    # eight copies would overflow eight times, is not copied.
+    jam = _sweeps_jam(
+        """
+        _fuse_cache_0 = cute.make_rmem_tensor(64, cutlass.Float32)
+        _fuse_cache_1 = cute.make_rmem_tensor(8, cutlass.Float32)
+        """
+    )
+    jam._find_private_caches(jam.loop.body)
+    assert jam.shared_caches == {"_fuse_cache_0"}
+    assert list(jam.private_caches) == ["_fuse_cache_1"]
+    # One element more a lane does not fit.
+    jam = _sweeps_jam(
+        """
+        _fuse_cache_0 = cute.make_rmem_tensor(64, cutlass.Float32)
+        _fuse_cache_1 = cute.make_rmem_tensor(9, cutlass.Float32)
+        """
+    )
+    with pytest.raises(_Decline, match="register caches would not fit"):
+        jam._find_private_caches(jam.loop.body)
+
+
+@pytest.mark.parametrize(
+    ("store", "shared"),
+    [
+        ("_fuse_cache_0[k] = p", True),
+        # The slot or the value is the lane's own.
+        ("_fuse_cache_0[k] = p + cutlass.Float32(i)", False),
+        ("_fuse_cache_0[(k + i) % 4] = p", False),
+        # A branch that runs per lane: a lane may skip the store.
+        (
+            "if i < 12:\n    _fuse_cache_0[k] = p\nelse:\n    _fuse_cache_0[k] = p",
+            False,
+        ),
+        # A branch every lane takes alike.
+        ("if k < 2:\n    _fuse_cache_0[k] = p\nelse:\n    _fuse_cache_0[k] = p", True),
+        # A value read back from a cache that is the lane's own.
+        (
+            "_fuse_cache_0[k] = p\n_fuse_cache_1[k] = s\n_fuse_cache_0[k] = _fuse_cache_1[k]",
+            False,
+        ),
+        # A call that is no pure computation runs in every lane.
+        ("_fuse_cache_0[k] = helper(p)", False),
+    ],
+    ids=[
+        "invariant",
+        "varying_value",
+        "varying_slot",
+        "per_lane_branch",
+        "uniform_branch",
+        "from_a_lanes_cache",
+        "impure_value",
+    ],
+)
+def test_a_cache_is_shared_only_when_every_store_is_lane_invariant(
+    store: str, shared: bool
+) -> None:
+    body = f"""
+    for k in range(4):
+        p = (index.iterator + cutlass.Int32(k) * cutlass.Int32(index.layout.stride[0])).load()
+        s = (x.iterator + cutlass.Int32(i) * cutlass.Int32(x.layout.stride[0]) + cutlass.Int32(k) * cutlass.Int32(x.layout.stride[1])).load()
+{textwrap.indent(store, "        ")}
+    for k in range(4):
+        e = _fuse_cache_0[k]
+    """
+    jam = _sweeps_jam(_TWO_CACHES, body)
+    jam._find_private_caches(jam.loop.body)
+    assert ("_fuse_cache_0" in jam.shared_caches) == shared
+    assert ("_fuse_cache_0" in jam.private_caches) != shared
+
+
+def test_a_cache_is_shared_only_where_the_stored_tensor_is_proven_apart() -> None:
+    # A shared cache takes none of the budget, so it lets a lane loop jam
+    # that the budget kept rolled, where each lane's stores stood ahead of
+    # the next lane's loads and reduces.  It is shared only where every
+    # tensor the kernel may store through is proven disjoint from every
+    # other tensor of the kernel, whatever the kernel does with that one
+    # (no statement of the loop names ``other``); elsewhere each lane keeps
+    # its copy, within the budget: the jam as it was without shared caches.
+    big = """
+    _fuse_cache_0 = cute.make_rmem_tensor(64, cutlass.Float32)
+    _fuse_cache_1 = cute.make_rmem_tensor(8, cutlass.Float32)
+    """
+    stores = frozenset({"out"})
+    for unproven, written, shared in (
+        (None, stores, True),
+        # (two inputs that nothing stores through need no proof)
+        (frozenset({"index", "x"}), stores, True),
+        (frozenset({"other", "out"}), stores, False),
+        (frozenset({"index", "out"}), stores, False),
+        # ``other`` is stored through elsewhere in the kernel: the jam
+        # moves the loads of ``x`` against the reduces.
+        (frozenset({"other", "x"}), stores, True),
+        (frozenset({"other", "x"}), stores | {"other"}, False),
+        (None, None, False),
+    ):
+        facts = {"unproven": unproven, "written": written}
+        jam = _sweeps_jam(_TWO_CACHES, **facts)
+        jam._find_private_caches(jam.loop.body)
+        assert jam.shared_caches == ({"_fuse_cache_0"} if shared else set()), facts
+        assert ("_fuse_cache_0" in jam.private_caches) is not shared
+        jam = _sweeps_jam(big, **facts)
+        if shared:
+            jam._find_private_caches(jam.loop.body)
+            assert jam.shared_caches == {"_fuse_cache_0"}
+        else:
+            with pytest.raises(_Decline, match="register caches would not fit"):
+                jam._find_private_caches(jam.loop.body)
+
+
+@pytest.mark.parametrize(
+    "rebinding",
+    [
+        "q = cutlass.Int32((p := cutlass.Int32(i)))",
+        "match cutlass.Int32(i):\n    case p:\n        pass",
+        "from offsets import first as p",
+    ],
+    ids=["walrus", "match", "import"],
+)
+def test_a_cache_is_shared_only_in_a_body_the_emitters_wrote(rebinding: str) -> None:
+    # Which caches every lane fills alike is read off the names the lane
+    # body binds: ``p``, the value the first cache takes, is the same in
+    # every lane as far as assignments and ``for`` targets say.  A body
+    # that holds a node kind the emitters do not write
+    # (``lane_statements``) may bind it another way, so it shares no
+    # cache: each lane keeps its copy, as without shared caches.
+    fill = "_fuse_cache_0[k] = p"
+    rebound = _SWEEPS.replace(fill, f"{rebinding}\n{fill}".replace("\n", "\n        "))
+    assert rebound != _SWEEPS
+    jam = _sweeps_jam(_TWO_CACHES, rebound)
+    jam._find_private_caches(jam.loop.body)
+    assert jam.shared_caches == set()
+    assert set(jam.private_caches) == {"_fuse_cache_0", "_fuse_cache_1"}
+    twin = _SWEEPS.replace(fill, f"q = cutlass.Int32(p)\n        {fill}")
+    jam = _sweeps_jam(_TWO_CACHES, twin)
+    jam._find_private_caches(jam.loop.body)
+    assert jam.shared_caches == {"_fuse_cache_0"}
+
+
+def test_a_jam_that_is_not_handed_the_kernels_facts_shares_no_cache() -> None:
+    # A cache is shared on the facts of the device function.  A jam that is
+    # not handed them knows no tensor the kernel stores through and shares
+    # nothing, also where the loop itself stores to no tensor.
+    store = next(line for line in _SWEEPS.splitlines() if ".store(" in line)
+    loads_only = _SWEEPS.replace(store, "        acc = acc + e")
+    for facts in (True, False):
+        jam = _sweeps_jam(_TWO_CACHES, loads_only, facts=facts)
+        jam._find_private_caches(jam.loop.body)
+        assert jam.shared_caches == ({"_fuse_cache_0"} if facts else set())
+
+
+def test_a_store_whose_pointer_names_no_tensor_shares_no_cache() -> None:
+    # The rule is asked about every store of the loop.  One through a
+    # pointer that names no tensor of the kernel has no proof, whatever the
+    # jam's own memory check makes of the loop afterwards.
+    unnamed = _SWEEPS.replace("(out.iterator + ", "(spilled + ")
+    assert unnamed != _SWEEPS
+    jam = _sweeps_jam(_TWO_CACHES, unnamed)
+    jam._find_private_caches(jam.loop.body)
+    assert jam.shared_caches == set()
+    assert set(jam.private_caches) == {"_fuse_cache_0", "_fuse_cache_1"}
+
+
+def test_a_shared_cache_named_before_the_loop_keeps_its_allocation() -> None:
+    # The shared cache is the allocation the code before the loop made; only
+    # the lanes' own cache is replaced by copies.
+    jam = _sweeps_jam(_TWO_CACHES, lanes=4)
+    code = ast.unparse(ast.Module(body=jam.run(), type_ignores=[]))
+    assert "_fuse_cache_1_lane3 = cute.make_rmem_tensor(4, cutlass.Float32)" in code
+    assert "_fuse_cache_0 = cute.make_rmem_tensor" not in code
+    assert [ast.unparse(stmt.targets[0]) for stmt in jam.preceding] == [
+        "_fuse_cache_0",
+        "_fuse_cache_1",
+    ]

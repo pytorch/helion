@@ -19,6 +19,9 @@ from helion._compiler.cute.autotune.heuristic_search_policy import CUTE_HEURISTI
 from helion._compiler.cute.autotune.heuristics.cute_transposed_sum_seeds import (
     CuteTransposedSumSeedsHeuristic,
 )
+from helion._compiler.cute.autotune.heuristics.cute_transposed_sum_seeds import (
+    sums_without_an_image,
+)
 from helion._compiler.cute.backend import CuteBackend
 from helion._testing import cpu_render_target
 from helion._testing import patch_target_facts
@@ -1096,6 +1099,23 @@ def test_an_unversioned_bundle_gets_no_image() -> None:
         with bound.env:
             assert not CuteTransposedSumSeedsHeuristic.get_seed_configs(
                 bound.env, bound.host_function.device_ir
+            )
+        # A stage of that kernel is a binding of its own, rendered while the
+        # kernel's environment waits: its config spec does not carry the flag.
+        stage = _bound(dot, _args(y=16, x=2000, r=128))
+        assert not stage.config_spec.unversioned_aot_code
+        assert "_cta_image" in stage.to_code(config)
+        assert sums_without_an_image(stage.config_spec)
+        with bound.env, bound.env.suspend():
+            assert "_cta_image" not in stage.to_code(config)
+            assert not sums_without_an_image(stage.config_spec)
+            with stage.env:
+                assert not CuteTransposedSumSeedsHeuristic.get_seed_configs(
+                    stage.env, stage.host_function.device_ir
+                )
+        with stage.env:
+            assert CuteTransposedSumSeedsHeuristic.get_seed_configs(
+                stage.env, stage.host_function.device_ir
             )
 
 

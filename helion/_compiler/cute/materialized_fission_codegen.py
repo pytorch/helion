@@ -33,9 +33,11 @@ from ..device_ir import RootGraphInfo
 from ..host_function import HostFunction
 from ..inductor_lowering import ReductionLowering
 from ..output_header import get_needed_import_lines
+from .hoist_warp_reduce import refuse_reductions_left_in_a_kernel
 from .host_zero_fills import lower_host_zero_fills
 from .phase_load_policies import project_load_policies
 from .state import cute_env_state
+from .state import rendered_lane_reduces
 from .tcgen05_config import facts
 from .tcgen05_constants import TCGEN05_AUX_FRAGMENT_HOIST_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_AUX_LOAD_MODE_CONFIG_KEY
@@ -695,6 +697,8 @@ def generate_materialized_fission(
                 )
         finally:
             env_state.vloop_sink_reduction_layout_disabled = layout_disabled
+        # The stages so far are device functions of one kernel.
+        refuse_reductions_left_in_a_kernel(rendered_lane_reduces())
         if (
             stage_index == env.config_spec.cute_mma_dag_phase_index
             and config.get("cute_mma_dag", "off") != "off"

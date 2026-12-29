@@ -124,6 +124,7 @@ from ..fragment_knobs import register_fragment_vector_io_coverage
 from ..fragment_knobs import register_fragment_warp_producer_regions_coverage
 from ..fragment_knobs import register_fragment_warp_results_coverage
 from ..fragment_knobs import register_fragment_warp_scan_coverage
+from ..search_surface import _realigns_a_packet_load
 from ..search_surface import _rolls_a_byte_packet_row
 from ..search_surface import _splittable_store_tier_blocks
 from ..search_surface import sinks_vector_packets
@@ -165,6 +166,7 @@ from .cute import CuteRolledRowLoadsFirstHeuristic
 from .cute import CuteRowRunsHeuristic
 from .cute import CuteScanTileHeuristic
 from .cute import CuteSegmentRootRowHeuristic
+from .cute import CuteSharedLoadLaneJamHeuristic
 from .cute import CuteSiblingRowHeuristic
 from .cute import CuteSplitColumnReductionHeuristic
 from .cute import CuteStridedReductionHeuristic
@@ -351,6 +353,7 @@ _CUTE_HEURISTIC_CLASSES: tuple[AutotunerHeuristicType, ...] = (
     CuteJammedColumnStoreHeuristic,
     CuteReductionLaneJamHeuristic,
     CuteReductionLaneJamForwardingHeuristic,
+    CuteSharedLoadLaneJamHeuristic,
     CuteRolledClusterLadderHeuristic,
     CuteMaskedRolledClusterHeuristic,
     CuteScanTileHeuristic,
@@ -2112,6 +2115,7 @@ def register_coverage_groups(env: CompileEnvironment, device_ir: DeviceIR) -> No
     register_fragment_register_warp_sums_coverage(
         env, device_ir, resource_carrier=resource_carrier
     )
+    register_realign_packet_loads_coverage(env)
 
 
 def register_early_sweep_loads_coverage(env: CompileEnvironment) -> None:
@@ -2269,6 +2273,38 @@ def register_accumulate_stores_coverage(env: CompileEnvironment) -> None:
         key="cute_accumulate_stores",
         mechanism="cute.accumulate_stores",
         carries=lambda seed: sinks_vector_packets(seed.config),
+        own_without_witnesses=True,
+    )
+
+
+def register_realign_packet_loads_coverage(env: CompileEnvironment) -> None:
+    """Cover ``cute_realign_packet_loads`` on the first compiler seeds that
+    give a tile loading rows vector lanes of a packet the knob realigns
+    that some row stride is no multiple of (``_realigns_a_packet_load``).
+
+    The knob is off by default, so every seed renders as before.  A witness
+    loads the rows that fail the lanes' alignment guard as two aligned
+    packets shifted into place, instead of scalars: the same values, an
+    extra candidate measured like any other.  A seed whose lanes are
+    narrower than an eight-byte packet, or whose loaded rows all start on
+    a boundary of its lanes, has nothing to realign: its witness would
+    render the seed's code again.  A seed that already
+    sets the knob is its own witness.
+
+    The group is registered where no seed carries a witness too.  A group
+    owns its field, so the random initial population keeps the knob off, as
+    before the knob existed; the search flips it from the seeds.
+    """
+    spec = env.config_spec
+    key = "cute_realign_packet_loads"
+    _register_knob_witnesses(
+        env,
+        key=key,
+        mechanism="cute.realign_packet_loads",
+        carries=lambda seed: (
+            seed.config.get(key) is not True
+            and _realigns_a_packet_load(spec, seed.config)
+        ),
         own_without_witnesses=True,
     )
 

@@ -5,12 +5,14 @@ from __future__ import annotations
 import struct
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 import torch
 from torch._dynamo.source import LocalSource
 
 import helion
+from helion._compiler.compile_environment import CompileEnvironment
 from helion._compiler.cute.emitters.lane_packets import _cute_unroll_vec_extract
 from helion._compiler.cute.emitters.lane_packets import _cute_unroll_vec_load_expr
 from helion._compiler.cute.emitters.lane_packets import masked_packet_load_expr
@@ -292,6 +294,14 @@ def test_an_unversioned_aot_bundle_takes_no_word_packet() -> None:
     env.config_spec.unversioned_aot_code = True
     assert not _cute_tile_packet_is_aligned(env, tensor, 1, 16, flat=False)
     assert _cute_tile_packet_is_aligned(env, tensor, 1, 8, flat=False)
+    # A stage of that kernel is held with it: its own config spec does not
+    # say so, the kernel's does, whose environment waits for the stage's.
+    stage = _BindingFacts(tensor)
+    stage.snapshot()
+    assert _cute_tile_packet_is_aligned(stage, tensor, 1, 16, flat=False)
+    with patch.object(CompileEnvironment, "owners", return_value=(env,)):
+        assert not _cute_tile_packet_is_aligned(stage, tensor, 1, 16, flat=False)
+        assert _cute_tile_packet_is_aligned(stage, tensor, 1, 8, flat=False)
 
 
 @pytest.mark.parametrize(

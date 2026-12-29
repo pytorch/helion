@@ -110,7 +110,16 @@ def test_one_register_packet_for_contiguous_sibling_gathers(dtype: torch.dtype) 
 
 @pytest.mark.parametrize(
     "reason",
-    ["partial_set", "mask", "alias", "offset", "row_stride", "partial_row", "aot"],
+    [
+        "partial_set",
+        "mask",
+        "alias",
+        "offset",
+        "row_stride",
+        "partial_row",
+        "aot",
+        "aot_stage",
+    ],
 )
 def test_unproved_sibling_gathers_keep_the_existing_load(reason: str) -> None:
     offset = int(reason == "offset")
@@ -124,13 +133,21 @@ def test_unproved_sibling_gathers_keep_the_existing_load(reason: str) -> None:
         7 if reason == "partial_set" else 8,
         reason,
     )
+    config = helion.Config(block_sizes=[4], cute_fragment_packet_loads=True)
     with cpu_render_target(fake_device_sm_count=148):
         bound = cpu_bind(sibling_gathers, args)
         if reason == "aot":
             bound.config_spec.unversioned_aot_owner = True
-        code = bound.to_code(
-            helion.Config(block_sizes=[4], cute_fragment_packet_loads=True)
-        )
+        if reason == "aot_stage":
+            # A stage of a kernel that an unversioned bundle holds: its own
+            # config spec does not say so, the waiting kernel's does.
+            assert "fragment_sibling_packet" in bound.to_code(config)
+            held = cpu_bind(sibling_gathers, args)
+            held.config_spec.unversioned_aot_owner = True
+            with held.env, held.env.suspend():
+                code = bound.to_code(config)
+        else:
+            code = bound.to_code(config)
     assert "fragment_sibling_packet" not in code
 
 

@@ -320,6 +320,72 @@ def hinted_head_rows(scores: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def gathered_bias_softmax(
+    scores: torch.Tensor, index: torch.Tensor, table: torch.Tensor, mask: torch.Tensor
+) -> torch.Tensor:
+    """Swin's window softmax over the keys of each ``(batch, head, query)``
+    row: the scores plus a bias gathered through a loaded position index,
+    ``table[index[q, k], h]`` (the same for every batch), plus the mask row
+    of the batch's window, ``mask[b % windows, q, :]`` (the same for every
+    head)."""
+    batch, heads, q_len, _ = scores.shape
+    windows = mask.size(0)
+    out = torch.empty_like(scores)
+    for tile_b, tile_h, tile_q in hl.tile([batch, heads, q_len]):
+        position = index[tile_q, :]
+        bias = table[position[None, :, :], tile_h.index[:, None, None]]
+        x = (
+            scores[tile_b, tile_h, tile_q, :].to(torch.float32)
+            + bias.to(torch.float32)[None, :, :, :]
+        )
+        x = x + mask[tile_b.index % windows, tile_q, :].to(torch.float32)[:, None, :, :]
+        row_max = torch.amax(x, dim=-1, keepdim=True)
+        unnormalized = torch.exp(x - row_max)
+        row_sum = torch.sum(unnormalized, dim=-1, keepdim=True)
+        out[tile_b, tile_h, tile_q, :] = (unnormalized / row_sum).to(out.dtype)
+    return out
+
+
+def gained_bias_softmax_into(
+    scores: torch.Tensor,
+    index: torch.Tensor,
+    table: torch.Tensor,
+    mask: torch.Tensor,
+    gain: torch.Tensor,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """``gathered_bias_softmax`` into a caller's tensor, the logits scaled by
+    ``gain[h, q]``, which is loaded ahead of the keys' sweeps: a tensor the
+    batch lanes' device loops do not name."""
+    batch, heads, q_len, _ = scores.shape
+    windows = mask.size(0)
+    for tile_b, tile_h, tile_q in hl.tile([batch, heads, q_len]):
+        scale = gain[tile_h, tile_q]
+        position = index[tile_q, :]
+        bias = table[position[None, :, :], tile_h.index[:, None, None]]
+        x = (
+            scores[tile_b, tile_h, tile_q, :].to(torch.float32)
+            + bias.to(torch.float32)[None, :, :, :]
+        )
+        x = x + mask[tile_b.index % windows, tile_q, :].to(torch.float32)[:, None, :, :]
+        x = x * scale.to(torch.float32)[None, :, :, None]
+        row_max = torch.amax(x, dim=-1, keepdim=True)
+        unnormalized = torch.exp(x - row_max)
+        row_sum = torch.sum(unnormalized, dim=-1, keepdim=True)
+        out[tile_b, tile_h, tile_q, :] = (unnormalized / row_sum).to(out.dtype)
+    return out
+
+
+SHARED_LOADS_CONFIG = {
+    "block_sizes": [8, 1, 1],
+    "num_threads": [2, 1, 1, 16],
+    "reduction_loops": [16],
+    "cute_reduction_reloads": ["register"],
+}
+"""For ``gathered_bias_softmax``: four batches as a thread's lane loop around
+a row on 16 threads, its sweeps' values in registers."""
+
+
 def bucket_grad_scatter(
     grads: torch.Tensor, buckets: torch.Tensor, out: torch.Tensor
 ) -> torch.Tensor:

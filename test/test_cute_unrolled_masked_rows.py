@@ -1168,6 +1168,12 @@ def test_pointwise_packets_need_a_direct_runtime_base(width: int) -> None:
     assert bound.config_spec.unversioned_aot_code
     assert marker not in bound.to_code(seed)
     assert not _family_seeds(bound)
+    # A stage of that kernel is held with it: its own config spec does not
+    # say so, the waiting kernel's does.
+    stage = cpu_bind(_scale_rows, (matrix, scale))
+    with bound.env, bound.env.suspend():
+        assert marker not in stage.to_code(seed)
+    assert marker in stage.to_code(seed)
     # The argument starts three elements into its allocation. The absolute
     # offset is five, not eight, so the wrapper's view is four bytes off.
     offset_input = torch.empty(256 * width + 8)[3:]

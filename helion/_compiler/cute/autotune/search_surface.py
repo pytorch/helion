@@ -42,6 +42,8 @@ from ....autotuner.search_surface import BackendSearchSurface
 from ....exc import InvalidConfig
 from ...per_thread_planning import fit_reduction_threads
 from ...per_thread_planning import fit_rolled_threads
+from ..affine_vector_io import PACKET_DTYPES
+from ..affine_vector_io import REALIGNED_PACKET_BYTES
 from ..bf16_kv_attention_config import BF16_KV_ATTENTION_CHOICES
 from ..bf16_kv_attention_config import normalize_bf16_kv_attention_config
 from ..block_scaled_config import ACCUMULATOR_STAGES
@@ -171,6 +173,7 @@ from ..paged_attention_shared_memory import PAIRED_DEFAULT_VALUE_RING
 from ..pdl_release import CUTE_PDL_CAPTURE_DEFAULT
 from ..pdl_release import CUTE_PDL_CAPTURE_OVERLAP_KEY
 from ..pdl_release import CUTE_PDL_DEFER_WAIT_KEY
+from ..pdl_release import CUTE_PDL_DETACH_KEY
 from ..pdl_release import CUTE_PDL_RELEASE_CHOICES
 from ..pdl_release import CUTE_PDL_RELEASE_DEFAULT
 from ..pdl_release import CUTE_PDL_SPREAD_KEY
@@ -376,6 +379,7 @@ from .split_merge import split_merge_admitted
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Iterable
+    from collections.abc import Iterator
     from collections.abc import Mapping
     from collections.abc import Sequence
 
@@ -468,6 +472,7 @@ _CUTE_MXFP8_ROOT_LOWERING_KEYS = frozenset(
         "cute_pdl_release",
         "cute_pdl_spread",
         "cute_pdl_defer_wait",
+        "cute_pdl_detach",
         "cute_min_blocks_per_mp",
         "cute_tiles_per_block",
         "cute_end_idle_blocks",
@@ -2613,7 +2618,9 @@ def _normalize_cute_pdl(
     memory to one wave's density and rides on ``cute_pdl`` the same way,
     as does ``cute_pdl_defer_wait`` (a boolean: the wait deferred to the
     kernel's first written tensor where a captured launch proves that
-    safe, ``pdl_defer_wait``).
+    safe, ``pdl_defer_wait``), on which ``cute_pdl_detach`` rides in turn
+    (a boolean: a captured launch leaves the launches it is independent
+    of).
     With the knob off a non-default placement stays in the config
     (inert, like every other knob the kernel does not read) so a flat
     configuration survives the unflatten/flatten round trip the search
@@ -2675,6 +2682,17 @@ def _normalize_cute_pdl(
         config.pop(CUTE_PDL_DEFER_WAIT_KEY, None)
     elif CUTE_PDL_DEFER_WAIT_KEY in config:
         config[CUTE_PDL_DEFER_WAIT_KEY] = defer
+    # ``cute_pdl_detach`` (a boolean) rides on the deferred wait, whose
+    # contract it extends, and is in no search layout either.
+    detach = config.get(CUTE_PDL_DETACH_KEY, False)
+    if type(detach) is not bool:
+        if not fix_invalid:
+            raise InvalidConfig(f"{CUTE_PDL_DETACH_KEY} must be a boolean")
+        detach = False
+    if not (pdl and defer) and detach is False:
+        config.pop(CUTE_PDL_DETACH_KEY, None)
+    elif CUTE_PDL_DETACH_KEY in config:
+        config[CUTE_PDL_DETACH_KEY] = detach
     if config_spec.has_explicit_pdl:
         # Explicit markers own the wait/release; canonicalize all automatic
         # policies to one identity so search does not retime identical code.
@@ -2682,6 +2700,7 @@ def _normalize_cute_pdl(
         config.pop("cute_pdl_release", None)
         config.pop(CUTE_PDL_SPREAD_KEY, None)
         config.pop(CUTE_PDL_DEFER_WAIT_KEY, None)
+        config.pop(CUTE_PDL_DETACH_KEY, None)
 
 
 def _takes_capture_default(available: bool, config: Mapping[str, object]) -> bool:
@@ -3535,15 +3554,18 @@ def _hold_proposed_capture_policy(
 # ``cute_narrow_load_hints``, whose hinted 2-byte load measured slower than
 # the plain one, ``cute_row_lookahead_stages`` (``row_lookahead``), which
 # refuses every kernel without a row loop of its form and is pinned where
-# one has it, and ``cute_pdl_defer_wait`` (``pdl_defer_wait``), whose
+# one has it, ``cute_pdl_defer_wait`` (``pdl_defer_wait``), whose
 # effect, running ahead of a predecessor that writes none of the kernel's
-# operands, a kernel's isolated timing cannot see; ``Config`` says that the
+# operands, a kernel's isolated timing cannot see, and ``cute_pdl_detach``,
+# which rides on it and acts on a captured launch among the launches ahead
+# of it, where that timing sees it as little; ``Config`` says that the
 # autotuner searches none of them.
 UNSEARCHED_PROPOSAL_KEYS: tuple[str, ...] = (
     SCALAR_STORE_POLICY_KEY,
     "cute_narrow_load_hints",
     ROW_LOOKAHEAD_KEY,
     CUTE_PDL_DEFER_WAIT_KEY,
+    CUTE_PDL_DETACH_KEY,
 )
 
 
@@ -4978,6 +5000,95 @@ def _splittable_store_tier_blocks(
     return blocks
 
 
+def _row_loads(config_spec: ConfigSpec) -> Iterator[tuple[MemoryOpFact, int]]:
+    """``(load, block)`` of each load of a float16, bfloat16, float32, int32
+    or uint32 tensor of two or more dimensions that a tile which can have
+    vector lanes subscripts: a row prefix that the lanes' packets depend
+    on.  Only of a pointwise kernel (no reduction, matmul or atomic: the
+    kernels the knob was measured on).  Structure only."""
+    if not config_spec.pointwise_facts:
+        return
+    lane_blocks = set(config_spec.cute_vector_widths.valid_block_ids())
+    for access in config_spec.memory_op_facts:
+        if access.kind == "load" and access.dtype in PACKET_DTYPES and access.ndim >= 2:
+            for block in lane_blocks.intersection(access.subscript_block_ids):
+                yield access, block
+
+
+def realign_packet_loads_offered(config_spec: ConfigSpec) -> bool:
+    """Whether ``cute_realign_packet_loads`` is offered: a pointwise kernel
+    that loads a row of a packet dtype along a tile (``_row_loads``).
+    Structure only, so the knob is offered at every shape of such a kernel.
+    Whether a row stride leaves a tile's lanes unaligned is a fact of the
+    layout and the config: where every row stride is a multiple of the
+    lanes, or the lanes are narrower than the packets the knob realigns,
+    the knob leaves the code as it is and the search drops the candidate
+    as a duplicate source; so it does in a kernel with a stored tensor
+    that is not proven disjoint from every other tensor
+    (``lane_memory_order.MemoryFacts.proven_apart``) and in one with a
+    tensor that a launch may have with another layout than the trace
+    (``promote_output_axis.launches_traced_tensors``), which this predicate
+    and ``_realigns_a_packet_load`` do not ask.  The coverage witnesses
+    ride on the seeds it changes (``_realigns_a_packet_load``).
+    """
+    return any(True for _load in _row_loads(config_spec))
+
+
+def realigned_load_lanes(config_spec: ConfigSpec) -> dict[int, int]:
+    """For each block whose tile loads rows that start off a full packet's
+    boundary, the fewest vector lanes the packet helper shifts: the tile
+    is the subscript of a row load (``_row_loads``) along the stride-1
+    dimension of a tensor whose strides are static and not all a multiple
+    of the sixteen-byte packet.  The lanes are those of the eight-byte
+    packet, the narrowest ``realigned_packet_load`` shifts (rows that all
+    start on a boundary of those lanes are realigned from wider ones on).
+    This is where the seed of the full packet is placed; the knob also
+    acts on rows that start on a packet boundary and off a boundary of
+    wider lanes (``_realigns_a_packet_load``).
+    """
+    lanes: dict[int, int] = {}
+    for access, block in _row_loads(config_spec):
+        strides = access.subscript_strides
+        dtype = access.dtype
+        assert dtype is not None
+        packet = REALIGNED_PACKET_BYTES[-1] // dtype.itemsize
+        if (
+            all(type(stride) is int for stride in strides)
+            and any(stride % packet for stride in strides if stride != 1)
+            and _reads_along(access, block) == [True]
+        ):
+            least = REALIGNED_PACKET_BYTES[0] // dtype.itemsize
+            lanes[block] = min(least, lanes.get(block, least))
+    return lanes
+
+
+def _realigns_a_packet_load(
+    config_spec: ConfigSpec, config: Mapping[str, object]
+) -> bool:
+    """Whether ``config`` gives some tile that loads rows (``_row_loads``,
+    along the stride-1 dimension of a tensor with static strides) vector
+    lanes of a packet ``cute_realign_packet_loads`` realigns that some row
+    stride is no multiple of: where the knob changes the code of a tile's
+    rows (a copied row's loads are realigned too and are not counted
+    here).  The lane
+    loop guards a fragment's alignment by its lanes, so sixteen bf16 lanes
+    (two packets) also leave rows 1016 elements apart to the knob, which
+    start on a packet boundary and not on the lanes'."""
+    for access, block in _row_loads(config_spec):
+        strides = access.subscript_strides
+        dtype = access.dtype
+        assert dtype is not None
+        lanes = _cute_tile_vector_lanes(config_spec, config, block)
+        if (
+            lanes >= REALIGNED_PACKET_BYTES[0] // dtype.itemsize
+            and all(type(stride) is int for stride in strides)
+            and any(stride % lanes for stride in strides if stride != 1)
+            and _reads_along(access, block) == [True]
+        ):
+            return True
+    return False
+
+
 def _stores_a_splittable_packet(
     config_spec: ConfigSpec, config: Mapping[str, object]
 ) -> bool:
@@ -6320,6 +6431,18 @@ def normalize_knobs(
             "apart (the taps of a window) or, where cute_early_sweep_loads is "
             "offered, a load through a gathered or computed coordinate or "
             "under an extra_mask"
+        ),
+        fix_invalid=fix_invalid,
+        fill=False,
+    )
+    _normalize_gated_boolean(
+        config,
+        "cute_realign_packet_loads",
+        enabled=realign_packet_loads_offered(config_spec),
+        requirement=(
+            "an hl.tile loop that loads along its tile from a float16, "
+            "bfloat16, float32, int32 or uint32 tensor of two or more "
+            "dimensions, in a pointwise kernel (no reduction, matmul or atomic)"
         ),
         fix_invalid=fix_invalid,
         fill=False,
@@ -8656,6 +8779,16 @@ def cute_flat_fields(
             # whose register cache does not take the gather renders its code
             # without the knob (``fuse_two_pass_loads``).
             fields["cute_cached_gathers"] = BooleanFragment()
+        if realign_packet_loads_offered(config_spec):
+            # A lane loop's loads as two aligned packets shifted into place
+            # where a row starts off a boundary of the lanes, instead of
+            # the scalar loop; bitwise identical.  A config whose lanes are
+            # narrower than an eight-byte packet, or whose loaded rows all
+            # start on a boundary of its lanes, renders its code without
+            # the knob (``affine_vector_io``).  Its
+            # coverage group (``register_realign_packet_loads_coverage``)
+            # keeps it off in the random initial population.
+            fields["cute_realign_packet_loads"] = BooleanFragment()
         if config_spec.cute_store_tier_blocks:
             # A lane loop's stores in narrower packets where a row fails the
             # full packet's alignment guard, instead of the scalar loop;

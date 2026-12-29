@@ -9,6 +9,7 @@ module never requires a CuTe/cutlass install.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 from dataclasses import dataclass
 from dataclasses import field
@@ -92,6 +93,7 @@ from .arg_signature import (
 from .arg_signature import validate_launcher_tensor as _validate_cute_launcher_tensor
 from .capture_pdl_launch import has_capture_contract
 from .capture_pdl_launch import prepare_capture_launch
+from .capture_pdl_launch import side_launch_stream
 from .compile_cache import CompiledCuteLauncher as _CompiledCuteLauncher
 from .compile_cache import disk_cache_key as _cute_disk_cache_key
 from .compile_cache import function_globals
@@ -803,6 +805,12 @@ def _cute_current_stream() -> object:
     then records no work and replays as a no-op (empty-graph capture). Sampling
     here keeps the launch on whatever stream is current at call time.
     """
+    side = side_launch_stream()
+    if side is not None:
+        # A detached launch of a captured graph goes to its side stream
+        # (``capture_pdl_launch.PendingCaptureLaunch.enqueuing``).
+        cuda_driver = importlib.import_module("cuda.bindings.driver")
+        return cuda_driver.CUstream(side)
     _gmem, _make_ptr, current_stream_obj = _get_cute_launcher_imports()
     return cast("Any", current_stream_obj)()
 
@@ -5868,20 +5876,24 @@ def default_cute_launcher(
     # A kernel with the capture PDL contract prepares its guard ahead of
     # every launch, the relaunch included.
     pending = prepare_capture_launch(cute_kernel, args, grid)
-    hit = False
-    result = None
-    if relaunch is not None:
-        hit, result = relaunch.try_launch_raw(args, grid, kwargs)
-    if not hit:
-        try:
-            result = _default_cute_launcher_normalized(
-                cute_kernel, grid, args, kwargs, dict(kwargs), tried, context
-            )
-        except Exception as error:
-            # The CuTe DSL traces the kernel here: a use of an unloaded host
-            # tensor that it compiles fails on the placeholder naming it.
-            raise_unloaded_host_tensor(error, lambda: module_globals(cute_kernel))
-            raise
+    # (a detached launch of a captured graph is enqueued on its side stream,
+    # the relaunch included: ``PendingCaptureLaunch.enqueuing``)
+    with contextlib.nullcontext() if pending is None else pending.enqueuing():
+        hit = False
+        result = None
+        if relaunch is not None:
+            hit, result = relaunch.try_launch_raw(args, grid, kwargs)
+        if not hit:
+            try:
+                result = _default_cute_launcher_normalized(
+                    cute_kernel, grid, args, kwargs, dict(kwargs), tried, context
+                )
+            except Exception as error:
+                # The CuTe DSL traces the kernel here: a use of an unloaded
+                # host tensor that it compiles fails on the placeholder
+                # naming it.
+                raise_unloaded_host_tensor(error, lambda: module_globals(cute_kernel))
+                raise
     if pending is not None:
         pending.finish()
     return result

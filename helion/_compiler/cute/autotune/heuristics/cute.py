@@ -273,6 +273,7 @@ from ..search_surface import loads_gather_along
 from ..search_surface import loads_take_packets
 from ..search_surface import packet_tile_storage_order
 from ..search_surface import predicated_element_loads_offered
+from ..search_surface import realigned_load_lanes
 from .cute_nest_storage import accesses_traced_tensors
 from .cute_nest_storage import addresses_are_traced
 from .cute_nest_storage import host_tensor_accesses
@@ -9934,6 +9935,12 @@ def _cached_sweep_values(device_ir: DeviceIR, block_id: int) -> int:
     only to compute a cached value is not cached.  One cache may hold an
     expression of several loads, so the count may err high.
     """
+    return len(_cached_sweep_nodes(device_ir, block_id))
+
+
+def _cached_sweep_nodes(device_ir: DeviceIR, block_id: int) -> list[torch.fx.Node]:
+    """A node of a later sweep for each value ``_cached_sweep_values``
+    counts."""
     from ....device_ir import ReductionLoopGraphInfo
 
     sweeps = [
@@ -9943,11 +9950,11 @@ def _cached_sweep_values(device_ir: DeviceIR, block_id: int) -> int:
         and list(graph.block_ids) == [block_id]
     ]
     if not sweeps:
-        return 0
+        return []
     table: dict[object, int] = {}
     memo: dict[torch.fx.Node, int] = {}
     earlier = {_sweep_value_key(node, memo, table) for node in sweeps[0].nodes}
-    cached: set[int] = set()
+    cached: dict[int, torch.fx.Node] = {}
     for graph in sweeps[1:]:
         memo = {}
         keys = {node: _sweep_value_key(node, memo, table) for node in graph.nodes}
@@ -9981,13 +9988,13 @@ def _cached_sweep_values(device_ir: DeviceIR, block_id: int) -> int:
             ):
                 key = keys[node]
                 if key in earlier:
-                    cached.add(key)
+                    cached.setdefault(key, node)
                     if node in heavy:
                         # Read from the cache: its operands are not needed.
                         continue
             pending.extend(node.all_input_nodes)
         earlier |= set(keys.values())
-    return len(cached)
+    return list(cached.values())
 
 
 class CuteReductionLaneJamHeuristic(AutotunerHeuristic):
@@ -10266,6 +10273,290 @@ class CuteReductionLaneJamHeuristic(AutotunerHeuristic):
                 ),
             }
             seeds.append(Config(**values))
+        return seeds
+
+
+class CuteSharedLoadLaneJamHeuristic(AutotunerHeuristic):
+    """Seed the rows that share a row operand as one thread's jammed lanes
+    around a row reduction.
+
+    Swin's window softmax adds to each ``(batch, head, query)`` row of scores
+    a relative-position bias gathered through a loaded position index,
+    ``table[index[q, k], h]``: the index and the bias of a row are those of
+    its head and query, the same for every batch.  A thread group per row
+    loads the index and gathers the bias again for every batch, a third of
+    the kernel's instructions.  This seed gives each thread several
+    rows along the grid axis whose rows share such operands, as a lane loop
+    (fewer threads than elements on that axis), keeps each row's sweeps'
+    values in registers (``cute_reduction_reloads`` ``register``) and turns
+    on ``cute_grid_lane_jam``: the jam runs the loads the lanes share once,
+    keeps their register caches one cache
+    (``jam_grid_lanes._Jam._filled_alike``) and gives each lane copies of
+    the caches of its own values.
+
+    The layout of a short row: ``LANES`` rows a thread, each row on the
+    fewest threads (a power of two, at most a warp: the rows reduce by
+    shuffles) that walk it in ``ROW_TRIPS`` trips or fewer, and in few
+    enough that the lanes' own register caches fit the jam's budget
+    (``MAX_PRIVATE_CACHE_ELEMENTS``: a lane holds the values the later
+    sweeps read that differ along the lane axis, ``_own_cached_values``, for
+    every trip); the lane axis takes the threads that fill ``CTA_THREADS``
+    beside a row's.  A second seed has twice the lanes
+    (``get_seed_configs``): more rows share each load, and the budget leaves
+    each fewer trips.  Measured on a GB300 (better-benchmark's
+    amax_sum_ac4bab3e35d2, bf16 ``[512, 16, 49, 49]``, the softmax kernel's
+    device time): 44.0 us at the first seed (four lanes, 16 threads a row,
+    four trips; 71.5 us with that seed's lane loop rolled) and 50.2 us at
+    the second (eight lanes, 32 threads, two trips) as planted, where the
+    config a cold search without the seeds ended on takes 55.9 us (no lanes
+    along the batch).  A cold search from the seeds ended on eight lanes a
+    thread, at 41.4 us.
+
+    A row that a warp does not walk in those trips takes
+    ``cute_reduction_lane_jam``'s chunk and threads instead, reloading from
+    memory where the lanes' caches would not fit, and an axis whose extent
+    takes no two lanes whole takes one: unmeasured layouts, planted so that
+    the knob the seed makes searchable is searchable at every static shape
+    (``autotune_multi`` needs one search space).
+
+    The lane axis is the grid axis along which the most row operands are
+    shared (the batch above: the index and the bias; along the heads the
+    index and the shift mask are), the longer axis on a tie.  Kernels whose
+    operand is laid out lane-innermost keep ``cute_reduction_lane_jam``'s
+    seed.
+    """
+
+    name = "cute_shared_load_lane_jam"
+    backend = "cute"
+    priority = 121
+    # Rows a thread: the first seed's, and the second's.
+    LANES = 4
+    ALTERNATE_LANES = 8
+    # Trips of a row's threads over the row, at most.
+    ROW_TRIPS = 4
+    # Threads of a CTA: a row's times those on the lane axis.
+    CTA_THREADS = 128
+    WARP = 32
+
+    @classmethod
+    def _plan(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> tuple[int, int] | None:
+        """``(lane_block_id, own_cached)``: the grid axis whose rows share
+        the most loads along the reduced dimension (``_row_loads``), beside
+        a load they do not share, and the values each of its lanes caches
+        for itself (``_own_cached_values``).  Only an axis of static extent
+        with a block size and a thread count to set is a candidate; the
+        extents rank the candidates and decide nothing else."""
+        spec = env.config_spec
+        if (
+            spec.matmul_facts
+            or len(spec.reduction_loops) != 1
+            or spec.reduction_loops[0].pinned
+            or len(device_ir.grid_block_ids) != 1
+            or len(device_ir.grid_block_ids[0]) < 2
+        ):
+            return None
+        if CuteReductionLaneJamHeuristic._lane_operand(env, device_ir) is not None:
+            return None
+        loop = spec.reduction_loops[0].block_id
+        loads = cls._row_loads(env, device_ir, loop)
+        tiled = {item.block_id for item in spec.block_sizes}
+        threaded = spec.num_threads.valid_block_ids()
+        best: tuple[int, int, int] | None = None
+        for block_id in device_ir.grid_block_ids[0]:
+            # A tile whose end is a tensor has no size to ask the extent of.
+            if (
+                block_id not in tiled
+                or block_id not in threaded
+                or not isinstance(env.block_sizes[block_id].size, (int, torch.SymInt))
+            ):
+                continue
+            extent = env.block_sizes[block_id].numel
+            if not isinstance(extent, (int, sympy.Integer)):
+                continue
+            symbol = _symint_sympy_expr(env.block_sizes[block_id].var)
+            shared = sum(symbol not in dims for dims in loads)
+            if not shared or shared == len(loads):
+                continue
+            rank = (shared, int(extent), block_id)
+            if best is None or rank[:2] > best[:2]:
+                best = rank
+        if best is None:
+            return None
+        lane_block = best[2]
+        return lane_block, cls._own_cached_values(env, device_ir, loop, lane_block)
+
+    @staticmethod
+    def _row_loads(
+        env: CompileEnvironment, device_ir: DeviceIR, loop: int
+    ) -> list[set[sympy.Expr]]:
+        """The tile symbols of each value the tile body loads along the
+        reduced dimension of ``loop`` (a row operand: the scores, a bias
+        gathered through an index, the index itself)."""
+        from ....device_ir import RootGraphInfo
+
+        reduced = _symint_sympy_expr(env.block_sizes[loop].var)
+        loads = []
+        for graph in device_ir.graphs:
+            if not isinstance(graph, RootGraphInfo):
+                continue
+            for node in graph.graph.nodes:
+                value = node.meta.get("val")
+                if (
+                    node.op != "call_function"
+                    or node.target is not language_load
+                    or not isinstance(value, torch.Tensor)
+                ):
+                    continue
+                dims = {
+                    _symint_sympy_expr(size)
+                    for size in value.shape
+                    if isinstance(size, torch.SymInt)
+                }
+                if reduced in dims:
+                    loads.append(dims)
+        return loads
+
+    @staticmethod
+    def _own_cached_values(
+        env: CompileEnvironment, device_ir: DeviceIR, loop: int, lane_block: int
+    ) -> int:
+        """The values a lane's sweeps cache under ``register`` reloads
+        (``_cached_sweep_nodes``) that differ along
+        ``lane_block``: the jam copies their caches per lane, and keeps one
+        cache of each of the others.  That count takes a value an earlier
+        sweep computed for cached whatever it was computed from, and the
+        sweeps load an operand that is gathered through a loaded index again
+        and compute again what they derive from it: for such a row the count
+        errs high (Swin's softmax: its exponentials are counted and not
+        cached), and the seed takes no more trips than the budget allows."""
+        symbol = _symint_sympy_expr(env.block_sizes[lane_block].var)
+        own = 0
+        for node in _cached_sweep_nodes(device_ir, loop):
+            value = node.meta.get("val")
+            own += not isinstance(value, torch.Tensor) or any(
+                isinstance(size, torch.SymInt) and _symint_sympy_expr(size) == symbol
+                for size in value.shape
+            )
+        return own
+
+    @classmethod
+    def _layout(
+        cls, env: CompileEnvironment, lane_block: int, own_cached: int, lanes: int
+    ) -> tuple[int, int, int, int | None, str]:
+        """``(lanes, lane_threads, row_threads, chunk, reload)`` for up to
+        ``lanes`` rows a thread: the lanes halved until the lane axis's
+        extent takes them whole (the jam needs its lane index unmasked;
+        down to one), and the lane axis on the threads that fill the CTA
+        beside a row's, halved likewise.
+
+        A short row runs on the fewest threads, the search's smallest chunk
+        at least, that walk it in ``ROW_TRIPS`` trips or fewer and whose
+        trips let the lanes' own caches fit the jam's budget, one element a
+        thread and trip, its values in registers; a row those threads cover
+        in one trip is persistent (``chunk`` None).  A row a warp does not
+        walk so takes ``cute_reduction_lane_jam``'s chunk and threads
+        (``_reduction_chunk``; persistent where that chunk covers the row and
+        is not the search's full-extent chunk) and reloads from memory where
+        the lanes' caches would not fit."""
+        spec = env.config_spec
+        loop = spec.reduction_loops[0]
+        extent = int(env.block_sizes[lane_block].numel)
+        while lanes > 1 and extent % lanes:
+            lanes //= 2
+        budget = jam_grid_lanes.MAX_PRIVATE_CACHE_ELEMENTS
+        cached = lanes * max(1, own_cached)
+        row = loop.size_hint
+        trips = min(cls.ROW_TRIPS, budget // cached)
+        row_threads = next_power_of_2(-(-row // trips)) if trips else cls.WARP + 1
+        chunk: int | None
+        if row_threads <= cls.WARP:
+            row_threads = max(row_threads, loop._flat_fragment(spec).low)
+            chunk = row_threads if row_threads < row else None
+            reload = "register"
+        else:
+            chunk, row_threads = CuteReductionLaneJamHeuristic._reduction_chunk(row)
+            held = cached * -(-row // chunk) * (chunk // row_threads)
+            reload = "register" if held <= budget else "gmem"
+            if chunk >= row and chunk != loop._full_extent_chunk():
+                # No rolled chunk covers such a row: the search reads the
+                # chunk as the persistent row it is.
+                chunk = None
+        lane_threads = max(1, cls.CTA_THREADS // row_threads)
+        while lane_threads > 1 and extent % (lanes * lane_threads):
+            lane_threads //= 2
+        return lanes, lane_threads, row_threads, chunk, reload
+
+    @classmethod
+    def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+        """Also requires every block size to tile a root grid axis and every
+        block the seed sets to have its slots (as ``cute_reduction_lane_jam``
+        does), and no value spanning the reduced dimension and another
+        reduction dim.  Structure only: which seeds come out depends on the
+        extents (``_layout``), that some seed does not."""
+        spec = env.config_spec
+        if cls._plan(env, device_ir) is None:
+            return False
+        grid = set(device_ir.grid_block_ids[0])
+        blocks = [item.block_id for item in spec.block_sizes]
+        loop = spec.reduction_loops[0].block_id
+        threaded = spec.num_threads.valid_block_ids()
+        return (
+            all(block_id in grid for block_id in blocks)
+            and all(block_id in threaded for block_id in (*blocks, loop))
+            and loop in spec.cute_reduction_reloads.valid_block_ids()
+            and not CuteReductionLaneJamHeuristic._spans_another_reduction(
+                env, device_ir
+            )
+        )
+
+    @classmethod
+    def _seed(
+        cls, env: CompileEnvironment, plan: tuple[int, int], lanes: int
+    ) -> Config:
+        lane_block, own_cached = plan
+        lanes, lane_threads, row_threads, chunk, reload = cls._layout(
+            env, lane_block, own_cached, lanes
+        )
+        spec = env.config_spec
+        blocks = {item.block_id: 1 for item in spec.block_sizes}
+        blocks[lane_block] = lanes * lane_threads
+        # Every other thread axis runs on one thread, a second reduction dim
+        # included (``CuteReductionLaneJamHeuristic.get_seed_config``).
+        threads = dict.fromkeys(spec.num_threads.valid_block_ids(), 1)
+        threads[lane_block] = lane_threads
+        loop = spec.reduction_loops[0]
+        threads[loop.block_id] = row_threads
+        seed: dict[str, Any] = {
+            "block_sizes": [blocks[item.block_id] for item in spec.block_sizes],
+            "num_threads": _seq_config_list(spec.num_threads, threads),
+            "reduction_loops": [chunk],
+            "cute_reduction_reloads": _seq_config_list(
+                spec.cute_reduction_reloads, {loop.block_id: reload}
+            ),
+            "cute_grid_lane_jam": True,
+        }
+        return Config(**seed)
+
+    @classmethod
+    def get_seed_config(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> Config | None:
+        plan = cls._plan(env, device_ir)
+        return None if plan is None else cls._seed(env, plan, cls.LANES)
+
+    @classmethod
+    def get_seed_configs(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> list[Config] | None:
+        plan = cls._plan(env, device_ir)
+        if plan is None:
+            return None
+        seeds = [cls._seed(env, plan, cls.LANES)]
+        alternate = cls._seed(env, plan, cls.ALTERNATE_LANES)
+        if alternate.config != seeds[0].config:
+            seeds.append(alternate)
         return seeds
 
 
@@ -17219,18 +17510,30 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
         # component-packet seeds (whether or not that family has any: its
         # tiles follow the contiguous axis, which a component axis of two
         # elements cannot fill).  A kernel of several root grids has its
-        # multi-root seeds alone.
-        seeds = cls._contiguous_axis_seed_configs(env, device_ir)
+        # multi-root seeds alone.  Last come the flattened tiles under
+        # proven bounds of a group that kept its tile seeds
+        # (``_proven_flat_tile_seeds``), behind every family that was there
+        # before them: a search that takes only the first seeds loses none.
+        proven_flat: list[Config] = []
+        seeds = cls._contiguous_axis_seed_configs(env, device_ir, proven_flat)
         seeds.extend(
             seed
             for seed in cls._component_packet_seeds(env, device_ir)
             if seed not in seeds
         )
+        seeds.extend(
+            seed
+            for seed in proven_flat
+            if all(seed.config != previous.config for previous in seeds)
+        )
         return seeds
 
     @classmethod
     def _contiguous_axis_seed_configs(
-        cls, env: CompileEnvironment, device_ir: DeviceIR
+        cls,
+        env: CompileEnvironment,
+        device_ir: DeviceIR,
+        proven_flat: list[Config] | None = None,
     ) -> list[Config]:
         spec = env.config_spec
         if spec.kernel_grid_fact is not None and len(spec.kernel_grid_fact.roots) > 1:
@@ -17240,7 +17543,7 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
         # all gather along its stride-1 axis its one-element tiles: those
         # take no packets, so they are planted whether or not the tile
         # family, whose packets need a store that steps by one, has any seed.
-        seeds = cls._tile_seed_configs(env, device_ir)
+        seeds = cls._tile_seed_configs(env, device_ir, proven_flat)
         for family in (
             cls._lane_gather_seed_configs(env, device_ir),
             cls._gather_tile_seed_configs(env),
@@ -17553,10 +17856,86 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
             )
         return seeds
 
+    # Elements a thread of the scalar-lane tile of a kernel whose loads take
+    # no packets.  Four cold searches of a ReLU and 3x3 stride-2 max pooling
+    # (bf16, 27x27 outputs) on a GB300: the three that reached two elements
+    # a thread on 128 or 256 threads ended at 22.8 to 23.5 us, the fourth,
+    # which kept two-element packets, at 25.3 us; the best compiler seed
+    # read 31.7 us or more in all four.  Two more searches from the seed
+    # without the extremum knob read it 29.0 and 29.7 us and ended at 22.7
+    # and 23.4 us, both with ``cute_fmnmx_extrema`` and on 128 threads.
+    SCALAR_TILE_LANES = 2
+
+    # Threads per CTA of a realigned row tile (``_realigned_row_seeds``), one
+    # packet a thread.  Two cold searches of a concatenation of bf16 rows of
+    # 3025 elements on a GB300 ended on such tiles at 128 and at 32 threads
+    # (4.5 us, where the flattened seeds' family ends at 7.3 us).
+    REALIGNED_ROW_THREADS = 128
+
+    @classmethod
+    def _realigned_row_seeds(
+        cls,
+        env: CompileEnvironment,
+        candidates: list[int],
+        vec_block: int,
+        full_vec: int,
+        primary: Config,
+    ) -> list[Config]:
+        """Row tiles in realigned packets for a kernel that loads rows off a
+        packet boundary along ``vec_block`` (``realigned_load_lanes``): one
+        tile on every other axis, ``REALIGNED_ROW_THREADS`` threads with one
+        full packet each along the row, and ``cute_realign_packet_loads``.
+
+        An extent that no packet divides flattens the grid.  A flattened
+        tile packs the rows of a dense tensor across their ends
+        (``CuteLaneState.uneven_tiles``), but not those of a tensor with
+        gaps between its rows (the padded output of a concatenation), and
+        it has no lane loop of rows for the knob to rewrite: the knob has no
+        seed to ride on there (``register_realign_packet_loads_coverage``),
+        and a search reaches the layout only by flipping the knob on a tile
+        of full packets it mutated to.  Before the uneven tiles, two of four
+        cold searches of that concatenation did (4.5 us) and two did not
+        (7.3 us).  The seed is that layout, one row a tile with realigned
+        loads, with the primary seed's cache policies and without them.
+        """
+        spec = env.config_spec
+        least = realigned_load_lanes(spec).get(vec_block)
+        fragment = spec.block_sizes.block_id_lookup(vec_block)._fragment(spec)
+        threads = cls.REALIGNED_ROW_THREADS
+        block = threads * full_vec
+        if (
+            least is None
+            or full_vec < least
+            or not fragment.low <= block <= fragment.high
+        ):
+            return []
+        seed: dict[str, Any] = deepcopy(primary.config)
+        seed.pop("flatten_loops", None)
+        seed["block_sizes"] = _seq_config_list(
+            spec.block_sizes, dict.fromkeys(candidates, 1) | {vec_block: block}
+        )
+        seed["num_threads"] = _seq_config_list(spec.num_threads, {vec_block: threads})
+        seed["cute_vector_widths"] = _seq_config_list(
+            spec.cute_vector_widths, {vec_block: full_vec}
+        )
+        seed["cute_realign_packet_loads"] = True
+        seeds = [Config.from_dict(seed)]
+        if "load_eviction_policies" in seed:
+            plain = {k: v for k, v in seed.items() if k != "load_eviction_policies"}
+            seeds.append(Config.from_dict(plain))
+        return seeds
+
     @classmethod
     def _tile_seed_configs(
-        cls, env: CompileEnvironment, device_ir: DeviceIR
+        cls,
+        env: CompileEnvironment,
+        device_ir: DeviceIR,
+        proven_flat: list[Config] | None = None,
     ) -> list[Config]:
+        """The tile seeds.  ``proven_flat`` takes the flattened tiles under
+        proven bounds of a group that keeps its tile seeds
+        (``_proven_flat_tile_seeds``), which the caller plants behind every
+        other family."""
         spec = env.config_spec
         if not spec.pointwise_facts:
             return []
@@ -17685,7 +18064,6 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
                 vec = full_vec
             if vec <= 1:
                 return []
-        bs_low = math.prod(fragments[bid].low for bid in tile_ids)
         bs_high = math.prod(fragments[bid].high for bid in tile_ids)
         nt, unroll = cls.NT, cls.UNROLL
         while nt * vec * unroll > bs_high and unroll > 1:
@@ -17696,13 +18074,21 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
         if block > bs_high or nt <= 1:
             return []
 
-        def tile_config(block: int, nt: int) -> dict[str, Any] | None:
-            if not bs_low <= block <= bs_high:
+        def tile_config(
+            block: int, nt: int, ids: list[int] | None = None
+        ) -> dict[str, Any] | None:
+            """``block`` elements on ``nt`` threads over the tiles ``ids``
+            (the seeds' ``tile_ids`` unless given), filled from the
+            innermost axis outward."""
+            ids = tile_ids if ids is None else ids
+            low = math.prod(fragments[bid].low for bid in ids)
+            high = math.prod(fragments[bid].high for bid in ids)
+            if not low <= block <= high:
                 return None
             blocks = dict.fromkeys(candidates, 1)
             threads = {}
-            outer_min = bs_low
-            for block_id in reversed(tile_ids):
+            outer_min = low
+            for block_id in reversed(ids):
                 fragment = fragments[block_id]
                 outer_min //= fragment.low
                 # Reserve each outer axis's minimum before filling this axis.
@@ -18047,6 +18433,30 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
         seeds.extend(
             cls._broadcast_hoist_seeds(env, device_ir, fact, candidates, vec_block)
         )
+        seeds.extend(
+            cls._realigned_row_seeds(env, candidates, vec_block, full_vec, primary)
+        )
+        if flatten and loads_gather_along(spec, vec_block):
+            # A flattened tile of ``SCALAR_TILE_LANES`` elements a thread, one
+            # at a time.  No load of such a kernel reads the tile at its
+            # stride-1 position (a pooling window at a stride), so vector
+            # lanes give the loads no packets: they pack the stores alone
+            # and put every load under a select of its lane's mask.
+            # On ``NT`` and half as many threads, with the hardware
+            # extremum where the kernel folds one (the taps of a max
+            # pooling): every search that ended on such a tile had it.
+            extrema = (
+                {"cute_fmnmx_extrema": True} if fmnmx_extrema_offered(spec) else {}
+            )
+            for threads in (cls.NT, cls.NT // 2):
+                scalar_tile = tile_config(threads * cls.SCALAR_TILE_LANES, threads)
+                if scalar_tile is None:
+                    continue
+                scalar = deepcopy(primary.config) | scalar_tile | extrema
+                scalar["cute_vector_widths"] = _seq_config_list(
+                    spec.cute_vector_widths, {vec_block: 1}
+                )
+                seeds.append(Config.from_dict(scalar))
         packet_tiles = cls._packet_tile_seeds(
             env, device_ir, fact, candidates, vec_block
         )
@@ -18129,6 +18539,89 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
             )
             if all(seed.config != previous.config for previous in seeds)
         )
+        if (
+            proven_flat is not None
+            and not flatten
+            and narrow
+            and index_group
+            and vec == full_vec
+            and spec.cute_proven_bounds_enabled
+        ):
+            assert flatten_group is not None
+            proven_flat.extend(
+                cls._proven_flat_tile_seeds(
+                    env, flatten_group, vec_block, vec, tile_config
+                )
+            )
+        return seeds
+
+    @classmethod
+    def _proven_flat_tile_seeds(
+        cls,
+        env: CompileEnvironment,
+        flatten_group: Any,  # noqa: ANN401 - the FlattenLoopSpec of the group
+        vec_block: int,
+        vec: int,
+        tile_config: Any,  # noqa: ANN401 - _tile_seed_configs' tile builder
+    ) -> list[Config]:
+        """The flattened tile of a group whose ``tile.index`` the kernel
+        reads, under ``cute_proven_bounds``: one full packet of ``vec``
+        lanes a thread on ``NT`` threads, with the default store policy and
+        with streaming stores.
+
+        Such a group keeps its tile seeds where its narrow stride-1 axis
+        takes packets (``index_group`` in ``_tile_seed_configs``), and those
+        are all the seeds it has: a row of 56 elements gives tiles of 64
+        elements on 8 threads, one row a CTA.  With the bounds proven, a
+        flattened packet takes its indices once at its base (the quotients,
+        and the column as the base's remainder plus the lane), and the
+        flattened tile is where cold searches of such a kernel end when they
+        reach it.  Swin's padding of bf16 ``[8192, 49, 49]`` probabilities to
+        ``[8192, 56, 56]`` (better-benchmark's amax_sum_821fb95bd167 and
+        amax_sum_ac4bab3e35d2 on a GB300, the kernel behind the softmax that
+        writes its input): twelve of fourteen cold searches ended on
+        flattened tiles of 2048 or 4096 elements with proven bounds, at 13.5
+        to 14.4 us whatever their shape, and two, whose first generations
+        held no good member of that family, on row tiles at 15.0 and 16.1
+        us; the tile seeds read 34.8 us or more.  As planted the seed reads
+        14.4 us (2048 elements, one packet a thread; with two packets a
+        thread 16.0 us).
+
+        Planted for a row that takes full packets (``vec`` divides the
+        stride-1 axis, so no packet crosses a row and the column is the
+        base's remainder plus the lane; the caller checks that it is the
+        dtype's full packet), a group whose every tile has a block size to
+        set, and a tile the planner flattens (not one it keeps N-D whatever
+        its ``flatten_loops`` entry, ``cute_nd_tile_loops``).  The tile
+        seeds stay; the caller plants these behind every other family."""
+        spec = env.config_spec
+        group = list(flatten_group.block_ids)
+        tiled = {item.block_id for item in spec.block_sizes}
+        if not set(group) <= tiled or tuple(group) in spec.cute_nd_tile_loops:
+            return []
+        high = math.prod(
+            spec.block_sizes.block_id_lookup(block_id)._fragment(spec).high
+            for block_id in group
+        )
+        nt = cls.NT
+        while nt * vec > high and nt > 1:
+            nt //= 2
+        if nt <= 1:
+            return []
+        tile = tile_config(nt * vec, nt, group)
+        if tile is None:
+            return []
+        flat: dict[str, Any] = {
+            **tile,
+            "cute_vector_widths": _seq_config_list(
+                spec.cute_vector_widths, {vec_block: vec}
+            ),
+            "flatten_loops": [item is flatten_group for item in spec.flatten_loops],
+            "cute_proven_bounds": True,
+        }
+        seeds = [Config.from_dict(flat)]
+        if spec.supports_config_key("cute_store_policy"):
+            seeds.append(Config.from_dict(flat | {"cute_store_policy": "streaming"}))
         return seeds
 
     # The threads a row takes in a launch whose rows may all be off.

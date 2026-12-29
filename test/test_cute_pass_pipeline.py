@@ -41,6 +41,7 @@ pytestmark = pytest.mark.cpu_only
 # ``freeze_pass_context`` seals the launch shape and the block-grid dims the
 # prologue decided.
 DEVICE_BODY_PROLOGUE_NAMES = [
+    "refuse_reductions_outside_their_lanes",
     "guard_atomics_on_later_thread_axes",
     "lower_uniform_comparisons",
     "lower_collective_matmul",
@@ -111,9 +112,12 @@ DEVICE_BODY_PASS_NAMES = [
     "cut_carried_values",
     "jam_grid_lanes",
     "issue_packets_first",
-    # The last rewrite: the condition and the copy for valid lanes of
+    # Last of the rewrites: the condition and the copy for valid lanes of
     # ``cute_fold_valid_groups``, as ``complete_carried_folds`` wrote them.
     "guard_valid_copies",
+    # A check of the statements that the rewrites above leave.
+    "refuse_reductions_left_in_their_lanes",
+    "bounded_cache_decline_lane_partials",
 ]
 
 KERNEL_DEF_PASS_NAMES = [

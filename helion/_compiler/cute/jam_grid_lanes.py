@@ -78,7 +78,19 @@ is left as it is):
   every lane runs on names of its own.  A two-pass register cache
   (``fuse_two_pass_loads``) whose slots the body writes before it reads
   them is each lane's own: each lane gets a copy of it, within a budget for
-  the copies together, and the copies replace the cache.
+  the copies together, and the copies replace the cache.  A cache every
+  lane would fill with the same values (each store into it a lane-invariant
+  value at a lane-invariant slot, in no loop or branch that runs per lane:
+  the position index a row of every batch reads) stays one cache: its
+  stores run once, as the statements around them do, every lane reads it,
+  and it takes none of the budget.  That lets a lane loop jam that the
+  budget kept rolled, where each lane's stores stood ahead of the next
+  lane's loads and reduces, so a cache is only shared where every tensor
+  the kernel may store through is proven disjoint from every other tensor
+  the device function can reach
+  (``lane_memory_order.MemoryFacts.proven_apart``: all its tensor
+  arguments, not only those the body accesses); elsewhere each lane keeps
+  its copy, within the budget.
 - Memory: the tensors the body stores to are proven disjoint from one
   another (two views of one buffer may share elements, which the jam would
   store in another order) and from every other tensor the body loads, and
@@ -148,6 +160,8 @@ from .fuse_two_pass_loads import FUSE_CACHE_PREFIX
 from .fuse_two_pass_loads import _range_bounds
 from .fuse_two_pass_loads import _static_int
 from .fuse_two_pass_loads import _trip_count_for
+from .lane_memory_order import MemoryFacts
+from .lane_statements import emitted_forms_only
 from .memory_ops import cute_reduction_vector_layout_aligned
 from .packet_access import PacketAccess
 from .packet_access import match_packet_access
@@ -214,13 +228,17 @@ def jam_grid_lanes(
     constexpr_values: Mapping[str, int],
     env: CompileEnvironment,
     new_var: Callable[[str], str],
+    memory: MemoryFacts | None = None,
 ) -> list[ast.stmt]:
     """Jam every top-level grid lane loop of ``body`` that wraps a device loop.
 
     ``rename_groups`` is ``ast_rename``'s map of each name to the name it is
     merged into (loop-carried values are spelled through aliases until the
     kernel-def stage renames them); ``tensors`` maps each tensor argument to
-    its fake tensor.  A lane loop the pass cannot prove is left unchanged.
+    its fake tensor, every one of the device function's; ``memory`` holds
+    the device function's facts for the shared cache
+    (``lane_memory_order.device_memory_facts``: without them no cache is
+    shared).  A lane loop the pass cannot prove is left unchanged.
     """
     result: list[ast.stmt] = []
     for index, stmt in enumerate(body):
@@ -235,6 +253,7 @@ def jam_grid_lanes(
                 constexpr_values=constexpr_values,
                 env=env,
                 new_var=new_var,
+                memory=memory,
             )
             try:
                 jammed = jam.run()
@@ -689,6 +708,7 @@ class _Jam:
         constexpr_values: Mapping[str, int],
         env: CompileEnvironment,
         new_var: Callable[[str], str],
+        memory: MemoryFacts | None = None,
     ) -> None:
         self.loop = loop
         self.preceding = preceding
@@ -696,6 +716,7 @@ class _Jam:
         self.rename_groups = dict(rename_groups)
         self.tensors = tensors
         self.proven_disjoint_tensor_pairs = frozenset(proven_disjoint_tensor_pairs)
+        self.memory = memory or MemoryFacts()
         self.constexpr_values = constexpr_values
         self.env = env
         self.new_var = new_var
@@ -716,6 +737,9 @@ class _Jam:
         self.consecutive: set[str] = set()
         # Register caches each lane gets a copy of: name -> its allocation.
         self.private_caches: dict[str, ast.Assign] = {}
+        # Register caches every lane would fill alike, which stay one cache
+        # (``_filled_alike``).
+        self.shared_caches: set[str] = set()
         # Their allocations no other statement before the loop names, which
         # the lanes' copies replace.
         self.dead_allocations: list[ast.Assign] = []
@@ -744,6 +768,10 @@ class _Jam:
         self._fold_mod_lane_bounds(body)
         self._find_private_caches(body)
         self.varying = self._varying_names(body)
+        if self.shared_caches & self.varying:
+            # Unreachable while ``_filled_alike`` judges the names as
+            # ``_varying_names`` does; a shared cache has no lane copies.
+            raise _Decline("a shared register cache varies per lane")
         self._check_registers(body)
         self._check_memory(body)
         copies = [self._lane_copy(body, lane) for lane in range(self.extent)]
@@ -1043,9 +1071,10 @@ class _Jam:
         (``cache[k] = cache[k] + x``, a read in a branch's other arm or in
         the loop that writes).  The cache must be a register tensor of a
         known size the code before the loop allocates, the body never
-        rebinds and the code after the loop never reads, and the lanes'
-        copies hold at most ``MAX_PRIVATE_CACHE_ELEMENTS`` elements
-        together."""
+        rebinds and the code after the loop never reads.  A cache every lane
+        would fill alike stays one cache (``_filled_alike``), and the lanes'
+        copies of the others hold at most ``MAX_PRIVATE_CACHE_ELEMENTS``
+        elements together."""
         allocations = {
             stmt.targets[0].id: stmt
             for stmt in self.preceding
@@ -1077,6 +1106,16 @@ class _Jam:
             and _written_before_read(body, name)
             and sizes[name] is not None
         }
+        # (which lanes fill a cache alike is read off the names the body
+        # binds: of a body the emitters wrote)
+        if (
+            self.private_caches
+            and emitted_forms_only(body)
+            and self._stores_proven_apart(body)
+        ):
+            self.shared_caches = self._filled_alike(body)
+            for name in self.shared_caches:
+                del self.private_caches[name]
         elements = sum(cast("int", sizes[name]) for name in self.private_caches)
         if elements * self.extent > MAX_PRIVATE_CACHE_ELEMENTS:
             raise _Decline("the lanes' copies of the register caches would not fit")
@@ -1092,6 +1131,58 @@ class _Jam:
             for name, stmt in self.private_caches.items()
             if name not in named_before
         ]
+
+    def _stores_proven_apart(self, body: Sequence[ast.stmt]) -> bool:
+        """Whether every tensor the kernel may store through, the body's
+        stores among them, is proven disjoint from every other tensor the
+        device function can reach (``MemoryFacts.proven_apart``); a store
+        whose pointer names no tensor is not (``_check_memory`` declines
+        such a body)."""
+        stored: list[str | None] = []
+        for node in (n for stmt in body for n in ast.walk(stmt)):
+            if not isinstance(node, ast.Call):
+                continue
+            access = match_packet_access(node)
+            if access is not None and access.kind in _STORE_KINDS:
+                pointer = _parse_pointer(access.pointer)
+                stored.append(None if pointer is None else pointer.tensor)
+        return self.memory.proven_apart(stored)
+
+    def _filled_alike(self, body: Sequence[ast.stmt]) -> set[str]:
+        """The caches of ``self.private_caches`` that every lane would fill
+        alike, which stay one cache: each statement of the body that stores
+        into one is a plain ``cache[slot] = value`` whose slot and value read
+        no name that varies per lane, calls only pure computations and loads
+        (``_movable``) and sits in no loop or branch that runs per lane
+        (``_per_lane``).
+
+        The names are judged with every cache taken as each lane's own
+        (``_varying_names`` over all of them), which only adds to what
+        varies: a value read back from a cache counts as varying, so a cache
+        a later sweep fills from another cache keeps its copies.  The rolled
+        loop stores the same values into the same slots of such a cache in
+        every lane, before any read of them (``_written_before_read``); the
+        jam runs those stores once, at their place among the statements
+        (``_invariant``), so every lane's reads find the values its own
+        stores wrote."""
+        varying = self._varying_names(body)
+        unshared: set[str] = set()
+
+        def visit(stmts: Sequence[ast.stmt], per_lane: bool) -> None:
+            for stmt in stmts:
+                if isinstance(stmt, (ast.For, ast.If)):
+                    inner = per_lane or self._per_lane(stmt, varying)
+                    visit(stmt.body, inner)
+                    visit(stmt.orelse, inner)
+                    continue
+                receivers = _mutated_receivers(stmt) & self.private_caches.keys()
+                if receivers and (
+                    per_lane or _update_reads(stmt) & varying or not self._movable(stmt)
+                ):
+                    unshared.update(receivers)
+
+        visit(body, False)
+        return self.private_caches.keys() - unshared
 
     def _varying_names(self, body: Sequence[ast.stmt]) -> set[str]:
         """Names whose value differs between lanes: the lane variable, every
@@ -1188,6 +1279,9 @@ class _Jam:
         written = {name for stmt in body for name in self._region_writes(stmt)}
         written.discard(self.lane_var)
         written -= self.private_caches.keys()
+        # A shared cache holds what every lane would have stored into its
+        # own copy (``_filled_alike``): nothing is carried between lanes.
+        written -= self.shared_caches
         if (
             exposed_reads(body, defined={self.lane_var}, defines=_definitely_written)
             & written

@@ -40,6 +40,7 @@ from helion._testing.cute_affine_vector_model import Float32
 from helion._testing.cute_affine_vector_model import Pointer
 from helion._testing.cute_affine_vector_model import Tensor
 from helion._testing.cute_affine_vector_model import Uint32
+from helion._testing.cute_affine_vector_model import realigned_vector_load
 from helion._testing.cute_affine_vector_model import rewrite
 from helion._testing.cute_affine_vector_model import vector_load
 from helion._testing.cute_affine_vector_model import vector_store
@@ -168,6 +169,7 @@ def _run(
         ),
         "_cute_store_u32_vec": vector_store,
         MASKED_PACKET_LOAD_HELPERS[16]: masked_load,
+        "_cute_realigned_packet_load": realigned_vector_load,
         "src": src,
     }
     Uint32.mlir_type = "i32"
@@ -331,6 +333,51 @@ def test_a_store_before_the_load_of_its_bytes_keeps_the_check(
         assert expected[_OUT_AT : _OUT_AT + length] == [float(i) for i in range(length)]
     assert after["vector_loads"] == (4 if packets else 0)
     assert after["vector_stores"] == (8 if packets else 0)
+
+
+# ``target[i] = 2 * src[i + skew] + 1`` by fragments of one packet: the load
+# starts ``skew`` elements past a boundary of ``src``, whose 32 elements end
+# the memory.
+_SRC_EXTENT = 32
+
+
+def _skewed_copy4(skew: int, store: str) -> str:
+    load = (
+        f"src.iterator + cutlass.Int32(indices_1 + {skew})"
+        " * cutlass.Int32(src.layout.stride[0])"
+    )
+    return _copy(load, store, 4)
+
+
+def test_a_loop_that_stores_through_a_device_pointer_takes_no_realigned_load() -> None:
+    # ``cute_realign_packet_loads`` gives a fragment off the packet boundary
+    # the packets' order (every load ahead of the stores) where it ran the
+    # element loop, whose lanes load what earlier lanes of the warp stored.
+    # A loop gets that order only where every tensor it stores through is
+    # proven apart from every other tensor of the kernel, and a device
+    # pointer names no tensor: the loop is the one the knob leaves alone.
+    kernel = _skewed_copy4(1, _device("target"))
+    plain, _changed = rewrite(kernel, device_pointers=True)
+    tree, _changed = rewrite(kernel, device_pointers=True, extents={"src": _SRC_EXTENT})
+    assert "_cute_realigned_packet_load(" not in ast.unparse(tree)
+    assert ast.unparse(tree) == ast.unparse(plain)
+    # The accepted twin: the same load stored through ``out``, which the
+    # model proves apart from ``src``, the kernel's other tensor.
+    twin = _skewed_copy4(1, _OUT)
+    tree, changed = rewrite(twin, extents={"src": _SRC_EXTENT})
+    assert changed == 1
+    assert "_cute_realigned_packet_load(" in ast.unparse(tree)
+    expected, _before = _run(ast.parse(twin), *_APART, 4)
+    actual, after = _run(tree, *_APART, 4)
+    assert actual == expected
+    assert after["vector_stores"] == 1
+    # Not with a tensor in the kernel that nothing proves apart from
+    # ``out``, though no statement of the loop names it.
+    plain, _changed = rewrite(twin)
+    tree, _changed = rewrite(
+        twin, extents={"src": _SRC_EXTENT}, other_tensors=frozenset({"other"})
+    )
+    assert ast.unparse(tree) == ast.unparse(plain)
 
 
 def test_two_accesses_through_one_device_pointer_stay_scalar() -> None:
@@ -1021,6 +1068,33 @@ def test_a_scatter_stores_packets_through_its_device_address() -> None:
     assert _element_accesses(code, ".store(") == 1
 
 
+def test_a_scatter_of_rows_off_the_boundary_takes_no_realigned_load() -> None:
+    # Rows of 1001 elements are no multiple of the packet apart.  With
+    # ``cute_realign_packet_loads`` such a row would be loaded as it lies,
+    # off its packets, where it ran the element loop; the packet stored
+    # through the device address names no tensor argument, so nothing
+    # proves it apart from the kernel's tensors and the kernel is the one
+    # the config generates without the knob.
+    width = _WIDTH + 1
+    bound = cpu_bind(
+        _peer_rows,
+        (
+            torch.zeros(_ROWS, width, dtype=torch.bfloat16),
+            torch.zeros(width, dtype=torch.bfloat16),
+            *_peer_args(True)[2:],
+        ),
+    )
+
+    def code(**knobs: object) -> str:
+        config = helion.Config.from_dict(_LANES | {_KNOB: True} | knobs)
+        return bound.to_code(bound.config_spec.normalized_config(config))
+
+    guarded = code()
+    assert "_cute_realigned_packet_load(" not in guarded
+    assert ".toint()" not in guarded
+    assert code(cute_realign_packet_loads=True) == guarded
+
+
 @pytest.mark.parametrize("write_peer", [False, True])
 def test_a_config_without_the_knob_renders_element_accesses(write_peer: bool) -> None:
     code = _peer_code(write_peer)
@@ -1611,6 +1685,73 @@ def test_packets_through_device_addresses_match_the_element_loop(
         results.append((dense.clone(), pool.clone()))
     assert torch.equal(results[0][0], results[1][0])
     assert torch.equal(results[0][1], results[1][1])
+
+
+# Rows of 1001 elements: row r starts r elements past a packet boundary.
+# Where a row is scattered onto its own elements, in elements from its
+# first: the packet boundaries next to rows 1, 3 and 5, so that the packet
+# stored there meets the row's fragment by part of a packet.
+_OWN_ROW_SHIFTS = {1: 7, 3: 5, 5: -5}
+# The rows scattered to a pool of their own, and where (row 7 is past the
+# count).  Rows 2 and 4 have a null address and take what their neighbours
+# store past their own ends.
+_POOL_ROWS = {0: 0, 6: 1024, 7: 2048}
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_a_scatter_onto_its_own_realigned_rows_matches_the_element_loop() -> None:
+    # ``cute_realign_packet_loads`` beside the knob: a loop that stores
+    # through a device address takes no realigned load, so a row off the
+    # packet boundary keeps the element loop, which loads what its earlier
+    # lanes stored; the rows in the pool take packets.
+    width = _WIDTH + 1
+    chunk = _LANES["block_sizes"][1] // _LANES["num_threads"][1]
+    generator = torch.Generator().manual_seed(0)
+    values = torch.randn(_ROWS, width, generator=generator).to(torch.bfloat16)
+    # A thread moves ``chunk`` elements in order and stores into those of the
+    # thread beside it.  Those elements hold what it stores there, so the
+    # rows are the element loop's however the threads interleave.
+    heads = torch.arange(chunk, width)
+    for row, shift in _OWN_ROW_SHIFTS.items():
+        head = heads[heads % chunk < abs(shift)]
+        if shift > 0:
+            values[row, head] = values[row, head % shift]
+        else:
+            values[row, head + shift] = values[row, head]
+    expected = values.clone().flatten()
+    for row, shift in _OWN_ROW_SHIFTS.items():
+        for column in range(width):
+            expected[row * width + shift + column] = expected[row * width + column]
+    expected = expected.view(_ROWS, width)
+    assert not torch.equal(expected[1], values[1])
+    expected_pool = torch.full([3 * 1024], -7.0, dtype=torch.bfloat16)
+    for row in (0, 6):
+        expected_pool[_POOL_ROWS[row] :][:width] = values[row]
+    for knobs in ({}, {_KNOB: True, "cute_realign_packet_loads": True}):
+        dense = values.to(DEVICE)
+        pool = torch.full_like(expected_pool, -7.0, device=DEVICE)
+        assert dense.data_ptr() % 16 == 0 and pool.data_ptr() % 16 == 0
+        ptrs = torch.zeros(_ROWS, dtype=torch.int64, device=DEVICE)
+        for row, shift in _OWN_ROW_SHIFTS.items():
+            ptrs[row] = dense.data_ptr() + 2 * (row * width + shift)
+        for row, start in _POOL_ROWS.items():
+            ptrs[row] = pool.data_ptr() + 2 * start
+        count = torch.full([1], _ROWS - 1, dtype=torch.int32, device=DEVICE)
+        template = torch.zeros(width, dtype=torch.bfloat16, device=DEVICE)
+        args = (dense, template, ptrs, count, True)
+        bound = _peer_rows.bind(args)
+        config = bound.config_spec.normalized_config(
+            helion.Config.from_dict(_LANES | knobs)
+        )
+        if knobs:
+            code = bound.to_code(config)
+            assert "_cute_realigned_packet_load(" not in code
+            assert f"_cute_store_u16_vec({_DEVICE_ROW}" in code
+        bound.compile_config(config)(*args)
+        torch.cuda.synchronize()
+        assert torch.equal(dense.cpu(), expected)
+        assert torch.equal(pool.cpu(), expected_pool)
 
 
 @pytest.mark.cuda

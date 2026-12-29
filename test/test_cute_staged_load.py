@@ -24,6 +24,9 @@ from helion._compiler.cute import staged_loads
 from helion._compiler.cute._ast_pass_utils import deep_clone
 from helion._compiler.cute.address_maps import AddressMaps
 from helion._compiler.cute.address_maps import thread_symbol
+from helion._compiler.cute.autotune.heuristics.cute_nest_storage import (
+    addresses_are_traced,
+)
 from helion._compiler.cute.autotune.heuristics.cute_transposed_store_seeds import (
     CuteTransposedStoreSeedsHeuristic,
 )
@@ -763,7 +766,19 @@ def test_no_tile_of_an_input_that_a_launch_may_have_elsewhere() -> None:
     assert "_cta_image" in _rendered(copied, _STRIPS)
     # An unversioned AOT bundle launches the code for inputs at any address.
     copied.config_spec.unversioned_aot_owner = True
-    assert "_cta_image" not in _rendered(copied, _STRIPS)
+    held = _rendered(copied, _STRIPS)
+    assert "_cta_image" not in held
+    # So does a stage of that kernel, a binding of its own that is rendered
+    # while the kernel's environment waits: its code is part of the kernel's.
+    stage = _bound(copy3d, (a, torch.empty(2, 32, 33, dtype=torch.int32)))
+    assert not stage.config_spec.unversioned_aot_code
+    with copied.env, copied.env.suspend():
+        assert _rendered(stage, _STRIPS) == held
+        # Nor is a seed of the stage planted on the addresses of the trace.
+        with stage.env, stage.host_function:
+            assert not addresses_are_traced(stage.env, stage.host_function.device_ir)
+    with stage.env, stage.host_function:
+        assert addresses_are_traced(stage.env, stage.host_function.device_ir)
 
 
 @helion.kernel(

@@ -4896,6 +4896,7 @@ class CuteBackend(Backend):
             "_cute_signed_bytes_to_bf16_words": "from helion._compiler.cute.vec_utils import signed_bytes_to_bf16_words as _cute_signed_bytes_to_bf16_words",
             "_cute_signed_bytes_to_f16_words": "from helion._compiler.cute.vec_utils import signed_bytes_to_f16_words as _cute_signed_bytes_to_f16_words",
             "_cute_store_u16_vec": "from helion._compiler.cute.vec_utils import store_u16_vec as _cute_store_u16_vec",
+            "_cute_realigned_packet_load": "from helion._compiler.cute.realigned_packet_load import realigned_packet_load as _cute_realigned_packet_load",
             "_cute_store_u8_vec": "from helion._compiler.cute.vec_utils import store_u8_vec as _cute_store_u8_vec",
             "_cute_store_u8_vec_l2_evict_last": "from helion._compiler.cute.packet_store_helpers import store_u8_vec_l2_evict_last as _cute_store_u8_vec_l2_evict_last",
             "_cute_store_u8_vec_streaming": "from helion._compiler.cute.packet_store_helpers import store_u8_vec_streaming as _cute_store_u8_vec_streaming",
@@ -7850,6 +7851,7 @@ class CuteBackend(Backend):
         from .host_zero_fill_launches import lower_host_zero_fill_launches
         from .host_zero_fill_launches import zero_fill_launches_apply
         from .host_zero_fills import lower_host_zero_fills
+        from .lane_memory_order import unversioned_aot_holds_the_code
         from .stage_aligned_operands import lower_host_staged_copies
         from .stage_aligned_operands import lower_host_staging_copies
 
@@ -7940,11 +7942,12 @@ class CuteBackend(Backend):
         # copy (``lower_host_staging_copies``). Behind the
         # passes above, which read the host statements as the program and
         # ``stage_aligned_operands`` wrote them. Not in a binding whose code
-        # an unversioned AOT bundle may hold
-        # (``ConfigSpec.unversioned_aot_code``): the copy is an import that
-        # a standalone export of such a bundle does not take, where it
-        # takes the host function with the constant pad.
-        if not env.config_spec.unversioned_aot_code:
+        # an unversioned AOT bundle may hold, nor in a stage of one
+        # (``unversioned_aot_holds_the_code``: a companion join runs its
+        # roots' host functions): the copy is an import that a standalone
+        # export of such a bundle does not take, where it takes the host
+        # function with the constant pad.
+        if not unversioned_aot_holds_the_code(env):
             statements = lower_host_staging_copies(host, statements)
         from .host_values import specialized_grouped_call_guard
 

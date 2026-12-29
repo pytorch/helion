@@ -405,6 +405,14 @@ def test_packets_need_a_base_that_the_binding_proves() -> None:
     assert element_loads(bound) == 0
     bound.config_spec.unversioned_aot_owner = True
     assert element_loads(bound) == 2
+    # A stage of that kernel is a binding of its own, rendered while the
+    # kernel's environment waits: its config spec does not carry the flag,
+    # the kernel's does, and its code is part of the kernel's.
+    stage = cpu_bind(_split, (x, scale, like))
+    assert not stage.config_spec.unversioned_aot_code
+    with bound.env, bound.env.suspend():
+        assert element_loads(stage) == 2
+    assert element_loads(stage) == 0
     assert element_loads(cpu_bind(_split_flat, (x.flatten(), scale, like))) == 2
     assert element_loads(cpu_bind(_split_moved, (x, scale, like))) == 2
 

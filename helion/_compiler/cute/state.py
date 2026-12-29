@@ -30,7 +30,9 @@ return ``None``: only a CuTe compile carries these objects, and
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import threading
 from typing import TYPE_CHECKING
 from typing import cast
 
@@ -39,6 +41,7 @@ from .tcgen05_constants import tcgen05_cluster_split_k
 
 if TYPE_CHECKING:
     import ast
+    from collections.abc import Iterator
     from typing import Any
     from typing import Hashable
     import weakref
@@ -484,6 +487,55 @@ class CuteCodegenState:
         shape-bake exemption (``host_metadata.can_bake_tensor_shapes``)."""
         self.uses_matmul = True
         self.matmul_declaration_count += 1
+
+
+# One device function of a kernel, as
+# ``hoist_warp_reduce.refuse_reductions_left_in_a_kernel`` reads it: the
+# refusals that its loops of their own stand in for, and whether its
+# statements keep a cross-thread reduce in a loop over its lanes.
+LaneReduces = tuple[tuple[str, ...], bool]
+
+
+class _Rendering(threading.local):
+    """The device functions of the kernel that this thread is rendering: one
+    list a collector in progress (``collect_lane_reduces``), the innermost
+    last.  They are the render's and not the environment's: a render of
+    the binding in another thread, or a later one in this thread, has
+    lists of its own.  (A context variable would not do: a thread that is
+    started with its caller's context shares the lists such a variable
+    holds.)"""
+
+    lists: tuple[list[LaneReduces], ...] = ()
+
+
+_rendering = _Rendering()
+
+
+@contextlib.contextmanager
+def collect_lane_reduces() -> Iterator[list[LaneReduces]]:
+    """Collect the device functions rendered inside the block in a list of
+    its own.  Whoever opens the block hands the list on when what was
+    rendered becomes part of the kernel's module (``CuteRegeneration.scope``
+    for a ``generate_ast`` call that returns, ``generate_bounded_cache`` for
+    a variant it attaches), and drops it otherwise."""
+    functions: list[LaneReduces] = []
+    around = _rendering.lists
+    _rendering.lists = (*around, functions)
+    try:
+        yield functions
+    finally:
+        _rendering.lists = around
+
+
+def lane_reduce_lists() -> tuple[list[LaneReduces], ...]:
+    """The lists of the collectors in progress, the innermost last."""
+    return _rendering.lists
+
+
+def rendered_lane_reduces() -> list[LaneReduces]:
+    """The device functions rendered so far of the kernel being rendered,
+    in the kernel's order: what the collectors in progress hold."""
+    return [function for functions in _rendering.lists for function in functions]
 
 
 def cute_codegen_state(codegen: GenerateAST) -> CuteCodegenState:

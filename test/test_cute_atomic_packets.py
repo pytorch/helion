@@ -649,8 +649,17 @@ def test_code_for_inputs_at_any_address() -> None:
             return_value=True,
         ):
             code = kernel_body(bound.to_code(helion.Config(**_config(32))))
+        # A stage of a kernel that such a bundle holds: the waiting kernel's config
+        # spec says so, the stage's does not.
+        held = cpu_bind(kernel, _args())
+        held.config_spec.unversioned_aot_owner = True
+        with held.env, held.env.suspend():
+            staged = kernel_body(bound.to_code(helion.Config(**_config(32))))
+        packets = kernel_body(bound.to_code(helion.Config(**_config(32))))
     assert ELEMENT in code, code
     assert PACKETS[torch.bfloat16] not in code, code
+    assert staged == code
+    assert PACKETS[torch.bfloat16] in packets, packets
 
 
 @pytest.mark.cuda

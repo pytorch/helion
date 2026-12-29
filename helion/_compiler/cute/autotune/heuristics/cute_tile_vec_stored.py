@@ -141,14 +141,19 @@ def _stored_online_rows(
     * it reduces its tile twice: by a max, then by a sum of values computed
       from that max (an online softmax step), the loop the seed was measured
       on;
-    * it stores at least one value of the tile's shape.  That store is what
-      keeps ``hoist_warp_reduce`` from hoisting the reductions out of a
-      vector lane loop: behind the reductions or between them the hoisted
-      form has no place for it, and in the loop left as it is the sum would
-      read one lane's max, so the pass refuses the config where both
-      reductions would hoist (and leaves the loop as it is where they would
-      not).  So the family's other seeds, all of vector lanes, are refused
-      wherever their reductions would hoist.  (A store ahead of both
+    * it stores at least one value of the tile's shape.  Between the
+      reductions that store is what keeps ``hoist_warp_reduce`` from
+      hoisting them out of a vector lane loop: the hoisted form has no
+      place for it, and in the loop left as it is the sum would read one
+      lane's max, so the pass refuses the config where both reductions
+      would hoist (and leaves the loop as it is where they would not).  So
+      the family's other seeds, all of vector lanes, are refused there
+      wherever their reductions would hoist.  Behind both reductions the
+      store runs in a lane loop of its own behind the hoisted reductions
+      where that loop computes the program
+      (``hoist_warp_reduce._trailing_vloop_members``), and the family's
+      vector seeds compile; none of them was timed against this seed.  (A
+      store ahead of both
       reductions runs in the first one's fold loop where its tensor is
       proven apart from the tensors the loop reads: the reductions of a
       one-packet vector seed then hoist.  The loop takes the seed all the
@@ -280,13 +285,17 @@ def stored_tile_warp_seeds(
     ``hoist_warp_reduce`` to fold the packet per thread and reduce across
     the threads once.  That pass does not hoist the reductions of a loop
     whose lanes do more than feed them, and a store of the lane's element is
-    such an effect.  Behind the reductions, where the measured loop has it,
-    or between them, the store has to run in every lane and the hoisted
-    form has no place for it; in the loop left as it is, each of the eight
-    lanes of a packet pays both cross-thread reductions and the online
-    combine (an ``exp`` among it), loads its element alone and sums against
-    its own lane's max.  The pass refuses the config where both reductions
-    would hoist.  (A loop whose reductions do not hoist for another reason
+    such an effect.  Between the reductions the store has to run in every
+    lane and the hoisted form has no place for it; in the loop left as it
+    is, each of the eight lanes of a packet pays both cross-thread
+    reductions and the online combine (an ``exp`` among it), loads its
+    element alone and sums against its own lane's max.  The pass refuses
+    the config where both reductions would hoist.  Behind the reductions,
+    where the measured loop has it, the store runs in a lane loop of its
+    own behind the hoisted reductions where that loop computes the program
+    (``hoist_warp_reduce._trailing_vloop_members``): a form that compiles
+    and was not timed against this seed.  (A loop whose reductions do not
+    hoist for another reason
     keeps them, and the store, in every lane.  Ahead of both reductions the
     store runs in the first reduction's fold loop where its tensor is
     proven apart from every tensor the loop reads, and the reductions of a
@@ -301,7 +310,8 @@ def stored_tile_warp_seeds(
     of them, plus a bias row, stored as their sum; B200), as the time over
     that of a full search's config, read in one process: the best seed that
     compiled then, two rows per CTA on one warp with a 256-element tile of
-    8-wide vector lanes that reduced once per lane (refused now), 2.60; the
+    8-wide vector lanes that reduced once per lane (that config hoists its
+    reductions now, a form that was not timed), 2.60; the
     same with scalar lanes 1.91; those
     strided 1.11; this seed, one row per CTA with the tile-vec family's own
     elements per thread (its wide tile over its threads,

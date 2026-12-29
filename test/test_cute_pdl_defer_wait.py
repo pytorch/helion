@@ -9,6 +9,11 @@ CPU: the knob on the config surface, renders of kernels it shapes and of
 kernels it leaves alone, and the launcher's reading of the contract. GPU
 (``cuda``): captured sequences whose launches the guard lets run ahead, or
 holds at entry, with the results of the same launches run eagerly.
+
+``cute_pdl_detach`` extends the same contract: a captured launch leaves the
+launches it is independent of (``capture_pdl.CaptureGuard.detach_plan``,
+whose proof ``test_cute_capture_pdl.py`` covers). Here: the knob, the
+contract, and captured sequences with the edges their nodes end up with.
 """
 
 from __future__ import annotations
@@ -23,24 +28,26 @@ import torch
 
 import helion
 from helion import exc
+from helion._compiler.cute import pdl_defer_wait
 from helion._compiler.cute.passes import pdl
 from helion._compiler.cute.pdl_defer_wait import DEFER_WAIT_ATTRIBUTE
 from helion._compiler.cute.pdl_release import CUTE_PDL_RELEASE_DEFAULT
 from helion._compiler.cute.pdl_release import generic_release_rendered
 from helion._compiler.cute.pdl_release import spread_rendered
 from helion._testing import DEVICE
+from helion._testing import cpu_render_target
 from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfRefEager
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_capture_replay import observed_wait_modes
 from helion._testing.cute_codegen import cpu_bind
-from helion._testing.cute_codegen import cpu_render_target
 from helion._testing.cute_codegen import forbid_native_compile
 from helion._testing.cute_codegen import mock_cuda_unavailable
 from helion._testing.scratch_kernels import unread_workspace
 import helion.language as hl
 from helion.runtime import cute_cuda_graph
+from helion.runtime.cute import capture_pdl_cuda
 from helion.runtime.cute import capture_pdl_launch
 from helion.runtime.cute.capture_pdl import WaitMode
 
@@ -83,6 +90,26 @@ def _double(src: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(static_shapes=True)
+def _tally(src: torch.Tensor, total: torch.Tensor) -> torch.Tensor:
+    """Writes through an atomic: more than loads and stores."""
+    (columns,) = src.shape
+    for tile in hl.tile(columns):
+        hl.atomic_add(total, [tile], src[tile])
+    return total
+
+
+@helion.kernel(static_shapes=True)
+def _chatty(src: torch.Tensor) -> torch.Tensor:
+    """Prints from the device."""
+    (columns,) = src.shape
+    out = torch.empty_like(src)
+    for tile in hl.tile(columns):
+        out[tile] = src[tile] * 2.0
+        hl.device_print("doubled: ", out[tile])
+    return out
+
+
+@helion.kernel(static_shapes=True)
 def _noisy(x: torch.Tensor) -> torch.Tensor:
     """A kernel with a random number stream, which the knob leaves alone."""
     (columns,) = x.shape
@@ -104,6 +131,32 @@ def _stacked(dev_ptrs: torch.Tensor, example: torch.Tensor) -> torch.Tensor:
     for tile_r, tile_c in hl.tile([rows, columns]):
         tensors = hl.stacktensor_like(example, dev_ptrs[:])
         out[:, tile_r, tile_c] = hl.load(tensors, [tile_r, tile_c])
+    return out
+
+
+@helion.kernel(static_shapes=True)
+def _sums_then_scaled(
+    x: torch.Tensor,
+    out: torch.Tensor,
+    sums: torch.Tensor,
+    y: torch.Tensor,
+    scale: torch.Tensor,
+) -> torch.Tensor:
+    """Two loops with a barrier between them, a launch each at
+    ``pid_type="flat"``: the first stores the rows of ``x`` and their sums,
+    the second loads the one element of ``scale`` ahead of its loop and
+    stores ``y + scale``."""
+    rows, columns = x.shape
+    for tile_r in hl.tile(rows):
+        acc = hl.zeros([tile_r], dtype=torch.float32)
+        for tile_c in hl.tile(columns):
+            v = x[tile_r, tile_c]
+            acc = acc + v.sum(-1)
+            out[tile_r, tile_c] = v
+        sums[tile_r] = acc
+    hl.barrier()
+    for tile_r2, tile_c2 in hl.tile([rows, columns]):
+        out[tile_r2, tile_c2] = y[tile_r2, tile_c2] + scale[0]
     return out
 
 
@@ -173,6 +226,8 @@ _ARGS: dict[str, Callable[[Any], tuple[torch.Tensor, ...]]] = {
     "column_sums": lambda device: (_matrix(device),),
     "accumulate": lambda device: (_matrix(device), _vector(device)),
     "double": lambda device: (_vector(device),),
+    "tally": lambda device: (_vector(device), _vector(device)),
+    "chatty": lambda device: (_vector(device),),
     "noisy": lambda device: (_vector(device),),
     "stacked": lambda device: (
         torch.empty(3, dtype=torch.uint64, device=device),
@@ -192,6 +247,8 @@ _KERNELS = {
     "column_sums": _column_sums,
     "accumulate": _accumulate,
     "double": _double,
+    "tally": _tally,
+    "chatty": _chatty,
     "noisy": _noisy,
     "stacked": _stacked,
     "largest": _largest,
@@ -315,6 +372,124 @@ def test_a_proposal_goes_without_the_knob_unless_the_overrides_name_it() -> None
         assert kept.config["cute_pdl_defer_wait"] is True
 
 
+def test_the_detach_knob_rides_on_the_deferred_wait() -> None:
+    with mock_cuda_unavailable(), forbid_native_compile():
+        bound = cpu_bind(_column_sums, (_matrix(),))
+        spec = bound.config_spec
+        assert "cute_pdl_detach" not in spec._flat_fields()
+        assert "cute_pdl_detach" not in spec.default_config().config
+        base = dict(spec.default_config().config)
+        with pytest.raises(
+            exc.InvalidConfig, match="cute_pdl_detach must be a boolean"
+        ):
+            spec.normalize(helion.Config.from_dict(base | {"cute_pdl_detach": 1}))
+        # A config that names it keeps it; an off value is dropped unless
+        # the launch and the deferred wait are both on.
+        for pdl, defer, value, kept in (
+            (True, True, True, True),
+            (True, True, False, True),
+            (True, False, True, True),
+            (True, False, False, False),
+            (False, False, True, True),
+            (False, False, False, False),
+        ):
+            config = helion.Config.from_dict(
+                base
+                | {
+                    "cute_pdl": pdl,
+                    "cute_pdl_defer_wait": defer,
+                    "cute_pdl_detach": value,
+                }
+            )
+            spec.normalize(config)
+            assert ("cute_pdl_detach" in config.config) is kept, (pdl, defer, value)
+            if kept:
+                assert config.config["cute_pdl_detach"] is value
+
+
+def test_a_proposal_goes_without_the_detach_knob_unless_the_overrides_name_it() -> None:
+    # No search proposes the detach knob either: a proposal loses it like
+    # the deferred wait it rides on, also where the overrides name that
+    # wait alone, and keeps it where they name it.
+    with mock_cuda_unavailable(), forbid_native_compile():
+        bound = cpu_bind(_column_sums, (_matrix(),))
+        spec = bound.config_spec
+        proposal = _config(bound, cute_pdl_defer_wait=True, cute_pdl_detach=True)
+        assert proposal.config["cute_pdl_detach"] is True
+        admitted, returned = spec.search_proposal(proposal, {})
+        assert returned == ("cute_pdl_defer_wait", "cute_pdl_detach")
+        assert admitted == _config(bound)
+        waiting, returned = spec.search_proposal(
+            proposal, {"cute_pdl_defer_wait": True}
+        )
+        assert returned == ("cute_pdl_detach",)
+        assert waiting == _config(bound, cute_pdl_defer_wait=True)
+        kept, returned = spec.search_proposal(
+            proposal, {"cute_pdl_defer_wait": True, "cute_pdl_detach": True}
+        )
+        assert returned == ()
+        assert kept.config["cute_pdl_detach"] is True
+        assert kept.config["cute_pdl_defer_wait"] is True
+
+
+def test_the_detach_knob_only_extends_the_contract() -> None:
+    deferred = _render("column_sums", cute_pdl_defer_wait=True)
+    detached = _render("column_sums", cute_pdl_defer_wait=True, cute_pdl_detach=True)
+    contract = _contract(deferred)
+    # A kernel of loads and stores says so, with or without the knob: a
+    # later launch may leave it.
+    assert contract is not None and "detach" not in contract
+    assert contract["plain"] is True
+    assert _contract(detached) == {**contract, "detach": True}
+    # The kernel is the deferred wait's, statement for statement: only the
+    # launcher reads the knob.
+    assert ast.unparse(_kernel(detached)) == ast.unparse(_kernel(deferred))
+    # Without the deferred wait there is no contract to extend, and a
+    # kernel that option leaves alone has none either.
+    assert _contract(_render("column_sums", cute_pdl_detach=True)) is None
+    assert (
+        _contract(_render("noisy", cute_pdl_defer_wait=True, cute_pdl_detach=True))
+        is None
+    )
+    # A kernel with an atomic has the deferred wait's contract and neither
+    # ``plain`` nor ``detach``: the order of its writes among launches it
+    # is independent of can be seen from outside the graph (an atomic
+    # with a release ordering publishes what the kernels before it wrote).
+    tally = _contract(_render("tally", cute_pdl_defer_wait=True, cute_pdl_detach=True))
+    assert tally is not None and "plain" not in tally and "detach" not in tally
+    assert tally == _contract(_render("tally", cute_pdl_defer_wait=True))
+    # An atomic or a print that a lowering puts into the finished kernel
+    # counts as well, whatever the graphs held; a tensor that is named
+    # like one does not.
+    for body, more in (
+        ("cute.arch.atomic_add(pointer, value)", True),
+        ("_cute_atomic_max_float32(pointer, value)", True),
+        ("cute.printf('{}', value)", True),
+        ("atomic_flags.store(value + automatic)", False),
+    ):
+        assert pdl_defer_wait.calls_more_than_memory(ast.parse(body)) is more, body
+    # So does a kernel that prints: its output shows where it ran.
+    chatty = _contract(
+        _render("chatty", cute_pdl_defer_wait=True, cute_pdl_detach=True)
+    )
+    assert chatty is not None and "plain" not in chatty and "detach" not in chatty
+    # What the launcher reads of it.
+    good = {"mode_param": "m", "mode_idx": 2, "tensor_idx": [0, 1]}
+    good["stored"] = [False, True]
+    read = capture_pdl_launch._detach_contract
+    assert read(_stand_in(good)) == (False, False)
+    assert read(_stand_in({**good, "plain": True})) == (False, True)
+    assert read(_stand_in({**good, "plain": True, "detach": True})) == (True, True)
+    for other in (
+        None,
+        [],
+        {**good, "detach": True},
+        {**good, "plain": 1, "detach": True},
+        {**good, "plain": True, "detach": 1},
+    ):
+        assert not read(_stand_in(other))[0], other
+
+
 # --------------------------------------------------------------------------
 # Renders
 # --------------------------------------------------------------------------
@@ -375,6 +550,72 @@ def test_a_block_that_would_store_nothing_waits_before_it_ends() -> None:
     ]
     assert ends and entry < deferred < ends[0]
     assert code.count(_WAIT) == 2
+
+
+_LAUNCH_ROWS = 4096
+
+
+def _two_launch_args(device: Any, shared: bool) -> tuple[torch.Tensor, ...]:
+    """``_sums_then_scaled``'s tensors, each in storage of its own, or with
+    ``scale`` the sum that the first launch stores for row 5."""
+    x, out, y = (torch.zeros(_LAUNCH_ROWS, _COLUMNS, device=device) for _ in range(3))
+    sums = torch.zeros(_LAUNCH_ROWS, device=device)
+    scale = sums[5:6] if shared else torch.zeros(1, device=device)
+    return x, out, sums, y, scale
+
+
+def _launch_modules(code: str) -> list[str]:
+    """The source of each launch's module in a kernel compiled as several
+    (the outer module holds them as strings)."""
+    return [
+        node.value
+        for node in ast.walk(ast.parse(code))
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and DEFER_WAIT_ATTRIBUTE in node.value
+    ]
+
+
+def test_each_launch_of_a_kernel_of_several_waits_for_the_launch_ahead() -> None:
+    """A kernel of two loops with a barrier between them is two launches
+    at ``pid_type="flat"``.  Each waits at entry in mode 0, as any kernel
+    with the knob, and the second launch's deferred wait stands behind the
+    load of the scale and ahead of the loop that stores: what it reads
+    ahead of that wait lies in tensors it never writes, which its contract
+    tells the launcher, and the launcher holds their storages against the
+    writes of the launches still pending (the first launch's among them)
+    before it passes another mode."""
+    with (
+        mock_cuda_unavailable(),
+        forbid_native_compile(),
+        cpu_render_target(reduction_smem_budget_bytes=232448),
+    ):
+        bound = cpu_bind(_sums_then_scaled, _two_launch_args("cpu", shared=True))
+        code = bound.to_code(_config(bound, pid_type="flat", cute_pdl_defer_wait=True))
+    first, second = _launch_modules(code)
+    contracts = [_contract(module) for module in (first, second)]
+    assert contracts[0] is not None and contracts[1] is not None
+    kernels = [_kernel(module) for module in (first, second)]
+    parameters = [[argument.arg for argument in k.args.args] for k in kernels]
+    assert [names[:-1] for names in parameters] == [
+        ["x", "out", "sums"],
+        ["y", "scale", "out"],
+    ]
+    assert contracts[0]["stored"] == [False, True, True]
+    assert contracts[1]["stored"] == [False, False, True]
+    for kernel, contract in zip(kernels, contracts, strict=True):
+        entry, deferred = _waits(kernel, contract["mode_param"])
+        assert entry == 0 and entry < deferred
+        between = kernel.body[entry + 1 : deferred]
+        assert "out" not in _names(between) and "sums" not in _names(between)
+    entry, deferred = _waits(kernels[1], contracts[1]["mode_param"])
+    loads = [
+        ast.unparse(statement)
+        for statement in kernels[1].body[entry + 1 : deferred]
+        if ".load()" in ast.unparse(statement)
+    ]
+    # (the second launch loads ahead of its deferred wait, the scale too)
+    assert any("scale.iterator" in load for load in loads)
 
 
 def test_the_rest_of_the_kernel_is_the_cute_pdl_kernel() -> None:
@@ -583,6 +824,7 @@ def test_the_contract_names_the_launch_a_dropped_scratch_argument_left() -> None
         "mode_idx": 2,
         "tensor_idx": [0, 1],
         "stored": [False, True],
+        "plain": True,
     }
     (launch,) = [
         node
@@ -808,3 +1050,278 @@ def test_cuda_eager_launches_and_kernels_without_the_knob_wait_at_entry() -> Non
     torch.cuda.synchronize()
     assert torch.equal(c, x0.sum(dim=0)) and torch.equal(e, c)
     assert torch.equal(d, x1.sum(dim=0))
+
+
+def _last_capture() -> tuple[Any, dict[int, Any]]:
+    """The capture this thread's guard recorded last and its launches."""
+    _driver, guard = capture_pdl_launch._capture_driver()
+    key = next(reversed(guard.launches))
+    return key, guard.launches[key]
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((9, 0), reason=_NEEDS_SM90)
+@skipIfRefEager(_NEEDS_NODES)
+@pytest.mark.parametrize("shared", [False, True], ids=["apart", "shared"])
+@pytest.mark.parametrize("detach", [False, True], ids=["deferred", "detached"])
+def test_cuda_a_launch_of_a_kernel_waits_for_the_launch_that_writes_what_it_reads(
+    shared: bool, detach: bool
+) -> None:
+    # Two launches a call (``_sums_then_scaled``).  With every tensor in
+    # storage of its own the second launch reads its input and its scale
+    # ahead of its wait, beside the first.  Where the scale is the sum the
+    # first launch stores for row 5, the launcher finds its storage among
+    # the first launch's writes and the second launch waits at entry: it
+    # adds the sum of this call's row, not what the storage held before.
+    args = _two_launch_args(DEVICE, shared)
+    x, out, sums, y, scale = args
+    bound = _sums_then_scaled._bind_isolated(args)
+    keys: dict[str, object] = {"pid_type": "flat", "cute_pdl_defer_wait": True}
+    if detach:
+        keys["cute_pdl_detach"] = True
+    launch = bound.compile_config(_config(bound, **keys))
+
+    def refill(seed: int) -> tuple[torch.Tensor, torch.Tensor]:
+        x.copy_(_integers(seed, _LAUNCH_ROWS, _COLUMNS))
+        y.copy_(_integers(seed + 100, _LAUNCH_ROWS, _COLUMNS))
+        if not shared:
+            scale.copy_(_integers(seed + 200, 1))
+        added = x[5].sum() if shared else scale[0].clone()
+        return y + added, x.sum(dim=-1)
+
+    for seed in range(3):
+        expected, expected_sums = refill(seed)
+        launch(*args)
+        torch.cuda.synchronize()
+        assert torch.equal(out, expected) and torch.equal(sums, expected_sums)
+    with observed_wait_modes() as modes, cute_cuda_graph() as graph:
+        launch(*args)
+        launch(*args)
+    torch.cuda.synchronize()
+    early, late = WaitMode.EARLY, WaitMode.BEFORE_WRITES
+    # (the first launch of the second call reads ``x`` alone, which nothing
+    # writes; the second launches read ``scale``)
+    assert modes == (
+        [early, early, late, early] if shared else [early, late, late, late]
+    )
+    for seed in range(10, 20):
+        expected, expected_sums = refill(seed)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(out, expected) and torch.equal(sums, expected_sums)
+    graph.reset()
+
+
+def _stream_nodes() -> list[int]:
+    """The positions, in the order this thread's guard recorded the
+    launches of its last capture, of the launches the capturing stream
+    depends on (inside the capture)."""
+    driver, _guard = capture_pdl_launch._capture_driver()
+    assert driver is not None
+    key, launches = _last_capture()
+    ahead = driver.stream_dependencies(key.stream, key)
+    assert ahead is not None
+    order = {node: position for position, node in enumerate(launches)}
+    return sorted(order[dependency.node] for dependency in ahead)
+
+
+def _stream_nodes_of_graph() -> list[int]:
+    """The nodes the capturing stream depends on (inside the capture)."""
+    driver, _guard = capture_pdl_launch._capture_driver()
+    assert driver is not None
+    key, _launches = _last_capture()
+    ahead = driver.stream_dependencies(key.stream, key)
+    assert ahead is not None
+    return [dependency.node for dependency in ahead]
+
+
+def _captured_parents() -> list[tuple[int, ...]]:
+    """The dependencies of every launch the guard recorded in this thread's
+    last capture, as positions in the order the launches were captured:
+    what the guard keeps, checked against the edges of the graph's nodes
+    (inside the capture: its nodes go with the capture's end)."""
+    driver, _guard = capture_pdl_launch._capture_driver()
+    assert driver is not None
+    _key, launches = _last_capture()
+    order = {node: position for position, node in enumerate(launches)}
+    parents = []
+    for node, launch in launches.items():
+        edges = driver.kernel_dependencies(node)
+        assert edges is not None
+        assert sorted(edge.node for edge in edges) == sorted(launch.parents)
+        parents.append(tuple(sorted(order[parent] for parent in launch.parents)))
+    return parents
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((9, 0), reason=_NEEDS_SM90)
+@skipIfRefEager(_NEEDS_NODES)
+def test_cuda_a_launch_leaves_the_launches_it_is_independent_of() -> None:
+    sums = _compiled("column_sums", cute_pdl_detach=True)
+    double = _compiled("double", cute_pdl_detach=True)
+    accumulate = _compiled("accumulate", cute_pdl_detach=True)
+    dropped = capture_pdl_cuda._SIDES_DROPPED[0]
+    x0, x1 = _integers(1, _ROWS, _COLUMNS), _integers(2, _ROWS, _COLUMNS)
+    total = torch.zeros(_COLUMNS, device=DEVICE)
+    accumulate(x1, total)
+    double(sums(x0))
+    torch.cuda.synchronize()
+    with observed_wait_modes() as modes, cute_cuda_graph() as graph:
+        a = sums(x0)
+        b = double(a)
+        assert _stream_nodes() == [1]
+        c = double(a)
+        # The stream depends on the launch and on the one it left: an event
+        # recorded on it now, or the node captured on it next, follows both.
+        assert _stream_nodes() == [1, 2]
+        accumulate(x1, total)
+        assert _stream_nodes() == [1, 2, 3]
+        d = double(c)
+        e = sums(x1)
+        f = double(b)
+        # (the graph's nodes can be asked only while the capture is open)
+        parents = _captured_parents()
+    torch.cuda.synchronize()
+    assert parents == [
+        # the capture's first node
+        (),
+        # reads what the producer writes
+        (0,),
+        # reads it too and nothing of the launch ahead: it leaves that one
+        # for the producer
+        (0,),
+        # independent of all three: it follows nothing
+        (),
+        # reads ``c`` and leaves the other two that the stream had it follow
+        (2,),
+        # nothing again (``total`` is the accumulation's, not this one's)
+        (),
+        # ``b``'s reader, three launches after the last one that had it
+        # as a dependency: the stream kept it among its dependencies
+        (1,),
+    ]
+    # Every launch waits at entry, for the launches it kept: none of them
+    # runs ahead of a launch that writes what it reads.
+    assert modes == [WaitMode.EARLY] * 7
+    expected_total = total.clone()
+    for trial in range(3):
+        x0.copy_(_integers(10 + trial, _ROWS, _COLUMNS))
+        x1.copy_(_integers(20 + trial, _ROWS, _COLUMNS))
+        expected_total += x1.sum(dim=0)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(a, x0.sum(dim=0))
+        assert torch.equal(b, a * 2.0) and torch.equal(c, a * 2.0)
+        assert torch.equal(d, a * 4.0) and torch.equal(f, a * 4.0)
+        assert torch.equal(e, x1.sum(dim=0))
+        assert torch.equal(total, expected_total)
+    key, _launches = _last_capture()
+    graph.reset()
+    # (the guard's record of the capture goes with the graph)
+    assert key not in capture_pdl_launch._capture_driver()[1].launches
+    # No launch gave its side up: not the capture's first, which has
+    # nothing ahead of it, nor those with nothing to leave.
+    assert capture_pdl_cuda._SIDES_DROPPED[0] == dropped
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((9, 0), reason=_NEEDS_SM90)
+@skipIfRefEager(_NEEDS_NODES)
+def test_cuda_only_a_kernel_with_the_knob_leaves_and_any_contract_is_left() -> None:
+    # The producer and the small kernel have the deferred wait alone, the
+    # last kernel the knob: it leaves the small kernel, which itself stays
+    # where the stream put it.
+    sums = _compiled("column_sums")
+    double = _compiled("double")
+    detached = _compiled("double", cute_pdl_detach=True)
+    x0, x1 = _integers(3, _ROWS, _COLUMNS), _integers(4, _ROWS, _COLUMNS)
+    detached(double(sums(x0)))
+    torch.cuda.synchronize()
+    with cute_cuda_graph() as graph:
+        a = sums(x0)
+        b = sums(x1)
+        c = detached(a)
+        # A host operation between two launches is a node the guard has no
+        # record of: the launch behind it follows it, and through it both
+        # launches the stream had ahead of it.
+        host = b + 1.0
+        d = detached(a)
+    torch.cuda.synchronize()
+    _key, launches = _last_capture()
+    first, second, third, fourth = launches
+    assert launches[first].parents == ()
+    assert launches[second].parents == (first,)
+    assert launches[third].parents == (first,)
+    (unrecorded,) = launches[fourth].parents
+    assert unrecorded not in launches
+    for trial in range(2):
+        x0.copy_(_integers(30 + trial, _ROWS, _COLUMNS))
+        x1.copy_(_integers(40 + trial, _ROWS, _COLUMNS))
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(a, x0.sum(dim=0)) and torch.equal(b, x1.sum(dim=0))
+        assert torch.equal(c, a * 2.0) and torch.equal(d, a * 2.0)
+        assert torch.equal(host, b + 1.0)
+    # The side stream the launches were captured on has left the capture
+    # with it: the next capture takes it again (a stream that stayed in a
+    # capture would be dropped, and after a few of those no launch would
+    # be detached).
+    dropped = capture_pdl_cuda._SIDES_DROPPED[0]
+    with cute_cuda_graph() as again:
+        a = sums(x0)
+        b = sums(x1)
+        c = detached(a)
+        _key, launches = _last_capture()
+        first, _second, third = launches
+        assert launches[third].parents == (first,)
+    torch.cuda.synchronize()
+    again.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(c, x0.sum(dim=0) * 2.0)
+    assert capture_pdl_cuda._SIDES_DROPPED[0] == dropped
+    # (every side is back in its pool)
+    driver, _guard = capture_pdl_launch._capture_driver()
+    assert driver is not None and not driver.sides
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((9, 0), reason=_NEEDS_SM90)
+@skipIfRefEager(_NEEDS_NODES)
+def test_cuda_a_kernel_with_an_atomic_neither_leaves_a_launch_nor_is_left() -> None:
+    sums = _compiled("column_sums", cute_pdl_detach=True)
+    double = _compiled("double", cute_pdl_detach=True)
+    tally = _compiled("tally", cute_pdl_detach=True)
+    x0 = _integers(5, _ROWS, _COLUMNS)
+    total = torch.zeros(_COLUMNS, device=DEVICE)
+    tally(double(sums(x0)), total)
+    torch.cuda.synchronize()
+    expected = total.clone()
+    with observed_wait_modes() as modes, cute_cuda_graph() as graph:
+        a = sums(x0)
+        b = double(a)
+        # Independent of ``b``'s launch by its tensors, but it adds through
+        # an atomic: it stays behind that launch ...
+        tally(a, total)
+        (ahead,) = _stream_nodes_of_graph()
+        # ... and the launch behind it, which shares no storage with it,
+        # stays behind it: the guard keeps no ``Launch`` of it to leave.
+        c = double(a)
+        _key, launches = _last_capture()
+        first, second, fourth = launches
+        assert launches[second].parents == (first,)
+        assert launches[fourth].parents == (ahead,) and ahead not in launches
+    # (the launch behind the atomic's waits for it at entry)
+    assert len(modes) == 4 and modes[-1] == WaitMode.EARLY
+    torch.cuda.synchronize()
+    for trial in range(2):
+        x0.copy_(_integers(50 + trial, _ROWS, _COLUMNS))
+        expected += x0.sum(dim=0)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(a, x0.sum(dim=0))
+        assert torch.equal(b, a * 2.0) and torch.equal(c, a * 2.0)
+        assert torch.equal(total, expected)

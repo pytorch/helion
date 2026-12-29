@@ -622,6 +622,13 @@ def test_a_bundle_gets_no_more_packets_of_rows(form: str, layout: str) -> None:
     code = bound.to_code(config)
     assert _loads(code)[0] == 0
     assert "masked_packet_load" not in code
+    # Nor does a stage of such a kernel, a binding of its own that is rendered while
+    # the kernel's environment waits: its config spec does not carry the flag.
+    stage = cpu_bind(_row, (*_args(torch.bfloat16), _FORMS.index(form)))
+    assert not stage.config_spec.unversioned_aot_code
+    with bound.env, bound.env.suspend():
+        assert stage.to_code(config) == code
+    assert _loads(stage.to_code(config))[0]
 
 
 @helion.kernel(
@@ -1017,6 +1024,45 @@ def test_a_packet_loaded_a_trip_ahead_stays_in_its_row(guarded: bool) -> None:
     assert ahead
     for base in ahead:
         assert "< cutlass.Int32(5632) else reduction_lane_base_" in base
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _kept_rows(x: torch.Tensor, out: torch.Tensor) -> None:
+    for tile_y in hl.tile(4):
+        keep = tile_y.index[:, None] < 3
+        v = hl.load(x, [tile_y, slice(None)], extra_mask=keep).to(torch.float32)
+        d = v - v.sum(-1)[:, None]
+        out[tile_y] = (d * d).sum(-1)
+
+
+@pytest.mark.parametrize("kernel", ["_last_columns", "_kept_rows"])
+def test_a_stage_of_a_bundle_loads_a_masked_rolled_row_as_the_bundle_does(
+    kernel: str,
+) -> None:
+    # The row's packets load with a predicate under ``cute_guarded_lanes``, by a
+    # helper that the export of an unversioned AOT bundle does not take.  A binding
+    # that such a bundle may hold loads without it, and so does a stage of it.  A
+    # mask over the columns takes its packets by the proof of the indices; one that
+    # is the same along the row takes them without ``cute_indexed_packets``.
+    if kernel == "_last_columns":
+        args = (torch.zeros(_Y, 5632, dtype=torch.bfloat16), torch.zeros(_Y), 4096)
+        bound, held = (cpu_bind(_last_columns, args) for _ in range(2))
+        config = _config(bound, "rolled", cute_guarded_lanes=True)
+    else:
+        args = (torch.zeros(4, 1024, dtype=torch.bfloat16), torch.zeros(4))
+        bound, held = (cpu_bind(_kept_rows, args) for _ in range(2))
+        config = _config(
+            bound, "rolled", cute_guarded_lanes=True, cute_indexed_packets=False
+        )
+    assert "_cute_load_v16b_if(x.iterator" in bound.to_code(config)
+    held.config_spec.unversioned_aot_owner = True
+    code = held.to_code(config)
+    assert "masked_packet_load" not in code
+    # The held rows of the first kernel load elements; those of the second, whose
+    # mask no column decides, keep plain packets.
+    assert (_loads(code)[0] == 0) is (kernel == "_last_columns")
+    with held.env, held.env.suspend():
+        assert bound.to_code(config) == code
 
 
 @helion.kernel(backend="cute", static_shapes=True)

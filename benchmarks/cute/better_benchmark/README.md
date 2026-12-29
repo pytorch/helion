@@ -91,12 +91,22 @@ at both.
   code it generates, by which the kernel is pinned afterwards (What a pin
   compares, below). On the CuTe backend a kernel that the port runs behind
   earlier kernels is tuned behind them, and after the searches the port's
-  launch forms are chosen and its cache hints are polished (How a port is
-  tuned, below).
+  cache hints, launch forms and grid forms are chosen and its cache hints
+  are polished (How a port is tuned, below).
+- `cache_policy.py`: which cache hints a tuned port's kernels keep (a load's
+  eviction policy, the store policy), which move time between the kernels
+  of a port where a search reads one kernel's: `autotune.py` times the port
+  with the hints taken away in a few forms and keeps the fastest (Cache
+  hints, below).
 - `launch_policy.py`: how a tuned port's kernels launch behind one another
   (plainly, or as programmatic dependents, padded or not), which no search
   can see: `autotune.py` times the port in a few such forms and keeps the
   fastest (Launch forms, below).
+- `grid_policy.py`: whether kernels of a tuned port that run side by side
+  walk their tiles from persistent CTAs and pin what they load, so that
+  they share the tensors both read through L2: `autotune.py` times the
+  port in those forms where a kernel detaches and keeps the fastest (Grid
+  forms, below).
 - `polish.py`: the cache-hint polish, which reads a tuned port's whole cold
   time for moves of one kernel's cache policy, and for one candidate a pass
   of several kernels' moves that gained too little alone, and keeps those
@@ -550,9 +560,132 @@ What the record says, and what follows from it:
   542 s for the two of sum_sum_sum_907cbb3d9f19, 435 s against 570 s for
   the max pool of pointwise_b0a24575ebc9.
 
+### Cache hints: chosen by the port's time
+
+A search reads a candidate's own run time, and a cache hint moves time
+between the kernels of a port:
+
+- A load that marks its lines to leave L2 first (`l1_l2_first`,
+  `nc_l2_first` in a pick's `load_eviction_policies`) reads faster by
+  itself behind a flush: its lines do not displace the dirty ones the
+  flush left, so their write-back is not in the kernel's time. A later
+  kernel of the port that reads the same tensor again then reads it from
+  DRAM. Under `cute_pdl` a load with `nc_l2_first` is emitted without
+  the hint (a read-only load does not see what a producer still in
+  flight writes), so this does not hold for it there, and a launch form
+  that changes `cute_pdl` can change the load as well, where it is a
+  read-only packet load that could carry the hint.
+- A load or a store that pins its lines (`l2_last`, `l1_l2_last`, the
+  store policy `l2_evict_last`) takes that room from the kernels behind
+  it, and a streaming store leaves its lines cold for the kernel that
+  reads them next.
+
+The kernel's own search sees none of that. A kernel behind it is tuned in
+the L2 state those hints leave (the port regime), and cannot change them.
+On sum_sum_sum_65c3d9f36fd9 (a LayerNorm backward on a GB300: the first
+kernel reads 84 MB that the next large kernel reads again) the first
+kernel's search ended on `l1_l2_first` and `nc_l2_first` for four of its
+five loads. With those picks the kernel takes 13.7 us (its step in a
+profile of back-to-back replays) and the port 47.1 us (`cold_us`); with
+that kernel's loads unhinted, 16.0 us and 44.6 us.
+
+So before the launch forms `autotune.py` times the tuned port, in the same
+comparisons (`launch_policy.choose_forms`: the picks; every hinted kernel
+in one form; then one kernel at a time, a step taken when it gains 5%; a
+final comparison with the picks, which a variant replaces when it reads
+more than 5% faster), in three forms that only take hints away
+(`cache_policy.py`):
+
+- `unhinted`: no load names an eviction policy and the stores take the
+  default policy;
+- `retained_loads`: the loads keep their L1 priority and name no L2 policy
+  (a `streaming` load, which is evict-first at both levels, becomes
+  `first`);
+- `default_stores`: the stores take the default policy, the loads keep
+  their hints.
+
+The threshold is 5% where the launch forms ask for 1%. The comparisons run
+in the autotune's process, on one placement of each variant's buffers, and
+the forms act through the L2 state that placement decides, so a reading of
+a few percent does not repeat. 5% is above what the readings of these
+passes were seen to differ by: the same port in four slots of one process
+read up to 4% apart (Timers); a launch form read 3.7% ahead of a port's
+picks after its search and 0.5% in a later run of that pass on the same
+picks; three runs of this pass on one set of picks read one form 0.5%, 2.6%
+and 1.5% ahead. It is not above every spread on record: one 11 us kernel
+read 9% apart on six placements of its inputs in one process (Baseline,
+"Placement"), and the four-slot study is of ports of 7 to 12 us as well.
+The variants of a pass share their inputs, and each places its own outputs
+and intermediates. On the two ports measured with every variant in every
+slot (52 and 99 us), a variant read up to 2.1% apart over its five slots, a
+process each: five placements a port, which does not exclude a larger
+spread. With 1% the pass chose `retained_loads` for
+sum_sum_sum_4cd246989343 on a reading of 1.8%.
+That form by itself then read 1 to 2% slower than the search's picks in two
+side-by-side measurements (one process; and five processes with every
+variant in every slot once: +1.9 us of 99.5 us), and whether the port as
+pinned, with the launch forms chosen behind it, was slower than the
+search's picks is not settled: 1.4% slower in the bench (92.9 to 93.2 us
+against 91.6 to 92.2 us, three processes each), 1.1% faster in those five
+processes. The rule is about what the pass reads, not about what a hint
+costs: a form that reads less than 5% ahead is not taken, whatever it is
+worth.
+
+Where one form for every kernel wins, each kernel is then also tried as
+its search left it, beside the other forms. A kernel's step takes the
+fastest of that kernel's trials when the port reads more than 5% faster
+with it than with the best variant so far, and otherwise the kernel stays
+as that variant has it: a kernel's hints come back only where the trial
+that restores them is the fastest of its step and clears 5%. The forms set
+`load_eviction_policies` and
+`cute_store_policy` and nothing else of a pick (`cute_async_store_policy`
+stays as searched; an MMA DAG kernel reads the L2 hints of its staged-load
+packets from `load_eviction_policies`, so those change with the forms,
+which were measured on ports of pointwise and reduction kernels), and
+the launch forms are then chosen on the port as this choice left it. The record's `cache_policy` holds the
+choice like `launch_policy` below, `tuned_kernels` the searches' picks
+where either choice replaced them, and `autotune.py --cache-policy tuned`
+leaves the pass out (the grid forms, which pin loads, are then left out as
+well). The hints are then the searches' as far as these passes go: the
+polish behind them (The cache-hint polish, below) still moves cache
+policies unless `--no-polish` is given too. Kernels behind a kernel whose
+hints changed are not searched again.
+
+What the passes are worth was measured at one point, after a cold search
+of sum_sum_sum_65c3d9f36fd9, where the cache hints' choice was the first
+kernel `unhinted` (5.4% in the pass's own comparison) and the launch forms'
+every kernel a dependent (5.2%):
+
+- in the bench, nine processes each for the port pinned to the search's
+  picks and to the kernels the two passes chose: 50.2 us to 45.6 us, 0.857
+  to 0.949 of the fastest baseline;
+- each choice by itself, in five processes with every variant in every
+  slot once, against the search's picks in the same process: the cache
+  choice 2.7 us of 52.2 us (5.2%), the launch forms 1.9 us (3.6%), both
+  5.1 us (9.8%), each in all five.
+
+The pass alone on the picks of earlier searches (no search, one process a
+port; `cold_us` of the port as the pass reads it, picks then choice; the
+two amax_sum rows are the pass's readings at the end of a cold search):
+
+```text
+point                        picks      choice     form chosen
+sum_sum_sum_65c3d9f36fd9     51.9 us    48.7 us    the first kernel unhinted
+max_amax_sum_bbcd2529e855    80.7 us    (kept)     unhinted reads 78.4 us
+sum_sum_sum_4cd246989343     96.7 us    (kept)     retained_loads reads 95.9 us
+amax_sum_ac4bab3e35d2        56.1 us    (kept)     the forms read 57.2 to 58.9 us
+amax_sum_821fb95bd167        52.0 us    (kept)     the forms read 53.4 to 53.6 us
+sum_cf864ca94168            541.6 us    (kept)     unhinted reads 549.6 us
+pointwise_dfa214dc993f       11.1 us    (kept)     unhinted reads 12.0 us
+```
+
+The second port's `unhinted` form read 3.8% and 4.5% ahead in two earlier
+runs of the pass on the same picks and 2.9% in this one: below the
+threshold either way, and not measured in a bench.
+
 ### Launch forms: chosen by the port's time
 
-A search reads a candidate's own run time, behind a marker kernel. Three
+A search reads a candidate's own run time, behind a marker kernel. Four
 knobs of a CuTe kernel act on what lies between two kernels and read as
 ties there, so a pick has them or not by the tie:
 
@@ -564,6 +697,19 @@ ties there, so a pick has them or not by the tie:
   graph, which is how the bench replays a port). The second statistics
   kernel of a port with two BatchNorms then runs beside the first one's
   combine kernel;
+- `cute_pdl_detach` lets such a kernel leave, in the captured graph, the
+  kernels it is independent of (neither writes what the other reads or
+  writes): it then depends on the kernel that writes what it reads, is
+  launched by that kernel and runs beside the ones it left. The pointwise
+  kernel of sum_sum_sum_65c3d9f36fd9 follows two small column sums that
+  it has nothing to do with, and is launched 2.1 us behind the first
+  kernel's end by the second of them, whatever it waits for; launched by
+  the first kernel instead, the port reads 42.2 us for 44.9 us (GB300, an
+  earlier campaign's picks). Only kernels whose effects are loads and
+  stores of their tensors leave one another: what changes is the order in
+  which independent kernels write, and the graph's results are those of
+  the stream's order (the option's docstring in
+  `helion/runtime/config.py`);
 - `cute_pdl_spread` pads a dependent's shared memory so that its CTAs
   cannot pack onto the SMs its primary left idle. Without the pad a small
   dependent behind a long kernel can run packed (the 4.6 us combine kernel
@@ -575,12 +721,14 @@ way the bench times `cold_us` (the port's `forward` replayed from a CUDA
 graph behind an L2 flush, the variants interleaved on one set of inputs),
 in a few launch forms, and pins it to the fastest (`launch_policy.py`):
 
-- the picks as the searches left them;
+- the picks as the searches left them, with the cache hints chosen above;
 - every kernel launched plainly (`plain`), as a dependent with the deferred
-  wait and the pad (`dependent`), or as that without the pad
-  (`dependent_unpadded`);
+  wait, the detachment and the pad (`dependent`), or as that without the
+  pad (`dependent_unpadded`);
 - from the picks, or from one of those forms where it gains 1% on them, one
-  kernel at a time in each other form, a step taken when it gains 1% again.
+  kernel at a time in each other form and, behind a form that won for
+  every kernel, as its search left it, a step taken when it gains 1%
+  again.
 
 A variant replaces the picks only when a final comparison of the two reads
 it more than 1% faster; otherwise the port stays as tuned. The forms set a
@@ -606,8 +754,9 @@ The timer captures graphs of its own. Left to itself it times a call whose
 capture fails eagerly and says nothing, so the pass asks it to raise there
 (`interleaved_bench`'s `require_cudagraph`) and pauses the garbage
 collector as `bench.py`'s timers do (a collection during a capture can
-invalidate it); a comparison that raises leaves the picks in place, with
-the `error` in the record.
+invalidate it); a comparison that raises, or in which a round of a variant
+is no timing (the timer reads a call without a positive sample as
+infinite), leaves the picks in place, with the `error` in the record.
 
 For forms that replace the picks, `autotune.py` also judges their graph
 replay, on poisoned memory like its eager round trip (the deferred wait
@@ -623,7 +772,8 @@ atomics add into comes out in scheduling order, which a replay need not
 share with an eager call), outputs that depend on random numbers left out.
 
 On a GB300, with the picks of earlier campaigns (the pass alone, no search;
-`cold_us` of the port as the pass reads it, picks then choice):
+`cold_us` of the port as the pass reads it, picks then choice), when the
+dependent forms did not yet detach:
 
 ```text
 point                                  picks     choice    form chosen
@@ -634,6 +784,32 @@ var_mean_42fad1ece813                  12.2 us   (kept)    the picks were depend
 var_mean_mean_5a1b8c788e4b             78.0 us   (kept)    plain reads 80.4 us, every kernel a dependent 85.5 us
 max_amax_sum_bbcd2529e855              82.1 us   (kept)    every form within 0.4%
 ```
+
+With the detachment in the dependent forms (the same passes on later
+picks, the cache hints chosen first; the readings of the launch forms'
+final comparison, or of their first one where the picks were kept; the
+two amax_sum rows are the pass's readings at the end of a cold search):
+
+```text
+point                                  picks     choice    form chosen
+var_mean_var_mean_mean_0efb69a14422    32.9 us   26.8 us   dependent, the last kernel plain
+var_mean_var_mean_5cc92f5d49c1         85.0 us   76.6 us   dependent_unpadded (every kernel)
+sum_sum_sum_4cd246989343               95.0 us   88.7 us   dependent_unpadded (every kernel)
+sum_sum_sum_65c3d9f36fd9               44.6 us   41.5 us   dependent_unpadded, the small sums dependent
+var_mean_mean_e790938418f4            128.3 us  125.7 us   dependent_unpadded (every kernel)
+var_mean_mean_5a1b8c788e4b             74.4 us   (kept)    plain reads 76.3 us, every kernel a dependent 86.5 us
+amax_sum_821fb95bd167                  51.6 us   (kept)    every kernel a dependent 51.7 us, unpadded 51.1 us
+amax_sum_ac4bab3e35d2                  55.9 us   (kept)    plain reads 55.6 us, every kernel a dependent 57.2 us
+sum_cf864ca94168                      535.8 us   (kept)    every kernel a dependent 588.1 us, unpadded 572.7 us
+amax_sum_sum_1d3ecc85e538             706.4 us   (kept)    every kernel a dependent 725.3 us
+```
+
+The first four ports hold a kernel that reads nothing of the kernel
+launched before it (the second statistics kernel of two BatchNorms, the
+pointwise kernel behind the small sums of a LayerNorm backward) and gain 7
+to 19%; the fifth gains 2% as dependents without the pad. In the last five
+each kernel reads what the one before it wrote, so no launch leaves
+another and the forms read as they did.
 
 The forms are worth 4 to 13% where they act, in either direction: the first
 port gains 13% from dependents (its second statistics kernel takes 4.1 us
@@ -658,9 +834,17 @@ What the record says:
 - `kernels` are the kernels the port is pinned to, read off the port built
   in the chosen forms; `tuned_kernels` holds the searches' picks where a
   variant replaced them.
-- `autotune.py --launch-policy tuned` keeps the searches' picks, as the
-  port regime did before the pass; `--regime alone` does too. A record
-  without `launch_policy` was made that way, or before the pass.
+- `autotune.py --launch-policy tuned` keeps the launch keys of the picks,
+  as the port regime did before the pass. The grid forms set a launch
+  key of their own (the pad), so that pass does not run then; the cache
+  hints are still chosen unless `--cache-policy tuned` is given too,
+  which also leaves out the grid forms (they pin loads). With both flags
+  the passes leave the port at the searches' picks, and with `--no-polish`
+  as well the record's kernels are those picks (the polish, which runs
+  behind the passes by default, moves cache policies);
+  `--grid-policy tuned` leaves out the grid forms alone. `--regime alone`
+  runs none of the passes. A record without `launch_policy` was made that
+  way, or before the pass.
 - The cache-hint polish (next section) runs behind the pass and the round
   trip of the port it left: the polish starts from the kernels in the
   chosen forms, and a move of it changes a cache policy of a kernel and
@@ -669,6 +853,122 @@ What the record says:
 The readings are the pass's own: variants of one port side by side, on one
 set of inputs, are compared with each other and not with a bench's timing
 of the port (Timers: slots of one process differ by about 1%).
+
+### Grid forms: chosen by the port's time
+
+Two kernels of a port that are independent of each other run side by side
+once the launch forms let the later one leave the earlier
+(`cute_pdl_detach`). Where both read the same tensors they could share
+those reads through L2. The column sums and the pointwise kernel of
+sum_sum_sum_4cd246989343 (a LayerNorm backward) both read the same 201 MB,
+and its fused oracle reads them once. As the searches leave the two
+kernels they share little: alone they take 35.4 and 45.4 us, side by side
+66.9 us (GB300, a profile of back-to-back replays), where the two
+streams' traffic without any sharing would take about 73 us and the
+pointwise kernel's traffic alone 45 us. Two things are in the way, and no
+search of one kernel sees either:
+
+- The device dispatches one grid's CTAs at a time, so the later kernel
+  starts when the earlier kernel's whole grid is resident. A grid that
+  fits the device at once (the column sums' 3072 CTAs of 32 threads) runs
+  all its tiles at once, in no order, while the later kernel sweeps its
+  rows in order: the two meet on few lines. On a persistent grid
+  (`pid_type: persistent_interleaved` with `num_sm_multiplier` CTAs a
+  SM, each walking the tiles `b, b + grid, ...`, which the CuTe backend
+  renders for any kernel and its searches of SIMT kernels leave out) the
+  earlier kernel is resident at once and sweeps in order too. Alone, a
+  kernel on a few CTAs a SM is slower than on one CTA a tile.
+- A line one of them loaded has to stay in L2 until the other loads it:
+  `l2_last` on the loads, the policy Inductor gives the operands it
+  expects to be read again. Alone that is a tie. A persistent grid
+  without it is slower than the picks (102.3 us against 90.5 us at this
+  port, `cold_us`), and pinned loads without the grid gain 2% (88.7 us).
+
+So after the launch forms, where a kernel of the port is launched to
+detach (its config names `cute_pdl_detach` with the deferred wait),
+`autotune.py` times the port (`grid_policy.py`, by
+`launch_policy.choose_forms`: the picks; every kernel in one form; then
+one kernel at a time) in these forms:
+
+- `pinned`: every load of the kernel names `l2_last`;
+- `persistent_N` for N of 1, 2, 3, 4, 5, 6 and 8: that, on a persistent
+  grid of N CTAs a SM, with every other kernel of the port that a form
+  can set `pinned` unless the variant names a form for it (a walking
+  kernel shares its loads with the kernels beside it only where those
+  keep their lines as well).
+
+Either form also takes the pad off a dependent's shared memory
+(`cute_pdl_spread`): the pad keeps a dependent's CTAs from packing onto
+the SMs its primary left idle, and so keeps two kernels from sharing a
+SM. With padded dependents, as one cold search's launch forms left this
+port, the column sums on six CTAs a SM read 116.6 us for the picks'
+95.5 us; without the pad the same pair read 88.9 us.
+
+Every form pins its loads, and pinned lines outlive the L2 flush between
+two timed calls (Timers): in `cold_us` a pinned variant reads part of its
+operands warm from its own earlier call, which is no sharing between its
+kernels and which no model gives it. The pass's comparisons therefore
+sweep those lines out after every flush (`launch_policy.Family.sweep`:
+the autotuner's `l2_flush_sweep`, the sweep that `bench.py --cold-timer
+trace` runs behind its flushes). Each call is then timed as a single
+flushed replay, launch latency included, so the pass's readings compare
+with one another and not with `cold_us`.
+
+A step is taken at 1%, and the variant the steps end on replaces the
+picks when the final comparison reads it more than 5% faster (the forms
+act through what L2 holds, as the cache hints do). The forms set
+`pid_type`, `num_sm_multiplier`, `load_eviction_policies` and
+`cute_pdl_spread` and nothing else of a pick; a kernel that owns its dependent launch, or that names
+another program-id strategy than the flat one, keeps its pick. Without
+such a kernel the pass has nothing to choose (`not applicable`): every
+kernel runs behind the one before it, and a persistent grid only takes
+CTAs away (amax_sum_ac4bab3e35d2, by hand: its padding kernel on four
+CTAs a SM 60.8 us, its softmax kernel on eight 249.8 us, for 56.7 us). The record's `grid_policy` holds the
+choice like `launch_policy`, and `autotune.py --grid-policy tuned` leaves
+the pass out: the port keeps the grids of the picks and the load hints the
+passes before it left (which the polish may still move).
+
+The pass alone on the picks of two earlier cold searches of one port
+(GB300, no search; the port as the pass reads it, behind the sweep, in
+its final comparison or its first where the picks were kept):
+
+```text
+point                        picks      choice     form chosen
+sum_sum_sum_4cd246989343     81.4 us    73.1 us    pinned, the column sums persistent_5
+sum_sum_sum_4cd246989343     85.2 us    (kept)     pinned reads 88.4 us, persistent_4 88.9 us (the launch forms had padded the dependents)
+```
+
+Timed in `cold_us`, as the pass was first written, the same two sets of
+picks read 90.8 to 78.6 us (with the last partial sums on six CTAs a SM
+as well) and 94.5 to 88.3 us: the second choice does not hold once
+pinned lines are swept out.
+
+The count is not monotonic, and which kernel walks depends on the picks:
+with every kernel pinned, the first search's column sums on 4, 5 and 6
+CTAs a SM read 85.0, 72.5 and 76.8 us, which is why the pass times each
+count for each kernel. sum_sum_sum_65c3d9f36fd9 and
+pointwise_dfa214dc993f kept their picks in `cold_us` comparisons (every
+form read slower or within 0.5%): the kernels of the second each read
+what the one before wrote, and the pointwise kernel of the first, which
+leaves the two small sums ahead of it, reads what the port's first kernel
+wrote, so no two kernels that share their reads run side by side.
+
+In a cold search of that port with the pass as it was first written, its
+comparisons in `cold_us` (GB300, nine bench processes), the pass chose
+the column sums and their small sums on one CTA a SM and the pointwise
+kernel on six (94.3 to 75.9 us in its final comparison, 19.5%), and the
+port reads 69.4 us against the oracle's 68.6 us: 0.991 of the fastest
+baseline (0.981 to 0.993), where the six cold searches before it read
+0.73 to 0.84. With `bench.py --cold-timer trace`, which displaces pinned
+lines after every flush, the same picks read 62.2 us against the oracle's
+61.9 us, so that gain is not lines that outlive the flush.
+
+What the pass gains depends on the searches' picks and on the launch
+forms ahead of it. Two later cold searches of the port did not take the
+forms: one read 0.758 in nine processes (the launch forms chose
+dependents at 6.6% and the pass, in `cold_us`, read 3.2%), and one with
+the sweeping pass 0.770 in three (the launch forms kept the picks, so no
+kernel detached and the pass had nothing to choose).
 
 ### The cache-hint polish
 
@@ -793,18 +1093,26 @@ What the record says, and what follows from it:
 - A polish starts from the searches' picks. Run on a record that an
   earlier polish moved, it takes the record back to them first, and its
   entry names the moves it replaces (`replaces`).
-- Behind the launch forms (above), the searches' picks of this section are
-  the record's `kernels` as that pass left them. Where a variant replaced
-  the picks, the polish starts from the port in the chosen forms,
-  `polish.searched_kernels` keeps a moved kernel's entry in those forms,
-  and a polish that accepts nothing, fails or is discarded leaves them;
-  the searches' own picks stay under `tuned_kernels`. The two steps set
-  disjoint keys of a config (the dependent-launch keys; one cache policy
-  and the load forms it needs), and each reads the port with its own timer
-  and rule (`interleaved_bench` and a gain of 1%; `cold_windows` and twice
-  a measured spread). `autotune.py` judged the chosen forms' graph replay
-  before the polish; a polished port is checked by its eager round trip
-  and, like every pick, by `bench.py`'s gate on its replay.
+- Behind the cache forms, the launch forms and the grid forms (above),
+  the searches' picks of this section are the record's `kernels` as those
+  passes left them. Where a variant replaced the picks, the polish starts
+  from the port in the chosen forms, `polish.searched_kernels` keeps a
+  moved kernel's entry in those forms, and a polish that accepts nothing,
+  fails or is discarded leaves them; the searches' own picks stay under
+  `tuned_kernels`. The launch forms set keys that no move changes (the
+  dependent-launch keys), and so do the grid forms but for the loads they
+  pin. The cache forms set the two keys that a move changes
+  (`load_eviction_policies`, `cute_store_policy`) and the grid forms the
+  first of them: the cache forms only take hints away, the grid forms name
+  `l2_last` on every load of a kernel, and a move starts from what they
+  left and may name another policy there, on the polish's own reading.
+  Each step reads the port with its own timer and rule (the passes:
+  `interleaved_bench`, and a variant replaces the picks at a gain of 5%
+  for the cache forms and the grid forms and of 1% for the launch forms;
+  the polish: `cold_windows` and twice a measured spread).
+  `autotune.py` judged the chosen forms' graph replay before the polish; a
+  polished port is checked by its eager round trip and, like every pick,
+  by `bench.py`'s gate on its replay.
 - `polish` names what other processes computed on the GPU during the
   polish (`foreign_gpu_activity` and its coverage, as a job's record has
   them for the job): the samples of the polish's own stretch, at the end

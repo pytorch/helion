@@ -4607,6 +4607,7 @@ _CUTE_HEURISTIC_ORDER = (
     "cute_packet_scan",
     "cute_transposed_sum",
     "cute_carried_fold",
+    "cute_shared_load_lane_jam",
 )
 
 

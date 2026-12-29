@@ -46,6 +46,9 @@ from helion._compiler.cute.autotune.heuristics.cute import (
     CuteSplitColumnReductionHeuristic,
 )
 from helion._compiler.cute.autotune.heuristics.cute import CuteStridedReductionHeuristic
+from helion._compiler.cute.autotune.heuristics.cute_nest_storage import (
+    accesses_traced_tensors,
+)
 from helion._compiler.cute.autotune.search_surface import CUTE_EVICTION_POLICIES
 from helion._compiler.cute.cache_hint_forms import L1_PRIORITY_QUALIFIERS
 from helion._compiler.cute.cache_policy_loads import CachePolicy
@@ -2259,12 +2262,17 @@ def test_an_update_beside_its_sum_packs(cpu_only: None) -> None:
     assert "_cute_store_u16_vec(x.iterator" in code, code
     assert "x.layout.stride[2])).load()" not in code, code
     # A bundle without versions runs this code for an x at any address, too.
-    bound = cpu_bind(_update_and_sum_into, args)
-    bound.config_spec.unversioned_aot_owner = True
-    code = bound.to_code(_strided_reduction_config(bound, sink=True))
+    held = cpu_bind(_update_and_sum_into, args)
+    held.config_spec.unversioned_aot_owner = True
+    code = held.to_code(_strided_reduction_config(held, sink=True))
     assert "_cute_store_u16_vec(x.iterator" not in code, code
     assert re.search(r"\(x\.iterator [^=]*\)\.load\(\)", code), code
     assert re.search(r"\(x\.iterator [^=]*\)\.store\(", code), code
+    # So does a stage of that kernel, a binding of its own that is rendered while
+    # the kernel's environment waits.
+    assert not bound.config_spec.unversioned_aot_code
+    with held.env, held.env.suspend():
+        assert bound.to_code(_strided_reduction_config(bound, sink=True)) == code
 
 
 @pytest.mark.parametrize("kind", ["view", "clone", "moved"])
@@ -2876,6 +2884,28 @@ def test_no_packet_seed_where_a_kernel_has_no_other_in_an_aot_bundle(
     assert bundled.unversioned_aot_bundle
     assert not _sunk_seeds(bundled, "block_sizes")
     assert bound.config_spec.compiler_seed_configs == bundled.compiler_seed_configs
+
+
+def test_no_packet_seed_of_integers_for_a_stage_of_an_aot_bundle(
+    cpu_only: None,
+) -> None:
+    """The match of integers plants its seeds on tensors that every launch has as the
+    trace has them (``accesses_traced_tensors``), which a bundle's code is not
+    launched with.  Nor is the code of a stage of its kernel, a binding of its own
+    that is planned while the kernel's environment waits."""
+    args = (torch.empty(64, 8226, dtype=torch.int32)[:, :8224], torch.empty(8224))
+    held, stage = (cpu_bind(_column_sum_into, args) for _ in range(2))
+    held.config_spec.unversioned_aot_owner = True
+    assert not stage.config_spec.unversioned_aot_code
+    device_ir = stage.host_function.device_ir
+    with stage.env, stage.host_function:
+        assert accesses_traced_tensors(device_ir)
+    with held.env, held.env.suspend(), stage.env, stage.host_function:
+        assert not accesses_traced_tensors(device_ir)
+    with held.env, held.env.suspend():
+        planned = cpu_bind(_column_sum_into, args).config_spec
+    assert _sunk_seeds(stage.config_spec, "block_sizes")
+    assert not _sunk_seeds(planned, "block_sizes")
 
 
 def _sunk_seeds(spec: ConfigSpec, *fields: str) -> list[tuple[Any, ...]]:

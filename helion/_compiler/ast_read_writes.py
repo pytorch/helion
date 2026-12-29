@@ -75,6 +75,13 @@ HELION_LANE_LOOP_VAR_ATTR = "_helion_lane_loop_var"
 # whose tile axes the atomic is uniform (``cute/atomic_ops.py``); the lane-loop
 # distribution pins the atomic to their first lane when it runs inside them.
 HELION_ATOMIC_UNIFORM_LANES_ATTR = "_helion_atomic_uniform_lanes"
+# On a CuTe atomic call of an ``hl.atomic_add``: the lane variables of the
+# synthetic lane loops whose tile axis the update value spans
+# (``cute/atomic_ops.py``).  The program adds the value once for every element
+# of such an axis, so the add runs in every lane; the reduction hoist refuses
+# one that would run once, or with one lane's partial of a reduction
+# (``cute/hoist_warp_reduce.py``).
+HELION_ATOMIC_ADD_VALUE_LANES_ATTR = "_helion_atomic_add_value_lanes"
 # On a CuTe atomic call: the launch thread axes its guard decided at the call,
 # the ones the atomic varies along and the ones it runs on the leader of
 # (``cute/atomic_ops.py``); an axis the launch claims after the call gets its
