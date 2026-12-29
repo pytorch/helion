@@ -2290,6 +2290,8 @@ def optional_fragments(
         or state.grouped_row_union_paired_clc_eligible
         or state.dual_b_count > 1
         or state.row_reduction_aux_rides_required
+        # only the TMA store addresses a view/permute
+        or state.matmul_radix_store is not None
     )
     fragments[TCGEN05_C_STORE_MODE_CONFIG_KEY] = EnumFragment(
         (TCGEN05_C_STORE_MODE_NORMAL, TCGEN05_C_STORE_MODE_DIRECT)

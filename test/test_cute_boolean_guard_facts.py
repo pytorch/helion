@@ -265,6 +265,32 @@ def test_branch_facts_are_local_and_dominating(enabled: bool) -> None:
     assert struct.pack("d", actual) == struct.pack("d", expected)
 
 
+def test_a_name_that_every_loop_writes_as_a_boolean_is_a_fact() -> None:
+    # Each lane loop over a tile writes the tile's mask. Its second write must
+    # not leave a long chain flat: CUTLASS repeats the left side of every
+    # ``and`` four times, 4^6 copies of the mask here. A short one compiles,
+    # and the load that it guards runs faster than behind pairs.
+    body = """
+        masks = []
+        for lane in range(4):
+            mask = lane < 3
+            masks.append(mask)
+        for lane in range(4):
+            mask = lane != x
+            result = mask and {}
+    """
+    long = ["x != 0", "x < 8", "x != 5", "x != 6", "x > -1", "lane != 2"]
+    before, after = _pair(body.format(" and ".join(long)))
+    assert _right_leaves(_value(after)) == ["mask", *long]
+    for x in (0, 1, 3, 9):
+        expected, actual = (
+            _run(_compile(body), x=x)["result"] for body in (before, after)
+        )
+        assert actual is expected
+    before, after = _pair(body.format(" and ".join(long[1:])))
+    assert ast.unparse(_value(after)) == ast.unparse(_value(before))
+
+
 @pytest.mark.parametrize("count", [0, 1, 3])
 def test_loop_facts_do_not_escape_or_hide_forward_carried_values(count: int) -> None:
     before, after = _pair("""

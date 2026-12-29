@@ -32,6 +32,7 @@ from ...autotuner.config_spec import CuteLaneLayoutSpec
 from ...autotuner.config_spec import CuteReductionReloadSpec
 from ...autotuner.config_spec import CuteVectorWidthSpec
 from ...autotuner.config_spec import NumThreadsSpec
+from ...language import memory_ops
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import FixedBlockSizeSource
 from ..fx_side_effects import is_impure_node
@@ -54,6 +55,7 @@ from .tcgen05.tmem_a_xform import tmem_a_kvec_tma_eligible_count
 from .tcgen05_config import facts
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Collection
     from collections.abc import Sequence
 
@@ -63,6 +65,7 @@ if TYPE_CHECKING:
     from ..device_ir_analysis import DeviceIRAnalysis
     from ..host_function import HostFunction
     from .cute_mma import _CuteMmaNode
+    from .radix_store import RadixStoreLayout
     from .tcgen05.search_plan import CuteTcgen05SearchPlan
     from .tcgen05.search_plan import _CuteTcgen05SearchPlanningResult
 
@@ -149,7 +152,6 @@ def _side_effect_reads_a_tile(
     # The language and DeviceIR finish registering their lowerings after
     # this search module is imported.
     from ...language import _tracing_ops
-    from ...language import memory_ops
     from ...language.atomic_ops import ATOMIC_OPS
     from ..device_ir import IfGraphInfo
     from ..device_ir import control_flow_child_graph_ids
@@ -297,6 +299,141 @@ def _side_effect_reads_a_tile(
     return False
 
 
+def _stores_beside_the_epilogue(
+    device_ir: DeviceIR, matmul: torch.fx.Node, candidate: _CuteMmaNode
+) -> list[torch.fx.Node]:
+    """The stores and atomics of a matmul's tile loop that its tcgen05 epilogue
+    does not take. They run once per CTA, outside the loops of the warps."""
+    from ...language.atomic_ops import ATOMIC_OPS
+    from ..device_ir import find_calls
+    from .cute_mma import _trace_mma_to_stores
+    from .row_reduction_carry import phase_region
+    from .tcgen05.epilogue_dag import analyze_tcgen05_staged_epilogue
+    from .tcgen05.row_scatter import tcgen05_row_scatter_sinks
+    from .tcgen05.side_k_reduction import matched_side_k_reduction_row_store_nodes
+
+    graphs = device_ir.graphs
+    staged = analyze_tcgen05_staged_epilogue(graphs, matmul)
+    owned = {
+        *(_trace_mma_to_stores(matmul, graphs) or ()),
+        *(sink.store for sink in tcgen05_row_reduction_sinks(graphs, matmul)),
+        *(sink.store for sink in tcgen05_row_scatter_sinks(graphs, matmul)),
+        *matched_side_k_reduction_row_store_nodes(graphs, matmul),
+        *(staged.all_store_nodes if staged is not None else ()),
+    }
+    prologue = candidate.operands.prologue
+    side = prologue.side_store if prologue is not None else None
+    regions = (phase_region(graphs, root) for root in device_ir.root_ids)
+    region = next(
+        region
+        for region in regions
+        if any(info.graph is matmul.graph for info in region)
+    )
+    return [
+        node
+        for info in region
+        # The transform of an operand stores its result for another kernel.
+        if side is None or info.graph_id != side.if_graph_id
+        for node in find_calls(info.graph, (memory_ops.store, *ATOMIC_OPS))
+        if node not in owned
+    ]
+
+
+def _reads_a_product(device_ir: DeviceIR) -> Callable[[torch.fx.Node], bool]:
+    """Whether a node is computed from a matmul of the kernel."""
+    from .aux_tensor import _tcgen05_aux_detector_mma_nodes
+    from .cute_fx_walk import build_inner_outputs_index_from_graphs
+    from .cute_fx_walk import reach_matmul_anchors
+
+    products = _tcgen05_aux_detector_mma_nodes(device_ir.graphs)
+    inner_outputs = build_inner_outputs_index_from_graphs(device_ir.graphs)
+
+    def of_product(node: torch.fx.Node) -> bool:
+        return bool(
+            reach_matmul_anchors(
+                node, target_fx_nodes=products, inner_outputs_by_graph_id=inner_outputs
+            )
+        )
+
+    return of_product
+
+
+def _needs_an_element_of_a_tile(
+    device_ir: DeviceIR,
+    stores: Sequence[torch.fx.Node],
+    of_product: Callable[[torch.fx.Node], bool],
+) -> bool:
+    """Whether one of the ``stores`` next to a matmul's epilogue needs elements
+    of a tile.
+
+    The tcgen05 epilogue stores what is computed from the product, and it takes
+    along other stores of whole tiles. A store that reads a vector is neither::
+
+        for tile_y, tile_x in hl.tile([2320, 504]):
+            ...
+            tmp3 = in2[tile_y, tile_x]
+            tmp4 = in3[tile_x]
+            out0[tile_y, tile_x] = tmp3 + acc
+            out1[tile_y, tile_x] = tmp3 - tmp4
+
+    Nor is an atomic of the product, unless the epilogue takes it (relaxed sums
+    of rows, and scatters by row)::
+
+            tmp5 = in4[tile_y, tile_x]
+            hl.atomic_add(out2, [tile_y, tmp5], acc)
+
+    The code around the pipeline runs once per thread and has no element of the
+    tile. Code generation refuses out1 and out2 under every tcgen05 config. It
+    also refuses out1 if a loop computes its value or if it is a constant
+    (``memory_ops._cute_load_has_placeholder_value``,
+    ``root_passes.reject_lane_reads_without_lane_loops``).
+    """
+    from ...language.atomic_ops import ATOMIC_OPS
+    from ..node_masking import METADATA_TARGETS
+    from ..node_masking import LaneReads
+    from .emitters.memory_access import _cute_is_tile_scalar
+
+    env = CompileEnvironment.current()
+    values = LaneReads(device_ir.graphs)
+    for store in stores:
+        # The epilogue loads what it adds to the product.
+        alone = not of_product(store)
+        if not alone and store.target in ATOMIC_OPS:
+            return True
+        pending = [arg for arg in store.all_input_nodes if not of_product(arg)]
+        seen: set[torch.fx.Node] = set()
+        stored = store.args[2]
+        if (
+            isinstance(stored, torch.fx.Node)
+            and isinstance(stored.meta.get("val"), torch.SymInt)
+            and stored not in cast("Sequence[object]", store.args[1])
+        ):
+            # In side[tile_m.begin] = tile_m.block_size the value is a number.
+            seen.add(stored)
+        while pending:
+            node = pending.pop()
+            if node in seen or node.target in METADATA_TARGETS:
+                continue
+            seen.add(node)
+            value = node.meta.get("val")
+            if (
+                isinstance(value, torch.SymInt)
+                and (block := env.get_block_id(value)) is not None
+            ):
+                # (tile_m.begin is one value for every thread)
+                if alone and not _cute_is_tile_scalar(env, value, block):
+                    return True
+            elif (
+                node.target is memory_ops.load
+                and isinstance(value, torch.Tensor)
+                and value.ndim
+            ):
+                return True
+            else:
+                pending.extend(values.read_inputs(node))
+    return False
+
+
 def _cute_tcgen05_plain_epilogue(device_ir: DeviceIR, node: torch.fx.Node) -> bool:
     """Whether one MMA's epilogue stores its tile once and reads no other
     tensor: the store-chain analysis of
@@ -314,19 +451,25 @@ def _cute_tcgen05_plain_epilogue(device_ir: DeviceIR, node: torch.fx.Node) -> bo
     )
 
 
-def _cute_tcgen05_radix_store(device_ir: DeviceIR, node: torch.fx.Node) -> bool:
-    """Whether one MMA's epilogue stores through a hierarchical (view/permute)
-    destination layout the MMA store analysis admitted (``radix_store``: a
-    head merge fused into a bmm's store)."""
+def _cute_tcgen05_radix_store(
+    device_ir: DeviceIR, node: torch.fx.Node
+) -> tuple[RadixStoreLayout, int] | None:
+    """The hierarchical (view/permute) destination layout through which one
+    MMA's epilogue stores, with the destination's element size, where the MMA
+    store analysis admitted one (``radix_store``: a head split fused into a
+    matmul's store, or a head merge into a bmm's)."""
     from .aux_tensor import analyze_tcgen05_matmul_store_chains
     from .radix_store import proven_radix_store_layout
 
     stores = analyze_tcgen05_matmul_store_chains(
         device_ir.graphs, node, prove_aux_only_reorder=False
     )
-    return stores is not None and any(
-        proven_radix_store_layout(store) is not None for store, _chain in stores
-    )
+    for store, _chain in stores or ():
+        layout = proven_radix_store_layout(store)
+        if layout is not None:
+            tensor = cast("torch.fx.Node", store.args[0]).meta["val"]
+            return layout, tensor.element_size()
+    return None
 
 
 def _finalize_cute_tcgen05_search_planning(
@@ -452,6 +595,19 @@ def _roots_launch_separately(env: CompileEnvironment, device_ir: DeviceIR) -> bo
     from .ordered_phases import ordered_phases_supported
 
     return ordered_phases_supported(HostFunction.current(), device_ir)
+
+
+def _roots_depend_on_one_another(device_ir: DeviceIR) -> bool:
+    """Whether a root loop reads or writes memory that an earlier one writes."""
+    from ..loop_dependency_checker import graph_memory_access_storage_ids
+
+    written: set[int] = set()
+    for root in device_ir.root_ids:
+        reads, writes = graph_memory_access_storage_ids(device_ir.graphs, root)
+        if written & (reads | writes):
+            return True
+        written |= writes
+    return False
 
 
 def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> None:
@@ -808,7 +964,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
         from .cute_mma import batched_ab_tma_provable
         from .cute_mma import dual_b_base_aligned_provable
         from .cute_mma import hier_k_max_bk
-        from .cute_mma import tcgen05_fragment_epilogue_source_tiles_reachable
+        from .cute_mma import tcgen05_fragment_epilogue_search_plan
         from .cute_mma import tcgen05_member_major
         from .cute_mma import tcgen05_member_major_offered
         from .cute_mma import tcgen05_swap_ab_multi_phase_admissible
@@ -840,10 +996,17 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
         # it is the kernel's single matmul and its stores are the
         # epilogue chains the family renders.
         cast_candidates: list[object] = []
+        # For out0[...] = acc0, out1[...] = acc1 + r[...] the members
+        # loop needs r disjoint from both outputs. The storage guard is
+        # registered but its matrix is not recorded yet. Without its live
+        # answer no members config enters the search.
         for graph_info in device_ir.graphs:
             for node in graph_info.graph.nodes:
                 candidate = analyze_cute_mma_node(
-                    node, device_ir=device_ir, allow_integer_casts=True
+                    node,
+                    device_ir=device_ir,
+                    allow_integer_casts=True,
+                    allow_unbound=True,
                 )
                 if candidate is None:
                     continue
@@ -999,6 +1162,77 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
             mma_candidates = [
                 item for item in mma_candidates if item[3] not in interleaved_partners
             ]
+        # A tcgen05 launch drops the lane indices for the whole kernel. In
+        #     out[tile_y, tile_x] = a @ b
+        #     scaled[tile_y, tile_x] = (c @ d) * tile_x.index
+        # dropping only the second candidate would leave one product, whose
+        # tcgen05 default the second store refuses. Drop both. Check the
+        # products left after merging interleaved partners.
+        # A product next to a store that no epilogue takes keeps the loops over
+        # single elements. Phases of a kernel plan such a store on their own, and
+        # a fragment epilogue plans every store of its kernel.
+        #
+        # Of the other stores that read no product, such as
+        #     side[tile_y.begin, tile_x.begin] = 1.0
+        # a flat launch runs each once per tile. A persistent one refuses them,
+        # since its warps walk the tiles in loops of their own, and only such a
+        # launch transforms an operand. Atomics have a rule of their own
+        # (``atomic_ops.reject_atomics_beside_warp_roles``).
+        beside = {
+            node: _stores_beside_the_epilogue(device_ir, node, candidate)
+            for candidate, _, _, node in mma_candidates
+            if (
+                candidate.operands.has_leading_passthrough
+                or len(device_ir.root_ids) == 1
+            )
+            and not candidate.requires_fragment_epilogue
+            and not candidate.operands.rhs.rhs_is_grouped
+            and candidate.operands.rhs.rhs_segment_group is None
+            and candidate.operands.rhs.rhs_packed_group is None
+        }
+        of_product = _reads_a_product(device_ir)
+        flat_only = any(
+            store.target is memory_ops.store and not of_product(store)
+            for stores in beside.values()
+            for store in stores
+        )
+        if any(
+            candidate.output_store_analysis is None
+            and not candidate.direct_stores_only
+            and candidate.dual_b is None
+            for candidate, _, _, _ in mma_candidates
+        ) or any(
+            (flat_only and candidate.operands.prologue is not None)
+            or _needs_an_element_of_a_tile(device_ir, beside.get(node, ()), of_product)
+            for candidate, _, _, node in mma_candidates
+        ):
+            config_spec.tcgen05.fp32_product_without_tcgen05_store = (
+                len(mma_candidates) == 1
+                and mma_candidates[0][0].operands.lhs.mma_dtype == torch.float32
+                and analyze_tcgen05_matmul_store_chains(
+                    device_ir.graphs, mma_candidates[0][3]
+                )
+                is None
+            )
+            mma_candidates.clear()
+        # Loops that share one launch cannot take the tcgen05 pipeline, which
+        # gives each warp a role. In
+        #     for y, x in hl.tile([136, 200]):
+        #         ...
+        #         out[y, x] = acc    # a @ b
+        #     for i in hl.tile(100):
+        #         rows[i] = torch.amax(c[i, :], -1)
+        # a search for it would hold the first tile at 64x8 or more, and the
+        # default would leave no threads to the reduction of the second loop.
+        # Loops that depend on one another wait at barriers. Such a kernel
+        # keeps its search.
+        one_launch = (
+            len(device_ir.grid_block_ids) > 1
+            and not _roots_launch_separately(env, device_ir)
+            and not _roots_depend_on_one_another(device_ir)
+        )
+        if one_launch and len(mma_candidates) == 1:
+            mma_candidates.clear()
         gemm_body = one_gemm_body()
         if cast_candidates and not gemm_body:
             # Only the register-MMA family lowers a cast operand, and only
@@ -1062,7 +1296,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 leading_passthrough_block_ids=(
                     candidate.operands.leading_passthrough_block_ids
                 ),
-                contraction_under_device_if=device_if,
+                contraction_under_device_if=device_if or flat_only,
                 supports_small_n_role_local_tma=flags[0],
                 supports_small_n_scalar_fallback=flags[1],
                 allow_dynamic_hints=(
@@ -1184,7 +1418,10 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
             swapped_candidates = []
             for _plain, lhs, rhs, swap_node in mma_candidates:
                 swapped = analyze_cute_mma_node(
-                    swap_node, device_ir=device_ir, allow_integer_casts=True
+                    swap_node,
+                    device_ir=device_ir,
+                    allow_integer_casts=True,
+                    allow_unbound=True,
                 )
                 assert swapped is not None and swapped.operands.swapped
                 swapped_candidates.append((swapped, rhs.mT, lhs.mT, swap_node))
@@ -1240,9 +1477,10 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 search_plan
             ):
                 continue
-            if not tcgen05_fragment_epilogue_source_tiles_reachable(
+            search_plan = tcgen05_fragment_epilogue_search_plan(
                 candidate, search_plan, config_spec
-            ):
+            )
+            if search_plan is None:
                 continue
             if candidate.member_chains and not tcgen05_member_major(candidate):
                 # A members loop stacks its members' B tiles into one MMA
@@ -1301,19 +1539,33 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
             # their layout knobs.  A chain the per-phase planner
             # declines takes the standalone surface below.
             pass
+        # On a shared grid, e.g. a members loop followed by
+        # for t in hl.tile(m): other[t] = x[t, 0], the members producer
+        # requires a persistent pid but restrict_tcgen05_multi_root_search
+        # rules those out. Planning it here leaves no valid pid type.
+        # Of several products in one launch, planning may keep one.
+        #
         # x @ w + y.T @ v in TF32 is one launch. TMA cannot load y.T, so only the
         # first product has a plan. Its default of eight parts of K was refused
         # for the second: "tcgen05_split_k=8 requires the flat one-CTA tcgen05 TMA
         # pipeline over a plain rank-2 GEMM".
-        elif single_analysis and not (
-            cute_fp32_dot_uses_tf32()
-            and any(
-                candidate.operands.lhs.mma_dtype == torch.float32
-                and not tcgen05_tf32_layout_supported(
-                    candidate.operands.lhs.matrix_major,
-                    candidate.operands.rhs.matrix_major,
+        elif (
+            single_analysis
+            and not (
+                config_spec.tcgen05.multi_root_kernel
+                and env_state.fission_plan is None
+                and (one_launch or search_candidates[0][0].member_chains)
+            )
+            and not (
+                cute_fp32_dot_uses_tf32()
+                and any(
+                    candidate.operands.lhs.mma_dtype == torch.float32
+                    and not tcgen05_tf32_layout_supported(
+                        candidate.operands.lhs.matrix_major,
+                        candidate.operands.rhs.matrix_major,
+                    )
+                    for candidate, _lhs, _rhs, _node in mma_candidates
                 )
-                for candidate, _lhs, _rhs, _node in mma_candidates
             )
         ):
             candidate, lhs, search_plan = search_candidates[0]
@@ -1610,6 +1862,13 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 )
                 config_spec.reduction_block_ids.difference_update(sk_inactive)
                 config_spec.cute_inactive_tile_block_ids.update(sk_inactive)
+            col_sinks_for_mma = tcgen05_row_reduction_sinks(device_ir.graphs, mma_node)
+            # A staged reduction consumes one accumulator per work tile.
+            # A paired M tile emits two producer_commit() calls but just
+            # one consumer_release(), even when it also stores the matrix.
+            config_spec.tcgen05.has_reduction_sink = (
+                bool(col_sinks_for_mma) or candidate.staged_epilogue is not None
+            )
             enable_cute_tcgen05_search(
                 lhs,
                 plan=search_plan,
@@ -1668,6 +1927,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                         )
                     )
                 ),
+                flat_only=flat_only,
                 output_dtype_bytes=output_store_facts[0],
                 output_stores=output_store_facts[1],
                 plain_epilogue=(
@@ -1676,7 +1936,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     else _cute_tcgen05_plain_epilogue(device_ir, mma_node)
                 ),
                 radix_store=(
-                    False
+                    None
                     if is_dual_b
                     else _cute_tcgen05_radix_store(device_ir, mma_node)
                 ),
@@ -1693,8 +1953,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 dual_b_preact_dtype_bytes=dual_b_preact_dtype_bytes,
                 dual_b_interleaved_only=dual_b_interleaved_only,
                 has_col_reduction_sink=any(
-                    sink_uses_col_exchange(sink)
-                    for sink in tcgen05_row_reduction_sinks(device_ir.graphs, mma_node)
+                    sink_uses_col_exchange(sink) for sink in col_sinks_for_mma
                 ),
                 fixed_n_width=(
                     candidate.operands.rhs.rhs_fixed_n.width
@@ -1814,6 +2073,8 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 config_spec.tcgen05.swap_ab_option_node = mma_node.name
             if pending_tile_factor is not None:
                 bind_tile_factor_to_block_source(env, pending_tile_factor)
+            # The tile factor marks the sinks that store per CTA or per strip.
+            col_sinks_for_mma = tcgen05_row_reduction_sinks(device_ir.graphs, mma_node)
             if config_spec.tcgen05.tile_factor is not None:
                 tf = config_spec.tcgen05.tile_factor
                 m_f, n_f, k_f = config_spec.tcgen05.matmul_fixed_block_sizes
@@ -1822,7 +2083,6 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 elif tf.axis == "n" and n_f is None:
                     n_f = tf.logical_size
                 config_spec.tcgen05.matmul_fixed_block_sizes = (m_f, n_f, k_f)
-            col_sinks_for_mma = tcgen05_row_reduction_sinks(device_ir.graphs, mma_node)
             config_spec.tcgen05.matmul_rhs_k_major_tma_b = (
                 candidate.operands.rhs.matrix_major == "col"
                 and (
@@ -1836,7 +2096,6 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     )
                 )
             )
-            config_spec.tcgen05.has_reduction_sink = bool(col_sinks_for_mma)
             config_spec.tcgen05.row_reduction_aux_rides_required = any(
                 bool(sink.chain.auxiliary_tensor_loads) for sink in col_sinks_for_mma
             )

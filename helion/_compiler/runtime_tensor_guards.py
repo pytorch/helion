@@ -635,6 +635,25 @@ def runtime_tensor_sources_are_proven_disjoint(
     return facts[offset + j - i - 1] is True
 
 
+def runtime_arguments_overlap(
+    env: CompileEnvironment, left: torch.Tensor, right: torch.Tensor
+) -> bool:
+    """Whether the arguments behind two tensors shared bytes at the call.
+
+    False also where ``register_tensor_alias_specializations`` recorded
+    nothing. Unlike the proofs above this holds for the arguments alone, not
+    for what the host code did with them since.
+    """
+    matrix = _storage_query(env, allow_unbound=True).matrix
+    first = env.tensor_storage_input_source(left)
+    second = env.tensor_storage_input_source(right)
+    if matrix is None or first is None or second is None or first == second:
+        return False
+    indices, facts = matrix
+    pairs = dict(zip(itertools.combinations(indices, 2), facts, strict=True))
+    return pairs.get((first, second), pairs.get((second, first))) is False
+
+
 @dataclasses.dataclass
 class _StorageQuery:
     env: CompileEnvironment

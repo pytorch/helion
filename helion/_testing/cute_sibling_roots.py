@@ -10,6 +10,9 @@ CuTe launch tests (``test/test_cute_matmul_independent_roots.py`` and
 ``test/test_cute_launch_thread_coverage.py``) size apart.
 ``row_maxima_beside_a_matmul`` reduces rows beside a collective matmul, for
 the same codegen test and ``test/test_cute_matmul_independent_roots.py``.
+``BATCHED_PRODUCTS`` are batched products in a launch that the tcgen05
+pipeline did not plan, for ``test/test_cute_launch_thread_coverage.py`` and
+``test/test_cute_matmul_independent_roots.py``.
 """
 
 from __future__ import annotations
@@ -22,6 +25,8 @@ import helion
 import helion.language as hl
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from ..runtime.kernel import BoundKernel
 
 
@@ -81,6 +86,60 @@ def two_transposed_gemm_roots(
             acc = torch.addmm(acc, w1[tile_n, tile_k], x[tile_m, tile_k].T)
         y1[tile_n, tile_m] = acc.to(x.dtype)
     return y0, y1
+
+
+def _batched_product(
+    a: torch.Tensor, b: torch.Tensor, out: torch.Tensor, x: torch.Tensor, batches: int
+) -> None:
+    """``a @ b``, whose thread counts a config narrows."""
+    for tile_b, tile_m, tile_n in hl.tile(out.shape):
+        acc = hl.zeros([tile_b, tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(a.size(2)):
+            acc = torch.baddbmm(
+                acc, a[tile_b, tile_m, tile_k], b[tile_b, tile_k, tile_n]
+            )
+        out[tile_b, tile_m, tile_n] = acc
+
+
+def _batched_product_beside_a_loop(
+    a: torch.Tensor, b: torch.Tensor, out: torch.Tensor, x: torch.Tensor, batches: int
+) -> None:
+    """``a @ b`` and, in the same launch, a loop that doubles ``x``."""
+    for tile_b, tile_m, tile_n in hl.tile(out.shape):
+        acc = hl.zeros([tile_b, tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(a.size(2)):
+            acc = torch.baddbmm(
+                acc, a[tile_b, tile_m, tile_k], b[tile_b, tile_k, tile_n]
+            )
+        out[tile_b, tile_m, tile_n] = acc
+    for tile_i in hl.tile(x.size(0)):
+        x[tile_i] = x[tile_i] * 2
+
+
+def _batched_product_of_a_tile(
+    a: torch.Tensor, b: torch.Tensor, out: torch.Tensor, x: torch.Tensor, batches: int
+) -> None:
+    """``a @ b`` over a batch tile that an argument sizes."""
+    for tile_b, tile_m, tile_n in hl.tile(out.shape, block_size=[batches, None, None]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(a.size(2)):
+            acc = torch.addmm(
+                acc, a[tile_b.begin, tile_m, tile_k], b[tile_b.begin, tile_k, tile_n]
+            )
+        out[tile_b.begin, tile_m, tile_n] = acc
+
+
+# Each kernel, the settings of its config (none for the default one) and the
+# launch block of its ordinary lowering, for a [4, 512, 256] and b [4, 256, 512].
+BATCHED_PRODUCTS: dict[str, tuple[Callable[..., None], dict[str, object], object]] = {
+    "narrow rows": (
+        _batched_product,
+        {"block_sizes": [1, 128, 32, 32], "num_threads": [0, 4, 32, 1]},
+        (4, 32, 1),
+    ),
+    "beside a loop": (_batched_product_beside_a_loop, {}, (16, 16, 1)),
+    "sized by an argument": (_batched_product_of_a_tile, {}, (16, 16, 1)),
+}
 
 
 def sibling_config(bound: BoundKernel, pid_type: str) -> helion.Config:

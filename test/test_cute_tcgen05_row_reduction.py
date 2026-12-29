@@ -242,8 +242,8 @@ def test_other_reductions_are_no_sinks(case: str) -> None:
             )
             == ()
         )
-    with pytest.raises(exc.BackendUnsupported):
-        bound.to_code(bound.config_spec.default_config())
+    assert not bound.config_spec.tcgen05.search_enabled
+    bound.to_code(bound.config_spec.default_config())
 
 
 # How the TMEM load spreads a CTA's rows over the epilogue threads: one row
@@ -973,30 +973,25 @@ def _colvec_relu_epilogue(
     return out
 
 
-def test_atomic_row_reduction_refuses_non_relaxed_and_non_sum() -> None:
+def test_a_product_beside_an_atomic_that_no_epilogue_takes() -> None:
     """Non-relaxed atomics, non-sum reductions, narrowed casts, used results,
-    and in-place residual chains are declined as atomic sinks and keep
-    kernel_has_atomics=True so default_config stays valid."""
+    and in-place residual chains are declined as atomic sinks. Code generation
+    refuses them beside a tcgen05 pipeline, so the default is a scalar loop."""
     x = torch.empty((512, 256), dtype=torch.bfloat16)
     w = torch.empty((256, 512), dtype=torch.bfloat16)
     res = torch.empty((512, 512), dtype=torch.bfloat16)
-    assert _atomic_acq_rel_row_sum._bind_isolated(
-        (x, w)
-    ).config_spec.tcgen05.kernel_has_atomics
-    assert _atomic_amax_row._bind_isolated(
-        (x, w)
-    ).config_spec.tcgen05.kernel_has_atomics
-    assert _atomic_narrow_cast_row_sum._bind_isolated(
-        (x, w)
-    ).config_spec.tcgen05.kernel_has_atomics
-    assert _atomic_used_result_row_sum._bind_isolated(
-        (x, w)
-    ).config_spec.tcgen05.kernel_has_atomics
-    bound_inplace = _atomic_inplace_residual_row_sum._bind_isolated((x, w, res))
-    assert bound_inplace.config_spec.tcgen05.kernel_has_atomics
-    inplace_default = bound_inplace.config_spec.default_config().config
-    assert inplace_default.get("pid_type") == "flat"
-    assert inplace_default.get("tcgen05_cluster_m", 1) == 1
+    for kernel, args in (
+        (_atomic_acq_rel_row_sum, (x, w)),
+        (_atomic_amax_row, (x, w)),
+        (_atomic_narrow_cast_row_sum, (x, w)),
+        (_atomic_used_result_row_sum, (x, w)),
+        (_atomic_inplace_residual_row_sum, (x, w, res)),
+    ):
+        bound = kernel._bind_isolated(args)
+        assert bound.config_spec.tcgen05.kernel_has_atomics
+        code = bound.to_code(bound.config_spec.default_config())
+        assert "atomic_add" in code
+        assert "tcgen05_acc_pipeline" not in code
 
     # Column-major output destination prevents store riding (tcgen05_rides_embeddable),
     # so an auxiliary-load atomic sink is not owned and keeps kernel_has_atomics=True.

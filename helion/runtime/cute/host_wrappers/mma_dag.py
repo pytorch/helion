@@ -276,9 +276,10 @@ class MmaDagAliasGuard:
     sorted begins and ends; only a failure names the pair.
 
     Spans of two sets of columns of one matrix overlap although they share no byte.
-    Where a cute_mma_dag kernel takes such views of a tensor itself (``dk[..., :128]``),
-    its plan names the layouts that it was compiled for (``column_layouts``, by tensor
-    name), and a pair that both have at the launch may be such columns
+    Where a cute_mma_dag kernel takes such views of a tensor itself (``dk[..., :128]``)
+    or gets one as an argument, its plan names the layouts that it was compiled for
+    (``column_layouts``, by tensor name), and a pair that both have at the launch may be
+    such columns
     (``columns_are_disjoint``).  Every other overlap of a stored span is refused.
 
     A plan may name the layout that its kernel was compiled for

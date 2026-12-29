@@ -212,9 +212,8 @@ def mma_dag_alias_plan(df: DeviceFunction, program: MmaDagProgram) -> dict[str, 
     kernel is compiled against, which have one storage per argument: a
     caller passing one tensor (or two views of one buffer) under two names
     is only visible at launch, where the guard refuses it.  Views that share no
-    byte pass: apart by their spans, or, of views that the kernel takes of one
-    tensor itself, as columns of it that have the sizes and strides that this
-    kernel was compiled for (``column_layouts``).
+    byte pass: apart by their spans, or as columns of one tensor that have the
+    sizes and strides that this kernel was compiled for (``column_layouts``).
     """
     names: list[str] = []
     stored: list[bool] = []
@@ -242,14 +241,18 @@ def mma_dag_alias_plan(df: DeviceFunction, program: MmaDagProgram) -> dict[str, 
         "tensor_names": names,
         "stored": stored,
     }
-    # Views that the kernel's host code takes of one tensor.
+    # Views that the kernel's host code takes of one tensor, and views that it gets
+    # as arguments: torch.stack([a @ w, b @ w], -1) stores to out[..., 0] and
+    # out[..., 1].
     storages = [fake.untyped_storage()._cdata for fake in fakes]
-    layouts = {
-        name: (fake.element_size(), tuple(fake.shape), fake.stride())
-        for name, fake, storage in zip(names, fakes, storages, strict=True)
-        if storages.count(storage) > 1
-        and all(isinstance(n, int) for n in (*fake.shape, *fake.stride()))
-    }
+    layouts = {}
+    for name, fake, storage in zip(names, fakes, storages, strict=True):
+        shape, strides = tuple(fake.shape), fake.stride()
+        if not all(isinstance(n, int) for n in (*shape, *strides)):
+            continue
+        span = 1 + sum((n - 1) * s for n, s in zip(shape, strides, strict=True))
+        if storages.count(storage) > 1 or span != math.prod(shape):
+            layouts[name] = (fake.element_size(), shape, strides)
     if layouts:
         plan["column_layouts"] = layouts
     return plan

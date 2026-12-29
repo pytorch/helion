@@ -11,7 +11,6 @@ import torch
 from torch.fx import Graph
 
 import helion
-from helion import exc
 from helion._compiler.cute import cute_epilogue
 from helion._compiler.cute.epilogue_fanout import _chain_key
 from helion._compiler.cute.mma_support import get_cute_mma_support
@@ -482,8 +481,14 @@ class TestCuteEpilogue(unittest.TestCase):
         with patch_cute_mma_support():
             int_bound = scaled_fp8.bind(int_args)
             int_bound.env.config_spec.tcgen05.search_enabled = True
-            with self.assertRaises(exc.BackendUnsupported):
-                int_bound.to_code(cfg)
+            int_code = int_bound.to_code(cfg)
+        # Integers multiply before they convert, so the product wraps as in torch.
+        self.assertRegex(
+            int_code,
+            r"(\w+) = tcgen05_aux_loaded_0 \* tcgen05_aux_loaded_1\n"
+            r"\s*(\w+) = \1\.to\(cutlass\.Float32\)\n"
+            r"\s*\w+ = cute\.math\.exp\(\2\)\n",
+        )
 
         @helion.kernel(backend="cute", static_shapes=True)
         def integer_scaled(
@@ -512,8 +517,12 @@ class TestCuteEpilogue(unittest.TestCase):
         with patch_cute_mma_support():
             int_scalar_bound = integer_scaled.bind((args[0], args[1], int_args[2]))
             int_scalar_bound.env.config_spec.tcgen05.search_enabled = True
-            with self.assertRaises(exc.BackendUnsupported):
-                int_scalar_bound.to_code(int_scalar_cfg)
+            int_scalar_code = int_scalar_bound.to_code(int_scalar_cfg)
+        self.assertRegex(
+            int_scalar_code,
+            r"(\w+) = tcgen05_aux_loaded_0 \* cutlass\.Int32\(2\)\n"
+            r"\s*\w+ = \1\.to\(cutlass\.Float32\)\n",
+        )
 
     @onlyBackends(["cute"])
     def test_tcgen05_bm256_broadcast_scales_reuse_auxiliary_loads(self) -> None:

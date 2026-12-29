@@ -156,6 +156,23 @@ def scaled_args(
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def group_maximum(
+    x: torch.Tensor, wt: torch.Tensor, sf: torch.Tensor, width: hl.constexpr
+) -> torch.Tensor:
+    m, k = x.size()
+    _, n = wt.size()
+    y = torch.empty((m, n), dtype=x.dtype, device=x.device)
+    for tm, tn in hl.tile([m, n], block_size=[None, width]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, x[tm, tk], wt[tk, tn])
+        peak = torch.amax(acc, 1)
+        sf[tm, tn.id] = peak
+        y[tm, tn] = (acc - peak[:, None]).to(x.dtype)
+    return y
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def scaled_mm(
     a: torch.Tensor, b: torch.Tensor, scale_a: torch.Tensor, scale_b: torch.Tensor
 ) -> torch.Tensor:
@@ -584,6 +601,45 @@ def column_scale_mm_into(
         for inner in hl.tile(k):
             acc = torch.addmm(acc, a[rows, inner], b[inner, cols])
         out[rows, cols] = (acc * scale[cols]).to(out.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def one_plus_scale_mm_into(
+    a: torch.Tensor, b: torch.Tensor, scale: torch.Tensor, out: torch.Tensor
+) -> None:
+    """An operand that enters the epilogue through an expression of its own."""
+    m, k = a.shape
+    for rows, cols in hl.tile((m, b.shape[1])):
+        acc = hl.zeros((rows, cols), dtype=torch.float32)
+        for inner in hl.tile(k):
+            acc = torch.addmm(acc, a[rows, inner], b[inner, cols])
+        out[rows, cols] = (acc * (1.0 + scale[cols].to(torch.float32))).to(out.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def residual_mm_into(
+    a: torch.Tensor, b: torch.Tensor, residual: torch.Tensor, out: torch.Tensor
+) -> None:
+    """A residual of the output's shape, added to the FP32 accumulator."""
+    m, k = a.shape
+    for rows, cols in hl.tile((m, b.shape[1])):
+        acc = hl.zeros((rows, cols), dtype=torch.float32)
+        for inner in hl.tile(k):
+            acc = torch.addmm(acc, a[rows, inner], b[inner, cols])
+        out[rows, cols] = (acc + residual[rows, cols]).to(out.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def mask_mm_into(
+    a: torch.Tensor, b: torch.Tensor, mask: torch.Tensor, out: torch.Tensor
+) -> None:
+    """A Boolean mask of the output's shape."""
+    m, k = a.shape
+    for rows, cols in hl.tile((m, b.shape[1])):
+        acc = hl.zeros((rows, cols), dtype=torch.float32)
+        for inner in hl.tile(k):
+            acc = torch.addmm(acc, a[rows, inner], b[inner, cols])
+        out[rows, cols] = (acc * mask[rows, cols].to(torch.float32)).to(out.dtype)
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")

@@ -1694,7 +1694,7 @@ class TestDotRequirements(RefEagerTestDisabled, TestCase):
         self.assertIn("persistent_interleaved", spec.allowed_pid_types)
 
     @onlyBackends(["cute"])
-    def test_cute_tcgen05_candidate_collection_ignores_ineligible_matmul(
+    def test_cute_tcgen05_lone_candidate_of_a_shared_launch_is_not_searched(
         self,
     ) -> None:
         args = (
@@ -1704,13 +1704,19 @@ class TestDotRequirements(RefEagerTestDisabled, TestCase):
             torch.randn([64, 128], device=DEVICE, dtype=HALF_DTYPE),
         )
         with patch_cute_mma_support():
-            spec = _cute_two_matmuls_kernel.bind(args).config_spec
-        self.assertTrue(spec.tcgen05.search_enabled)
-        second_fact = spec.matmul_facts[1]
-        self.assertEqual(
-            spec._cute_tcgen05_config.matmul_block_ids,
-            (second_fact.m_block_id, second_fact.n_block_id, second_fact.k_block_id),
-        )
+            bound = _cute_two_matmuls_kernel.bind(args)
+            spec = bound.config_spec
+            # Only the second product is a candidate. It shares its launch
+            # with the first one, which has no warp for each role of the
+            # pipeline.
+            self.assertFalse(spec.tcgen05.search_enabled)
+            self.assertIsNone(spec._cute_tcgen05_config.matmul_block_ids)
+            # The seeds run it on the MMA of a warp. A search for the
+            # pipeline had none.
+            seeds = ConfigGeneration(spec).seed_flat_config_pairs()
+            self.assertTrue(
+                any("cute.gemm(" in bound.to_triton_code(seed) for _, seed in seeds)
+            )
 
     @onlyBackends(["cute"])
     def test_cute_tcgen05_multi_root_forced_persistent_disables_tcgen05(

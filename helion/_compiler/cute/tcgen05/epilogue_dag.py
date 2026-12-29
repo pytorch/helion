@@ -42,6 +42,8 @@ from ....language import view_ops
 from ...compile_environment import CompileEnvironment
 from ...compile_environment import FixedBlockSizeSource
 from ...host_function import HostFunction
+from ...rebound_dims import node_may_rebind_block_ids
+from ...rebound_dims import renamed_tile_dims
 from .fixed_n import analyze_fixed_n_rhs
 from .fixed_n import find_interleaved_partner_root_output
 from .fixed_n import is_zero_init_full
@@ -364,6 +366,16 @@ def _unwrap_views(node: Node) -> Node:
     return cur
 
 
+def _view_renames_tile_dim(node: Node) -> bool:
+    env = CompileEnvironment.current()
+    base = _unwrap_views(node)
+    while node is not base:
+        if renamed_tile_dims(env, node):
+            return True
+        node = cast("Node", node.args[0])
+    return False
+
+
 def _node_uses_any(root: Node, targets: set[Node]) -> bool:
     if not targets:
         return False
@@ -489,8 +501,9 @@ def _classify_aux_leaf(
             )
         return None
 
-    # Tile column index (``tile_n.index``).
-    if _is_tile_index_expr(node, n_block_id):
+    # Tile column index (``tile_n.index``). As a value per row,
+    # tile_n.index[:, None].expand_as(acc), it is no column index.
+    if _is_tile_index_expr(node, n_block_id) and not _view_renames_tile_dim(node):
         val = node.meta.get("val")
         dt = val.dtype if isinstance(val, torch.Tensor) else torch.int32
         if dt in (torch.int32, torch.int64):
@@ -1302,7 +1315,12 @@ def analyze_tcgen05_staged_epilogue(
             and not isinstance(n_src.value, bool)
         ):
             p_scale = 2 if paired_even_odd else 1
-            if n_src.value * p_scale in (16, 32):
+            # The subgroup path reduces whole groups without a column mask.
+            # With 240 columns in groups of 32, the last amax would read 16
+            # columns of zero padding, and sf[row, tile_n.id] has eight
+            # columns where that path stores 240 // 32. The row reduction
+            # masks the tail.
+            if n_src.value * p_scale in (16, 32) and n_size % n_src.value == 0:
                 fixed_n_subgroup = int(n_src.value) * p_scale
 
     reachable: list[Node] = []
@@ -1338,6 +1356,11 @@ def analyze_tcgen05_staged_epilogue(
                 stack.append(u)
 
     if not stores_raw or not reductions_raw:
+        return None
+    # The stores and the match of a softmax also look through views. For
+    # exp(v - m).sum(1)[None, :] they would divide by the row's own sum.
+    env = CompileEnvironment.current()
+    if any(node_may_rebind_block_ids(env, node) for node in reachable):
         return None
 
     # 2. Classify all reductions (``subgroup`` vs ``row``; ``sum/amax/amin/topk``).

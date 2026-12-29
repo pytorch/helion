@@ -688,7 +688,6 @@ _OWNERSHIP = "thread-local epilogue ownership proof rejected this config"
 _REFUSED_INSIDE = [
     "store at the end",
     "compared value stored at the end",
-    "store at the end, a marked loop behind",
     "operands at the end from batch 1",
     "store at the end from batch 1",
 ]
@@ -705,16 +704,15 @@ _REFUSED_LEAVING = [
     "store at the end into four batches",
     "operands at the end, a shared left operand",
     "operands at the end, hl.dot",
-    "operands at the end, a marked loop behind",
     "a dot of rank three, its operand at the end",
     "table-scaled, stored by a call at the end",
 ]
 
 
-# Twelve cases on one axis: each is a way to name a batch off its tile's
-# begin that the contraction's matcher takes (a store at the end or at the
-# count, by assignment or by a call, plain or compared, beside a second loop
-# or under a branch; an operand in four spellings).
+# Ten cases on one axis: each is a way to name a batch off its tile's begin
+# that the contraction's matcher takes (a store at the end or at the count, by
+# assignment or by a call, plain or compared or under a branch; an operand in
+# three spellings).
 @pytest.mark.parametrize(
     "case", [*_REFUSED_INSIDE, *_REFUSED_RACING, *_REFUSED_LEAVING]
 )
@@ -724,14 +722,14 @@ def test_a_batch_off_its_tiles_begin_is_refused_pin(case: str) -> None:
     its default config loads or stores the tile's own batch (for the kernels
     from batch 1, a flat config's; their default ends in an internal error
     there).  Here that lowering refuses: the default config with the batch's
-    own text, the first seed of the search (the kernel with a second loop
-    has none) and a flat config of a pipeline's tile with that text or with
-    the plan's (a config that the fragment epilogue does not plan).
+    own text, the first seed of the search and a flat config of a pipeline's
+    tile with that text or with the plan's (a config that the fragment
+    epilogue does not plan).
 
     The rows of ``_REFUSED_INSIDE`` are right programs, which KNOWN_GAPS.md
     records (cute-batch-tile-scalars-refused): a store at the tile's end
-    into an output of a batch more, with a compared value and beside a loop
-    of its own; and the two kernels from batch 1, which run their
+    into an output of a batch more, plain and with a compared value; and the
+    two kernels from batch 1, which run their
     contraction under a branch that keeps every load and store inside
     (``if batch.end < batches``).  The store at the tile's count
     (``_REFUSED_RACING``) is inside that output as well, but the count is
@@ -741,8 +739,8 @@ def test_a_batch_off_its_tiles_begin_is_refused_pin(case: str) -> None:
     the end into the operands' own batches, by assignment and, under a value of
     rank 3 that the fragment epilogue plans, by ``hl.store``; and an operand
     at the end in each spelling that the matcher takes with a scalar for the
-    batch (a left operand that the batches share, ``hl.dot``, ``addmm``
-    beside a loop of its own, a broadcasting ``hl.dot`` of rank 3).  The
+    batch (a left operand that the batches share, ``hl.dot``, a
+    broadcasting ``hl.dot`` of rank 3).  The
     every-seed count is in the commit's message."""
     require_cute_codegen()
     with cpu_render_target(mma_support=tcgen05_mma_support()):
@@ -820,6 +818,24 @@ def test_a_region_stored_at_its_batch_tile_keeps_the_fused_epilogue(case: str) -
     candidate, code = _default(case)
     assert candidate
     assert "nvgpu.tcgen05" in code
+
+
+@pytest.mark.parametrize("end", ["out", "a"], ids=["the store", "the operands"])
+def test_a_batch_off_its_tiles_begin_beside_a_loop_keeps_the_generic_lowering(
+    end: str,
+) -> None:
+    """Beside a loop of its own a batched GEMM never takes the tcgen05
+    pipeline: the launch that the loops share has no warp for each role.  The
+    default config renders the generic lowering, which loads or stores the
+    batch that the source names."""
+    case = "store at the end" if end == "out" else "operands at the end"
+    _, code = _default(f"{case}, a marked loop behind")
+    assert "nvgpu.tcgen05" not in code and "cute.gemm(" not in code
+    batches = {"a": _BEGIN, "w": _BEGIN, "out": _BEGIN}
+    for tensor in ("out",) if end == "out" else ("a", "w"):
+        batches[tensor] = _END
+    for tensor, batch in batches.items():
+        assert re.search(rf"\({tensor}\.iterator \+ {batch}", code), tensor
 
 
 def test_a_refused_kernel_keeps_the_generic_lowering_under_other_block_sizes() -> None:
@@ -1045,12 +1061,14 @@ _WIDTHS: dict[str, object] = {
 # a config of two batches.  Both axes are needed: the tensor-core lowerings
 # take a batch tile of one batch alone, so a refusal is one of that width,
 # and over every wider tile a kernel keeps the generic lowering of ``main``.
+# The launch is planned before an argument is known to be 1, so a tile of that
+# width runs in an ordinary launch and keeps the generic lowering, too.
 _OVER_WIDTHS = [
-    ("a product", "P GG G P G"),
-    ("a product of the operands at the end", "R GG G R G"),
-    ("a product stored at the end", "R GG G R G"),
-    ("a product stored at the end of its output", "R GG G R G"),
-    ("a product stored at the end, into an argument's batches", "R GG G R G"),
+    ("a product", "P GG G G G"),
+    ("a product of the operands at the end", "R GG G G G"),
+    ("a product stored at the end", "R GG G G G"),
+    ("a product stored at the end of its output", "R GG G G G"),
+    ("a product stored at the end, into an argument's batches", "R GG G G G"),
     ("an entry at the begin", "- - - - -"),
     ("an entry at begin + 1", "R RG G R G"),
 ]
@@ -1104,8 +1122,9 @@ def test_a_batch_off_its_tiles_begin_over_every_width_of_the_batch_tile(
     keeps the pipeline over a tile of one batch.  A product that names a
     batch off its tile's begin is refused under its default config over a
     tile of one batch, where ``main`` renders the pipeline with the tile's
-    own batch, and keeps the generic lowering of ``main`` over a wider tile,
-    where no plan is asked.  A load of one entry at the tile's begin ends
+    own batch, and keeps the generic lowering of ``main`` over a wider tile
+    or one that an argument sizes, where no plan is asked.  A load of one
+    entry at the tile's begin ends
     the bind under every width, where ``main`` ends it in an IndexError, and
     one at ``begin + 1`` is refused by the plan over a tile of one batch."""
     assert _outcome_over(form, width) == letters

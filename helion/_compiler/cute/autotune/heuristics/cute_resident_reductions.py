@@ -27,6 +27,7 @@ from ...loop_nesting import tile_loop_paths
 from ...resident_windows import _SECTOR_BYTES
 from ...thread_budget import MAX_REGISTERS_PER_THREAD
 from ...thread_budget import MAX_THREADS_PER_BLOCK
+from ...thread_budget import REGISTERS_PER_SM
 from ..search_surface import host_sum_choices
 from .cute import CuteStridedReductionHeuristic
 from .cute import _device_num_sm
@@ -333,10 +334,8 @@ def _packet_vector(device_ir: DeviceIR, features: int) -> int | None:
     return min(8, 16 // itemsize) if itemsize else None
 
 
-# The register count per SM and the registers
-# a thread of a resident row uses beside its features' values (indices,
-# pointers, the row's scalars), as the rendered kernels show them.
-_REGISTER_FILE = 65536
+# The registers a thread of a resident row uses beside its features' values
+# (indices, pointers, the row's scalars), as the rendered kernels show them.
 _THREAD_REGISTER_OVERHEAD = 20
 
 
@@ -372,7 +371,7 @@ def _spills(features: int, threads: int, values: int) -> bool:
     32768 fp32 features over 256 threads in coarse tiles of 32 rows: 2267 us
     against 365 us reloading them)."""
     return (features // threads) * values + _THREAD_REGISTER_OVERHEAD > min(
-        MAX_REGISTERS_PER_THREAD, _REGISTER_FILE // threads
+        MAX_REGISTERS_PER_THREAD, REGISTERS_PER_SM // threads
     )
 
 

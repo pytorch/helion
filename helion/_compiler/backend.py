@@ -3012,11 +3012,11 @@ class Backend(abc.ABC):
         return None
 
     def reduction_active_block_id(
-        self, state: CodegenState, node: torch.fx.Node, size: object
+        self, state: CodegenState, node: torch.fx.Node, dim: int, size: object
     ) -> int | None:
-        """The active tile block a non-reduction-dim reduction over ``size``
-        reduces across (a block-level reduction strategy); ``None`` keeps the
-        node's own block."""
+        """The active tile block that a reduction over dim ``dim`` of extent
+        ``size`` reduces across (a block-level reduction strategy); ``None``
+        keeps the node's own block."""
         return None
 
     def handler_op_overrides(self) -> HandlerOpOverrides:

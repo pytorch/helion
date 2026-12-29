@@ -324,6 +324,9 @@ class CuteTcgen05StoreValue(_CuteTcgen05OrientationMixin):
     lifecycle_context: Tcgen05LifecycleContext
     output_block_ids: tuple[int, ...]
     output_stores: tuple[Node, ...] | None = None
+    # The stores that take one loop, which loads what all of them need before it
+    # stores anything (``overwritten_inputs.one_store_loop``).
+    one_store_loop: tuple[Node, ...] = ()
     bm: int = 0
     bn: int = 0
     bk: int = 0
@@ -1646,9 +1649,38 @@ class CuteDeviceFunctionState:
     def collective_handled_loads(self) -> frozenset[Node]:
         return frozenset(self.lanes.collective_handled_loads)
 
+    def share_tcgen05_store_loop(
+        self, value: CuteTcgen05StoreValue, bodies: list[ast.AST]
+    ) -> list[ast.AST]:
+        """Hold back the epilogues of ``value.one_store_loop``. The last one gets a
+        loop that stores all outputs. A sum of the accumulator, as in
+        ``hl.atomic_add(total, [tile_m], acc.sum(-1))``, can still come behind it."""
+        from .overwritten_inputs import merge_store_loops
+
+        pending = self.tcgen05.pending_store_loops
+        key = tcgen05_store_site_key(value)
+        last = self.tcgen05.emitted_store_nodes[key].issuperset(value.one_store_loop)
+        shared = pending.setdefault(key, bodies)
+        if shared is bodies:
+            return []
+        if len(shared) != len(bodies):
+            raise exc.BackendUnsupported(
+                "cute",
+                "one epilogue loop for a store with an edge body and one without",
+            )
+        for first, later in zip(shared, bodies, strict=True):
+            merge_store_loops(
+                [cast("ast.stmt", first)], [cast("ast.stmt", later)], last=last
+            )
+        return pending.pop(key) if last else []
+
     def finalize_tcgen05_paired_fanout_stores(self) -> None:
         if self.tcgen05.pending_paired_stores:
             raise exc.BackendUnsupported("cute", "incomplete paired fanout stores")
+        if self.tcgen05.pending_store_loops:
+            raise exc.BackendUnsupported(
+                "cute", "an epilogue loop without its last store"
+            )
 
     def request_root_lane_loop_suppression(self) -> None:
         self.lanes.suppress_root_lane_loops = True

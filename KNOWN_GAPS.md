@@ -3271,35 +3271,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   `test/test_cute_lane_carry_nest.py` and `test/test_cute_doubted_helpers.py` hold the
   refusals.
 
-## cute-shape-op-moves-a-tile-dim-to-another-tile
-
-- Area: CuTe backend, `expand` (`aten_lowering.codegen_expand_cute`),
-  `reshape` and `view` (`cute_reshape.codegen_cute_reshape`) in a root
-  of two tiles of the same literal block size.
-- What is wrong: Tracing accepts a shape op that puts one tile's dim
-  where the other tile's dim stands. The CuTe code keeps the operand's
-  per-thread value, which follows the first tile's coordinate.
-
-  ```python
-  for lane, row in hl.tile([32, x.size(0)], block_size=[32, 32]):
-      t = x[row, lane]
-      out[row, lane] = lane.index[:, None].expand_as(t) + t * 0
-  ```
-
-  Eager stores `lane.index[r]` at `[r, c]`. The CuTe code stores the
-  lane's coordinate `indices_0`, so only the diagonal is right.
-  `torch.broadcast_to`, `reshape`, `view` and a gather from the
-  registers of a warp fail alike, and Triton renders the kernel right.
-  Rendered on CPU on origin/main (c6ac8d2f4) with a [32, 32] Int32
-  input, nothing ran on a GPU.
-- Since: on `main` when this entry was added.
-- Why deferred: These lowerings do not know which tile each result dim
-  stands for. A fix moves the value between threads
-  (`cute_reshape.codegen_cute_rebound_exchange`) or refuses, which
-  changes right kernels that compile today and needs suite comparison
-  with device runs.
-- Pinned by: none.
-
 ## one-tiles-index-tensor-at-two-dims-indexes-by-block
 
 - Area: One tile's index tensor at two dims of a subscript
@@ -7183,38 +7154,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   (the third) and
   `test_a_table_scaled_value_of_rank_two_is_refused_by_its_plan_pin` (the
   fourth).
-
-## cute-gemm-scaled-by-a-tile-scalar-default-refused
-
-- Area: CuTe tcgen05 matcher and store code generation on tcgen05
-  targets, for a plain GEMM scaled by a table entry at a tile scalar or
-  stored into one plane of a rank 3 output.
-- What is wrong: A plain GEMM that stores
-  `(acc * scale[tile_m.begin]).to(out.dtype)` is a tcgen05 candidate, but
-  its default (`[256, 256, 64]`, `persistent_interleaved`) and 12 seeds
-  are refused at the store ("does not yet emit per-block-id indices and
-  masks"), so it fails under `autotune_effort="none"`. This is bound
-  without a device for B200 and GB300 (BF16, 512 x 256 and 256 x 512).
-  `Config(block_sizes=[256, 256, 64], pid_type="flat")` renders the
-  generic lowering, and no config computes a wrong result. A GEMM that
-  stores `out[0, tile_m, tile_n]` or `out[tile_m.end, tile_m, tile_n]`
-  (B200, BF16 256 x 256, output 257 x 256 x 256) has its default and 6
-  seeds refused ("tcgen05 matmul store requires the exact zero-offset
-  output tile axes").
-- Since: on `main` at `a157afaba` when the entry was added.
-- Why deferred: `analyze_cute_mma_node` asks a store analysis only of
-  batched and doubly transposed contractions, and asking it of plain ones
-  needs a census of GEMM kernels that render today without one. A check
-  for the second kernel, tried uncommitted, changes its defaults and
-  drops PDL from working configs, which a device must judge.
-- Pinned by: `test/test_cute_gemm_scaled_by_a_tile_scalar.py`,
-  `test_a_gemm_scaled_by_a_tile_scalar_is_refused_under_its_default_pin`
-  (the candidate, the default and the seeds refused, the config that
-  renders the generic lowering) and, for the second kernel,
-  `test_a_gemm_stored_into_one_plane_is_refused_under_its_default_pin`
-  (no store analysis, the candidate, the default and the first seed
-  refused, the config that renders the generic lowering and its store at
-  the plane that the source names).
 
 ## cute-gather-rereads-loaded-tiles
 
@@ -11931,4 +11870,53 @@ inputs with two seeds, six element layouts and three loop layouts.
   kernels that are right today as well, those with one tile of all rows, on Pallas and
   Metal too. To judge that takes a TPU and a Mac. The change that found the defect is one
   of the reduction loops and does not touch the tracing.
+- Pinned by: none.
+
+## cute-ptxas-lost-quotient
+
+- Area: the CuTe backend on GB300 (sm_103a) with ptxas 13.4.59, which
+  nvidia-cutlass-dsl 4.8.1 and 4.9.0 embed, at -O2 and -O3 (its default),
+  for a thread that runs 32 lanes without a loop and splits a flat index
+  into `i // 385` and `i % 385`.
+- What is wrong: some lanes store to a wrong column. The PTX is right. This
+  kernel, with `static_shapes=True`,
+
+      for m, n in hl.tile([385, 511]):
+          value = x[m, n].to(torch.float32)
+          largest = torch.maximum(value, y[n, m].T)
+          out0[m, n] = largest
+          out1[m, n] = largest > 0
+          out2[m, n] = (-value).to(torch.int32).to(torch.uint8)
+
+  has a column-major float64 x, a row-major float32 y, and row-major outputs
+  of float32, bool and uint8. At `block_sizes=[128, 256]`,
+  `num_threads=[4, 256]`, `loop_orders=[[1, 0]]`, `flatten_loops=[True]`,
+  `cute_vector_widths=[16, 16]`, `cute_lane_unroll=16`,
+  `cute_proven_bounds=True` and `cute_fmnmx_extrema=True`, about 24,800
+  elements of out0, 18,500 of out1 and 24,300 of out2 are wrong, of 196,735
+  each, for normal random inputs times 40, on `main` at 829f652d5 with
+  either DSL. At -O1 and -O0 (`cute_ptxas_opt_level`) all launches were
+  right. In four of the 32 lanes ptxas computes the column again before the
+  store, but without its multiplication, and shifts the remainder instead:
+
+      // PTX, i = 32 * thread + lane
+      mul.hi.u32 %r156, %r155, 1427937179
+      shr.u32    %r39, %r156, 7            // n = i // 385
+      mul.lo.s32 %r157, %r39, 385
+      sub.s32    %r38, %r155, %r157        // m = i % 385
+
+      // -O3
+      IMAD.HI.U32 R14, R15, 0x551c979b, RZ
+      SHF.R.U32.HI R14, RZ, 0x7, R14       // i // 385
+      IMAD R14, R14, -0x181, R15           // m
+      SHF.R.U32.HI R16, RZ, 0x7, R14       // m >> 7, stored as n
+
+  `cute-ptxas-lost-spill` is another event: there a value loaded back from
+  the stack is overwritten.
+- Since: on `main` when the entry was added; seen at ebd2f0080 as well. The
+  default config is right, and a search drops the config when its outputs
+  differ from the default's. A config that somebody names is not checked.
+- Why deferred: the defect is in ptxas. -O1 is right here, but it changes the
+  code and the timing of every CuTe kernel. A form of `//` and `%` that keeps
+  ptxas from computing the quotient again has not been tried.
 - Pinned by: none.
