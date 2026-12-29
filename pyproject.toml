@@ -198,10 +198,24 @@ force-sort-within-sections = true
 # Publish the checked-in Dist-MoE kernels and presets under their public
 # import name. Keep the benchmark, eager references and launch records in the checkout.
 [tool.hatch.build.targets.wheel]
-only-include = ["helion", "pretuned_kernels/dist_moe"]
+only-include = [
+  "helion",
+  "pretuned_kernels/dist_moe",
+  "pretuned_kernels/sm120/bf16_kv_attention.py",
+  "pretuned_kernels/sm120/nvfp4_pool_attention.py",
+]
 
 [tool.hatch.build.targets.wheel.sources]
 "pretuned_kernels/dist_moe" = "helion/dist_moe"
+# Install the two attention modules at their historical paths for ExecuTorch.
+"pretuned_kernels/sm120" = "helion/_testing"
+
+# An unpacked sdist can also be used as an editable checkout.
+[tool.hatch.build.targets.sdist]
+artifacts = [
+  "helion/_testing/bf16_kv_attention.py",
+  "helion/_testing/nvfp4_pool_attention.py",
+]
 
 [tool.hatch.build]
 dev-mode-dirs = ["."]
@@ -212,10 +226,15 @@ include = [
   "helion/**/*.md",
   "helion/_compiler/cute/selection/sorting_networks.LICENSE",
   "pretuned_kernels/dist_moe",
+  "pretuned_kernels/sm120/bf16_kv_attention.py",
+  "pretuned_kernels/sm120/nvfp4_pool_attention.py",
   "LICENSE",
 ]
 exclude = [
   "test/**/*",
+  # Checkout-only forwarders; the wheel installs the sources in their place.
+  "helion/_testing/bf16_kv_attention.py",
+  "helion/_testing/nvfp4_pool_attention.py",
   "pretuned_kernels/dist_moe/dist_moe.py",
   "pretuned_kernels/dist_moe/_dist_moe_*.py",
   "pretuned_kernels/dist_moe/*.launches.*.json",
