@@ -131,6 +131,7 @@ from ..autotuner.kernel_args import _input_tree_leaves
 from ..autotuner.kernel_args import _leaf_paths
 from ..autotuner.render_pool import in_render_worker
 from ..language._decorators import is_api_func_itself
+from ..language._tracing_ops import _host_tensor
 from ..language.constexpr import ConstExpr
 from .config import Config
 from .config import _config_key
@@ -5668,8 +5669,7 @@ class Kernel(Generic[_R]):
         # This may be the last attempt after a mutation in _bind. Check
         # both the key and the trace before the caller can launch it.
         reads.require_stable_layouts(args)
-        bound = BoundKernel(
-            self,
+        bound = self._new_bound_kernel(
             args,
             base_spec_key=signature,
             is_distributed=is_distributed,
@@ -5686,6 +5686,33 @@ class Kernel(Generic[_R]):
         bound = self._bind_isolated(args)
         bound.env.requires_fresh_binding = True
         return bound
+
+    def _new_bound_kernel(
+        self,
+        args: tuple[object, ...],
+        *,
+        base_spec_key: tuple[Hashable, ...],
+        is_distributed: bool,
+        cache_managed: bool = True,
+        rewrite_ast: bool = True,
+    ) -> BoundKernel[_R]:
+        """A bound kernel of ``args``. These choose the type of its indices, but it can
+        create a larger tensor: the product of 65,536 x 64 and 64 x 50,257 has 3.3
+        billion elements. Only its trace shows that, and it is traced again."""
+
+        def bind(index_dtype: torch.dtype | None) -> BoundKernel[_R]:
+            return BoundKernel(
+                self,
+                args,
+                base_spec_key=base_spec_key,
+                is_distributed=is_distributed,
+                cache_managed=cache_managed,
+                rewrite_ast=rewrite_ast,
+                index_dtype=index_dtype,
+            )
+
+        bound = bind(None)
+        return bind(torch.int64) if bound._creates_wide_tensor() else bound
 
     def _bind(self, args: tuple[object, ...]) -> BoundKernel[_R]:
         self._validate_structural_policy()
@@ -5836,11 +5863,8 @@ class Kernel(Generic[_R]):
                     except RecursionError as error:
                         raise self._endless_read(error) from error
                 else:
-                    bound_kernel = BoundKernel(
-                        self,
-                        args,
-                        base_spec_key=signature,
-                        is_distributed=is_distributed,
+                    bound_kernel = self._new_bound_kernel(
+                        args, base_spec_key=signature, is_distributed=is_distributed
                     )
                     if reads.layouts is not None and reads.changed_inputs(args):
                         return self._bind_changing_layouts(args)
@@ -7150,6 +7174,7 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         is_distributed: bool | None = None,
         cache_managed: bool = True,
         rewrite_ast: bool = True,
+        index_dtype: torch.dtype | None = None,
     ) -> None:
         """
         Initialize a BoundKernel object.
@@ -7163,6 +7188,7 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             cache_managed: Whether this bound participates in the kernel's shared
                 specialization and bound caches.
             rewrite_ast: Whether to apply the backend's AST customizations.
+            index_dtype: The type of the indices, if not by the settings and ``args``.
         """
         super().__init__()
         kernel._validate_structural_policy()
@@ -7308,13 +7334,13 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         # symmetric-memory call from ever aliasing a non-distributed compiled
         # kernel of the same shape. See GitHub issue #3024.
         try:
-            index_dtype, wide_empty_grid = _resolve_index_widths(
+            resolved_dtype, wide_empty_grid = _resolve_index_widths(
                 self.kernel.settings, args
             )
             self._env = CompileEnvironment(
                 _canonicalize_argument_device(_find_device(args)),
                 self.kernel.settings,
-                index_dtype=index_dtype,
+                index_dtype=index_dtype or resolved_dtype,
                 wide_empty_grid=wide_empty_grid,
                 is_distributed=is_distributed,
             )
@@ -7677,6 +7703,34 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
     @property
     def env(self) -> CompileEnvironment:  # pyrefly: ignore[bad-override]
         return self._env
+
+    def _creates_wide_tensor(self) -> bool:
+        """Whether the kernel loads or stores a tensor of its own that its Int32 indices
+        cannot reach. A kernel of dynamic shapes serves other sizes than those it is
+        traced with, so that its trace does not tell. Nor does it for a size or stride
+        that is an argument or a block size."""
+        settings = self.kernel.settings
+        if (
+            self.host_function is None
+            or settings.index_dtype is not None
+            or not settings.static_shapes
+            or self.env.index_dtype != torch.int32
+            or not self.env.backend.widens_for_created_tensors
+        ):
+            return False
+        tensors = (
+            node.meta["val"]
+            for info in self.host_function.device_ir.graphs
+            for node in info.graph.nodes
+            if node.target is _host_tensor
+        )
+        return any(
+            _tensor_index_class(
+                tensor, None, use_strides=not tensor._has_symbolic_sizes_strides
+            )
+            for tensor in tensors
+            if all(isinstance(size, int) for size in tensor.size())
+        )
 
     @property
     def settings(self) -> Settings:

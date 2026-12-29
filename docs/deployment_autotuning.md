@@ -1031,7 +1031,8 @@ determines when to re-benchmark. Options include:
   It regenerates code with 64-bit indexing when a tensor's element count,
   a dimension or the offset from the first to the last element of a strided
   view exceeds ``2**31 - 1``. Pallas checks sizes
-  alone because its launcher makes inputs contiguous. Use this
+  alone because its launcher makes inputs contiguous. It does not see a
+  tensor that the kernel creates. Use this
   mode when you need one compiled kernel to handle many input sizes, and pin
   ``@helion.kernel(..., index_dtype=torch.int64)`` if large tensors are the norm
   so you avoid an extra specialization boundary.

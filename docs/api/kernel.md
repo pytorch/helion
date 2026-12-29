@@ -262,7 +262,7 @@ Helion shape-specializes kernels by default (`static_shapes=True`) for the best 
 With dynamic shapes (`static_shapes=False`), Helion also specializes on whether a dimension is 0 or 1 and whether a tensor needs 64-bit indexing.
 Automatic indexing uses 64 bits if an input has more than ``2**31 - 1`` elements, a dimension larger than that, or a strided view whose last element is more than ``2**31 - 1`` elements from its first.
 Pallas uses the size of the contiguous copy that its launcher passes.
-This check walks the argument pytree and the fields of unregistered dataclasses. Use explicit 64-bit indexing for large tensors in closure cells.
+This check walks the argument pytree and the fields of unregistered dataclasses. Under CuTe with static shapes it also takes the tensors that the kernel creates, if the bind fixes their sizes (an `int` argument or a block size does not), with their strides if it fixes those. Use explicit 64-bit indexing for large tensors in closure cells, and for those that a kernel creates with such a size, with dynamic shapes or under Triton.
 This 64-bit indexing specialization can be avoided by setting `index_dtype=torch.int64`.
 ```
 

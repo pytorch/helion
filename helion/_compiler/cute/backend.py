@@ -1872,6 +1872,7 @@ class CuteBackend(Backend):
     """
 
     _pre_inductor_squeeze = True
+    widens_for_created_tensors = True
 
     @classmethod
     def default_defends_final_selection(cls) -> bool:

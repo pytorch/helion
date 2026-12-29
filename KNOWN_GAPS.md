@@ -8663,11 +8663,16 @@ inputs with two seeds, six element layouts and three loop layouts.
   table = torch.empty_strided((5,), (2**29,), device="meta")
   ```
 
-  It also misses a tensor the kernel allocates. Bound on two int8 vectors
-  of 2**16 elements, this kernel takes int32 indices for an output of
-  2**32 elements (read from the bind and code, not run).
+  With dynamic shapes it also misses a tensor the kernel allocates. Bound
+  on two int8 vectors of 2**16 elements, this kernel takes int32 indices
+  for an output of 2**32 elements (read from the bind and code, not run).
+  With static shapes CuTe takes int64, except where the bind does not fix
+  a size of the tensor (an int argument, a block size, a dynamic dimension)
+  or where a stride that it does not fix puts fewer than 2**31 elements
+  further apart, and Triton refuses an access that int32 cannot reach.
 
   ```python
+  @helion.kernel(static_shapes=False)
   def outer_add(x, y):
       out = torch.empty([x.size(0), y.size(0)], dtype=x.dtype, device=x.device)
       for tile_i, tile_j in hl.tile(out.size()):
@@ -8682,14 +8687,19 @@ inputs with two seeds, six element layouts and three loop layouts.
 - Since: on `main` when the entry was added.
 - Why deferred: explicit int32 may be deliberate, and wide products or
   launch checks need device measurements. Closure cells need a common walk
-  that may run caller code. The allocated tensor needs
-  `_resolve_index_widths` to follow the host trace in
-  `BoundKernel.__init__`. Unsigned extension touches at least eight CuTe
-  emit sites.
+  that may run caller code. A kernel of dynamic shapes, or with a size or
+  stride that is an argument or a block size, serves others than those of
+  its trace, so an allocated tensor needs a check in the host function.
+  Unsigned extension touches at least eight CuTe emit sites.
 - Pinned by: Triton's refusal with explicit int32 under static shapes in
   `test/test_tensor_descriptor_codegen.py::test_descriptor_fallback_widens_before_multiplying_a_large_stride`
-  (a meta tensor of 512 elements with a row stride of 2**29); no test holds
-  the overflow, the kernel's own tensor or the unsigned offset.
+  (a meta tensor of 512 elements with a row stride of 2**29), and the index
+  types that CuTe takes for an output of 3.3 billion elements in
+  `test/test_cute_tcgen05_schedule_facts.py::test_the_indices_reach_an_output_that_the_kernel_creates`
+  (int32 where it is explicit or the shapes are dynamic) and
+  `::test_a_size_that_is_an_argument_does_not_choose_the_indices`. These read
+  the bind and the generated source. No test runs the overflow or holds the
+  unsigned offset.
 
 ## grouped-worklist-refused-by-its-layout-type
 

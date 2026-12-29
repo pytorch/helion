@@ -16829,6 +16829,8 @@ def _build_operand_l2_prefetch_mn_major(
     segments = _mn_major_operand_segments(plan)
     assert segments is not None
     pair = 2 if plan.tcgen05_is_two_cta else 1
+    # (the type of a tile's offset, which both branches of a clamp have to give)
+    integer = CompileEnvironment.current().index_type()
     line_elems = 128 // plan.input_dtype.itemsize
     rank = names("tcgen05_l2_pf_rank")
     lane = names("tcgen05_l2_pf_lane")
@@ -16860,7 +16862,7 @@ def _build_operand_l2_prefetch_mn_major(
             src += [
                 f"{point} = {base} + cutlass.Int32({element})",
                 f"if {point} > cutlass.Int32({extent - 1}):",
-                f"    {point} = cutlass.Int32({extent - 1})",
+                f"    {point} = {integer}({extent - 1})",
             ]
             points.append(point)
         src += [
@@ -17134,6 +17136,8 @@ def _build_flat_operand_l2_prefetch(
     lane_expr, lane = lane, names("tcgen05_l2_pf_lane")
     src = [f"{lane} = {lane_expr}"]
     k = plan.k_total_size
+    # (the type of a tile's offset, which both branches of a clamp have to give)
+    integer = CompileEnvironment.current().index_type()
     for operand in footprint:
         i = names("tcgen05_l2_pf_i")
         if operand.k_major:
@@ -17161,7 +17165,7 @@ def _build_flat_operand_l2_prefetch(
             if element:
                 src += [
                     f"if {point} > cutlass.Int32({operand.extent - 1}):",
-                    f"    {point} = cutlass.Int32({operand.extent - 1})",
+                    f"    {point} = {integer}({operand.extent - 1})",
                 ]
             points.append(point)
         kk = names("tcgen05_l2_pf_k")
