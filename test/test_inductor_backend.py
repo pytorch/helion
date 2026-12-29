@@ -107,10 +107,12 @@ from helion.inductor import kernel_sequence
 from helion.inductor import tuner
 from helion.inductor.choices import _UNFUSED_REINDEX
 from helion.inductor.choices import HelionChoices
+from helion.inductor.codegen import kernel as kernel_codegen
 from helion.inductor.codegen import scheduling as scheduling_module
 from helion.inductor.codegen.kernel import exact_cast
 from helion.inductor.codegen.kernel import partials_sum_source
 from helion.inductor.codegen.kernel import stock_persistent_variant
+from helion.inductor.codegen.scheduling import sum_partials
 from helion.inductor.lowering import bucketize as bucketize_lowering
 from helion.inductor.lowering import softmax_division
 from helion.inductor.lowering.mm import register_mm
@@ -572,7 +574,9 @@ class InductorBackendTestCase(TestCase):
         2**-30 (so each group sums to 2**-27 and each 2-group tile sums to
         2**-26, below half of 1.0's ulp 2**-23, which a float32 accumulator
         leaves at 1.0, ~32 ulp off) and 4096 values of 0.1 in one tile of 512
-        groups (4096 splits) both sum to the float64 sum within an ulp."""
+        groups (4096 splits) both sum to the float64 sum within an ulp. So do
+        16389 splits of 32 columns by the graph that takes many splits of few
+        columns (sum_partials()), whose reduction Inductor splits."""
         with helion_config.patch(backend=backend, autotune_effort="none"):
             source = partials_sum_source(97, 512)
             small_source = partials_sum_source(12, 256)
@@ -597,6 +601,50 @@ class InductorBackendTestCase(TestCase):
                 rtol=0,
                 atol=float(torch.finfo(torch.float32).eps * expected.abs().max()),
             )
+        table = torch.rand(2**14 + 5, 32, device=DEVICE)
+        exact = table.double().sum(0)
+        ulp = float(torch.finfo(torch.float32).eps * exact.abs().max())
+        sources = self.compile(
+            sum_partials,
+            table,
+            expected=exact.float(),
+            atol=ulp,
+            rtol=0,
+            backend=backend,
+        )
+        self.assertGreater(len(sources), 1)
+
+    def check_split_partials(self, backend):
+        """A mix-order kernel of so many splits of few columns that a graph of its
+        own sums them (define_partials_graph()), called on two slices of the
+        workspace, beside float64 sums. Every kernel runs at its default config."""
+
+        def fn(x, w):
+            y = x * w
+            return y.sum(1), y.sum(0), (y * x).sum(0)
+
+        self.enterContext(config.patch({"triton.mix_order_reduction": True}))
+        self.enterContext(helion_config.patch(autotune_effort="quick"))
+        header = kernel_codegen._kernel_header
+
+        def unsearched(*args, **kwargs):
+            return header(*args, **{**kwargs, "searches": False})
+
+        self.enterContext(patch.object(kernel_codegen, "_kernel_header", unsearched))
+        x = torch.rand(2**21 + 128, 16, device=DEVICE)
+        w = torch.rand(16, device=DEVICE)
+        exact = fn(x.double(), w.double())
+        self.compile(
+            fn,
+            x,
+            w,
+            expected=tuple(total.float() for total in exact),
+            atol=0,
+            rtol=2e-6,
+            backend=backend,
+        )
+        calls = re.findall(r" = partials_sum_16385_16_cuda\d+\(", self.code)
+        self.assertEqual(len(calls), 2)
 
     def check_implicit_values(self, backend):
         """A value that no cast of the program rounds keeps its fp32 value for
@@ -4379,6 +4427,13 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
     def test_partials_sum(self):
         self.check_partials_sum("cute")
 
+    @unittest.skipUnless(
+        MIX_ORDER_FINISHES,
+        "this PyTorch's mix-order codegen asks no kernel for its finishes",
+    )
+    def test_split_partials(self):
+        self.check_split_partials("cute")
+
     def test_rounded_product(self):
         self.check_rounded_product("cute")
 
@@ -6486,6 +6541,13 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
     @skipIfRefEager("compile_config not supported in ref eager mode")
     def test_partials_sum(self):
         self.check_partials_sum("triton")
+
+    @unittest.skipUnless(
+        MIX_ORDER_FINISHES,
+        "this PyTorch's mix-order codegen asks no kernel for its finishes",
+    )
+    def test_split_partials(self):
+        self.check_split_partials("triton")
 
     def test_rounded_product(self):
         self.check_rounded_product("triton")

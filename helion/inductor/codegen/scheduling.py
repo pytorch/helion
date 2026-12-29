@@ -23,11 +23,13 @@ from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
 from torch._inductor.codegen.triton import TritonScheduling
 from torch._inductor.custom_graph_pass import CustomSchedulerPass
 from torch._inductor.custom_graph_pass import get_hash_for_files
+from torch._inductor.decomposition import select_decomp_table
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.dependencies import WeakDep
 from torch._inductor.ir import ComputedBuffer
 from torch._inductor.ir import ConcatKernel
 from torch._inductor.ir import Reduction
+from torch._inductor.ir import Subgraph
 from torch._inductor.loop_body import MemoryUsageType
 from torch._inductor.ops_handler import OpsHandler
 from torch._inductor.scheduler import BaseSchedulerNode
@@ -38,6 +40,7 @@ from torch._inductor.scheduler import MixOrderReduction
 from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.utils import get_fused_kernel_name
 from torch._inductor.virtualized import V
+from torch.fx.experimental.proxy_tensor import make_fx
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import Where
 
@@ -62,6 +65,7 @@ from ..support import numerics_modes
 from ..support import python_wrapper
 from .kernel import ARG_REDUCTIONS
 from .kernel import REDUCTIONS
+from .kernel import SPLIT_ONCE
 from .kernel import HelionKernel
 from .kernel import MatmulReduction
 from .kernel import masked_parts
@@ -458,6 +462,61 @@ def define_partials_sum(splits: int, rnumel: int) -> str:
         standalone=True,
     )
     return name
+
+
+def sum_partials(partials: torch.Tensor) -> torch.Tensor:
+    """A mix-order reduction's float32 [splits, r] partials summed over the splits,
+    with the adds of partials_sum_source()'s kernel: every 8 splits in a float32
+    tree, the trees and the splits left over in float64."""
+    splits, r = partials.shape
+    trees = splits // 8
+    terms = partials[: trees * 8].view(trees, 8, r).unbind(1)
+    while len(terms) > 1:
+        terms = [a + b for a, b in zip(terms[::2], terms[1::2], strict=True)]
+    total = terms[0].double().sum(0)
+    for split in partials[trees * 8 :].unbind():
+        total = total + split.double()
+    return total.float()
+
+
+def define_partials_graph(splits: int, r: int) -> str:
+    """The name of the wrapper's function that sums a mix-order reduction's
+    [splits, r] partials over the splits, where one launch would leave SMs idle
+    (splits_partials_sum()).
+
+    It is the graph of sum_partials(), lowered and scheduled like any other, as
+    Inductor compiles a matmul whose K it splits (torch._inductor.kernel.
+    decompose_k): Inductor splits its reduction. 100,003 splits of 32 columns:
+        for tile_y, tile_x in hl.tile([100, 32]):
+            acc = hl.zeros([tile_y, tile_x], dtype=torch.float64)
+            for tile_r in hl.tile(125):
+                ...
+    and then a kernel that sums the 100 rows."""
+    # Its buffers are on the device it was compiled for, so each device has its own.
+    device = V.graph.get_current_device_or_throw()
+    name = f"partials_sum_{splits}_{r}_{device.type}{device.index}"
+    written = V.graph.qualify_name(name)
+    if written in V.graph.wrapper_code.already_codegened_subgraphs:
+        return written
+    with V.fake_mode:
+        example = torch.empty(splits, r, dtype=torch.float32, device=device)
+        module = make_fx(sum_partials, select_decomp_table())(example)
+    # Two kernels. Inductor would split the 2,600 trees of 20,800 splits twice:
+    #     for tile_y, tile_x in hl.tile([40, 32]):  # 65 trees each
+    #     for tile_y, tile_x in hl.tile([20, 32]):  # 2 of those sums each
+    #     for tile_x in hl.tile(32):  # 20 rows
+    # Here the last kernel adds up the 40 rows. With the launch between them, 19,870
+    # splits of 109 columns took Triton 16.4 us on a GB300, no less than one kernel
+    # for all of it, and without it 12.3 us.
+    for node in module.graph.nodes:
+        node.meta[SPLIT_ONCE] = True
+    graph = V.graph.make_subgraph(module, [example], name)
+    with V.set_graph_handler(graph):
+        graph.run(example)
+    V.graph.wrapper_code.codegen_subgraph_common(
+        Subgraph(name=name, graph_module=module, graph=graph)
+    )
+    return graph.name
 
 
 class HelionScheduling(SIMDScheduling):
@@ -886,6 +945,10 @@ class HelionScheduling(SIMDScheduling):
             buf3 = helion_partials_sum_1(
                 workspace_0[0 : 4608000].view(9000, 512)
             ).view([512])
+        or, of many splits of few columns (``splits_partials_sum()``),
+            buf3 = partials_sum_100003_32_cuda0(
+                [workspace_0[0 : 3200096].view(100003, 32)]
+            )[0].view([32])
         or, at ``autotune_effort="none"`` or with dynamic extents,
             buf3 = workspace_0[0 : 4608000].view(9000, 512).sum(dim=0).view([512])"""
         check_supported(node.get_nodes())

@@ -43,6 +43,7 @@ from torch._inductor.virtualized import ops as inductor_ops
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.experimental.symbolic_shapes import DimDynamic
 import torch.nn.functional as F
+from torch.testing._internal.common_utils import set_default_dtype
 from torch.utils import _pytree as pytree
 
 from helion._compat import requires_torch_version
@@ -60,7 +61,9 @@ from helion._testing import skipUnlessCuteAvailable
 from helion._testing import skipUnlessPackageMetadata
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.inductor_cpu import FAKE_MODE
+from helion._testing.inductor_cpu import SOURCE_RE
 from helion._testing.inductor_cpu import cuda_tensor
+from helion._testing.inductor_cpu import fake_cuda
 from helion._testing.inductor_cpu import helion_output_code
 from helion._testing.inductor_cpu import helion_sources
 from helion._testing.inductor_cpu import restored_triton_libdevice
@@ -86,6 +89,7 @@ from helion.inductor.choices import rdim_operand_bytes
 from helion.inductor.choices import reads_masked_parts
 from helion.inductor.choices import sum_reduced_dims
 from helion.inductor.choices import sums_16bit_reads
+from helion.inductor.codegen import scheduling
 from helion.inductor.codegen.kernel import partials_sum_source
 from helion.inductor.codegen.scheduling import LIST_BYTES_A_LAUNCH
 from helion.inductor.codegen.scheduling import GroupForeach
@@ -93,6 +97,7 @@ from helion.inductor.codegen.scheduling import HelionScheduling
 from helion.inductor.codegen.scheduling import Unsupported
 from helion.inductor.codegen.scheduling import backend_ops
 from helion.inductor.codegen.scheduling import register_foreach
+from helion.inductor.codegen.scheduling import sum_partials
 from helion.inductor.fx_passes import post_grad
 from helion.inductor.fx_passes.cat_reductions import pointwise
 from helion.inductor.fx_passes.cat_reductions import split_cat_reductions
@@ -121,6 +126,7 @@ from helion.inductor.lowering.transposed_pads import lowering_of_pads
 from helion.inductor.support import MIX_ORDER_FINISHES
 from helion.inductor.support import MIX_ORDER_LAYOUTS
 from helion.inductor.support import split_k_reduction
+from helion.inductor.support import splits_partials_sum
 from helion.runtime.cute.structural_config import select_structural_policy
 from helion.runtime.ref_mode import RefMode
 from helion.runtime.settings import Settings
@@ -4990,6 +4996,115 @@ class TestMixOrderPartialsSum(TestCase):
         self.assertIn("for tile_r in hl.tile(128):", searched)
         self.assertIn("for tile_x in hl.tile(512):", searched)
         self.assertIn("dtype=torch.float64", searched)
+
+    @unittest.skipUnless(
+        MIX_ORDER_FINISHES,
+        "this PyTorch's mix-order codegen asks no kernel for its finishes",
+    )
+    def test_many_partials_of_few_columns_are_split(self):
+        # 32 columns keep at most 32 blocks busy, each of which would read all 16384
+        # splits. Inductor splits the reduction of a graph of its own.
+        code = helion_output_code(
+            self.rms_norm_backward, *self.args(2**21, 32), autotune_effort="quick"
+        )
+        self.assertRegex(
+            code,
+            r"= partials_sum_16384_32_cuda0\(\[workspace_0\[[^\]]*\]\.view\(16384, 32\)\]\)\[0\]",
+        )
+        self.assertNotIn("helion_partials_sum", code)
+        _, first, second = SOURCE_RE.findall(code)
+        self.assertRegex(first, r"for tile_y, tile_x in hl\.tile\(\[\d+, 32\]\):")
+        self.assertIn("dtype=torch.float64", first)
+        self.assertIn("for tile_x in hl.tile(32):", second)
+        # The workspace is float32 whatever the default dtype is.
+        with set_default_dtype(torch.float64):
+            code = helion_output_code(
+                self.rms_norm_backward, *self.args(2**21, 32), autotune_effort="quick"
+            )
+        self.assertEqual(SOURCE_RE.findall(code)[1:], [first, second])
+
+    @unittest.skipUnless(MIX_ORDER_FINISHES, "such a pair is not mixed")
+    def test_partials_are_split_once(self):
+        # 20800 splits are 2600 trees: 20 chunks of 130, each of which Inductor would
+        # split into 2 once more, for a third launch.
+        code = helion_output_code(
+            self.rms_norm_backward, *self.args(20800 * 128, 32), autotune_effort="quick"
+        )
+        self.assertIn(" = partials_sum_20800_32_cuda0(", code)
+        kernels = SOURCE_RE.findall(code)
+        self.assertEqual(len(kernels), 3)
+        self.assertIn("for tile_y, tile_x in hl.tile([40, 32]):", kernels[1])
+        self.assertIn("for tile_x in hl.tile(32):", kernels[2])
+
+    @unittest.skipUnless(MIX_ORDER_FINISHES, "such a pair is not mixed")
+    def test_sums_of_partials_share_a_graph(self):
+        # Two sums of one kernel, and one of another kernel.
+        def fn(x, w, z):
+            y = x.float() * w
+            return y.sum(1), y.sum(0), (y * x).sum(0), z.sum(1), z.sum(0)
+
+        with patch.object(
+            scheduling, "sum_partials", wraps=scheduling.sum_partials
+        ) as traced:
+            code = helion_output_code(
+                fn,
+                cuda_tensor(2**21, 32, dtype=torch.bfloat16),
+                cuda_tensor(32),
+                cuda_tensor(2**21, 32),
+                autotune_effort="quick",
+                **{"triton.mix_order_reduction": True},
+            )
+        mixed = [k for k in SOURCE_RE.findall(code) if "ws: torch.Tensor" in k]
+        self.assertEqual(len(mixed), 2)
+        self.assertEqual(code.count("def partials_sum_16384_32_cuda0(args):"), 1)
+        self.assertEqual(code.count(" = partials_sum_16384_32_cuda0("), 3)
+        self.assertEqual(traced.call_count, 1)
+
+    @unittest.skipUnless(
+        MIX_ORDER_FINISHES,
+        "this PyTorch's mix-order codegen asks no kernel for its finishes",
+    )
+    # A fake tensor on cuda:1 makes a real one there where the host has a GPU.
+    @unittest.skipIf(torch.cuda.device_count() == 1, "the only GPU is cuda:0")
+    def test_partials_are_summed_on_their_device(self):
+        # A graph's function allocates on the device it was compiled for.
+        def fn(x, y):
+            return x.sum(1), x.sum(0), y.sum(1), y.sum(0)
+
+        args = [cuda_tensor(2**21, 32, device=f"cuda:{i}") for i in (0, 1)]
+        code = helion_output_code(fn, *args, autotune_effort="quick")
+        for i in (0, 1):
+            name = f"partials_sum_16384_32_cuda{i}"
+            _, body = code.split(f"def {name}(args):", 1)
+            # (PyTorch's name for it changed: a guard, then a pair of calls.)
+            self.assertRegex(
+                body.split("return", 1)[0],
+                rf"(_DeviceGuard|_exchange_device)\({i}\)",
+            )
+            self.assertEqual(code.count(f" = {name}("), 1)
+
+    def test_splits_partials_sum(self):
+        # The 152 SMs of the fake device are busy with two columns each.
+        device = torch.device("cuda")
+        with fake_cuda():
+            self.assertFalse(splits_partials_sum(2**14 - 1, 32, device))
+            self.assertTrue(splits_partials_sum(2**14, 32, device))
+            self.assertTrue(splits_partials_sum(2**14, 303, device))
+            self.assertFalse(splits_partials_sum(2**14, 304, device))
+            with config.patch(split_reductions=False):
+                self.assertFalse(splits_partials_sum(2**14, 32, device))
+
+    def test_sum_partials(self):
+        # The splits left over from trees of 8, and values that a chain of float32
+        # adds would lose: 2**-30 beside 1.0.
+        table = torch.randn(4500, 64, generator=torch.Generator().manual_seed(0))
+        exact = table.double().sum(0)
+        total = sum_partials(table)
+        self.assertEqual(total.dtype, torch.float32)
+        torch.testing.assert_close(total.double(), exact, rtol=0, atol=1e-5)
+        table = torch.full((4096, 2), 2.0**-30)
+        table[0] = 1.0
+        self.assertTrue(torch.equal(sum_partials(table), table.double().sum(0).float()))
 
     # A sum over x beside one over the rest of t. The kernel runs over the rest
     # as t is stored, and so do its partials.
