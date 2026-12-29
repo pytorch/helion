@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 from itertools import combinations
+import math
 import re
 from types import SimpleNamespace
 from typing import cast
@@ -496,6 +497,111 @@ def test_a_load_that_may_read_the_update_is_not_hoisted_above_it(
             ),
             None,
         ),
+        # The masked tail of an extent of 1000.
+        (
+            (
+                "range(cutlass.Int32(t), cutlass.Int32(cutlass.Int32(t + 128) if "
+                "cutlass.Int32(t + 128) < cutlass.Int32(1000) else "
+                "cutlass.Int32(1000)))"
+            ),
+            127,
+        ),
+        # A constant that is no Int32: the cast makes 1294967296 of it.
+        (
+            (
+                "range(cutlass.Int32(t), cutlass.Int32(cutlass.Int32(t + 128) if "
+                "cutlass.Int32(t + 128) < -3000000000 else -3000000000))"
+            ),
+            None,
+        ),
+        # A constant beside it that the DSL computes in 8 bits: 255 for the -1.
+        (
+            (
+                "range(cutlass.Int32(t), cutlass.Int32(cutlass.Int32(t + 2 + "
+                "-cutlass.Uint8(1)) if cutlass.Int32(t + 2 + -cutlass.Uint8(1)) < "
+                "cutlass.Int32(3) else cutlass.Int32(3)))"
+            ),
+            None,
+        ),
+        # An unsigned comparison: at n = -3 the end is 5, not -3.
+        (
+            (
+                "range(cutlass.Int32(n - 4), cutlass.Int32(cutlass.Int32(n) if "
+                "cutlass.Int32(n) < cutlass.Uint32(5) else cutlass.Uint32(5)))"
+            ),
+            None,
+        ),
+        # An unsigned cast makes 2**32 - 5 of the end.
+        (
+            (
+                "range(cutlass.Uint32(t), cutlass.Uint32(cutlass.Int32(t + 128) if "
+                "cutlass.Int32(t + 128) < cutlass.Int32(-5) else cutlass.Int32(-5)))"
+            ),
+            None,
+        ),
+        # An arm without a cast: at t = 2**32 the loop runs from 0 to 1000.
+        (
+            (
+                "range(cutlass.Int32(t), cutlass.Int32(t + 4 if t + 4 < "
+                "cutlass.Int32(1000) else 1000))"
+            ),
+            None,
+        ),
+        # Two conditions that differ in the type of a sum: at n = 0 the first is true,
+        # and the second is not, since its sum wraps.
+        (
+            (
+                "range(cutlass.Int32(cutlass.Int32(0) if n < 2147483647 + 1 else "
+                "cutlass.Int32(3)), cutlass.Int32({b} if {b} < cutlass.Int32(3) else "
+                "cutlass.Int32(3)))"
+            ).format(
+                b="cutlass.Int32(cutlass.Int32(0) if n < cutlass.Int32(2147483647) + 1 "
+                "else cutlass.Int32(3))"
+            ),
+            None,
+        ),
+        # Steps that the DSL wraps to a negative number.
+        *(
+            (
+                (
+                    "range(cutlass.Int32(t), cutlass.Int32(cutlass.Int32(t + 1) if "
+                    "cutlass.Int32(t + 1) < cutlass.Int32(0) else cutlass.Int32(0)), "
+                    f"{step})"
+                ),
+                None,
+            )
+            for step in (
+                "cutlass.Int32(cutlass.Int8(127) + cutlass.Int8(1))",
+                "cutlass.Int32(2147483647) + 1",
+                # (-2 at t = 4: the sum in the second condition wraps)
+                (
+                    "cutlass.Int32((cutlass.Int32(0) if t < 2147483647 + 1 else "
+                    "cutlass.Int32(3)) - (cutlass.Int32(0) if t < "
+                    "cutlass.Int32(2147483647) + 1 else cutlass.Int32(3)) + 1)"
+                ),
+            )
+        ),
+        # A sum in the type of a name: with t = cutlass.Uint8(128) the loop runs from
+        # 0 to 3, though its end is one past t + t.
+        (
+            (
+                "range(cutlass.Int32(t + t), cutlass.Int32({a} if {a} < "
+                "cutlass.Int32(3) else cutlass.Int32(3)))"
+            ).format(a="cutlass.Int32(cutlass.Int32(t) + t + 1)"),
+            None,
+        ),
+        # Floats: the first sum rounds to 2 ahead of its cast, and the loop runs from 0.
+        *(
+            (
+                (
+                    f"range(cutlass.Int32({offset}), cutlass.Int32(cutlass.Int32("
+                    f"{offset} + 1) if cutlass.Int32({offset} + 1) < cutlass.Int32(3) "
+                    "else cutlass.Int32(3)))"
+                ),
+                None,
+            )
+            for offset in ("0.9999999999999999", "t / 3", "cutlass.Float32(t)")
+        ),
         # Only one bound narrowed: at n = 2**32 the loop runs at 0 and 2**32.
         ("range(cutlass.Int32(n), n + 1, n)", None),
         # A wrapped descending difference with an ascending step.
@@ -522,6 +628,20 @@ def test_a_load_that_may_read_the_update_is_not_hoisted_above_it(
         "both_wrapped",
         "masked_tail",
         "masked_tail_wrapping_arm",
+        "masked_tail_constant",
+        "masked_tail_constant_past_int32",
+        "masked_tail_constant_beside_uint8",
+        "masked_tail_constant_uint32",
+        "masked_tail_constant_in_uint32",
+        "masked_tail_constant_uncast_arm",
+        "masked_tail_constant_two_conditions",
+        "masked_tail_constant_int8_step",
+        "masked_tail_constant_int32_step",
+        "masked_tail_constant_two_conditions_step",
+        "masked_tail_constant_uint8_name",
+        "masked_tail_constant_float",
+        "masked_tail_constant_quotient",
+        "masked_tail_constant_float_cast",
         "begin_only",
         "wrong_way",
         "floordiv",
@@ -1305,11 +1425,15 @@ def test_an_in_place_softmax_matches_eager() -> None:
     torch.testing.assert_close(out, expected, rtol=1e-4, atol=1e-4)
 
 
-def test_an_in_place_update_beside_a_column_sum_keeps_its_own_rows_load() -> None:
+# The row loop of a last tile of 255 rows ends at ``min(offset + block, 255)``.
+@pytest.mark.parametrize("rows", [256, 255])
+def test_an_in_place_update_beside_a_column_sum_keeps_its_own_rows_load(
+    rows: int,
+) -> None:
     """The first nest keeps loading the rows it sums ahead of the update:
     each iteration of the row loop loads only the rows it updates, so the
     partial store still goes."""
-    code = _default_code(_center_rows_and_sum_columns, (torch.randn(256, 1024),))
+    code = _default_code(_center_rows_and_sum_columns, (torch.randn(rows, 1024),))
     first, final = _top_loops(code)
     assert _accesses(first, "x") == (1, 0), code
     assert _accesses(final, "x") == (2, 1), code
@@ -1317,8 +1441,9 @@ def test_an_in_place_update_beside_a_column_sum_keeps_its_own_rows_load() -> Non
 
 @pytest.mark.cuda
 @skipIfNotCUDA()
-def test_an_in_place_update_beside_a_column_sum_matches_eager() -> None:
-    x = torch.randn(256, 1024, device=DEVICE)
+@pytest.mark.parametrize("rows", [256, 255])
+def test_an_in_place_update_beside_a_column_sum_matches_eager(rows: int) -> None:
+    x = torch.randn(rows, 1024, device=DEVICE)
     expected = x - x.mean(-1, keepdim=True)
     kernel = helion.kernel(
         _center_rows_and_sum_columns, backend="cute", autotune_effort="none"
@@ -1327,8 +1452,9 @@ def test_an_in_place_update_beside_a_column_sum_matches_eager() -> None:
     first, _final = _top_loops(code)
     assert _accesses(first, "x") == (1, 0), code
     torch.testing.assert_close(out, expected, rtol=1e-4, atol=1e-4)
+    tiles = x.split(math.ceil(rows / sums.size(0)))
     torch.testing.assert_close(
-        sums, x.reshape(sums.size(0), -1, x.size(1)).sum(1), rtol=1e-4, atol=1e-4
+        sums, torch.stack([tile.sum(0) for tile in tiles]), rtol=1e-4, atol=1e-4
     )
 
 

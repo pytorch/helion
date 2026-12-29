@@ -10363,6 +10363,36 @@ inputs with two seeds, six element layouts and three loop layouts.
   unknown value in both indices counts as two.
 - Pinned by: none.
 
+## cute-loop-length-reads-typed-constants-as-integers
+
+- Area: `_serial_span()` in `helion/_compiler/cute/interchanged_store_dce.py`,
+  the proof of how many rows a loop inside a lane loop has at most. The CuTe
+  backend uses it where the rows' loop runs outside the lanes.
+- What is wrong: a constant with a cast to a type that holds it counts as a
+  Python integer, and sums and comparisons with it as ones of integers. The
+  DSL computes them in the type of the constants, and wraps. So the proof
+  takes this loop of 257 rows for one row:
+
+  ```
+  for s in hl.tile(1):
+      zero = torch.full((), 0, dtype=torch.uint8, device=x.device)
+      one = torch.full((), 1, dtype=torch.uint8, device=x.device)
+      for r in hl.tile(s.begin, s.begin + 2 + (zero - one).to(torch.int32)):
+          ...
+  ```
+
+  With a sum over 768 columns and one over the rows in the loop, at 96 threads
+  of 8 lanes, the kernel is right (GB300, `main` at 59b792de0), for each row
+  has elements of its own in the tensor that it stores. A wrong value takes
+  rows that share elements; the one kernel tried with such rows is refused
+  for another reason.
+- Since: on `main` when the entry was added.
+- Why deferred: a cast says nothing about the type of a sum, so the proof has
+  to follow the DSL's types through arithmetic, comparisons and names. Three
+  attempts that did so for constants alone left forms that the proof read
+  wrongly, and others that `main` compiles were refused.
+- Pinned by: none.
+
 ## cute-enclosing-lane-loop-repeats-accesses
 
 - Area: CuTe, a tile or slice lane loop around a reduction lowered in an
