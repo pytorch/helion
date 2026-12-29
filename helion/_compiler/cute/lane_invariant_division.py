@@ -73,6 +73,13 @@ it unless the loop assigns its name or a name its base reads.  With
 ``named_masks`` a predicate may read a mask by its name (``inside = i < 5120``
 for one part of a ``torch.cat``, ``middle = behind & ahead`` for the second of
 three): it takes the mask of the bases, and the name keeps the mask of each lane.
+
+For the affine vectorizer under ``cute_merged_flat_packets``, that copy also
+joins the coordinates a flat tile decodes from a lane offset whose divisor
+is no multiple of V (``flat_coordinates``): ``offset // 3025 % 128`` and
+``offset % 3025``, each two values in a packet that crosses a row, address
+a tensor that is contiguous across its rows by ``offset % 387200``, the
+base's remainder plus the lane.
 """
 
 from __future__ import annotations
@@ -94,6 +101,8 @@ from ._ast_pass_utils import names_read
 from ._ast_pass_utils import names_stored_or_deleted
 from ._ast_pass_utils import reparse_expr
 from ._ast_pass_utils import with_merged_names
+from .flat_coordinates import FlatCoordinates
+from .flat_coordinates import FlatOffset
 from .scalar_integer import _INTEGER_CASTS
 from .scalar_integer import _integer_expression
 from .simplify_proven_bounds import _python_mod_operands
@@ -567,8 +576,14 @@ class _Rewriter:
         load_predicate: Callable[[ast.IfExp], bool] | None = None,
         named_masks: bool = False,
         chunks: bool = False,
+        strides: Mapping[tuple[str, int], int] | None = None,
     ) -> None:
         self.facts = facts
+        # ``cute_merged_flat_packets`` (``uniform_load_predicates`` for the
+        # affine vectorizer): the tensors' static strides, by tensor and
+        # dim.  Set, a vector loop's pointers and masks take the remainders
+        # of its lane offsets where its coordinates join (``flat_coordinates``).
+        self.strides = strides
         # ``divide_vector_bases``: whether a vector loop's lane offsets may
         # be chunked (``_LaneOffset``).
         self.chunks = chunks
@@ -585,6 +600,9 @@ class _Rewriter:
         self.masks: dict[str, tuple[ast.expr, frozenset[str]]] = {}
         # The vector loops (``id``) with a statement this rewriter changed.
         self.rewritten_loops: set[int] = set()
+        # The vector loops among them whose coordinates ``flat_coordinates``
+        # joined (``strides``), by ``id``.
+        self.joined_loops: set[int] = set()
         self._rewrites = 0
         # Set on the rewriters of ``carried_facts``'s passes over a copy of a
         # loop body, which need only the facts it leaves: a loop nested there
@@ -716,6 +734,7 @@ class _Rewriter:
                 carried_cache=self.carried_cache,
                 load_predicate=self.load_predicate,
                 chunks=self.chunks,
+                strides=self.strides,
             )
             trial.facts.forget(assigned)
             trial.facts.update(carried)
@@ -738,11 +757,25 @@ class _Rewriter:
         width = _vector_width(loop)
         if width is not None and target not in self.facts.with_merged(body_assigned):
             rewrites = self._rewrites
+            flat = (
+                None
+                if self.strides is None
+                else FlatCoordinates(
+                    self.strides,
+                    target,
+                    width,
+                    # (the facts of the statement being rewritten)
+                    lambda node: self.facts.constant_of(node),
+                    lambda node: self.facts.holds_unsigned(node),
+                )
+            )
             masks = dict(self.masks)
-            self.vector_body(loop.body, target, width, {})
+            self.vector_body(loop.body, target, width, {}, flat)
             self.masks = masks
             if self._rewrites != rewrites:
                 self.rewritten_loops.add(id(loop))
+            if flat is not None and flat.rewrites:
+                self.joined_loops.add(id(loop))
         else:
             self.body(loop.body)
 
@@ -839,29 +872,65 @@ class _Rewriter:
                 return _LaneOffset(first, chunk, within)
         return None
 
+    def flat_offsets(
+        self, bases: dict[str, _LaneOffset], lane: str, width: int
+    ) -> dict[str, FlatOffset]:
+        """The lane offsets of ``bases`` whose coordinates ``FlatCoordinates``
+        may join: the whole lane on a base that is proven nonnegative, the
+        offset inside Int32 (``bound_of``: with no step wrapping), so that
+        the quotients and remainders of the offset are those of a
+        nonnegative integer, truncating or floor alike."""
+        offsets = {}
+        for name, offset in bases.items():
+            if (
+                offset.width != width
+                or not isinstance(offset.lane, ast.Name)
+                or offset.lane.id != lane
+            ):
+                continue
+            bound = self.facts.bound_of(offset.base)
+            if bound is None or bound[0] < 0 or bound[1] + width - 1 > _INT32_MAX:
+                continue
+            offsets[name] = FlatOffset(offset.base, bound[1] + width - 1)
+        return offsets
+
     def vector_body(
         self,
         statements: list[ast.stmt],
         lane: str,
         width: int,
         bases: dict[str, _LaneOffset],
+        flat: FlatCoordinates | None = None,
     ) -> None:
         # Lane-offset names (``bases``): ``name = base + lane`` with ``base``
         # a multiple of the offset's width, and the names ``offset_base``
         # resolves (aliases and casts of them, and their shifts by integer
-        # multiples of the width).
+        # multiples of the width).  ``flat``: the coordinates the body
+        # decodes from them (``cute_merged_flat_packets``).
         for statement in statements:
             if isinstance(statement, ast.Assign) and isinstance(
                 statement.targets[0], ast.Name
             ):
                 target = statement.targets[0].id
                 mask = self.uniform_mask(statement.value, lane, bases, width)
+                coordinate = None
+                if flat is not None:
+                    offsets = self.flat_offsets(bases, lane, width)
+                    # (of the value as written: what the name holds)
+                    coordinate = flat.coordinate(statement.value, offsets)
+                    rewrites = flat.rewrites
+                    statement.value = flat.rewrite(statement.value, offsets)
+                    self._rewrites += flat.rewrites - rewrites
                 statement.value = self.divide_bases(statement.value, lane, bases, width)
                 # A recorded base reading the rebound name no longer holds.
                 rebound = self.facts.with_merged((target,))
                 self.forget_masks(rebound)
                 if mask is not None and not rebound & (reads := names_read(mask)):
                     self.masks[target] = mask, frozenset(reads)
+                if flat is not None:
+                    flat.forget(rebound)
+                    if coordinate is not None and not rebound & coordinate.reads:
+                        flat.bind(target, coordinate)
                 for name, offset in list(bases.items()):
                     if rebound & names_read(offset.base) or (
                         name != target and name in rebound
@@ -888,6 +957,8 @@ class _Rewriter:
                 if name in stored or stored & names_read(offset.base):
                     del bases[name]
             self.forget_masks(stored)
+            if flat is not None:
+                flat.forget(stored)
             nested = self.nested_lane_loop(statement)
             if nested is not None:
                 self.loop(
@@ -1266,6 +1337,8 @@ def uniform_load_predicates(
     load_predicate: Callable[[ast.IfExp], bool] | None = None,
     named_masks: bool = False,
     launch: LaunchExtents | None = None,
+    merged_flat_strides: Mapping[tuple[str, int], int] | None = None,
+    joined: dict[int, ast.For | None] | None = None,
 ) -> dict[int, ast.For]:
     """Copies of ``body``'s vector loops in which the proof rewrote a
     statement (a lane quotient or remainder anywhere, a recorded load's
@@ -1289,6 +1362,19 @@ def uniform_load_predicates(
     HW`` and ``(base % HW) + lane`` leave with coefficient one (``HW`` a
     multiple of the width).
 
+    ``merged_flat_strides`` (``cute_merged_flat_packets``, for the affine
+    vectorizer): the tensors' static strides.  Given, the copy also joins
+    the coordinates a flat tile decodes from a lane offset where a tensor is
+    contiguous across them (``flat_coordinates``): a part of a concatenation
+    whose rows are no multiple of the width apart is then addressed by the
+    base's remainder plus the lane, and masked by a comparison of the base's.
+    ``joined``, where given, takes the ``id`` of each returned copy whose
+    coordinates were joined: the vectorizer asks more of such a copy than of
+    one that only divides (``_Vectorizer.joined``).  Each comes with the copy
+    of its loop that only divides, the one returned without the strides (None
+    where the proof rewrote nothing without them), for the loop the
+    vectorizer may not give the joined copy.
+
     ``body`` is left as it was; only the loops with a statement the proof
     changed are returned.
     """
@@ -1298,8 +1384,27 @@ def uniform_load_predicates(
     pairs = list(_paired_loops(body, copies))
     facts = _starting_facts(constexpr_values, rename_groups, False, launch)
     facts.negated = named_masks
-    rewriter = _Rewriter(facts, load_predicate=load_predicate, named_masks=named_masks)
+    rewriter = _Rewriter(
+        facts,
+        load_predicate=load_predicate,
+        named_masks=named_masks,
+        strides=merged_flat_strides,
+    )
     rewriter.body(copies)
+    if joined is not None and rewriter.joined_loops:
+        divided = uniform_load_predicates(
+            body,
+            constexpr_values=constexpr_values,
+            rename_groups=rename_groups,
+            load_predicate=load_predicate,
+            named_masks=named_masks,
+            launch=launch,
+        )
+        joined.update(
+            (id(copy), divided.get(id(loop)))
+            for loop, copy in pairs
+            if id(copy) in rewriter.joined_loops
+        )
     return {
         id(loop): copy for loop, copy in pairs if id(copy) in rewriter.rewritten_loops
     }

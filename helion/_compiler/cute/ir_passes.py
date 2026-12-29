@@ -401,10 +401,14 @@ def promote_partitioned_outputs_pass(
             # (owned_iota_reduction_axes), so it cannot select a bind-time default.
             persistent = tuple(p for p in spec.allowed_pid_types if p != "flat")
             spec.cute_ordered_phase_pid_search = True
+            # The two roots of a dependent sweep fission are worth their own
+            # loops as launches with tiles of their own: that is the form the
+            # rewrite is for, so it is the reference of their search as well.
             spec.allowed_pid_types = (
                 ("flat", *persistent)
                 if (
-                    captured_reduction_coordinates(env, device_ir.graphs)
+                    env_state.dependent_sweep_fission is not None
+                    or captured_reduction_coordinates(env, device_ir.graphs)
                     or local_atomic_allocations(device_ir.graphs)
                 )
                 else (*persistent, "flat")

@@ -96,7 +96,7 @@ _BASE_VALID_KEYS = """
     cute_flash_topology
     cute_flash_uneven_kv_ring cute_flash_use_2cta cute_flash_wait_hint
     cute_flash_ws_k_stage_extra cute_flash_ws_loader_warp cute_flash_ws_mask_phases
-    cute_flash_ws_one_pass cute_fixed_point_sums cute_compensated_sums cute_fmnmx_extrema cute_fold_valid_groups cute_fp32_dot
+    cute_flash_ws_one_pass cute_fixed_point_sums cute_compensated_sums cute_unswitch_selects cute_realign_reduction_rows cute_fmnmx_extrema cute_fold_valid_groups cute_fp32_dot
     cute_fragment_atomic_aggregation
     cute_fragment_atomic_consumer_fusion cute_fragment_batched_loads
     cute_fragment_bounded_gather cute_fragment_cta_topk cute_fragment_half_mma
@@ -147,7 +147,7 @@ _BASE_VALID_KEYS = """
     cute_cached_gathers cute_early_sweep_loads cute_end_idle_blocks cute_mma_f32_conversion cute_narrow_load_hints cute_packet_prefetch cute_pair_lane_math cute_pdl cute_pdl_capture_overlap cute_pdl_defer_wait cute_pdl_release
     cute_pipeline_row_packets cute_pointer_packets cute_pointwise_pid_type cute_predicated_element_loads cute_proven_bounds cute_radix_boundary_early_exit
     cute_pdl_detach
-    cute_realign_packet_loads
+    cute_realign_packet_loads cute_merged_flat_packets
     cute_radix_cached_payload_inverse cute_radix_candidate_capacity
     cute_radix_candidate_key_cache cute_radix_cluster_ctas cute_radix_defer_output
     cute_radix_histogram_mode cute_radix_packet_bits cute_radix_partial_scan
@@ -336,7 +336,7 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     cute_flash_topology
     cute_flash_uneven_kv_ring cute_flash_use_2cta cute_flash_wait_hint
     cute_flash_ws_k_stage_extra cute_flash_ws_loader_warp cute_flash_ws_mask_phases
-    cute_flash_ws_one_pass cute_fixed_point_sums cute_compensated_sums cute_fmnmx_extrema cute_fold_valid_groups cute_fp32_dot
+    cute_flash_ws_one_pass cute_fixed_point_sums cute_compensated_sums cute_unswitch_selects cute_realign_reduction_rows cute_fmnmx_extrema cute_fold_valid_groups cute_fp32_dot
     cute_fragment_atomic_aggregation
     cute_fragment_atomic_consumer_fusion cute_fragment_batched_loads
     cute_fragment_bounded_gather cute_fragment_cta_topk cute_fragment_half_mma
@@ -387,7 +387,7 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     cute_cached_gathers cute_early_sweep_loads cute_end_idle_blocks cute_mma_f32_conversion cute_narrow_load_hints cute_packet_prefetch cute_pair_lane_math cute_pdl cute_pdl_capture_overlap cute_pdl_defer_wait cute_pdl_release
     cute_pipeline_row_packets cute_pointer_packets cute_pointwise_pid_type cute_predicated_element_loads cute_proven_bounds cute_radix_boundary_early_exit
     cute_pdl_detach
-    cute_realign_packet_loads
+    cute_realign_packet_loads cute_merged_flat_packets
     cute_radix_cached_payload_inverse cute_radix_candidate_capacity
     cute_radix_candidate_key_cache cute_radix_cluster_ctas cute_radix_defer_output
     cute_radix_histogram_mode cute_radix_packet_bits cute_radix_partial_scan
@@ -527,7 +527,7 @@ _BASE_CUTE_IMPLICIT_DEFAULT_KEYS = """
     cute_collective_recipe cute_collective_stages cute_collective_static_layouts
     cute_collective_tmem_a cute_collective_tmem_seed cute_compiler_pipeline cute_defer_tile_reduce cute_staged_indexed_rows cute_direct_indexed_packets cute_staged_projection_grid cute_phase_participation cute_ordered_column_pairs cute_indexed_row_epilogue cute_reuse_indexed_row_input cute_accumulate_stores
     cute_exact_div_form
-    cute_fixed_point_sums cute_compensated_sums cute_fmnmx_extrema cute_fold_valid_groups cute_fp32_dot cute_fragment_atomic_aggregation
+    cute_fixed_point_sums cute_compensated_sums cute_unswitch_selects cute_realign_reduction_rows cute_fmnmx_extrema cute_fold_valid_groups cute_fp32_dot cute_fragment_atomic_aggregation
     cute_fragment_atomic_consumer_fusion cute_fragment_batched_loads
     cute_fragment_bounded_gather cute_fragment_cta_topk cute_fragment_half_mma
     cute_gathered_page_direct_store cute_gathered_page_pipeline cute_gathered_page_stages
@@ -553,7 +553,7 @@ _BASE_CUTE_IMPLICIT_DEFAULT_KEYS = """
     cute_cached_gathers cute_early_sweep_loads cute_end_idle_blocks cute_narrow_load_hints cute_packet_prefetch cute_pair_lane_math cute_pdl cute_pdl_capture_overlap cute_pdl_defer_wait cute_pdl_release cute_pipeline_row_packets cute_pointer_packets cute_pointwise_pid_type
     cute_pdl_detach
     cute_predicated_element_loads cute_proven_bounds cute_radix_boundary_early_exit
-    cute_realign_packet_loads
+    cute_realign_packet_loads cute_merged_flat_packets
     cute_radix_cached_payload_inverse cute_radix_candidate_capacity
     cute_radix_candidate_key_cache cute_radix_cluster_ctas cute_radix_defer_output
     cute_radix_histogram_mode cute_radix_packet_bits cute_radix_partial_scan
@@ -661,7 +661,7 @@ _BASE_CUTE_ACCEPTED = """
     cute_flash_topology
     cute_flash_uneven_kv_ring cute_flash_use_2cta cute_flash_wait_hint
     cute_flash_ws_k_stage_extra cute_flash_ws_loader_warp cute_flash_ws_mask_phases
-    cute_flash_ws_one_pass cute_fixed_point_sums cute_compensated_sums cute_fmnmx_extrema cute_fold_valid_groups cute_fp32_dot
+    cute_flash_ws_one_pass cute_fixed_point_sums cute_compensated_sums cute_unswitch_selects cute_realign_reduction_rows cute_fmnmx_extrema cute_fold_valid_groups cute_fp32_dot
     cute_fragment_atomic_aggregation
     cute_fragment_atomic_consumer_fusion cute_fragment_batched_loads
     cute_fragment_bounded_gather cute_fragment_cta_topk cute_fragment_half_mma
@@ -712,7 +712,7 @@ _BASE_CUTE_ACCEPTED = """
     cute_cached_gathers cute_early_sweep_loads cute_end_idle_blocks cute_mma_f32_conversion cute_narrow_load_hints cute_packet_prefetch cute_pair_lane_math cute_pdl cute_pdl_capture_overlap cute_pdl_defer_wait cute_pdl_release
     cute_pipeline_row_packets cute_pointer_packets cute_pointwise_pid_type cute_predicated_element_loads cute_proven_bounds cute_radix_boundary_early_exit
     cute_pdl_detach
-    cute_realign_packet_loads
+    cute_realign_packet_loads cute_merged_flat_packets
     cute_radix_cached_payload_inverse cute_radix_candidate_capacity
     cute_radix_candidate_key_cache cute_radix_cluster_ctas cute_radix_defer_output
     cute_radix_histogram_mode cute_radix_packet_bits cute_radix_partial_scan

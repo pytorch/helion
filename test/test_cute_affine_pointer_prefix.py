@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
@@ -15,9 +16,12 @@ import torch
 import helion
 from helion._compiler.cute.affine_vector_io import _Vectorizer
 from helion._compiler.cute.autotune.search_surface import _CUTE_STORE_TIER_MIN_LANES
+from helion._compiler.cute.lane_invariant_division import uniform_load_predicates
+from helion._compiler.cute.lane_memory_order import MemoryFacts
 from helion._compiler.runtime_tensor_guards import (
     _TENSOR_DISJOINT_MATRIX_SPECIALIZATION_KEY,
 )
+from helion._testing import cute_affine_vector_model as _model
 from helion._testing import import_example
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_affine_vector_model import SOURCE as _SOURCE
@@ -108,6 +112,250 @@ def test_dynamic_prefix_alignment_uses_scalar_fallback(start: int) -> None:
     assert changed == 1
     assert actual == expected
     assert after["vector_loads"] == (4 if start % 4 == 0 else 0)
+
+
+def test_a_prefix_proven_as_written_is_proven_under_merged_flat_packets() -> None:
+    """``cute_merged_flat_packets`` reads a prefix by the enclosing scope's
+    definitions where the prefix as written is not proven an integer (a flat
+    tile's outer coordinate).  A prefix that is one as written, a cast of a
+    name, stays one whatever the name is bound to: the loop takes the
+    packets it takes without the knob."""
+    source = _prefix_source("cutlass.Int32(row)").replace(
+        "    for tile_offset_1", "    row = start * 4\n    for tile_offset_1", 1
+    )
+    assert "row = start * 4" in source
+    plain, changed = _rewrite(source)
+    merged, changed_merged = _rewrite(source, merged_flat=True)
+    assert changed == changed_merged == 1
+    assert ast.dump(plain) == ast.dump(merged)
+
+
+_STORE_THEN_LOAD = """
+def kernel(src, out, start, length):
+    acc = cutlass.Float32(0)
+    for tile_offset_1 in range(0, cutlass.Int32(length), 16):
+        for lane_1 in range(4):
+            lane_base_1 = cutlass.Int32(tile_offset_1) + cutlass.Int32(lane_1) * 4
+            for vec_lane_1 in cutlass.range_constexpr(4):
+                indices_1 = lane_base_1 + cutlass.Int32(vec_lane_1)
+                mask_1 = indices_1 < cutlass.Int32(length)
+                if mask_1:
+                    (out.iterator + PREFIX + cutlass.Int32(indices_1) * cutlass.Int32(out.layout.stride[0])).store(cutlass.Float32(1.0))
+                value = (src.iterator + PREFIX + cutlass.Int32(indices_1) * cutlass.Int32(src.layout.stride[0])).load() if mask_1 else cutlass.Float32(0)
+                acc = acc + value
+    out.total = acc
+"""
+
+
+def _sum_behind_the_stores(tree: ast.Module, start: int, length: int) -> float:
+    """Run ``_STORE_THEN_LOAD`` with ``src`` and ``out`` on ONE zero-filled
+    buffer: the sum of what each lane loads behind its own store of 1.0."""
+    stats = dict.fromkeys(
+        ("scalar_loads", "scalar_stores", "vector_loads", "vector_stores"), 0
+    )
+    shared = [0.0] * 80
+    src, out = (
+        _model.Tensor(
+            iterator=_model.Pointer(shared, stats),
+            layout=SimpleNamespace(stride=(1,)),
+        )
+        for _ in range(2)
+    )
+    namespace: dict[str, object] = {
+        "cutlass": SimpleNamespace(
+            Int32=int,
+            Float32=_model.Float32,
+            Uint32=_model.Uint32,
+            Boolean=bool,
+            range_constexpr=range,
+        ),
+        "cute": SimpleNamespace(arch=SimpleNamespace(load=_model.vector_load)),
+        "ir": SimpleNamespace(
+            VectorType=SimpleNamespace(get=lambda shape, dtype: (shape, dtype))
+        ),
+        "_cute_store_u32_vec": _model.vector_store,
+    }
+    _model.Uint32.mlir_type = "i32"
+    exec(
+        compile(ast.fix_missing_locations(tree), "<store-then-load>", "exec"), namespace
+    )
+    namespace["kernel"](src, out, start, length)  # type: ignore[operator]
+    return float(out.total)
+
+
+def test_merged_flat_packets_move_no_load_ahead_of_a_store_without_the_proof() -> None:
+    """A loop that stores and then loads, lane by lane, reads what it
+    stored where the two tensors share storage.  The vectorizer takes its
+    tensors for disjoint by the binding's key; ``cute_merged_flat_packets``,
+    whose prefix rule makes packets of a loop that ran by element, is held
+    to the pairs proven for every call of the code
+    (``MemoryFacts.proven_apart``), as ``cute_realign_packet_loads`` is: a
+    loop without that proof is the one the config generates without the
+    knob."""
+    source = _STORE_THEN_LOAD.replace("PREFIX", "cutlass.Int32(start * 4)")
+    tensors = frozenset({"src", "out"})
+    unproven = MemoryFacts(tensors=tensors, disjoint=(), written=frozenset({"out"}))
+    proven = MemoryFacts(
+        tensors=tensors,
+        disjoint={frozenset(("src", "out"))},
+        written=frozenset({"out"}),
+    )
+    integers = frozenset({"start"})
+    assert _sum_behind_the_stores(ast.parse(source), 0, 4) == 4.0
+    plain, changed = _rewrite(source, integer_parameters=integers, memory=proven)
+    assert changed == 0
+    kept, changed = _rewrite(
+        source, integer_parameters=integers, memory=unproven, merged_flat=True
+    )
+    assert changed == 0 and ast.dump(kept) == ast.dump(plain)
+    assert _sum_behind_the_stores(kept, 0, 4) == 4.0
+    packed, changed = _rewrite(
+        source, integer_parameters=integers, memory=proven, merged_flat=True
+    )
+    assert changed == 1
+    # (the packets' order, right for tensors that are apart)
+    assert _sum_behind_the_stores(packed, 0, 4) == 0.0
+
+
+@pytest.mark.parametrize("length", [4, 16])
+def test_store_tiers_narrow_no_load_ahead_of_a_store_without_the_proof(
+    length: int,
+) -> None:
+    """Rows two elements off the packet fail the whole packet's guard.  The
+    fragment ran the element loop there, also under
+    ``cute_store_packet_tiers`` while only the stores had tiers; with a
+    narrower load it loads every lane ahead of its stores.  So the loads of
+    a loop that stores take their tiers only where the storage is proven
+    apart for every call, and never in code that an unversioned AOT bundle
+    may hold: the other loops keep the whole packet and its guard."""
+    source = _STORE_THEN_LOAD.replace("PREFIX", "cutlass.Int32(start)")
+    tensors = frozenset({"src", "out"})
+    unproven = MemoryFacts(tensors=tensors, disjoint=(), written=frozenset({"out"}))
+    proven = MemoryFacts(
+        tensors=tensors,
+        disjoint={frozenset(("src", "out"))},
+        written=frozenset({"out"}),
+    )
+    assert _sum_behind_the_stores(ast.parse(source), 2, length) == length
+    kept, changed = _rewrite(source, memory=unproven, store_tiers=True)
+    assert changed == 1
+    assert _sum_behind_the_stores(kept, 2, length) == length
+    held, changed = _rewrite(
+        source, memory=proven, store_tiers=True, unversioned_aot=True
+    )
+    assert changed == 1 and ast.dump(held) == ast.dump(kept)
+    narrowed, changed = _rewrite(source, memory=proven, store_tiers=True)
+    assert changed == 1 and ast.dump(narrowed) != ast.dump(kept)
+    # (the packets' order, right for tensors that are apart)
+    assert _sum_behind_the_stores(narrowed, 2, length) == 0.0
+
+
+def _vector_loop(tree: ast.Module) -> ast.For:
+    (loop,) = (
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.For)
+        and isinstance(node.target, ast.Name)
+        and node.target.id == "vec_lane_1"
+    )
+    return loop
+
+
+@pytest.mark.parametrize("proven", [False, True])
+@pytest.mark.parametrize("joins", [False, True])
+def test_a_copy_that_joined_coordinates_needs_the_proof_to_load_ahead_of_a_store(
+    proven: bool, joins: bool
+) -> None:
+    """The copy of a loop that is tried where the loop declines takes
+    packets by the binding's key where it only divides the lane quotients,
+    as before ``cute_merged_flat_packets``.  A copy whose coordinates that
+    knob joined gives a loop that loads and stores the packets' order only
+    where its storage is proven apart for every call."""
+    tree = ast.parse(_STORE_THEN_LOAD.replace("PREFIX", "cutlass.Int32(start * 4)"))
+    copy = _vector_loop(
+        ast.parse(
+            _STORE_THEN_LOAD.replace(
+                "PREFIX", "cutlass.Int32(start) * cutlass.Int32(4)"
+            )
+        )
+    )
+    tensors = frozenset({"src", "out"})
+    transformed, changed = _rewrite(
+        tree,
+        memory=MemoryFacts(
+            tensors=tensors,
+            disjoint={frozenset(tensors)} if proven else (),
+            written=frozenset({"out"}),
+        ),
+        merged_flat=joins,
+        divided={id(_vector_loop(tree)): copy},
+        joined={id(copy): None} if joins else None,
+    )
+    assert changed == (0 if joins and not proven else 1)
+    assert _sum_behind_the_stores(transformed, 0, 4) == (4.0 if changed == 0 else 0.0)
+
+
+# Eight lanes whose address the proof divides with or without the knob
+# (``offsets % 8``) beside a bound that only the knob rewrites, as a
+# coordinate of the flat offset (``offsets // 5 < 8``).
+_DIVIDED_AND_JOINED = """
+def kernel(src, out, start, length):
+    for lane_1 in range(1):
+        for vec_lane_1 in cutlass.range_constexpr(8):
+            offsets = cutlass.Int32(0) + cutlass.Int32(vec_lane_1)
+            index = offsets % 8
+            inside = offsets // 5 < 8
+            value = (src.iterator + cutlass.Int32(index) * cutlass.Int32(src.layout.stride[0])).load()
+            (out.iterator + cutlass.Int32(index) * cutlass.Int32(out.layout.stride[0])).store(cutlass.Float32(value if inside else cutlass.Float32(0)))
+"""
+
+
+@pytest.mark.parametrize("proven", [False, True])
+def test_a_refused_joined_copy_leaves_the_loop_its_divided_copy(proven: bool) -> None:
+    """With ``cute_merged_flat_packets`` the one copy of a loop holds what
+    the proof divides without the knob and the coordinates the knob joins.
+    Where the loop loads and stores without the storage proof that copy is
+    refused, and the loop takes the copy that only divides: the packets it
+    takes without the knob, not the element loop."""
+    tensors = frozenset({"src", "out"})
+
+    def rewritten(knob: bool) -> tuple[ast.Module, int]:
+        tree = ast.parse(_DIVIDED_AND_JOINED)
+        function = tree.body[0]
+        assert isinstance(function, ast.FunctionDef)
+        joined: dict[int, ast.For | None] = {}
+        copies = uniform_load_predicates(
+            function.body,
+            constexpr_values={},
+            merged_flat_strides={("src", 0): 1, ("out", 0): 1} if knob else None,
+            joined=joined,
+        )
+        (copy,) = copies.values()
+        assert ("inside = cutlass.Int32(0) < 40" in ast.unparse(copy)) == knob
+        assert list(joined) == ([id(copy)] if knob else [])
+        return _rewrite(
+            tree,
+            memory=MemoryFacts(
+                tensors=tensors,
+                disjoint={frozenset(tensors)} if proven else (),
+                written=frozenset({"out"}),
+            ),
+            merged_flat=knob,
+            divided=copies,
+            joined=joined,
+        )
+
+    plain, changed = rewritten(False)
+    assert changed == 1
+    merged, changed = rewritten(True)
+    assert changed == 1
+    assert (ast.dump(merged) == ast.dump(plain)) == (not proven)
+    assert ("cutlass.Int32(0) < 40" in ast.unparse(merged)) == proven
+    for tree in (plain, merged):
+        values, stats = _execute(tree, 0, 8)
+        assert values[:8] == [float(lane) for lane in range(8)]
+        assert stats["vector_loads"] == stats["vector_stores"] == 2
+        assert stats["scalar_loads"] == stats["scalar_stores"] == 0
 
 
 def _store_prefix_source(prefix: str) -> str:
@@ -227,6 +475,74 @@ def test_store_tiers_keep_the_scalar_addresses_where_the_offset_wraps(
     assert actual == expected
     assert after["vector_stores"] == (2 if store_tiers else 0)
     assert after["scalar_stores"] == (0 if store_tiers else 4)
+
+
+@pytest.mark.parametrize("length", [5, 16])
+@pytest.mark.parametrize("start", [0, 1, 2, 3])
+def test_store_tiers_halve_the_packets_of_a_load_whose_row_fails_the_guard(
+    start: int, length: int
+) -> None:
+    """A load and a store ``start`` elements into their rows: a fragment
+    whose prefix is no multiple of the four-lane packet loads and stores two
+    two-lane packets where it is even, and elements only where it is odd."""
+    source = _prefix_source("cutlass.Int32(start)")
+    transformed, changed = _rewrite(source, store_tiers=True)
+    assert changed == 1
+    expected, _before = _execute(ast.parse(source), start, length)
+    actual, after = _execute(transformed, start, length)
+    assert actual == expected
+    full, tail = divmod(length, 4)
+    if start % 2:
+        assert after["vector_loads"] == after["vector_stores"] == 0
+        assert after["scalar_loads"] == after["scalar_stores"] == length
+    else:
+        packets = full * (1 if start % 4 == 0 else 2)
+        assert after["vector_loads"] == after["vector_stores"] == packets
+        assert after["scalar_loads"] == after["scalar_stores"] == tail
+
+
+@pytest.mark.parametrize("start", [0, 1, 2, 3])
+def test_store_tiers_narrow_a_load_beside_a_store_that_stays_whole(start: int) -> None:
+    """Only the load is ``start`` elements into its row: its packets halve
+    where that is even, and the store, whose alignment no guard checks,
+    keeps its four-lane packet in every arm."""
+    source = _SOURCE.replace(
+        "address = cutlass.Int32(start) + indices_1", "address = indices_1"
+    ).replace("src.iterator + ", "src.iterator + cutlass.Int32(start) + ")
+    transformed, changed = _rewrite(source, store_tiers=True)
+    assert changed == 1
+    expected, _before = _execute(ast.parse(source), start, 16)
+    actual, after = _execute(transformed, start, 16)
+    assert actual == expected
+    if start % 2:
+        assert after["vector_loads"] == after["vector_stores"] == 0
+    else:
+        assert after["vector_loads"] == (4 if start % 4 == 0 else 8)
+        assert after["vector_stores"] == 4
+        assert after["scalar_loads"] == after["scalar_stores"] == 0
+
+
+@pytest.mark.parametrize("store_tiers", [False, True])
+def test_store_tiers_keep_a_loads_scalar_addresses_where_the_offset_wraps(
+    store_tiers: bool,
+) -> None:
+    """Four lanes loaded at the integer offsets 30, 31, -32 and -31: the
+    two-lane tier's second packet takes the offset the scalar code computes
+    for lane 2, as a store's does, instead of a pointer step from the first
+    packet."""
+    source = _SOURCE.replace(
+        "(out.iterator + cutlass.Int32(address)",
+        "(out.iterator + cutlass.Int32(indices_1)",
+    ).replace("src.iterator + ", "src.iterator + 40 + ")
+    transformed, changed = _rewrite(source, store_tiers=store_tiers)
+    assert changed == 1
+    expected, _before = _execute(ast.parse(source), 30, 4, int32=_WrappingInt)
+    # src holds its own indices: elements 70, 71, 8 and 9.
+    assert expected[:4] == [value * 1.25 + 2 for value in (70, 71, 8, 9)]
+    actual, after = _execute(transformed, 30, 4, int32=_WrappingInt)
+    assert actual == expected
+    assert after["vector_loads"] == (2 if store_tiers else 0)
+    assert after["scalar_loads"] == (0 if store_tiers else 4)
 
 
 # Two stores into one tensor from one lane loop, the second ``__APART__``

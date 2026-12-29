@@ -1285,7 +1285,12 @@ class Settings(_Settings):
         ),
         "cute_region_fission": (
             "If True, distribute proven row-independent materialized regions "
-            "into ordered CuTe launches with independently tuned tile axes. "
+            "into ordered CuTe launches with independently tuned tile axes, "
+            "and give a slice store that needs a reduction of its slice a "
+            "tile loop of its own behind the reduction's, where the slice is "
+            "the outer dimension of the stored tensor, longer than the "
+            "threads of a block, and the loop has too few columns for blocks "
+            "of whole cache lines. "
             "Defaults to HELION_CUTE_REGION_FISSION (False)."
         ),
         "cute_materialize_transformed_operands": (

@@ -276,6 +276,8 @@ class Config(Mapping[str, object]):
         cute_end_idle_blocks: bool | None = None,
         cute_fixed_point_sums: bool | None = None,
         cute_compensated_sums: bool | None = None,
+        cute_unswitch_selects: bool | None = None,
+        cute_realign_reduction_rows: bool | None = None,
         cute_lane_quotients: bool | None = None,
         cute_lane_unroll: int | None = None,
         cute_unpadded_rows: bool | None = None,
@@ -291,6 +293,7 @@ class Config(Mapping[str, object]):
         cute_cached_gathers: bool | None = None,
         cute_store_packet_tiers: bool | None = None,
         cute_realign_packet_loads: bool | None = None,
+        cute_merged_flat_packets: bool | None = None,
         cute_defer_tile_reduce: bool | None = None,
         cute_accumulate_stores: bool | None = None,
         cute_staged_store: bool | None = None,
@@ -625,6 +628,61 @@ class Config(Mapping[str, object]):
                 without versions may hold keeps its fp64 statements under
                 the option: the registers' helpers are imports that the
                 bundle's export does not take.
+            cute_unswitch_selects: Run a loop once per value of a condition
+                it does not change, where it selects on one: a
+                ``torch.where(cond, a, b)`` (or ``extra_mask=cond`` loads)
+                whose condition is a comparison computed ahead of the loop
+                from values the loop does not write, such as the tile's
+                row or channel. The loop is copied under the condition, and
+                each copy keeps only the loads and the arithmetic of the
+                side it takes, where the one loop loads the other side's
+                packets from an in-bounds anchor and computes it on zeros.
+                Every statement that is kept computes the value it computed
+                before, in the same order. Only a loop whose statements are
+                one thread's own is taken: values, loads and stores, no
+                cross-thread reduce or barrier. A loop that calls the helper
+                of another option's sums (``cute_compensated_sums``,
+                ``cute_fixed_point_sums``) stays one loop: with both
+                options the kernel has the sums' code. Disabled by default;
+                offered to the autotuner for kernels with a select, inside
+                a loop, on a condition from around the loop.
+            cute_realign_reduction_rows: Run a rolled reduction's row loop
+                on the 16-byte packet grid of its row. A reduction over a
+                full slice (``x[tile, :].sum(-1)``, with or without stores
+                along the slice) loads and stores packets only where every
+                row starts on a packet boundary; rows of a length that is no
+                multiple of the packet start off it (rows of 92842 bf16 are
+                4 bytes apart modulo 16), and their loop moves narrower
+                packets or single elements. With this option the loop
+                starts ``shift`` elements ahead of the row, the elements its
+                first element lies past a packet boundary, so every chunk
+                is on the grid: a chunk inside the row moves whole packets
+                of every tensor whose row has that phase, and the row's
+                first and last chunks, or a chunk of a row whose tensors
+                differ in phase, move by element. The elements, their
+                arithmetic and the stored values are the same; a sum adds
+                its terms in another order. Only a masked roll on one CTA
+                whose trips are static, over tensors whose other strides
+                are static, and not the loop of an argmin/argmax. Disabled
+                by default; offered to the autotuner for kernels with a
+                reduction, other than an argmin/argmax, that may roll along
+                the rows of a tensor, and read as off (an explicit ``True``
+                included) where every such row starts on a 16-byte packet
+                boundary.  No row loop is shifted in code that an
+                unversioned AOT bundle may hold, nor where a tensor the
+                kernel stores through is not proven disjoint, for every
+                call of the code, from the other tensors it names (two
+                arguments that may be one memory), or is loaded or
+                stored at more than one subscript (two planes of one
+                output): the packets of a chunk load ahead of its
+                stores, which flush behind its lanes. Such a config
+                generates the code it generates without the option. The
+                shift is counted from the row strides as they were
+                traced, also those of a tensor the kernel allocates
+                outside its device loops with a size that a plain number
+                argument decides, which a kernel is not bound to: a
+                later call with another number can then stop with a
+                misaligned address.
             cute_lane_quotients: Take two fp64 quotients of values that
                 every thread of a reduction's thread group holds (sums folded
                 across the group, and fp64 arithmetic on them) by one
@@ -965,6 +1023,44 @@ class Config(Mapping[str, object]):
                 sizes by a number of the call or a module's value, picks
                 or resizes there can differ from the trace at a later
                 call.
+            cute_merged_flat_packets: Load a flattened tile's elements in
+                packets from a tensor that the tile does not cover where a
+                packet crosses the tile's innermost dim (the inputs of a
+                concatenation along the channels, tiled as ``[N, C, H * W]``
+                with ``H * W`` not a multiple of the packet, such as 3025
+                bf16), instead of one element at a time behind a division
+                and a remainder: where the tensor is contiguous across the
+                dims a packet crosses, it is addressed by the remainder of
+                the tile's flat offset over those dims, and a bound on an
+                outer dim's index (the channel range of an input) is a
+                bound on that remainder, one value for a packet.  The
+                loaded values, the masks and the addresses are unchanged.
+                Off by default; offered to the autotuner on pointwise
+                kernels (no reduction, matmul or atomic) whose ``hl.tile``
+                loop over two or more dims can flatten and loads along its
+                last dim from a float16, bfloat16, float32, int32 or uint32
+                tensor of two or more dimensions, and elsewhere rejected (an
+                explicit False is dropped).  It has that effect where the
+                config flattens the tile with vector lanes that the last
+                dim's extent is no multiple of, the tensor's strides are
+                static and its rows follow one another without a gap, the
+                lanes divide the extents the packet's remainder is taken
+                over and each bound on it, and the launch's extents are
+                proven.  It also reads an outer index that the lanes of a
+                flattened tile share (a quotient of the tile's offset) as
+                the integer it is, so the elements such a tile stores into
+                a tensor it does not cover (an output of more channels than
+                the tile walks) become one packet, whether or not a packet
+                crosses the last dim.  A lane loop that both loads and
+                stores takes these packets only where every tensor the
+                kernel may store through is proven not to share storage
+                with any other tensor of the kernel, as for
+                ``cute_realign_packet_loads``: its loads then all run
+                ahead of its stores.  And as for that option, only in a
+                kernel whose tensors every call has with the layout that
+                was traced, and not in a loop that accesses a view the
+                kernel makes outside its device loops: the packets rest
+                on a tensor's base and strides as they were traced.
             cute_store_packet_tiers: Store a vector lane loop's elements in
                 narrower packets where a row fails the full packet's
                 alignment check at run time (an output whose row stride is
@@ -973,7 +1069,32 @@ class Config(Mapping[str, object]):
                 sixteen-byte packets where the row is aligned to them, then
                 packets of half the elements, each tier under its own guard,
                 down to two elements (four bytes of a 16-bit dtype, eight of
-                a 32-bit one), and the scalar loop last.  The stored values
+                a 32-bit one), and the scalar loop last.  A load along the
+                tile from rows that fail the check (an input of the stored
+                rows' stride) takes the
+                narrower packets of its tier too, where it would otherwise
+                send the row to the scalar loop: in a loop that also
+                stores, only where every tensor the kernel may store
+                through is proven not to share storage with any other
+                tensor of the kernel (its loads then all run ahead of its
+                stores), and not in code that an unversioned AOT bundle
+                may hold.  A loop that loads the tensor it stores keeps
+                its whole-packet load.  Nor does a load narrow in a loop
+                that accesses
+                a view the kernel makes outside its device loops, or in
+                any loop of a kernel that does more than read its tensors
+                there: such a tensor can be placed by a number of the
+                call, and a packet rests on its base and strides as they
+                were traced.  Nor in a loop that accesses a tensor which
+                not every call has with the layout that was traced: the
+                loop's tensors are arguments, passed on as they came, and
+                tensors that the kernel makes ahead of its device loops
+                by sizes that its binding is keyed by (a literal, a size
+                of a tensor; ``torch.empty_like``), in host code that
+                does no more than that and name sizes.  A tensor that the
+                kernel sizes by a number of the call or a module's value,
+                picks or resizes there can differ from the trace at a
+                later call.  The stored values
                 and their order are unchanged.  Off by default; offered to the
                 autotuner on kernels with a one-axis ``hl.tile`` loop inside
                 the kernel's outer ``hl.tile`` loop that stores along its
@@ -1097,14 +1218,36 @@ class Config(Mapping[str, object]):
                 such stores qualify), each thread writes into a shared-memory
                 store image, meets at a flush barrier, and flushes coalesced 16-
                 or 8-byte packets back to global memory (narrower flushes are
-                declined).  The values loaded, computed, and stored match the
-                knob-off code but for FMA contraction.  Applied
-                where the generated kernel is proven to read or bijectively
-                write an exact rectangular box (unmasked, or with proven
-                upper-bound masks) of each staged tensor with no alias
-                conflicts; single-row boxes stage only with unmasked 16-byte
-                packets, and batch-loop staging allocates shared memory once
-                above the loop and inserts the required per-iteration barriers.
+                declined).  Where no
+                box is staged and a block's loads of a tensor overlap (the taps
+                of a pooling or stencil window, in a tile of whole planes), the
+                block copies the span they read in aligned 16-byte packets,
+                from the packet boundary at or below its first element, and
+                each load reads its element from that image.  The values
+                loaded, computed, and stored match the knob-off code but for
+                FMA contraction.  The
+                box forms apply where the generated kernel is proven to read
+                or bijectively write an exact rectangular box (unmasked, or
+                with proven upper-bound masks) of each staged tensor with no
+                alias conflicts; single-row boxes stage only with unmasked
+                16-byte packets, and batch-loop staging allocates shared
+                memory once above the loop and inserts the required
+                per-iteration barriers.  The span form applies where two or
+                more statements load the tensor, under any masks, a block's
+                loads are at least one and a half times the distinct
+                elements they read, those elements are at least half of the
+                span they lie in, and the tensor is not written and is
+                proven disjoint from every tensor the kernel writes; not in
+                code that an unversioned AOT bundle may hold, and not for
+                a view the kernel makes outside its device loops or a
+                tensor that not every call has with the layout that was
+                traced (one that the kernel sizes by a number of the call
+                or a module's value, picks or resizes there, as for
+                ``cute_store_packet_tiers``): a number of the call can
+                place or size such a tensor otherwise than it was
+                traced.  Nor in a kernel that
+                reduces over a slice of a transposed tensor, which keeps
+                the tile form's staging alone.
                 Where the proof fails, the code is the knob-off code.  Costs
                 one barrier for load-only staging plus a flush barrier when
                 stores are staged (two per iteration in batch-loop mode, or
@@ -1771,6 +1914,8 @@ class Config(Mapping[str, object]):
             "cute_end_idle_blocks": cute_end_idle_blocks,
             "cute_fixed_point_sums": cute_fixed_point_sums,
             "cute_compensated_sums": cute_compensated_sums,
+            "cute_unswitch_selects": cute_unswitch_selects,
+            "cute_realign_reduction_rows": cute_realign_reduction_rows,
             "cute_lane_quotients": cute_lane_quotients,
             "cute_lane_unroll": cute_lane_unroll,
             "cute_unpadded_rows": cute_unpadded_rows,
@@ -1786,6 +1931,7 @@ class Config(Mapping[str, object]):
             "cute_cached_gathers": cute_cached_gathers,
             "cute_store_packet_tiers": cute_store_packet_tiers,
             "cute_realign_packet_loads": cute_realign_packet_loads,
+            "cute_merged_flat_packets": cute_merged_flat_packets,
             "cute_defer_tile_reduce": cute_defer_tile_reduce,
             "cute_accumulate_stores": cute_accumulate_stores,
             "cute_staged_store": cute_staged_store,

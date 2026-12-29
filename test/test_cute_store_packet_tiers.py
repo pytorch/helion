@@ -12,6 +12,7 @@ from __future__ import annotations
 import ast
 import random
 import re
+from types import ModuleType
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -21,24 +22,42 @@ import torch
 
 import helion
 from helion import exc
+from helion._compiler.compile_environment import CompileEnvironment
 from helion._compiler.cute.autotune import search_surface
+from helion._compiler.cute.lane_memory_order import MemoryFacts
 from helion._compiler.cute.store_packet_layout import ANY_STORE_PACKET_LANES
 from helion._testing import cpu_render_target
+from helion._testing.cute_affine_vector_model import SOURCE
+from helion._testing.cute_affine_vector_model import rewrite
+from helion._testing.cute_codegen import codes_not_held_to_the_storage_facts
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.cute_lane_fold import fold_sites
+from helion._testing.stored_row_kernels import biased_rows_running_max
 from helion._testing.stored_row_kernels import centered_slices
 from helion._testing.stored_row_kernels import doubled_pairs
+from helion._testing.stored_row_kernels import doubled_placed_rows
+from helion._testing.stored_row_kernels import doubled_placed_rows_running_max
 from helion._testing.stored_row_kernels import doubled_rows
 from helion._testing.stored_row_kernels import doubled_rows_from
+from helion._testing.stored_row_kernels import doubled_rows_from_into
 from helion._testing.stored_row_kernels import doubled_rows_into
 from helion._testing.stored_row_kernels import doubled_rows_into_two_dtypes
 from helion._testing.stored_row_kernels import doubled_rows_past_three
+from helion._testing.stored_row_kernels import doubled_rows_running_max
+from helion._testing.stored_row_kernels import doubled_rows_running_max_into
+from helion._testing.stored_row_kernels import doubled_rows_running_max_sized_by
+from helion._testing.stored_row_kernels import doubled_rows_sized_by
+from helion._testing.stored_row_kernels import doubled_rows_sized_by_a_dim
+from helion._testing.stored_row_kernels import noisy_rows
 from helion._testing.stored_row_kernels import random_rows_into
 from helion._testing.stored_row_kernels import row_fill_from
 from helion._testing.stored_row_kernels import row_view
+from helion._testing.stored_row_kernels import summed_rows
 from helion._testing.tail_peel_kernels import online_softmax_stats
 from helion._testing.tail_peel_kernels import padded_rows
 from helion.autotuner.config_spec import _CUTE_VECTOR_WIDTH_CHOICES
+import helion.language as hl
 
 if TYPE_CHECKING:
     from helion.autotuner.compiler_coverage import CompilerCoverageGroup
@@ -222,6 +241,477 @@ def test_two_stores_into_unaligned_rows_both_reach_their_narrowest_packet() -> N
         (None, None, 8, 8, 0),
         (None, None, 0, 0, 2),
     ]
+
+
+def _load_packets(body: str) -> dict[int, int]:
+    """The packet loads of an arm, by their lanes."""
+    return {
+        lanes: count
+        for lanes in (16, 8, 4, 2)
+        if (count := body.count(f"ir.VectorType.get([{lanes}]"))
+    }
+
+
+def _row_arms(code: str, *tensors: str) -> list[tuple[object, ...]]:
+    """``(lanes each of ``tensors`` is checked against, packet loads by
+    lanes, packet stores, scalar loads)`` of each arm of the lane loop's
+    dispatch, in order."""
+    return [
+        (
+            *(_checked_lanes(head, tensor) for tensor in tensors),
+            _load_packets(body),
+            body.count("_cute_store_u16_vec("),
+            body.count(".load()"),
+        )
+        for head, body in _store_arms(code)
+    ]
+
+
+def _contiguous_code(kernel: helion.Kernel, columns: int, **knobs: object) -> str:
+    """``kernel`` on 64 contiguous bf16 rows of ``columns`` elements, so
+    the loaded rows are as far apart as the stored ones."""
+    with mock_cuda_unavailable(), cpu_render_target():
+        bound = cpu_bind(kernel, (torch.zeros(64, columns, dtype=torch.bfloat16),))
+        return bound.to_code(
+            bound.config_spec.normalized_config(
+                helion.Config(**_config(256, 8, **knobs))
+            )
+        )
+
+
+def test_a_load_from_rows_at_the_stored_rows_phase_narrows_with_the_store() -> None:
+    """``out = 2 * x`` over two tensors of one odd row length: a row that
+    fails the store's guard fails the load's too.  Each arm loads the
+    packets it stores (one of eight lanes, two of four, four of two), so
+    only a row at an odd element runs the scalar loop."""
+    code = _contiguous_code(doubled_rows, 1021, cute_store_packet_tiers=True)
+    assert _row_arms(code, "x", "out") == [
+        ("8", "8", {8: 1}, 1, 0),
+        ("8", "8", {8: 1}, 1, 0),
+        ("4", "4", {4: 2}, 2, 0),
+        ("2", "2", {2: 4}, 4, 0),
+        (None, None, {}, 0, 1),
+    ]
+
+
+def test_a_load_from_rows_an_even_length_apart_ends_at_two_lane_packets() -> None:
+    """1018 columns: every row is aligned to two lanes, so the last tier
+    checks neither tensor and no complete fragment loads an element."""
+    code = _contiguous_code(doubled_rows, 1018, cute_store_packet_tiers=True)
+    assert _row_arms(code, "x", "out") == [
+        ("8", "8", {8: 1}, 1, 0),
+        ("8", "8", {8: 1}, 1, 0),
+        ("4", "4", {4: 2}, 2, 0),
+        (None, None, {2: 4}, 4, 0),
+        (None, None, {}, 0, 1),
+    ]
+
+
+def test_each_load_of_a_loop_narrows_only_as_far_as_its_own_rows_ask() -> None:
+    """``out = x + y`` with ``x`` a view of rows 1024 elements apart and
+    ``y`` and ``out`` 1018 apart: ``x`` keeps its eight-lane packet in every
+    arm, because no guard of its own fails, while ``y`` narrows beside the
+    store."""
+    with mock_cuda_unavailable(), cpu_render_target():
+        x = torch.zeros(64, 1024, dtype=torch.bfloat16)[:, :1018]
+        y = torch.zeros(64, 1018, dtype=torch.bfloat16)
+        bound = cpu_bind(summed_rows, (x, y))
+        code = bound.to_code(
+            bound.config_spec.normalized_config(
+                helion.Config(**_config(256, 8, cute_store_packet_tiers=True))
+            )
+        )
+    assert _row_arms(code, "x", "y", "out") == [
+        (None, "8", "8", {8: 2}, 1, 0),
+        (None, "8", "8", {8: 2}, 1, 0),
+        (None, "4", "4", {8: 1, 4: 2}, 2, 0),
+        (None, None, None, {8: 1, 2: 4}, 4, 0),
+        (None, None, None, {}, 0, 2),
+    ]
+
+
+def test_without_the_knob_a_load_from_unaligned_rows_has_one_packet() -> None:
+    """Absent or off, the loop has the whole packets under their guards and
+    the scalar loop behind them."""
+    absent = _contiguous_code(doubled_rows, 1018)
+    assert absent == _contiguous_code(doubled_rows, 1018, cute_store_packet_tiers=False)
+    assert _row_arms(absent, "x", "out") == [
+        ("8", "8", {8: 1}, 1, 0),
+        ("8", "8", {8: 1}, 1, 0),
+        (None, None, {}, 0, 1),
+    ]
+
+
+@pytest.mark.parametrize("tiers", [False, True])
+def test_lanes_that_accumulate_an_extremum_take_packets(tiers: bool) -> None:
+    """A lane loop that stores along its tile and folds a row maximum
+    (``cute.arch.fmax(acc, x, nan=True)`` from the identity
+    ``float('-inf')``): both are values of their operands, so the loop's
+    loads and stores are packets, in tiers with the knob."""
+    code = _contiguous_code(
+        doubled_rows_running_max, 1018, cute_store_packet_tiers=tiers
+    )
+    assert "cute.arch.fmax(" in code and "float('-inf')" in code
+    arms = _row_arms(code, "x", "out")
+    assert arms[0] == ("8", "8", {8: 1}, 1, 0)
+    assert arms[-1] == (None, None, {}, 0, 1)
+    assert [arm[2] for arm in arms[1:-1]] == ([{4: 2}, {2: 4}] if tiers else [])
+
+
+def _held_codes(
+    kernel: helion.Kernel, columns: int, **knobs: object
+) -> tuple[str, str]:
+    """``_contiguous_code`` of a binding whose code an unversioned AOT
+    bundle may hold, and of a stage of one (a binding rendered in an
+    environment of its own while the kernel's waits: a companion root's
+    code is the kernel's)."""
+    args = (torch.zeros(64, columns, dtype=torch.bfloat16),)
+    config = helion.Config(**_config(256, 8, **knobs))
+    with mock_cuda_unavailable(), cpu_render_target():
+        held = cpu_bind(kernel, args)
+        held.config_spec.unversioned_aot_owner = True
+        assert held.config_spec.unversioned_aot_code
+        code = held.to_code(held.config_spec.normalized_config(config))
+        stage = cpu_bind(kernel, args)
+        assert not stage.config_spec.unversioned_aot_code
+        with held.env, held.env.suspend():
+            assert CompileEnvironment.owners() == (held.env,)
+            staged = stage.to_code(stage.config_spec.normalized_config(config))
+    return code, staged
+
+
+# The arms of ``doubled_rows`` on rows 1021 elements apart with only the
+# stores in tiers: the load keeps its whole packet and its guard.
+_WHOLE_LOAD_ARMS = [
+    ("8", "8", {8: 1}, 1, 0),
+    ("8", "8", {8: 1}, 1, 0),
+    ("8", "4", {8: 1}, 2, 0),
+    ("8", "2", {8: 1}, 4, 0),
+    (None, None, {}, 0, 1),
+]
+
+
+def test_an_unversioned_aot_bundle_keeps_a_loads_whole_packet() -> None:
+    """An unversioned AOT bundle launches a binding's code for inputs at
+    any base residue (``ConfigSpec.unversioned_aot_code``), and a narrower
+    load rests on the residue the binding proved where the fragment loaded
+    single elements: the code such a bundle may hold, and a stage of it,
+    narrow the stores alone."""
+    code, staged = _held_codes(doubled_rows, 1021, cute_store_packet_tiers=True)
+    assert code == staged
+    assert _row_arms(code, "x", "out") == _WHOLE_LOAD_ARMS
+    assert code != _contiguous_code(doubled_rows, 1021, cute_store_packet_tiers=True)
+
+
+@pytest.mark.parametrize("tiers", [False, True])
+def test_rows_the_wrapper_places_keep_the_element_loop_of_their_extremum(
+    tiers: bool,
+) -> None:
+    """The packets of an extremum's lanes and the narrower loads rest on
+    their tensor as the trace saw it: the base that aligns them, the
+    strides that put a row's packets on a boundary.  The rows of
+    ``doubled_placed_rows_running_max`` start one bf16 element into their
+    storage in this call and at offset 0 in the trace,
+    and such a loop loaded single elements, which is right for any tensor.
+    So a loop with a tensor that the wrapper may have moved stays the
+    element loop it was, with or without the knob, where the kernel over
+    its input, which no wrapper statement moves, takes packets
+    (test_an_unversioned_aot_bundle_keeps_an_extremums_lanes renders it)."""
+    x = torch.zeros(64 * 1018 + 8, dtype=torch.bfloat16)[1:-7].view(64, 1018)
+    with mock_cuda_unavailable(), cpu_render_target():
+        bound = cpu_bind(doubled_placed_rows_running_max, (x,))
+        code = bound.to_code(
+            bound.config_spec.normalized_config(
+                helion.Config(**_config(256, 8, cute_store_packet_tiers=tiers))
+            )
+        )
+    assert "cute.arch.fmax(" in code and "float('-inf')" in code
+    assert "ir.VectorType.get(" not in code and "_cute_store_u16_vec(" not in code
+    assert ".iterator.toint() %" not in code
+
+
+def test_a_load_of_rows_the_wrapper_places_stays_a_single_element() -> None:
+    """... and a loop with no extremum in its lanes narrows no load of such
+    rows: ``doubled_placed_rows`` moves single elements with the knob, as
+    it does without it
+    (test_a_load_from_rows_at_the_stored_rows_phase_narrows_with_the_store
+    has the narrower loads of rows that no wrapper statement moves)."""
+    x = torch.zeros(64 * 1018 + 8, dtype=torch.bfloat16)[1:-7].view(64, 1018)
+    codes = []
+    with mock_cuda_unavailable(), cpu_render_target():
+        bound = cpu_bind(doubled_placed_rows, (x,))
+        for knobs in ({"cute_store_packet_tiers": True}, {}):
+            config = helion.Config(**_config(256, 8, **knobs))
+            codes.append(bound.to_code(bound.config_spec.normalized_config(config)))
+    code = codes[0]
+    assert code == codes[1]
+    assert "cute.arch.fmax(" not in code and ".iterator.toint() %" not in code
+    assert "ir.VectorType.get(" not in code and "_cute_store_u16_vec(" not in code
+
+
+def _sized_code(kernel: helion.Kernel, *sizes: object, **knobs: object) -> str:
+    """``kernel`` bound on 64 contiguous bf16 rows of 1018 elements and
+    ``sizes``, at the config its normalization makes of ``knobs``.  The
+    stored rows of these kernels take no packet (origin/main proves no base
+    for an allocation that the binding's key does not size), so the
+    normalization reads ``cute_store_packet_tiers`` as False."""
+    x = torch.zeros(64, 1018, dtype=torch.bfloat16)
+    with mock_cuda_unavailable(), cpu_render_target():
+        bound = cpu_bind(kernel, (x, *sizes))
+        config = bound.config_spec.normalized_config(
+            helion.Config(**_config(256, 8, **knobs))
+        )
+        assert not config.get("cute_store_packet_tiers")
+        return bound.to_code(config)
+
+
+@pytest.mark.parametrize(("pitch", "tiers"), [(2048, None), (1000, True)])
+def test_rows_a_number_sizes_keep_the_element_loop_of_their_extremum(
+    pitch: int, tiers: bool | None
+) -> None:
+    """A binding keys a plain number argument by its type alone
+    (KNOWN_GAPS.md, dispatch-does-not-key-guarded-values), so the rows of
+    an allocation that the number sizes are the traced stride apart only in
+    the calls whose number gives that stride.  Without the knob: ``out`` of
+    ``doubled_rows_running_max_sized_by`` has rows of 1024 elements traced
+    at 2048, a multiple of the packet, as at every ``pitch`` of 1024 or
+    more, and of 1019 in a call at 1019, which the same binding serves.  A
+    packet of the extremum's lanes would store it on that traced stride
+    with no test of the launched one (its one arm tested the rows of ``x``
+    alone), where the element loop is right for any.  With the knob: rows
+    of 1018 traced at 1000.  So a loop with a tensor that the wrapper
+    sizes by such a number (``_untraced_tensors``) stays the element loop
+    it was, without the knob and with it."""
+    knobs = {} if tiers is None else {"cute_store_packet_tiers": tiers}
+    code = _sized_code(doubled_rows_running_max_sized_by, pitch, **knobs)
+    assert "cute.arch.fmax(" in code and "float('-inf')" in code
+    assert "ir.VectorType.get(" not in code and "_cute_store_u16_vec(" not in code
+
+
+_limits = ModuleType("limits")
+_limits.pitch = 1024
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _doubled_rows_running_max_sized_by_a_module(
+    x: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``doubled_rows_running_max`` into rows whose distance the wrapper
+    reads from a module at each call: 1024 in the trace."""
+    m, n = x.shape
+    out = torch.empty((m, _limits.pitch), dtype=x.dtype, device=x.device)
+    row_max = torch.empty([m], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(m):
+        run_max = hl.full([tile_m], float("-inf"), dtype=torch.float32)
+        for tile_n in hl.tile(n):
+            v = x[tile_m, tile_n].to(torch.float32)
+            out[tile_m, tile_n] = (v * 2.0).to(out.dtype)
+            run_max = torch.maximum(run_max, torch.amax(v, dim=-1))
+        row_max[tile_m] = run_max
+    return out, row_max
+
+
+def test_rows_a_module_sizes_keep_the_element_loop_of_their_extremum() -> None:
+    """... and so where the wrapper reads the rows' distance from a module
+    at each call: the trace has the attribute's value as a literal, 1024,
+    which no key holds (``traced_tensor_test``), and a later call with
+    1019 has rows that start off the packet."""
+    code = _sized_code(_doubled_rows_running_max_sized_by_a_module)
+    assert "cute.arch.fmax(" in code and "float('-inf')" in code
+    assert "ir.VectorType.get(" not in code and "_cute_store_u16_vec(" not in code
+
+
+_FOLDED_LOADS = """
+def kernel(src, out, start, length):
+    for lane_1 in range(2):
+        for vec_lane_1 in cutlass.range_constexpr(4):
+            address = cutlass.Int32(start) + cutlass.Int32(lane_1) * 5 + cutlass.Int32(vec_lane_1)
+            value = (src.iterator + cutlass.Int32(address) * cutlass.Int32(src.layout.stride[0])).load()
+            total = total + value
+        folded = _cute_grouped_reduce_warp(total, lambda a, b: a + b, 0.0, 32)
+"""
+
+
+def test_a_pointwise_loop_that_spells_an_infinity_takes_packets_too() -> None:
+    """The vectorizer reads the DSL's extrema and the constants
+    ``float('inf')``, ``float('-inf')`` and ``float('nan')`` as values
+    whatever their role, so a pointwise loop that adds or fills with one
+    takes packets as a loop that accumulates an extremum does: where its
+    storage is proven apart and no unversioned AOT bundle may hold the
+    code.  Elsewhere it stays the element loop it was."""
+    source = SOURCE.replace("value * 1.25 + 2", "value + cutlass.Float32(float('inf'))")
+    assert source != SOURCE
+    assert rewrite(source)[1] == 1
+    assert rewrite(source, unversioned_aot=True)[1] == 0
+    unproven = MemoryFacts(
+        tensors=frozenset({"src", "out"}), disjoint=(), written=frozenset({"out"})
+    )
+    assert rewrite(source, memory=unproven)[1] == 0
+
+
+def test_a_load_in_a_lane_loop_that_is_folded_keeps_its_one_guard() -> None:
+    """``fold_lane_reductions`` reads lane bodies of straight-line
+    statements and top-level ``if``s.  The tiers of a load are an ``if`` in
+    an ``else``, so a load in a lane loop whose reductions that pass folds
+    keeps the one guard it has without the knob."""
+    sites = fold_sites(ast.parse(_FOLDED_LOADS).body[0].body)  # type: ignore[attr-defined]
+    tiers, changed = rewrite(_FOLDED_LOADS, store_tiers=True)
+    assert changed == 1 and ast.unparse(tiers).count("ir.VectorType.get(") == 3
+    folded, changed = rewrite(_FOLDED_LOADS, store_tiers=True, fold_sites=sites)
+    assert changed == 1 and ast.unparse(folded).count("ir.VectorType.get(") == 1
+    plain, _changed = rewrite(_FOLDED_LOADS, fold_sites=sites)
+    assert ast.unparse(folded) == ast.unparse(plain)
+
+
+def test_a_load_beside_rows_a_number_sizes_stays_a_single_element() -> None:
+    """... and such a loop narrows no load: traced at 1000,
+    ``doubled_rows_sized_by`` stores into rows 1018 elements apart, an even
+    number, and a later call at 1019 into rows that start at odd elements.
+    Its stores take no packet, so with the knob as without it the loop
+    moves single elements
+    (test_a_load_from_rows_at_the_stored_rows_phase_narrows_with_the_store
+    has the arms of a kernel whose rows the trace holds)."""
+    code = _sized_code(doubled_rows_sized_by, 1000, cute_store_packet_tiers=True)
+    assert code == _sized_code(doubled_rows_sized_by, 1000)
+    assert "ir.VectorType.get(" not in code and "_cute_store_u16_vec(" not in code
+
+
+def test_a_load_beside_rows_a_dimension_sizes_stays_a_single_element() -> None:
+    """A binding with dynamic shapes has the same rows without a number:
+    the trace of ``doubled_rows_sized_by_a_dim`` takes ``max(driver.size(0),
+    1018)`` for the literal 1018 under a guard that only bounds the size,
+    and the binding's key holds no such guard (the same entry), so a
+    driver of 1019 elements is served by the binding of one of 507 and
+    stores into rows that start at odd elements.  A wrapper allocation
+    with a literal stride that the key does not hold is such a tensor
+    too: the loop moves single elements, with the knob as without it."""
+    driver = torch.zeros(507)
+    code = _sized_code(
+        doubled_rows_sized_by_a_dim, driver, cute_store_packet_tiers=True
+    )
+    assert code == _sized_code(doubled_rows_sized_by_a_dim, driver)
+    assert "ir.VectorType.get(" not in code and "_cute_store_u16_vec(" not in code
+
+
+@pytest.mark.parametrize("tiers", [False, True])
+def test_an_unversioned_aot_bundle_keeps_an_extremums_lanes(tiers: bool) -> None:
+    """... and the lanes that accumulate an extremum stay single elements
+    there, with or without the knob, as before they took packets."""
+    code, staged = _held_codes(
+        doubled_rows_running_max, 1018, cute_store_packet_tiers=tiers
+    )
+    assert code == staged
+    assert "cute.arch.fmax(" in code and "float('-inf')" in code
+    assert "ir.VectorType.get(" not in code and "_cute_store_u16_vec(" not in code
+    assert "ir.VectorType.get(" in _contiguous_code(
+        doubled_rows_running_max, 1018, cute_store_packet_tiers=tiers
+    )
+
+
+def test_a_load_narrows_beside_a_store_where_the_storage_is_proven_apart() -> None:
+    """A fragment that fails a load's guard ran the element loop, one load
+    and one store at a time, and with narrower loads it loads every lane
+    ahead of its stores.  The binding's key holds the caller's output apart
+    from the input; the code of calls that nothing holds to that key
+    narrows the stores alone (``MemoryFacts.proven_apart``)."""
+    with mock_cuda_unavailable(), cpu_render_target():
+        args = tuple(torch.zeros(64, 1021, dtype=torch.bfloat16) for _ in range(2))
+        bound = cpu_bind(doubled_rows_into, args)
+        config = bound.config_spec.normalized_config(
+            helion.Config(**_config(256, 8, cute_store_packet_tiers=True))
+        )
+        assert _row_arms(bound.to_code(config), "x", "out")[2:4] == [
+            ("4", "4", {4: 2}, 2, 0),
+            ("2", "2", {2: 4}, 4, 0),
+        ]
+        for context in codes_not_held_to_the_storage_facts(bound).values():
+            with context():
+                code = bound.to_code(config)
+            assert _row_arms(code, "x", "out") == _WHOLE_LOAD_ARMS
+
+
+@pytest.mark.parametrize("tiers", [False, True])
+def test_an_extremums_lanes_take_packets_where_the_storage_is_proven_apart(
+    tiers: bool,
+) -> None:
+    """... and so for the lanes that store beside an extremum: elements in
+    the code of calls that nothing holds to the binding's key, as before
+    such a loop took packets."""
+    with mock_cuda_unavailable(), cpu_render_target():
+        args = tuple(torch.zeros(64, 1018, dtype=torch.bfloat16) for _ in range(2))
+        bound = cpu_bind(doubled_rows_running_max_into, args)
+        config = bound.config_spec.normalized_config(
+            helion.Config(**_config(256, 8, cute_store_packet_tiers=tiers))
+        )
+        own = bound.to_code(config)
+        assert "ir.VectorType.get(" in own and "_cute_store_u16_vec(" in own
+        for context in codes_not_held_to_the_storage_facts(bound).values():
+            with context():
+                code = bound.to_code(config)
+            assert "cute.arch.fmax(" in code
+            assert "ir.VectorType.get(" not in code
+            assert "_cute_store_u16_vec(" not in code
+
+
+def _warp_seeds(spec: ConfigSpec) -> list[dict[str, object]]:
+    """The compiler seeds that put one warp on the tile, a row a CTA
+    (``cute_tile_vec_warp_reduce``): their tile, lanes and tier knob."""
+    return [
+        {
+            key: seed.config[key]
+            for key in ("block_sizes", "cute_vector_widths", "cute_store_packet_tiers")
+            if key in seed.config
+        }
+        for seed in spec.compiler_seed_configs
+        if seed.config.get("num_threads") == [0, 32]
+        and seed.config["block_sizes"][0] == 1
+        and seed.config["block_sizes"][1] < 1024
+    ]
+
+
+def test_a_tile_of_two_element_sizes_seeds_the_narrow_elements_whole_packet() -> None:
+    """bf16 rows beside an fp32 bias: the one-warp seed has the fp32
+    packet's four lanes, and a second one the bf16 packet's eight, with the
+    tiers on for the store along the tile.  With them the row loads one
+    packet and the bias two in every tier, and the store narrows with its
+    rows.  A tile of one element size has the one seed, without the knob."""
+    with mock_cuda_unavailable(), cpu_render_target():
+        x = torch.zeros(64, 1024, dtype=torch.bfloat16)[:, :1018]
+        bound = cpu_bind(biased_rows_running_max, (x, torch.zeros(1018)))
+        spec = bound.config_spec
+        assert _warp_seeds(spec) == [
+            {"block_sizes": [1, 128], "cute_vector_widths": [1, 4]},
+            {
+                "block_sizes": [1, 256],
+                "cute_vector_widths": [1, 8],
+                "cute_store_packet_tiers": True,
+            },
+        ]
+        (wide,) = (
+            seed
+            for seed in spec.compiler_seed_configs
+            if seed.config.get("cute_store_packet_tiers") is True
+        )
+        normalized = spec.normalized_config(wide)
+        assert normalized.config["cute_store_packet_tiers"] is True
+        code = bound.to_code(normalized)
+        one_size = cpu_bind(
+            doubled_rows_running_max, (torch.zeros(64, 1018, dtype=torch.bfloat16),)
+        )
+        assert _warp_seeds(one_size.config_spec) == [
+            {"block_sizes": [1, 256], "cute_vector_widths": [1, 8]}
+        ]
+    arms = _store_arms(code)
+    assert [
+        (
+            _checked_lanes(head, "out"),
+            body.count("ir.VectorType.get([8], cutlass.Uint16"),
+            body.count("ir.VectorType.get([4], cutlass.Uint32"),
+            body.count("_cute_store_u16_vec("),
+        )
+        for head, body in arms[:-1]
+    ] == [("8", 1, 2, 1), ("4", 1, 2, 2), (None, 1, 2, 4)]
+    assert ".load()" in arms[-1][1]
 
 
 def test_without_the_knob_the_code_is_unchanged() -> None:
@@ -530,20 +1020,28 @@ def test_rows_aligned_to_the_lanes_read_the_knob_off() -> None:
 def test_a_loop_that_begins_off_its_lanes_keeps_the_knob_on_aligned_rows() -> None:
     """The rows' alignment says nothing where the tiles begin at a column
     the caller chooses: the lane-zero offset is guarded at run time, the
-    tiers hang on that guard, and the knob stays on.  This pins the
-    normalization and the generated arms only: this kernel loads along the
-    columns it stores, every arm keeps the loads' whole packets, and a
-    fragment that is off the store's boundary is off theirs, so its narrower
-    arms do not run (``row_fill_from`` is the kernel whose arms do)."""
+    tiers hang on that guard, and the knob stays on.  A kernel that loads
+    along the columns it stores narrows its loads with the store, into the
+    caller's tensor (``test_cute_store_packet_tiers_cuda.py`` runs the
+    arms) and into one that it makes like ``x``: the number says where the
+    tiles begin and sizes no tensor, so every launch has the output with
+    the layout of the trace (``_untraced_tensors``)."""
+    loads = re.compile(r"ir\.VectorType\.get\(\[(\d+)\]")
     with mock_cuda_unavailable(), cpu_render_target():
         x = torch.zeros(64, 1024, dtype=torch.bfloat16)
-        bound = cpu_bind(doubled_rows_from, (x, 3))
-        spec = bound.config_spec
-        (block,) = spec.cute_store_tier_blocks
-        assert spec.cute_store_tier_row_multiples == {block: 1}
-        kept, off, forced = _knob_off_and_forced(bound, _config(256, 8))
-        assert kept is True
-        assert forced.count("_vec(") > off.count("_vec(")
+        for kernel, args in (
+            (doubled_rows_from_into, (x, torch.zeros_like(x), 3)),
+            (doubled_rows_from, (x, 3)),
+        ):
+            bound = cpu_bind(kernel, args)
+            spec = bound.config_spec
+            (block,) = spec.cute_store_tier_blocks
+            assert spec.cute_store_tier_row_multiples == {block: 1}
+            kept, off, forced = _knob_off_and_forced(bound, _config(256, 8))
+            assert kept is True
+            assert forced.count("_vec(") > off.count("_vec(")
+            assert set(loads.findall(off)) == {"8"}
+            assert set(loads.findall(forced)) == {"8", "4", "2"}
 
 
 def test_witnesses_follow_the_normalization_where_a_loop_begins_off_its_lanes() -> None:
@@ -551,10 +1049,10 @@ def test_witnesses_follow_the_normalization_where_a_loop_begins_off_its_lanes() 
     are aligned to every packet, but the tiles are not, so the knob stays on
     (as above) and changes the code.  The witnesses read the same facts as
     the normalization: the seeds whose lanes keep the knob carry one, and it
-    renders tiers its carrier does not.  (Like the kernel above this one
-    loads along the columns it stores, so those arms do not run and its
-    witnesses time their carriers' code: what normalization keeps on without
-    need, the witnesses cover without need.)"""
+    renders tiers its carrier does not.  A fragment three elements into
+    its row is off every packet, so these arms do not run and the witnesses
+    time their carriers' code: what normalization keeps on without need,
+    the witnesses cover without need."""
     with mock_cuda_unavailable(), cpu_render_target():
         x = torch.zeros(64, 1024, dtype=torch.bfloat16)
         bound = cpu_bind(doubled_rows_past_three, (x,))
@@ -611,6 +1109,66 @@ def _guard_holds(test: ast.expr, row: int) -> bool:
         "lane_base_1": 0,
     }
     return bool(eval(compile(ast.Expression(test), "<guard>", "eval"), names))
+
+
+_placed = ModuleType("placed")
+_placed.pitch = 1018
+
+
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    cute_rng_stream="philox4",
+    ignore_warnings=[exc.TensorOperationInWrapper],
+)
+def _noisy_placed_rows(backing: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """``noisy_rows`` from a view of ``backing`` whose rows the wrapper
+    places ``_placed.pitch`` elements apart, a value it reads at each call
+    and the trace has as a literal, into the caller's tensor."""
+    m, n = out.shape
+    v = backing.as_strided((m, n), (_placed.pitch, 1), 0)
+    for tile_m in hl.tile(m):
+        for tile_n in hl.tile(n):
+            out[tile_m, tile_n] = v[tile_m, tile_n] + hl.rand(
+                [tile_m, tile_n], seed=123
+            )
+    return out
+
+
+def test_a_load_beside_a_philox_packet_narrows_as_in_a_lane_loop() -> None:
+    """The Philox lowering's call of the vectorizer says of the code what
+    the lane loops' pass says.  A load beside the random call narrows with
+    the store's tiers; it keeps its whole packets in code that an
+    unversioned AOT bundle may hold (``noisy_rows`` allocates its output
+    like ``x``, so nothing else keeps them).  Where the wrapper places the
+    loaded rows (``_noisy_placed_rows``) origin/main proves no base for
+    them, and they move single elements."""
+    # Rows of 1018 fp32 elements: the odd rows are half a packet off the
+    # 16-byte boundary.
+    x = torch.zeros(64, 1018)
+    placed = (torch.zeros(64 * 1018), torch.zeros(64, 1018))
+    widths = {}
+    with mock_cuda_unavailable(), cpu_render_target():
+        for kernel, args, held in (
+            (noisy_rows, (x,), False),
+            (noisy_rows, (x,), True),
+            (_noisy_placed_rows, placed, False),
+        ):
+            bound = cpu_bind(kernel, args)
+            bound.config_spec.unversioned_aot_owner = held
+            config = _config(128, 4, cute_rng_packet=True, cute_store_packet_tiers=True)
+            code = bound.to_code(
+                bound.config_spec.normalized_config(helion.Config(**config))
+            )
+            assert "philox_packet_" in code
+            loads = re.findall(r"ir\.VectorType\.get\(\[(\d+)\]", code)
+            widths[kernel.fn.__name__, held] = loads
+    assert widths == {
+        ("noisy_rows", False): ["4", "2", "2"],
+        ("noisy_rows", True): ["4", "4"],
+        # (origin/main gives the rows of a kernel that places a view no packet)
+        ("_noisy_placed_rows", False): [],
+    }
 
 
 def test_a_philox_packet_stores_in_tiers_too() -> None:

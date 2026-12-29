@@ -47,7 +47,11 @@ grep for it.
 `lower_to_device_ir`; `BoundKernel` then calls `generate_ast` per config and
 the launcher runs the module.  The CuTe backend plugs in at these points:
 
-1. **Host rewrites** -- `CuteBackend.customize_ast`: `online_to_3pass`
+1. **Host rewrites** -- `CuteBackend.customize_ast`: first
+   `dependent_sweep_fission` (`apply_dependent_sweep_fission`, when the bind
+   planned the two roots of a column loop whose slice store needs a
+   reduction of the slice: it is planned on the kernel as written), then
+   `online_to_3pass`
    (`rewrite_online_to_3pass`), `materialized_fission`
    (`apply_materialized_fission`, when the bound kernel recorded a fission
    plan), `full_slice_matmul` (`stripmine_full_slice_matmuls`),

@@ -124,6 +124,8 @@ from ..fragment_knobs import register_fragment_vector_io_coverage
 from ..fragment_knobs import register_fragment_warp_producer_regions_coverage
 from ..fragment_knobs import register_fragment_warp_results_coverage
 from ..fragment_knobs import register_fragment_warp_scan_coverage
+from ..search_surface import _cute_reduction_plans
+from ..search_surface import _flattens_a_row_load
 from ..search_surface import _realigns_a_packet_load
 from ..search_surface import _rolls_a_byte_packet_row
 from ..search_surface import _splittable_store_tier_blocks
@@ -292,6 +294,7 @@ from .cute_transposed_sum_seeds import CuteTransposedSumSeedsHeuristic
 from .cute_unrolled_masked_rows import CuteUnrolledMaskedRowHeuristic
 from .cute_unrolled_masked_rows import unrolled_masked_row_seed_configs
 from .cute_warp_atomic import CuteWarpAtomicHeuristic
+from .cute_window_span_seeds import CuteWindowSpanSeedsHeuristic
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -430,6 +433,7 @@ _CUTE_HEURISTIC_CLASSES: tuple[AutotunerHeuristicType, ...] = (
     CuteCoalescedTransposeCopyHeuristic,
     CuteFragmentWideCtaHeuristic,
     CuteCarriedFoldHeuristic,
+    CuteWindowSpanSeedsHeuristic,
 )
 
 
@@ -1557,6 +1561,107 @@ def register_compensated_sums_coverage(env: CompileEnvironment) -> None:
     )
 
 
+def register_unswitch_selects_coverage(env: CompileEnvironment) -> None:
+    """Cover ``cute_unswitch_selects`` on the first compiler seeds.
+
+    The knob is off by default, so every seed renders as before.  The pass
+    copies a loop under a condition the loop does not change, whatever the
+    lanes a thread walks a trip, so every seed of a kernel with such a
+    select carries a witness.  A witness is an extra candidate, measured
+    like any other, and the seed's own code where the pass takes no loop (a
+    loop that holds a cross-thread reduce keeps its form).
+    """
+    if not env.config_spec.cute_invariant_select_sites:
+        return
+    _register_knob_witnesses(
+        env, key="cute_unswitch_selects", mechanism="cute.unswitch_selects"
+    )
+
+
+def register_realign_reduction_rows_coverage(env: CompileEnvironment) -> None:
+    """Cover ``cute_realign_reduction_rows`` on the first compiler seeds
+    that roll a reduction along rows that can start off a 16-byte packet
+    boundary (``cute_off_grid_reduction_row_blocks``).
+
+    The knob is off by default, so every seed renders as before.  A witness
+    runs the rolled row loop on the packets' grid of its row: whole packets
+    where the seed's lanes load single elements, the same elements through
+    the same arithmetic, an extra candidate measured like any other.
+
+    The shifted loop needs lanes of the vector width, which a rolled
+    reduction's lanes take only where the width divides a thread's elements
+    of a chunk (``looped_reduction_lanes``).  A seed of such a kernel rarely
+    asks for that: without the shift its rows load no packet, whatever the
+    lanes.  So a carrier is the seed with each such chunk at one vector a
+    thread (its threads times the width it asks for), where the seed's own
+    chunk gives its lanes no width.  A seed that asks for no width along
+    such a row carries no witness: its lanes are single elements with the
+    knob as well, and the witness would render the seed's own code.
+
+    The group is registered where no seed carries a witness too.  A group
+    owns its field, so the random initial population keeps the knob off, as
+    before the knob existed; the search flips it from the seeds.
+    """
+    spec = env.config_spec
+    key = "cute_realign_reduction_rows"
+    blocks = spec.cute_off_grid_reduction_row_blocks
+    if key not in spec._flat_fields():
+        return
+    seeds = _carrier_seeds(
+        env,
+        [
+            seed
+            for _flat, seed in spec.create_config_generation().seed_flat_config_pairs()
+        ],
+    )
+
+    def carrier(seed: Config) -> Config | None:
+        """``seed`` with every rolled chunk along off-grid rows at one
+        vector a thread; None where no such row's lanes take a width."""
+        loops = seed.config.get("reduction_loops")
+        widths = seed.config.get("cute_vector_widths")
+        if not isinstance(loops, list):
+            return None
+        loops = list(loops)
+        widths = list(widths) if isinstance(widths, list) else None
+        shifted = False
+        for plan in _cute_reduction_plans(spec, seed.config):
+            if plan.block_id not in blocks:
+                continue
+            slot = spec.reduction_loops.block_id_to_index(plan.block_id)
+            if loops[slot] is None:
+                continue
+            if plan.rolled_width > 1:
+                shifted = True
+                continue
+            width = (
+                spec.cute_vector_widths.config_get(widths, plan.block_id, 1)
+                if widths is not None
+                else 1
+            )
+            if width <= 1:
+                continue
+            shifted = True
+            loops[slot] = plan.threads * width
+        if not shifted:
+            return None
+        return Config.from_dict(deepcopy(seed.config) | {"reduction_loops": loops})
+
+    candidates: list[Config] = []
+    for seed in seeds:
+        candidate = carrier(seed)
+        if candidate is not None and candidate not in candidates:
+            candidates.append(candidate)
+    _register_knob_witnesses(
+        env,
+        key=key,
+        mechanism="cute.realign_reduction_rows",
+        carries=lambda seed: seed.config.get(key) is not True,
+        candidates=candidates,
+        own_without_witnesses=True,
+    )
+
+
 def register_lane_quotients_coverage(env: CompileEnvironment) -> None:
     """Cover ``cute_lane_quotients`` on the first compiler seeds that fold
     every reduction across a thread group of one warp.
@@ -1931,6 +2036,8 @@ def register_coverage_groups(env: CompileEnvironment, device_ir: DeviceIR) -> No
     register_idle_blocks_coverage(env)
     register_fixed_point_sums_coverage(env, device_ir)
     register_compensated_sums_coverage(env)
+    register_unswitch_selects_coverage(env)
+    register_realign_reduction_rows_coverage(env)
     register_lane_quotients_coverage(env)
     register_uniform_lane_compares_coverage(env)
     if env.config_spec.cute_share_invariant_operand_fires is None:
@@ -2135,6 +2242,7 @@ def register_coverage_groups(env: CompileEnvironment, device_ir: DeviceIR) -> No
         env, device_ir, resource_carrier=resource_carrier
     )
     register_realign_packet_loads_coverage(env)
+    register_merged_flat_packets_coverage(env)
 
 
 def register_early_sweep_loads_coverage(env: CompileEnvironment) -> None:
@@ -2328,6 +2436,44 @@ def register_realign_packet_loads_coverage(env: CompileEnvironment) -> None:
     )
 
 
+def register_merged_flat_packets_coverage(env: CompileEnvironment) -> None:
+    """Cover ``cute_merged_flat_packets`` on the first compiler seeds that
+    flatten a tile loading rows along its last block with vector lanes that
+    cross the rows of a tensor which is contiguous across them
+    (``_flattens_a_row_load``).
+
+    The knob is off by default, so every seed renders as before.  A witness
+    loads a tensor that is contiguous across the dims a packet crosses (a
+    part of a concatenation whose rows are no multiple of the packet) in
+    packets, instead of single elements behind a division and a remainder:
+    the same values, an extra candidate measured like any other.  Where the
+    knob leaves the kernel or the loop alone (a tensor that the wrapper may
+    have moved, or that not every launch has with the layout of the trace)
+    a witness renders its seed's code, and the search drops it.  A seed
+    that does not flatten, or whose packets cross no dim, has no coordinates
+    to join, and no witness is planted on it: the knob changes its code
+    only where a flat tile stores into an output it does not cover (the
+    packed store, ``search_surface.merged_flat_packets_offered``), which the
+    search reaches by flipping the knob.  A seed that already sets the knob
+    is its own witness.
+
+    The group is registered where no seed carries a witness too.  A group
+    owns its field, so the random initial population keeps the knob off, as
+    before the knob existed; the search flips it from the seeds.
+    """
+    spec = env.config_spec
+    key = "cute_merged_flat_packets"
+    _register_knob_witnesses(
+        env,
+        key=key,
+        mechanism="cute.merged_flat_packets",
+        carries=lambda seed: (
+            seed.config.get(key) is not True and _flattens_a_row_load(spec, seed.config)
+        ),
+        own_without_witnesses=True,
+    )
+
+
 def register_bool_byte_packets_coverage(env: CompileEnvironment) -> None:
     """Cover ``cute_bool_byte_packets`` on the first compiler seeds whose
     looped reductions or persistent vector rows can take a bool row's byte
@@ -2476,15 +2622,13 @@ def register_store_packet_tiers_coverage(env: CompileEnvironment) -> None:
     (``_splittable_store_tier_blocks``), and the witness would be the seed
     again.  A seed that already sets the knob is its own witness.
 
-    The test reads the stored tensors only.  Every tier keeps the loop's
-    packet loads whole, under their own alignment guard, so where the loop
-    loads along its tile from rows at the stored rows' phase (``out = f(x)``
-    over two tensors of one row stride) a row that fails the store's guard
-    fails the load's too and runs the scalar loop: the narrower arms are
-    emitted and never taken, and such a witness times its carrier's code.
-    The knob changes what runs where the loads' rows are aligned and the
-    stored rows are not (a padded input beside a contiguous output), or
-    where the stored value is not loaded along the tile.
+    The test reads the stored tensors only.  A load along the tile steps
+    through the tiers as the stores do, so a loop that loads from rows at
+    the stored rows' phase (``out = f(x)`` over two tensors of one row
+    stride) runs its narrower arms on the rows that fail the whole packet's
+    guard.  A loop whose loaded rows alone are off the packet (a contiguous
+    input beside a padded output) has no store to split: the knob reads off
+    there and those rows run the scalar loop, with or without it.
 
     The seeds that run the loop over several tiles come first, and a seed
     whose tile covers the loop's extent carries a witness only where none of

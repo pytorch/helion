@@ -112,6 +112,8 @@ from .lane_loops.markers import _grouped_two_stage_reduce_stmts
 from .lane_loops.markers import _grouped_warp_reduce_expr
 from .lane_loops.markers import _lane_reduce_marker_expr
 from .lane_loops.owner_guards import _has_impure_inline_asm
+from .lane_memory_order import device_ir_stores_stand_alone
+from .lane_memory_order import unversioned_aot_holds_the_code
 from .math_templates import argreduce_candidate_expr
 from .matmul_fallback import _widen_lane_layout_for_barrier_phases
 from .packet_scans import PacketScanRow
@@ -3120,6 +3122,14 @@ class CutePersistentReductionEmitter(
         )
 
 
+def _is_empty_list_binding(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Assign)
+        and isinstance(node.value, ast.List)
+        and not node.value.elts
+    )
+
+
 class CuteLoopedReductionEmitter(
     CuteReductionEmitter[LoopedReductionStrategy], LoopedReductionEmitter
 ):
@@ -3802,6 +3812,61 @@ class CuteLoopedReductionEmitter(
         context.lane_body = None
         context.vec_stores = []
         context.vec_lane_var = None
+        context.row_shift_var = None
+        context.row_shift_stmt = None
+        context.row_shift_set = False
+        context.row_shift_phase = None
+        context.chunk_full_stmt = None
+        context.row_phase_terms = []
+        # ``cute_realign_reduction_rows``: the row's loop runs on the
+        # packets' grid, ``shift`` elements ahead of the row, so a row whose
+        # first element is off a packet boundary still moves whole packets;
+        # its first and last chunks, which straddle the row's ends, move by
+        # element (the whole-chunk predicate and the tail forms of a row
+        # that its packets do not divide).  Only a masked roll on one CTA
+        # whose trips are the loop's own, and no argmin/argmax: a masked
+        # lane ahead of the row has an index below every element's, which
+        # wins a tie on the identity (``rolled_reduction_row_blocks``).
+        # Not where the config loads packets through an index in the row
+        # (``loads_indexed_packets``): what proves those holds a chunk to
+        # the multiples of the packet from the row's start.
+        # Not in code that an unversioned AOT bundle may hold, the binding's
+        # own or that of a kernel whose stage it is
+        # (``unversioned_aot_holds_the_code``): such a bundle launches the code
+        # for inputs at any base residue, where these rows loaded single
+        # elements at any address before the knob.  And only where every
+        # tensor the kernel stores through is proven apart from the others
+        # it names, for every call of the code, and is reached at one
+        # subscript (``device_ir_stores_stand_alone``; the first is what
+        # ``cute_realign_packet_loads`` asks of the finished kernel): a
+        # chunk on the grid loads its packets ahead of its lanes' stores,
+        # which flush behind them, where the loop as written stored a
+        # lane's element ahead of a later load or store of it.
+        realign = (
+            state.config.config.get("cute_realign_reduction_rows") is True
+            and not unversioned_aot_holds_the_code(env)
+            and vec > 1
+            and not _block_has_indexed_reduction(strategy.fn, strategy.block_index)
+            and not loads_indexed_packets(state.config, state.codegen, block_index)
+            and reduction_lane_var is not None
+            and strategy._mask_var is not None
+            and strategy._cute_rolled_cluster_n <= 1
+            and state.device_function.cute_state.lanes.dynamic_reduction_trips.get(
+                offset_var
+            )
+            is None
+            # (An extent over a block size has no trip count either, and
+            # its host check does not allow for the trip that the shift
+            # can add: ``_check_block_sized_extent``.)
+            and isinstance(
+                _cute_extent_under_config(
+                    env.specialize_expr(env.block_sizes[block_index].numel),
+                    state.device_function.config,
+                ),
+                sympy.Integer,
+            )
+            and device_ir_stores_stand_alone(state.codegen.codegen_graphs)
+        )
         vec_lane_var: str | None = None
         base_expr: str = ""
         if reduction_lane_var is not None:
@@ -3813,6 +3878,12 @@ class CuteLoopedReductionEmitter(
                     f"* {vec} + "
                     f"cutlass.Int32({reduction_lane_var}) * {strategy._thread_count * vec}"
                 )
+                if realign:
+                    context.row_shift_var = strategy.fn.new_var(
+                        f"reduction_row_shift_{block_index}", dce=False
+                    )
+                    base_expr = f"({base_expr}) - {context.row_shift_var}"
+                    strategy._cute_reduction_chunk_uniform_mask = False
                 if consume_unroll:
                     vec_lane_var = strategy.fn.new_var(
                         f"reduction_vec_lane_{block_index}",
@@ -3844,6 +3915,11 @@ class CuteLoopedReductionEmitter(
             guard = f"{bound} and " if bound else ""
             if consume_unroll:
                 self.plan_chunk_mask(block_index, strategy._mask_var)
+                if realign:
+                    # A shifted row keeps its elements' bounds and the
+                    # whole-chunk predicate whatever its extent: a chunk
+                    # starts ahead of the row.
+                    strategy._cute_reduction_chunk_uniform_mask = False
         chunk_mask_stmts: list[ast.AST] = []
         if (mask_var := strategy._mask_var) is not None:
             numel_expr = state.sympy_expr(numel)
@@ -3861,22 +3937,32 @@ class CuteLoopedReductionEmitter(
                     # per-element mask and expose the whole-chunk predicate
                     # for the vector fast path; its negation selects the
                     # per-element tail.
+                    # (A shifted row's predicate has a name of its own, by
+                    # which ``whole_chunk_arms`` knows the loops it splits.)
+                    stem = (
+                        "reduction_grid_chunk_full"
+                        if realign
+                        else "reduction_chunk_full"
+                    )
                     context.chunk_full_var = strategy.fn.new_var(
-                        f"reduction_chunk_full_{block_index}", dce=True
+                        f"{stem}_{block_index}", dce=True
                     )
                     strategy.fn.cute_state.lanes.whole_chunk_flags.add(
                         context.chunk_full_var
                     )
-                    chunk_mask_stmts.append(
-                        statement_from_string(
-                            f"{context.chunk_full_var} = {chunk_in_bounds}"
-                        )
+                    chunk_full_stmt = statement_from_string(
+                        f"{context.chunk_full_var} = {chunk_in_bounds}"
                     )
+                    chunk_mask_stmts.append(chunk_full_stmt)
+                    if context.row_shift_var is not None:
+                        assert isinstance(chunk_full_stmt, ast.Assign)
+                        context.chunk_full_stmt = chunk_full_stmt
             if not strategy._cute_reduction_chunk_uniform_mask or not chunk_mask_stmts:
+                in_row = f"{index_var} < {numel_expr}"
+                if context.row_shift_var is not None:
+                    in_row = f"{index_var} >= 0 and {in_row}"
                 inner_body.append(
-                    statement_from_string(
-                        f"{mask_var} = {guard}{index_var} < {numel_expr}"
-                    )
+                    statement_from_string(f"{mask_var} = {guard}{in_row}")
                 )
         body: list[ast.AST] = inner_body
         if reduction_lane_var is not None:
@@ -3896,7 +3982,16 @@ class CuteLoopedReductionEmitter(
                 base_stmt = statement_from_string(
                     f"{context.base_index_var} = {base_expr}"
                 )
+                shift_stmts: list[ast.AST] = []
+                if context.row_shift_var is not None:
+                    shift_stmt = statement_from_string(
+                        f"{context.row_shift_var} = cutlass.Int32(0)"
+                    )
+                    assert isinstance(shift_stmt, ast.Assign)
+                    context.row_shift_stmt = shift_stmt
+                    shift_stmts.append(shift_stmt)
                 lane_body: list[ast.AST] = [
+                    *shift_stmts,
                     base_stmt,
                     *chunk_mask_stmts,
                     vec_for,
@@ -3939,6 +4034,39 @@ class CuteLoopedReductionEmitter(
             demote_reordered_tile_vec_stores(
                 context, self.strategy.fn, context.vloop.body, elementwise=True
             )
+        statement, vloop = context.chunk_full_stmt, context.vloop
+        if (
+            statement is not None
+            and vloop is not None
+            and context.lane_body is not None
+            and vloop in context.lane_body
+            and statement in context.lane_body
+        ):
+            # A shifted row (``cute_realign_reduction_rows``): a chunk moves
+            # as packets where it lies inside the row and every access's
+            # packet is on its tensor's boundary there, by element
+            # otherwise.  The predicate is bound right ahead of the V-loop,
+            # behind the copies of the row indices that the phases read.
+            context.lane_body.remove(statement)
+            statement.value = cast(
+                "ast.expr",
+                expr_from_string(
+                    " and ".join(
+                        f"({term})"
+                        for term in (
+                            ast.unparse(statement.value),
+                            *context.row_phase_terms,
+                        )
+                    )
+                ),
+            )
+            position = context.lane_body.index(vloop)
+            # (ahead of the compile-time lists that collect a packet store's
+            # lanes: each of the two statement lists that ``whole_chunk_arms``
+            # makes of what is behind the predicate fills a list of its own)
+            while position and _is_empty_list_binding(context.lane_body[position - 1]):
+                position -= 1
+            context.lane_body.insert(position, statement)
 
     def rolled_range(
         self,
@@ -3994,6 +4122,11 @@ class CuteLoopedReductionEmitter(
         # leave the loop, and the loop does not end.  The extent of a
         # dynamic roll on one CTA is not fixed here: the host checks it at
         # each launch (``register_dynamic_trip_count``).
+        if strategy.lane_context.row_shift_var is not None:
+            # The shifted row ends up to a packet less one past the extent.
+            range_end = f"{range_end} + {strategy._cute_reduction_vec_width - 1}"
+            if counter_end is not None:
+                counter_end += chunk
         if counter_end is not None and counter_end + chunk > _CUTE_ROLL_INT32_END:
             raise exc.BackendUnsupported(
                 "cute",

@@ -2191,7 +2191,13 @@ def test_gather_tile_seeds_do_not_follow_the_packet_family() -> None:
             ((64, 7, 7), [[64, 1, 4], [64, 1, 2]], False),
         ):
             bound = cpu_bind(padded_window_max, _window(shape))
-            packet_seeds = [seed for seed in _seeds(bound) if not seed.get(_KNOB)]
+            # Beside them, ``CuteWindowSpanSeedsHeuristic`` plants tiles of
+            # whole planes with ``cute_staged_load``.
+            packet_seeds = [
+                seed
+                for seed in _seeds(bound)
+                if not seed.get(_KNOB) and not seed.get("cute_staged_load")
+            ]
             assert bool(packet_seeds) == flattened, shape
             assert all(seed["flatten_loops"] == [True] for seed in packet_seeds)
             seeds = [seed for seed in _seeds(bound) if seed.get(_KNOB)]

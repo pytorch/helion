@@ -1799,6 +1799,18 @@ class ConfigSpec:
         # terms (``compensated_sums.has_compensated_sum_sites``), so
         # ``cute_compensated_sums`` is tunable.
         self.cute_compensated_sum_sites = False
+        # Set by DeviceIR analysis: a select, inside a loop, on a condition
+        # from around the loop (a backend's ``has_invariant_select_sites``),
+        # so ``cute_unswitch_selects`` is tunable.
+        self.cute_invariant_select_sites = False
+        # Set by DeviceIR analysis: the reductions that ``reduction_loops``
+        # may roll along the rows of a tensor of several dims (a backend's
+        # ``rolled_reduction_row_blocks``), where
+        # ``cute_realign_reduction_rows`` is offered, and those of them
+        # whose rows can start off a 16-byte packet boundary in this
+        # binding's layout, where the knob can change the code.
+        self.cute_rolled_reduction_row_blocks: frozenset[int] = frozenset()
+        self.cute_off_grid_reduction_row_blocks: frozenset[int] = frozenset()
         # Set by DeviceIR analysis: two fp64 divisions
         # (``lane_quotients.has_lane_quotient_sites``), so
         # ``cute_lane_quotients`` is tunable.

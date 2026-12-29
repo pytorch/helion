@@ -1420,14 +1420,16 @@ class _LaneFolder:
                 stmt.body = self.visit_block(stmt.body, inner_reads)  # type: ignore[assignment]
                 if not isinstance(stmt, ast.With):
                     stmt.orelse = self.visit_block(stmt.orelse, inner_reads)  # type: ignore[assignment]
-            if isinstance(stmt, ast.For) and isinstance(stmt.target, ast.Name):
-                keys = self.sites_by_lane.get(stmt.target.id)
-                if keys and _reduce_calls(stmt) and _rolled_extent(stmt) != 1:
-                    # A single-lane loop already reduces the whole tile.
-                    result.extend(
-                        self.fold_loop(stmt, keys, set(outside_reads(position)))
+            if folds_lane_loop(stmt, self.sites_by_lane):
+                assert isinstance(stmt, ast.For) and isinstance(stmt.target, ast.Name)
+                result.extend(
+                    self.fold_loop(
+                        stmt,
+                        self.sites_by_lane[stmt.target.id],
+                        set(outside_reads(position)),
                     )
-                    continue
+                )
+                continue
             result.append(stmt)
         return result
 
@@ -2519,6 +2521,22 @@ def _bounds_maximum(node: ast.expr, bounded: set[str]) -> bool:
         and ast.unparse(node.func) in ("cute.math.max", "cute.arch.fmax")
         and len(node.args) == 2
         and any(_bounds_maximum(arg, bounded) for arg in node.args)
+    )
+
+
+def folds_lane_loop(stmt: ast.stmt, sites: Mapping[str, Collection[str]]) -> bool:
+    """Whether ``stmt`` is a lane loop whose reductions this pass folds
+    across its lanes: a loop over a recorded lane variable (``sites``) that
+    still holds a cross-thread reduce and is not a rolled loop over a single
+    lane, which already reduces the whole tile.  The passes ahead of this
+    one ask it of the rolled loops, to leave such a loop's body the
+    straight-line statements the fold reads."""
+    return (
+        isinstance(stmt, ast.For)
+        and isinstance(stmt.target, ast.Name)
+        and bool(sites.get(stmt.target.id))
+        and bool(_reduce_calls(stmt))
+        and _rolled_extent(stmt) != 1
     )
 
 

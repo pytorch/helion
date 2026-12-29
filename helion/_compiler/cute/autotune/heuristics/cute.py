@@ -2388,6 +2388,30 @@ def _cute_tile_inner_block_dtype(
     return best_dtype
 
 
+def _cute_tile_widest_seed_vec(
+    env: CompileEnvironment, device_ir: DeviceIR, block_id: int
+) -> int:
+    """The widest seed vector (``_cute_tile_seed_vec_width_for_dtype``) of
+    the tensors loaded along ``block_id``'s tile: the lanes that give the
+    narrowest loaded element a full 16-byte packet.  ``_cute_tile_vector_axis``
+    names the narrowest of them (fp32's four lanes beside bf16's eight),
+    with which a wider element's loads are one packet too; with these lanes
+    it takes several, and the narrowest element's packet is whole."""
+    tile_extent = _to_sympy(env.block_sizes[block_id].var)
+    widest = 1
+    for graph_info in device_ir.graphs:
+        for node in graph_info.graph.nodes:
+            value = node.meta.get("val")
+            if (
+                node.target is language_load
+                and isinstance(value, torch.Tensor)
+                and value.ndim >= 1
+                and _to_sympy(value.shape[-1]) == tile_extent
+            ):
+                widest = max(widest, _cute_tile_seed_vec_width_for_dtype(value.dtype))
+    return widest
+
+
 def _cute_tile_vector_axis(
     env: CompileEnvironment,
     device_ir: DeviceIR,
@@ -3836,6 +3860,18 @@ class CuteTileVecWarpReduceHeuristic(AutotunerHeuristic):
     reduction stays inside a single warp. Applies only when the
     reduction extent is large enough to amortise the launch cost of
     many CTAs (each row is a CTA) and the dtype admits a vec >= 2.
+
+    Where the tile loads elements of several sizes (bf16 rows beside an
+    fp32 bias), ``V`` is the widest element's packet, half a packet of the
+    narrowest.  A second seed then gives the narrowest element its whole
+    packet (``_cute_tile_widest_seed_vec``; the wider element loads two):
+    twice the elements a thread and a warp's load, and half the trips and
+    the cross-thread combines.  It is two moves from the first seed (the
+    tile and the lanes), and either one alone compiles to element loads or
+    not at all.  Where the loop also stores along its tile, the seed turns
+    ``cute_store_packet_tiers`` on: those lanes are packets on a row that
+    is off their boundary only in tiers, and the knob reads off where the
+    rows are aligned.
     """
 
     name = "cute_tile_vec_warp_reduce"
@@ -3865,6 +3901,40 @@ class CuteTileVecWarpReduceHeuristic(AutotunerHeuristic):
         if axis is None:
             return None
         outer_block_id, inner_block_id, vec, _extent = axis
+        return cls._seed(env, device_ir, outer_block_id, inner_block_id, vec)
+
+    @classmethod
+    def get_seed_configs(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> list[Config] | None:
+        primary = cls.get_seed_config(env, device_ir)
+        axis = _cute_tile_vector_axis(env, device_ir)
+        if primary is None or axis is None:
+            return None
+        outer_block_id, inner_block_id, vec, _extent = axis
+        widest = _cute_tile_widest_seed_vec(env, device_ir, inner_block_id)
+        if widest <= vec:
+            return [primary]
+        wide = cls._seed(
+            env,
+            device_ir,
+            outer_block_id,
+            inner_block_id,
+            widest,
+            store_tiers=inner_block_id in env.config_spec.cute_store_tier_blocks,
+        )
+        return [primary] if wide is None else [primary, wide]
+
+    @staticmethod
+    def _seed(
+        env: CompileEnvironment,
+        device_ir: DeviceIR,
+        outer_block_id: int,
+        inner_block_id: int,
+        vec: int,
+        *,
+        store_tiers: bool = False,
+    ) -> Config | None:
         spec = env.config_spec
         # Each thread owns V contiguous elements; one warp = 32 threads
         # = 32 * V elements per outer-tile iter. Cap by the fragment's
@@ -3882,6 +3952,8 @@ class CuteTileVecWarpReduceHeuristic(AutotunerHeuristic):
                 spec.cute_vector_widths, {inner_block_id: vec}
             ),
         }
+        if store_tiers:
+            seed["cute_store_packet_tiers"] = True
         try:
             config = Config(**seed)
         except Exception:

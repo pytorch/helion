@@ -28,6 +28,7 @@ from .binding_state import with_binding_state
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Collection
     from collections.abc import Mapping
     from collections.abc import Sequence
 
@@ -186,6 +187,11 @@ def rewrite(
     extents: dict[str, int] | None = None,
     other_tensors: frozenset[str] = frozenset(),
     memory: MemoryFacts | None = None,
+    merged_flat: bool = False,
+    divided: dict[int, ast.For] | None = None,
+    joined: Mapping[int, ast.For | None] | None = None,
+    unversioned_aot: bool = False,
+    fold_sites: Mapping[str, Collection[str]] | None = None,
 ) -> tuple[ast.Module, int]:
     """``integer_parameters``: the kernel's parameters that hold integers
     (the device function's integer arguments); ``renames``: its rename
@@ -197,7 +203,13 @@ def rewrite(
     tensor with a static layout, which turns ``cute_realign_packet_loads``
     on; ``other_tensors``: tensor arguments of the kernel beside ``src``,
     ``out`` and the integer tensors, none of them proven apart from
-    another; ``memory``: the kernel's facts where they are not those."""
+    another; ``memory``: the kernel's facts where they are not those;
+    ``merged_flat``: ``cute_merged_flat_packets``; ``divided``: the copy
+    tried where a loop of ``source`` (a tree) declines, by the loop's
+    ``id``; ``joined``: the ``id`` of each copy whose coordinates that knob
+    joined, with the copy of its loop that only divides (or None);
+    ``unversioned_aot``: whether an unversioned AOT bundle may hold the
+    code."""
     tree = ast.parse(source) if isinstance(source, str) else source
     function = tree.body[0]
     assert isinstance(function, ast.FunctionDef)
@@ -252,6 +264,11 @@ def rewrite(
             disjoint=proven,
             written=frozenset(),
         ),
+        merged_flat=merged_flat,
+        divided=divided,
+        joined=joined,
+        unversioned_aot=unversioned_aot,
+        fold_sites=fold_sites,
     )
     function.body = rewriter.body(function.body)
     return ast.fix_missing_locations(tree), rewriter.changed

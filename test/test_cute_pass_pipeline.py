@@ -166,6 +166,14 @@ KERNEL_DEF_PASS_NAMES = [
     # of several row groups, staged through shared memory once per CTA from
     # the final load calls.
     "share_row_invariant_operands",
+    # Behind the passes above that rewrite a loop's statements, ahead of the
+    # row lookahead: a loop copied under a condition it does not change
+    # (``cute_unswitch_selects``).
+    "unswitch_selects",
+    # Behind it, for the same reason: the statements behind a shifted row's
+    # whole-chunk predicate, once whole and once by element
+    # (``cute_realign_reduction_rows``).
+    "whole_chunk_arms",
     # After every pass that rewrites a load, before the shared-memory check:
     # a row loop's packets copied one trip ahead (``cute_row_lookahead_stages``).
     "stage_row_lookahead",
