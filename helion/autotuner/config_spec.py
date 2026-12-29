@@ -4802,7 +4802,9 @@ class ConfigSpec:
         return self._base_default_config()
 
     def default_config(self) -> helion.Config:
-        """Return the config used for execution when autotuning is disabled."""
+        """Return the spec default. For execution without tuning a backend
+        may select another config in ``Backend.unsearched_default_config``.
+        """
         if self.compiler_default_config is None:
             return self.autotune_reference_config()
         # A promoted seed only specifies the knobs it cares about (e.g. block_sizes); layer it over

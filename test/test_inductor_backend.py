@@ -68,6 +68,7 @@ from torch._inductor.lowering import user_lowerings
 from torch._inductor.runtime.hints import DeviceProperties
 
 import helion
+from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.cute.inductor_plan import transposed_product_wins
 from helion._compiler.cute.tcgen05.search_plan import tcgen05_copies_n_major_b
 from helion._compiler.cute.tcgen05.search_plan import (
@@ -107,6 +108,7 @@ from helion.inductor.codegen import scheduling as scheduling_module
 from helion.inductor.codegen.kernel import exact_cast
 from helion.inductor.codegen.kernel import partials_sum_source
 from helion.inductor.codegen.kernel import stock_persistent_variant
+from helion.inductor.lowering import bucketize as bucketize_lowering
 from helion.inductor.lowering import softmax_division
 from helion.inductor.lowering.mm import register_mm
 from helion.inductor.support import MIX_ORDER_FINISHES
@@ -2698,6 +2700,251 @@ def check_message_of_an_assertion(test: InductorBackendTestCase, backend: str) -
         and ast.unparse(call.func).endswith("_assert_async")
     ]
     test.assertEqual(messages, [message])
+
+
+@skipIfNotCUDA()
+@onlyBackends(["triton", "cute"])
+class TestBucketize(InductorBackendTestCase):
+    def setUp(self):
+        super().setUp()
+        # Without tuning ATen searches on Triton, and on CuTe where no probe waits for
+        # another. The kernels that tuning would start from run without it, too.
+        self.enterContext(
+            patch.object(
+                bucketize_lowering,
+                "_outruns_untuned_kernel",
+                lambda edges, values: False,
+            )
+        )
+
+    def test_bucketize(self):
+        def fn(x, edges):
+            return (
+                torch.bucketize(-x, edges),
+                torch.bucketize(-x, edges, right=True, out_int32=True),
+                torch.bucketize(x, edges[:0]),
+                torch.bucketize(x, edges[:2], right=True),
+                torch.bucketize(x + 0.0001, edges),
+            )
+
+        edges = torch.tensor([-2.0, 0, 0, 1, 3, 5], device=DEVICE)
+        x = torch.tensor(
+            [float("nan"), float("inf"), -float("inf"), -5, -3, -1, -0.0, 0, 1, 2, 3],
+            device=DEVICE,
+        )
+        self.compile(fn, x, edges, expected=fn(x, edges), backend=_get_backend())
+        self.assertNotIn("aten.bucketize.Tensor(", self.code)
+        # ATen searches the computed fp16 values.
+        x, edges = x.half(), edges.half()
+        self.compile(fn, x, edges, expected=fn(x, edges), backend=_get_backend())
+
+    @skipIfRefEager(
+        "ref mode binds add_kernel without the host function that is traced"
+    )
+    def test_a_search_stays_out_of_a_helion_kernel(self):
+        # As a part of add_kernel's epilogue it would not compile (search_apart()).
+        def behind(x, y, edges):
+            return torch.bucketize(add_kernel(x, y), edges)
+
+        def behind_relu(x, y, edges):
+            return torch.bucketize(add_kernel(x, y).relu(), edges)
+
+        x, y = torch.randn(64, 128, device=DEVICE), torch.randn(64, 128, device=DEVICE)
+        args = (x, y, torch.linspace(-2, 2, 31, device=DEVICE))
+        for fn in (behind, behind_relu):
+            self.compile(fn, *args, expected=fn(*args), backend=_get_backend())
+            self.assertIn("binary_search(", self.code)
+
+    def test_a_search_and_its_neighbors_read_one_value(self):
+        # fp16 holds y as 1.0, which eager finds at edge 0. Its position minus
+        # the fp32 value of y, 1 + 2**-12, would be below -1: sqrt gives NaN.
+        def fn(search, x, edges):
+            y = x + 2**-12
+            i = torch.bucketize(search(y), edges)
+            return y, i, torch.sqrt(1 + i.float() - y[: len(i)].float())
+
+        x = torch.ones(1000, device=DEVICE, dtype=torch.float16)
+        edges = torch.tensor([1.0, 2.0], device=DEVICE, dtype=torch.float16)
+        for search in (lambda y: y, torch.abs, lambda y: y.chunk(2)[0]):
+            compiled = functools.partial(fn, search)
+            self.compile(
+                compiled, x, edges, expected=compiled(x, edges), backend=_get_backend()
+            )
+
+    def test_queries_round_to_the_dtype_of_the_edges(self):
+        # As fp16, 2049 is 2048, which eager finds at the first edge.
+        edges = torch.tensor([2048, 2052], device=DEVICE, dtype=torch.float16)
+        for x in (
+            torch.arange(2040, 2060, device=DEVICE),
+            torch.tensor(2049.0, device=DEVICE, dtype=torch.float64),
+        ):
+            with self.subTest(dtype=x.dtype):
+                self.compile(
+                    torch.bucketize,
+                    x,
+                    edges,
+                    expected=torch.bucketize(x, edges),
+                    backend=_get_backend(),
+                )
+
+    def test_searches_over_powers_of_two(self):
+        # More queries than threads: a search that does not look ahead.
+        def fn(x, edges, rows):
+            return (
+                torch.bucketize(x, edges),
+                torch.bucketize(x, edges, right=True),
+                torch.searchsorted(rows, x.view(2, -1), out_int32=True),
+                torch.searchsorted(rows, x.view(2, -1), right=True),
+            )
+
+        edges = torch.arange(256, device=DEVICE) // 2 + 0.0
+        edges[-3:] = float("nan")
+        rows = torch.arange(2048, device=DEVICE).view(2, 1024) / 8
+        # Room for values between the first two edges, which edges[0] decides.
+        edges[0] -= 1
+        rows[:, 0] -= 1
+        x = torch.randint(-4, 520, (2**19,), device=DEVICE) / 2
+        x[:3] = torch.tensor([float("nan"), float("inf"), -float("inf")])
+        self.compile(
+            fn, x, edges, rows, expected=fn(x, edges, rows), backend=_get_backend()
+        )
+        self.assertIn("binary_search(", self.code)
+        self.assertNotIn("lookahead=True", self.code)
+
+    def test_searchsorted_mixed(self):
+        def fn(x, edges):
+            return torch.searchsorted(edges, x + 0.0001)
+
+        edges = torch.ones(1, device=DEVICE)
+        x = torch.ones(17, device=DEVICE, dtype=torch.float16)
+        self.compile(fn, x, edges, expected=fn(x, edges), backend=_get_backend())
+        self.assertIn("aten.searchsorted.Tensor(", self.code)
+
+    def test_bucketize_mixed(self):
+        def fn(x, edges):
+            return torch.bucketize(x, edges), torch.bucketize(edges, x, right=True)
+
+        # In fp16 all of them would be 1.
+        x = torch.ones(17, device=DEVICE, dtype=torch.float16)
+        for edges in ([1.0001], [0.9999, 1.0001]):
+            edges = torch.tensor(edges, device=DEVICE)
+            self.compile(fn, x, edges, expected=fn(x, edges), backend=_get_backend())
+            self.assertNotIn("aten.bucketize.Tensor(", self.code)
+
+    def test_bucketize_dtype_view(self):
+        def fn(x, edges):
+            b = edges.view(torch.int32)
+            return torch.bucketize(x, b), torch.searchsorted(b, x)
+
+        edges = torch.tensor([1.0, 2.0, 3.0], device=DEVICE)
+        x = torch.full((17,), 1070000000, device=DEVICE, dtype=torch.int32)
+        self.compile(
+            fn,
+            x,
+            edges,
+            expected=fn(x, edges),
+            backend=_get_backend(),
+            expect_helion=False,
+        )
+        self.assertNotIn("binary_search(", self.code)
+
+    def test_bucketize_negative_offset(self):
+        def fn(x, edges):
+            return torch.bucketize(x, edges.as_strided((3,), (1,), 0))
+
+        edges = torch.tensor([1.0, 2.0, 3.0], device=DEVICE)[2:]
+        x = torch.full((17,), 1.5, device=DEVICE)
+        self.compile(
+            fn,
+            x,
+            edges,
+            expected=fn(x, edges),
+            backend=_get_backend(),
+            expect_helion=False,
+        )
+        self.assertIn("aten.bucketize.Tensor(", self.code)
+
+    def test_bucketize_storage_span(self):
+        def fn(x, edges):
+            return torch.bucketize(x, edges.as_strided((3,), (1,)))
+
+        edges = torch.tensor([1.0, 2.0, 3.0], device=DEVICE)[:1]
+        x = torch.full((17,), 1.5, device=DEVICE)
+        self.compile(fn, x, edges, expected=fn(x, edges), backend=_get_backend())
+        self.assertIn("binary_search(", self.code)
+
+    @onlyBackends(["cute"])
+    def test_untuned_searches_have_a_default_of_their_own(self):
+        # Of the tensors of a launch the backend has to prove that they are apart.
+        def fn(x, y, z, edges, weights):
+            i = torch.bucketize(y, edges)
+            nests = torch.bucketize(x.t(), edges), torch.bucketize(z.t(), edges)
+            return *nests, i, weights[i]
+
+        # The queries of y and of z are more than a wave of threads with up to 512 SMs.
+        # A thread takes two of y, whose count four does not divide, and two of z,
+        # whose rows of 100 have no packet of four for each of 32 threads. No packet
+        # divides the 101 of x.
+        x = torch.randn(101, 3000, device=DEVICE)
+        y = torch.randn(2**20 + 2, device=DEVICE)
+        z = torch.randn(100, 16385, device=DEVICE)
+        edges = torch.linspace(-2, 2, 12, device=DEVICE)
+        weights = torch.randn(13, device=DEVICE)
+        accepted = []
+        default = CuteBackend.unsearched_default_config
+
+        def record(backend, bound):
+            config = default(backend, bound)
+            reference = bound.config_spec.default_config()
+            accepted.append((config.block_sizes, reference.block_sizes))
+            return config
+
+        with patch.object(CuteBackend, "unsearched_default_config", record):
+            self.compile(
+                fn,
+                x,
+                y,
+                z,
+                edges,
+                weights,
+                expected=fn(x, y, z, edges, weights),
+                backend="cute",
+            )
+        defaults = {tuple(blocks) for blocks, _ in accepted}
+        self.assertEqual(defaults, {(4, 32), (4, 64), (256,)})
+        for blocks, reference in accepted:
+            self.assertNotEqual(blocks, reference)
+
+    def test_queries_outside_their_input(self):
+        def fn(x, y, edges):
+            return (
+                torch.bucketize(x.as_strided((3,), (1,)), edges),
+                torch.bucketize(x.as_strided((3,), (1,), 0), edges),
+                torch.bucketize(x.as_strided((3,), (0,), 3), edges),
+                torch.searchsorted(edges, y.as_strided((2,), (2,))),
+            )
+
+        data = torch.arange(5.0, device=DEVICE)
+        x, y = data[1:2], data[:2]
+        edges = torch.tensor([0.5, 1.5, 2.5], device=DEVICE)
+        self.compile(
+            fn,
+            x,
+            y,
+            edges,
+            expected=fn(x, y, edges),
+            backend=_get_backend(),
+        )
+        self.assertNotIn("aten.", self.code)
+
+    def test_searchsorted(self):
+        def fn(x, edges):
+            return torch.searchsorted(edges[..., 1::2], x, side="right", out_int32=True)
+
+        x = torch.arange(17, dtype=torch.int64, device=DEVICE).expand(2, 5, 17)
+        edges = torch.arange(2 * 5 * 10, device=DEVICE).view(2, 10, 5).transpose(1, 2)
+        self.compile(fn, x, edges, backend=_get_backend())
+        self.assertNotIn("aten.searchsorted.Tensor(", self.code)
 
 
 # The CuTe lane, where CuTe DSL is installed, runs this.

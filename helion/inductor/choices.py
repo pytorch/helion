@@ -53,6 +53,7 @@ from .._compiler.inductor_matmul import MatmulFacts
 from .._compiler.inductor_matmul import MatmulPlan
 from .._compiler.metal._constants import MAX_THREADS_PER_THREADGROUP
 from . import config
+from .codegen.bucketize import wave_of_threads
 from .codegen.kernel import MATMUL_WELFORD
 from .codegen.kernel import ONE_TRIP_PACKET_BYTES
 from .codegen.kernel import PARTS_KEPT_WHOLE
@@ -1234,6 +1235,132 @@ def project_dot_prologue(
         producer, (frozenset(producer.get_operation_names()), state)
     )
     return score
+
+
+def searches(node: BaseSchedulerNode) -> list[SchedulerNode]:
+    """The ops of `node` that search in the kernel (ops.bucketize()). A template, as of
+    a @helion.kernel that the program calls, has no body."""
+    return [
+        sn
+        for sn in node.get_nodes()
+        if isinstance(sn, SchedulerNode)
+        and sn._body is not None
+        and sn._body.op_counts["bucketize"]
+    ]
+
+
+def loads_through(node: BaseSchedulerNode, found: list[SchedulerNode]) -> bool:
+    """Whether `node` loads from an address that one of the searches `found` stores, as
+    table[i, :] with i = torch.bucketize(x, edges)."""
+    positions = OrderedSet(name for sn in found for name in sn.get_buffer_names())
+    return any(
+        isinstance(sn, SchedulerNode)
+        and sn._body.indirect_vars
+        and any(dep.name in positions for dep in sn.read_writes.reads)
+        for sn in node.get_nodes()
+    )
+
+
+def computed_with_its_reduction(scheduler: Scheduler, node: BaseSchedulerNode) -> bool:
+    """Whether Inductor can fuse pointwise `node` into the kernel of a reduction or a
+    matrix product that it reads. With q = x.sum(-1) it can for
+    q * table[torch.bucketize(y, edges)], but neither for q[torch.bucketize(y, edges)]
+    nor for q + table[torch.bucketize(q, edges)], where the search stands between."""
+    producers = OrderedSet(
+        scheduler.name_to_fused_node[scheduler.name_to_buf[name].defining_op_name()]
+        for name in (
+            scheduler.mutation_renames.get(dep.name, dep.name)
+            for dep in node.unmet_dependencies
+        )
+    )
+    return any(
+        producer.is_reduction() and scheduler.can_fuse(producer, node, can_reorder=True)
+        for producer in producers
+    )
+
+
+def search_apart(
+    scheduler: Scheduler, node1: BaseSchedulerNode, node2: BaseSchedulerNode
+) -> bool:
+    """Whether a binary search stays out of the kernel of a reduction or a template, or
+    away from an op that the kernel of a reduction computes.
+
+    It shares only the kernel of a reduction that reads what it finds, as in
+    table[torch.bucketize(x, edges)].sum(-1), and there
+    - without tuning, whose grid suits the reduction alone, if it searches once a
+      row while all lanes of all rows are resident at once: every lane of the row
+      searches for the same value;
+    - with tuning, whose grid can suit both, but for fewer rows than the GPU has SMs,
+      where the reduction leaves SMs idle that a kernel of the search uses;
+    - not for a matrix product. Inductor would fuse it only into one with a vector. Of
+      eight tuned ones six would be faster in one kernel, but an untuned one slower
+      than with ATen's search: 22 us instead of 18 for fp32 512 x 512 on a GB300.
+
+    Behind a reduction, as in torch.bucketize(x.softmax(-1), edges), it has a kernel of
+    its own. In one kernel another order of the sum moves a few values over an edge, and
+    the tuner takes a position that is off by one for a wrong result: it kept a config
+    of 66 us for 64 rows of 4,096 on a GB300, where two kernels take 4.
+
+    An op that the kernel of a reduction can compute stays there, as beside ATen's
+    search. If the last step of F.group_norm(x, 8) * table[torch.bucketize(y, edges)]
+    joined the search, no op of the reduction's kernel would read whole rows, and it
+    would loop over them: 80 us on a GB300 instead of 8.
+
+    With bounds checks, an op that loads table[i, :] has to compute i itself. Loaded
+    from another kernel, i is not known to be in 0 <= i <= len(edges), and the check
+    does not compile ("Unsupported: check_bounds")."""
+    if (
+        inductor_config.cuda_backend != "helion"
+        or (device := node1.get_device()) is None
+        or device.type != "cuda"
+    ):
+        return False
+    count = V.graph.sizevars.optimization_hint
+    for group, other in ((node1, node2), (node2, node1)):
+        if not (found := searches(group)):
+            continue
+        if other.is_template():
+            # Behind a @helion.kernel, Triton would search in its epilogue, whose
+            # code names the edges as no argument of that kernel is named:
+            #     tmp0 = triton_helpers.bucketize_binary_search(v_0, in_ptr0, 31, ...)
+            # ("in_ptr0 is not defined").
+            return True
+        if inductor_config.assert_indirect_indexing and loads_through(other, found):
+            return False
+        if not other.is_reduction():
+            if (
+                not group.is_reduction()
+                and not searches(other)
+                and computed_with_its_reduction(scheduler, other)
+            ):
+                return True
+            continue
+        reductions = [sn for sn in other.get_nodes() if sn.is_reduction()]
+        if any(
+            not sn.ancestors.isdisjoint(reduction.get_operation_names())
+            for sn in found
+            for reduction in reductions
+        ):
+            return True
+        if group.is_reduction():
+            continue
+        in_front = all(
+            any(
+                not reduction.ancestors.isdisjoint(sn.get_operation_names())
+                for reduction in reductions
+            )
+            for sn in found
+        )
+        if not in_front or other.is_native_matmul():
+            return True
+        rows, length = map(count, cast("tuple[sympy.Expr, ...]", other.group[1]))
+        if config.autotune_effort != "none":
+            return rows < DeviceProperties.create(device).multi_processor_count
+        queries = max(
+            count(cast("tuple[sympy.Expr, ...]", sn.group[1])[0]) for sn in found
+        )
+        return queries > rows or rows * length > wave_of_threads(device)
+    return False
 
 
 def masked_loads(sn: BaseSchedulerNode) -> int:
@@ -3009,8 +3136,10 @@ class HelionChoices(InductorChoices):
                 shared_data_score = (
                     project_dot_prologue(scheduler, node1, node2) or shared_data_score
                 )
-        if masked_into_looped_split(node1, node2) or (
-            reduction_beside_parts_kept_whole(node1, node2)
+        if (
+            masked_into_looped_split(node1, node2)
+            or reduction_beside_parts_kept_whole(node1, node2)
+            or search_apart(scheduler, node1, node2)
         ):
             return False
         # FusedMixOrderReductions also asks can_fuse() about extending

@@ -468,6 +468,7 @@ def test_a_later_v_loop_reads_a_packet_only_at_its_own_lanes(
         {"rindex": lane_index.value},
         tensor_dtypes={"ws": "cutlass.Float32"},
     )
+    assert key is not None
     matches = fuser._packet_lane_matches(
         later, {key: packet}, {}, {}, analysis=_AnalysisCache(fuser._canonical)
     )

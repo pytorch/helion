@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+from copy import deepcopy
 import dataclasses
 import functools
 import hashlib
@@ -3816,6 +3817,36 @@ class CuteBackend(Backend):
 
         remember_the_bind(bound)
         runtime_hooks.plan_bound_kernel(bound, args, rewrite_ast=rewrite_ast)
+
+    def unsearched_default_config(self, bound: BoundKernel[Any]) -> Config:
+        from .autotune.heuristics.cute_launch_bounds import unsearched_gather_default
+
+        if bound.host_function is None:
+            return super().unsearched_default_config(bound)
+        env = bound.env
+        state = cute_env_state(env)
+        if state.unsearched_seed is None:
+            config = unsearched_gather_default(env, bound.host_function.device_ir)
+            if config is not None:
+                # A template, for instance, emits the chosen config directly:
+                # no call to _set_implicit_config to retry a refused lowering.
+                # Try the render once, and take any error for a refusal: the
+                # user did not ask for this config. Compilation renders again
+                # to record its own shape guards, not those of the trial.
+                facts = env.codegen_facts()
+                try:
+                    bound.to_code(config)
+                except exc.Base as error:
+                    log.warning("Refused gather config (%s); using the default", error)
+                    log.debug("Where the render failed", exc_info=True)
+                    config = None
+                finally:
+                    env.restore_codegen_facts(facts)
+            state.unsearched_seed = (config,)
+        (seed,) = state.unsearched_seed
+        if seed is not None:
+            return deepcopy(seed)
+        return super().unsearched_default_config(bound)
 
     def after_bind(self, bound: BoundKernel[Any], args: tuple[object, ...]) -> None:
         from .q4_kv_attention import check_q4_views_follow_their_storage

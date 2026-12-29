@@ -8713,10 +8713,10 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         )
 
     def _unsearched_default_config(self, *, report: bool = False) -> Config:
-        """The spec's default config as a kernel that does not autotune runs
-        it: no search applies the overrides to it. ``report`` says on stderr
-        what the kernel runs where the overrides change the default."""
-        return self._unsearched_config(self.config_spec.default_config(), report=report)
+        """The backend's execution default, with the overrides a search would
+        apply. ``report`` says on stderr where they change the default."""
+        config = self.env.backend.unsearched_default_config(self)
+        return self._unsearched_config(config, report=report)
 
     def _user_provided_config(self) -> Config | None:
         """Return a config if the user explicitly provided one, else None.
@@ -8772,21 +8772,22 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                 self.autotune(args, force=False)
 
     def _set_implicit_config(self, config: Config) -> None:
-        """``set_config(config)``, except that a promoted default the backend
-        refuses to compile falls back to the autotuning reference config where
-        the backend allows it (``Backend.falls_back_from_refused_default``)."""
+        """If the backend declines its execution-only choice, keep the spec's
+        default. A backend that allows falling back even from that default
+        uses the autotuning reference instead. Never retry an explicit config."""
         try:
             self.set_config(config)
         except (exc.InvalidConfig, exc.BackendUnsupported) as error:
             if not (
-                self.env.backend.falls_back_from_refused_default
-                and self.kernel._fixed_config_kind() == "default"
+                self.kernel._fixed_config_kind() == "default"
                 # Ranks would have to agree on the fallback.
                 and self.env.process_group_name is None
             ):
                 raise
             reference = self._unsearched_config(
                 self.config_spec.autotune_reference_config()
+                if self.env.backend.falls_back_from_refused_default
+                else self.config_spec.default_config()
             )
             if reference == config:
                 raise
