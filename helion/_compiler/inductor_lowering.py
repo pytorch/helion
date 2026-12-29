@@ -422,17 +422,24 @@ def _with_the_scale_eager_reads(
     from its double.  The dtype is the one the operands promote to
     (``division_dtype``): ``x.add_(y, alpha=n)`` with a float32 ``x`` and a
     float64 ``y`` is computed in float64, with the int's double.
-    ``torch.sub`` reads its ``alpha`` in its own lowering."""
+    ``torch.sub`` reads its ``alpha`` in its own lowering.
+
+    The sum of booleans is their ``or``, and eager reads its scale as a boolean
+    too.  Inductor's lowering takes the ``or`` of the one term and the product of
+    the other, which is an int64 for an int: 2 for ``alpha=2``."""
     keyword = _SCALE_KEYWORDS.get(functional_target(node))
-    if keyword is None or division_dtype(node) not in (
-        torch.float16,
-        torch.bfloat16,
-        torch.float32,
-    ):
+    if keyword is None:
         return arguments
     args, kwargs = arguments
     assert isinstance(kwargs, dict)
-    if not int_past_a_double(kwargs.get(keyword)):
+    dtype = division_dtype(node)
+    if dtype is torch.bool and isinstance(kwargs.get(keyword), int):
+        return args, {**kwargs, keyword: bool(kwargs[keyword])}
+    if dtype not in (
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+    ) or not int_past_a_double(kwargs.get(keyword)):
         return arguments
     scale = host_number_read_in(kwargs[keyword], torch.float32)
     return args, {**kwargs, keyword: scale}
