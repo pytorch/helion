@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import abc
+import contextlib
+import contextvars
 import dataclasses
 import functools
 import gc
@@ -35,6 +37,7 @@ from .benchmark_provider import _MultiShapeAutotuneArgs
 from .benchmarking import l2_flush_sweep
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from collections.abc import Sequence
 
     from ..runtime.config import Config
@@ -50,6 +53,22 @@ def should_skip_cache() -> bool:
         "0",
         "false",
     }
+
+
+is_search_off: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "helion_autotune_search_off", default=False
+)
+
+
+@contextlib.contextmanager
+def without_a_search() -> Iterator[None]:
+    """A kernel that is tuned inside takes a config of its autotune cache, or raises
+    ``NoConfigFound``: nothing is launched (``Backend.autotune``)."""
+    token = is_search_off.set(True)
+    try:
+        yield
+    finally:
+        is_search_off.reset(token)
 
 
 def _requires_uncached_tuning(kernel: object, args: object = None) -> bool:
@@ -506,6 +525,8 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
             print("=" * 80 + "\n", file=sys.stderr)
             raise exc.CacheAssertionError(self.kernel.kernel.name)
 
+        if is_search_off.get():
+            raise exc.NoConfigFound(": the autotune cache holds none")
         self.autotuner.log("Starting autotuning process, this may take a while...")
 
         config = self._run_autotune_trials(skip_cache=skip_read)

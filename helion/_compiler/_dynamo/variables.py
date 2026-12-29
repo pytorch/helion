@@ -74,6 +74,8 @@ _REQUIRES_ISOLATED_LOWERING = "_requires_isolated_lowering"
 # In the spec of a kernel that stores through a stack tensor and of which the
 # capture declares no effect, and in no other kernel's spec.
 _STACK_TENSOR_STORES_ALONE = "_stack_tensor_stores_alone"
+# In the spec of a kernel whose device code checks a value (``torch._assert_async``).
+CHECKS_ON_THE_DEVICE = "_checks_on_the_device"
 _DEVICE_HOST_ALIAS_MUTATION = "_device_host_alias_mutation"
 _DEVICE_HOST_ALIAS_FULL_STORAGE = "_device_host_alias_full_storage"
 
@@ -1899,6 +1901,8 @@ def infer_output_spec(
             bound.host_function.body
         ):
             resultless[_STACK_TENSOR_STORES_ALONE] = True
+        if bound.host_function.device_ir.has_assertions:
+            resultless[CHECKS_ON_THE_DEVICE] = True
         return resultless
 
     assert return_value is not None
@@ -2035,6 +2039,8 @@ def infer_output_spec(
         returning["repeated_outputs"] = repeated_results
     if stores_alone:
         returning[_STACK_TENSOR_STORES_ALONE] = True
+    if bound.host_function.device_ir.has_assertions:
+        returning[CHECKS_ON_THE_DEVICE] = True
     if missed_leaf and not mutated and all(s["type"] != "tensor" for s in leaf_specs):
         returning[_UNRECORDED_CONTAINER_WRITE] = True
     if bound.host_function.unresolved_storage_name is not None:

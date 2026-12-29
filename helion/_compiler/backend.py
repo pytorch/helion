@@ -595,6 +595,11 @@ class Backend(abc.ABC):
         return False
 
     @property
+    def lowers_device_assertions(self) -> bool:
+        """Whether device code can check a value (``torch._assert_async``)."""
+        return False
+
+    @property
     def lowers_histogram(self) -> bool:
         """Whether ``hl.histogram`` lowers on the device."""
         return False
@@ -4169,6 +4174,9 @@ class Backend(abc.ABC):
         - Searching over finite predetermined configs
         - Running a full search algorithm
 
+        Inside ``base_cache.without_a_search`` it launches nothing: it returns what a
+        search would find in the autotune cache, else it raises ``NoConfigFound``.
+
         Subclasses can override to customize behavior (e.g., disabling
         precompile for backends that don't support it).
         """
@@ -4180,6 +4188,8 @@ class Backend(abc.ABC):
             self, bound_kernel.settings.autotune_precompile
         )
 
+        from ..autotuner.base_cache import AutotuneCacheBase
+        from ..autotuner.base_cache import is_search_off
         from ..autotuner.benchmark_provider import _MultiShapeAutotuneArgs
 
         # ``Kernel.autotune_multi`` asks the hook for unsearched configs of
@@ -4206,7 +4216,11 @@ class Backend(abc.ABC):
         else:
             bound_kernel.settings.check_autotuning_disabled()
             autotuner = bound_kernel.settings.autotuner_fn(bound_kernel, args, **kwargs)
-        if bound_kernel.settings.autotune_handoff:
+        if is_search_off.get():
+            if not isinstance(autotuner, AutotuneCacheBase):
+                raise exc.NoConfigFound(": the autotuner has no cache")
+            config = autotuner.autotune(skip_cache=force)
+        elif bound_kernel.settings.autotune_handoff:
             from ..autotuner.handoff_pipeline import autotune_with_handoff
 
             config = autotune_with_handoff(autotuner, skip_cache=force)

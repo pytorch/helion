@@ -10,9 +10,10 @@ The `helion.exc` module provides an exception hierarchy for error handling and d
 
 Helion's exception system provides detailed error messages with automatic source location tracking. All exceptions inherit from `Base` and provide formatted error reports that help identify exactly where and why compilation failed.
 
-CuTe can lower `torch._assert_async(predicate)` and
-`torch._assert_async(predicate, message)` for a computed rank-zero Boolean
-in supported device fragments. An unsupported CuTe assertion, or a traced
+Triton lowers `torch._assert_async(predicate)` and
+`torch._assert_async(predicate, message)` for a predicate of one element,
+with or without `TRITON_DEBUG`. CuTe can lower them for a computed rank-zero
+Boolean in supported device fragments. An unsupported assertion, or a traced
 assertion on a backend without this lowering, raises
 `helion.exc.BackendUnsupported`. The error can name `aten._assert_async.msg`
 for either spelling, because Helion traces the effect using the message
@@ -20,6 +21,33 @@ overload. A predicate whose element count is known at trace time and is not one 
 `helion.exc.TorchOpTracingError` during tracing, before backend lowering.
 If the CuTe launch configuration cannot keep the check in its producing
 thread block, compilation raises `helion.exc.InvalidConfig`.
+
+A `@helion.kernel` with such a check is not searched where a compiled function
+(`torch.compile`) calls it: a search launches the kernel on example inputs, for which
+the check may fail. Its config is:
+
+- the one that an eager call has selected, where the compiled function shares that
+  call's binding, or where the kernel keeps its selections apart from its bindings
+  ("Caching and Specialization" in the kernel documentation; `force_autotune` and
+  `HELION_SKIP_CACHE` set these aside);
+- else the one given to it (`config=`);
+- or, of several given ones (`configs=[...]`), the first that `autotune_config_filter`
+  lets through and the backend accepts. If there is none, the compile fails;
+- if none are given, the one that the autotune cache holds for an eager call, or the
+  shipped tuning data of a `helion.aot_kernel`, if the compiled function can have it.
+  With `static_shapes=False` the cache's key can have facts of an eager call that a
+  compile does not know, such as the layout of a tensor that `torch.empty_like` is
+  given. Then it finds none;
+- else the default config. `force_autotune` sets given configs and the cache aside.
+
+A compiled function keeps the config of its first compile: Dynamo caches what it
+compiled in the process, and Inductor on disk, for later processes as well. A config
+that an eager call selects afterwards reaches the function when it is compiled anew:
+clear Inductor's cache (`TORCHINDUCTOR_CACHE_DIR`), and start a new process or call
+`torch.compiler.reset()`.
+
+The kernels that `torch.compile(..., backend="helion")` generates are searched, on the
+inputs of the first call.
 
 A false predicate triggers a CUDA device assertion at execution, which may
 first be reported at the next synchronization. The assertion only tests

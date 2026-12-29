@@ -462,12 +462,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     from .scalar_fragment_assertion import validate_assertion_graphs
 
     config_spec.backend_facts = CuteSearchFacts(
-        has_scalar_fragment_assertion=any(
-            info.graph.find_nodes(
-                op="call_function", target=torch.ops.aten._assert_async.msg, sort=False
-            )
-            for info in device_ir.graphs
-        )
+        has_scalar_fragment_assertion=device_ir.has_assertions
     )
     if config_spec.backend_facts.has_scalar_fragment_assertion:
         validate_assertion_graphs(device_ir)

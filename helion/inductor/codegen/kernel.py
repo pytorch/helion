@@ -888,6 +888,8 @@ def _kernel_header(
     extra_imports: Sequence[str] = (),
     before_fast_math: Sequence[str] = (),
     after_fast_math: Sequence[str] = (),
+    *,
+    searches: bool = True,
 ) -> tuple[list[str], str]:
     """The common import lines and ``@helion.kernel(...)`` settings string for
     every Helion kernel helion.inductor emits (``codegen_kernel()`` and
@@ -899,9 +901,11 @@ def _kernel_header(
     reruns the user's script before timing anything: a script whose top level
     calls the compiled function without ``if __name__ == "__main__":`` calls it
     again in the worker and fails with ``NoConfigFound``. A kernel with
-    ``autotune_effort="none"`` searches nothing and names no ``autotuner_fn``.
+    ``autotune_effort="none"`` searches nothing and names no ``autotuner_fn``:
+    every kernel under that setting, and one for which ``searches`` is False.
     """
-    tuner = helion_config.tune_in_subprocess and helion_config.autotune_effort != "none"
+    effort = helion_config.autotune_effort if searches else "none"
+    tuner = helion_config.tune_in_subprocess and effort != "none"
     # Under emulate_precision_casts a Triton kernel links the CUDA toolkit's
     # libdevice, as stock Inductor's do; its module links it when it loads, in
     # this process and in the tuner process (support.link_toolkit_libdevice()).
@@ -931,7 +935,7 @@ def _kernel_header(
     parts = [
         f'backend="{helion_config.backend}"',
         "static_shapes=True",
-        f'autotune_effort="{helion_config.autotune_effort}"',
+        f'autotune_effort="{effort}"',
         *(["autotuner_fn=helion.inductor.tuner.autotuner_fn"] if tuner else []),
         *before_fast_math,
         *(["fast_math=True"] if helion_config.fast_math else []),
@@ -2858,6 +2862,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             reduction = split_k_reduction(self.half_dot_dtypes)
             before_fast_math.append(f'split_k_reduction="{reduction}"')
         after_fast_math: list[str] = []
+        kernel_params = self.kernel_params()
         # CuTe's hl.rand draws offset i from Philox(seed, i // 4)[i % 4] by
         # default (cute_rng_stream "auto", four numbers per Philox evaluation),
         # where Inductor and Helion's Triton backend draw Philox(seed, i)[0]:
@@ -2868,10 +2873,11 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             extra_imports=list(self.extra_imports),
             before_fast_math=before_fast_math,
             after_fast_math=after_fast_math,
+            # The autotuner takes the device from a tensor.
+            searches=any(param.args for param in kernel_params),
         )
         code.writelines(imports)
         code.writeline(f"@helion.kernel({settings})")
-        kernel_params = self.kernel_params()
         # The parameter name of each argument's placeholder.
         names = {arg.ref: param.name for param in kernel_params for arg in param.args}
         params = [param.name for param in kernel_params]
@@ -2879,7 +2885,11 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             # The [partials, splits, r] workspace of the partials of the
             # reduction over x (codegen_split_x()).
             params.append("ws")
-        signature = ", ".join(f"{name}: torch.Tensor" for name in params)
+        kinds = ["Tensor" if param.args else "device" for param in kernel_params]
+        kinds += ["Tensor"] * (len(params) - len(kinds))
+        signature = ", ".join(
+            f"{name}: torch.{kind}" for name, kind in zip(params, kinds, strict=True)
+        )
         result = "None" if self.partial_buffer is None else "torch.Tensor"
         code.writeline(f"def kernel({signature}) -> {result}:")
         with code.indent():
@@ -3244,6 +3254,14 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                 HelionParam(f"{prefix}{counts[prefix]}", reference, tuple(args))
             )
             counts[prefix] += 1
+        if not params:
+            # An assertion about a constant, as F.one_hot makes for no class ids. The
+            # wrapper sets the current device.
+            first = next(iter(self.features.scheduler_nodes()))
+            assert first.node is not None
+            device = first.node.get_device()
+            assert device is not None
+            params.append(HelionParam("device", f"torch.device({device.type!r})", ()))
         return params
 
     def argument_name(self, name: str) -> str:
@@ -3427,6 +3445,19 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         return cast(
             "_T", self.cse.generate(self.compute, line, dtype=value.dtype, shape=())
         )
+
+    def device_assert_async(self, cond: CSEVariable, msg: str) -> None:
+        """An assertion on the device, as F.one_hot makes of its class ids:
+        torch._assert_async(torch.all(acc), "one_hot: Class values must be ...")
+        An accumulator has the dim of the tile over the one output, which the
+        backends do not know to have one element."""
+        predicate = str(cond) if cond.shape == () else f"torch.all({cond})"
+        # The rewrites of the source (__arg0__, and its quotes in the wrapper's
+        # string) leave these alone.
+        text = msg.encode("unicode_escape").decode()
+        text = text.replace('"', r"\x22").replace("__arg", r"\x5f_arg")
+        buffer_code = self.compute if self.in_reduction else self.stores
+        buffer_code.writeline(f'torch._assert_async({predicate}, "{text}")')
 
     def store(
         self,
@@ -4240,7 +4271,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
     ) -> None:
         # Triton checks x.gather(1, i) with an i of unknown range by
         #     tl.device_assert((0 <= tmp4) & (tmp4 < 100), "index out of bounds: ...")
-        # Helion kernels have no device assert, so such a kernel fails with
+        # Helion kernels do not check an index per lane, so such a kernel fails with
         # "Unsupported: check_bounds" (HelionScheduling). Raising here, inside
         # the node's codegen, would log "Error in codegen" before the error.
         self.needs_bounds_check |= lower or upper

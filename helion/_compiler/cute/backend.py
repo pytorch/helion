@@ -2807,6 +2807,10 @@ class CuteBackend(Backend):
             capture_pointwise(interp, node)
         return NotImplemented
 
+    @property
+    def lowers_device_assertions(self) -> bool:
+        return True
+
     def pre_inductor_lowering(self, node: torch.fx.Node) -> Lowering | None:
         from ..aten_lowering import sort_lowering
         from ..inductor_lowering_extra import float_power_by_a_scalar_of_both_arms
