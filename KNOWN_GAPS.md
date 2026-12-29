@@ -8954,7 +8954,10 @@ inputs with two seeds, six element layouts and three loop layouts.
   inputs are zero, but the inactive lane can overflow and multiply
   infinity by the right input's zero. On GB300 all 256 outputs can be NaN
   where zero is expected. A logical K of 32 with a scale of 128 gave the
-  expected values.
+  expected values. In a `while` loop that changes the right matrix, as with
+  `rhs = b[k, n]` ahead of it and `rhs = rhs * 2` behind each product, the left
+  one keeps its mask, and the outputs are zero with Triton on an H100 (CuTe
+  refuses such a loop).
 - Since: reproduced on pristine main `3bf38e354` on GB300 using floating
   tensor inputs only. It also reproduces on e55a682f4 when an ordinary
   byte read selects the dot; no unsigned pointer-table read is present.
