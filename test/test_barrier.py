@@ -215,6 +215,8 @@ class TestBarrier(RefEagerTestBase, TestCase):
             rewrite_device_ir=lambda *_: None,
             reduction_loops_allow_non_power_of_two=False,
             reduction_loops_allow_full_extent=False,
+            gives_rolled_stores_loops=lambda: False,
+            runs_rolled_stores_by_lane=lambda: False,
         )
         fake_env = SimpleNamespace(
             block_sizes=[_FakeRDim()],
