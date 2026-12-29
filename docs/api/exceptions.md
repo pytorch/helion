@@ -41,9 +41,36 @@ the check may fail. Its config is:
 - else the default config. `force_autotune` sets given configs and the cache aside.
 
 A compiled function keeps the config of its first compile: Dynamo caches what it
-compiled in the process, and Inductor on disk, for later processes as well. A config
-that an eager call selects afterwards reaches the function when it is compiled anew:
-clear Inductor's cache (`TORCHINDUCTOR_CACHE_DIR`), and start a new process or call
+compiled in the process, and Inductor on disk, for later processes as well. A process
+whose kernel has another config or other settings compiles the function anew. Settings
+that only log or print do not count, nor do `autotune_random_seed`, `autotune_precompile`,
+`autotune_compile_timeout` and `autotune_benchmark_subprocess`. Two things make every
+process compile it:
+
+- the kernel has a config from `set_config()`, or from an `autotune()` that sets its
+  given configs aside;
+- an option of one of its configs is an object that Helion does not know, such as one of
+  a class of yours. (For a kernel without a device check, the compile times several given
+  configs again, too.)
+
+Of a function among the settings, such as `autotune_config_filter`, only its presence
+counts, as Helion cannot tell whether the function has changed. (An `AccuracyCheck` counts
+with its fields. With one given config, or with `autotune_effort="none"` and none, nothing
+calls these functions, and only an `autotuner_fn` counts, by whether it is the default
+one. `force_autotune` sets given configs aside.)
+After an edit of such a function:
+
+1. Clear Inductor's cache.
+2. If the kernel has no given configs, tune it again with `kernel.autotune(args)`: Helion's
+   cache of search results does not notice the edit either. (That cache is within
+   Inductor's, unless `HELION_CACHE_DIR` names another place, so not before step 1.)
+3. Compile the function.
+
+Nor does the function notice an edit of the heuristic file of a `helion.aot_kernel`: clear
+Inductor's cache after one, and start a new process.
+
+A config that an eager call selects afterwards reaches the function only when you clear
+Inductor's cache (`TORCHINDUCTOR_CACHE_DIR`), and start a new process or call
 `torch.compiler.reset()`.
 
 The kernels that `torch.compile(..., backend="helion")` generates are searched, on the

@@ -59,6 +59,7 @@ from ... import exc
 from ...autotuner.base_cache import without_a_search
 from ...language import memory_ops
 from ...language.loops import static_range
+from .._dynamo.config_digest import is_for_one_compile
 from .._dynamo.higher_order_ops import _rebuild_container_args
 from .._dynamo.higher_order_ops import get_helion_kernel
 from .._dynamo.higher_order_ops import helion_kernel_wrapper_checking
@@ -407,6 +408,7 @@ class HelionTemplateBuffer(TemplateBuffer):
         symbolic_input_layouts: bool = False,
         symbolic_strides: Collection[Source] = (),
         cloned_inputs: Collection[str] = (),
+        output_spec: dict[str, object] | None = None,
         mutated_inputs: Iterable[IRNode] | None = None,
         allowed_prologue_inps: OrderedSet[str] | None = None,
         named_inputs: dict[str, IRNode] | None = None,
@@ -426,6 +428,7 @@ class HelionTemplateBuffer(TemplateBuffer):
         # (``lower_helion_kernel_functional``); every other input is a buffer
         # of the graph's, which may share memory with another.
         self._cloned_inputs = frozenset(cloned_inputs)
+        self._output_spec = output_spec or {}
         self._tuning_bound_kernel: BoundKernel | None = None
         self._fusion_metadata: _FusionMetadata | None = None
         # What the generated code reads, beyond the device loads a fused
@@ -606,9 +609,9 @@ class HelionTemplateBuffer(TemplateBuffer):
         for which the check may fail where it holds for those of the call: that ends the
         CUDA context."""
         bound = self._bound_kernel
-        if (config := bound._config) is not None:
+        if (config := self._taken(bound._config_in_place)) is not None:
             return config
-        if (config := bound._retained_fresh_selection()) is not None:
+        if (config := self._taken(bound._retained_fresh_selection())) is not None:
             return config
         if (config := bound._user_provided_config()) is not None:
             return config
@@ -626,6 +629,19 @@ class HelionTemplateBuffer(TemplateBuffer):
             bound.kernel.name,
             config,
         )
+        return config
+
+    def _taken(self, selected: tuple[Config | None, bool]) -> Config | None:
+        """The config of ``BoundKernel._config_in_place``.  Where other processes find
+        the code, it cannot be one that the application set: lower_helion_kernel() has
+        seen none, so another thread has set it since."""
+        config, was_set = selected
+        if was_set and not is_for_one_compile(self._output_spec):
+            raise RuntimeError(
+                f"{self._helion_kernel.name} was given another config, by set_config() "
+                "or a forced autotune(), while torch.compile compiled a function that "
+                "calls it"
+            )
         return config
 
     def _first_given_config(self) -> Config:
@@ -761,7 +777,7 @@ class HelionTemplateBuffer(TemplateBuffer):
         else:
             # A config the binding already has (an eager call tuned or set it)
             # stays, as before, though the render may refuse it.
-            cfg = bk._config
+            cfg = self._taken(bk._config_in_place)
             tuned = self._tuned_config_cache.get(bk)
             if cfg is None and tuned is not None:
                 cfg = tuned.get(facts)
@@ -777,7 +793,7 @@ class HelionTemplateBuffer(TemplateBuffer):
                         tuner.ensure_config_exists(
                             self._autotune_args,  # pyrefly: ignore[bad-argument-type]
                         )
-                    cfg = tuner._config
+                    cfg = self._taken(tuner._config_in_place)
                 if self._tunes_on_own_binding():
                     if tuned is None:
                         tuned = {}
@@ -2277,6 +2293,18 @@ def lower_helion_kernel(
         needs_isolated_bind = bound._cache_managed and bool(
             host_function.global_imports
         )
+        was_set_since = not is_for_one_compile(output_spec) and (
+            bound._config_in_place[1] or bound._retained_fresh_selection()[1]
+        )
+        if was_set_since:
+            # PyTorch lowers a backward graph at its first run.  Other processes find
+            # the code by the kernel's own config.
+            log.warning(
+                "%s: a compiled function has the kernel's own config, not the one that "
+                "was set after the capture",
+                kernel.name,
+            )
+            needs_isolated_bind = True
         if isinstance(expected_semantic_fingerprint, str) and not needs_isolated_bind:
             actual_semantic_fingerprint = bound._get_host_semantic_fingerprint(
                 flat_leaves,
@@ -2293,6 +2321,9 @@ def lower_helion_kernel(
                 kernel.name,
             )
             bound = kernel._bind_isolated(bind_args)
+            if was_set_since:
+                # It takes none that the kernel keeps for its bindings either.
+                bound._fresh_selection_key = None
             host_function = bound.host_function
             assert host_function is not None
             flat_leaves, tree_spec, return_ast = _get_flat_output(host_function)
@@ -2327,6 +2358,7 @@ def lower_helion_kernel(
             symbolic_input_layouts=has_symbolic_shapes,
             symbolic_strides=symbolic_strides,
             cloned_inputs=cloned_inputs,
+            output_spec=output_spec,
         )
         buf.epilogue_fusable_outputs = {}
         return ()
@@ -2435,6 +2467,7 @@ def lower_helion_kernel(
         symbolic_input_layouts=has_symbolic_shapes,
         symbolic_strides=symbolic_strides,
         cloned_inputs=cloned_inputs,
+        output_spec=output_spec,
     )
 
     # Validate on_tensor_leaf was called during build_multi_outputs.

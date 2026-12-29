@@ -869,7 +869,7 @@ class Recorder:
         from helion.runtime.kernel import Kernel
 
         init = BoundKernel.__init__
-        set_config = BoundKernel.set_config
+        install_config = BoundKernel._install_config
         compile_config = BoundKernel.compile_config
         to_code = BoundKernel.to_code
         recorder = self
@@ -927,9 +927,11 @@ class Recorder:
                     config = bound._require_implicit_config()
                 recorder.compile(bound, config, launched=launched, source=source)
 
-        def recording_set_config(bound: BoundKernel, config: ConfigLike) -> None:
+        def recording_install_config(
+            bound: BoundKernel, config: ConfigLike, **kwargs: bool
+        ) -> None:
             with compiling(bound, config, True):
-                set_config(bound, config)
+                install_config(bound, config, **kwargs)
 
         def recording_compile_config(
             bound: BoundKernel, config: ConfigLike | None = None, **kwargs: bool
@@ -949,7 +951,7 @@ class Recorder:
         with (
             patch.object(helion, "kernel", recording_kernel),
             patch.object(BoundKernel, "__init__", recording_init),
-            patch.object(BoundKernel, "set_config", recording_set_config),
+            patch.object(BoundKernel, "_install_config", recording_install_config),
             patch.object(BoundKernel, "compile_config", recording_compile_config),
             patch.object(BoundKernel, "to_code", recording_to_code),
         ):

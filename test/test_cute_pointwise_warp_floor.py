@@ -599,7 +599,7 @@ def test_flat_gather_refusal_and_explicit_configs() -> None:
         packet = bound._fixed_config()
         assert packet is not None
         with patch.object(
-            bound, "set_config", side_effect=[InvalidConfig("refused"), None]
+            bound, "_install_config", side_effect=[InvalidConfig("refused"), None]
         ) as setter:
             bound._set_implicit_config(packet)
             assert setter.call_count == 2
@@ -608,7 +608,7 @@ def test_flat_gather_refusal_and_explicit_configs() -> None:
         assert fixed._fixed_config() == config
         with (
             patch.object(
-                fixed, "set_config", side_effect=InvalidConfig("refused")
+                fixed, "_install_config", side_effect=InvalidConfig("refused")
             ) as setter,
             pytest.raises(InvalidConfig),
         ):

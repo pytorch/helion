@@ -310,6 +310,24 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
                 with self.assertRaisesRegex(helion.exc.AutodiffNotSupported, reason):
                     helion.experimental.backward(kernel, g, x)
 
+    def test_the_gradient_sets_no_config_of_the_application(self):
+        """The gradient of a kernel that has not run gives the binding the default config.
+        If it counted as one from set_config(), every process would compile the functions
+        that call the kernel."""
+
+        @helion.kernel(autotune_effort="none")
+        def square(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for t in hl.tile(x.size(0)):
+                out[t] = x[t] * x[t]
+            return out
+
+        x = torch.arange(128.0, device=DEVICE)
+        square.bind((x,))
+        dx = helion.experimental.backward(square, torch.ones_like(x), x)
+        torch.testing.assert_close(dx, 2 * x)
+        self.assertFalse(square._has_a_set_config())
+
     @onlyBackends(["triton"])
     def test_untuned_wide_cumsum_gradient_sizes_the_row_tile(self):
         @helion.kernel(autotune_effort="none")

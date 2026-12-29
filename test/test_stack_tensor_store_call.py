@@ -51,6 +51,7 @@ from torch.utils.checkpoint import checkpoint
 import helion
 from helion import exc
 from helion._compat import supports_torch_compile_template_lowering
+from helion._compiler._dynamo.config_digest import CONFIGS_AND_SETTINGS
 from helion._compiler._dynamo.variables import _HOST_SEMANTIC_FINGERPRINT
 from helion._compiler._dynamo.variables import _HOST_SEMANTIC_INPUT_NORMALIZATION
 from helion._compiler._dynamo.variables import _REQUIRES_ISOLATED_LOWERING
@@ -355,6 +356,7 @@ _A_RESULTLESS_SPEC = {
     _HOST_SEMANTIC_FINGERPRINT,
     _HOST_SEMANTIC_INPUT_NORMALIZATION,
     _REQUIRES_ISOLATED_LOWERING,
+    CONFIGS_AND_SETTINGS,
 }
 
 

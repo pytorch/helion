@@ -1442,6 +1442,10 @@ Because the file is plain Python, it is easy to inspect, hand-edit, or
 regenerate.  Helion ignores `_helion_aot_*.py` for ruff and pyrefly so
 they do not need to follow the project's lint rules.
 
+A function that `torch.compile` compiles does not notice a new file: it keeps
+the code of the config that the old one selected. Clear Inductor's cache
+(`TORCHINDUCTOR_CACHE_DIR`) after a change, and start a new process.
+
 ### Runtime lookup and compute-capability fallback
 
 At kernel-call time, `AOTAutotuneCache` and, in evaluate mode, the key
