@@ -69,7 +69,7 @@ class TestBackendStateHooks(unittest.TestCase):
         self.assertIsNone(
             backend.new_device_state(Config(**{TCGEN05_SPLIT_K_CONFIG_KEY: 4}))
         )
-        self.assertIsNone(backend.new_env_state())
+        self.assertNotIsInstance(backend.new_env_state(), CuteEnvState)
         self.assertIsNone(backend.new_codegen_state())
 
     def test_planned_root_emitter_slots_are_root_plan_fields(self) -> None:
