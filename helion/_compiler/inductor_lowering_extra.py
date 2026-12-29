@@ -856,7 +856,8 @@ def _floor_divide_float(a: object, b: object, backend: Backend) -> TensorBox:
             return read != torch.float16
         return 0 < abs(host_number_read_in(operand, read)) < 2.0**-102
 
-    # Triton compiles libdevice flush-to-zero (its ``enable_reflect_ftz``):
+    # With Triton's default ``enable_reflect_ftz`` (still possible with
+    # an explicit config or a build without the option),
     # ``libdevice.fmod`` reads a subnormal float32 operand as zero and
     # returns zero for a subnormal remainder.
     flushes_subnormals = (

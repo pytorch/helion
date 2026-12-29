@@ -259,16 +259,8 @@ def _(state: CodegenState) -> ast.AST:
         text = state.device_function.float_rounding_expr(state.proxy_arg(2))
         if text is not None:
             value = expr_from_string(text)
-        # A number written in the kernel for an fp8 tensor: Triton stores
-        # a float there and no integer, and rounds the float twice.  The
-        # float that stands for the number is written as the backend's
-        # scalar literal, which for a number that the dtype rounds to
-        # -0.0 (-1e-100) is that zero's bits: an older Triton builds a
-        # constant that equals 0 without its sign.  The written -0.0
-        # itself, the number that is a zero, stays as it is written, as
-        # on `main`: such a Triton stores +0.0 for it, as it does for
-        # every other written -0.0 (KNOWN_GAPS.md,
-        # written-negative-zero-is-positive-zero-under-triton-3-7-and-3-8).
+        # Write signed zeros by their bits, even when a zero is the
+        # result of rounding the literal for an fp8 store.
         stored = state.proxy_arg(2)
         if type(stored) is float and math.isnan(stored):
             # A written NaN: the unparser writes a NaN constant as
@@ -281,11 +273,11 @@ def _(state: CodegenState) -> ast.AST:
                 f"tl.full([], {bits:#x}, tl.uint32).to(tl.float32, bitcast=True)"
             )
         number = stored_fp8_number(stored, tensor.dtype)
+        if type(stored) is float and stored == 0 and math.copysign(1.0, stored) < 0:
+            number = stored
         if number is not None:
-            assert isinstance(stored, (int, float))
-            if stored != 0 or math.copysign(1.0, stored) > 0:
-                backend = CompileEnvironment.current().backend
-                value = expr_from_string(backend.scalar_literal_expr(number))
+            backend = CompileEnvironment.current().backend
+            value = expr_from_string(backend.scalar_literal_expr(number))
         elif tensor.dtype == torch.float8_e5m2 and isinstance(
             stored, (float, torch.SymFloat)
         ):

@@ -319,23 +319,6 @@ def _store_integers(out: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(static_shapes=True, autotune_effort="none")
-def _store_negative_zero(out: torch.Tensor) -> torch.Tensor:
-    for tile in hl.tile(out.size(0)):
-        out[tile] = -0.0
-    return out
-
-
-@functools.cache
-def _keeps_the_sign_of_a_written_zero() -> bool:
-    """Whether the installed Triton stores -0.0 for a -0.0 that a kernel
-    writes, in a float32 tensor.  One that builds a constant that equals 0
-    without its sign stores +0.0, in every float dtype (KNOWN_GAPS.md,
-    ``written-negative-zero-is-positive-zero-under-triton-3-7-and-3-8``)."""
-    out = _store_negative_zero(torch.ones(64, device=DEVICE))
-    return bool(torch.signbit(out).all())
-
-
-@helion.kernel(static_shapes=True, autotune_effort="none")
 def _store_floats(out: torch.Tensor) -> torch.Tensor:
     """The floats of ``_WRITTEN_FLOATS``, written, a row each."""
     for tile in hl.tile(out.size(1)):
@@ -1587,11 +1570,7 @@ def test_a_float_written_for_an_fp8_tensor_is_rounded_once(dtype: torch.dtype) -
     writes within the dtype's finite values is written as the value that
     the installed eager stores for it: rounded once, but under a PyTorch
     that converts a float64 through fp32 itself (``_EAGER_ROUNDS_ONCE``).
-    A negative zero among those values is written by the backend's literal,
-    its bits, where the number is not a zero: -1e-100, which the dtype
-    rounds to -0.0.  The written -0.0 stays as it is written, as every
-    other written -0.0 does (KNOWN_GAPS.md,
-    ``written-negative-zero-is-positive-zero-under-triton-3-7-and-3-8``)."""
+    Both literal and rounded negative zeros use the sign bit."""
     out = torch.zeros(9 * 64, dtype=torch.uint8).view(dtype).reshape(9, 64)
     code = _code(_store_floats, out)
     expected = out.clone()
@@ -1604,8 +1583,7 @@ def test_a_float_written_for_an_fp8_tensor_is_rounded_once(dtype: torch.dtype) -
     stores = re.findall(r"^\s*tl\.store\(.+\)$", code, re.MULTILINE)
     assert len(stores) == len(_WRITTEN_FLOATS)
     by_its_bits = _negative_zero_by_its_bits()
-    assert re.search(r", -0\.0, \w+\)$", stores[6])
-    assert [row for row, text in enumerate(stores) if by_its_bits in text] == [8]
+    assert [row for row, text in enumerate(stores) if by_its_bits in text] == [6, 8]
     # Through fp32 the two numbers beside a tie of this dtype are the tie,
     # which is rounded to its even neighbour, and the others are the same.
     singles = torch.tensor(_WRITTEN_FLOATS, dtype=torch.float32)
@@ -1972,6 +1950,7 @@ def test_which_conversions_of_an_fp8_dtype_the_backend_writes() -> None:
 
 def _filled(code: str) -> list[str]:
     """The numbers of the fp8 fills of the code, as they are written."""
+    code = _negative_zeros_as_numbers(code)
     return re.findall(
         r"= tl\.full\(\[.*?\], (-?[\w.]+), tl\.float8e\w+\)$", code, re.MULTILINE
     )
@@ -2164,39 +2143,14 @@ def test_a_16_bit_quotient_that_fills_a_tile_of_another_dtype_is_rounded_first(
 @_READS_CODE
 @pytest.mark.cpu_render
 @pytest.mark.parametrize("dtype", _FP8, ids=_case_id)
-def test_a_fill_that_the_dtype_rounds_to_negative_zero_is_refused(
-    dtype: torch.dtype,
-) -> None:
-    """A sum over lanes that all hold -0.0 is -0.0 under Triton where
-    eager's is +0.0 (KNOWN_GAPS.md,
-    ``sum-of-negative-zeros-is-negative-zero``).  A fill with a negative
-    number that the fp8 dtype rounds to -0.0 and fp32 does not (-1e-9) did
-    not compile; written as the dtype's value it would reach that sum, so
-    it is refused by name."""
+def test_a_fill_that_the_dtype_rounds_to_negative_zero(dtype: torch.dtype) -> None:
+    """Even if only the fp8 conversion underflows, write the sign bit."""
     x = torch.zeros(64, dtype=torch.uint8).view(dtype)
-    refusal = f"a fill of a {dtype} tensor with -1e-09, which the dtype rounds to -0.0"
-    with pytest.raises(helion.exc.BackendUnsupported, match=re.escape(refusal)):
-        _code(_fill_rounded_to_negative_zero, x, x.clone())
-
-
-@_READS_CODE
-@pytest.mark.cpu_render
-@pytest.mark.parametrize("dtype", _FP8, ids=_case_id)
-def test_a_fill_that_fp32_rounds_to_negative_zero_stays_as_it_is_written(
-    dtype: torch.dtype,
-) -> None:
-    """Triton makes the constant of a fill from the number's fp32 value: a
-    fill of an fp8 tile with a negative number that fp32 rounds to -0.0
-    (-1e-100, -1e-46) compiled and held -0.0, which is eager's value.  The
-    number stays as it is written."""
-    x = torch.zeros(64, dtype=torch.uint8).view(dtype)
+    assert _filled(_code(_fill_rounded_to_negative_zero, x, x.clone())) == ["-0.0"]
     out = torch.zeros(3 * 64, dtype=torch.uint8).view(dtype).reshape(3, 64)
     flags = torch.zeros(64, dtype=torch.bool)
     code = _code(_fill_rounded_by_fp32_to_negative_zero, x, flags, out)
-    fills = re.findall(
-        r"= tl\.full\(\[.*?\], (\S+), tl\.float8e\w+\)$", code, re.MULTILINE
-    )
-    assert fills == ["-1e-100", "-1e-46", "-1e-100"]
+    assert _filled(code) == ["-0.0"] * 3
 
 
 @_READS_CODE
@@ -2345,12 +2299,8 @@ def test_which_fills_the_backend_writes_another_number_for() -> None:
     which the other backends inherit, always.  A number past the dtype,
     as it is written, is refused; ``float8_e4m3fn`` has no infinity.
 
-    A negative number that the fp8 dtype rounds to -0.0 stays as it is
-    written where fp32 rounds it to -0.0 too (-1e-100, -1e-46): Triton
-    makes the constant from the fp32 value, and filled -0.0 with it before.
-    Where fp32 holds another value (-1e-45, the smallest fp32 value; -1e-9)
-    it is refused: Triton did not compile it.  -0.0 itself stays as it is
-    written, for every dtype."""
+    Write a negative zero by its bits, including when it results from
+    rounding the number to the target dtype."""
     e4m3, e5m2 = _FP8
     backend = TritonBackend()
     assert backend.filled_number_expr(0.3, e4m3) == "0.3125"
@@ -2367,16 +2317,9 @@ def test_which_fills_the_backend_writes_another_number_for() -> None:
         (-57344.0, e5m2),
         (float("inf"), e5m2),
         (-float("inf"), e5m2),
-        (-0.0, e4m3),
-        (-0.0, e5m2),
-        (-1e-100, e4m3),
-        (-1e-100, e5m2),
-        (-1e-46, e4m3),
-        (-1e-46, e5m2),
         (449.0, torch.float16),
         (0.3, torch.float16),
         (0.3, torch.float32),
-        (-0.0, torch.float32),
         (-1e-100, torch.float32),
         (17, torch.int32),
     ]:
@@ -2394,14 +2337,22 @@ def test_which_fills_the_backend_writes_another_number_for() -> None:
     assert backend.filled_number_expr(1e-9, e4m3) == "0.0"
     assert backend.filled_number_expr(1e-100, e4m3) == "0.0"
     for value, dtype in [
+        (-0.0, e4m3),
+        (-0.0, e5m2),
+        (-0.0, torch.float32),
+        (-1e-100, e4m3),
+        (-1e-100, e5m2),
+        (-1e-46, e4m3),
+        (-1e-46, e5m2),
         (-1e-9, e4m3),
         (-1e-9, e5m2),
         (-0.0005, e4m3),
         (-1e-45, e4m3),
         (-1e-45, e5m2),
     ]:
-        with pytest.raises(helion.exc.BackendUnsupported, match="rounds to -0.0"):
-            backend.filled_number_expr(value, dtype)
+        assert backend.filled_number_expr(value, dtype) == backend.scalar_literal_expr(
+            -0.0
+        )
     for value, dtype in [
         (449.0, e4m3),
         (449, e4m3),
@@ -2821,20 +2772,12 @@ def test_a_float_stored_into_an_fp8_tensor_equals_eager(dtype: torch.dtype) -> N
     assignment of each to a row.  Triton's conversion of the number through
     fp32 stored the tie's even neighbour for those.  The bytes are compared,
     so the sign of the two negative zeros is: -1e-100, which the dtype
-    rounds to -0.0, is eager's byte under every Triton; the written -0.0 is
-    what the installed Triton stores for a written -0.0, which a control
-    kernel tells."""
+    rounds to -0.0, and the written -0.0."""
     _skip_without_fp8e4nv(dtype)
     expected = _bytes_as(dtype, (9, 64))
     for row, number in enumerate(_WRITTEN_FLOATS):
         expected[row, :] = number
     assert expected.view(torch.uint8)[[6, 8]].eq(0x80).all()
-    # KNOWN_GAPS.md,
-    # written-negative-zero-is-positive-zero-under-triton-3-7-and-3-8: the
-    # written -0.0 keeps the text that it has on `main`, and a Triton that
-    # builds a constant equal to 0 without its sign stores +0.0 for it.
-    if not _keeps_the_sign_of_a_written_zero():
-        expected[_WRITTEN_FLOATS.index(-0.0), :] = 0.0
     result = _store_floats(_bytes_as(dtype, (9, 64)))
     assert torch.equal(result.view(torch.uint8), expected.view(torch.uint8))
 
@@ -2910,6 +2853,8 @@ def test_a_fill_that_fp32_rounds_to_negative_zero_equals_eager(
         x, flags, _bytes_as(dtype, (3, 256))
     )
     assert torch.equal(result.view(torch.uint8), filled)
+    tiny = _fill_rounded_to_negative_zero(x, _bytes_as(dtype, (256,)))
+    assert tiny.view(torch.uint8).eq(0x80).all()
 
 
 @pytest.mark.cuda

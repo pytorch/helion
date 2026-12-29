@@ -1483,6 +1483,9 @@ class TritonBackend(Backend):
             return f"{offset_var} + tl.zeros([1], {dtype})"
         return f"({offset_var} + tl.arange(0, ({block_size_var}))).to({dtype})"
 
+    def float_sum_with_identity(self, value: str) -> str:
+        return f"({value} + 0.0)"
+
     def reduction_expr(
         self,
         input_name: str,
@@ -1498,7 +1501,12 @@ class TritonBackend(Backend):
             # does; tl.sum of an fp16 tensor adds in fp16.
             input_name = f"{input_name}.to({self.dtype_str(dtype)})"
         if reduction_type == "sum":
-            return f"tl.sum({input_name}, {dim})"
+            value = f"tl.sum({input_name}, {dim})"
+            # tl.sum starts with a lane. Eager starts with positive zero,
+            # so even a whole block of negative zeros sums to +0.0.
+            if dtype is not None and dtype.is_floating_point:
+                return self.float_sum_with_identity(value)
+            return value
         if reduction_type in {"max", "min"}:
             from ..compile_environment import CompileEnvironment
 
@@ -1622,6 +1630,8 @@ class TritonBackend(Backend):
         # the dtype holds stays as it is written.
         from .overrides import stored_fp8_number
 
+        if dtype.is_floating_point and value == 0 and math.copysign(1.0, value) < 0:
+            return self.scalar_literal_expr(value)
         if dtype not in _FP8:
             return None
         if isinstance(value, float) and math.isnan(value):
@@ -1647,25 +1657,8 @@ class TritonBackend(Backend):
             )
         number = stored_fp8_number(value, dtype)
         assert number is not None
-        if number == 0 and value != 0 and math.copysign(1.0, number) < 0:
-            # The dtype rounds the number to -0.0, as eager's fill does.
-            # Triton makes the constant from the number's fp32 value.
-            # Where that is -0.0 already (-1e-100) the fill compiled and
-            # held -0.0: the number stays as it is written.  Where fp32
-            # holds another value (-1e-9) Triton failed in its compiler,
-            # so no kernel filled with such a number; a sum over lanes
-            # that all hold -0.0 is -0.0 where eager's is +0.0
-            # (KNOWN_GAPS.md, sum-of-negative-zeros-is-negative-zero), and
-            # none newly reaches that through this number.
-            single = torch.tensor(value, dtype=torch.float32, device="cpu")
-            if single.item() == 0:
-                return None
-            raise exc.BackendUnsupported(
-                self.name,
-                f"a fill of a {dtype} tensor with {value!r}, which the dtype "
-                "rounds to -0.0 and float32 does not: Triton compiles no "
-                "such constant",
-            )
+        if number == 0 and math.copysign(1.0, number) < 0:
+            return self.scalar_literal_expr(number)
         return None if number == value else repr(number)
 
     def filled_scalar_expr(
@@ -1944,6 +1937,35 @@ class TritonBackend(Backend):
             out.append("_tensor_memory=False")
         if transports := dsmem_transports(device_fn):
             out.append(f"_cluster_size={cluster_size(transports)}")
+        # Triton normally links libdevice with flush-to-zero. That makes
+        # fmod(x, tiny) NaN, rsqrt(tiny) infinite and exp2(-127) zero for
+        # fp32 (including widened bf16). Match CUDA eager without rescaling
+        # each operation. Helpers, raw snippets and fusion placeholders
+        # can call libdevice outside the body that DCE saw.
+        if (
+            self.uses_triton_compiler
+            and CompileEnvironment.current().settings.fast_math
+            and device_fn.helper_manager.helper_functions
+        ):
+            # The launch options apply to the whole module. Lower the
+            # combines before deciding if it calls fast exp or division.
+            device_fn.combine_helpers()
+        if (
+            self.uses_triton_compiler
+            and not device_fn.reads_fast_libdevice
+            and (
+                device_fn.reads_libdevice
+                or device_fn._raw_inline_names
+                or device_fn.inline_triton_sources
+                or device_fn.placeholder_args
+                or device_fn.sourceless_prologue_params
+                or device_fn.triton_outlined_helpers
+                or device_fn.helper_manager.helper_functions
+            )
+            and "enable_reflect_ftz" in (_compat.supported_launch_options() or ())
+            and "_triton_config_enable_reflect_ftz" not in config
+        ):
+            out.append("enable_reflect_ftz=False")
         out.extend(self.launcher_keyword_args(config, has_barrier=has_barrier))
         return out
 
@@ -1958,7 +1980,9 @@ class TritonBackend(Backend):
 
     @staticmethod
     def reserved_launch_param_names() -> frozenset[str]:
-        return frozenset({"grid", "warmup", "num_warps", "num_stages"})
+        return frozenset(
+            {"grid", "warmup", "num_warps", "num_stages", "enable_reflect_ftz"}
+        )
 
 
 class GluonBackend(TritonBackend):
@@ -2545,6 +2569,17 @@ class TritonHandlerOpOverrides(HandlerOpOverrides):
     ) -> str | None:
         return self._bf16_helper_extremum(handler, a, b, maximum=False)
 
+    def neg(self, handler: GenerateASTFromInductor, x: object) -> str | None:
+        # Before Triton 3.8 unary minus was 0 - x. That loses the sign
+        # change at +0.0. Multiplication by -1 is exact, including at zero.
+        if _compat.get_triton_version().release < (3, 8):
+            dtype = handler._expected_tensor_dtype()
+            if dtype is not None and dtype.is_floating_point:
+                return handler._lift(
+                    expr_from_string("({x} * -1.0)", x=handler._to_ast(x))
+                )
+        return None
+
     def to_dtype(
         self,
         handler: GenerateASTFromInductor,
@@ -2816,7 +2851,7 @@ class TritonHandlerOpOverrides(HandlerOpOverrides):
     def mul_rn(
         self, handler: GenerateASTFromInductor, a: object, b: object
     ) -> str | None:
-        # Triton links libdevice with flush-to-zero. For a scaled addcmul
+        # Triton can link libdevice with flush-to-zero. For a scaled addcmul
         # with x = 0, y = z = 1e-20 and value = 2, libdevice.mul_rn(y, z)
         # gives 0, where mul.rn.f32 keeps 1e-40 and the result is 2e-40.
         # A plain * can contract into an fma with the next step, as it did

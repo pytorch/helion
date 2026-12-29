@@ -1388,7 +1388,28 @@ class PointwiseLowering(InductorLowering):
             result = backend.cast_ast(result, dtype)
         result = backend.pointwise_result_ast(node, result)
 
-        return self._reshape_for_size1_reduction(ctx, node, result, input_asts)
+        result = self._reshape_for_size1_reduction(ctx, node, result, input_asts)
+        # A singleton reduction became a pointwise load in Inductor,
+        # bypassing the backend's reduction_expr. It still adds +0.0.
+        if node.target in (
+            torch.ops.aten.sum.default,
+            torch.ops.aten.sum.dim_IntList,
+            torch.ops.aten.mean.default,
+            torch.ops.aten.mean.dim,
+        ):
+            output = node.meta["val"]
+            source = node.args[0]
+            if (
+                isinstance(output, torch.Tensor)
+                and output.dtype.is_floating_point
+                and isinstance(source, torch.fx.Node)
+                and size1_reduction_positions(source.meta["val"].shape, output.shape)
+                is not None
+            ):
+                result = expr_from_string(
+                    backend.float_sum_with_identity("{value}"), value=result
+                )
+        return result
 
     def _check_position_preserving_load(
         self,
@@ -2348,6 +2369,9 @@ def libdevice_import(name: str, alternate: str) -> str:
     from .triton.inline_triton_ops import inline_module_names
 
     fn = DeviceFunction.current()
+    # Record the compiler's own calls, including ones that will be
+    # outlined and those lowered on a temporary helper DeviceFunction.
+    fn.codegen.device_function.reads_fast_libdevice = True
     names = inline_module_names(fn)
     if (
         name not in names

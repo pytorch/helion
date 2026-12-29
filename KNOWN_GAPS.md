@@ -3271,28 +3271,30 @@ inputs with two seeds, six element layouts and three loop layouts.
 
 ## hl-reduce-other-outside-an-integer-inputs-dtype
 
-- Area: Triton backend, `hl.reduce` over an integer input with an
-  `other` that is no value of the input's dtype.
-- What is wrong: Compiled code puts `tl.full([], other, dtype)` into
-  lanes that hold no element. Reference mode has no such lane, truncates
-  `1.5` through `torch.full` and raises for an infinity, a NaN or an
-  out-of-range integer. On a B200,
-  `hl.reduce(add, x[tile, :], dim=0, other=300)` over six uint8 rows in
-  a tile of eight silently wraps and counts 44 for each masked row. A
-  fractional float, an infinity, a NaN, or `-1` with uint8 does not
-  compile there. Only masked tile rows were measured on the device.
-  With `row = hl.load(x, [i, hl.arange(5)])` and `hl.reduce(add, row, dim=0,
-  other=1.5)`, Triton's CPU interpreter counts three padding lanes of 1. Int32
-  rows summing to 0 and 5 give 3 and 8.
-- Since: on `main` when this entry was added. "[triton] Preserve stack
-  precision and mask padded reductions and reverse scans (#5255)" gave
-  the lanes past a range and the slots past `k` the fill of the masked
-  rows. Before it a float `other` past a range promoted the block to
-  float32, and the slots past `k` were reduced unfilled.
-- Why deferred: A fix must choose what such an `other` means, reference
-  mode's reading, a refusal at bind time, or the nearest value of the
-  dtype. That is a language decision about `hl.reduce`.
-- Pinned by: none.
+- Area: Triton and reference mode, integer fill overflow and
+  implicit range padding of any dtype in `hl.reduce`.
+- What is wrong: On B200, `hl.reduce(add, x[t, :], dim=0, other=300)`
+  on six uint8 rows in a tile of eight wraps 300 to 44 per padded
+  row. Reference mode uses PyTorch fill conversion and rejects 300.
+  For an ordinary partial tile, compiled code also folds the fill of
+  each masked row. Reference mode only folds live rows, overwriting
+  its initial fill. With six uint8 ones in eight lanes, fills -255
+  and -1 give 8 and 4 in compiled sums and 6 in reference mode.
+  With 1.5 the compiled sum adds 1 per masked lane.
+
+  With `row = hl.load(x, [i, hl.arange(5)])`, the Triton interpreter
+  includes three padding elements in `hl.reduce(add, row, dim=0,
+  other=1.5)`. For rows of zeros and ones this gives 3 and 8 with
+  int32 and 4.5 and 9.5 with float32. Reference mode has no such
+  range padding and gives 0 and 5 in both cases.
+- Since: Both range differences reproduced on `18fd45b6e`.
+  PR #5255 extended masked fills to ranges and slots beyond k.
+- Why deferred: Rejecting out-of-range fills at bind time would
+  break previously accepted kernels. That compatibility decision
+  remains open. Matching ordinary and implicit padding requires
+  tracking the physical extent through views and arithmetic.
+- Pinned by: `test_negative_byte_fills_on_gpu` covers the accepted
+  negative integer conversions. No test requires overflow to wrap.
 
 ## compares-and-float-tests-of-fp8-tensors
 
@@ -3718,10 +3720,9 @@ inputs with two seeds, six element layouts and three loop layouts.
   failure is loud, and a literal such as `value=0.7` compiles and equals
   eager.
 - Since: on `main` when this entry was added.
-- Why deferred: a built fix changed results of working programs. On
-  Triton the argument form takes `libdevice.mul_rn`, which flushes
-  subnormal products (1588 elements on a B200), and it changed 30,602 of
-  61,440 elements of the Pallas table. Judging that needs a TPU.
+- Why deferred: an earlier fix changed 30,602 of 61,440 elements of the
+  Pallas table. Judging that needs a TPU. Its Triton path also lost
+  subnormal products with the old libdevice launch options.
 - Pinned by: none.
 
 ## int-config-constant-read-through-a-double
@@ -3780,27 +3781,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   and 6 change shared lowering, launch signatures or the text of every
   affected kernel. Form 1 would also affect unmeasured Triton and Pallas
   cases.
-- Pinned by: none.
-
-## triton-remainder-flushes-subnormals
-
-- Area: Triton backend, the float32 and bfloat16 remainders `torch.fmod`,
-  `torch.remainder` and `%` (`libdevice.fmod`,
-  `HelionTritonOverrides.mod`).
-- What is wrong: Triton compiles libdevice flush-to-zero, so
-  `libdevice.fmod` reads a subnormal float32 operand as zero and returns
-  zero for a subnormal remainder, where eager is exact. On a B200, 3570
-  of 5000 float32 pairs around the smallest normal number differ for each
-  of the three, and 3525 of the bfloat16 pairs.
-  `fmod(3.26e-38, 3.04e-38)` is 0.0 for 2.23e-39, and a zero by a
-  subnormal is NaN for 0.0. With a literal divisor 511 of 5000 float32
-  dividends differ. Float64 and fp16 equal eager, and CuTe's remainder
-  is exact.
-- Since: on `main` when this entry was added.
-- Why deferred: the scaling that float floor division uses costs two
-  compares, three selects and three multiplies an element. It would
-  change the code and timing of every Triton float32 remainder kernel,
-  which needs a census and timings of its own.
 - Pinned by: none.
 
 ## float-power-by-a-half-of-the-device-loop
@@ -3891,31 +3871,6 @@ inputs with two seeds, six element layouts and three loop layouts.
 - Pinned by: `test/test_host_exponent_checks.py` holds that the host
   function has no check for a scalar computed in the device loop and none
   for a power under a branch or in a loop of a computed range.
-
-## triton-libdevice-flushes-subnormals
-
-- Area: Triton backend, float32 and bfloat16, `torch.rsqrt`, `torch.exp2`
-  and the powers lowered to them or to `libdevice.pow`.
-- What is wrong: Triton compiles libdevice flush-to-zero
-  (`enable_reflect_ftz`), so a subnormal float32 operand reads as zero
-  and a subnormal result is zero. On a B200 against eager, with 11,032
-  operands a dtype of which four are subnormal, `torch.rsqrt(x)` is inf
-  or -inf for a subnormal operand where eager has 1.3043817e19 for
-  5.877e-39 and NaN (4 elements at each dtype). `torch.exp2(x)` differs
-  in 9 elements at float32 and 6 at bfloat16. Powers through
-  `libdevice.pow` differ in 1 or 2 elements. Float64, fp16 and CuTe
-  results are eager's.
-- Since: on `main` when this entry was added, for `torch.rsqrt` and
-  `torch.exp2`. The powers did not compile on Triton there (every power
-  that reaches `ops.pow` raised an internal error); they have these
-  elements since the commit that added this entry.
-- Why deferred: the flush is a default launch option of Triton for every
-  kernel that calls libdevice. Turning it off changes the code and
-  timing of all of them, and scaling operands around each call rewrites
-  each lowering.
-- Pinned by: none. `test/test_misc.py` (`test_float_powers_match_eager`)
-  takes normal operands and, under Triton's default launch, leaves an
-  element unchecked where eager's result is subnormal.
 
 ## triton-16-bit-truncating-division-by-a-number
 
@@ -4569,36 +4524,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   (`test_rounding_to_decimals_in_place_is_refused`) holds that the in-place
   method is not given this form.
 
-## negation-of-positive-zero-is-positive-zero-under-triton-3-7
-
-- Area: negation of a float tile (`torch.neg`, `-x`, `Tensor.neg`,
-  `torch.negative`, `neg_`, `negative_`) on Triton under Triton 3.7.
-- What is wrong: Triton 3.7 writes unary minus as zero less the value
-  (`minus` in `triton/language/semantic.py`), and 0.0 - 0.0 is +0.0.
-  With float32 `x` of +0.0,
-
-  ```python
-  for tile in hl.tile(x.size(0)):
-      out[tile] = torch.neg(x[tile])
-  ```
-
-  stores +0.0 for eager's -0.0 on a B200 under Triton 3.7.1 with PyTorch
-  2.13.0. The other functional forms, a computed zero, and float16,
-  bfloat16 and float64 do the same (20 of 20 cells), and
-  `1 / torch.neg(x[tile])` is +inf for eager's -inf. The in-place forms
-  store +0.0 too (8 of 8 cells). Other values are eager's. Triton 3.8.0
-  and 3.9.0 are eager's in every cell.
-- Since: on `main` when this entry was added; reproduced at `1b187725a`
-  on a B200 under Triton 3.7.1 for the four functional forms, the
-  reciprocal and the computed zero (the two methods do not compile
-  there).
-- Why deferred: the fix replaces the unary minus with a sign-bit flip in
-  every float negation. That changes the text of every Triton kernel
-  with one, so it needs PTX and timing comparisons under each Triton.
-- Pinned by: none. `test/test_misc.py`,
-  `test_unary_in_place_methods_match_eager`, holds `neg_` of a zero to
-  the sign that `torch.neg` gives under the installed Triton.
-
 ## triton-function-of-a-constant-fill-is-the-compilers
 
 - Area: Triton backend, a libdevice function of a fill constant such as
@@ -4626,39 +4551,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   function of a fill and trades the correctly rounded value for the
   device's. It needs a census and device measurements.
 - Pinned by: none.
-
-## written-negative-zero-is-positive-zero-under-triton-3-7-and-3-8
-
-- Area: Triton backend under Triton 3.7 and 3.8, a written `-0.0` as a
-  store value, a fill, or the number of `torch.where` or `masked_fill`.
-- What is wrong: Triton 3.7 and 3.8 build a constant that equals 0 as
-  the null value of its type (`scalar_constant`), so -0.0 becomes +0.0.
-  With `x` and `out` of one float dtype and a float32 `w`, each of
-
-  ```python
-  out[tile] = -0.0
-  out[tile] = hl.full([tile], -0.0, dtype=out.dtype)
-  out[tile] = torch.full_like(x[tile], -0.0)
-  out[tile] = x[tile].new_full(x[tile].size(), -0.0)
-  out[tile] = torch.where(w[tile] > 0, -0.0, x[tile])
-  out[tile] = torch.where(w[tile] > 0, x[tile], -0.0)
-  out[tile] = x[tile].masked_fill(w[tile] > 0, -0.0)
-  ```
-
-  stores +0.0 where eager stores -0.0 on a B200 under Triton 3.8.0 and
-  3.7.1, in 40 of 56 measured cells (float16, bfloat16, float32 and
-  float64 in all seven forms, both fp8 dtypes in the first six). Under
-  Triton 3.9.0 none is wrong. The other 16 cells are arithmetic such as
-  `x[tile] * -0.0`, whose constant is written by its bits and is right.
-- Since: on `main` when this entry was added; reproduced at `1b187725a`
-  on a B200 under Triton 3.8.0 and 3.7.1, in the same 40 cells.
-- Why deferred: The fix, writing the constant by its bits, exposes
-  `sum-of-negative-zeros-is-negative-zero` under Triton 3.7 and 3.8.
-  Measured with the fix on a B200, 27 of 36 sum and mean cells turn
-  from eager's +0.0 to -0.0. The sum's fix must come first.
-- Pinned by: `test/test_triton_narrow_floats.py`,
-  `test_a_float_written_for_an_fp8_tensor_is_rounded_once` (the text of
-  the store into an fp8 tensor); none for the other writers.
 
 ## integer-number-stored-into-an-fp8-tensor
 
@@ -4769,86 +4661,19 @@ inputs with two seeds, six element layouts and three loop layouts.
 
 ## sum-of-negative-zeros-is-negative-zero
 
-- Area: `torch.sum`, `Tensor.sum(dim)` and the mean of a float tile
-  whose lanes all hold -0.0 and that its block holds whole, Triton
-  backend. Also the sum and mean of a fill of -0.0 on Pallas.
-- What is wrong: eager's sum of elements that are all -0.0 is +0.0. A
-  kernel's is -0.0 where every lane that the reduction reads holds
-  -0.0. With `x` of four float32 elements of -0.0,
-
-  ```python
-  for tile in hl.tile(x.size(0), block_size=4):
-      out[tile] = x[tile].sum()
-  ```
-
-  stores -0.0 for eager's +0.0 on a B200, under Triton 3.9.0, 3.8.0 and
-  3.7.1. With `x` of three elements under the same block size the
-  result is +0.0: the lane past the tile's extent is loaded as +0.0, so
-  the sign depends on whether the block size divides the extent.
-
-  Measured there with `x` of -0.0 and a positive `w`, for float32,
-  float16 and float64, a tile of four elements (whole) and one of three
-  (padded) in a block of four:
-
-  ```python
-  x[tile].sum()
-  torch.where(w[tile] > 0, -0.0, x[tile]).sum()
-  torch.full_like(x[tile], -0.0).sum()
-  hl.full([tile], -0.0, dtype=x.dtype).sum()
-  x[tile].new_full(x[tile].size(), -0.0).sum()
-  torch.full_like(x[tile], -0.0).mean()
-  ```
-
-  Under Triton 3.9.0, 18 of the 36 cells are -0.0 for eager's +0.0: the
-  six forms for the whole tile. For three elements all six are +0.0. A
-  fill of -0.0 follows the loaded tile in that since "[triton] Fill an
-  fp8 tile with the value that eager converts the number to": until
-  then it gave -0.0 with either extent, since the mask analysis took
-  -0.0 for the sum's identity and dropped the mask of the lane past
-  the extent, which holds -0.0 as well; it keeps that mask now. With
-  `x` of `float8_e4m3fn` or `float8_e5m2` and the tile converted to
-  float32 ahead of the reduction, 12 of 24 cells alike. Under Triton
-  3.8.0 and 3.7.1 a written -0.0 is +0.0
-  (`written-negative-zero-is-positive-zero-under-triton-3-7-and-3-8`),
-  which hides the sign in the five forms with the number: there the
-  loaded whole tile alone is -0.0 (3 of the 36 cells and 2 of the 24).
-
-  A fill of an fp8 tile with a number that the dtype rounds to -0.0 and
-  float32 does not (-1e-9) is refused by name under Triton and does not
-  reach this; one that float32 rounds to -0.0 too (-1e-100) compiles as
-  it did, holds -0.0 under every Triton and reaches this for the whole
-  tile, as it did.
-
-  A tile that a kernel loads from a tensor into which it has stored a
-  number is a loaded tile. With `buf` of an fp8 dtype and
-  `buf[tile] = -1e-9`, which the dtype rounds to -0.0,
-  `buf[tile].to(torch.float32).sum()` and the mean of a whole tile are
-  -0.0 under the three Tritons (4 of 4 cells; +0.0 for three elements),
-  and so are they with -1e-100, and with the written -0.0 under Triton
-  3.9.0.
-
-  On the Pallas backend in interpret mode, on the CPU, with float32:
-  the sum and the mean of a fill of -0.0 (`hl.full`, `torch.full_like`)
-  are -0.0 for the whole tile and +0.0 for three elements; the sums of
-  the loaded tile and of the `torch.where` are +0.0 with either extent.
-  On the CuTe and the Metal backend the sum is
-  `cute.arch.warp_reduction_sum` and `helion_red.group_sum` of the
-  lanes, with +0.0 in a lane past the extent; neither was run.
-- Since: on `main` when this entry was added; reproduced at `1b187725a`
-  on a B200 (Triton) and on the CPU (Pallas), where the fill of -0.0
-  gives -0.0 for three elements as well, for all but the tile loaded
-  after the store of -1e-100. That store does not compile there
-  (Triton makes an fp64 constant of a number below 2**-126 and
-  converts no fp64 value to an fp8 type); the kernel has this sum since
-  the commit that added this entry, which stores the number as eager
-  does.
-- Why deferred: The fix adds +0.0 or a start value in the lowering of
-  every float sum, which changes the generated code of working kernels.
-  Judging it takes PTX and timing comparisons on a quiet machine.
-- Pinned by: none for the whole tile. `test/test_masking.py`,
-  `test_mask_full_of_negative_zero`, and `test/test_fill_masks.py`,
-  `test_a_sum_over_a_fill_of_negative_zero_keeps_its_mask`, hold the
-  padded tile's +0.0.
+- Area: CuTe, full rows of negative zeros in a floating sum or mean.
+  The analogous Metal reduction has not been measured.
+- What is wrong: for 128 float32 values of -0.0, a tile of 128 and
+  `out[t] = x[t].sum()`, CuTe on B200 stores -0.0 where eager
+  stores +0.0. Triton and Pallas now include the positive-zero
+  identity.
+- Since: reproduced on `b4cc1b1e8`.
+- Why deferred: the CuTe reductions include warp, staged and
+  fused implementations. Preserving the sign across all of them
+  changes generated math for working kernels and requires timing
+  each schedule separately. The Metal path needs MPS validation.
+- Pinned by: none. Adding `cute` to the backends of
+  `test_float_sum_starts_with_positive_zero` reproduces the failure.
 
 ## per-thread-stepped-grid-takes-a-thread-axis
 

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from itertools import starmap
 from operator import itemgetter
+import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 from unittest.mock import patch
 
 import pytest
@@ -29,6 +31,7 @@ import helion
 from helion._compiler._dynamo.variables import _TRUNC_OF_FLOAT_REMAINDER_DROPPED
 from helion._compiler._dynamo.variables import _float_remainder
 from helion._compiler._dynamo.variables import _handles
+from helion._compiler._dynamo.variables import _lookup_unbound_symbols
 from helion._compiler._dynamo.variables import infer_output_spec
 from helion._compiler.compile_environment import CompileEnvironment
 from helion._compiler.runtime_tensor_guards import _canonical_metadata_guard_factory
@@ -51,6 +54,25 @@ from helion.runtime.kernel import _partition_prepared_extra_guards
 from helion.runtime.kernel import _RuntimeInputSpecializationExtractor
 
 pytestmark = pytest.mark.cpu_only
+
+
+def test_dynamo_unbound_symbols_use_the_current_tracer(monkeypatch):
+    symbol = sympy.Symbol("s", integer=True)
+    value = ShapeEnv().create_unbacked_symint()
+    tracer = SimpleNamespace()
+    lookup = Mock(return_value=[symbol])
+    monkeypatch.setitem(
+        sys.modules,
+        "torch._dynamo._symbol_binding",
+        SimpleNamespace(lookup_unbound_symbols=lookup),
+    )
+    assert _lookup_unbound_symbols(tracer, value) == [symbol]
+    lookup.assert_called_once_with(tracer, value)
+
+    lookup.reset_mock()
+    tracer.lookup_unbound_symbols = lambda v: [symbol] if v is value else []
+    assert _lookup_unbound_symbols(tracer, value) == [symbol]
+    lookup.assert_not_called()
 
 
 @pytest.mark.parametrize("maximum", [False, True])

@@ -375,14 +375,16 @@ def test_cpu_render_target_leaves_the_launch_option_cache_alone(
     # host's options are cached already; a later kernel on the host (a ROCm
     # one, say) must still get the host's options.
     probe = _compat._supported_launch_options
-    host = probe.__wrapped__()
+    host = probe.__wrapped__(_compat._triton_launch_backend())
     probe.cache_clear()
     try:
         if host_cached:
             _compat.supported_launch_options()
         with cpu_render_target(mock_cuda=mock_cuda):
             assert torch.version.hip is None
-            assert _compat.supported_launch_options() == probe.__wrapped__()
+            assert _compat.supported_launch_options() == probe.__wrapped__(
+                _compat._triton_launch_backend()
+            )
         assert probe.cache_info().currsize == int(host_cached)
         assert _compat.supported_launch_options() == host
     finally:
