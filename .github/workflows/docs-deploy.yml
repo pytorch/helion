@@ -5,6 +5,10 @@ on:
     branches:
       - main
   workflow_dispatch:
+  workflow_run:
+    workflows: ["M5 Nightly Intake"]
+    types: [completed]
+    branches: [main]
 
 permissions:
   contents: read
@@ -12,12 +16,21 @@ permissions:
   id-token: write
   actions: read
 
-concurrency:
-  group: "pages"
-  cancel-in-progress: false
-
 jobs:
   docs-deploy:
+    # A rejected intake must not displace a pending main deployment.
+    concurrency:
+      group: "pages"
+      cancel-in-progress: false
+    # workflow_run checks out the protected default branch, never the payload SHA.
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.repository == 'pytorch/helion' && vars.M5_PUBLISHER_ID != '' &&
+       github.event.workflow_run.head_repository.full_name == github.repository &&
+       github.event.workflow_run.event == 'workflow_dispatch' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.run_attempt == 1 &&
+       format('{0}', github.event.workflow_run.actor.id) == vars.M5_PUBLISHER_ID)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -62,6 +75,7 @@ jobs:
 
       - name: Build pretuned dashboard data
         env:
+          M5_PUBLISHER_ID: ${{ vars.M5_PUBLISHER_ID }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           python3 .github/dashboard/build_pretuned_dashboard_data.py \
