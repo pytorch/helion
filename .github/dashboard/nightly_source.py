@@ -1,4 +1,4 @@
-"""Opt-in M5 feed for build_pretuned_dashboard_data.py (standard library only)."""
+"""Independent local feeds for build_pretuned_dashboard_data.py (standard library only)."""
 
 from __future__ import annotations
 
@@ -11,27 +11,24 @@ from typing import TYPE_CHECKING
 import zipfile
 import zlib
 
-from m5_input import ALIAS
-from m5_input import MAX_WIRE
-from m5_input import check
-from m5_input import encode
-from m5_input import receive_speedups as receive
-from m5_input import records
+from nightly_input import MAX_WIRE
+from nightly_input import check
+from nightly_input import encode
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Iterable
     from collections.abc import Iterator
 
-WORKFLOW = "benchmark_m5_ingest.yml"
-SOURCE = "m5-nightly-v1"
+    from nightly_input import Feed
+
 ARCHIVE_LIMIT = 128 * 1024
 
 
-def trusted(run: dict, repo: str, actor_id: str) -> bool:
+def trusted(feed: Feed, run: dict, repo: str, actor_id: str) -> bool:
     return (
         repo == "pytorch/helion"
-        and run.get("path") == ".github/workflows/" + WORKFLOW
+        and run.get("path") == ".github/workflows/" + feed.WORKFLOW
         and run.get("head_branch") == "main"
         and (run.get("head_repository") or {}).get("full_name") == repo
         and run.get("event") == "workflow_dispatch"
@@ -43,19 +40,21 @@ def trusted(run: dict, repo: str, actor_id: str) -> bool:
     )
 
 
-def unpack(raw: bytes) -> bytes:
+def unpack(feed: Feed, raw: bytes) -> bytes:
     check(len(raw) <= ARCHIVE_LIMIT, "archive size")
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
-        check(archive.namelist() == ["m5.json"], "unexpected archive members")
-        info = archive.getinfo("m5.json")
+        check(
+            archive.namelist() == [f"{feed.ALIAS}.json"], "unexpected archive members"
+        )
+        info = archive.getinfo(f"{feed.ALIAS}.json")
         check(info.file_size <= MAX_WIRE, "oversized file")
         check(info.compress_type in (0, 8) and not info.flag_bits & 1, "zip format")
         return archive.read(info)
 
 
-def download(repo: str, run_id: int, api: Callable) -> bytes:
+def download(feed: Feed, repo: str, run_id: int, api: Callable) -> bytes:
     data = api(f"repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100")
-    items = [a for a in (data or {}).get("artifacts", []) if a["name"] == SOURCE]
+    items = [a for a in (data or {}).get("artifacts", []) if a["name"] == feed.SOURCE]
     check(len(items) == 1, "missing or duplicate artifact")
     art = items[0]
     check(
@@ -65,11 +64,11 @@ def download(repo: str, run_id: int, api: Callable) -> bytes:
     result = subprocess.run(
         ["gh", "api", endpoint], check=True, capture_output=True, timeout=30
     )
-    return unpack(result.stdout)
+    return unpack(feed, result.stdout)
 
 
 def discover(
-    repo: str, actor_id: str, existing: dict, api: Callable
+    feed: Feed, repo: str, actor_id: str, existing: dict, api: Callable
 ) -> Iterator[tuple[str, dict]]:
     """Revalidate successful, immutable dispatches. Never synthesize failed jobs."""
     if repo != "pytorch/helion" or not re.fullmatch(r"[1-9][0-9]*", actor_id):
@@ -81,22 +80,24 @@ def discover(
     page = 1
     while True:
         data = api(
-            f"repos/{repo}/actions/workflows/{WORKFLOW}/runs?per_page=100&page={page}"
+            f"repos/{repo}/actions/workflows/{feed.WORKFLOW}/runs?per_page=100&page={page}"
         )
         if not data or "workflow_runs" not in data:
-            print("M5 listing unavailable; retaining published samples")
+            print(f"{feed.ALIAS} listing unavailable; retaining published samples")
             return
         runs = data["workflow_runs"]
         for run in runs:
             if run["created_at"] < cutoff:
                 return
-            if not trusted(run, repo, actor_id) or str(run["id"]) in published:
+            if not trusted(feed, run, repo, actor_id) or str(run["id"]) in published:
                 continue
             try:
-                raw = download(repo, run["id"], api)
-                doc = receive(raw, run["head_sha"], run["created_at"])
+                raw = download(feed, repo, run["id"], api)
+                doc = feed.receive_speedups(raw, run["head_sha"], run["created_at"])
             except (
                 ValueError,
+                TypeError,
+                OverflowError,
                 KeyError,
                 OSError,
                 RuntimeError,
@@ -106,7 +107,9 @@ def discover(
                 zipfile.BadZipFile,
                 subprocess.SubprocessError,
             ):
-                print(f"M5 report unavailable or rejected for run {run['id']}")
+                print(
+                    f"{feed.ALIAS} report unavailable or rejected for run {run['id']}"
+                )
                 continue
             yield str(run["id"]), doc
         if len(runs) < 100:
@@ -115,12 +118,16 @@ def discover(
 
 
 def extend(
-    ready: list, existing: dict, cache: str, reports: Iterable[tuple[str, dict]]
+    feed: Feed,
+    ready: list,
+    existing: dict,
+    cache: str,
+    reports: Iterable[tuple[str, dict]],
 ) -> None:
-    """One independent M5 run per UTC day. Latest measurement wins, not arrival order."""
+    """One run per device per UTC day. Latest measurement wins, not arrival order."""
     days = {}
     for run in existing.get("runs", []):
-        if run.get("source") == SOURCE:
+        if run.get("source") == feed.SOURCE:
             days[run["date"][:10]] = ({**run, "_reuse_published": True}, None)
     for run_id, doc in reports:
         check(bool(re.fullmatch(r"[1-9][0-9]*", run_id)), "run id")
@@ -128,14 +135,14 @@ def extend(
         day = date[:10]
         if day in days:
             old = days[day][0]
-            if (date, run_id) <= (old["date"], old["run_id"]):
+            if (date, int(run_id)) <= (old["date"], int(old["run_id"])):
                 continue
         run = {
-            "source": SOURCE,
+            "source": feed.SOURCE,
             "run_id": run_id,
             "run_attempt": 1,
-            "platform_attempts": {ALIAS: 1},
-            "expected_platforms": [ALIAS],
+            "platform_attempts": {feed.ALIAS: 1},
+            "expected_platforms": [feed.ALIAS],
             "failed_platforms": [],
             "branch": "main",
             "is_nightly": True,
@@ -145,10 +152,14 @@ def extend(
             "source_sha": doc["source_sha"],
             "measurement_status": doc["status"],
         }
+        if "unit_tests_passed" in doc:
+            run["unit_tests_passed"] = doc["unit_tests_passed"]
+        if "tests" in doc:
+            run["tests"] = doc["tests"]
         days[day] = (run, doc)
     for run, doc in days.values():
         if doc is not None:
-            folder = Path(cache) / run["run_id"] / f"pretuned-results-{ALIAS}"
+            folder = Path(cache) / run["run_id"] / f"pretuned-results-{feed.ALIAS}"
             folder.mkdir(parents=True, exist_ok=True)
-            (folder / "pretuned-bench.json").write_bytes(encode(records(doc)))
+            (folder / "pretuned-bench.json").write_bytes(encode(feed.records(doc)))
         ready.append(run)

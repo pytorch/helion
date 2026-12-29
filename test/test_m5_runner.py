@@ -115,7 +115,21 @@ def test_nightly_requires_positive_test_receipt(
         assert checkout == src and output == out and baseline is None
         stages.append("tests" if tests else "bench")
         if not tests:
-            raise RuntimeError("entered measurement phase")
+            results = directory / "scratch/results"
+            results.mkdir(parents=True)
+            report = {
+                "date": run.datetime.now(run.timezone.utc).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                ),
+                "helion_sha": "a" * 40,
+                "status": "baseline",
+                "rows": [{"verdict": "baseline"}],
+                "errors": [],
+                "unit_tests_passed": 999,  # Not authoritative: this is the bench worker.
+            }
+            (results / "report.json").write_text(json.dumps(report))
+            (results / "measurements.jsonl").write_text("{}\n")
+            return 0
         scratch = directory / "scratch"
         scratch.mkdir()
         if receipt is not None:
@@ -131,13 +145,22 @@ def test_nightly_requires_positive_test_receipt(
         patch.object(run, "offline", side_effect=stage),
     ):
         if receipt == b"2\n":
-            with pytest.raises(RuntimeError, match="entered measurement phase"):
-                run.main()
+            assert run.main() == 0
             assert stages == ["tests", "bench"]
+            assert (
+                json.loads((out / "report.json").read_bytes())["unit_tests_passed"] == 2
+            )
         else:
             assert run.main() == 1
             assert stages == ["tests"]
             assert not (out / "report.json").exists()
+
+
+def test_rewriting_report_preserves_duplicate_key_rejection() -> None:
+    with pytest.raises(ValueError, match="Duplicate worker report field"):
+        json.loads(
+            '{"rows":[{"checks":0,"checks":3}]}', object_pairs_hook=run.unique_fields
+        )
 
 
 def test_worker_rejects_access_to_supervisor() -> None:
@@ -253,7 +276,7 @@ def test_failure_before_first_measurement(
         patch.object(os, "umask"),
         patch.object(subprocess, "check_output", return_value=str(git)),
         patch.object(run, "fetch", return_value=(tmp_path, sha)),
-        patch.object(run, "run_tests", return_value=True),
+        patch.object(run, "run_tests", return_value=2),
         patch.object(run, "offline", side_effect=fail_early),
     ):
         if failure == "Unattributed log":

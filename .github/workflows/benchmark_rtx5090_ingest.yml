@@ -1,0 +1,39 @@
+name: RTX 5090 Nightly Intake
+
+on:
+  workflow_dispatch:
+    inputs:
+      report:
+        description: 'Nine RTX 5090 aggregates and SM120 test counts. Never submit a raw report.'
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    if: >-
+      github.repository == 'pytorch/helion' && github.ref == 'refs/heads/main' &&
+      github.run_attempt == '1' && vars.RTX5090_PUBLISHER_ID != '' &&
+      github.actor_id == vars.RTX5090_PUBLISHER_ID
+    runs-on: ubuntu-latest
+    environment: rtx5090-intake
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/dashboard/rtx5090_input.py
+            /.github/dashboard/nightly_input.py
+      - name: Validate and reserialize data only
+        # Read the event file so the runner does not echo a payload in step env.
+        run: python3 -I -S -B .github/dashboard/rtx5090_input.py
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rtx5090-nightly-v1
+          path: rtx5090.json
+          if-no-files-found: error
+          retention-days: 90

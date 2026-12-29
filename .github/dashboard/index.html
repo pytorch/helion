@@ -164,8 +164,8 @@ a:hover{text-decoration:underline}
 <script>
 const REPO = 'pytorch/helion';
 let DATA = typeof EMBEDDED_DATA !== 'undefined' ? EMBEDDED_DATA : null;
-const PLAT_COLORS = { m5: '#f778ba', h100: '#3fb950', b200: '#58a6ff', b200_cute: '#39c5cf', mi325x: '#f0883e', mi350x: '#bc8cff', tpu: '#d29922' };
-const PLAT_NAMES = { m5: 'Apple M5 Max', h100: 'H100', b200: 'B200', b200_cute: 'B200 CuTe', mi325x: 'MI325X', mi350x: 'MI350X', tpu: 'TPU v7' };
+const PLAT_COLORS = { rtx5090: '#8bdbad', m5: '#f778ba', h100: '#3fb950', b200: '#58a6ff', b200_cute: '#39c5cf', mi325x: '#f0883e', mi350x: '#bc8cff', tpu: '#d29922' };
+const PLAT_NAMES = { rtx5090: 'RTX 5090', m5: 'Apple M5 Max', h100: 'H100', b200: 'B200', b200_cute: 'B200 CuTe', mi325x: 'MI325X', mi350x: 'MI350X', tpu: 'TPU v7' };
 const plotlyDark = {
   paper_bgcolor: '#0d1117', plot_bgcolor: '#0d1117',
   font: { color: '#e6edf3', size: 11 },
@@ -201,7 +201,7 @@ function platBadge(ps) {
 }
 function cudagraphBadge(on) {
   return on
-    ? '<span class="plat-badge" style="background:#bc8cff22;color:#bc8cff" title="Benchmarked under CUDA graphs (do_bench_cudagraph)">CUDA Graph</span>'
+    ? '<span class="plat-badge" style="background:#bc8cff22;color:#bc8cff" title="Benchmarked with CUDA Graph replay">CUDA Graph</span>'
     : '<span class="plat-badge" style="background:#8b949e22;color:#8b949e" title="Benchmarked with do_bench (no CUDA graph)">do_bench</span>';
 }
 function escHtml(s) { return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
@@ -1161,6 +1161,30 @@ function pretunedValuesByRun(entries) {
   }
   return byRun;
 }
+function isMatrixPlatform(ps) { return ps !== 'm5' && ps !== 'rtx5090'; }
+function rtx5090Card(run, entries) {
+  const cases = entries.filter(e => e.platform_short === 'rtx5090')
+    .flatMap(e => e.history || []).filter(h => h.run_id === run.run_id)
+    .reduce((total, h) => total + h.total, 0);
+  const { cute, triton } = run.tests;
+  const failed = cute.failed + triton.failed;
+  const regression = run.measurement_status === 'regression';
+  const stale = Date.now() - Date.parse(run.date) > 36 * 3600000;
+  const counts = lane => `${lane.passed} passed · ${lane.failed} failed · ${lane.skipped} skipped`;
+  const label = failed ? 'TEST FAILURE' : regression ? 'REGRESSION' : stale ? 'STALE' : 'PASS';
+  return statusCard('RTX 5090 · SM120', label,
+    `${formatDate(run.date)} · <a href="${commitUrl(run.full_sha)}" target="_blank">${escHtml(run.sha)}</a> · ${regression ? 'Latency regression' : `${cases} cases measured`}`,
+    {valueColor: failed || regression ? 'var(--red)' : stale ? 'var(--text-dim)' : 'var(--green)',
+      extraHtml: `<div class="sub">CuTe: ${counts(cute)}</div><div class="sub">Triton: ${counts(triton)}</div>`});
+}
+function m5TestCard(mac) {
+  const passed = mac.unit_tests_passed;
+  const reported = Number.isSafeInteger(passed) && passed > 0 && passed <= 9999999;
+  const sha = escHtml(mac.full_sha.slice(0, 8));
+  return statusCard('M5 unit tests', reported ? 'PASS' : 'NOT REPORTED',
+    reported ? `${passed}/${passed} passed on Mac · ${sha}` : `No test count for ${sha}`,
+    {valueColor: reported ? 'var(--green)' : 'var(--text-dim)'});
+}
 function renderPretuned() {
   const root = document.getElementById('tab-pretuned');
   if (!PRETUNED_LOADED) {
@@ -1191,7 +1215,7 @@ function renderPretuned() {
     const history = pretunedValuesByRun(summary.filter(e => e.platform_short === ps));
     const latest = nightlyRuns.find(r => pretunedRunForPlatform(r, ps, history));
     if (pretunedPlatform !== 'all') lr = latest || {};
-    if (ps === 'm5') continue; // The Mac has its own status, not a matrix job.
+    if (!isMatrixPlatform(ps)) continue; // Independently reported, not matrix jobs.
     if (latest && pretunedReportMissing(latest, ps, history)) missingReports.push([ps, latest]);
     else if (latest && !history.has(latest.run_id)) skippedPlatforms.add(ps);
   }
@@ -1202,14 +1226,17 @@ function renderPretuned() {
   const overallGM = geomean(gmVals, null);
   const wins = successfulEntries.filter(e => e.geomean > 1.0).length;
   const sub = `${successfulEntries.length} successful kernel/platform combos`;
-  const ciEntries = entries.filter(e => e.platform_short !== 'm5');
+  const ciEntries = entries.filter(e => isMatrixPlatform(e.platform_short));
   const failedEntries = ciEntries.filter(e => e.failed && !missingReports.some(([ps]) => ps === e.platform_short));
   const ciPass = failedEntries.length === 0 && missingReports.length === 0;
   const allSkipped = skippedPlatforms.size > 0 && !ciEntries.length && ciPass;
   let html = '';
   html += '<h2 style="margin-bottom:4px">Pretuned Kernels vs Best Baseline</h2>';
   const mac = nightlyRuns.find(r => r.source === 'm5-nightly-v1');
-  const intro = mac ? 'Nightly <code>pretuned_kernels/</code> results and independent Apple M5 Max measurements against PyTorch.' : 'Nightly run of every kernel under <code>pretuned_kernels/</code> with its checked-in heuristic and reference baselines.';
+  const rtx = nightlyRuns.find(r => r.source === 'rtx5090-nightly-v1');
+  const intro = pretunedPlatform === 'rtx5090'
+    ? 'SM120 prefill kernels vs PyTorch FlashAttention or BF16 linear, with inputs already decoded. The regression check compares Helion latency to a saved run.'
+    : mac ? 'Nightly <code>pretuned_kernels/</code> results and independent Apple M5 Max measurements against PyTorch.' : 'Nightly run of every kernel under <code>pretuned_kernels/</code> with its checked-in heuristic and reference baselines.';
   html += `<p style="font-size:13px;color:var(--text-dim);margin-bottom:16px">${intro} Speedup is geomean over each kernel's shape sweep; higher = faster than the fastest available baseline.</p>`;
   html += '<div class="filter-bar"><select id="pt-plat-filter"><option value="all">All Platforms</option>';
   shorts.forEach(p => { html += `<option value="${p}"${p === pretunedPlatform ? ' selected' : ''}>${platName(p)}</option>`; });
@@ -1224,7 +1251,9 @@ function renderPretuned() {
       `${formatDate(mac.date)} · Kernel digest: ${escHtml(mac.source_sha.slice(0, 8))}`,
       {valueColor: mac.measurement_status === 'regression' ? 'var(--red)' : mac.measurement_status === 'pass' ? 'var(--green)' : 'var(--text-dim)'});
   }
-  if (pretunedPlatform !== 'm5' && shorts.some(ps => ps !== 'm5')) html += statusCard('CI Status',
+  if (mac && pretunedPlatform === 'm5') html += m5TestCard(mac);
+  if (rtx && (pretunedPlatform === 'rtx5090' || pretunedPlatform === 'all')) html += rtx5090Card(rtx, entries);
+  if (isMatrixPlatform(pretunedPlatform) && shorts.some(isMatrixPlatform)) html += statusCard('CI Status',
     missingReports.length ? 'NO REPORT' : (allSkipped ? 'N/A' : ciPass ? 'PASS' : failedEntries.length + ' FAIL'),
     allSkipped ? 'No applicable measurements' : failedEntries.length ? 'Click for details' : (ciPass ? 'All kernels ran successfully' : 'Missing benchmark results'),
     { id: 'pt-ci-status-card', clickable: failedEntries.length > 0, valueColor: allSkipped ? 'var(--text-dim)' : ciPass ? 'var(--green)' : 'var(--red)',
