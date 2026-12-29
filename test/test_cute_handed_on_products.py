@@ -285,10 +285,17 @@ def test_the_default_of_a_search_counts() -> None:
         assert not kernel.bind(_tensors(_widened)).env.bind_facts
 
 
-def test_a_search_that_cannot_start_does_not_end_the_bind() -> None:
-    kernel = helion.kernel(backend="cute", static_shapes=True, autotune_effort="quick")(
-        _widened.fn
-    )
+@pytest.mark.parametrize("seeds", [None, [helion.Config(block_sizes=[64, 64, 64])]])
+def test_a_search_that_cannot_start_does_not_end_the_bind(
+    seeds: list[helion.Config] | None,
+) -> None:
+    """The kernel's defaults are asked ahead of it, which it does not need."""
+    kernel = helion.kernel(
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="quick",
+        autotune_seed_configs=seeds,
+    )(_widened.fn)
     refusal = helion.exc.InvalidConfig("no thread is left")
     with (
         tcgen05_target(),

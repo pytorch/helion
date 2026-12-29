@@ -25,8 +25,10 @@ from ...exc import BackendUnsupported
 from ...exc import InvalidConfig
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
     from collections.abc import Iterator
 
+    from ...autotuner.config_generation import ConfigGeneration
     from ...runtime.config import Config
     from ...runtime.kernel import BoundKernel
 
@@ -75,10 +77,6 @@ def every_config_is_refused(bound: BoundKernel[Any], args: tuple[object, ...]) -
                 return False
 
 
-def _searches(bound: BoundKernel[Any]) -> bool:
-    return bound.settings.autotune_effort != "none"
-
-
 def seeds_can_be_read(bound: BoundKernel[Any]) -> bool:
     """Whether the seeds that the user gave the search of the kernel, if it has one, can be
     read ahead of it: a sequence of another class may give them once
@@ -87,8 +85,49 @@ def seeds_can_be_read(bound: BoundKernel[Any]) -> bool:
     return (
         given is None
         or isinstance(given, (Mapping, list, tuple))
-        or not _searches(bound)
+        or bound.settings.autotune_effort == "none"
     )
+
+
+def as_it_runs_unsearched(bound: BoundKernel[Any], config: Config) -> Config:
+    """``config``, a default of the compiler, as the kernel runs it without a search."""
+    overrides = bound.settings.autotune_config_overrides
+    return cast("Config", bound.config_spec.unsearched_config(config, overrides))
+
+
+def first_of_the_search(
+    bound: BoundKernel[Any], generation: ConfigGeneration
+) -> Iterator[Config]:
+    """What a search of the kernel starts with, ahead of the compiler's seeds: its default,
+    which has the overrides that the search holds every config to, and the seeds of the
+    user (``seeds_can_be_read``), as it transfers them."""
+    # (Both import the compiler, which imports this module.)
+    from ...autotuner.base_search import normalize_autotune_seed_configs
+    from ...runtime.structural_policy import bound_structural_policy
+
+    seeds = normalize_autotune_seed_configs(
+        bound.settings,
+        structural_policy=lambda: bound_structural_policy(bound, captured=True),
+    )
+    if (pair := generation.default_flat_config_pair()) is not None:
+        yield pair[1]
+    yield from _transferred(generation, seeds)
+
+
+def generation_of_the_search(bound: BoundKernel[Any]) -> ConfigGeneration | None:
+    """What makes the configs of a search of the kernel (None: it never searches)."""
+    if bound.settings.autotune_effort == "none":
+        return None
+    overrides = bound.settings.autotune_config_overrides or None
+    return bound.config_spec.create_config_generation(overrides=overrides)
+
+
+def _transferred(
+    generation: ConfigGeneration, seeds: Iterable[Config]
+) -> Iterator[Config]:
+    for seed in seeds:
+        if (pair := generation.transfer_seed(seed)) is not None:
+            yield pair[1]
 
 
 def _starting_configs(bound: BoundKernel[Any]) -> Iterator[Config]:
@@ -96,30 +135,18 @@ def _starting_configs(bound: BoundKernel[Any]) -> Iterator[Config]:
     a search starts with, as it transfers them, each made when it is asked for.  In the
     place of the latter, a kernel that never searches has the seeds of the compiler as they
     are: its caller may compile one by hand."""
-    # (Both import the compiler, which imports this module.)
-    from ...autotuner.base_search import normalize_autotune_seed_configs
-    from ...runtime.structural_policy import bound_structural_policy
-
     yield from bound.kernel.configs
-    spec, settings = bound.config_spec, bound.settings
-    overrides = settings.autotune_config_overrides
+    spec = bound.config_spec
     for own in (spec.default_config, spec.autotune_reference_config):
         try:
             config = own()
         except InvalidConfig:
             # (The default of a kernel whose tiles leave a reduction no thread.)
             continue
-        yield cast("Config", spec.unsearched_config(config, overrides))
-    if not _searches(bound):
+        yield as_it_runs_unsearched(bound, config)
+    # (Behind the others: a search that cannot start ends them.)
+    if (generation := generation_of_the_search(bound)) is None:
         yield from spec.compiler_seed_configs
-        return
-    given = normalize_autotune_seed_configs(
-        settings,
-        structural_policy=lambda: bound_structural_policy(bound, captured=True),
-    )
-    generation = spec.create_config_generation(overrides=overrides or None)
-    if (pair := generation.default_flat_config_pair()) is not None:
-        yield pair[1]
-    for seed in (*given, *spec.compiler_seed_configs):
-        if (pair := generation.transfer_seed(seed)) is not None:
-            yield pair[1]
+    else:
+        yield from first_of_the_search(bound, generation)
+        yield from _transferred(generation, spec.compiler_seed_configs)

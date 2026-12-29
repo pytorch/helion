@@ -1735,6 +1735,20 @@ def _validate_host_load(
         )
 
 
+def ends_the_bind(load: Node) -> bool:
+    """Whether a bind can end at ``load``, a load of a kernel's tensor: the walk before the
+    later forms finds more tiles in its subscript than axes in its value
+    (``_UnplannedLoad``)."""
+    try:
+        # (It compares the output with the tensor that is read.)
+        _validate_host_load(load, load, before_the_forms=True)
+    except _UnplannedLoad:
+        return True
+    except _UnsupportedFragment:
+        return False
+    return False
+
+
 def _node_inputs(
     node: Node,
     output_node: Node,

@@ -229,7 +229,8 @@ def _remap_node_args(
 def canonicalize_traced_graphs_pass(
     func: HostFunction | None, device_ir: DeviceIR, analysis: DeviceIRAnalysis | None
 ) -> None:
-    """Graph rewrites that must precede ``prepare_graph_lowerings``:
+    """Graph rewrites that must precede ``prepare_graph_lowerings``: the views
+    of loads that add an axis beside a matrix product (``new_axes``),
     reduction canonicalization, the one-hot sum fold, scaled-contraction
     exposure, the no-op store / accumulation / u32-multiply peepholes, the
     flat gather lane's place in its index's add chain, the whole-root plan
@@ -252,6 +253,7 @@ def canonicalize_traced_graphs_pass(
     from .fuse_u32_multiply import fuse_u32_multiply
     from .mxfp8_mma import expose_mxfp8
     from .narrow_int64_casts import narrow_int64_casts
+    from .new_axes import expose_new_axes
     from .nvfp4_attention_sm120 import expose_nvfp4_attention_sm120
     from .nvfp4_sm120 import expose_nvfp4_sm120
     from .scaled_contraction import expose_scaled_contractions
@@ -259,6 +261,7 @@ def canonicalize_traced_graphs_pass(
 
     # Each value a rewrite replaced, with what replaced it.
     replaced: dict[torch.fx.Node, torch.fx.Node] = {}
+    replaced.update(expose_new_axes(device_ir))
     replaced.update(canonicalize_reductions(device_ir))
     replaced.update(fold_one_hot_reductions(device_ir))
     scaled_contractions = expose_scaled_contractions(device_ir)
