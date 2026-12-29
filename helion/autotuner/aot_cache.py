@@ -527,14 +527,14 @@ class AOTAutotuneCache(AutotuneCacheBase):
         if not isinstance(self.args, _MultiShapeAutotuneArgs):
             self.args = self.kernel.kernel.normalize_args(*self.args)
         self.mode = get_aot_mode()
-        self._hold_to_exported_code(self.kernel)
-        # Pin indexless arguments to the device current at construction,
-        # keeping file selection consistent with the tuning data's name.
         anchor = (
             self.args.cases[0][1]
             if isinstance(self.args, _MultiShapeAutotuneArgs)
             else self.args
         )
+        self._hold_to_exported_code(self.kernel, anchor)
+        # Pin indexless arguments to the device current at construction,
+        # keeping file selection consistent with the tuning data's name.
         self._model_device = _aot_device(anchor)
         if self.mode in ("collect", "measure"):
             _check_training_target(self._model_device)
@@ -938,15 +938,20 @@ class AOTAutotuneCache(AutotuneCacheBase):
             return False
         return True
 
-    def _hold_to_exported_code(self, bound: BoundKernel) -> None:
-        """Hold ``bound`` to the code that an export of this cache launches:
-        for the cache's own binding and for those that it binds to measure
-        other inputs.
+    def _hold_to_exported_code(
+        self, bound: BoundKernel, args: Sequence[object] = ()
+    ) -> None:
+        """Hold ``bound``, the binding of ``args``, to the code that an export of
+        this cache launches: for the cache's own binding and for those that it
+        binds to measure other inputs.
 
         Without a structural policy the bundle is unversioned: it launches a
         binding's code for inputs at any base residue, so from here on the
         binding generates no code that rests on a residue where the configs
         loaded at any address before (``ConfigSpec.unversioned_aot_code``).
+        Where a heuristic planted seeds that it keeps out of such a bundle
+        (``ConfigSpec.seeds_rest_on_addresses``), the binding ranks its seeds
+        again, as one that knew its cache would have.
 
         The dispatcher of a dynamic-shape export keys no guard fact of the
         binding, so a dynamic-shape binding generates its code without them
@@ -980,6 +985,8 @@ class AOTAutotuneCache(AutotuneCacheBase):
             and not spec.unversioned_aot_code
         ):
             spec.unversioned_aot_owner = True
+            if spec.seeds_rest_on_addresses:
+                bound._rank_compiler_seeds_again(args)
             changed = True
         if not bound.settings.static_shapes and bound.env.guard_facts_enforced:
             bound.env.guard_facts_enforced = False
@@ -2251,7 +2258,7 @@ class AOTAutotuneCache(AutotuneCacheBase):
                     if spec.backend.config_is_left_to_the_caller(spec, config):
                         # As ``measure_all_configs``: not measured here.
                         continue
-                    self._hold_to_exported_code(bound)
+                    self._hold_to_exported_code(bound, input_args)
                     # Timed as this binding compiles it, and saved under the
                     # stored config (``measure_all_configs``).
                     compiled = bound._unsearched_config(config)

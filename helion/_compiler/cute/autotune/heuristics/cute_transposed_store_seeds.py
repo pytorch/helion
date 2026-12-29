@@ -10,6 +10,7 @@ import numpy as np
 
 from ....._compat import num_compute_units
 from ....._utils import next_power_of_2
+from ....._utils import prev_power_of_2
 from .....autotuner.config_spec import _CUTE_LANE_UNROLL_CHOICES
 from .....autotuner.config_spec import GRID_PROGRAMS_PER_COMPUTE_UNIT
 from .....language import memory_ops as lang_mem_ops
@@ -47,6 +48,8 @@ from ..search_surface import guarded_lanes_offered
 from ..search_surface import predicated_element_loads_offered
 from .cute import _cached_sweep_values
 from .cute import _seq_config_list
+from .cute_nest_storage import host_tensor_accesses
+from .cute_nest_storage import lanes_may_reorder
 
 if TYPE_CHECKING:
     import torch
@@ -170,7 +173,7 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
     the read requests of the kernel TorchInductor generates, and 13 us
     against its 10).  Where the block can stage the stores
     (``cute_staged_store``, a kernel with ``cute_staged_batched_store_sites``)
-    the last seed, ``_staged_seed``, lays the threads out for the loads
+    ``_staged_seed`` lays the threads out for the loads
     instead: 16-byte packets of the load's tile on thread axis 0, behind
     them the tile whose stride in the loaded tensor is one row of packets
     (``STAGED_LINE_BYTES`` of consecutive bytes per row of threads, a whole
@@ -186,6 +189,11 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
     and one store with nothing computed between them, where the packet
     proof holds for the load and the staged store's own layout premises
     for the block (``_staged_layout``).
+
+    The last seeds are the tiles whose loads go through a shared-memory image
+    (``cute_staged_load``, ``_staged_tile_seeds``).  They serve rows of every
+    kind, also those that take no packet and have none of the seeds above, in a
+    kernel whose wrapper places none of its tensors (``_addresses_are_traced``).
 
     A looped row reduction that stores its rows transposed
     (``rolled_transposed_stores``: ``out_t[:, tile_r]`` beside ``x[tile_r,
@@ -313,6 +321,7 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> list[Config]:
         seeds: list[Config] = []
+        layout_stores: list[BatchedLayoutStore] = []
         stores = cls._stores(env, device_ir)
         host_function = device_ir.host_function
         if stores:
@@ -333,6 +342,7 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
                         env.config_spec, {r2.other, r2.contiguous}
                     ):
                         continue
+                    layout_stores.append(r2)
                     for rseed in cls._rank2_staged_load_seeds(env, device_ir, r2):
                         if rseed not in seeds:
                             seeds.append(rseed)
@@ -399,6 +409,143 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
                     for seed in cls._permuted_inner_seeds(env, device_ir, perm):
                         if seed not in seeds:
                             seeds.append(seed)
+        layout_stores.extend(batched_stores)
+        if layout_stores:
+            assert host_function is not None
+            with host_function:
+                if not lanes_may_reorder(env, device_ir) and cls._addresses_are_traced(
+                    env, device_ir
+                ):
+                    for store in layout_stores:
+                        for seed in cls._staged_tile_seeds(env, device_ir, store):
+                            if seed not in seeds:
+                                seeds.append(seed)
+                                env.config_spec.seeds_rest_on_addresses = True
+        return seeds
+
+    @staticmethod
+    def _addresses_are_traced(env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+        """Whether every launch has all tensors that the kernel loads or stores at the
+        addresses, modulo a packet, that the trace has them at (``traced_base_test``).
+
+        ``cute_staged_load`` fills the images of the loads, and flushes those of the
+        stores, in packets from the start of these tensors on.  Where a tensor starts
+        that the wrapper places, ``buf.as_strided(size, stride, 5)`` or
+        ``a.as_strided_(size, stride, a.storage_offset() // 4)``, the trace may not know
+        (KNOWN_GAPS.md, cute-packet-base-proof-places-views-on-the-stand-in and
+        cute-packet-base-proof-reads-a-wrapper-offset-at-the-trace), and an unversioned
+        AOT bundle launches the code for inputs at any address.  (For a cache of such
+        bundles that takes the binding later, the seeds are ranked again:
+        ``ConfigSpec.seeds_rest_on_addresses``.)"""
+        from ...promote_output_axis import traced_base_test
+
+        accesses = host_tensor_accesses(device_ir)
+        return (
+            accesses is not None
+            and not env.config_spec.unversioned_aot_code
+            and all(map(traced_base_test(env), accesses.tensors.values()))
+        )
+
+    @classmethod
+    def _staged_tile_seeds(
+        cls, env: CompileEnvironment, device_ir: DeviceIR, store: BatchedLayoutStore
+    ) -> list[Config]:
+        """The tiles of a layout change whose loads go through a shared-memory image
+        (``cute_staged_load``), for rows of every kind: whole packets, cropped, or an
+        odd number of values.
+
+        For ``out[z, y, x] = a[z, y, x]`` with ``a`` contiguous along ``y``, a tile is
+        one ``z`` and, with L values of ``a`` in a cache line,
+
+            L y by 32 x, on two and on four warps,
+            L/4 y by 64 x, on two warps.
+
+        Each of a warp of x reads its line of ``a`` in the first, and each of two
+        warps of x its sector in the second.  A shorter y or x is taken whole.  The
+        values of a line follow from the item size: 64 y of bf16, 32 of fp32.
+
+        A thread stores a packet of x where the rows of ``out`` take one, of 32 bytes
+        or else of 16, and has one y or a few, as far apart as there are threads along
+        y.  Otherwise it stores one value at a time and has neighbouring y, whose
+        packets the pass then reads whole (``staged_loads._read_strip``).
+
+        Whether a tile stages, the pass decides on the generated body.  Where it
+        refuses (a second load of ``a`` at another index), the tile loads directly.
+
+        A thread runs its y one after another, so the kernel may not load what it
+        stores (``lanes_may_reorder``): ``out[z, y, x] = a[z, y, x] + b[z, y, x]`` with
+        ``b = buf[:, :-1]`` and ``out = buf[:, 1:]`` would add up what the y before
+        has stored."""
+        spec = env.config_spec
+        x, y = store.contiguous, store.other
+        rows, columns = env.block_sizes[y].size, env.block_sizes[x].size
+        if (
+            not spec.cute_transposed_load_sites
+            or not isinstance(rows, int)
+            or not isinstance(columns, int)
+            or not base_aligned_for_seed(env, store.load_tensor, PACKET_BYTES)
+        ):
+            return []
+        itemsize, offsets = store.tensor.dtype.itemsize, store.flat_row_shift_gcd
+        packets = (
+            cls._packet(
+                env,
+                device_ir,
+                store.tensor,
+                store.lane_dim,
+                x,
+                size,
+                store.masked,
+                store.shifted,
+            )
+            for size in (2 * PACKET_BYTES, PACKET_BYTES)
+            if offsets is None or offsets % (size // itemsize) == 0
+        )
+        vector = next((packet for packet in packets if packet is not None), 1)
+        line, warp = cls.STAGED_LINE_BYTES // store.load_tensor.dtype.itemsize, 32
+        # The rows of a tile higher than a row of ``a`` would meet in its image.
+        pitch = store.load_tensor.stride(store.load_blocks.index(x))
+        tall = next_power_of_2(rows)
+        tall = tall if tall <= pitch else prev_power_of_2(pitch)
+        seeds: list[Config] = []
+        for height, width, threads in (
+            (line, warp, 2 * warp),
+            (line, warp, 4 * warp),
+            (line // 4, 2 * warp, 2 * warp),
+        ):
+            sizes = cls._default_block_sizes(spec)
+            sizes.update(dict.fromkeys(store.batch, 1))
+            sizes[y] = min(height, tall)
+            sizes[x] = min(width, next_power_of_2(columns))
+            moved = max(vector, sizes[y] * sizes[x] // threads)
+            counts = dict.fromkeys(store.batch, 1)
+            counts[y] = sizes[y] * vector // moved
+            counts[x] = sizes[x] // vector
+            blocks = {
+                b: spec.block_sizes.block_id_lookup(b) for b in (x, y, *store.batch)
+            }
+            if counts[x] * counts[y] < warp or any(
+                not block.min_size <= sizes[b] <= block.max_size
+                for b, block in blocks.items()
+            ):
+                continue
+            seeds.append(
+                Config.from_dict(
+                    {
+                        "block_sizes": _seq_config_list(spec.block_sizes, sizes),
+                        "num_threads": _seq_config_list(spec.num_threads, counts),
+                        "cute_vector_widths": _seq_config_list(
+                            spec.cute_vector_widths, {x: vector}
+                        ),
+                        "cute_lane_layouts": _seq_config_list(
+                            spec.cute_lane_layouts,
+                            dict.fromkeys(blocks, "blocked")
+                            | {y: "blocked" if vector == 1 else "strided"},
+                        ),
+                        "cute_staged_load": True,
+                    }
+                )
+            )
         return seeds
 
     # A batched layout change whose loads ``cute_staged_load`` stages: 16- or

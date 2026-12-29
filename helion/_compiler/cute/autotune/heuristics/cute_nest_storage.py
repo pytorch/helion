@@ -162,7 +162,8 @@ def lanes_may_reorder(env: CompileEnvironment, device_ir: DeviceIR) -> bool:
     writes it and finishes one write of the tile before it begins the next
     (``KNOWN_GAPS.md``, cute-lane-loop-runs-accesses-lane-by-lane).  The
     seeds that give a thread such lanes around a store ask this of the
-    kernel: the fallback tile, the masked rows, the element columns."""
+    kernel: the fallback tile, the masked rows, the element columns, the
+    layout changes read through a shared-memory image."""
     # The heuristics are imported while ``device_ir`` still is.
     from ....device_ir import control_flow_child_graph_ids
 

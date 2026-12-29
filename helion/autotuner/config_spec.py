@@ -1935,9 +1935,17 @@ class ConfigSpec:
         # (``Cache[Search]``, a direct construction).  Searches that exist
         # have laid the fields out, so nothing that decides which fields are
         # offered may read this flag (``unversioned_aot_bundle`` is theirs):
-        # it acts on the code that is generated and on what a config
-        # normalizes to.
+        # it acts on the code that is generated, on what a config
+        # normalizes to and on the seeds of the next flag.
         self.unversioned_aot_owner: bool = False
+        # Whether a heuristic planted seeds that it keeps out of an unversioned
+        # bundle, because they are only right with the inputs at the addresses,
+        # modulo a packet, that the binding has them at.  An AOT cache that takes
+        # the binding later has the seeds ranked again
+        # (``_rank_compiler_seeds_again``).  Other seeds with packets of an input
+        # do not set it and stay in a bundle (KNOWN_GAPS.md,
+        # aot-export-serves-other-input-classes).
+        self.seeds_rest_on_addresses: bool = False
         # A private initialization may replace only a local cooperative join.
         self.cute_local_grid_init_available: bool = False
         # Set only for a single native paired-attention root. The selected
@@ -2539,6 +2547,11 @@ class ConfigSpec:
     @property
     def compiler_coverage_groups(self) -> tuple[CompilerCoverageGroup, ...]:
         return self._compiler_coverage_groups
+
+    def forget_compiler_coverage_groups(self) -> None:
+        """Take back the coverage of seeds that are about to be ranked again."""
+        self._compiler_coverage_groups = ()
+        self._compiler_coverage_fields = ()
 
     def register_compiler_coverage_group(self, group: CompilerCoverageGroup) -> None:
         """Register ranked coverage after ordinary facts/defaults/seeds are built.

@@ -811,13 +811,16 @@ class Config(Mapping[str, object]):
                 multi-tensor, and batch-loop fills, meets at a barrier, and
                 each load reads its element from the image (with XOR swizzling
                 on vector fills and optional thread relabeling and CTA
-                reordering so stores coalesce).  For dual-layout kernels that
-                also emit uncoalesced scalar stores to a disjoint output tensor
-                never read by the kernel (or when only such stores qualify),
-                each thread writes into a shared-memory store image, meets at a
-                flush barrier, and flushes coalesced 16- or 8-byte packets back
-                to global memory (narrower flushes are declined).  The values
-                loaded, computed, and stored match the knob-off code.  Applied
+                reordering so stores coalesce); a thread whose loads are one
+                aligned run of at most 64 bytes of an image row, of 1, 2, 4, 8,
+                ... packets a row, reads them as 16-byte packets.  For
+                dual-layout kernels that also emit uncoalesced scalar stores to
+                a disjoint output tensor never read by the kernel (or when only
+                such stores qualify), each thread writes into a shared-memory
+                store image, meets at a flush barrier, and flushes coalesced 16-
+                or 8-byte packets back to global memory (narrower flushes are
+                declined).  The values loaded, computed, and stored match the
+                knob-off code.  Applied
                 where the generated kernel is proven to read or bijectively
                 write an exact rectangular box (unmasked, or with proven
                 upper-bound masks) of each staged tensor with no alias
