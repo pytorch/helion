@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import ast
+import copy
 from dataclasses import dataclass
+from dataclasses import field
+from dataclasses import replace
 import functools
 import hashlib
 import importlib.util
 import inspect
+from itertools import starmap
 import keyword
 import math
 import operator
@@ -15,9 +19,9 @@ import tempfile
 import threading
 from typing import TYPE_CHECKING
 from typing import Any
-from typing import ClassVar
 from typing import cast
 
+import sympy
 from torch._functorch.aot_autograd import aot_module_simplified
 import torch._functorch.config as functorch_config
 from torch._functorch.partitioners import min_cut_rematerialization_partition
@@ -29,13 +33,21 @@ from torch.fx.node import map_arg
 
 from .. import exc
 from .._compiler.fx_side_effects import is_impure_node
+from .._compiler.utils import dim_subscripts
+from .._compiler.variable_origin import BlockSizeOrigin
+from .._compiler.variable_origin import BlockSizeValueOrigin
+from .._compiler.variable_origin import GridOrigin
+from .._compiler.variable_origin import TileBeginOrigin
+from .._compiler.variable_origin import TileIdOrigin
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Mapping
 
+    from .._compiler.device_ir import ForLoopGraphInfo
     from .._compiler.device_ir import GraphInfo
     from .._compiler.host_function import HostFunction
+    from .._compiler.variable_origin import Origin
     from ..runtime.config import Config
     from ..runtime.kernel import BoundKernel
     from ..runtime.kernel import Kernel
@@ -68,11 +80,763 @@ def _validate_required_tensor_arguments(
             )
 
 
+@dataclass(frozen=True)
+class _LoopAxis:
+    """An indexed loop dimension, possibly covering only part of its host."""
+
+    index: Node
+    block_id: int
+    span: range | None
+    scalar: bool
+
+    @property
+    def name(self) -> str:
+        return f"block_size_{self.block_id}"
+
+
+def _covers_axis(bound: BoundKernel, bid: int, size: int | torch.SymInt) -> bool:
+    """Prove full coverage without specializing a dynamic binding to hints."""
+    env = bound.env
+    starts = env.loop_starts.get(bid)
+    extent = env.block_sizes[bid].size
+    if not starts:
+        return False
+    return (
+        all(
+            isinstance(start, int)
+            and start == 0
+            and isinstance(step, int)
+            and step == 1
+            for start, step in starts
+        )
+        and isinstance(extent, (int, torch.SymInt))
+        and env.known_equal(extent, size)
+    )
+
+
+@dataclass
+class _Subscripts:
+    """Resolve coordinates once for the forward config and this call's inputs."""
+
+    scalars: dict[str, object]
+    block_sizes: dict[int, int]
+    bound: BoundKernel | None = None
+
+    _entries: dict[Node, list] = field(default_factory=dict, init=False)
+    has_grid_axis: bool = field(default=False, init=False)
+
+    def _integer(self, item: object) -> int:
+        from .._compiler.compile_environment import _symint_expr
+
+        value = item.meta.get("val") if isinstance(item, Node) else item
+        if isinstance(value, int):
+            return value
+        # Reading the tile shapes in a previous analysis can specialize
+        # symbols to their hints. Substitute into the original expression.
+        expr = _symint_expr(value) if isinstance(value, torch.SymInt) else None
+        if expr is not None:
+            host = self.bound.host_function if self.bound is not None else None
+            subs = {}
+            for symbol in expr.free_symbols:
+                info = host.expr_to_origin.get(symbol) if host is not None else None
+                if info is not None and isinstance(info.origin, BlockSizeValueOrigin):
+                    arg = self.block_sizes.get(info.origin.block_id)
+                else:
+                    arg = self.scalars.get(str(symbol))
+                if not isinstance(arg, int):
+                    raise exc.AutodiffNotSupported(
+                        f"unresolved integer coordinate {expr}"
+                    )
+                subs[symbol] = arg
+            resolved = expr.xreplace(subs)
+            if isinstance(resolved, (int, sympy.Integer)):
+                return int(resolved)
+        raise exc.AutodiffNotSupported(f"unresolved integer coordinate {item}")
+
+    def _axis(self, item: Node, size: int | torch.SymInt) -> _LoopAxis | None:
+        if self.bound is None:
+            return None
+        origin = _index_origin(item, self.bound)
+        if isinstance(origin, BlockSizeOrigin):
+            # Includes sym_size.int of a scan carry. BlockSizeValueOrigin
+            # alone denotes an explicit scalar width, even for the same tile.
+            scalar = False
+        elif (
+            type(origin) is GridOrigin
+            or isinstance(origin, (TileBeginOrigin, TileIdOrigin))
+        ) and self.block_sizes.get(origin.block_id) == 1:
+            scalar = True
+            self.has_grid_axis = True
+        else:
+            return None
+
+        bid = origin.block_id
+        span = None
+        if not _covers_axis(self.bound, bid, size):
+            env = self.bound.env
+            extent = env.block_sizes[bid].size
+            starts = env.loop_starts.get(bid)
+            if not starts or not isinstance(extent, (int, torch.SymInt)):
+                raise exc.AutodiffNotSupported(f"unknown loop bounds for {item}")
+            # A registered block size can belong to several loops. Only
+            # use a shared range when every use agrees.
+            bounds = {(self._integer(a), self._integer(b)) for a, b in starts}
+            if len(bounds) != 1:
+                raise exc.AutodiffNotSupported(f"ambiguous loop bounds for {item}")
+            begin, step = bounds.pop()
+            end = begin + self._integer(extent)
+            length = self._integer(size)
+            if step <= 0 or begin < 0 or end <= begin:
+                raise exc.AutodiffNotSupported(f"unsupported loop bounds for {item}")
+            # A tile on a size-one host dimension broadcasts its only cell.
+            if scalar or length != 1:
+                touched = range(begin, end, step)
+                if touched[-1] >= length:
+                    raise exc.AutodiffNotSupported(
+                        f"loop exceeds indexed axis for {item}"
+                    )
+                if touched != range(length):
+                    span = touched
+        return _LoopAxis(item, bid, span, scalar)
+
+    def _entry(self, item: object, size: int | torch.SymInt) -> object:
+        if isinstance(item, Node):
+            if (axis := self._axis(item, size)) is not None:
+                return axis
+            # A fully bounded symbolic slice is traced as an index range.
+            if (bounds := item.meta.get("slice_range")) is not None:
+                item = slice(*bounds)
+            elif item.target is torch.ops.prims.iota.default:
+                start = self._integer(item.kwargs.get("start", 0))
+                step = self._integer(item.kwargs.get("step", 1))
+                length = self._integer(item.args[0])
+                if start >= 0 and step > 0:
+                    item = slice(start, start + step * length, step)
+        if isinstance(item, slice):
+            if item == slice(None):
+                return item
+            start, stop, step = (
+                self._integer(v) if v is not None else None
+                for v in (item.start, item.stop, item.step)
+            )
+            if step is not None and step <= 0:
+                raise exc.AutodiffNotSupported(f"unsupported slice step {step}")
+            return range(*slice(start, stop, step).indices(int(size)))
+        return self._integer(item)
+
+    def entries(self, node: Node) -> list:
+        if node not in self._entries:
+            host, sub = node.args[:2]
+            assert isinstance(host, Node) and isinstance(sub, (tuple, list))
+            shape = host.meta["val"].shape
+            result = []
+            seen: set[int] = set()
+            dim = 0
+            for item in sub:
+                if item is None:
+                    result.append(None)
+                elif item is Ellipsis:
+                    count = len(shape) - sum(
+                        i is not None and i is not Ellipsis for i in sub
+                    )
+                    result.extend([slice(None)] * count)
+                    dim += count
+                else:
+                    entry = self._entry(item, shape[dim])
+                    if isinstance(entry, _LoopAxis):
+                        bid = entry.block_id
+                        if bid in seen:
+                            # A repeated coordinate visits diagonal blocks.
+                            # Only a single program covers the rectangle.
+                            assert self.bound is not None
+                            extent = self.bound.env.block_sizes[bid].size
+                            if self._integer(extent) > self.block_sizes.get(bid, 0):
+                                raise exc.AutodiffNotSupported(
+                                    f"repeated loop index at {node.name}"
+                                )
+                        seen.add(bid)
+                    result.append(entry)
+                    dim += 1
+            self._entries[node] = result
+        return self._entries[node]
+
+    def value_entries(self, node: Node) -> list:
+        """The subscript entries with an axis in the whole-tensor value."""
+        return [item for item in self.entries(node) if not isinstance(item, int)]
+
+    def tile_axes(self, node: Node) -> tuple[str | None, ...]:
+        return tuple(
+            item.name if isinstance(item, _LoopAxis) else None
+            for item in self.value_entries(node)
+        )
+
+
+def _index_origin(item: Node | int | torch.SymInt, bound: BoundKernel) -> Origin | None:
+    from .._compiler.compile_environment import _symint_expr
+
+    if isinstance(item, Node) and getattr(item.target, "__name__", "") == "tile_index":
+        source = item.args[0]
+        if not isinstance(source, Node):
+            return None
+        item = source
+    value = item.meta.get("val") if isinstance(item, Node) else item
+    expr = _symint_expr(value) if isinstance(value, torch.SymInt) else None
+    host = bound.host_function
+    assert host is not None
+    info = host.expr_to_origin.get(expr) if expr is not None else None
+    return info.origin if info is not None else None
+
+
+@dataclass(frozen=True)
+class _AccessView:
+    """The basic indexing left when tiles expand to whole dimensions.
+
+    A None inserts a value axis and an integer selects a host axis. Applying
+    these edits in subscript order gives the same view for the AOT trace,
+    the generated backward kernel and the inverse gradient assignment.
+    """
+
+    # Store bounded slices as ranges so a view is hashable on Python 3.10.
+    edits: tuple[tuple[int, int | range | None], ...] = ()
+
+    @classmethod
+    def of(cls, node: Node, subscripts: _Subscripts) -> _AccessView:
+        edits = []
+        for pos, entry in enumerate(subscripts.entries(node)):
+            if isinstance(entry, _LoopAxis):
+                if entry.span is None:
+                    continue
+                entry = entry.span
+            if entry is None or isinstance(entry, (int, range)):
+                edits.append((pos, entry))
+        return cls(tuple(edits))
+
+    def region(self, shape: tuple[int, ...]) -> tuple[range, ...]:
+        """Host cells touched by this view, independent of inserted axes."""
+        spans = [range(size) for size in shape]
+        inserted = 0
+        for pos, entry in self.edits:
+            if entry is None:
+                inserted += 1
+            else:
+                axis = pos - inserted
+                if isinstance(entry, range):
+                    spans[axis] = entry
+                else:
+                    index = entry if entry >= 0 else shape[axis] + entry
+                    spans[axis] = range(index, index + 1)
+        return tuple(spans)
+
+    def apply(self, tensor: torch.Tensor) -> torch.Tensor:
+        if not self.edits:
+            return tensor
+        index: list[slice | int | None] = [slice(None)] * (self.edits[-1][0] + 1)
+        for position, entry in self.edits:
+            index[position] = (
+                slice(entry.start, entry.stop, entry.step)
+                if isinstance(entry, range)
+                else entry
+            )
+        return tensor[tuple(index)]
+
+    def shape(self, host_shape: tuple[int, ...]) -> tuple[int, ...]:
+        sizes = [int(s) for s in host_shape]
+        removed = 0
+        for position, entry in self.edits:
+            if entry is None:
+                sizes.insert(position - removed, 1)
+            elif isinstance(entry, range):
+                sizes[position - removed] = len(entry)
+            else:
+                sizes.pop(position - removed)
+                removed += 1
+        return tuple(sizes)
+
+
+def _spans_overlap(a: range, b: range) -> bool:
+    """Whether two positive-step slices touch a common element."""
+    if a.start > b.start:
+        a, b = b, a
+    if not b or b.start >= a.stop:
+        return False
+    if b.start in a:
+        return True
+    # Find the first b[i] on a's stride, without visiting the tensor.
+    divisor = math.gcd(a.step, b.step)
+    delta = a.start - b.start
+    if delta % divisor:
+        return False
+    period = a.step // divisor
+    i = (delta // divisor * pow(b.step // divisor, -1, period)) % period
+    return b.start + i * b.step < min(a.stop, b.stop)
+
+
+@dataclass(frozen=True)
+class _Store:
+    node: Node
+    value: Node | None
+    view: _AccessView
+    region: tuple[range, ...]
+    shape_sources: tuple[tuple[int, int, int], ...] = ()
+
+    def covers(self, other: _Store) -> bool:
+        return all(
+            not b
+            or (b[0] in a and b[-1] in a and (len(b) == 1 or b.step % a.step == 0))
+            for a, b in zip(self.region, other.region, strict=True)
+        )
+
+    def overlaps(self, region: tuple[range, ...]) -> bool:
+        return all(starmap(_spans_overlap, zip(self.region, region, strict=True)))
+
+    def supplies(self, region: tuple[range, ...]) -> bool:
+        if not self.overlaps(region):
+            return False
+        if self.region != region:
+            raise exc.AutodiffNotSupported(
+                f"load spanning a different region than its prior store {self.node.name}"
+            )
+        if self.node.meta.get("autodiff_partial_value"):
+            raise exc.AutodiffNotSupported(
+                "reload after a masked store without a known tensor value"
+            )
+        return True
+
+
+@dataclass(frozen=True)
+class _OutputView:
+    """One compute output and its tangent in a possibly multi-store return."""
+
+    index: int
+    view: _AccessView
+    overwritten: tuple[_AccessView, ...] = ()
+    # For a dynamic pointwise loop, (output dim, input index, input dim).
+    shape_sources: tuple[tuple[int, int, int], ...] = ()
+
+    def tangent(self, grad_outs: tuple[torch.Tensor, ...]) -> torch.Tensor:
+        grad = grad_outs[self.index]
+        if self.overwritten:
+            # Only partially overlapping stores need a copy. Disjoint stores
+            # (e.g. successive rows) pass views straight to the kernel.
+            grad = grad.clone()
+            for later in self.overwritten:
+                later.apply(grad).zero_()
+        return self.view.apply(grad)
+
+
+def _store_result(graph: torch.fx.Graph, value: Node, shape: tuple[int, ...]) -> Node:
+    # An actual store copies into a fresh destination. AOT handles an input
+    # alias outside the backward graph (dropping its tangent), and scan_op
+    # forbids aliasing its inputs or returning the same buffer twice.
+    if value.op == "placeholder" or (
+        isinstance(value.target, torch._ops.OpOverload) and value.target.is_view
+    ):
+        value = graph.call_function(torch.ops.aten.clone.default, (value,))
+    return graph.call_function(_broadcast_store, (value, shape))
+
+
+def _broadcast_store(value: torch.Tensor, shape: tuple[int, ...]) -> torch.Tensor:
+    """Trace the store with whole tensors, including any implicit expansion."""
+    if value.shape == shape:
+        return value
+    # Assignment accepts extra leading singleton axes.
+    while value.ndim > len(shape) and value.size(0) == 1:
+        value = value.squeeze(0)
+    return value.expand(shape).clone()
+
+
+def _tile_mean(
+    value: torch.Tensor,
+    count: torch.Tensor,
+    dims: list[int],
+    keepdim: bool,
+    *,
+    dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Keep the divisor as an input to AOT, including on recomputation."""
+    dtype = dtype or value.dtype
+    acc = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+    return (value.to(dtype).sum(dims, keepdim, dtype=acc) / count).to(dtype)
+
+
+def _extra_mask(node: Node) -> Node | None:
+    name = getattr(node.target, "__name__", "")
+    if name not in ("load", "store"):
+        return None
+    pos = 3 if name == "store" else 2
+    mask = node.args[pos] if len(node.args) > pos else node.kwargs.get("extra_mask")
+    if mask is not None and not isinstance(mask, Node):
+        raise exc.AutodiffNotSupported(f"unresolved extra_mask on {node.name}")
+    return mask
+
+
+def _prepare_analysis_graph(
+    graph: torch.fx.Graph, subscripts: _Subscripts
+) -> torch.fx.Graph:
+    """Apply the analysis rewrites on a single private copy of each graph."""
+    masked = any(_extra_mask(n) is not None for n in graph.nodes)
+    if not masked and not subscripts.has_grid_axis:
+        return graph
+    graph = copy.deepcopy(graph)
+    if masked:
+        _lower_memory_masks(graph, subscripts)
+    if subscripts.has_grid_axis:
+        _lift_grid_axes(graph, subscripts)
+    return graph
+
+
+def _lower_memory_masks(graph: torch.fx.Graph, subscripts: _Subscripts) -> None:
+    """Make masked writes explicit selects before reasoning about coverage.
+
+    Only the analysis graph changes. Both the root and the scan combine
+    function then see the same value on a reload and on the return path.
+    """
+    stores: dict[str, list[_Store]] = {}
+    for node in graph.nodes:
+        op = getattr(node.target, "__name__", "")
+        if op not in ("load", "store"):
+            continue
+        mask = _extra_mask(node)
+        if op == "load":
+            if mask is not None:
+                users = list(node.users)
+                with graph.inserting_after(node):
+                    selected = graph.call_function(torch.where, (mask, node, 0))
+                selected.meta["val"] = node.meta["val"]
+                for user in users:
+                    user.replace_input_with(node, selected)
+            continue
+
+        host, _, value = node.args[:3]
+        assert isinstance(host, Node)
+        name = host.args[0]
+        assert isinstance(name, str)
+        view = _AccessView.of(node, subscripts)
+        # Region comparisons must not pin the shared forward binding to
+        # its first size. Shape-dependent views use an isolated binding.
+        shape = tuple(
+            int(s.node.hint)
+            if isinstance(s, torch.SymInt) and s.node.hint is not None
+            else int(s)
+            for s in host.meta["val"].shape
+        )
+        region = view.region(shape)
+        writes = stores.setdefault(name, [])
+        if mask is not None:
+            previous = next((w for w in reversed(writes) if w.overlaps(region)), None)
+            if previous is not None and (
+                previous.region != region
+                or previous.view.shape(shape) != view.shape(shape)
+            ):
+                raise exc.AutodiffNotSupported(
+                    "masked overwrite through a different view"
+                )
+            # A first write has zero derivative outside its mask, as do
+            # two literal stores. Neither gives us a value for a later load.
+            old = previous.node.args[2] if previous is not None else 0
+            tensor = value if isinstance(value, Node) else old
+            if (
+                previous is None
+                or not isinstance(tensor, Node)
+                or previous.node.meta.get("autodiff_partial_value")
+            ):
+                node.meta["autodiff_partial_value"] = True
+            if isinstance(tensor, Node):
+                with graph.inserting_before(node):
+                    selected = graph.call_function(torch.where, (mask, value, old))
+                selected.meta["val"] = tensor.meta["val"]
+                node.update_arg(2, selected)
+                value = selected
+        writes.append(
+            _Store(node, value if isinstance(value, Node) else None, view, region)
+        )
+
+
+def _align_grid_operands(
+    node: Node,
+    axes: tuple[int | None, ...],
+    layouts: dict[Node, tuple[int | None, ...]],
+    subscripts: _Subscripts,
+    *,
+    store_value: Node | None = None,
+) -> None:
+    """Broadcast local dimensions from the right and grid axes by identity."""
+    local = [d for d, axis in enumerate(axes) if axis is None]
+    shared = False
+    for arg in (store_value,) if store_value is not None else node.all_input_nodes:
+        fake = arg.meta.get("val")
+        if not isinstance(fake, torch.Tensor):
+            continue
+        layout = layouts.get(arg, (None,) * fake.ndim)
+        if not layout or axes[-len(layout) :] == layout:
+            continue
+        # With a unit tile, x[t, :] * w[t.begin, :] already has the
+        # leading axis in x. Only match it by provenance.
+        if (
+            arg not in layouts
+            and fake.ndim == len(axes)
+            and axes[0] is not None
+            and len(local) == len(axes) - 1
+            and subscripts.bound is not None
+            and isinstance(
+                origin := _index_origin(fake.shape[0], subscripts.bound),
+                BlockSizeOrigin,
+            )
+            and origin.block_id == axes[0]
+        ):
+            shared = True
+            continue
+        # A row scalar (e.g. x[i, :].sum(0)) needs a trailing singleton
+        # when combined with a row. Never match i to the columns by size.
+        skip = len(local) - layout.count(None)
+        missing = [
+            d
+            for d, axis in enumerate(axes)
+            if (axis is None and d in local[:skip]) or axis not in layout
+        ]
+        if (
+            skip < 0
+            or tuple(a for d, a in enumerate(axes) if d not in missing) != layout
+        ):
+            raise exc.AutodiffNotSupported(f"incompatible grid axes at {node.name}")
+        value = arg
+        with node.graph.inserting_before(node):
+            for dim in missing:
+                value = node.graph.call_function(
+                    torch.ops.aten.unsqueeze.default, (value, dim)
+                )
+                # Only the lifted shape changes, not the per-program value.
+                value.meta["val"] = fake
+        node.replace_input_with(arg, value)
+    if not shared:
+        layouts[node] = axes
+
+
+def _squeeze_grid_store(
+    node: Node,
+    axes: tuple[int | None, ...],
+    layout: tuple[int | None, ...],
+    subscripts: _Subscripts,
+) -> None:
+    value = node.args[2]
+    assert isinstance(value, Node)
+    entries = subscripts.value_entries(node)
+    # out[None, i, :] and out[i, None, :] receive the same
+    # per-program singleton. Remove it on both sides so the
+    # tangent fits the backward loop, even across a grid axis.
+    local = [d for d, a in enumerate(layout) if a is None]
+    store_dims = [d for d, a in enumerate(axes) if a is None]
+    if len(local) != len(store_dims):
+        raise exc.AutodiffNotSupported("incompatible grid store ranks")
+    for pos in reversed(range(len(local))):
+        if entries[store_dims[pos]] is not None:
+            continue
+        dim = local[pos]
+        fake = value.meta["val"]
+        if not isinstance(fake.size(pos), int) or fake.size(pos) != 1:
+            raise exc.AutodiffNotSupported("unproven singleton grid store")
+        with node.graph.inserting_before(node):
+            value = node.graph.call_function(torch.ops.aten.squeeze.dim, (value, dim))
+        value.meta["val"] = fake.squeeze(pos)
+        layout = (*layout[:dim], *layout[dim + 1 :])
+    axes = tuple(a for a, entry in zip(axes, entries, strict=True) if entry is not None)
+    if layout != axes:
+        raise exc.AutodiffNotSupported(f"incompatible grid axes at {node.name}")
+    sub = node.args[1]
+    assert isinstance(sub, (list, tuple))
+    node.update_arg(1, [e for e in sub if e is not None])
+    node.update_arg(2, value)
+    subscripts._entries.pop(node)
+
+
+_DIM_REDUCTIONS = frozenset({"sum", "amax", "amin", "mean"})
+
+
+def _is_reduction(target: object) -> bool:
+    # Only the no-dim overloads of max/min reduce to a single value.
+    # max.other and min.other are elementwise, and .dim returns indices.
+    return (
+        target is torch.ops.aten.max.default
+        or target is torch.ops.aten.min.default
+        or getattr(target, "_opname", None) in _DIM_REDUCTIONS
+    )
+
+
+def _lift_grid_axes(graph: torch.fx.Graph, subscripts: _Subscripts) -> None:
+    """Translate per-program dimensions into whole-tensor dimensions.
+
+    A grid subscript removes a dimension in the forward. In the analysis
+    graph it becomes a batch dimension, at the position of that subscript.
+    Keep its identity through the computation, including rank changes,
+    so equal lengths cannot hide a reduction or broadcast on the wrong axis.
+    """
+    # None denotes an ordinary (per-program) value dimension.
+    load_rank = 0
+    layouts: dict[Node, tuple[int | None, ...]] = {}
+    for node in graph.nodes:
+        if node.op != "call_function":
+            continue
+        target = node.target
+        name = getattr(target, "__name__", "")
+        if name in ("load", "store"):
+            entries = subscripts.value_entries(node)
+            axes = tuple(
+                entry.block_id
+                if isinstance(entry, _LoopAxis) and entry.scalar
+                else None
+                for entry in entries
+            )
+            promoted = any(axis is not None for axis in axes)
+            if name == "load":
+                load_rank = max(load_rank, len(axes))
+                if promoted:
+                    layouts[node] = axes
+                continue
+            value = node.args[2]
+            if not isinstance(value, Node) or not (promoted or value in layouts):
+                continue
+            layout = layouts.get(value, ())
+            if (
+                None in entries
+                and layout.count(None) == axes.count(None)
+                and (layout != axes or len(axes) > load_rank)
+            ):
+                _squeeze_grid_store(node, axes, layout, subscripts)
+                continue
+            if layout != axes:
+                _align_grid_operands(node, axes, layouts, subscripts, store_value=value)
+            continue
+
+        inputs = [arg for arg in node.all_input_nodes if arg in layouts]
+        if not inputs:
+            continue
+        axes = max((layouts[arg] for arg in inputs), key=len)
+        local = [d for d, axis in enumerate(axes) if axis is None]
+        if name in ("_mask_to", "_new_var", "_inductor_lowering_extra"):
+            # Extraction aliases these nodes to the first data input.
+            if node.all_input_nodes[0] in layouts:
+                layouts[node] = layouts[node.all_input_nodes[0]]
+        elif getattr(target, "_opname", None) in _DIM_REDUCTIONS:
+            # Only lift reductions with an equivalent dimension-taking
+            # form. Scalar max/min also count NaNs among tied extrema.
+            if not local:
+                raise exc.AutodiffNotSupported("reduction of a grid scalar")
+            dims, keep = _reduction_dims_and_keepdim(
+                node, ndim=len(local), implicit_all=True
+            )
+            if not dims:
+                raise exc.AutodiffNotSupported("unknown reduction dimension on grid")
+            reduced = sorted(local[d] for d in dims)
+            # An implicit reduction covers just the per-program axes.
+            if target is torch.ops.aten.sum.default:
+                node.target = torch.ops.aten.sum.dim_IntList
+            elif target is torch.ops.aten.mean.default:
+                node.target = torch.ops.aten.mean.dim
+            node.args = (node.args[0], reduced, *node.args[2:])
+            if "dim" in node.kwargs:
+                node.kwargs = {k: v for k, v in node.kwargs.items() if k != "dim"}
+            layouts[node] = tuple(
+                axis for d, axis in enumerate(axes) if keep or d not in reduced
+            )
+        elif name == "_associative_scan" or target is torch.ops.aten.squeeze.dim:
+            pos = 2 if name == "_associative_scan" else 1
+            dim = node.args[pos]
+            if not local or not isinstance(dim, int):
+                raise exc.AutodiffNotSupported(f"unknown grid dimension at {node.name}")
+            axis = local[dim]
+            node.update_arg(pos, axis)
+            if target is torch.ops.aten.squeeze.dim and node.meta["val"].ndim < len(
+                local
+            ):
+                axes = (*axes[:axis], *axes[axis + 1 :])
+            layouts[node] = axes
+        elif name == "subscript" or target is torch.ops.aten.unsqueeze.default:
+            dim = node.args[1]
+            if name == "subscript":
+                assert isinstance(dim, (tuple, list))
+                if all(i == slice(None) for i in dim):
+                    layouts[node] = axes
+                    continue
+                if dim.count(None) != 1 or any(
+                    i not in (None, slice(None)) for i in dim
+                ):
+                    raise exc.AutodiffNotSupported(f"unsupported grid subscript {dim}")
+                dim = dim.index(None)
+                node.target = torch.ops.aten.unsqueeze.default
+            assert isinstance(dim, int)
+            axis = [*local, len(axes)][dim]
+            node.update_arg(1, axis)
+            layouts[node] = (*axes[:axis], None, *axes[axis:])
+        elif target is torch.where or (
+            isinstance(target, torch._ops.OpOverload)
+            and torch.Tag.pointwise in target.tags
+        ):
+            _align_grid_operands(node, axes, layouts, subscripts)
+        else:
+            raise exc.AutodiffNotSupported(f"cannot map grid axes through {node.name}")
+
+
+@dataclass
+class _ReductionTiles:
+    """The forward loop axes needed by the non-scan backward."""
+
+    widths: dict[str, int] = field(default_factory=dict)
+    mean_counts: dict[str, str] = field(default_factory=dict)
+    output_axes: list[tuple[str | None, ...]] = field(default_factory=list)
+    dynamic_axes: set[str] = field(default_factory=set)
+    trace_extent: int = 2
+
+    def prepare_dynamic_axes(
+        self,
+        bound: BoundKernel,
+        graph: torch.fx.Graph,
+        tensors: tuple[torch.Tensor, ...],
+    ) -> None:
+        self.dynamic_axes = {
+            f"block_size_{block.block_id}"
+            for block in bound.env.block_sizes
+            if block.is_tile and isinstance(block.size, torch.SymInt)
+        }
+        # The converter matches axes and recognizes local expansions by
+        # size. A synthetic row count of 2 in a 1x2 matrix would make a
+        # two-element weight match both axes. Reserve the smallest unused
+        # extent, including literal axes introduced inside the forward.
+        sizes = {size for t in tensors for size in t.shape}
+        for node in graph.nodes:
+            if isinstance(value := node.meta.get("val"), torch.Tensor):
+                sizes.update(s for s in value.shape if isinstance(s, int))
+        while self.trace_extent in sizes:
+            self.trace_extent += 1
+
+    def trace_shape(
+        self, shape: tuple[int, ...], axes: tuple[str | None, ...]
+    ) -> tuple[int, ...]:
+        # AOT drops the sum for a keepdim result expanded from one to
+        # one, and the converter treats a singleton as an untiled operand.
+        # Trace a varying tile with at least two lanes so neither choice
+        # is baked into the shared backward. Inserted axes and broadcast
+        # operands retain their actual shape.
+        if not self.dynamic_axes or 1 not in shape:
+            return shape
+        sizes = list(shape)
+        for dim, axis in enumerate(axes):
+            if axis in self.dynamic_axes and sizes[dim] == 1:
+                sizes[dim] = self.trace_extent
+        return tuple(sizes)
+
+
 @dataclass
 class InputMapping:
     placeholder_name: str
     tensor_name: str
     fake_tensor: torch.Tensor | None
+    view: _AccessView = _AccessView()
+    alias: str | None = None
+    tile_axes: tuple[str | None, ...] = ()
+
+    @property
+    def parameter(self) -> str:
+        return self.alias or self.tensor_name
 
 
 @dataclass
@@ -108,18 +872,36 @@ class GraphAnalyzer:
         config_block_sizes: dict[int, int] | None = None,
         kernel_input_names: list[str] | None = None,
         *,
+        analysis_bound: BoundKernel | None = None,
         device: torch.device,
     ) -> None:
-        self.forward_graph = forward_graph
         self.device = device
         self.scalar_values = scalar_values or {}
         # Aligns compute-graph outputs with grad_outs (return-order).
         self.return_order = return_order
         self.all_graphs = all_graphs or []
         self.config_block_sizes = config_block_sizes or {}
+        self.subscripts = _Subscripts(
+            self.scalar_values, self.config_block_sizes, analysis_bound
+        )
+        # Resolve all accesses first, including grid axes captured by scans.
+        _validate_no_subscript_permutation(
+            [
+                forward_graph,
+                *(gi.graph for gi in self.all_graphs if gi.graph is not forward_graph),
+            ],
+            self.subscripts,
+        )
+        # Grid lifting changes reduction positions, so inspect the original
+        # per-program shapes before it remaps the dimensions.
+        self._local_reductions = self._reduction_axes(forward_graph)
+        self.forward_graph = _prepare_analysis_graph(forward_graph, self.subscripts)
         self.kernel_input_names = kernel_input_names or []
         self.init_specs: list[InitSpec] = []
         self.scan_combines: list[torch.fx.GraphModule] = []
+        self.output_views: tuple[_OutputView, ...] = ()
+        self.live_stores: set[Node] = set()
+        self.reduction_tiles = _ReductionTiles()
 
     def _get_tensor_name(self, host_tensor_node: Node) -> str:
         target = host_tensor_node.target
@@ -128,8 +910,48 @@ class GraphAnalyzer:
         assert isinstance(name, str)
         return name
 
+    def _scalar_value(self, node: Node) -> object | None:
+        name = node.args[0]
+        assert isinstance(name, str)
+        if name.startswith("block_size_"):
+            suffix = name.removeprefix("block_size_")
+            if suffix.isdecimal():
+                return self.config_block_sizes.get(int(suffix))
+        value = _resolve_symnode_expr(name, self.scalar_values)
+        # Host sizes can have a debug name such as w_size0, while their
+        # symbolic expression is recorded as s15 in the argument metadata.
+        if value is None and isinstance(size := node.meta.get("val"), torch.SymInt):
+            value = self.scalar_values.get(str(size))
+        return value
+
+    def _shape_sources(self, store: Node) -> tuple[tuple[int, int, int], ...]:
+        """Recover the current output size when a dynamic loop reuses its backward."""
+        bound = self.subscripts.bound
+        if bound is None or bound.settings.static_shapes:
+            return ()
+        host = bound.host_function
+        assert host is not None
+        from .._compiler.compile_environment import _symint_expr
+
+        input_dims = {
+            expr: (i, dim)
+            for i, name in enumerate(self.kernel_input_names)
+            for dim, size in enumerate(host.params.arguments[name].shape)
+            if isinstance(size, torch.SymInt)
+            and (expr := _symint_expr(size)) is not None
+        }
+        output = store.args[0]
+        assert isinstance(output, Node)
+        return tuple(
+            (d, *input_dims[expr])
+            for d, size in enumerate(output.meta["val"].shape)
+            if isinstance(size, torch.SymInt)
+            and (expr := _symint_expr(size)) in input_dims
+        )
+
     def extract_computation_graph(
         self,
+        tensor_inputs: tuple[torch.Tensor, ...] = (),
     ) -> tuple[
         torch.fx.Graph, list[InputMapping], list[tuple[int, ...]], list[tuple[int, ...]]
     ]:
@@ -146,9 +968,100 @@ class GraphAnalyzer:
         node_map: dict[Node, Node] = {}
         input_mappings: list[InputMapping] = []
 
-        tensor_to_placeholder: dict[str, Node] = {}
-        tensor_current_value: dict[str, Node] = {}
+        tensor_to_placeholder: dict[
+            tuple[str, _AccessView, tuple[str | None, ...]], Node
+        ] = {}
+        # Keep writes in program order. A literal store has no gradient but
+        # still overwrites any earlier value at the same coordinates.
+        stores: dict[str, list[_Store]] = {}
         host_output_shapes: dict[str, tuple[int, ...]] = {}
+
+        def value_shape(node: Node, name: str, view: _AccessView) -> tuple[int, ...]:
+            shape = view.shape(host_output_shapes[name])
+            if not self.reduction_tiles.dynamic_axes:
+                return shape
+            return self.reduction_tiles.trace_shape(
+                shape, self.subscripts.tile_axes(node)
+            )
+
+        def store_value(
+            store: Node, name: str, view: _AccessView, value: Node | None
+        ) -> None:
+            host = store.args[0]
+            assert isinstance(host, Node)
+            # Substitute live sizes before reading any hints. Converting a
+            # symbolic size to int here guards the shared forward binding,
+            # which can invalidate its config on a subsequent set_config.
+            sizes = list(host.meta["val"].shape)
+            sources = self._shape_sources(store)
+            if tensor_inputs:
+                for d, i, dim in sources:
+                    sizes[d] = tensor_inputs[i].size(dim)
+            shape = tuple(int(size) for size in sizes)
+            host_output_shapes[name] = shape
+            if value is not None:
+                # Apply the broadcast before a possible reload, so the stored
+                # tensor and its tangent both have the indexed region's shape.
+                value = _store_result(
+                    compute_graph, value, value_shape(store, name, view)
+                )
+            write = _Store(store, value, view, view.region(shape), sources)
+            writes = stores.setdefault(name, [])
+            # The select can only read a predecessor in its own FX graph.
+            if _extra_mask(store) is not None and any(
+                w.node.graph is not store.graph and w.overlaps(write.region)
+                for w in writes
+            ):
+                raise exc.AutodiffNotSupported(
+                    "masked overwrite across scan boundaries"
+                )
+            writes[:] = [earlier for earlier in writes if not write.covers(earlier)]
+            writes.append(write)
+
+        def load_input(load: Node, name: str) -> Node:
+            view = _AccessView.of(load, self.subscripts)
+            if name in stores:
+                region = view.region(host_output_shapes[name])
+                for earlier in reversed(stores[name]):
+                    if not earlier.supplies(region):
+                        continue
+                    host = load.args[0]
+                    assert isinstance(host, Node)
+                    source = earlier.value
+                    if source is None:
+                        return compute_graph.call_function(
+                            torch.ops.aten.full.default,
+                            (
+                                value_shape(load, name, view),
+                                earlier.node.args[2],
+                            ),
+                            {"dtype": host.meta["val"].dtype, "device": self.device},
+                        )
+                    if earlier.view != view:
+                        source = compute_graph.call_function(
+                            torch.ops.aten.reshape.default,
+                            (source, value_shape(load, name, view)),
+                        )
+                    return source
+            # A tile and a full slice can cover the same host region while
+            # contributing different gradients to it in each program.
+            axes = self.subscripts.tile_axes(load)
+            key = (name, view, axes if self._local_reductions else ())
+            if key not in tensor_to_placeholder:
+                # Two different views of one tensor need distinct primals.
+                alias = None
+                if any(m.parameter == name for m in input_mappings):
+                    alias = f"{name}_view"
+                    while alias in self.kernel_input_names or any(
+                        m.parameter == alias for m in input_mappings
+                    ):
+                        alias += "_"
+                ph = compute_graph.placeholder(f"tile_{alias or name}")
+                tensor_to_placeholder[key] = ph
+                input_mappings.append(
+                    InputMapping(ph.name, name, load.meta["val"], view, alias, axes)
+                )
+            return tensor_to_placeholder[key]
 
         for node in self.forward_graph.nodes:
             if node.op != "call_function":
@@ -181,9 +1094,8 @@ class GraphAnalyzer:
                     node,
                     compute_graph,
                     node_map,
-                    input_mappings,
-                    tensor_to_placeholder,
-                    tensor_current_value,
+                    load_input,
+                    store_value,
                 )
                 continue
 
@@ -217,40 +1129,19 @@ class GraphAnalyzer:
                 host_tensor_node = node.args[0]
                 assert isinstance(host_tensor_node, Node)
                 tensor_name = self._get_tensor_name(host_tensor_node)
-                fake_tensor = node.meta["val"]
-
-                if tensor_name in tensor_current_value:
-                    stored_value_node = tensor_current_value[tensor_name]
-                    node_map[node] = node_map[stored_value_node]
-                elif tensor_name in tensor_to_placeholder:
-                    node_map[node] = tensor_to_placeholder[tensor_name]
-                else:
-                    ph_name = f"tile_{tensor_name}"
-                    ph = compute_graph.placeholder(ph_name)
-                    tensor_to_placeholder[tensor_name] = ph
-                    node_map[node] = ph
-
-                    input_mappings.append(
-                        InputMapping(
-                            placeholder_name=ph.name,
-                            tensor_name=tensor_name,
-                            fake_tensor=fake_tensor,
-                        )
-                    )
+                node_map[node] = load_input(node, tensor_name)
 
             elif target_name == "store":
                 host_tensor_node = node.args[0]
                 assert isinstance(host_tensor_node, Node)
                 tensor_name = self._get_tensor_name(host_tensor_node)
                 value_node = node.args[2]
-                if isinstance(value_node, Node):
-                    tensor_current_value[tensor_name] = value_node
-                # Track host tensor shape for output reshape canonicalization.
-                host_fake = host_tensor_node.meta.get("val")
-                if isinstance(host_fake, torch.Tensor):
-                    host_output_shapes[tensor_name] = tuple(
-                        int(s) for s in host_fake.shape
-                    )
+                store_value(
+                    node,
+                    tensor_name,
+                    _AccessView.of(node, self.subscripts),
+                    node_map[value_node] if isinstance(value_node, Node) else None,
+                )
 
             elif target_name == "_inductor_lowering_extra":
                 data_inputs = node.args[0]
@@ -263,21 +1154,7 @@ class GraphAnalyzer:
                 node_map[node] = node_map[node.args[0]]
 
             elif target_name == "_get_symnode":
-                # User scalars (e.g. `eps`) get mapped; Helion-internal
-                # symnodes (e.g. block sizes) stay unmapped — `_assert_all_mapped`
-                # below catches any that flow into a real op.
-                sym_name = node.args[0]
-                assert isinstance(sym_name, str)
-                val = _resolve_symnode_expr(sym_name, self.scalar_values)
-                # Fallback: resolve block_size_X names via config_block_sizes.
-                # These are Helion-internal symnodes for tile block sizes and
-                # are not present in scalar_values (which only has user scalars).
-                if val is None and sym_name.startswith("block_size_"):
-                    try:
-                        bid = int(sym_name[len("block_size_") :])
-                        val = self.config_block_sizes.get(bid)
-                    except ValueError:
-                        pass
+                val = self._scalar_value(node)
                 if val is not None:
                     const_node = compute_graph.call_function(
                         torch.ops.aten.scalar_tensor.default,
@@ -287,6 +1164,22 @@ class GraphAnalyzer:
 
             elif target_name == "subscript":
                 self._lower_subscript(node, compute_graph, node_map)
+
+            elif (
+                self._local_reductions
+                and target is torch.ops.aten.expand.default
+                and isinstance(node.args[0], Node)
+                and node.args[0] in node_map
+                and all(
+                    getattr(user.target, "__name__", "") == "store"
+                    and user.args[2] is node
+                    for user in node.users
+                )
+            ):
+                # A broadcast followed by assignment is the same broadcast
+                # to the store's shape. Let _store_result do it once, without
+                # passing symbolic tile widths as tensors to aten.expand.
+                node_map[node] = node_map[node.args[0]]
 
             elif target_name == "dot":
                 # Lower hl.dot -> a rank-appropriate aten matmul, mirroring the
@@ -365,9 +1258,14 @@ class GraphAnalyzer:
                     new_node.meta = node.meta.copy()
                 node_map[node] = new_node
 
-        input_tensor_names = set(tensor_to_placeholder.keys())
+        self.live_stores = {
+            write.node for writes in stores.values() for write in writes
+        }
+        input_tensor_names = {m.tensor_name for m in input_mappings}
         stored_outputs = {
-            t: v for t, v in tensor_current_value.items() if t not in input_tensor_names
+            name: writes
+            for name, writes in stores.items()
+            if name not in input_tensor_names
         }
 
         # Output order = kernel return order; unnamed tensors keep store order.
@@ -378,7 +1276,7 @@ class GraphAnalyzer:
             return_set = set(self.return_order)
             # Also match stores to views of returned tensors (e.g.,
             # `out_flat = out.view(-1); out_flat[tile] = result; return out`).
-            filtered: dict[str, Node] = {}
+            filtered: dict[str, list[_Store]] = {}
             for t, v in stored_outputs.items():
                 if t in return_set:
                     filtered[t] = v
@@ -387,6 +1285,7 @@ class GraphAnalyzer:
                     for rname in return_set:
                         if t.startswith((rname + "_", rname + ".")):
                             filtered[rname] = v
+                            host_output_shapes[rname] = host_output_shapes[t]
                             break
             stored_outputs = filtered
             ordered_names: list[str] = []
@@ -398,22 +1297,110 @@ class GraphAnalyzer:
         else:
             ordered_names = list(stored_outputs.keys())
 
-        output_value_nodes = [stored_outputs[n] for n in ordered_names]
-        outputs = [node_map[v] for v in output_value_nodes]
-        compute_graph.output(tuple(outputs))
-
+        # One grad_out per returned host tensor, one AOT tangent per live
+        # store. Group by return order, then by write order within a tensor.
+        outputs: list[Node] = []
+        output_views: list[_OutputView] = []
         output_shapes: list[tuple[int, ...]] = []
         host_shapes: list[tuple[int, ...]] = []
-        for name, v in zip(ordered_names, output_value_nodes, strict=True):
-            assert "val" in v.meta, (
-                f"compute graph output {v.name} has no fake-tensor meta"
-            )
-            fake = v.meta["val"]
-            output_shapes.append(tuple(int(s) for s in fake.shape))
-            host_shapes.append(
-                host_output_shapes.get(name, tuple(int(s) for s in fake.shape))
-            )
+        for index, name in enumerate(ordered_names):
+            shape = host_output_shapes[name]
+            host_shapes.append(shape)
+            writes = stored_outputs[name]
+            for i, write in enumerate(writes):
+                output = write.value
+                if output is None:
+                    continue
+                overwritten = tuple(
+                    later.view
+                    for later in writes[i + 1 :]
+                    if later.overlaps(write.region)
+                )
+                output_views.append(
+                    _OutputView(index, write.view, overwritten, write.shape_sources)
+                )
+                if self._local_reductions or self.reduction_tiles.dynamic_axes:
+                    self.reduction_tiles.output_axes.append(
+                        self.subscripts.tile_axes(write.node)
+                    )
+                value = write.node.args[2]
+                assert isinstance(value, Node)
+                output_shapes.append(tuple(value.meta["val"].shape))
+                outputs.append(output)
+        self.output_views = tuple(output_views)
+        compute_graph.output(tuple(outputs))
+        # Indexed views have consumed the subscripts. AOT must not execute
+        # their now-dead tile operations or ranges with symbolic bounds.
+        compute_graph.eliminate_dead_code(is_impure_node=is_impure_node)
+        self._preserve_reduction_tiles(compute_graph, node_map)
         return compute_graph, input_mappings, output_shapes, host_shapes
+
+    def _reduction_axes(self, graph: torch.fx.Graph) -> dict[str, list[int]]:
+        """Identify reductions on tiles by symbol, independent of axis sizes."""
+        bound = self.subscripts.bound
+        if bound is None:
+            return {}
+        reductions: dict[str, list[int]] = {}
+        for node in graph.nodes:
+            if getattr(node.target, "__name__", "") in ("_for_loop", "_for_loop_step"):
+                # Nested loops use the separate scan converter.
+                return {}
+            if not _is_reduction(node.target) or not node.all_input_nodes:
+                continue
+            source = node.all_input_nodes[0]
+            # The extra buffer of a lowered mean has the *result* shape.
+            if getattr(source.target, "__name__", "") == "_inductor_lowering_extra":
+                source = source.all_input_nodes[0]
+            shape = source.meta["val"].shape
+            if not shape:
+                continue
+            dims, _ = _reduction_dims_and_keepdim(
+                node, ndim=len(shape), implicit_all=True
+            )
+            for dim in sorted(dims):
+                origin = _index_origin(shape[dim], bound)
+                if (
+                    isinstance(origin, BlockSizeOrigin)
+                    and bound.env.block_sizes[origin.block_id].is_tile
+                ):
+                    reductions.setdefault(node.name, []).append(origin.block_id)
+        return reductions
+
+    def _preserve_reduction_tiles(
+        self, graph: torch.fx.Graph, node_map: dict[Node, Node]
+    ) -> None:
+        if not self._local_reductions:
+            return
+        live = set(graph.nodes)
+        means: dict[Node, str] = {}
+        for node, result in node_map.items():
+            if result not in live:
+                continue
+            for bid in self._local_reductions.get(node.name, ()):
+                axis = f"block_size_{bid}"
+                self.reduction_tiles.widths[axis] = self.config_block_sizes[bid]
+                if getattr(node.target, "_opname", None) == "mean":
+                    # Helion splits multi-axis means into individual reductions.
+                    means[result] = axis
+        if not means:
+            return
+
+        # AOT normally specializes a mean to the whole input size. Append
+        # non-differentiable scalar primals for the live lane counts, keeping
+        # all real inputs in order even when loads and means are interleaved.
+        first_op = next(n for n in graph.nodes if n.op != "placeholder")
+        for ph in list(graph.find_nodes(op="placeholder")):
+            first_op.prepend(ph)
+        counts: dict[str, Node] = {}
+        for mean, axis in means.items():
+            if axis not in counts:
+                with graph.inserting_before(first_op):
+                    counts[axis] = graph.placeholder(f"count_{axis}")
+                self.reduction_tiles.mean_counts[counts[axis].name] = axis
+            dims, keep = _reduction_dims_and_keepdim(mean)
+            mean.target = _tile_mean
+            mean.args = (mean.args[0], counts[axis], sorted(dims), keep)
+            mean.kwargs = {k: v for k, v in mean.kwargs.items() if k == "dtype"}
 
     @staticmethod
     def _lower_subscript(
@@ -611,16 +1598,20 @@ class GraphAnalyzer:
                     continue
                 tname = host.args[0]
                 assert isinstance(tname, str)
-                for d, idx in enumerate(sub):
+                host_fake = host.meta["val"]
+                for d, idx in dim_subscripts(host_fake.ndim, sub):
                     if (
                         isinstance(idx, Node)
                         and getattr(idx.target, "__name__", "") == "_get_symnode"
                         and idx.args[0] == bs_name
                     ):
+                        # Outer carries span the loop, even when the
+                        # underlying host tensor extends past both ends.
+                        axis = self.subscripts._axis(idx, host_fake.shape[d])
+                        if axis is not None and axis.span is not None:
+                            return len(axis.span)
                         if tname in input_names:
                             return (input_names.index(tname), d)
-                        host_fake = host.meta.get("val")
-                        assert isinstance(host_fake, torch.Tensor)
                         return int(host_fake.shape[d])
 
         # Pass 2: carry chain. `hl.full([block_size_X, …])` flows into
@@ -683,12 +1674,19 @@ class GraphAnalyzer:
                             sub_use = use.args[1]
                             if not isinstance(sub_use, (list, tuple)):
                                 continue
-                            for use_d, idx in enumerate(sub_use):
+                            host = use.args[0]
+                            assert isinstance(host, Node)
+                            for use_d, idx in dim_subscripts(
+                                host.meta["val"].ndim, sub_use
+                            ):
                                 if idx is sub_n:
-                                    host = use.args[0]
-                                    assert isinstance(host, Node)
                                     tname = host.args[0]
                                     assert isinstance(tname, str)
+                                    axis = self.subscripts._axis(
+                                        sub_n, host.meta["val"].shape[use_d]
+                                    )
+                                    if axis is not None and axis.span is not None:
+                                        return len(axis.span)
                                     if tname in input_names:
                                         return (
                                             input_names.index(tname),
@@ -753,9 +1751,8 @@ class GraphAnalyzer:
         for_loop_node: Node,
         compute_graph: torch.fx.Graph,
         node_map: dict[Node, Node],
-        input_mappings: list,
-        tensor_to_placeholder: dict[str, Node],
-        tensor_current_value: dict[str, Node],
+        load_input: Callable[[Node, str], Node],
+        store_value: Callable[[Node, str, _AccessView, Node | None], None],
     ) -> None:
         """Replace one ``_for_loop(graph_id, …)`` with a ``scan_op`` call.
 
@@ -771,7 +1768,9 @@ class GraphAnalyzer:
         outer_args = list(outer_args_raw)
         assert isinstance(graph_id, int)
         sub_info = self.all_graphs[graph_id]
-        sub_graph = sub_info.graph
+        sub_graph = _prepare_analysis_graph(sub_info.graph, self.subscripts)
+        if sub_graph is not sub_info.graph:
+            sub_info = replace(sub_info, graph=sub_graph)
         block_ids = sub_info.block_ids
         if len(block_ids) != 1:
             raise exc.AutodiffNotSupported(
@@ -802,45 +1801,11 @@ class GraphAnalyzer:
             i for i in range(len(outer_args)) if i not in carry_indices
         ]
 
-        # Build bs_equiv_nodes for sym_size_int-based subscripts.
         sub_phs = list(sub_graph.find_nodes(op="placeholder"))
-        bs_equiv_nodes: set[Node] = set()
-        for ci in carry_indices:
-            outer_arg = outer_args[ci]
-            if not isinstance(outer_arg, Node):
-                continue
-            oa_module = getattr(outer_arg.target, "__module__", "") or ""
-            if not (
-                oa_module.startswith("helion.language")
-                and getattr(outer_arg.target, "__name__", "") == "full"
-            ):
-                continue
-            shape_arg = outer_arg.args[0]
-            if not isinstance(shape_arg, (list, tuple)):
-                continue
-            bs_dims: set[int] = set()
-            for d, s in enumerate(shape_arg):
-                if (
-                    isinstance(s, Node)
-                    and getattr(s.target, "__name__", "") == "_get_symnode"
-                    and s.args[0] == bs_name
-                ):
-                    bs_dims.add(d)
-            if not bs_dims:
-                continue
-            ph = sub_phs[ci]
-            for sn in sub_graph.nodes:
-                if (
-                    sn.op == "call_function"
-                    and sn.target is torch.ops.aten.sym_size.int
-                    and sn.args[0] is ph
-                    and sn.args[1] in bs_dims
-                ):
-                    bs_equiv_nodes.add(sn)
-
         tiled_loads: list = []
         bcast_loads: list = []
-        stores: list = []
+        stores: list[tuple[_Store, str, int]] = []
+        reloads: dict[Node, Node] = {}
         for n in sub_graph.nodes:
             if n.op != "call_function":
                 continue
@@ -848,7 +1813,28 @@ class GraphAnalyzer:
             if tn == "load":
                 host = n.args[0]
                 tname = host.args[0]
-                td = self._subscript_tile_dim(n.args[1], bs_name, bs_equiv_nodes)
+                td = self._subscript_tile_dim(n, bs_name)
+                # Reads of this step's own writes use the combine function's
+                # local values, avoiding a spurious input to the scan.
+                for previous, name, axis in reversed(stores):
+                    if name != tname:
+                        continue
+                    read = _AccessView.of(n, self.subscripts)
+                    shape = tuple(int(s) for s in host.meta["val"].shape)
+                    if not previous.supplies(read.region(shape)):
+                        continue
+                    if (
+                        td != axis
+                        or read.shape(shape) != previous.view.shape(shape)
+                        or previous.value is None
+                    ):
+                        raise exc.AutodiffNotSupported(
+                            f"scan reload of {tname!r} requires the same per-step tensor view"
+                        )
+                    reloads[n] = previous.node
+                    break
+                if n in reloads:
+                    continue
                 if td is not None:
                     tiled_loads.append((n, tname, td))
                 else:
@@ -856,7 +1842,7 @@ class GraphAnalyzer:
             elif tn == "store":
                 host = n.args[0]
                 tname = host.args[0]
-                td = self._subscript_tile_dim(n.args[1], bs_name, bs_equiv_nodes)
+                td = self._subscript_tile_dim(n, bs_name)
                 if td is None:
                     # Detect "point stores" that use a tile_id integer index as
                     # the scan-position subscript (e.g. h[i_b, t_i.id, …]).
@@ -877,7 +1863,16 @@ class GraphAnalyzer:
                         f"AGGREGATE_STORE in tile loop (store to {tname!r}) "
                         "doesn't use the inner tile var"
                     )
-                stores.append((n, tname, td, n.args[2]))
+                view = _AccessView.of(n, self.subscripts)
+                shape = tuple(int(s) for s in host.meta["val"].shape)
+                value = n.args[2]
+                write = _Store(
+                    n,
+                    value if isinstance(value, Node) else None,
+                    view,
+                    view.region(shape),
+                )
+                stores.append((write, tname, td))
 
         init_nodes: list[Node] = []
         for ci in carry_indices:
@@ -984,9 +1979,7 @@ class GraphAnalyzer:
                             sub_subscript = use.args[1]
                             if not isinstance(sub_subscript, (list, tuple)):
                                 continue
-                            td = self._subscript_tile_dim(
-                                sub_subscript, bs_name, bs_equiv_nodes
-                            )
+                            td = self._subscript_tile_dim(use, bs_name)
                             if td is not None:
                                 for idx in sub_subscript:
                                     if idx is sn:
@@ -996,26 +1989,15 @@ class GraphAnalyzer:
                         matching_spec.shape_dim_sources[d] = block_size
 
         xs_nodes: list[Node] = []
-        # Track padded dim sizes per (tname, tile_dim) for use in stores unreshape.
-        tiled_load_padded: dict[tuple[str, int], int] = {}
+        # All ys have the same number of steps as the scan's first xs,
+        # even when stored to another tensor or along a different axis.
+        scan_extent = padded_extent = None
         for ln, tname, td in tiled_loads:
             host_node = ln.args[0]
-            if tname in tensor_to_placeholder:
-                ph = tensor_to_placeholder[tname]
-            else:
-                host_fake = host_node.meta["val"]
-                ph_name = f"tile_{tname}"
-                ph = compute_graph.placeholder(ph_name)
-                tensor_to_placeholder[tname] = ph
-                input_mappings.append(
-                    InputMapping(
-                        placeholder_name=ph.name,
-                        tensor_name=tname,
-                        fake_tensor=host_fake,
-                    )
-                )
-            host_fake = host_node.meta["val"]
-            host_shape = tuple(int(s) for s in host_fake.shape)
+            ph = load_input(ln, tname)
+            host_shape = _AccessView.of(ln, self.subscripts).shape(
+                host_node.meta["val"].shape
+            )
             xs_node, padded_dim_size = self._emit_scan_form_reshape(
                 compute_graph,
                 ph,
@@ -1024,7 +2006,9 @@ class GraphAnalyzer:
                 block_size,
             )
             xs_nodes.append(xs_node)
-            tiled_load_padded[(tname, td)] = padded_dim_size
+            if scan_extent is None:
+                scan_extent = host_shape[td]
+                padded_extent = padded_dim_size
 
         add_nodes: list[Node] = []
         for ai in additional_indices:
@@ -1036,46 +2020,28 @@ class GraphAnalyzer:
                 )
             add_nodes.append(node_map[outer_arg])
         for ln, tname in bcast_loads:
-            if tname in tensor_to_placeholder:
-                add_nodes.append(tensor_to_placeholder[tname])
-            else:
-                host_node = ln.args[0]
-                host_fake = host_node.meta["val"]
-                ph_name = f"tile_{tname}"
-                ph = compute_graph.placeholder(ph_name)
-                tensor_to_placeholder[tname] = ph
-                input_mappings.append(
-                    InputMapping(
-                        placeholder_name=ph.name,
-                        tensor_name=tname,
-                        fake_tensor=host_fake,
-                    )
-                )
-                add_nodes.append(ph)
+            add_nodes.append(load_input(ln, tname))
 
         # When the scan dim was zero-padded (non-block-divisible), append a
         # per-step validity mask as an xs so the combine_fn can re-apply the
         # forward's OOB masking (_mask_to). Without it, padded positions
         # pollute reductions (e.g. attention's softmax) → wrong gradient.
         scan_mask_present = False
-        if tiled_loads:
-            ln0, tname0, td0 = tiled_loads[0]
-            host_fake0 = ln0.args[0].meta["val"]
-            dim0 = int(host_fake0.shape[td0])
-            padded0 = tiled_load_padded.get((tname0, td0), dim0)
-            if padded0 != dim0:
-                n_blk = padded0 // block_size
-                ar = compute_graph.call_function(
-                    torch.ops.aten.arange.default,
-                    (padded0,),
-                    {"dtype": torch.int64, "device": self.device},
-                )
-                lt = compute_graph.call_function(torch.ops.aten.lt.Scalar, (ar, dim0))
-                mask2d = compute_graph.call_function(
-                    torch.ops.aten.view.default, (lt, [n_blk, block_size])
-                )
-                xs_nodes.append(mask2d)
-                scan_mask_present = True
+        if padded_extent is not None and padded_extent != scan_extent:
+            n_blk = padded_extent // block_size
+            ar = compute_graph.call_function(
+                torch.ops.aten.arange.default,
+                (padded_extent,),
+                {"dtype": torch.int64, "device": self.device},
+            )
+            lt = compute_graph.call_function(
+                torch.ops.aten.lt.Scalar, (ar, scan_extent)
+            )
+            mask2d = compute_graph.call_function(
+                torch.ops.aten.view.default, (lt, [n_blk, block_size])
+            )
+            xs_nodes.append(mask2d)
+            scan_mask_present = True
 
         combine_gm = self._build_combine_fn(
             sub_info,
@@ -1085,6 +2051,7 @@ class GraphAnalyzer:
             tiled_loads,
             bcast_loads,
             stores,
+            reloads,
             scan_mask_present,
         )
 
@@ -1129,45 +2096,31 @@ class GraphAnalyzer:
             node_map[phi] = getitem_node
 
         n_carry = len(init_nodes)
-        # Output layout: [*carry (n_carry), dummy_ys (1), *ys (len(stores))].
+        # Output layout: [*carry, dummy_ys, *ys] with one ys per tensor store.
         # The dummy_ys at index n_carry ensures the backward scan always has
         # at least one grad_ys element (see _build_combine_fn comment).
-        for j, (sn, tname, td, _val) in enumerate(stores):
-            getitem_node = compute_graph.call_function(
-                operator.getitem, (scan_node, n_carry + 1 + j)
-            )
-            host_node = sn.args[0]
-            host_fake = host_node.meta["val"]
-            host_shape = tuple(int(s) for s in host_fake.shape)
-            # Look up any padding applied when the matching tiled load was
-            # reshaped; pass it so the inverse can narrow back to original size.
-            store_padded_dim_size = tiled_load_padded.get((tname, td))
-            unreshaped = self._emit_scan_form_unreshape(
-                compute_graph, getitem_node, td, host_shape, store_padded_dim_size
-            )
-            # The output finalization in `extract_computation_graph` reads
-            # `meta["val"]` and `node_map[v]` on stored outputs.
-            unreshaped.meta["val"] = host_fake
-            node_map[unreshaped] = unreshaped
-            tensor_current_value[tname] = unreshaped
-
-    @staticmethod
-    def _subscript_tile_dim(
-        subscript: object,
-        bs_name: str,
-        bs_equiv_nodes: set[Node] | None = None,
-    ) -> int | None:
-        if not isinstance(subscript, (list, tuple)):
-            return None
-        for d, idx in enumerate(subscript):
-            if not isinstance(idx, Node):
+        ys_index = n_carry + 1
+        for write, tname, td in stores:
+            sn, view = write.node, write.view
+            if write.value is None:
+                store_value(sn, tname, view, None)
                 continue
-            if (
-                getattr(idx.target, "__name__", "") == "_get_symnode"
-                and idx.args[0] == bs_name
-            ):
-                return d
-            if bs_equiv_nodes is not None and idx in bs_equiv_nodes:
+            getitem_node = compute_graph.call_function(
+                operator.getitem, (scan_node, ys_index)
+            )
+            ys_index += 1
+            host_node = sn.args[0]
+            assert isinstance(host_node, Node)
+            host_fake = host_node.meta["val"]
+            host_shape = view.shape(host_fake.shape)
+            unreshaped = self._emit_scan_form_unreshape(
+                compute_graph, getitem_node, td, host_shape, padded_extent
+            )
+            store_value(sn, tname, view, unreshaped)
+
+    def _subscript_tile_dim(self, node: Node, bs_name: str) -> int | None:
+        for d, idx in enumerate(self.subscripts.value_entries(node)):
+            if isinstance(idx, _LoopAxis) and idx.name == bs_name:
                 return d
         return None
 
@@ -1309,7 +2262,7 @@ class GraphAnalyzer:
         cg: torch.fx.Graph,
         sub_node_map: dict[Node, Node],
         scalar_literal_map: dict[Node, object],
-        store_nodes: set[Node],
+        store_shapes: Mapping[Node, tuple[int, ...]],
         node_dtype_map: dict[Node, torch.dtype],
         matmul_ops: frozenset,
         get_node_dtype: Callable[[Node], torch.dtype | None],
@@ -1332,7 +2285,16 @@ class GraphAnalyzer:
         if n.op in ("placeholder", "output"):
             return
         tn = getattr(n.target, "__name__", "")
-        if tn == "_host_tensor" or tn == "load" or n in store_nodes:
+        if n in store_shapes:
+            value = n.args[2]
+            if isinstance(value, Node):
+                sub_node_map[n] = _store_result(
+                    cg, sub_node_map[value], store_shapes[n]
+                )
+                if (dtype := get_node_dtype(sub_node_map[value])) is not None:
+                    node_dtype_map[sub_node_map[n]] = dtype
+            return
+        if tn == "_host_tensor" or tn == "load":
             return
         if tn in ("_mask_to", "_mask_select") and mask_ph is not None:
             # Re-apply the forward's OOB masking inside the scan so padded
@@ -1387,15 +2349,7 @@ class GraphAnalyzer:
                 sub_node_map[n] = sub_node_map[n.args[1]]
             return
         if tn == "_get_symnode":
-            sym_name = n.args[0]
-            assert isinstance(sym_name, str)
-            scalar_val = _resolve_symnode_expr(sym_name, self.scalar_values)
-            if scalar_val is None and sym_name.startswith("block_size_"):
-                try:
-                    bid = int(sym_name[len("block_size_") :])
-                    scalar_val = self.config_block_sizes.get(bid)
-                except ValueError:
-                    pass
+            scalar_val = self._scalar_value(n)
             if scalar_val is not None:
                 scalar_literal_map[n] = scalar_val
             return
@@ -1425,8 +2379,14 @@ class GraphAnalyzer:
                     )
                     sub_node_map[s] = ss
                     resolved.append(ss)
-                elif isinstance(s, int):
-                    resolved.append(s)
+                elif isinstance(s, Node):
+                    # A configured width lives in the original device
+                    # graph. The scan combine graph needs its integer.
+                    if not isinstance(width := scalar_literal_map.get(s), int):
+                        raise exc.AutodiffNotSupported(
+                            f"unresolved scan fill dimension {s}"
+                        )
+                    resolved.append(width)
                 else:
                     resolved.append(s)
             fn = cg.call_function(
@@ -1515,7 +2475,7 @@ class GraphAnalyzer:
                     cg,
                     sub_node_map,
                     scalar_literal_map,
-                    store_nodes,
+                    store_shapes,
                     node_dtype_map,
                     matmul_ops,
                     get_node_dtype,
@@ -1605,13 +2565,14 @@ class GraphAnalyzer:
 
     def _build_combine_fn(
         self,
-        sub_info: GraphInfo,
+        sub_info: ForLoopGraphInfo,
         outer_args: list,
         carry_indices: list[int],
         additional_indices: list[int],
         tiled_loads: list,
         bcast_loads: list,
-        stores: list,
+        stores: list[tuple[_Store, str, int]],
+        reloads: dict[Node, Node],
         scan_mask_present: bool = False,
     ) -> torch.fx.GraphModule:
         """Build a fresh FX `GraphModule` that's the combine_fn body for
@@ -1657,7 +2618,9 @@ class GraphAnalyzer:
             mask_ph = cg.placeholder("scan_mask")
             # The first tiled load's index on the scanned block holds its size.
             load, _, tile_dim = tiled_loads[0]
-            scan_block = load.args[1][tile_dim].meta.get("val")
+            scan_block = self.subscripts.value_entries(load)[tile_dim].index.meta.get(
+                "val"
+            )
         for i, ai in enumerate(additional_indices):
             add_ph = cg.placeholder(f"add_outer_{i}")
             sub_node_map[sub_phs[ai]] = add_ph
@@ -1703,16 +2666,27 @@ class GraphAnalyzer:
             node_dtype_map[cast] = target_dtype
             return cast
 
-        store_nodes = {s[0] for s in stores}
+        # A scan produces a whole block per step, including padded lanes.
+        # Expand before reloading or stacking the steps into the host view.
+        store_shapes = {}
+        for write, _, axis in stores:
+            host = write.node.args[0]
+            assert isinstance(host, Node)
+            shape = list(write.view.shape(host.meta["val"].shape))
+            shape[axis] = self.config_block_sizes[sub_info.block_ids[0]]
+            store_shapes[write.node] = tuple(shape)
         scalar_literal_map: dict[Node, object] = {}
 
         for n in sub_info.graph.nodes:
+            if n in reloads:
+                sub_node_map[n] = sub_node_map[reloads[n]]
+                continue
             self._lower_combine_node(
                 n,
                 cg,
                 sub_node_map,
                 scalar_literal_map,
-                store_nodes,
+                store_shapes,
                 node_dtype_map,
                 _matmul_ops,
                 _get_node_dtype,
@@ -1759,7 +2733,20 @@ class GraphAnalyzer:
             if v is carry_phs_in_cg[i]:
                 v = cg.call_function(torch.ops.aten.clone.default, (v,))
             new_carry.append(v)
-        ys = [sub_node_map[s[3]] for s in stores]
+        ys: list[Node] = []
+        returned = set(new_carry)
+        for write, _, _ in stores:
+            if write.value is None:
+                continue
+            # A matching shape lets _broadcast_store return its input.
+            # A reload can refer to that result by the store node too.
+            value = sub_node_map[write.node]
+            source = sub_node_map[write.value]
+            if source in returned or value in returned:
+                ys.append(cg.call_function(torch.ops.aten.clone.default, (value,)))
+            else:
+                ys.append(value)
+            returned.update((source, value))
         # Add a dummy scalar ys (index n_carry + 0) so the backward scan always
         # has at least one grad_ys element.  scan_op backward builds
         # bw_xs = [grad_ys, saved_fw_xs, saved_intermediates]; if grad_ys is
@@ -1772,6 +2759,7 @@ class GraphAnalyzer:
             {"dtype": torch.float32, "device": self.device},
         )
         cg.output(tuple([*new_carry, dummy_ys, *ys]))
+        cg.eliminate_dead_code(is_impure_node=is_impure_node)
         return torch.fx.GraphModule({}, cg)
 
     def _inline_branch_nodes(
@@ -1780,7 +2768,7 @@ class GraphAnalyzer:
         cg: torch.fx.Graph,
         sub_node_map: dict[Node, Node],
         scalar_literal_map: dict[Node, object],
-        store_nodes: set[Node],
+        store_shapes: Mapping[Node, tuple[int, ...]],
         node_dtype_map: dict[Node, torch.dtype],
         matmul_ops: frozenset,
         get_node_dtype: Callable[[Node], torch.dtype | None],
@@ -1796,7 +2784,7 @@ class GraphAnalyzer:
                 cg,
                 sub_node_map,
                 scalar_literal_map,
-                store_nodes,
+                store_shapes,
                 node_dtype_map,
                 matmul_ops,
                 get_node_dtype,
@@ -2021,7 +3009,16 @@ def _render_op(node: torch.fx.Node, var_map: dict, *, host: bool = False) -> str
         # carries no literal sizes and sidesteps it entirely.
         if isinstance(in_fake, torch.Tensor) and isinstance(size_arg, (list, tuple)):
             non_unit = [d for d in size_arg if not (isinstance(d, int) and d == 1)]
-            if len(non_unit) == in_fake.ndim and len(size_arg) > in_fake.ndim:
+            # Splitting a scan axis, e.g. [1, 64] -> [1, 4, 16], can
+            # have the same count of non-unit dimensions as the input rank.
+            if (
+                len(size_arg) > in_fake.ndim
+                and len(non_unit) == in_fake.ndim
+                and all(
+                    expected == -1 or expected == actual
+                    for expected, actual in zip(non_unit, in_fake.shape, strict=True)
+                )
+            ):
                 idx = [
                     "None" if (isinstance(d, int) and d == 1) else ":" for d in size_arg
                 ]
@@ -2085,14 +3082,14 @@ def _convert_scan_op_bw_to_helion(
     out_node = next(n for n in backward_graph.nodes if n.op == "output")
 
     n_inits = len(init_specs)
-    kernel_input_names = [m.tensor_name for m in input_mappings]
+    kernel_input_names = [m.parameter for m in input_mappings]
 
     init_name_by_ph: dict[str, str] = {}
     for i, spec in enumerate(init_specs):
         init_name_by_ph[spec.placeholder_name] = f"_init_{i}"
     input_name_by_ph: dict[str, str] = {}
     for m in input_mappings:
-        input_name_by_ph[m.placeholder_name] = m.tensor_name
+        input_name_by_ph[m.placeholder_name] = m.parameter
 
     primal_names: list[str] = []
     if compute_graph is not None:
@@ -3274,8 +4271,6 @@ def _expand_singleton_views(
 class FXToHelionConverter:
     """Converts backward FX graph to Helion kernel source code."""
 
-    _REDUCTION_OPS: ClassVar[set[str]] = {"sum", "amax", "amin", "mean"}
-
     def __init__(
         self,
         backward_graph: torch.fx.Graph,
@@ -3289,22 +4284,24 @@ class FXToHelionConverter:
         bw_module: torch.fx.GraphModule | None = None,
         init_specs: list | None = None,
         compute_graph: torch.fx.Graph | None = None,
+        reduction_tiles: _ReductionTiles | None = None,
     ) -> None:
         self.backward_graph = backward_graph
         self.host_only = False
         self.input_mappings = input_mappings
         self.input_tensors = input_tensors
-        self.grad_input_order = [m.tensor_name for m in input_mappings]
+        self.grad_input_order = [m.parameter for m in input_mappings]
+        self._tile_axes = {m.parameter: m.tile_axes for m in input_mappings}
+        self._reduction_tiles = reduction_tiles or _ReductionTiles()
+        self._mean_tiles = tuple(self._reduction_tiles.mean_counts.values())
         self.bw_module = bw_module
         self.init_specs = init_specs or []
         self.compute_graph = compute_graph
 
-        self.primal_to_name = {
-            i + 1: m.tensor_name for i, m in enumerate(input_mappings)
-        }
+        self.primal_to_name = {i + 1: m.parameter for i, m in enumerate(input_mappings)}
 
         self.tensor_shapes: dict[str, tuple[int, ...]] = {
-            m.tensor_name: tuple(input_tensors[i].shape)
+            m.parameter: tuple(input_tensors[i].shape)
             for i, m in enumerate(input_mappings)
         }
 
@@ -3397,7 +4394,8 @@ class FXToHelionConverter:
         1. If this is a `grad_out` param with the right rank, its dims must
            map to the non-reduced dims (by definition — grad_out has the
            shape of the forward output).
-        2. For other params, fall through to size-based matching via
+        2. Use shared forward tile axes when they identify the mapping.
+        3. For other params, fall through to size-based matching via
            `_match_dims`, which surfaces ambiguity / unmatchable cases.
         """
         param_shape = self._param_shape(param_name)
@@ -3410,6 +4408,22 @@ class FXToHelionConverter:
         if param_name in self._grad_out_params:
             if param_ndim == len(non_reduced_dims):
                 return list(non_reduced_dims)
+        else:
+            # A selected row w[row, n] follows the n tile even in a square
+            # matrix where both dimensions have the same size.
+            axes = self._tile_axes[param_name]
+            outer = self._tile_axes[self._iter_tensor_name()]
+            if (
+                len(axes) == param_ndim
+                and len(outer) == iter_ndim
+                and all(axis is not None and outer.count(axis) == 1 for axis in axes)
+            ):
+                mapped = [outer.index(axis) for axis in axes]
+                if (
+                    mapped == sorted(set(mapped))
+                    and tuple(iter_shape[i] for i in mapped) == param_shape
+                ):
+                    return mapped
 
         return _match_dims(param_shape, iter_shape)
 
@@ -3458,12 +4472,10 @@ class FXToHelionConverter:
 
     def _has_reductions(self) -> bool:
         """Check if the backward graph contains reduction operations."""
-        for node in self.backward_graph.nodes:
-            if node.op == "call_function":
-                op_name = getattr(node.target, "_opname", None)
-                if op_name in self._REDUCTION_OPS:
-                    return True
-        return False
+        return any(
+            node.op == "call_function" and _is_reduction(node.target)
+            for node in self.backward_graph.nodes
+        )
 
     def _has_cumulative_ops(self) -> bool:
         """Check for cumulative ops (``cumsum``/``cumprod``) in the backward.
@@ -3527,6 +4539,12 @@ class FXToHelionConverter:
 
         if len(all_reduced) == 1:
             return all_reduced[0]
+        # For an indexed projection stored alongside a square tensor, the
+        # full slices identify the axes left out of the tiled result.
+        if list(self.forward_full_slice_dims) in all_reduced and any(
+            m.view.edits for m in self.input_mappings
+        ):
+            return list(self.forward_full_slice_dims)
         if len(all_reduced) == 0:
             raise exc.AutodiffNotSupported(
                 f"cannot align grad_out shape {grad_shape} with iter shape {iter_shape}"
@@ -3659,7 +4677,7 @@ class FXToHelionConverter:
                 assert isinstance(source, Node)
                 if (axis := map_axis(source, dim)) is not None:
                     required.add(axis)
-            elif getattr(node.target, "_opname", None) in self._REDUCTION_OPS:
+            elif _is_reduction(node.target):
                 if node in self._terminal_sums:
                     continue
                 source = node.args[0]
@@ -3728,10 +4746,87 @@ class FXToHelionConverter:
                     "backward kernel; rename the tensor"
                 )
 
-        self._backward_has_reductions = self._has_reductions()
+        iter_shape = self.tensor_shapes[self._iter_tensor_name()]
+        self._terminal_sums = self._gradient_sums(computations)
+        has_reverse_scan = any(node.target is _reverse_cumsum for node in computations)
+        self._tile_expands: dict[Node, str] = {}
+        self._program_axes: dict[str, tuple[str, int]] = {}
+        if self._reduction_tiles.widths:
+            # The same reduction in the whole-tensor FX graph may need to
+            # run once per forward tile. Use the original subscript axes
+            # for both primals and tangents, including a broadcast store
+            # whose rank differs from every input.
+            self._tile_axes.update(
+                zip(grad_out_params, self._reduction_tiles.output_axes, strict=True)
+            )
+            for name in [*self.grad_input_order, *grad_out_params]:
+                for d, axis in enumerate(self._tile_axes[name]):
+                    if (
+                        axis is not None
+                        and (
+                            name in self.tensor_shapes
+                            or axis in self._reduction_tiles.widths
+                        )
+                        and self._param_shape(name)[d] != 1
+                    ):
+                        self._program_axes.setdefault(axis, (name, d))
+            # For (x[m,n] + bias[m,None]).sum(1), AOT returns the
+            # expanded x gradient and also sums it for the bias. The
+            # gradient destination gives the exact tile to expand to.
+            assert output_node is not None
+            outputs = output_node.args[0]
+            if isinstance(outputs, (list, tuple)):
+                for name, grad in zip(self.grad_input_order, outputs, strict=False):
+                    if (
+                        isinstance(grad, Node)
+                        and grad.target is torch.ops.aten.expand.default
+                        and any(
+                            getattr(user.target, "_opname", None) == "sum"
+                            for user in grad.users
+                        )
+                    ):
+                        self._tile_expands[grad] = name
+            self._use_reduction_kernel_path = True
+            self._needs_broadcast = False
+            self._validate_aliased_expand_counts(computations)
+        else:
+            self._plan_iteration(
+                computations, input_params, iter_shape, has_reverse_scan
+            )
 
-        iter_tensor_name = self._iter_tensor_name()
-        iter_shape = self.tensor_shapes[iter_tensor_name]
+        self._scan_products: set[Node] = set()
+        self._host_grads: dict[str, Node] = {}
+        if self._has_root_matmul and has_reverse_scan and output_node is not None:
+            from ..runtime.settings import _get_backend
+
+            # Match the default backend of the generated @helion.kernel().
+            if _get_backend() == "tileir":
+                computations = self._split_scan_products(
+                    computations, output_node, iter_shape
+                )
+
+        self._partial_sum_nodes = self._partial_sums(output_node, iter_shape)
+        self._sum_tails: dict[str, tuple[str, torch.dtype, list[Node]]] = {}
+        computation_lines, node_to_var = self._generate_computation(
+            computations, placeholders
+        )
+        output_assignments = self._generate_output_assignments(output_node, node_to_var)
+        # For example, an integer activation has no gradient, leaving
+        # just the shared weight gradient computed in PyTorch.
+        self.host_only = bool(self._host_grads) and not output_assignments
+
+        return self._build_source(
+            input_params, output_grad_names, computation_lines, output_assignments
+        )
+
+    def _plan_iteration(
+        self,
+        computations: list[Node],
+        input_params: list[str],
+        iter_shape: tuple[int, ...],
+        has_reverse_scan: bool,
+    ) -> None:
+        self._backward_has_reductions = self._has_reductions()
         iter_ndim = len(iter_shape)
 
         # Four related dim sets (easy to confuse):
@@ -3742,8 +4837,22 @@ class FXToHelionConverter:
         # They diverge when the backward needs reductions but the forward
         # output is full-shape (e.g. softmax).
         self._forward_reduced_dims = self._detect_reduced_dims(iter_shape)
+        scalar_sum = any(not s for s in self.tensor_shapes.values()) and any(
+            n.target is torch.ops.aten.sum.default for n in self._terminal_sums
+        )
 
-        if self._forward_reduced_dims:
+        # A scalar broadcast by a store consumes the entire tangent in
+        # backward. Its sum can feed more computation (e.g. the backward
+        # of a forward reduction), so a per-tile partial is insufficient.
+        whole_tangent = not self._has_root_matmul and any(
+            n.target is torch.ops.aten.sum.default
+            and self._placeholder_param(n.all_input_nodes[0]) in self._grad_out_params
+            and n not in self._terminal_sums
+            for n in computations
+        )
+        if whole_tangent:
+            self._full_slice_dims = list(range(iter_ndim))
+        elif self._forward_reduced_dims:
             self._full_slice_dims = list(self._forward_reduced_dims)
         elif self._has_root_matmul and self.forward_full_slice_dims:
             # Single-loop matmul: the full-slice dim is the contraction dim taken
@@ -3789,12 +4898,16 @@ class FXToHelionConverter:
             # rms-norm's weight grad). When backward touches every dim, keep
             # the last as full-slice and let the rest tile via partial buffers.
             bwd_dims = self._get_backward_reduce_dims(iter_ndim)
-            if not bwd_dims:
+            if not bwd_dims and scalar_sum:
+                # A fully indexed weight is a scalar. Its gradient sums all
+                # axes, leaving one tiled axis for the partial buffer.
+                self._full_slice_dims = list(range(1, iter_ndim))
+            elif not bwd_dims:
                 raise exc.AutodiffNotSupported(
                     "backward reduction has no resolvable iter dim "
                     "(possibly a full-tensor reduction without an explicit dim)"
                 )
-            if len(bwd_dims) >= iter_ndim:
+            elif len(bwd_dims) >= iter_ndim:
                 self._full_slice_dims = [bwd_dims[-1]]
             else:
                 self._full_slice_dims = bwd_dims
@@ -3804,15 +4917,53 @@ class FXToHelionConverter:
         self._non_reduced_dims = [
             d for d in range(iter_ndim) if d not in self._forward_reduced_dims
         ]
-        has_reverse_scan = any(node.target is _reverse_cumsum for node in computations)
+        # Diagnose a missing replication before mapping scan axes. An
+        # unmaterialized expand can make that mapping ambiguous as well.
         self._validate_aliased_expand_counts(computations)
-        self._terminal_sums = self._gradient_sums(computations)
         if has_reverse_scan:
             required = self._scan_program_axes(computations, iter_shape)
             whole = set(self._full_slice_dims) | required
             if len(whole) == iter_ndim and not self._has_root_matmul:
                 whole = required.union(self._forward_reduced_dims)
             self._full_slice_dims = sorted(whole)
+        # A single shared tile would overrun the shorter of two views
+        # (or leave a tail unwritten). Load each differing axis with ':'
+        # from its own view, still tiling the common axes.
+        bounded = any(
+            isinstance(entry, range)
+            for m in self.input_mappings
+            for _, entry in m.view.edits
+        )
+        different_dims: set[int] = set()
+        if self._backward_has_reductions and not self._has_root_matmul:
+            # A broadcast store can give the tangent more axes or lanes than
+            # any primal. The input tile cannot address those extra lanes.
+            for shape in self.grad_out_shapes:
+                if len(shape) > iter_ndim:
+                    different_dims.update(range(iter_ndim))
+                elif len(shape) == iter_ndim:
+                    different_dims.update(
+                        d
+                        for d, size in enumerate(shape)
+                        if iter_shape[d] == 1 and size != 1
+                    )
+        if not self._has_root_matmul and (bounded or self.num_grad_outs > 1):
+            for param in input_params:
+                shape = self._param_shape(param)
+                if len(shape) == iter_ndim:
+                    dims = range(iter_ndim)
+                elif param in self._grad_out_params and len(shape) == len(
+                    self._non_reduced_dims
+                ):
+                    dims = self._non_reduced_dims
+                else:
+                    continue
+                different_dims.update(
+                    d
+                    for d, size in zip(dims, shape, strict=True)
+                    if size != iter_shape[d]
+                )
+        self._full_slice_dims = sorted(different_dims.union(self._full_slice_dims))
         self._tiled_dims = [
             d for d in range(iter_ndim) if d not in self._full_slice_dims
         ]
@@ -3838,19 +4989,37 @@ class FXToHelionConverter:
         self._needs_broadcast = any(
             len(s) < iter_ndim for s in self.grad_out_shapes
         ) or any(len(self.tensor_shapes[p]) < iter_ndim for p in self.tensor_shapes)
+        # A gradient for a selected row can share a kernel with the gradient
+        # for the full matrix. Keep the missing axes whole so just one
+        # program writes each row element, without loader padding.
+        indexed_projection = bounded or any(
+            self._forward_reduced_dims
+            and m.view.edits
+            and len(self.tensor_shapes[m.parameter]) < iter_ndim
+            for m in self.input_mappings
+        )
         # Cumulative ops (cumsum) also fold along a dim and need the full-slice
         # path so that dim is kept whole rather than tiled.  A root-graph matmul
         # also needs it: the contraction dim must stay whole (full-slice) and the
         # weight gradient must accumulate across tiles via a partial buffer.
+        # A scalar-only computation uses the single-program variant, with
+        # [()] for its loads and stores and no iteration axes.
         self._use_reduction_kernel_path = (
-            (
-                self._backward_has_reductions
-                or has_reverse_scan
-                or self._has_cumulative_ops()
-                or self._has_root_matmul
+            iter_ndim == 0
+            or whole_tangent
+            or bool(different_dims)
+            or (scalar_sum and iter_ndim == 1)
+            or (
+                (
+                    self._backward_has_reductions
+                    or indexed_projection
+                    or has_reverse_scan
+                    or self._has_cumulative_ops()
+                    or self._has_root_matmul
+                )
+                and (iter_ndim >= 2 or has_reverse_scan)
+                and len(self._full_slice_dims) > 0
             )
-            and (iter_ndim >= 2 or has_reverse_scan)
-            and len(self._full_slice_dims) > 0
         )
 
         # A single-loop matmul must be differentiated through the reduction path:
@@ -3874,31 +5043,6 @@ class FXToHelionConverter:
                 "be generated. Express the matmul as a nested `hl.tile` reduction "
                 "over the contraction dimension instead."
             )
-
-        self._scan_products: set[Node] = set()
-        self._host_grads: dict[str, Node] = {}
-        if self._has_root_matmul and has_reverse_scan and output_node is not None:
-            from ..runtime.settings import _get_backend
-
-            # Match the default backend of the generated @helion.kernel().
-            if _get_backend() == "tileir":
-                computations = self._split_scan_products(
-                    computations, output_node, iter_shape
-                )
-
-        self._partial_sum_nodes = self._partial_sums(output_node, iter_shape)
-        self._sum_tails: dict[str, tuple[str, torch.dtype, list[Node]]] = {}
-        computation_lines, node_to_var = self._generate_computation(
-            computations, placeholders
-        )
-        output_assignments = self._generate_output_assignments(output_node, node_to_var)
-        # For example, an integer activation has no gradient, leaving
-        # just the shared weight gradient computed in PyTorch.
-        self.host_only = bool(self._host_grads) and not output_assignments
-
-        return self._build_source(
-            input_params, output_grad_names, computation_lines, output_assignments
-        )
 
     def _split_scan_products(
         self, computations: list[Node], output: Node, iter_shape: tuple[int, ...]
@@ -3953,6 +5097,13 @@ class FXToHelionConverter:
         """
         if node_name.startswith("primals_"):
             idx = int(node_name.split("_")[1])
+            count_index = idx - len(self.primal_to_name) - 1
+            if 0 <= count_index < len(self._mean_tiles):
+                axis = self._mean_tiles[count_index]
+                if axis not in self._program_axes:
+                    return "1"
+                tile = f"tile_{list(self._program_axes).index(axis)}"
+                return f"({tile}.end - {tile}.begin)"
             if idx not in self.primal_to_name:
                 raise exc.AutodiffNotSupported(
                     f"backward graph references {node_name!r} but only "
@@ -4109,7 +5260,7 @@ class FXToHelionConverter:
         if (
             node.op == "call_function"
             and isinstance(node.target, torch._ops.OpOverload)
-            and node.target._opname in self._REDUCTION_OPS
+            and _is_reduction(node.target)
             and node.args
             and isinstance(node.args[0], Node)
         ):
@@ -4146,7 +5297,7 @@ class FXToHelionConverter:
                 node.op == "call_function"
                 and isinstance(node.target, torch._ops.OpOverload)
                 and (
-                    node.target._opname in self._REDUCTION_OPS
+                    _is_reduction(node.target)
                     or (
                         node.target is torch.ops.aten.unsqueeze.default
                         and node.name in emitted_axes
@@ -4165,7 +5316,7 @@ class FXToHelionConverter:
                 if param is None:
                     return False
                 shape = self._param_shape(param)
-                if len(shape) < len(iter_shape):
+                if len(shape) < len(iter_shape) and not self._reduction_tiles.widths:
                     try:
                         mapped = self._map_param_to_iter_dims(
                             param, iter_shape, self._non_reduced_dims
@@ -4219,7 +5370,7 @@ class FXToHelionConverter:
             source_shape = source.meta["val"].shape
             source_axes = aliased.get(source, set())
             shape = value.shape
-            if op_name in self._REDUCTION_OPS:
+            if _is_reduction(node.target):
                 if not source_axes:
                     continue
                 axes, keepdim = _reduction_dims_and_keepdim(
@@ -4254,7 +5405,9 @@ class FXToHelionConverter:
                     for old, new in zip(old_axes, new_axes, strict=True)
                     if old in source_axes
                 }
-            elif op_name == "expand" and node.meta.get("helion_local_expand"):
+            elif op_name == "expand" and (
+                node.meta.get("helion_local_expand") or node in self._tile_expands
+            ):
                 # Its separate logical-shape proof runs before explicit emission.
                 continue
             elif (
@@ -4276,16 +5429,47 @@ class FXToHelionConverter:
                     }
                 aliased[node] = missing
 
-    def _needs_partial_gradient(self, name: str, iter_shape: tuple[int, ...]) -> bool:
-        """Shared weights, including broadcast axes, receive one partial per tile."""
-        if not self._use_reduction_kernel_path or not self._tiled_dims:
-            return False
-        if name in self._whole_inputs:
-            return True
+    def _parameter_tiles(
+        self, name: str, iter_shape: tuple[int, ...]
+    ) -> list[int | None]:
+        """Which tile, if any, indexes each axis of a parameter's gradient."""
+        if self._reduction_tiles.widths:
+            # A trailing axis omitted from the subscript is a full slice.
+            indices: list[int | None] = [None] * self._param_ndim(name)
+            axes = list(self._program_axes)
+            for d, axis in enumerate(self._tile_axes[name]):
+                if (
+                    axis is not None
+                    and axis in axes
+                    and self._param_shape(name)[d] != 1
+                ):
+                    indices[d] = axes.index(axis)
+            return indices
         shape = self.tensor_shapes[name]
+        tiled = self._tiled_dims
+        if not tiled or name in self._whole_inputs:
+            return [None] * len(shape)
         if len(shape) == len(iter_shape):
-            return any(shape[d] != iter_shape[d] for d in self._tiled_dims)
-        return shape != tuple(iter_shape[d] for d in self._tiled_dims)
+            dims = list(range(len(shape)))
+        elif shape == tuple(iter_shape[d] for d in tiled):
+            dims = tiled
+        else:
+            return [None] * len(shape)
+        return [
+            tiled.index(d) if d in tiled and size == iter_shape[d] else None
+            for size, d in zip(shape, dims, strict=True)
+        ]
+
+    def _needs_partial_gradient(self, name: str, iter_shape: tuple[int, ...]) -> bool:
+        if not self._use_reduction_kernel_path:
+            return False
+        tiles = self._parameter_tiles(name, iter_shape)
+        count = (
+            len(self._program_axes)
+            if self._reduction_tiles.widths
+            else len(self._tiled_dims)
+        )
+        return any(i not in tiles for i in range(count))
 
     def _sum_source(self, out_node: Node) -> tuple[Node, Node, list[Node]]:
         """Trace views and final value operations back to a possible sum."""
@@ -4505,7 +5689,11 @@ class FXToHelionConverter:
                         input_var = node_to_var[input_node.name]
                         if self._has_logical_shape(input_node, logical_shapes):
                             logical_shapes[node.name] = True
-                        if in_ndim <= 1:
+                        if in_ndim == 0 and not padded_axes:
+                            # Triton needs a block tensor for reshape. Insert
+                            # the first axis directly on a scalar instead.
+                            lines.append(f"{result_var} = {input_var}[None]")
+                        elif in_ndim <= 1:
                             if padded_axes:
                                 reshaped_padding[node.name] = padded_axes
                             out_ndim = in_ndim + 1
@@ -4554,7 +5742,29 @@ class FXToHelionConverter:
                 if node.args and isinstance(node.args[0], Node):
                     input_node = node.args[0]
                     input_var = node_to_var[input_node.name]
-                    if node.meta.get("helion_local_expand"):
+                    if node in self._tile_expands:
+                        ref = self._tile_expands[node]
+                        result_var = f"{node.name}_val"
+                        lines.append(
+                            f"{result_var} = {input_var}.expand({ref}_tile.shape)"
+                        )
+                        node_to_var[node.name] = result_var
+                        logical_shapes[node.name] = True
+                    elif (
+                        self._reduction_tiles.widths
+                        and input_node.meta["val"].ndim == 0
+                        and node.meta["val"].ndim
+                        and any(
+                            user.target is torch.ops.aten.clone.default
+                            for user in node.users
+                        )
+                    ):
+                        # A broadcast store can be reloaded through a view.
+                        # Preserve the expanded rank even when the lanes
+                        # broadcast implicitly. Triton cannot reshape a scalar.
+                        indices = ", ".join(["None"] * node.meta["val"].ndim)
+                        node_to_var[node.name] = f"{input_var}[{indices}]"
+                    elif node.meta.get("helion_local_expand"):
                         if not (
                             self._has_logical_shape(input_node, logical_shapes)
                             or self._has_unpadded_reduction_load_shape(
@@ -4824,6 +6034,10 @@ class FXToHelionConverter:
         else:
             output_args_list = [output_args]
 
+        if self._mean_tiles:
+            # The trailing integral count inputs have no gradients.
+            assert all(v is None for v in output_args_list[-len(self._mean_tiles) :])
+            output_args_list = output_args_list[: -len(self._mean_tiles)]
         n_outputs = len(output_args_list)
         n_inputs = len(self.grad_input_order)
         if n_outputs > n_inputs:
@@ -4858,7 +6072,10 @@ class FXToHelionConverter:
                 value = node_to_var[before.name]
                 param = self._grad_target(grad_name)
                 if before.meta["val"].shape != out_node.meta["val"].shape:
-                    value = f"{value}.reshape({param}.shape)"
+                    shape_ref = (
+                        f"{param}_tile" if self._reduction_tiles.widths else param
+                    )
+                    value = f"{value}.reshape({shape_ref}.shape)"
                 self._sum_tails[grad_name] = (value, before.meta["val"].dtype, tail)
             assignments.append((grad_name, var_name))
 
@@ -4932,43 +6149,44 @@ class FXToHelionConverter:
         if self._use_reduction_kernel_path:
             # Iterate tiled dims; ':' along full-slice dims so reductions
             # in the backward body can fold across them.
-            full_slice_dims = set(self._full_slice_dims)
-            tiled_dims = self._tiled_dims
-            n_tiled = len(tiled_dims)
-
+            local = self._reduction_tiles.widths
+            tiled_dims: list[int] = [] if local else self._tiled_dims
+            full_slice_dims = set(range(iter_ndim)) - set(tiled_dims)
+            n_tiled = len(self._program_axes) if local else len(tiled_dims)
             dim_vars = [f"_dim_{i}" for i in range(n_tiled)]
             tile_vars = [f"tile_{i}" for i in range(n_tiled)]
 
-            # e.g. iter_shape=(8,16,32) with full_slice={1} unpacks to
-            # "_dim_0, _, _dim_1 = grad_x.shape".
-            shape_parts = []
-            dim_idx = 0
-            for d in range(iter_ndim):
-                if d in full_slice_dims:
-                    shape_parts.append("_")
-                else:
-                    shape_parts.append(dim_vars[dim_idx])
-                    dim_idx += 1
-            if n_tiled:
-                body.append(parse_stmt(f"{', '.join(shape_parts)} = {iter_var}.shape"))
+            if local:
+                for i, (param, dim) in enumerate(self._program_axes.values()):
+                    body.append(parse_stmt(f"{dim_vars[i]} = {param}.size({dim})"))
+            elif n_tiled:
+                # e.g. iter_shape=(8,16,32) with full_slice={1} unpacks to
+                # "_dim_0, _, _dim_1 = grad_x.shape".
+                shape_parts = ["_"] * iter_ndim
+                for i, dim in enumerate(tiled_dims):
+                    shape_parts[dim] = dim_vars[i]
+                lhs = ", ".join(shape_parts)
+                if iter_ndim == 1:
+                    lhs += ","
+                body.append(parse_stmt(f"{lhs} = {iter_var}.shape"))
 
-            # Same example: full_indices = [tile_0, ':', tile_1].
-            full_indices: list[str] = []
-            tv_i = 0
-            for d in range(iter_ndim):
-                if d in full_slice_dims:
-                    full_indices.append(":")
-                else:
-                    full_indices.append(tile_vars[tv_i])
-                    tv_i += 1
+            full_indices = [":"] * iter_ndim
+            for i, dim in enumerate(tiled_dims):
+                full_indices[dim] = tile_vars[i]
 
             for p in input_params:
                 tensor_ndim = self._param_ndim(p)
                 if tensor_ndim == 0:
                     load_expr = f"{p}[()]"
-                elif p in self._whole_inputs:
-                    # A shared mask or weight has its own axes. Any
-                    # gradient accumulates across the tile loop.
+                elif local:
+                    tiles = self._parameter_tiles(p, iter_shape)
+                    indices = [tile_vars[t] if t is not None else ":" for t in tiles]
+                    load_expr = f"{p}[{', '.join(indices)}]"
+                elif p in self._whole_inputs or (
+                    not n_tiled and tensor_ndim != iter_ndim
+                ):
+                    # Shared inputs have their own axes. A single program
+                    # can also load a different-rank view without an axis map.
                     load_expr = f"{p}[{', '.join([':'] * tensor_ndim)}]"
                 elif tensor_ndim < iter_ndim:
                     param_iter_dims = self._map_param_to_iter_dims(
@@ -5043,96 +6261,74 @@ class FXToHelionConverter:
             for line in computation_lines:
                 loop_body.append(parse_stmt(line))
 
-            # Outputs spanning iter or tiled shape store directly; smaller
-            # outputs need partial-buffer accumulation across tiles.
-            split_reduction_outputs: list[tuple[str, str, str]] = []
-            normal_outputs: list[tuple[str, str]] = []
+            # Keep the forward block width on tile-local reduction axes.
+            # A shared operand needs one partial per program only along
+            # the axes it broadcasts over. For x[m,n] * w[n], the partial
+            # is indexed by m.id and n, never by m.id and a full slice.
+            blocks: list[int | str | None] = (
+                [local.get(axis) for axis in self._program_axes]
+                if local
+                else [None] * n_tiled
+            )
+            counts: dict[int, str] = {}
+            partials: dict[str, int] = {}
             for grad_name, var_name in output_assignments:
                 out_tensor = self._grad_target(grad_name)
-                if not self._needs_partial_gradient(out_tensor, iter_shape):
-                    normal_outputs.append((grad_name, var_name))
-                else:
-                    if grad_name in self._sum_tails:
-                        var_name = self._sum_tails[grad_name][0]
-                    split_reduction_outputs.append(
-                        (grad_name, var_name, f"{grad_name}_parts")
+                tiles = self._parameter_tiles(out_tensor, iter_shape)
+                indices = [tile_vars[t] if t is not None else ":" for t in tiles]
+                shared = [i for i in range(n_tiled) if i not in tiles]
+                if not shared:
+                    store_idx = ", ".join(indices) or "()"
+                    loop_body.append(
+                        parse_stmt(f"{grad_name}[{store_idx}] = {var_name}")
                     )
+                    continue
 
-            use_block_size = len(split_reduction_outputs) > 0
-            if use_block_size and n_tiled != 1:
-                # Partial buffer is indexed by `tile_vars[0].id`; multiple
-                # tiled dims would race on the same slot.
-                raise exc.AutodiffNotSupported(
-                    f"split-reduction with {n_tiled} tiled dims would race "
-                    "on the partial buffer; only a single tiled dim is "
-                    "supported"
-                )
-            block_var = "_block_0"
-            if use_block_size:
-                body.extend(
-                    [
-                        parse_stmt(
-                            f"{block_var} = hl.register_block_size({dim_vars[0]})"
-                        ),
-                        parse_stmt(
-                            f"_num_blocks = ({dim_vars[0]} + {block_var} - 1)"
-                            f" // {block_var}"
-                        ),
-                    ]
-                )
-                for grad_name, _var_name, partial_name in split_reduction_outputs:
-                    out_tensor = self._grad_target(grad_name)
-                    out_ndim = len(self.tensor_shapes[out_tensor])
-                    trailing_dims = ", ".join(
-                        f"{out_tensor}.shape[{d}]" for d in range(out_ndim)
+                if n_tiled != 1 and not local:
+                    raise exc.AutodiffNotSupported(
+                        f"split-reduction with {n_tiled} tiled dims would race "
+                        "on the partial buffer; only a single tiled dim is "
+                        "supported"
                     )
-                    # Accumulate partials in (at least) float32 (cast back at the
-                    # end) so a low-precision weight (fp16/bf16) doesn't lose
-                    # precision or overflow across tiles, while fp64 stays fp64.
-                    # `zeros` (not `empty`) so any slot the loop doesn't write
-                    # contributes 0 rather than uninitialized garbage (which in
-                    # fp16 is frequently a NaN bit pattern).
-                    dtype = f"{out_tensor}.dtype"
-                    if grad_name in self._sum_tails:
-                        dtype = str(self._sum_tails[grad_name][1])
+                for i in shared:
+                    if i in counts:
+                        continue
+                    if blocks[i] is None:
+                        blocks[i] = f"_block_{i}"
+                        body.append(
+                            parse_stmt(
+                                f"{blocks[i]} = hl.register_block_size({dim_vars[i]})"
+                            )
+                        )
+                    counts[i] = f"_num_blocks_{i}"
                     body.append(
                         parse_stmt(
-                            f"{partial_name} = torch.zeros("
-                            f"[_num_blocks, {trailing_dims}],"
-                            f" dtype=torch.promote_types("
-                            f"{dtype}, torch.float32),"
-                            f" device={out_tensor}.device)"
+                            f"{counts[i]} = ({dim_vars[i]} + {blocks[i]} - 1) // {blocks[i]}"
                         )
                     )
 
-            for grad_name, var_name in normal_outputs:
-                out_tensor = self._grad_target(grad_name)
-                out_ndim = len(self.tensor_shapes.get(out_tensor, ()))
-                if n_tiled == 0:
-                    # A single program owns every element, including
-                    # lower-rank gradients. There are no partial buffers.
-                    store_idx = ", ".join([":"] * out_ndim) or "()"
-                elif out_ndim == iter_ndim:
-                    store_idx = ", ".join(full_indices)
-                elif out_ndim == n_tiled:
-                    store_idx = ", ".join(tile_vars)
-                else:
-                    raise exc.AutodiffNotSupported(
-                        f"grad output {grad_name} has ndim {out_ndim}; expected "
-                        f"either {iter_ndim} (full iter) or {n_tiled} (tiled "
-                        "dims) for the normal-store path"
-                    )
-                loop_body.append(parse_stmt(f"{grad_name}[{store_idx}] = {var_name}"))
-            for grad_name, var_name, partial_name in split_reduction_outputs:
-                # partial_buffer shape is `[_num_blocks, *out_shape]`; emit
-                # one ':' per output dim so any rank works.
-                out_tensor = self._grad_target(grad_name)
-                out_ndim = len(self.tensor_shapes.get(out_tensor, ()))
-                trailing = ", ".join([":"] * out_ndim)
-                loop_body.append(
+                partials[grad_name] = len(shared)
+                partial_name = f"{grad_name}_parts"
+                sizes = [counts[i] for i in shared]
+                sizes.extend(f"{out_tensor}.shape[{d}]" for d in range(len(tiles)))
+                # Accumulate in at least float32, keeping fp64 and avoiding
+                # narrow casts until after combining. Initialize any unused
+                # slots to zero so they cannot contribute garbage.
+                dtype = f"{out_tensor}.dtype"
+                if grad_name in self._sum_tails:
+                    var_name, sum_dtype, _ = self._sum_tails[grad_name]
+                    dtype = str(sum_dtype)
+                body.append(
                     parse_stmt(
-                        f"{partial_name}[{tile_vars[0]}.id, {trailing}] = {var_name}"
+                        f"{partial_name} = torch.zeros([{', '.join(sizes)}],"
+                        f" dtype=torch.promote_types({dtype}, torch.float32),"
+                        f" device={out_tensor}.device)"
                     )
+                )
+                positions = [f"{tile_vars[i]}.id" for i in shared]
+                store_idx = ", ".join([*positions, *indices])
+                loop_body.append(
+                    parse_stmt(f"{partial_name}[{store_idx}] = {var_name}")
                 )
 
             if n_tiled == 0:
@@ -5141,18 +6337,17 @@ class FXToHelionConverter:
                 tile_iter = parse_expr("hl.tile(1, block_size=1)")
             elif n_tiled == 1:
                 tile_target = ast.Name(id=tile_vars[0], ctx=ast.Store())
-                if use_block_size:
-                    tile_iter = parse_expr(
-                        f"hl.tile({dim_vars[0]}, block_size={block_var})"
-                    )
-                else:
-                    tile_iter = parse_expr(f"hl.tile({dim_vars[0]})")
+                block_arg = f", block_size={blocks[0]}" if blocks[0] is not None else ""
+                tile_iter = parse_expr(f"hl.tile({dim_vars[0]}{block_arg})")
             else:
                 tile_target = ast.Tuple(
                     elts=[ast.Name(id=tv, ctx=ast.Store()) for tv in tile_vars],
                     ctx=ast.Store(),
                 )
-                tile_iter = parse_expr(f"hl.tile([{', '.join(dim_vars)}])")
+                block_arg = (
+                    f", block_size=[{', '.join(map(str, blocks))}]" if local else ""
+                )
+                tile_iter = parse_expr(f"hl.tile([{', '.join(dim_vars)}]{block_arg})")
 
             if not self.host_only:
                 body.append(
@@ -5164,9 +6359,10 @@ class FXToHelionConverter:
                     )
                 )
 
-            for grad_name, _var_name, partial_name in split_reduction_outputs:
+            for grad_name, num_shared in partials.items():
                 out_tensor = self._grad_target(grad_name)
-                total = f"{partial_name}.sum(0)"
+                axes = "0" if num_shared == 1 else str(list(range(num_shared)))
+                total = f"{grad_name}_parts.sum({axes})"
                 if grad_name in self._sum_tails:
                     _, dtype, tail = self._sum_tails[grad_name]
                     total += f".to({dtype})"
@@ -5347,10 +6543,91 @@ def _resolve_symnode_expr(
         return None
 
 
+def _singleton_slices(
+    graph: torch.fx.Graph, bound: BoundKernel, inputs: tuple[object, ...]
+) -> frozenset[sympy.Symbol] | None:
+    """Singleton full-slice sizes to key on, or None for exact shape specialization.
+
+    A full slice can be a broadcast operand, so it cannot be widened like
+    a tile. AOT drops a one-to-one expansion and the converter can emit a
+    literal singleton load. Both choices must agree on every cache hit.
+    """
+    from .._compiler.compile_environment import _symint_expr
+
+    grid = False
+    slices: set[sympy.Symbol] = set()
+    for node in graph.nodes:
+        name = getattr(node.target, "__name__", "")
+        if name in ("_associative_scan", "_for_loop", "_for_loop_step"):
+            return None
+        op = getattr(node.target, "_opname", None)
+        if op == "mean" or (grid and _is_reduction(node.target)):
+            # AOT bakes the mean divisor into the backward even when the
+            # store broadcasts the result back to the full input shape.
+            return None
+        if name in ("load", "store"):
+            tensor, sub = node.args[:2]
+            assert isinstance(tensor, Node)
+            assert isinstance(sub, (tuple, list))
+            shape = tensor.meta["val"].shape
+            # _shape_sources can refresh individual input sizes for both
+            # tiles and grids. A host reshape such as view(-1) can instead
+            # give this access a product of several dynamic sizes.
+            # Start with all host axes to include implicit trailing slices
+            # and ellipses. Only a proven full tile gets a widened trace.
+            untiled: dict[int, sympy.Symbol] = {}
+            for dim, size in enumerate(shape):
+                if isinstance(size, torch.SymInt):
+                    expr = _symint_expr(size)
+                    if not isinstance(expr, sympy.Symbol):
+                        return None
+                    untiled[dim] = expr
+            seen: set[int] = set()
+            for dim, entry in dim_subscripts(len(shape), sub):
+                if isinstance(entry, (int, torch.SymInt)) or (
+                    isinstance(entry, slice) and entry != slice(None)
+                ):
+                    return None
+                if not isinstance(entry, Node):
+                    continue
+                if (
+                    "slice_range" in entry.meta
+                    or entry.target is torch.ops.prims.iota.default
+                ):
+                    return None
+                origin = _index_origin(entry, bound)
+                if isinstance(origin, (BlockSizeOrigin, GridOrigin)):
+                    if origin.block_id in seen or not _covers_axis(
+                        bound, origin.block_id, shape[dim]
+                    ):
+                        return None
+                    seen.add(origin.block_id)
+                    grid |= isinstance(origin, GridOrigin)
+                    block = bound.env.block_sizes[origin.block_id]
+                    if block.is_tile and isinstance(block.size, torch.SymInt):
+                        untiled.pop(dim, None)
+                elif isinstance(entry.meta.get("val"), torch.SymInt):
+                    return None
+            slices.update(untiled.values())
+    if not slices:
+        return frozenset()
+    # The binding may predate this backward. Look up each original
+    # symbol's current size without guarding the binding on its hint.
+    return frozenset(slices).intersection(
+        _symint_expr(size)
+        for fake, arg in zip(bound.fake_args, inputs, strict=False)
+        if isinstance(fake, torch.Tensor) and isinstance(arg, torch.Tensor)
+        for dim, size in enumerate(fake.shape)
+        if isinstance(size, torch.SymInt) and arg.size(dim) == 1
+    )
+
+
 def _resolve_scalar_values(
     kernel: Kernel[object],
     inputs: tuple[object, ...],
     host_function: HostFunction,
+    *,
+    include_sizes: bool = False,
 ) -> dict[str, object]:
     """Map `_get_symnode` names (auto-generated, e.g. ``zuf0``) to concrete
     scalar arguments. Uses the current call's host_function so the symnode
@@ -5358,18 +6635,22 @@ def _resolve_scalar_values(
     """
     all_args = kernel.normalize_args(*inputs)
 
-    sig = inspect.signature(kernel.fn)
-    param_names = list(sig.parameters.keys())
-    param_to_value: dict[str, object] = {}
-    for i, name in enumerate(param_names):
-        if i < len(all_args) and not isinstance(all_args[i], torch.Tensor):
-            param_to_value[name] = all_args[i]
-
+    param_to_value = dict(
+        zip(inspect.signature(kernel.fn).parameters, all_args, strict=False)
+    )
     scalar_values: dict[str, object] = {}
     for param_name, fake_val in host_function.params.arguments.items():
-        if param_name in param_to_value and not isinstance(fake_val, torch.Tensor):
-            sym_name = str(fake_val)
-            scalar_values[sym_name] = param_to_value[param_name]
+        if param_name not in param_to_value:
+            continue
+        actual = param_to_value[param_name]
+        if not isinstance(fake_val, torch.Tensor):
+            scalar_values[str(fake_val)] = actual
+        elif include_sizes and isinstance(actual, torch.Tensor):
+            # A coordinate can mix a scalar argument with a host size,
+            # e.g. w[w.size(0) - 1 - row, n].
+            for size, extent in zip(fake_val.shape, actual.shape, strict=True):
+                if isinstance(size, torch.SymInt):
+                    scalar_values[str(size)] = extent
 
     return scalar_values
 
@@ -5407,7 +6688,7 @@ def _collect_reduce_dims(
     iter_ndim: int | None = None,
     skip_keepdim: bool = False,
 ) -> set[int]:
-    """Gather ``dim`` args from sum/amax/amin/mean nodes in ``graph``.
+    """Gather explicit ``dim`` args from reduction nodes in ``graph``.
 
     Reads positional or keyword ``dim`` arguments. When ``iter_ndim`` is
     given, normalizes negative dims to non-negative via ``% iter_ndim``.
@@ -5421,8 +6702,7 @@ def _collect_reduce_dims(
     for node in graph.nodes:
         if node.op != "call_function":
             continue
-        op_name = getattr(node.target, "_opname", None)
-        if op_name not in FXToHelionConverter._REDUCTION_OPS:
+        if not _is_reduction(node.target):
             continue
         dims, keepdim = _reduction_dims_and_keepdim(node)
         if not (skip_keepdim and keepdim):
@@ -5432,7 +6712,9 @@ def _collect_reduce_dims(
     return reduce_dims
 
 
-def _extract_forward_full_slice_dims(forward_graph: torch.fx.Graph) -> tuple[int, ...]:
+def _extract_forward_full_slice_dims(
+    forward_graph: torch.fx.Graph, subscripts: _Subscripts
+) -> tuple[int, ...]:
     """Detect dims that use full-slice (':') in the forward's load/store subscripts.
 
     Only considers tensors whose subscript ndim matches the max ndim seen
@@ -5443,45 +6725,33 @@ def _extract_forward_full_slice_dims(forward_graph: torch.fx.Graph) -> tuple[int
     Using a union (any subscript) over-estimates full-slice dims and can make
     _tiled_dims empty, which would break backward kernel generation.
     """
-    # First pass: find max subscript ndim
     max_ndim = 0
+    full_slice_dims: set[int] = set()
     for node in forward_graph.nodes:
         if node.op != "call_function":
             continue
-        tn = getattr(node.target, "__name__", "")
-        if tn not in ("load", "store"):
+        if getattr(node.target, "__name__", "") not in ("load", "store"):
             continue
         sub = node.args[1]
-        if isinstance(sub, (list, tuple)):
-            max_ndim = max(max_ndim, len(sub))
-    if max_ndim == 0:
-        return ()
-    # Second pass: compute INTERSECTION of full-slice dims from max-ndim subscripts.
-    # Start with "all dims are full-slice" and narrow down.
-    full_slice_dims: set[int] | None = None
-    for node in forward_graph.nodes:
-        if node.op != "call_function":
+        if not isinstance(sub, (list, tuple)):
             continue
-        tn = getattr(node.target, "__name__", "")
-        if tn not in ("load", "store"):
+        entries = subscripts.value_entries(node)
+        if len(entries) < max_ndim:
             continue
-        sub = node.args[1]
-        if not isinstance(sub, (list, tuple)) or len(sub) != max_ndim:
-            continue
-        this_full = {
-            d
-            for d, idx in enumerate(sub)
-            if isinstance(idx, slice) and idx == slice(None, None, None)
-        }
-        if full_slice_dims is None:
-            full_slice_dims = this_full
+        # A bounded slice is also loaded whole from its indexed view. Two
+        # stores can use the same tile and have different slice lengths.
+        whole = {d for d, idx in enumerate(entries) if isinstance(idx, (range, slice))}
+        if len(entries) > max_ndim:
+            max_ndim = len(entries)
+            full_slice_dims = whole
         else:
-            full_slice_dims &= this_full
-    return tuple(sorted(full_slice_dims)) if full_slice_dims else ()
+            full_slice_dims &= whole
+    return tuple(sorted(full_slice_dims))
 
 
 def _collect_store_reduce_dims(
     forward_graph: torch.fx.Graph,
+    live_stores: set[Node] | None = None,
 ) -> dict[str, frozenset[int]]:
     """Return a mapping from store-target-name → frozenset of (raw) reduction dims.
 
@@ -5491,7 +6761,6 @@ def _collect_store_reduce_dims(
 
     The returned dims are raw (unnormalized) as in the graph's ``dim`` args.
     """
-    _REDUCTION_OPS = FXToHelionConverter._REDUCTION_OPS
 
     def _get_node_name(node: torch.fx.Node) -> str:
         """Best-effort name for the tensor being stored."""
@@ -5508,12 +6777,7 @@ def _collect_store_reduce_dims(
             return frozenset()
         visited.add(id(node))
         dims: set[int] = set()
-        op_name = (
-            getattr(node.target, "_opname", None)
-            if node.op == "call_function"
-            else None
-        )
-        if op_name in _REDUCTION_OPS:
+        if node.op == "call_function" and _is_reduction(node.target):
             reduction_dims, keepdim = _reduction_dims_and_keepdim(node)
             if not keepdim:
                 dims.update(reduction_dims)
@@ -5526,18 +6790,27 @@ def _collect_store_reduce_dims(
     for node in forward_graph.nodes:
         if node.op != "call_function":
             continue
-        if getattr(node.target, "__name__", "") != "store":
+        if getattr(node.target, "__name__", "") != "store" or (
+            live_stores is not None and node not in live_stores
+        ):
             continue
         stored_value = node.args[2]
         if isinstance(stored_value, torch.fx.Node):
             dims = _upstream_output_reduce_dims(stored_value, set())
         else:
             dims = frozenset()
-        store_dims[_get_node_name(node)] = dims
+        name = _get_node_name(node)
+        # A later elementwise store to a different row must not erase
+        # the earlier row's explicit reduction dimensions.
+        if name in store_dims:
+            name = f"{name}.{node.name}"
+        store_dims[name] = dims
     return store_dims
 
 
-def _extract_forward_reduce_dims(forward_graph: torch.fx.Graph) -> tuple[int, ...]:
+def _extract_forward_reduce_dims(
+    forward_graph: torch.fx.Graph, live_stores: set[Node]
+) -> tuple[int, ...]:
     """Forward graph reduce dims, in iter-tile coordinates.
 
     The forward load tile has the same ndim as the iteration shape, so the
@@ -5554,7 +6827,7 @@ def _extract_forward_reduce_dims(forward_graph: torch.fx.Graph) -> tuple[int, ..
     raises ``AutodiffNotSupported`` because the backward would need per-output
     reduction dim tracking, which is not yet implemented.
     """
-    store_dims = _collect_store_reduce_dims(forward_graph)
+    store_dims = _collect_store_reduce_dims(forward_graph, live_stores)
 
     if not store_dims:
         # No stores → fall back to the full-graph scan (handles edge cases).
@@ -5583,7 +6856,9 @@ def _extract_forward_reduce_dims(forward_graph: torch.fx.Graph) -> tuple[int, ..
     return tuple(sorted(common_dims))
 
 
-def _validate_no_subscript_permutation(graphs: list) -> None:
+def _validate_no_subscript_permutation(
+    graphs: list[torch.fx.Graph], subscripts: _Subscripts
+) -> None:
     """Reject kernels whose load/store subscripts index the *same set* of tile
     dimensions in *different* orders (e.g. a transposed load ``y[tn, tm]``).
 
@@ -5594,10 +6869,7 @@ def _validate_no_subscript_permutation(graphs: list) -> None:
     wrong answer. Matmul-style loads whose operands use *different* tile-dim
     sets (e.g. ``a[m, k]`` vs ``b[k, n]``) are not flagged.
     """
-    for gi in graphs:
-        graph = getattr(gi, "graph", None)
-        if graph is None:
-            continue
+    for graph in graphs:
         # frozenset(block_size names) -> {arrangement: example node}
         by_set: dict[frozenset, dict[tuple, Node]] = {}
         for n in graph.nodes:
@@ -5609,19 +6881,25 @@ def _validate_no_subscript_permutation(graphs: list) -> None:
             if not isinstance(sub, (list, tuple)):
                 continue
             pos_to_name: dict[int, str] = {}
-            for d, idx in enumerate(sub):
-                if (
-                    isinstance(idx, Node)
-                    and getattr(idx.target, "__name__", "") == "_get_symnode"
-                    and isinstance(idx.args[0], str)
-                    and idx.args[0].startswith("block_size_")
-                ):
-                    pos_to_name[d] = idx.args[0]
+            grid_only = True
+            for d, idx in enumerate(
+                entry for entry in subscripts.value_entries(n) if entry is not None
+            ):
+                if isinstance(idx, _LoopAxis):
+                    pos_to_name[d] = idx.name
+                    grid_only &= idx.scalar
             # Need >=2 distinct tiled dims for a permutation to exist.
             if len(set(pos_to_name.values())) < 2:
                 continue
             key = frozenset(pos_to_name.values())
-            arrangement = tuple(sorted((nm, d) for d, nm in pos_to_name.items()))
+            # A reduction can drop an intervening local axis, as in
+            # x[i, :, j].sum(0) -> out[i, j]. _lift_grid_axes also
+            # verifies the exact positions at each use.
+            arrangement = (
+                tuple(pos_to_name.values())
+                if grid_only
+                else tuple(sorted((nm, d) for d, nm in pos_to_name.items()))
+            )
             seen = by_set.setdefault(key, {})
             seen[arrangement] = n
             if len(seen) > 1:
@@ -5659,7 +6937,9 @@ def _forward_has_root_matmul(forward_graph: torch.fx.Graph) -> bool:
     return False
 
 
-def _extract_forward_untiled_inputs(forward_graph: torch.fx.Graph) -> frozenset[str]:
+def _extract_forward_untiled_inputs(
+    forward_graph: torch.fx.Graph, subscripts: _Subscripts
+) -> frozenset[str]:
     """Input tensors that the forward loads *fully* — i.e. with no tiled
     (``block_size``) index in any of their load subscripts.
 
@@ -5669,14 +6949,6 @@ def _extract_forward_untiled_inputs(forward_graph: torch.fx.Graph) -> frozenset[
     per-tile. A tensor that is ever indexed by a ``block_size`` symnode (e.g.
     ``x[tile_m, :]``) is tiled and its gradient is per-tile.
     """
-
-    def _is_tiled_index(idx: object) -> bool:
-        return (
-            isinstance(idx, Node)
-            and getattr(idx.target, "__name__", "") == "_get_symnode"
-            and isinstance(idx.args[0], str)
-            and idx.args[0].startswith("block_size_")
-        )
 
     has_tiled: dict[str, bool] = {}
     for n in forward_graph.nodes:
@@ -5693,29 +6965,26 @@ def _extract_forward_untiled_inputs(forward_graph: torch.fx.Graph) -> frozenset[
         ):
             continue
         name = host.args[0]
-        sub = n.args[1]
-        sub_list = sub if isinstance(sub, (list, tuple)) else [sub]
-        tiled = any(_is_tiled_index(idx) for idx in sub_list)
+        tiled = any(isinstance(idx, _LoopAxis) for idx in subscripts.value_entries(n))
         has_tiled[name] = has_tiled.get(name, False) or tiled
     return frozenset(name for name, tiled in has_tiled.items() if not tiled)
 
 
 def _validate_supported_reductions(forward_graph: torch.fx.Graph) -> None:
-    """Reject reductions outside `_REDUCTION_OPS`.
+    """Reject reductions outside the supported overloads.
 
     Their backward decompositions emit ops we don't codegen for (e.g.
     ``aten.slice.Tensor`` from ``prod``) and would otherwise fail late with
     cryptic errors.
 
-    Uses an allowlist: any op whose ``_opname`` is set (i.e., it is an ATen
-    op) and is NOT in ``_REDUCTION_OPS`` and has a ``dim`` argument (making it
-    a rank-reducing call) is rejected.  Common unsupported ops get a specific
-    error message; others get a generic one.
+    Reject ATen ops with an explicit ``dim`` argument outside the allowlist.
+    Common unsupported ops get a specific error message.
 
     ``var`` and ``std`` are lowered to ``_inductor_lowering_extra`` nodes
     before this validator runs, so their ``_opname`` is never seen.  We detect
     them by checking the ``meta["orig_node"].target`` on those nodes.
     """
+    supported = "sum, mean, amax, amin and tile-local max() and min()"
     _unsupported_with_message = {
         "prod",
         "var",
@@ -5748,21 +7017,19 @@ def _validate_supported_reductions(forward_graph: torch.fx.Graph) -> None:
             if orig_node is not None and orig_node.target in _var_std_aten_ops:
                 orig_op_name = getattr(orig_node.target, "_opname", "var/std")
                 raise exc.AutodiffNotSupported(
-                    f"reduction op {orig_op_name!r} (only "
-                    f"{sorted(FXToHelionConverter._REDUCTION_OPS)} are supported)"
+                    f"reduction op {orig_op_name!r} (only {supported} are supported)"
                 )
             continue
 
         op_name = getattr(node.target, "_opname", None)
         if op_name is None:
             continue
-        if op_name in FXToHelionConverter._REDUCTION_OPS:
+        if _is_reduction(node.target):
             continue
         # Give an informative error for known-unsupported ops.
         if op_name in _unsupported_with_message:
             raise exc.AutodiffNotSupported(
-                f"reduction op {op_name!r} (only "
-                f"{sorted(FXToHelionConverter._REDUCTION_OPS)} are supported)"
+                f"reduction op {op_name!r} (only {supported} are supported)"
             )
         # Catch-all: any op with an explicit keyword 'dim' argument that is not
         # in the supported set is an unsupported reduction.  Using the keyword
@@ -5771,7 +7038,7 @@ def _validate_supported_reductions(forward_graph: torch.fx.Graph) -> None:
         if "dim" in node.kwargs:
             raise exc.AutodiffNotSupported(
                 f"reduction op {op_name!r} is not supported (only "
-                f"{sorted(FXToHelionConverter._REDUCTION_OPS)} are supported)"
+                f"{supported} are supported)"
             )
 
 
@@ -5952,31 +7219,45 @@ def _assert_all_mapped(
     visit(kwargs)
 
 
-def _canonicalize_grad_outs(
+def _store_tangents(
     grad_outs: tuple[torch.Tensor, ...],
-    target_ndims: tuple[int, ...],
-    target_shapes: tuple[tuple[int, ...], ...] | None = None,
+    target_shapes: tuple[tuple[int, ...], ...],
+    output_views: tuple[_OutputView, ...],
+    tensor_inputs: tuple[torch.Tensor, ...],
 ) -> tuple[torch.Tensor, ...]:
-    """Reshape each grad_out to match the expected host-output shape.
+    """Undo host reshapes and supply one tangent per live store.
 
-    Needed when the forward reshapes outputs outside the tile loop (e.g.
-    ``return out_2d.view(b, m, n)``); the generated bwd_fn was bound
-    against the pre-reshape host-output shapes and must see the same
-    ranks on every call.
-
-    When ``target_shapes`` is provided, reshapes grad_out to the target
-    shape when numels match and the shape differs (covers flatten/unflatten
-    patterns). Falls back to squeezing size-1 dims for backward compat.
+    Canonicalize and pad omitted trailing gradients in return order, before
+    applying any integer indices or inserting unit axes. Use the same
+    mapping to bind the backward kernel and on subsequent calls.
     """
-    return tuple(
-        _squeeze_to_target(
-            g,
-            n,
-            i,
-            target_shape=target_shapes[i] if target_shapes is not None else None,
+    # Two shapes can have equal numel. Reshaping into the first call's
+    # shape would then put the tangent on the wrong axes. Omitted and
+    # broadcast tangents also require the current extents.
+    if any(view.shape_sources for view in output_views):
+        shapes = [list(shape) for shape in target_shapes]
+        for view in output_views:
+            for d, i, dim in view.shape_sources:
+                shapes[view.index][d] = tensor_inputs[i].size(dim)
+        target_shapes = tuple(tuple(shape) for shape in shapes)
+    if not grad_outs or len(grad_outs) > len(target_shapes):
+        raise exc.AutodiffNotSupported(
+            "grad_out / compute_graph output count mismatch "
+            f"({len(grad_outs)} grad_outs vs {len(target_shapes)} outputs)"
         )
-        for i, (g, n) in enumerate(zip(grad_outs, target_ndims, strict=True))
-    )
+    try:
+        host_grads = tuple(
+            _squeeze_to_target(grad_outs[i], len(shape), i, target_shape=shape)
+            if i < len(grad_outs)
+            else grad_outs[0].new_zeros(shape)
+            for i, shape in enumerate(target_shapes)
+        )
+    except (ValueError, RuntimeError) as e:
+        raise exc.AutodiffNotSupported(
+            f"grad_out / compute_graph output shape mismatch "
+            f"({[g.shape for g in grad_outs]} vs {target_shapes}): {e}"
+        ) from e
+    return tuple(output.tangent(host_grads) for output in output_views)
 
 
 def _squeeze_to_target(
@@ -6568,13 +7849,16 @@ def backward(
     own ConfigSpec, allowing separate autotuning from the forward kernel.
     On TileIR, a scan of a matrix product can require PyTorch operations
     outside the device loop. If they compute all gradients, there is no
-    kernel to autotune and the returned Triton source is empty.
+    kernel to autotune and the returned Triton source is empty. If literal
+    stores overwrite all differentiable outputs, the gradients are zero
+    and both returned source strings are empty.
 
-    Supports elementwise ops, the reductions ``sum``, ``mean``, ``amax`` and
-    ``amin``, and forward cumulative sums (a plain addition of both
-    operands) over a whole axis. Reverse scans, scans that restart across
-    tiles, and other reductions such as ``prod``, ``var``, ``std``, ``argmax``,
-    ``argmin`` and ``cumprod`` raise :class:`~helion.exc.AutodiffNotSupported`.
+    Supports elementwise ops, the reductions ``sum``, ``mean``, ``amax``,
+    ``amin``, tile-local ``max()`` and ``min()``, and forward cumulative sums
+    (a plain addition of both operands) over a whole axis. Reverse scans,
+    scans that restart across tiles, and other reductions such as ``prod``,
+    ``var``, ``std``, ``argmax``, ``argmin`` and ``cumprod`` raise
+    :class:`~helion.exc.AutodiffNotSupported`.
 
     Args:
         kernel: A @helion.kernel decorated function (must be called once first)
@@ -6627,7 +7911,8 @@ def backward(
     # running ``_validate_supported_reductions`` here via a fresh bind() we
     # surface a clear ``AutodiffNotSupported`` error from backward() regardless
     # of whether the forward compiled successfully.
-    dynamic_scan = False
+    # Share a dynamic backward across sizes only after inspecting its graph.
+    singleton_slices: frozenset[sympy.Symbol] | None = None
     try:
         _pre_bound = kernel.bind(inputs)
         if _pre_bound.host_function is not None:
@@ -6636,10 +7921,10 @@ def backward(
             for _gi_pre in _pre_bound.host_function.device_ir.graphs:
                 if isinstance(_gi_pre, _RGI_pre):
                     _validate_supported_reductions(_gi_pre.graph)
-                    dynamic_scan = not _pre_bound.settings.static_shapes and any(
-                        getattr(node.target, "__name__", "") == "_associative_scan"
-                        for node in _gi_pre.graph.nodes
-                    )
+                    if not _pre_bound.settings.static_shapes:
+                        singleton_slices = _singleton_slices(
+                            _gi_pre.graph, _pre_bound, inputs
+                        )
                     break
     except exc.AutodiffNotSupported:
         raise
@@ -6709,55 +7994,59 @@ def backward(
     )
 
     cache_key = (autotune, autotune_effort, scalar_args, _fwd_block_sizes, _device_key)
-    # A forward scan can fit one tile on one call and restart on the next.
-    if dynamic_scan:
+    # A scan bakes in its step count and tail padding. The current shape
+    # also determines which stores overlap, e.g. indices -1 and 3.
+    specialize_shapes = not bound.settings.static_shapes and singleton_slices is None
+    if specialize_shapes:
         cache_key = (*cache_key, tuple(t.shape for t in tensor_inputs))
+    elif singleton_slices:
+        cache_key = (*cache_key, singleton_slices)
     cache: dict[tuple, tuple[Any, ...]] | None = getattr(
         bound, "_backward_compiled_cache", None
     )
     kernel_tensor_input_names: list[str] = []
     cached_init_specs: list = []
-    cached_input_mappings: list = []
+    output_views: tuple[_OutputView, ...] = ()
+    cached_input_mappings: list[InputMapping] = []
     cached_kernel_names: list[str] = []
     cached_host_function: object | None = None
-    target_shapes: tuple[tuple[int, ...], ...] | None = None
+    target_shapes: tuple[tuple[int, ...], ...] = ()
     # Pre-declare backward-kernel locals so the nested _unpack_cached function
     # can reference them via `nonlocal` (Python requires the binding to exist
     # in the enclosing scope at function-definition time).
     bwd_fn: object = None
     bwd_source: str = ""
     bwd_bound: object = None
-    target_ndims: tuple[int, ...] = ()
     is_scan_hop: bool = False
 
     def _unpack_cached(cached: tuple) -> None:
         """Unpack a cache entry into the surrounding locals (via nonlocal).
 
         The cache is per-process / per-bound-kernel and is only ever written as
-        the 10-tuple below (single write site), so unpack it directly.
+        the tuple below (single write site), so unpack it directly.
         """
         nonlocal \
             bwd_fn, \
             bwd_source, \
             bwd_bound, \
-            target_ndims, \
             is_scan_hop, \
             cached_init_specs, \
             cached_input_mappings, \
             cached_kernel_names, \
             cached_host_function, \
+            output_views, \
             target_shapes
         (
             bwd_fn,
             bwd_source,
             bwd_bound,
-            target_ndims,
             is_scan_hop,
             cached_init_specs,
             cached_input_mappings,
             cached_kernel_names,
             cached_host_function,
             target_shapes,
+            output_views,
         ) = cached
 
     # Fast-path cache read (unlocked) avoids lock contention on the hot path.
@@ -6785,9 +8074,8 @@ def backward(
         # the forward, and can add constructs the analysis cannot follow.
         analysis_bound = bound
         assert bound.host_function is not None
-        if dynamic_scan or bound.host_function.backend_rewrote_ast:
-            # Use this call's size hints for the scan boundary check, even
-            # when the dynamic binding was first traced at another size.
+        if specialize_shapes or bound.host_function.backend_rewrote_ast:
+            # The dynamic binding may have been traced at another size.
             analysis_bound = kernel._bind_isolated(inputs, rewrite_ast=False)
             # The backward has the forward's block sizes in it.  Where the rewrites
             # changed the blocks, it takes those of the default config.
@@ -6812,9 +8100,9 @@ def backward(
 
         fwd_graph = root_graph_info.graph
         _validate_supported_reductions(fwd_graph)
-        _validate_no_subscript_permutation(list(graphs))
-
-        scalar_values = _resolve_scalar_values(kernel, inputs, host_function)
+        scalar_values = _resolve_scalar_values(
+            kernel, inputs, host_function, include_sizes=specialize_shapes
+        )
         return_order = _extract_return_order(host_function)
         if return_order is None and len(grad_outs) > 1:
             # Without return-order info we can't pair multi-output grads
@@ -6824,9 +8112,6 @@ def backward(
                 "match host-tensor names; rewrite the return as a tuple "
                 "of names or simple `name.method(...)` chains"
             )
-        forward_reduce_dims = _extract_forward_reduce_dims(fwd_graph)
-        forward_full_slice_dims = _extract_forward_full_slice_dims(fwd_graph)
-        forward_untiled_inputs = _extract_forward_untiled_inputs(fwd_graph)
         has_root_matmul = _forward_has_root_matmul(fwd_graph)
 
         kernel_tensor_input_names = [
@@ -6850,6 +8135,7 @@ def backward(
                 )
         # AOT sees whole tensors. A scan that restarts in each forward
         # tile cannot be represented by one aten.cumsum over that axis.
+        scan_tiles: dict[str, int] = {}
         for scan in fwd_graph.nodes:
             if getattr(scan.target, "__name__", "") != "_associative_scan":
                 continue
@@ -6867,7 +8153,7 @@ def backward(
                         resolved = _resolve_symnode_expr(str(extent), scalar_values)
                         extent = (
                             extent.node.hint
-                            if resolved is None and dynamic_scan
+                            if resolved is None and specialize_shapes
                             else resolved
                         )
                     if block.is_tile and not (
@@ -6877,6 +8163,8 @@ def backward(
                         raise exc.AutodiffNotSupported(
                             "cumsum across multiple forward tiles"
                         )
+                    if block.is_tile:
+                        scan_tiles[f"block_size_{bid}"] = config_block_sizes[bid]
         analyzer = GraphAnalyzer(
             fwd_graph,
             scalar_values=scalar_values,
@@ -6884,41 +8172,50 @@ def backward(
             all_graphs=list(graphs),
             config_block_sizes=config_block_sizes,
             kernel_input_names=kernel_tensor_input_names,
+            analysis_bound=analysis_bound,
             device=tensor_inputs[0].device,
         )
-        compute_graph, input_mappings, compute_output_shapes, host_output_shapes = (
-            analyzer.extract_computation_graph()
+        if (
+            not bound.settings.static_shapes
+            and not specialize_shapes
+            and any(1 in t.shape for t in tensor_inputs)
+        ):
+            # _singleton_slices proved that each tile covers the
+            # corresponding host axis, even if this call has size one.
+            analyzer.reduction_tiles.prepare_dynamic_axes(
+                analysis_bound, fwd_graph, (*tensor_inputs, *grad_outs)
+            )
+        forward_untiled_inputs = _extract_forward_untiled_inputs(
+            fwd_graph, analyzer.subscripts
         )
-
-        target_ndims = tuple(len(s) for s in compute_output_shapes)
-        # Use host output shapes for canonicalization: the user's grad_out
-        # matches the kernel's return shape (host level), not the per-tile
-        # compute graph shape.
+        forward_full_slice_dims = _extract_forward_full_slice_dims(
+            fwd_graph, analyzer.subscripts
+        )
+        compute_graph, input_mappings, _, host_output_shapes = (
+            analyzer.extract_computation_graph(tensor_inputs)
+        )
+        if analyzer.reduction_tiles.widths:
+            # A scan sharing a kernel with a local reduction must still
+            # see its complete axis, even under backward autotuning.
+            analyzer.reduction_tiles.widths.update(scan_tiles)
+            # Each output has its own tile axes, so the stores need not
+            # agree on one common set of rank-reducing dimensions.
+            forward_reduce_dims = ()
+        else:
+            forward_reduce_dims = _extract_forward_reduce_dims(
+                analyzer.forward_graph, analyzer.live_stores
+            )
+        output_views = analyzer.output_views
         target_shapes = tuple(host_output_shapes)
-        # Canonicalize grad_outs exactly once on the common path (after the
-        # if/else block) rather than redundantly inside the cache-miss block.
-        # Validate count mismatch here early to emit a helpful error before
-        # attempting AOT differentiation.
-        # When the user provides fewer grad_outs than the kernel has outputs
-        # (e.g. backward(se_block_fwd, grad_out_for_out, x, w) where
-        # se_block_fwd returns (out, s)), pad missing grad_outs with zeros so
-        # AOT autograd sees a complete gradient signal.
-        if len(grad_outs) < len(target_ndims):
-            _ref_t = grad_outs[0]
-            extra = tuple(
-                torch.zeros(
-                    host_output_shapes[i],
-                    dtype=_ref_t.dtype,
-                    device=_ref_t.device,
-                )
-                for i in range(len(grad_outs), len(target_ndims))
-            )
-            grad_outs = grad_outs + extra
-        if len(grad_outs) != len(target_ndims):
-            raise exc.AutodiffNotSupported(
-                f"grad_out / compute_graph output count mismatch "
-                f"({len(grad_outs)} grad_outs vs {len(target_ndims)} outputs)"
-            )
+        grad_outs = _store_tangents(
+            grad_outs, target_shapes, output_views, tensor_inputs
+        )
+        if not output_views:
+            # All returned stores are literals, possibly overwriting every
+            # differentiable write. There is no backward graph to compile.
+            zeros = tuple(torch.zeros_like(t) for t in tensor_inputs)
+            grads = zeros if len(zeros) > 1 else zeros[0]
+            return (grads, "", "") if return_code else grads
 
         # ScanAutogradOp zeros the carry-grad chain unless inits carry
         # `requires_grad=True`; build leaf init tensors here.
@@ -6939,7 +8236,6 @@ def backward(
                 requires_grad=True,
             )
 
-        input_mapping_by_name = {m.placeholder_name: m for m in input_mappings}
         derivation_map = _extract_derivation_map(host_function)
         derived_tensor_cache: dict[str, torch.Tensor] = {}
         for m in input_mappings:
@@ -6977,28 +8273,44 @@ def backward(
                     else:
                         t = getattr(t, method)(*args)
                 derived_tensor_cache[m.tensor_name] = t
-
-        ordered_inputs: list[torch.Tensor] = []
-        for ph in compute_graph.find_nodes(op="placeholder"):
-            if ph.name in init_tensors_by_name:
-                ordered_inputs.append(init_tensors_by_name[ph.name])
-            elif ph.name in input_mapping_by_name:
-                tname = input_mapping_by_name[ph.name].tensor_name
-                if tname in kernel_tensor_input_names:
-                    ordered_inputs.append(
-                        tensor_inputs[kernel_tensor_input_names.index(tname)]
-                    )
-                elif tname in derived_tensor_cache:
-                    ordered_inputs.append(derived_tensor_cache[tname])
-                else:
-                    raise exc.AutodiffNotSupported(
-                        f"host-derived tensor {tname!r} cannot be resolved "
-                        "to a kernel input"
-                    )
             else:
                 raise exc.AutodiffNotSupported(
-                    f"compute_graph placeholder {ph.name!r} unmapped"
+                    f"host-derived tensor {m.tensor_name!r} cannot be resolved "
+                    "to a kernel input"
                 )
+
+        converter_inputs = tuple(
+            m.view.apply(
+                tensor_inputs[kernel_tensor_input_names.index(m.tensor_name)]
+                if m.tensor_name in kernel_tensor_input_names
+                else derived_tensor_cache[m.tensor_name]
+            )
+            for m in input_mappings
+        )
+        trace_inputs = converter_inputs
+        trace_grad_shapes = tuple(g.shape for g in grad_outs)
+        tiles = analyzer.reduction_tiles
+        if tiles.dynamic_axes:
+            trace_inputs = tuple(
+                t.expand(tiles.trace_shape(t.shape, m.tile_axes))
+                for t, m in zip(converter_inputs, input_mappings, strict=True)
+            )
+            trace_grad_shapes = tuple(
+                starmap(
+                    tiles.trace_shape,
+                    zip(trace_grad_shapes, tiles.output_axes, strict=True),
+                )
+            )
+        by_placeholder = dict(init_tensors_by_name)
+        for mapping, value in zip(input_mappings, trace_inputs, strict=True):
+            by_placeholder[mapping.placeholder_name] = value
+        for name, axis in analyzer.reduction_tiles.mean_counts.items():
+            by_placeholder[name] = torch.full(
+                (), analyzer.reduction_tiles.widths[axis], device=analyzer.device
+            )
+        ordered_inputs = [
+            by_placeholder[ph.name] for ph in compute_graph.find_nodes(op="placeholder")
+        ]
 
         combine_attrs = {
             f"scan_combine_graph_{i}": gm for i, gm in enumerate(analyzer.scan_combines)
@@ -7026,48 +8338,23 @@ def backward(
             ) from e
         bw_module = bw_module_holder[0] if bw_module_holder else None
 
-        # Canonicalize grad_outs before the converter sees their shapes so that
-        # FXToHelionConverter receives compute-graph shapes, not host-level
-        # post-reshape shapes.  When the forward kernel returns a reshaped view
-        # (e.g. `inv_rms.reshape(-1, 1)`), the user supplies a grad_out
-        # matching the HOST return shape, while the compute graph was
-        # differentiated against the PER-TILE shape.  Using the wrong ndim
-        # produces bad subscript expressions like `grad_out_1[tile_0, :]` for
-        # a 1-D param, causing shape errors.
-        #
-        # The common-path canonicalization below is kept for cache hits
-        # (it is a no-op here since target_shapes and target_ndims are
-        # identical after this point).
-        try:
-            grad_outs = _canonicalize_grad_outs(
-                grad_outs, target_ndims, target_shapes=target_shapes
-            )
-        except (ValueError, RuntimeError) as e:
-            raise exc.AutodiffNotSupported(
-                f"grad_out / compute_graph output shape mismatch "
-                f"({[g.shape for g in grad_outs]} vs {target_shapes}): {e}"
-            ) from e
-
-        # Build input_tensors in input_mappings order (may include
-        # host-derived tensors like q_view).
-        converter_inputs = tuple(
-            tensor_inputs[kernel_tensor_input_names.index(m.tensor_name)]
-            if m.tensor_name in kernel_tensor_input_names
-            else derived_tensor_cache[m.tensor_name]
-            for m in input_mappings
-        )
         converter = FXToHelionConverter(
             backward_graph=backward_graph,
             input_mappings=input_mappings,
-            input_tensors=converter_inputs,
-            grad_out_shapes=tuple(g.shape for g in grad_outs),
+            input_tensors=trace_inputs,
+            grad_out_shapes=trace_grad_shapes,
             forward_reduce_dims=forward_reduce_dims,
             forward_full_slice_dims=forward_full_slice_dims,
-            forward_untiled_inputs=forward_untiled_inputs,
+            forward_untiled_inputs=frozenset(
+                m.parameter
+                for m in input_mappings
+                if m.tensor_name in forward_untiled_inputs
+            ),
             has_root_matmul=has_root_matmul,
             bw_module=bw_module,
             init_specs=analyzer.init_specs,
             compute_graph=compute_graph,
+            reduction_tiles=analyzer.reduction_tiles,
         )
         try:
             bwd_source = converter.convert()
@@ -7181,36 +8468,29 @@ def backward(
             bwd_fn,
             bwd_source,
             bwd_bound,
-            target_ndims,
             is_scan_hop,
             cached_init_specs,
             cached_input_mappings,
             cached_kernel_names,
             cached_host_function,
             target_shapes,
+            output_views,
         )
 
-    # Pad missing grad_outs with zeros on the COMMON path so a multi-output
-    # kernel called with a single grad_out also works on cache HITS (the
-    # cache-miss block above pads only for AOT differentiation; cache hits skip
-    # it). Without this, _canonicalize_grad_outs' strict zip raised on the 2nd
-    # and later calls.
-    if target_shapes is not None and len(grad_outs) < len(target_shapes):
-        _ref = grad_outs[0]
-        grad_outs = grad_outs + tuple(
-            torch.zeros(target_shapes[i], dtype=_ref.dtype, device=_ref.device)
-            for i in range(len(grad_outs), len(target_shapes))
+    else:
+        grad_outs = _store_tangents(
+            grad_outs, target_shapes, output_views, tensor_inputs
         )
-    grad_outs = _canonicalize_grad_outs(
-        grad_outs, target_ndims, target_shapes=target_shapes
-    )
     knames = cached_kernel_names or kernel_tensor_input_names
     hf = cached_host_function
-    rt_inputs = _reorder_inputs(
+    host_inputs = _reorder_inputs(
         tensor_inputs,
         knames,
         cached_input_mappings,
         hf,
+    )
+    rt_inputs = tuple(
+        m.view.apply(t) for m, t in zip(cached_input_mappings, host_inputs, strict=True)
     )
     if is_scan_hop:
         grad_buffers = bwd_fn(  # pyrefly: ignore [not-callable]
@@ -7218,67 +8498,36 @@ def backward(
             *rt_inputs,
             *_make_init_tensors(cached_init_specs, tensor_inputs),
         )
-        derivation_map = _extract_derivation_map(hf)
-        final_grads: list[torch.Tensor] = [torch.zeros_like(t) for t in tensor_inputs]
-        for gi, m in enumerate(cached_input_mappings):
-            if m.tensor_name in knames:
-                ki = knames.index(m.tensor_name)
-                final_grads[ki] = final_grads[ki] + grad_buffers[gi].reshape(
-                    tensor_inputs[ki].shape
-                )
-            else:
-                deriv = derivation_map.get(m.tensor_name)
-                source = deriv[0] if deriv else None
-                chain = deriv[1] if deriv else []
-                if source and source in knames:
-                    ki = knames.index(source)
-                    final_grads[ki] = final_grads[ki] + _apply_inverse_derivation(
-                        grad_buffers[gi], chain, tensor_inputs[ki].shape
-                    )
-        grads: torch.Tensor | tuple[torch.Tensor, ...] = (
-            tuple(final_grads) if len(final_grads) > 1 else final_grads[0]
-        )
     else:
         result = bwd_fn(*grad_outs, *rt_inputs)  # pyrefly: ignore [not-callable]
-        if isinstance(result, tuple):
-            assert all(isinstance(r, torch.Tensor) for r in result)
-            result_list = list(result)
-        else:
-            assert isinstance(result, torch.Tensor)
-            result_list = [result]
-        # Reshape grad results back to original input shapes. The compute
-        # graph may work with host-derived tensors (e.g., x_2d from
-        # x.reshape(b*m, k)), so each grad maps back to the original
-        # kernel input via input_mappings.
-        derivation_map = _extract_derivation_map(hf)
-        final_grads_list: list[torch.Tensor] = [
-            torch.zeros_like(t) for t in tensor_inputs
-        ]
-        mappings = cached_input_mappings
-        for gi, m in enumerate(mappings):
-            if gi >= len(result_list):
-                break
-            if m.tensor_name in knames:
-                ki = knames.index(m.tensor_name)
-                final_grads_list[ki] = final_grads_list[ki] + result_list[gi].reshape(
-                    tensor_inputs[ki].shape
-                )
+        grad_buffers = result if isinstance(result, tuple) else (result,)
+
+    # Each backward argument represents a whole indexed view. Scatter the
+    # result back through that same view before undoing any host derivation.
+    derivation_map = _extract_derivation_map(hf)
+    final_grads = [torch.zeros_like(t) for t in tensor_inputs]
+    for gi, m in enumerate(cached_input_mappings):
+        if gi >= len(grad_buffers):
+            break
+        gradient = grad_buffers[gi].reshape(rt_inputs[gi].shape)
+        if m.tensor_name in knames:
+            ki = knames.index(m.tensor_name)
+            if m.view.edits:
+                m.view.apply(final_grads[ki]).add_(gradient)
             else:
-                deriv = derivation_map.get(m.tensor_name)
-                source = deriv[0] if deriv else None
-                chain = deriv[1] if deriv else []
-                if source and source in knames:
-                    ki = knames.index(source)
-                    final_grads_list[ki] = final_grads_list[
-                        ki
-                    ] + _apply_inverse_derivation(
-                        result_list[gi], chain, tensor_inputs[ki].shape
-                    )
-        grads = (
-            tuple(final_grads_list)
-            if len(final_grads_list) > 1
-            else final_grads_list[0]
-        )
+                final_grads[ki] = final_grads[ki] + gradient
+        else:
+            deriv = derivation_map.get(m.tensor_name)
+            if deriv and deriv[0] in knames:
+                ki = knames.index(deriv[0])
+                if m.view.edits:
+                    full = torch.zeros_like(host_inputs[gi])
+                    m.view.apply(full).copy_(gradient)
+                    gradient = full
+                final_grads[ki] = final_grads[ki] + _apply_inverse_derivation(
+                    gradient, deriv[1], tensor_inputs[ki].shape
+                )
+    grads = tuple(final_grads) if len(final_grads) > 1 else final_grads[0]
 
     if return_code:
         if bwd_bound is None:

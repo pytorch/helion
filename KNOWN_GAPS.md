@@ -3077,42 +3077,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   tile split.
 - Pinned by: none.
 
-## autodiff-subscript-entries-by-position
-
-- Area: Triton experimental autodiff with `None` or integer subscripts.
-- What is wrong: The backward analysis confuses subscript positions,
-  host dimensions and result dimensions. Compared with autograd in
-  Triton's CPU interpreter at a2f18c2d0, this 8 × 12 input reads
-  `grad_out[None, tile_1]` along the columns. Four lanes read beyond
-  the eight gradients. Even an 8 × 8 input gives the wrong gradient.
-
-  ```python
-  for tile_m in hl.tile(m):
-      out[tile_m, None] = x[tile_m, :, None].sum(-2)
-  ```
-
-  A fixed row can also spread to every row in the gradient of
-  `x[tile_m, tile_n] * t[3, None, tile_n]` for 4 × 12 inputs.
-
-  ```python
-  for tile_m in hl.tile(m):
-      acc = hl.zeros([tile_m], dtype=torch.float32)
-      for tile_k in hl.tile(k):
-          acc = acc + (x[tile_m, tile_k] * w[tile_k]).sum(-1)
-      out[tile_m] = acc
-  ```
-
-  The second loop works for 8 × 64 `x` and 64-element `w`. Replacing
-  `w[tile_k]` with `w[None, tile_k]` or changing the store to
-  `out[None, tile_m] = acc[None, :]` raises `IndexError`. An extra
-  leading axis in a load followed by `.squeeze(0)` can also trigger a
-  false subscript permutation error.
-- Since: on `main` when this entry was added.
-- Why deferred: Four analyses assume a load has the shape of its host
-  tensor. They need a shared mapping from subscript entries to host
-  and value dimensions, with gradients checked across all forms.
-- Pinned by: none.
-
 ## cute-free-range-matched-to-a-tile-by-size
 
 - Area: CuTe placement of a free `hl.arange` without a dedicated lane.
