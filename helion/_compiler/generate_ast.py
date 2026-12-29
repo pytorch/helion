@@ -1697,45 +1697,55 @@ def generate_ast(
     pass leaves nothing behind but its host prefix, which is dropped here;
     per-pass state of the memory transforms lives on the pass's
     ``GenerateAST`` (``prologue_first_indexing``), so a retry starts it afresh.
+    Where the kernel is refused in the end, the policy may start all of this over,
+    from the first config (``RetryPolicy.run``).
     """
     from .device_ir import refuse_replaced_power_scalars
 
     prefix_length = len(_host_prefix) if _host_prefix is not None else 0
     backend = CompileEnvironment.current().backend
     policy = backend.retry_policy()
-    with policy.scope():
-        while True:
-            try:
-                module = _generate_ast(
-                    func,
-                    config,
-                    emit_repro_caller,
-                    store_transform=store_transform,
-                    load_transform=load_transform,
-                    extra_params=extra_params,
-                    _codegen_graphs=_codegen_graphs,
-                    _memory_counters=_memory_counters,
-                    _host_prefix=_host_prefix,
-                    _bounded_cache_request=_bounded_cache_request,
-                )
-                # Every replacement that code generation makes has been
-                # made: a power's scalar that one replaced is judged here.
-                with func:
-                    refuse_replaced_power_scalars(func.device_ir)
-                CompileEnvironment.current().report_descriptor_refusals()
-                protect_kernel_names(module, func.name)
-                return module
-            except policy.signals as signal:
-                # ``NO_RETRY`` has no signals: ``except ()`` catches nothing
-                # and every error propagates from the single pass above.
-                if _host_prefix is not None:
-                    del _host_prefix[prefix_length:]
-                repaired = policy.repair(
-                    signal, config, caller_graphs=_codegen_graphs is not None
-                )
-                if repaired is None:
-                    raise
-                config = repaired
+
+    def generate() -> ast.Module:
+        attempt = config
+        with policy.scope():
+            while True:
+                try:
+                    module = _generate_ast(
+                        func,
+                        attempt,
+                        emit_repro_caller,
+                        store_transform=store_transform,
+                        load_transform=load_transform,
+                        extra_params=extra_params,
+                        _codegen_graphs=_codegen_graphs,
+                        _memory_counters=_memory_counters,
+                        _host_prefix=_host_prefix,
+                        _bounded_cache_request=_bounded_cache_request,
+                    )
+                    # Every replacement that code generation makes has been
+                    # made: a power's scalar that one replaced is judged here.
+                    with func:
+                        refuse_replaced_power_scalars(func.device_ir)
+                    CompileEnvironment.current().report_descriptor_refusals()
+                    protect_kernel_names(module, func.name)
+                    return module
+                except policy.signals as signal:
+                    # ``NO_RETRY`` has no signals: ``except ()`` catches nothing
+                    # and every error propagates from the single pass above.
+                    if _host_prefix is not None:
+                        del _host_prefix[prefix_length:]
+                    repaired = policy.repair(
+                        signal, attempt, caller_graphs=_codegen_graphs is not None
+                    )
+                    if repaired is None:
+                        raise
+                    attempt = repaired
+
+    # A caller's graphs hold what a pass planned on them, and its host prefix and its
+    # memory counters go with them: the caller's own generation starts over, with new
+    # ones.
+    return generate() if _codegen_graphs is not None else policy.run(generate)
 
 
 def _unloaded_host_tensor_record(

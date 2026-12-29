@@ -502,6 +502,9 @@ class CuteRegeneration(RetryPolicy):
     pass, and the sink pass runs on the rolled body of a rejected register
     tile.  Each fires at most once per ``generate_ast`` call (its repair
     switches off what raised it), the last one once per root.
+
+    ``run`` starts all of this over, from the first config, where it ends in a refusal
+    and an access got a packet that plain arithmetic does not prove.
     """
 
     signals: tuple[type[BaseException], ...] = (
@@ -513,6 +516,48 @@ class CuteRegeneration(RetryPolicy):
         VloopSinkLayoutRefused,
         WholeTileProductsTooLarge,
     )
+
+    def run(self, generate: Callable[[], ast.Module]) -> ast.Module:
+        """``generate()``, and where that is refused after a packet that only
+        ``chunk_lanes`` proves (``memory_ops.note_proven_packet``), once more without
+        such packets.  One can lead a later pass into a form that it refuses, where
+        the elements compile.  One thread sums a tile here whose row is loaded,
+        ``x[64 * idx[y] + tile_x.index]``::
+
+            for lane_0 in range(8):
+                load = idx[y]  # the packet's address needs it ahead of its lanes
+                vec = cute.arch.load(x[load * 64 + lane_base_0], <4 x f32>)
+                for vec_lane_0 in cutlass.range_constexpr(4):
+                    sum_1 = <the sum over both loops>(vec[vec_lane_0])
+
+        A pass makes one loop of these two, and takes no load ahead of the inner
+        one.  Any pass may be the one that refuses, with ``BackendUnsupported``.  (An
+        ``InvalidConfig`` that no such refusal caused is about an option that the
+        kernel does not take, and is final.)  The second generation loads every tensor
+        as one that the kernel writes, and its refusal has the first one as its
+        context."""
+        env_state = cute_env_state(CompileEnvironment.current())
+        noted = env_state.proven_packets_noted
+        try:
+            return generate()
+        except (exc.BackendUnsupported, exc.InvalidConfig) as refusal:
+            # (``CuteBackend.explain_root_failure`` makes an ``InvalidConfig`` of
+            # some.)
+            if env_state.proven_packets_noted == noted or not any(
+                isinstance(error, exc.BackendUnsupported)
+                for error in (refusal, refusal.__cause__)
+            ):
+                raise
+            log.debug("generating without the packets of chunk_lanes: %s", refusal)
+            # A caller that generates this kernel as a part of its own has no such
+            # packet of it to go without.
+            env_state.proven_packets_noted = noted
+            disabled = env_state.proven_packets_disabled
+            env_state.proven_packets_disabled = True
+            try:
+                return generate()
+            finally:
+                env_state.proven_packets_disabled = disabled
 
     @contextlib.contextmanager
     def scope(self) -> Iterator[None]:

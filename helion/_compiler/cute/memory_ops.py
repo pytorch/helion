@@ -2053,12 +2053,14 @@ def _persistent_vec_is_exact_aligned(
     more = _indexed_packets(
         state, strategy.block_index, tensor
     ) or _cute_takes_proven_packets(state, tensor)
-    return any(
-        _row_steps_over_packets(
+    for plain in (True, False) if more else (True,):
+        if _row_steps_over_packets(
             state, strategy, index_exprs, tensor, vec_width, plain=plain
-        )
-        for plain in ((True, False) if more else (True,))
-    )
+        ):
+            if not plain:
+                note_proven_packet()
+            return True
+    return False
 
 
 def _row_steps_over_packets(
@@ -2130,7 +2132,7 @@ def _indexed_packets(state: CodegenState, row: int, tensor: torch.Tensor) -> boo
 
     return loads_indexed_packets(
         state.config, state.codegen, row
-    ) and _cute_only_loaded(state.codegen, tensor)
+    ) and _noted_only_loaded(state.codegen, tensor)
 
 
 def _persistent_vec_tensor_admits(
@@ -7498,6 +7500,9 @@ class _CuteLaneIndexFacts:
     # Whether the access takes the packets of plain arithmetic only
     # (``LaneChunk.plain``).
     plain: bool = False
+    # The facts that a tensor has instead which the kernel writes, for one that it
+    # only loads (``_cute_only_loaded``).
+    if_written: _CuteLaneIndexFacts | None = None
 
     @functools.cached_property
     def chunk(self) -> LaneChunk:
@@ -7973,14 +7978,12 @@ def _cute_lane_index_facts(
         if is_flat_multi
         else _cute_lane_base_is_vec_aligned(strategy, block_id, owner, vec_width)
     )
-    proven = _cute_takes_proven_packets(state, tensor)
-    single = _single_definitions(state) if proven else dict
     aligned_vars = (
         frozenset((base_var,))
         if is_flat_multi
         else frozenset((strategy.offset_var(block_id),))
     )
-    return _CuteLaneIndexFacts(
+    plain = _CuteLaneIndexFacts(
         index_var,
         base_var,
         vec_lane_var,
@@ -8000,14 +8003,22 @@ def _cute_lane_index_facts(
             vec_width,
         ),
         unsigned=not CompileEnvironment.current().index_dtype.is_signed,
+        plain=True,
+    )
+    if not _cute_takes_proven_packets(state, tensor):
+        return plain
+    single = _single_definitions(state)
+    return dataclasses.replace(
+        plain,
         # (The index itself stays what the proof counts by.)
         outer=lambda: {
             name: value
             for name, value in single().items()
             if name not in (index_var, base_var, vec_lane_var)
         },
-        integer_tensors=_integer_tensors(state) if proven else frozenset(),
-        plain=not proven,
+        integer_tensors=_integer_tensors(state),
+        plain=False,
+        if_written=plain,
     )
 
 
@@ -8246,7 +8257,7 @@ _CUTE_INT32_MAX = (1 << 31) - 1
 def _cute_lane_contiguous(node: ast.expr, lane: _CuteLaneIndexFacts) -> bool:
     """Whether ``node`` is ``index + k`` with ``k`` a multiple of V, so the
     lanes of an aligned packet take consecutive values from a multiple of V."""
-    return lane.aligned and contiguous_lanes(node, lane.chunk)
+    return lane.aligned and _proven(contiguous_lanes, node, lane)
 
 
 def _cute_lane_invariant(node: ast.expr, lane: _CuteLaneIndexFacts) -> bool:
@@ -8255,7 +8266,21 @@ def _cute_lane_invariant(node: ast.expr, lane: _CuteLaneIndexFacts) -> bool:
     packet.  Index terms that only cancel each other are not trusted."""
     if lane.index_var not in names_read(node):
         return True
-    return lane.aligned and one_value(node, lane.chunk)
+    return lane.aligned and _proven(one_value, node, lane)
+
+
+def _proven(
+    proof: Callable[[ast.AST, LaneChunk], bool],
+    node: ast.expr,
+    lane: _CuteLaneIndexFacts,
+) -> bool:
+    """``proof`` of ``node`` over the packet's lanes, noted where a tensor that the
+    kernel writes would not get it (``note_proven_packet``)."""
+    if not proof(node, lane.chunk):
+        return False
+    if lane.if_written is not None and not proof(node, lane.if_written.chunk):
+        note_proven_packet()
+    return True
 
 
 def _cute_and_terms(node: ast.expr) -> list[ast.expr]:
@@ -8295,7 +8320,11 @@ def _cute_lane_uniform_mask(
         if lane is None or lane.index_var not in names_read(expanded):
             terms.append(ast.unparse(term))
             continue
-        if not along_lanes or not lane.aligned or not one_truth(expanded, lane.chunk):
+        if (
+            not along_lanes
+            or not lane.aligned
+            or not _proven(one_truth, expanded, lane)
+        ):
             return None
         terms.append(_cute_at_lane_base(expanded, lane))
     return " and ".join(f"({term})" for term in terms)
@@ -9423,16 +9452,33 @@ def _cute_only_loaded(codegen: GenerateAST, tensor: torch.Tensor) -> bool:
 
     What ``chunk_lanes`` proves beyond plain arithmetic, the predicates of a rolled
     row's packets and the early loads of packets with one are therefore for such
-    tensors.  Every other one keeps the accesses it had."""
+    tensors.  Every other one keeps the accesses it had, and so does every tensor
+    of a kernel that is refused with such packets (``CuteRegeneration.run``)."""
     from .register_loads import storages_never_written
-    from .state import cute_codegen_state
 
+    env = CompileEnvironment.current()
+    if cute_env_state(env).proven_packets_disabled:
+        return False
     known = cute_codegen_state(codegen)
     if known.storages_never_written is None:
         known.storages_never_written = storages_never_written(
-            CompileEnvironment.current(), codegen.codegen_graphs
+            env, codegen.codegen_graphs
         )
     return tensor.untyped_storage() in known.storages_never_written
+
+
+def note_proven_packet() -> None:
+    """Note that an access gets something which no access of a tensor that the kernel
+    writes gets (``_cute_only_loaded``).  Should the kernel be refused, it is
+    generated once more without (``CuteRegeneration.run``)."""
+    cute_env_state(CompileEnvironment.current()).proven_packets_noted += 1
+
+
+def _noted_only_loaded(codegen: GenerateAST, tensor: torch.Tensor) -> bool:
+    """``_cute_only_loaded``, noted where it holds (``note_proven_packet``)."""
+    if only_loaded := _cute_only_loaded(codegen, tensor):
+        note_proven_packet()
+    return only_loaded
 
 
 def _cute_takes_proven_packets(state: CodegenState, tensor: torch.Tensor) -> bool:
@@ -9966,8 +10012,8 @@ def _cute_vector_load_ctx(
                     # (Of a tensor that is only loaded the lowered index says
                     # whether it is one, below.)
                     and (
-                        _cute_only_loaded(state.codegen, tensor)
-                        or _known_shift_multiple(env, _to_sympy(term), vec_width)
+                        _known_shift_multiple(env, _to_sympy(term), vec_width)
+                        or _noted_only_loaded(state.codegen, tensor)
                     )
                 )
                 for term in lane_shift_terms or ()
@@ -11649,7 +11695,7 @@ def _(state: CodegenState) -> object:
                 predicated=vec_width * tensor.dtype.itemsize > 4
                 and _cute_tile_packet_loads_predicated(state, tensor, vec_width)
                 and not CompileEnvironment.current().config_spec.unversioned_aot_code
-                and _cute_only_loaded(state.codegen, tensor),
+                and _noted_only_loaded(state.codegen, tensor),
             )
             load_expr = None if hoisted is None else hoisted[0]
             # A persistent vec wrapper cannot hoist an address component

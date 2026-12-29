@@ -260,6 +260,12 @@ class CuteEnvState:
     # ``vloop_sink_reduction_layout_disabled`` meanwhile.
     vloop_sink_reduction_layout_planned: bool = False
     vloop_sink_reduction_layout_disabled: bool = False
+    # How often an access got what only one of a tensor that the kernel never writes
+    # gets (``memory_ops.note_proven_packet``), and whether none may get it: a kernel
+    # that is refused after such a note is generated once more without
+    # (``CuteRegeneration.run``).
+    proven_packets_noted: int = 0
+    proven_packets_disabled: bool = False
     # Roots whose products over whole tiles stay in the scalar loop: set by
     # ``generate_ast`` while it regenerates a kernel in which the operand copies
     # of the tensor cores did not fit (``WholeTileProductsTooLarge``).

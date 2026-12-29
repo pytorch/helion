@@ -657,6 +657,7 @@ def _fuse_two_pass_loads(s: _DeviceBodyState) -> None:
     from ..early_sweep_loads import drop_unused_early_loads
     from ..fuse_rolled_sweeps import fuse_independent_rolled_sweeps
     from ..fuse_two_pass_loads import fuse_two_pass_loads
+    from ..memory_ops import note_proven_packet
 
     ctx = s.ctx
     exact_thread_block_dims = ctx.exact_thread_block_dims
@@ -676,6 +677,9 @@ def _fuse_two_pass_loads(s: _DeviceBodyState) -> None:
         s.kernel_body = copy_early_sweep_loads(
             s.kernel_body, ctx.tensor_dtypes_str_skip
         )
+    if _zero_filled_packets(s):
+        # A later sweep of a row reads such a packet from registers.
+        note_proven_packet()
     s.kernel_body = fuse_two_pass_loads(
         s.kernel_body,
         ctx.constexpr_values,
@@ -749,10 +753,14 @@ def _vectorize_branch_local_persistent_fragments(s: _DeviceBodyState) -> None:
     # Their lowering markers survive the reduction split and load
     # fuser; place one vector transaction beside the earliest surviving
     # constexpr sweep and erase every unhandled marker here.
+    from .._ast_pass_utils import call_path_str
+    from .._ast_pass_utils import names_read
     from ..cache_policy_loads import hint_wide_packets
     from ..hoist_lane_invariant_loads import integral_bound_names
     from ..hoist_lane_invariant_reductions import _rmem_declaration
     from ..memory_ops import _cute_address_is_traced
+    from ..memory_ops import note_proven_packet
+    from ..packet_access import PERSISTENT_BRANCH_VEC_LOAD
     from ..persistent_branch_vec import vectorize_branch_local_persistent_fragments
 
     ctx = s.ctx
@@ -786,6 +794,17 @@ def _vectorize_branch_local_persistent_fragments(s: _DeviceBodyState) -> None:
         if predicated_lanes or indexed_lanes
         else ()
     )
+    only_loaded = _only_loaded(s)
+    # (Which of the marked loads a tensor that the kernel writes would get as packets
+    # is not asked: the refusals behind this pass are few.)
+    if any(
+        isinstance(node, ast.Call)
+        and call_path_str(node.func) == PERSISTENT_BRANCH_VEC_LOAD
+        and names_read(node) & only_loaded.keys()
+        for statement in s.kernel_body
+        for node in ast.walk(statement)
+    ):
+        note_proven_packet()
     s.kernel_body = vectorize_branch_local_persistent_fragments(
         s.kernel_body,
         proven_disjoint_tensor_pairs=s.ctx.proven_disjoint_tensor_pairs,
@@ -798,7 +817,7 @@ def _vectorize_branch_local_persistent_fragments(s: _DeviceBodyState) -> None:
         integer_tensors=integer_tensors,
         only_loaded={
             name: _cute_address_is_traced(ctx.env, tensor)
-            for name, tensor in _only_loaded(s).items()
+            for name, tensor in only_loaded.items()
         },
         indexed_lanes=indexed_lanes,
     )

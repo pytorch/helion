@@ -12,6 +12,7 @@ from __future__ import annotations
 import ast
 from itertools import product
 import re
+import traceback
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import Any
@@ -28,8 +29,10 @@ from helion._compiler.cute import memory_ops
 from helion._compiler.cute.chunk_lanes import LaneChunk
 from helion._compiler.cute.chunk_lanes import lane_form
 from helion._compiler.cute.chunk_lanes import one_truth
+from helion._compiler.cute.kernel_generators import CuteRegeneration
 from helion._compiler.cute.memory_ops import _cute_index_range
 from helion._compiler.cute.register_loads import storages_never_written
+from helion._compiler.cute.state import cute_env_state
 from helion._testing import DEVICE
 from helion._testing.cute_codegen import cpu_bind
 import helion.language as hl
@@ -1288,6 +1291,119 @@ def test_a_chain_of_doublings_is_read_once() -> None:
     assert chunk_lanes.contiguous_lanes(index, of_a_row)
     of_a_lane = LaneChunk("a0", 8, chain, low=0, high=1007)
     assert not one_truth(mask, of_a_lane)
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _sums_of_gathered_rows(
+    x: torch.Tensor, idx: torch.Tensor, out: torch.Tensor
+) -> None:
+    columns = hl.register_block_size(32, 32)
+    for tile_y in hl.tile(4):
+        total = hl.zeros([tile_y], dtype=torch.float32)
+        for tile_x in hl.tile(64, block_size=columns):
+            row = 64 * idx[tile_y][:, None] + tile_x.index[None, :]
+            total = total + x[row].sum(-1)
+        out[tile_y] = total
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _sums_then_a_copy(
+    x: torch.Tensor, idx: torch.Tensor, y: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``_sums_of_gathered_rows`` as a phase of its own, which a launch apiece runs."""
+    out = torch.empty([4], dtype=x.dtype, device=x.device)
+    copy = torch.empty_like(y)
+    columns = hl.register_block_size(32, 32)
+    for tile_y in hl.tile(4):
+        total = hl.zeros([tile_y], dtype=torch.float32)
+        for tile_x in hl.tile(64, block_size=columns):
+            row = 64 * idx[tile_y][:, None] + tile_x.index[None, :]
+            total = total + x[row].sum(-1)
+        out[tile_y] = total
+    hl.barrier()
+    for tile in hl.tile(4):
+        copy[tile] = y[tile]
+    return out, copy
+
+
+def _sums_code(bound: Any, threads: int) -> str:
+    """The code with a tile of 32 columns on ``threads`` threads, in lanes of 4."""
+    spec = bound.config_spec
+    columns = [block.min_size == 32 for block in spec.block_sizes]
+    config = spec.default_config()
+    config.config |= {
+        "block_sizes": [32 if wide else 1 for wide in columns],
+        "num_threads": [threads if wide else 1 for wide in columns],
+        "cute_vector_widths": [4 if wide else 1 for wide in columns],
+        "pid_type": "flat",
+    }
+    return bound.to_code(spec.normalized_config(config))
+
+
+@pytest.mark.parametrize("kernel", [_sums_of_gathered_rows, _sums_then_a_copy])
+def test_a_kernel_refused_with_new_packets_loads_elements(kernel: Any) -> None:
+    args = (torch.zeros(16 * 64), torch.zeros(4, dtype=torch.int32), torch.zeros(4))
+    bound = cpu_bind(kernel, args)
+    # One thread that sums the tile: the packet's address needs the loaded row ahead
+    # of the lanes, where the pass that makes one loop of them takes no load.
+    with (
+        patch.object(CuteRegeneration, "run", lambda self, generate: generate()),
+        pytest.raises(helion.exc.BackendUnsupported, match="scalar ownership proof"),
+    ):
+        _sums_code(bound, 1)
+    packet = "cute.arch.load(x.iterator"
+    code = _sums_code(bound, 1)
+    assert packet not in code
+    assert _loads(code)[1] == 1
+    # The next config has its packet, as in a binding that rendered none before.
+    code = _sums_code(bound, 4)
+    assert code.count(packet) == 1
+    assert code == _sums_code(cpu_bind(kernel, args), 4)
+
+
+@pytest.mark.parametrize(
+    ("noted", "refusal", "cause", "generations"),
+    [
+        (True, "unsupported", None, 2),
+        (True, "config", "unsupported", 2),
+        (True, "config", None, 1),
+        (False, "unsupported", None, 1),
+    ],
+    ids=["refused", "explained", "bad-config", "no-new-packet"],
+)
+def test_only_a_refusal_after_a_new_packet_generates_again(
+    noted: bool, refusal: str, cause: str | None, generations: int
+) -> None:
+    errors: dict[str, Callable[[int], Exception]] = {
+        "unsupported": lambda i: helion.exc.BackendUnsupported("cute", f"pass {i}"),
+        "config": lambda i: helion.exc.InvalidConfig(f"pass {i}"),
+    }
+    args = (torch.zeros(16 * 64), torch.zeros(4, dtype=torch.int32), torch.zeros(4))
+    bound = cpu_bind(_sums_of_gathered_rows, args)
+    disabled: list[bool] = []
+
+    def generate() -> ast.Module:
+        disabled.append(state.proven_packets_disabled)
+        if noted and not disabled[-1]:
+            memory_ops.note_proven_packet()
+        try:
+            if cause is not None:
+                raise errors[cause](len(disabled))
+        except helion.exc.BackendUnsupported as error:
+            raise errors[refusal](len(disabled)) from error
+        raise errors[refusal](len(disabled))
+
+    with bound.env:
+        state = cute_env_state(bound.env)
+        with pytest.raises(
+            (helion.exc.BackendUnsupported, helion.exc.InvalidConfig)
+        ) as raised:
+            CuteRegeneration().run(generate)
+    assert disabled == [False, True][:generations]
+    assert not state.proven_packets_disabled
+    assert f"pass {generations}" in str(raised.value)
+    # A traceback shows the first refusal too.
+    assert "pass 1" in "".join(traceback.format_exception(raised.value))
 
 
 @helion.kernel(backend="cute", static_shapes=True)
