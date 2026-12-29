@@ -275,6 +275,7 @@ class Config(Mapping[str, object]):
         cute_pair_lane_math: bool | None = None,
         cute_end_idle_blocks: bool | None = None,
         cute_fixed_point_sums: bool | None = None,
+        cute_compensated_sums: bool | None = None,
         cute_lane_quotients: bool | None = None,
         cute_lane_unroll: int | None = None,
         cute_unpadded_rows: bool | None = None,
@@ -594,6 +595,36 @@ class Config(Mapping[str, object]):
                 code an AOT bundle without versions may hold keeps its fp64
                 statements under the option: the integer sums are calls of
                 a runtime module that the bundle's export does not take.
+            cute_compensated_sums: Take the fp64 sums of fp32 terms that a
+                loop adds to one accumulator a thread in three fp32
+                registers: the fp32 sum, the sum of its rounding errors and
+                the sum of that sum's rounding errors, the first two taken
+                by error-free additions (thirteen fp32 instructions a term,
+                no branch). A thread widens the three and adds them to its
+                fp64 accumulator once every window of at most 1024 terms.
+                Not exact, not bit for bit the fp64 statements' sum, and
+                not at least as accurate as they are on every input. The
+                first two registers are exact and the third rounds: a
+                window's error is at most 2**-43 of its largest partial
+                sum, the bound of the fp64 statements over 1024 terms, and
+                its total takes two more fp64 roundings on its way into
+                the accumulator. While the third register adds exactly
+                the three hold the window's sum exactly, past the 53 bits
+                of an fp64 accumulator; it holds 24 bits below its own
+                magnitude and rounds away the error of a later, smaller
+                term that the fp64 statements add exactly
+                (one window of 1.0, 256 terms of 2**-24, 256 of 2**-40,
+                -255/256 and 256 of 2**-56 is 2**-48 off, where the
+                statements are exact). A thread whose fp32 partial sums
+                leave fp32, or that meets an infinity or a NaN, runs the
+                kernel's own fp64 loop, so those sums are the statements'
+                bit for bit. For GPUs whose fp64 unit is far slower than
+                their fp32 units. Disabled by default; offered to the
+                autotuner for kernels with an fp64 sum of widened fp32 or
+                16-bit float terms. A binding whose code an AOT bundle
+                without versions may hold keeps its fp64 statements under
+                the option: the registers' helpers are imports that the
+                bundle's export does not take.
             cute_lane_quotients: Take two fp64 quotients of values that
                 every thread of a reduction's thread group holds (sums folded
                 across the group, and fp64 arithmetic on them) by one
@@ -1739,6 +1770,7 @@ class Config(Mapping[str, object]):
             "cute_pair_lane_math": cute_pair_lane_math,
             "cute_end_idle_blocks": cute_end_idle_blocks,
             "cute_fixed_point_sums": cute_fixed_point_sums,
+            "cute_compensated_sums": cute_compensated_sums,
             "cute_lane_quotients": cute_lane_quotients,
             "cute_lane_unroll": cute_lane_unroll,
             "cute_unpadded_rows": cute_unpadded_rows,

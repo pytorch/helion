@@ -279,6 +279,7 @@ CUTE_MISC_SCHEDULE_KEYS: tuple[str, ...] = (
     "cute_pair_lane_math",
     "cute_end_idle_blocks",
     "cute_fixed_point_sums",
+    "cute_compensated_sums",
     "cute_lane_quotients",
     PIPELINE_ROW_PACKETS_KEY,
     ROW_LOOKAHEAD_KEY,

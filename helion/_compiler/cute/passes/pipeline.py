@@ -638,6 +638,22 @@ def _lane_quotients_on(s: _KernelDefState) -> bool:
     return _names_no_helper(s, HELPER_IMPORTS)
 
 
+def _compensated_sums_on(s: _KernelDefState) -> bool:
+    """``cute_compensated_sums``, but not in code that an unversioned AOT
+    bundle may hold (``_unversioned_aot_holds_the_code``: the sums are calls
+    of ``compensated_sums_runtime``, imports that a standalone export of
+    such a bundle does not take), nor for a kernel with a name of its own
+    for one of the helpers the pass calls (``compensated_sums.HELPER_IMPORTS``,
+    ``_names_no_helper``).  Such a kernel keeps its fp64 statements."""
+    from ..compensated_sums import HELPER_IMPORTS
+
+    if not s.ctx.config.get("cute_compensated_sums", False):
+        return False
+    if _unversioned_aot_holds_the_code(s):
+        return False
+    return _names_no_helper(s, HELPER_IMPORTS)
+
+
 def _widen_lane_words_on(s: _KernelDefState) -> bool:
     """Where the pairs are on (``_pair_lane_math_on``: the widened lanes are
     the pairs'), but not where ``share_row_invariant_operands`` is to stage
@@ -2461,6 +2477,19 @@ def _fixed_point_sums(s: _KernelDefState) -> None:
     )
 
 
+def _compensated_sums(s: _KernelDefState) -> None:
+    from ..compensated_sums import compensated_sums
+
+    renames = s.ctx.rename_groups
+    s.definition.body = compensated_sums(
+        s.definition.body,
+        tensor_dtypes={
+            renames.get(name, name): dtype
+            for name, dtype in s.ctx.tensor_dtypes_str_skip.items()
+        },
+    )
+
+
 def _lane_quotients(s: _KernelDefState) -> None:
     from ..lane_quotients import lane_quotients
 
@@ -3354,6 +3383,17 @@ KERNEL_DEF_PASSES: tuple[KernelDefPass, ...] = (
         # load (the guards, the predicated and hinted loads): it types an
         # element by the plain load it is bound to, and the calls it leaves
         # are no statements any of them moves.
+        requires=(RENAMED,),
+    ),
+    KernelDefPass(
+        "compensated_sums",
+        _compensated_sums_on,
+        _compensated_sums,
+        # Behind ``fixed_point_sums``, which takes the sums it can take in
+        # integers: the accumulations left are still ``acc = acc + term``.
+        # Ahead of every pass that rewrites an element load, like it: the
+        # loop is copied for the threads whose fp32 sums are not finite, and
+        # those passes then see each copy's loads under names of its own.
         requires=(RENAMED,),
     ),
     KernelDefPass(

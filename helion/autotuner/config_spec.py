@@ -1795,6 +1795,10 @@ class ConfigSpec:
         # bf16 or fp16 tensor (``fixed_point_sums.has_fixed_point_sum_sites``),
         # so ``cute_fixed_point_sums`` is tunable.
         self.cute_fixed_point_sum_sites = False
+        # Set by DeviceIR analysis: an fp64 sum of widened fp32 or 16-bit
+        # terms (``compensated_sums.has_compensated_sum_sites``), so
+        # ``cute_compensated_sums`` is tunable.
+        self.cute_compensated_sum_sites = False
         # Set by DeviceIR analysis: two fp64 divisions
         # (``lane_quotients.has_lane_quotient_sites``), so
         # ``cute_lane_quotients`` is tunable.
