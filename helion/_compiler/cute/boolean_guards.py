@@ -1,10 +1,12 @@
 """Keep CuTe guard preprocessing linear using dominating Boolean type facts.
 
-The SDK duplicates its accumulated left operand when folding a flat ``and``
+CuTe DSL 4.8 duplicates its accumulated left operand when folding a flat ``and``
 or ``or`` (four copies per operand, so an N-term chain costs 4^N nodes).
 Reassociate only pure Boolean operands, preserving their values, evaluation
 order and short-circuit boundaries. Definitions supply types, never substituted
 expressions. Run after variable renaming so aliases cannot conceal a write.
+A long chain with another operand is computed in parts where it is an assigned
+value or the test of an ``if`` (``_in_parts``).
 """
 
 from __future__ import annotations
@@ -12,15 +14,23 @@ from __future__ import annotations
 import ast
 from collections import Counter
 import copy
+from functools import partial
 from typing import TypeVar
 from typing import cast
 
 from ..ast_extension import ExtendedAST
 from ..ast_read_writes import binding_targets
 from .affine_vector_io import _pure_boolean_guard
+from .affine_vector_io import chain_in_parts
+from .materialized_fission import fresh_local_name
 
 _AST = TypeVar("_AST", bound=ast.AST)
 _ANALYSIS_BUDGET = 32768
+# The operands that a chain keeps if one of them is not known to be Boolean. DSL 4.8
+# takes 0.2 s for 8 of them, and four times as long for each one more. Passes that run
+# after this one find some shorter chains by their form
+# (``cooperative_row_normalization``).
+_UNSPLIT_OPERANDS = 8
 # These leaf nodes carry neither a binding nor control flow.
 _SYNTAX_LEAVES = (
     ast.Constant,
@@ -164,6 +174,21 @@ class _Reassociate(ast.NodeTransformer):
         return result
 
 
+def _in_parts(value: ast.expr, used: set[str]) -> tuple[list[ast.stmt], ast.expr]:
+    """``value``, and what runs ahead of it: the parts of a long chain, as for the
+    bounds of the 16 lanes of a packet beside ``v = first | second``, a mask for which
+    there is no fact::
+
+        guard_0 = i0 < 129 and i1 < 129 and i2 < 129 and i3 < 129
+        guard_1 = guard_0 and i4 < 129 and i5 < 129 and i6 < 129
+        ...
+        if guard_4 and v:
+    """
+    if not isinstance(value, ast.BoolOp) or len(value.values) <= _UNSPLIT_OPERANDS:
+        return [], value
+    return chain_in_parts(value, "_helion_guard", partial(fresh_local_name, used))
+
+
 def reassociate_boolean_guards(body: list[ast.stmt]) -> list[ast.stmt]:
     """Use definite Boolean values without expanding definitions.
 
@@ -179,14 +204,23 @@ def reassociate_boolean_guards(body: list[ast.stmt]) -> list[ast.stmt]:
         return body
     once, stable = bindings
 
+    used = {
+        node.id
+        for node in ast.walk(ast.Module(body=body, type_ignores=[]))
+        if isinstance(node, ast.Name)
+    }
+
     def visit(statements: list[ast.stmt], incoming: frozenset[str]) -> None:
         boolean_names = set(incoming)
-        for index, original in enumerate(statements):
+        result: list[ast.stmt] = []
+        for original in statements:
             statement = _copy_node(original)
-            statements[index] = statement
             rewriter = _Reassociate(frozenset(boolean_names), once)
             if isinstance(statement, ast.Assign):
-                statement.value = rewriter.visit(statement.value)
+                setup, statement.value = _in_parts(
+                    rewriter.visit(statement.value), used
+                )
+                result.extend(setup)
                 if (
                     len(statement.targets) == 1
                     and isinstance(statement.targets[0], ast.Name)
@@ -197,7 +231,8 @@ def reassociate_boolean_guards(body: list[ast.stmt]) -> list[ast.stmt]:
                 ):
                     boolean_names.add(statement.targets[0].id)
             elif isinstance(statement, ast.If):
-                statement.test = rewriter.visit(statement.test)
+                setup, statement.test = _in_parts(rewriter.visit(statement.test), used)
+                result.extend(setup)
                 visit(statement.body, frozenset(boolean_names))
                 visit(statement.orelse, frozenset(boolean_names))
             elif isinstance(statement, (ast.For, ast.While)):
@@ -209,6 +244,8 @@ def reassociate_boolean_guards(body: list[ast.stmt]) -> list[ast.stmt]:
                 visit(statement.orelse, frozenset(boolean_names))
             elif isinstance(statement, ast.Expr):
                 statement.value = rewriter.visit(statement.value)
+            result.append(statement)
+        statements[:] = result
 
     visit(body, frozenset())
     return body

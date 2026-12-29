@@ -13,6 +13,9 @@ from .test_cute_bounded_cache_codegen import _config
 from .test_cute_bounded_cache_codegen import _cpu_target
 import helion
 from helion._testing import skipUnlessBackends
+from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import cpu_target
+from helion._testing.cute_source import expanded_guard_terms
 import helion.language as hl
 
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
@@ -112,6 +115,30 @@ def test_guards_after_split_lane_loops_stay_pairs(vector: int) -> None:
         )
     assert "_helion_affine_load" in code
     assert not _long_guards(code)
+
+
+def _store_where_either(x, first, second, total, out):
+    for row in hl.tile(2, block_size=2):
+        i = hl.arange(64) + 64 * row.index[:, None]
+        v = x[i]
+        total[row] = v.sum(-1)
+        hl.store(out, [i], v + 1, extra_mask=first[row][:, None] | second[row][:, None])
+
+
+def test_the_bounds_of_a_packet_beside_a_mask_are_computed_in_parts():
+    """No fact says that the mask of the store, ``v_5``, is Boolean.  All 17 terms of the
+    guard stayed in one chain, which DSL 4.8 has not compiled after minutes::
+
+        if lane + 0 + v_1 < 129 and ... and lane + 15 + v_1 < 129 and v_5:
+    """
+    masks = [torch.empty(2, dtype=torch.bool) for _ in range(2)]
+    args = (torch.empty(129), *masks, torch.empty(2), torch.empty(129))
+    kernel = helion.kernel(_store_where_either, backend="cute", static_shapes=True)
+    config = helion.Config(num_threads=[4], cute_vector_widths=[16, 4])
+    with cpu_target():
+        source = cpu_bind(kernel, args).to_code(config)
+    assert source.count("< 129") >= 16 and "_helion_guard_0 = " in source
+    assert expanded_guard_terms(source) < 10_000
 
 
 def test_actual_guarded_bundle_preserves_zero_tail_and_oversized_launch_abi():

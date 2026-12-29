@@ -6188,6 +6188,47 @@ inputs with two seeds, six element layouts and three loop layouts.
   would take graphs in place of values, a redesign on every backend.
 - Pinned by: none.
 
+## cute-guard-of-many-boolean-terms-nests-too-deep
+
+- Area: CuTe, the guards of loads and stores
+  (`reassociate_boolean_guards()` in `boolean_guards.py`, `_conjunction()`
+  and `_disjunction()` in `affine_vector_io.py`).
+- What is wrong: An `and` or `or` whose terms are all known to be Boolean
+  is written as `a and (b and (c and ...))`, one level a term, and Helion's
+  printer runs out of stack at 163 of them. This kernel has 170 with nine
+  inputs and 16 lanes, and raises `RecursionError` instead of compiling:
+
+  ```python
+  def shifted_sum(xs, out):  # xs[j]: [1022 + j], out: [1021], fp32
+      for t in hl.tile(out.size(0)):
+          v = hl.zeros([t], dtype=torch.float32)
+          for j in hl.static_range(9):
+              v = v + xs[j][t.index + j + 1]
+          out[t] = v
+
+  config = helion.Config(
+      block_sizes=[256], num_threads=[16], cute_vector_widths=[16]
+  )
+  kernel = helion.kernel(shifted_sum, backend="cute", config=config)
+  xs = [torch.ones(1022 + j, device="cuda") for j in range(9)]
+  kernel(xs, torch.empty(1021, device="cuda"))
+  ```
+
+  With eight inputs (153 terms) or with 8 lanes it compiles (`main`
+  93d5a17b6). A search skips a config that does not compile. Called 300
+  frames deeper, the printer stops at 113 terms.
+- Since: on `main` when the entry was added.
+- Why deferred: `cutlass.Boolean(x) and (False and 1 // 0 > 0)` compiles, as
+  the Python `False` stops what is nested behind it. Groups of terms, and
+  parts that are computed ahead, combine it with the DSL's value first, and
+  what follows is computed: under DSL 4.8.1 the flat chain raises
+  `ZeroDivisionError`. So a limited depth needs a proof that the later terms
+  cannot raise, or nested `if` statements, for which a call's argument or
+  the test of a `while` has no place. `_defined_for_any_values()` in
+  `affine_vector_io.py` proves it for comparisons of sums and products, once
+  it is told which names are integers, and not for a remainder.
+- Pinned by: none.
+
 ## triton-launch-on-a-noncurrent-device
 
 - Area: Triton default launcher in eager execution on a multi-GPU
