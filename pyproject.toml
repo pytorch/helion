@@ -250,6 +250,7 @@ source = "vcs"
 markers = [
   # Also routes the item to the GPU lane when its module is ``cpu_only``.
   "cuda: requires an explicitly assigned CUDA device",
+  "sm120: native GPU test requiring SM120 (e.g. RTX 5090), not a CPU render or shared CUDA test",
   # Selected by the CPU lane (`-m cpu_only`, no accelerator) and deselected by
   # the GPU jobs. Apply at module level only when every test in the module
   # passes with CUDA_VISIBLE_DEVICES="".

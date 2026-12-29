@@ -3796,6 +3796,7 @@ class TestPretunedCuteCodegen(TestCase):
         module.correctness_check()
 
     @pytest.mark.slow
+    @pytest.mark.sm120
     def test_int4_int8_cute(self) -> None:
         """The int4 x int8 entries take their configs on sm120 and match the
         exact result within the BF16 bound, at gs 256 (the register-MMA
@@ -3808,6 +3809,7 @@ class TestPretunedCuteCodegen(TestCase):
                 _import_pretuned_kernel_module(name).correctness_check()
 
     @pytest.mark.slow
+    @pytest.mark.sm120
     def test_int4_int8_cute_dynamic_m(self) -> None:
         """The int4 x int8 entries' dynamic-M kernels match the exact result
         within the BF16 bound at gs 256 (each M at its range's config, M on
@@ -3825,6 +3827,7 @@ class TestPretunedCuteCodegen(TestCase):
                 "int4_int8_gemm_cute"
             ).dynamic_correctness_check(n=8704, k=6656)
 
+    @pytest.mark.sm120
     def test_bf16_kv_prefill_attention_cute(self) -> None:
         """The BF16-KV attention entry takes its configs on sm120 and matches
         the fp32 reference within 5e-3 at each shape of its sweep."""
@@ -3837,6 +3840,7 @@ class TestPretunedCuteCodegen(TestCase):
         ).correctness_check()
 
     @pytest.mark.slow
+    @pytest.mark.sm120
     def test_bf16_kv_prefill_attention_cute_dynamic(self) -> None:
         """The BF16-KV attention entry's runtime-length kernel matches the fp32 reference within 5e-3 for both layer
         kinds at T = 1, 5, 37, both sides of each range edge and 4096, and T = 256 and 512 reuse one binding and

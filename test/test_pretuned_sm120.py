@@ -112,6 +112,7 @@ def test_configs_take_the_native_plans(name: str) -> None:
         assert kind in code, shape
 
 
+@pytest.mark.sm120
 @pytest.mark.cuda
 @onlyBackends(["cute"])
 @skipIfFn(not_sm120, "the SM120 entries are pretuned for SM120 alone")
