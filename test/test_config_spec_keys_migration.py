@@ -128,7 +128,7 @@ _BASE_VALID_KEYS = """
     cute_mma_dag cute_mma_dag_aux cute_mma_dag_chain_groups cute_mma_dag_cluster cute_mma_dag_derived
     cute_mma_dag_epilogue cute_mma_dag_exchange cute_mma_dag_loads
     cute_mma_dag_lookahead cute_mma_dag_pass_warps cute_mma_dag_persistent
-    cute_mma_dag_ring_prefetch
+    cute_mma_dag_ring_prefetch cute_mma_dag_fixup_settle cute_mma_dag_side
     cute_mma_dag_partition cute_mma_dag_partition_skew
     cute_mma_dag_boundary_prefetch cute_mma_dag_boundary_prefetch_cold
     cute_mma_dag_boundary_prefetch_ahead
@@ -217,6 +217,7 @@ _BASE_VALID_KEYS = """
     reduction_loops static_ranges store_cache_modifiers tcgen05_a_side_k_stats_cache
     tcgen05_a_source
     tcgen05_ab_stages
+    tcgen05_ab_ring_shift
     tcgen05_ab_startup_prefill tcgen05_acc_stages tcgen05_acc_wait_placement
     tcgen05_aux_fragment_hoist tcgen05_aux_load_mode tcgen05_aux_load_placement
     tcgen05_aux_prefetch_subtiles tcgen05_aux_stages tcgen05_batch_raster
@@ -240,6 +241,8 @@ _BASE_VALID_KEYS = """
     tcgen05_grouped_static_problem_signature tcgen05_grouped_static_reserved_sms
     tcgen05_grouped_worklist_mma_m tcgen05_grouped_worklist_mma_n
     tcgen05_grouped_worklist_orientation tcgen05_grouped_worklist_source_m_tile
+    tcgen05_l2_policy_a tcgen05_l2_policy_b
+    cute_warp_mma_stages cute_warp_mma_aux_load cute_warp_mma_k_split
     tcgen05_l2_swizzle_size tcgen05_large_bn_proof
     tcgen05_layout_overrides_d_store_box_n tcgen05_layout_overrides_epi_tile_m
     tcgen05_layout_overrides_epi_tile_n tcgen05_layout_overrides_smem_swizzle_a
@@ -247,7 +250,8 @@ _BASE_VALID_KEYS = """
     tcgen05_materialized_pdl tcgen05_member_major tcgen05_merge_roots
     tcgen05_num_epi_warps
     tcgen05_persistence_model
-    tcgen05_persistent_grid_cap tcgen05_prologue_precopy tcgen05_prologue_xform_warps
+    tcgen05_persistent_grid_cap tcgen05_persistent_grid_rounds
+    tcgen05_prologue_precopy tcgen05_prologue_xform_warps
     tcgen05_region_ab_stages tcgen05_region_c_stages
     tcgen05_region_pid_types tcgen05_region_split_k
     tcgen05_sched_consumer_wait_mode
@@ -362,7 +366,7 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     cute_mma_dag cute_mma_dag_aux cute_mma_dag_chain_groups cute_mma_dag_cluster cute_mma_dag_derived
     cute_mma_dag_epilogue cute_mma_dag_exchange cute_mma_dag_loads
     cute_mma_dag_lookahead cute_mma_dag_pass_warps cute_mma_dag_persistent
-    cute_mma_dag_ring_prefetch
+    cute_mma_dag_ring_prefetch cute_mma_dag_fixup_settle cute_mma_dag_side
     cute_mma_dag_partition cute_mma_dag_partition_skew
     cute_mma_dag_boundary_prefetch cute_mma_dag_boundary_prefetch_cold
     cute_mma_dag_boundary_prefetch_ahead
@@ -447,6 +451,7 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     pallas_worklist_buffer_count pallas_worklist_grouping
     prefetch_indexing store_cache_modifiers tcgen05_a_side_k_stats_cache
     tcgen05_a_source tcgen05_ab_stages
+    tcgen05_ab_ring_shift
     tcgen05_ab_startup_prefill tcgen05_acc_stages tcgen05_acc_wait_placement
     tcgen05_aux_fragment_hoist
     tcgen05_aux_load_mode tcgen05_aux_load_placement tcgen05_aux_prefetch_subtiles
@@ -470,6 +475,8 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     tcgen05_grouped_static_problem_signature tcgen05_grouped_static_reserved_sms
     tcgen05_grouped_worklist_mma_m tcgen05_grouped_worklist_mma_n
     tcgen05_grouped_worklist_orientation tcgen05_grouped_worklist_source_m_tile
+    tcgen05_l2_policy_a tcgen05_l2_policy_b
+    cute_warp_mma_stages cute_warp_mma_aux_load cute_warp_mma_k_split
     tcgen05_l2_swizzle_size tcgen05_large_bn_proof
     tcgen05_layout_overrides_d_store_box_n tcgen05_layout_overrides_epi_tile_m
     tcgen05_layout_overrides_epi_tile_n tcgen05_layout_overrides_smem_swizzle_a
@@ -477,7 +484,8 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     tcgen05_materialized_pdl tcgen05_member_major tcgen05_merge_roots
     tcgen05_num_epi_warps
     tcgen05_persistence_model
-    tcgen05_persistent_grid_cap tcgen05_prologue_precopy tcgen05_prologue_xform_warps
+    tcgen05_persistent_grid_cap tcgen05_persistent_grid_rounds
+    tcgen05_prologue_precopy tcgen05_prologue_xform_warps
     tcgen05_region_ab_stages tcgen05_region_c_stages
     tcgen05_region_pid_types tcgen05_region_split_k
     tcgen05_sched_consumer_wait_mode
@@ -679,7 +687,7 @@ _BASE_CUTE_ACCEPTED = """
     cute_mma_dag cute_mma_dag_aux cute_mma_dag_chain_groups cute_mma_dag_cluster cute_mma_dag_derived
     cute_mma_dag_epilogue cute_mma_dag_exchange cute_mma_dag_loads
     cute_mma_dag_lookahead cute_mma_dag_pass_warps cute_mma_dag_persistent
-    cute_mma_dag_ring_prefetch
+    cute_mma_dag_ring_prefetch cute_mma_dag_fixup_settle cute_mma_dag_side
     cute_mma_dag_partition cute_mma_dag_partition_skew
     cute_mma_dag_boundary_prefetch cute_mma_dag_boundary_prefetch_cold
     cute_mma_dag_boundary_prefetch_ahead
@@ -755,6 +763,7 @@ _BASE_CUTE_ACCEPTED = """
     reduction_fusion reduction_loops static_ranges tcgen05_a_side_k_stats_cache
     tcgen05_a_source
     tcgen05_ab_stages
+    tcgen05_ab_ring_shift
     tcgen05_ab_startup_prefill tcgen05_acc_stages tcgen05_acc_wait_placement
     tcgen05_aux_fragment_hoist tcgen05_aux_load_mode tcgen05_aux_load_placement
     tcgen05_aux_prefetch_subtiles tcgen05_aux_stages tcgen05_batch_raster
@@ -778,6 +787,8 @@ _BASE_CUTE_ACCEPTED = """
     tcgen05_grouped_static_problem_signature tcgen05_grouped_static_reserved_sms
     tcgen05_grouped_worklist_mma_m tcgen05_grouped_worklist_mma_n
     tcgen05_grouped_worklist_orientation tcgen05_grouped_worklist_source_m_tile
+    tcgen05_l2_policy_a tcgen05_l2_policy_b
+    cute_warp_mma_stages cute_warp_mma_aux_load cute_warp_mma_k_split
     tcgen05_l2_swizzle_size tcgen05_large_bn_proof
     tcgen05_layout_overrides_d_store_box_n tcgen05_layout_overrides_epi_tile_m
     tcgen05_layout_overrides_epi_tile_n tcgen05_layout_overrides_smem_swizzle_a
@@ -785,7 +796,8 @@ _BASE_CUTE_ACCEPTED = """
     tcgen05_materialized_pdl tcgen05_member_major tcgen05_merge_roots
     tcgen05_num_epi_warps
     tcgen05_persistence_model
-    tcgen05_persistent_grid_cap tcgen05_prologue_precopy tcgen05_prologue_xform_warps
+    tcgen05_persistent_grid_cap tcgen05_persistent_grid_rounds
+    tcgen05_prologue_precopy tcgen05_prologue_xform_warps
     tcgen05_region_ab_stages tcgen05_region_c_stages
     tcgen05_region_pid_types tcgen05_region_split_k
     tcgen05_sched_consumer_wait_mode

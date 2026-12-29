@@ -6603,6 +6603,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         l2_flush_mode: str | None = None,
         candidate: bool = False,
         central_mean: bool = False,
+        release_l2_pins: bool = False,
     ) -> float | None:
         """Time ``fn`` in the benchmark worker; ``None`` when the worker
         cannot take it (the caller falls back in-process, or a re-timing has
@@ -6666,6 +6667,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             replay_batch_us=replay_batch_us,
             replay_batch_only=replay_batch_us is not None and not candidate,
             central_mean=central_mean,
+            release_l2_pins=release_l2_pins,
         )
         if timeout is None:
             timeout = float(self.settings.autotune_benchmark_timeout)
@@ -7130,6 +7132,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         l2_flush_mode: str | None = None,
         fixed_repetitions: int | None = None,
         central_mean: bool = False,
+        release_l2_pins: bool = False,
     ) -> list[IsolatedBenchmarkTiming] | None:
         if not self._subprocess_benchmark_enabled():
             return None
@@ -7156,6 +7159,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             asked: dict[str, Any] = {}
             if central_mean:
                 asked["central_mean"] = True
+            if release_l2_pins:
+                asked["release_l2_pins"] = True
             try:
                 try:
                     timing = run_job(

@@ -77,6 +77,7 @@ from .benchmarking import _FINAL_L2_FLUSH_ENV
 from .benchmarking import _L2_FLUSH_ENV
 from .benchmarking import _TARGET_REGIME_ENV
 from .benchmarking import KERNEL_TRACE_TICK_US
+from .benchmarking import PER_CALL_FLUSHED_REGIMES
 from .benchmarking import SEARCH_REPLAY_BATCH_US
 from .benchmarking import MirroredBenchmarkTrace
 from .benchmarking import ReplayTimerArgs
@@ -91,6 +92,7 @@ from .benchmarking import final_selection_regime_named
 from .benchmarking import final_selection_second_regime
 from .benchmarking import final_selection_target_regime
 from .benchmarking import graph_replay_reads
+from .benchmarking import host_staging_copies
 from .benchmarking import interleaved_bench
 from .benchmarking import kernel_timer_available
 from .benchmarking import l2_flush_sweep
@@ -110,6 +112,9 @@ from .handoff import _observe_handoff
 from .handoff import _refresh_handoff
 from .input_banks import InputBankError
 from .input_banks import InputBankMemoryError
+from .kernel_args import _alias
+from .kernel_args import _clone_restore_pairs
+from .kernel_args import _map_tensor_leaves
 from .logger import AutotuneLogEntry
 from .logger import AutotuningLogger
 from .logger import capture_output
@@ -2270,7 +2275,10 @@ class _WorkerFinalSelectionMeasurer:
     """Times finalists in the killable benchmark worker (one long-lived
     process, so a hung finalist is reaped instead of hanging the search).
     With ``private_copies`` every finalist reads its own argument copies,
-    which are released when the phase ends."""
+    which are released when the phase ends. With ``release_l2_pins`` the
+    finalists share the worker's cached arguments and every window first
+    displaces the L2 lines that earlier ones pinned
+    (``PopulationBasedSearch._final_selection_shares_arguments``)."""
 
     def __init__(
         self,
@@ -2282,8 +2290,11 @@ class _WorkerFinalSelectionMeasurer:
         l2_flush_mode: str | None = None,
         desc: str = "Final selection",
         central_mean: bool = False,
+        release_l2_pins: bool = False,
     ) -> None:
+        assert not (private_copies and release_l2_pins)
         self.provider = provider
+        self.release_l2_pins = release_l2_pins
         # read the event-timed ``call`` windows by their central mean
         # (``PopulationBasedSearch._final_selection_reads_central_mean``)
         self.central_mean = central_mean
@@ -2359,6 +2370,8 @@ class _WorkerFinalSelectionMeasurer:
             )
         if self.central_mean and l2_flush_mode == "call":
             benchmark = functools.partial(benchmark, central_mean=True)
+        if self.release_l2_pins:
+            benchmark = functools.partial(benchmark, release_l2_pins=True)
         try:
             results = benchmark(
                 [self.fns[index]],
@@ -2386,7 +2399,17 @@ class _WorkerFinalSelectionMeasurer:
 
 class _InProcessFinalSelectionMeasurer:
     """Times finalists in the autotuning process with the backend's steady
-    bench; ``args_by_fn`` holds each finalist's (possibly private) arguments."""
+    bench; ``args_by_fn`` holds each finalist's (possibly private) arguments.
+    With ``pristine``, the caller's arguments, every window starts on their
+    values: the finalists of a per-call flushed selection share one clone of
+    the arguments the kernel writes
+    (``PopulationBasedSearch._final_selection_shares_arguments``), and a
+    window must not be timed on what the rivals' windows left in it. The
+    values are copied into the clone, whose addresses the finalists share,
+    and the window runs on tensor objects of its own on that memory
+    (``kernel_args._alias``): what a finalist's host code does to an
+    argument's layout (``out.t_()``) stays in its window.
+    (The worker's job clones those arguments anew for every window.)"""
 
     def __init__(
         self,
@@ -2399,8 +2422,19 @@ class _InProcessFinalSelectionMeasurer:
         l2_flush_mode: str | None = None,
         timer_kwargs: Mapping[str, object] | None = None,
         central_mean: bool = False,
+        release_l2_pins: bool = False,
+        pristine: Sequence[object] | None = None,
     ) -> None:
         self.fns = list(fns)
+        # What a window copies to start on the caller's values: the storages
+        # of the shared clone with the caller's they were cloned from
+        # (``pristine``; ``kernel_args._clone_restore_pairs``).
+        self.restored: list[tuple[torch.Tensor, torch.Tensor]] = []
+        # Whether a window runs on tensor objects of its own.
+        self.window_objects = False
+        if pristine is not None and not isinstance(args, _PrivateBenchmarkArgs):
+            self.restored = _clone_restore_pairs(args, pristine)
+            self.window_objects = True
         # What the steady bench takes for a per-call flushed window besides
         # the window: the graph replays of a search that settled on them
         # (``PopulationBasedSearch._replay_timer_kwargs``), so its finalists
@@ -2414,6 +2448,10 @@ class _InProcessFinalSelectionMeasurer:
         self.central_mean = (
             central_mean and steady_bench is do_bench and not self.timer_kwargs
         )
+        # (only that timer knows the pins: the finalists of a per-call
+        # flushed selection share ``args``,
+        # ``PopulationBasedSearch._final_selection_shares_arguments``)
+        self.release_l2_pins = release_l2_pins and steady_bench is do_bench
         # the private clones stay alive (with their sacrificial clone) until exit
         self.args: _PrivateBenchmarkArgs | Sequence[object] | None = args
         self.args_by_fn: list[Sequence[object]] = (
@@ -2445,6 +2483,7 @@ class _InProcessFinalSelectionMeasurer:
             clear_jit_fast_path_caches(fn, self.log)
         self.args_by_fn = []
         self.args = None
+        self.restored = []
 
     def warm(self, index: int, duration_ms: int) -> IsolatedBenchmarkTiming:
         return self._bench(index, duration_ms, 1)
@@ -2465,7 +2504,10 @@ class _InProcessFinalSelectionMeasurer:
         rep_ms: int,
         l2_flush_mode: str | None = None,
     ) -> float:
-        run = functools.partial(self.fns[index], *self.args_by_fn[index])
+        args = self.args_by_fn[index]
+        if self.window_objects:
+            args = _map_tensor_leaves(args, _alias)
+        run = functools.partial(self.fns[index], *args)
         kwargs: dict[str, object] = {}
         # a timer that knows the regimes takes the window's, else its own
         if self.l2_flush_mode is not None:
@@ -2474,6 +2516,10 @@ class _InProcessFinalSelectionMeasurer:
             if regime == "call":
                 kwargs.update(self.timer_kwargs)
         central = self.central_mean and kwargs.get("l2_flush_mode") == "call"
+        if self.release_l2_pins:
+            kwargs["release_l2_pins"] = True
+        for target, source in self.restored:
+            target.copy_(source)
         try:
             timing = self.steady_bench(
                 run,
@@ -4575,7 +4621,16 @@ class PopulationBasedSearch(BaseSearch):
         moves to the trace whatever its best reading:
         behind work that the device finishes before the host has queued the
         candidate, an event-timed sample also holds the candidate's launch
-        on the host (``do_bench``), which the trace leaves out.
+        on the host (``do_bench``), which the trace leaves out. So does a
+        search whose best config copies operands on the host ahead of its
+        kernel (``benchmarking.host_staging_copies``: the CuTe backend's
+        staging of a TensorMap-unaligned operand): between events an eager
+        call of it holds PyTorch's dispatch of each copy and the host's gap
+        to the kernel's launch, tens of microseconds that differ from call
+        to call (a GEMM whose launches take 24 us on the device read 68 to
+        183 us), so the events rank no config of it; the trace reads its
+        graph replay, which keeps the device-side gaps only
+        (``benchmarking._launches_several_kernels``).
         The initial population moves with it: every member with a reading
         within the trace's reach (``_settled_reach``: one replay batch of
         kernel time, and beyond it as far as the trace could read a member
@@ -4583,7 +4638,8 @@ class PopulationBasedSearch(BaseSearch):
         the trace (``_read_on_settled_timer``), before anything compares it
         with a traced candidate, and a member the trace cannot read leaves
         ``members`` and ``visited``. It keeps the events
-        when, without a prelude, the best reading is at or above the bound,
+        when, without a prelude or such copies, the best reading is at or
+        above the bound,
         for a ratio objective, in another L2 regime than the per-call flush,
         under ``HELION_BENCHMARK_CUDAGRAPH=1`` (``do_bench`` then times a
         candidate's graph replay and traces nothing), when that worker
@@ -4601,7 +4657,8 @@ class PopulationBasedSearch(BaseSearch):
         A search whose population was not timed in a benchmark worker
         cannot trace (a profiling session stays out of this process). It
         moves to batched CUDA graph replays in this process instead, below
-        a bound of its own (``_settle_on_graph_replays``). So does a search
+        a bound of its own, and at any length where its best config copies
+        operands on the host (``_settle_on_graph_replays``). So does a search
         on ROCm, whose build has no trace timer, in its benchmark worker
         and below the backend's bound
         (``_worker_replays_stand_in_for_the_trace``).
@@ -4651,6 +4708,16 @@ class PopulationBasedSearch(BaseSearch):
             if in_process
             else self.short_kernel_below_us
         )
+        timed = [
+            member for member in members if member.perfs and math.isfinite(member.perf)
+        ]
+        # (the staging counted here is the binding's: its configs all make
+        # those copies, or none does.  A copy that one config chooses, the
+        # CuTe backend's ``tcgen05_prologue_precopy``, is a launch of that
+        # config's ``launch_count`` and is not asked here.)
+        copies_operands = bool(timed) and (
+            host_staging_copies(min(timed, key=lambda member: member.perf).fn) > 0
+        )
         # A kernel long against an event step, read as every search reads
         # one by default (per call flushed, eagerly): the other reasons to
         # keep the events below say that this search cannot trace, not that
@@ -4660,6 +4727,7 @@ class PopulationBasedSearch(BaseSearch):
         self.events_resolve_candidates = (
             self.performance_unit == "ms"
             and self._benchmark_prelude is None
+            and not copies_operands
             and self.best_perf_so_far * 1000.0 >= bound
             and _resolve_l2_flush_mode(None) == "call"
             and not _env_get_bool(_BENCHMARK_CUDAGRAPH_ENV, default=False)
@@ -4669,8 +4737,11 @@ class PopulationBasedSearch(BaseSearch):
             # (behind a flushed prelude any length moves to the trace:
             # an event-timed sample there can hold the launch's host time,
             # ``do_bench``)
+            # (and so does a call that copies operands on the host ahead of
+            # its kernel: between events it holds the host's gaps)
             or not (
                 self._benchmark_prelude is not None
+                or copies_operands
                 or self.best_perf_so_far * 1000.0 < bound
             )
             or _resolve_l2_flush_mode(None) != "call"
@@ -4707,6 +4778,8 @@ class PopulationBasedSearch(BaseSearch):
             f"under {self.short_kernel_below_us:g} us"
             if best_us < self.short_kernel_below_us
             else "behind a benchmark prelude"
+            if self._benchmark_prelude is not None
+            else "a call that copies operands on the host ahead of its kernel"
         )
         provider.trace_search_candidates = True
         self.traces_candidates = True
@@ -4778,7 +4851,11 @@ class PopulationBasedSearch(BaseSearch):
         the process boundary, or ``torch.distributed`` is initialized) and
         whose best initial config reads below ``bound_us``: the backend's
         bound, and at least one replay batch of kernel time
-        (``SEARCH_REPLAY_BATCH_US``).
+        (``SEARCH_REPLAY_BATCH_US``). A best config that copies operands on
+        the host ahead of its kernel comes here at any length
+        (``benchmarking.host_staging_copies``): a replay keeps the
+        device-side gaps of its launches only, as the trace's reading of
+        such a call does.
 
         The trace timer runs in the benchmark worker only (a profiling
         session stays attached to its process), so such a search read every
@@ -4897,6 +4974,11 @@ class PopulationBasedSearch(BaseSearch):
         ):
             return
         best_us = self.best_perf_so_far * 1000.0
+        why = (
+            f"under {bound_us:g} us"
+            if best_us < bound_us
+            else "a call that copies operands on the host ahead of its kernel"
+        )
         provider.replay_search_candidates = True
         self.replays_candidates = True
         with (
@@ -4917,9 +4999,8 @@ class PopulationBasedSearch(BaseSearch):
                 else "CUDA graph replays read none of the initial configs"
             )
             self.log(
-                f"The best initial config reads {best_us:.1f} us (under "
-                f"{bound_us:g} us), but {reason}: timing this search's "
-                "candidates with CUDA events"
+                f"The best initial config reads {best_us:.1f} us ({why}), but "
+                f"{reason}: timing this search's candidates with CUDA events"
             )
             return
         where = (
@@ -4928,9 +5009,9 @@ class PopulationBasedSearch(BaseSearch):
             else "this search times its candidates in this process"
         )
         self.log(
-            f"The best initial config reads {best_us:.1f} us (under "
-            f"{bound_us:g} us) and {where}: timing them by batched CUDA graph "
-            f"replays (best there: {self.best_perf_so_far * 1000.0:.1f} us)"
+            f"The best initial config reads {best_us:.1f} us ({why}) and "
+            f"{where}: timing them by batched CUDA graph replays (best there: "
+            f"{self.best_perf_so_far * 1000.0:.1f} us)"
         )
 
     def _read_on_settled_timer(
@@ -5118,7 +5199,15 @@ class PopulationBasedSearch(BaseSearch):
                 member
                 for member in pending
                 if by_events[id(member)]
-                <= self._settled_reach(addition, best, launch_count(member.fn))
+                <= self._settled_reach(
+                    addition,
+                    best,
+                    # (a copy ahead of the kernel is a launch more that the
+                    # events time with the host's gap behind it; a copy
+                    # kernel's launch is in both counts, which only widens
+                    # the reach)
+                    launch_count(member.fn) + host_staging_copies(member.fn),
+                )
             ]
 
         desc = "Reading the initial population " + (
@@ -5165,7 +5254,8 @@ class PopulationBasedSearch(BaseSearch):
         (``_read_on_settled_timer``): ``addition`` is the best event reading
         of the population, ``best`` the best reading of the other timer and
         ``launches`` the kernels that one call of the member launches
-        (``benchmarking.launch_count``).
+        (``benchmarking.launch_count``), with the copies its host function
+        makes ahead of them (``benchmarking.host_staging_copies``).
 
         An event pair reads what the trace and the graph replays read plus
         what the pair adds to each launch of the call: the launch latency
@@ -6692,15 +6782,62 @@ class PopulationBasedSearch(BaseSearch):
         assert regime is not None
         return regime
 
+    def _final_selection_shares_arguments(
+        self, regime: str, policy: FinalSelectionConfig
+    ) -> bool:
+        """Whether the finalists of a selection that ranks in ``regime``
+        are all timed on one set of the kernel's arguments instead of a
+        private copy each.
+
+        A kernel's time depends on where its operands sit. On a GB300, a
+        5 us GEMM (bf16 1024 x 1024 x 1024 with a bias and ReLU epilogue):
+        four configs, each timed from the trace on five copies of the
+        operands at other addresses, kept one order on every copy, 1.9%
+        from the first to the last, while each moved by 2.8% between the
+        copies (5.10 to 5.25 us; cuBLAS on those copies: 5.12 to 5.25).
+        With a private copy per finalist that spread is each finalist's
+        own: one selection read four configs of one tiling 3.8% apart
+        (4.99 to 5.18 us) that read 0.6 to 1.3% apart on shared operands.
+
+        The copies keep a finalist from reading lines a rival left in L2. A
+        regime that flushes before every timed call
+        (``PER_CALL_FLUSHED_REGIMES``) leaves only the lines a rival loaded
+        or stored with an evict-last hint, which each window displaces
+        before it starts (``do_bench``'s ``release_l2_pins``,
+        ``benchmarking._release_window_l2_pins``), as a search's traced
+        candidate windows and the windows behind a prelude do. Such
+        a selection shares the arguments when that holds for every regime
+        it may time in, the second column's included
+        (``final_selection_second_regime``); a warm regime (``replay``,
+        ``off``) keeps the private copies. Only where the event or trace
+        timer runs the windows, on an NVIDIA device (the pins are its L2's,
+        and so is the measurement above). Elsewhere the selection is as it
+        was: a ROCm build's device keeps its private copies, and a device
+        that is no CUDA device (XPU) never had them
+        (``private_argument_copies_affordable``) and shares its arguments
+        without the release."""
+        if self.kernel.env.device.type != "cuda" or torch.version.hip is not None:
+            return False
+        regimes = [regime]
+        if policy.tiebreak_rounds > 0:
+            second = self._final_selection_second_regime(regime)
+            if second is not None:
+                regimes.append(second)
+        return all(named in PER_CALL_FLUSHED_REGIMES for named in regimes)
+
     def _final_selection_measurer(
         self, finalists: Sequence[PopulationMember], policy: FinalSelectionConfig
     ) -> _FinalSelectionMeasurer:
         """Steady-window timer for the finalists: the killable benchmark worker
         when the search benchmarks in one, otherwise in-process. Both time in
-        the final selection's L2 regime (``_final_selection_regime``)."""
+        the final selection's L2 regime (``_final_selection_regime``), on a
+        private copy of the kernel's arguments per finalist or, in a per-call
+        flushed selection, on one set that every window starts on clean
+        (``_final_selection_shares_arguments``)."""
         provider = self.benchmark_provider
         l2_flush_mode = self._final_selection_regime()
         central_mean = self._final_selection_reads_central_mean(l2_flush_mode)
+        shares_arguments = self._final_selection_shares_arguments(l2_flush_mode, policy)
         window_s = (policy.warmup_ms + policy.rep_ms) / 1000.0
         thermal_s = (policy.thermal_warmup_ms + policy.rep_ms) / 1000.0
         # The timer sizes its repetitions from an estimate pass, so a kernel
@@ -6712,8 +6849,30 @@ class PopulationBasedSearch(BaseSearch):
             3.0 * max(window_s, thermal_s) + 15.0,
         )
         if isinstance(provider, LocalBenchmarkProvider):
-            private_copies = provider.private_argument_copies_affordable(len(finalists))
-            if self._final_selection_in_worker():
+            in_worker = self._final_selection_in_worker()
+            # (A wall-clock worker and a backend's own steady bench do not
+            # know the pins: their finalists keep the copies.  So do those
+            # of a kernel whose custom baseline left alone an argument that
+            # the kernel writes (``_caller_snapshot``): only what the
+            # baseline wrote is cloned and put back, so a finalist would be
+            # timed on what its rivals left in that argument.  And, in this
+            # process, those of a kernel that takes the caller's tensor
+            # objects alone: a shared window runs on objects of its own.)
+            shares_arguments = (
+                shares_arguments
+                and provider._caller_snapshot is None
+                and (
+                    not provider._subprocess_benchmark_uses_wall_clock()
+                    if in_worker
+                    else self._steady_bench() is do_bench
+                    and self.kernel.takes_other_tensor_objects
+                )
+            )
+            private_copies = (
+                not shares_arguments
+                and provider.private_argument_copies_affordable(len(finalists))
+            )
+            if in_worker:
                 provider.register_isolated_candidates(
                     [member.fn for member in finalists],
                     [member.config for member in finalists],
@@ -6725,9 +6884,12 @@ class PopulationBasedSearch(BaseSearch):
                     timeout_s=timeout_s,
                     l2_flush_mode=l2_flush_mode,
                     central_mean=central_mean,
+                    release_l2_pins=shares_arguments,
                 )
         else:
+            # (another provider's finalists share the arguments as they did)
             private_copies = False
+            shares_arguments = False
         if self._input_bank_count > 1:
             raise exc.InvalidAPIUsage(
                 "rotating input banks require isolated final selection"
@@ -6757,6 +6919,8 @@ class PopulationBasedSearch(BaseSearch):
             l2_flush_mode=l2_flush_mode,
             timer_kwargs=self._replay_timer_kwargs(self._steady_bench()),
             central_mean=central_mean,
+            release_l2_pins=shares_arguments,
+            pristine=self.args if shares_arguments else None,
         )
 
     @_retry_without_private_copies
@@ -7989,6 +8153,12 @@ class PopulationBasedSearch(BaseSearch):
             launches = getattr(member.fn, "_helion_cute_launches", None)
             if launches is not None:
                 wrapped._helion_cute_launches = launches  # pyrefly: ignore[missing-attribute]
+            # (and the copies its host function makes ahead of its kernel,
+            # which the generated module names on the kernel object:
+            # ``benchmarking.host_staging_copies``)
+            staging_copies = host_staging_copies(member.fn)
+            if staging_copies:
+                wrapped._helion_cute_host_staging_copies = staging_copies  # pyrefly: ignore[missing-attribute]
             return wrapped
 
         try:
@@ -8126,8 +8296,9 @@ class PopulationBasedSearch(BaseSearch):
         (``_bank_cycle_retimings``), except for its final verification.
 
         With ``candidate_private_args`` every member reads its own copy of the
-        kernel arguments in the one long-lived worker -- the regime of the
-        full-effort final selection: a candidate's L2-resident (or
+        kernel arguments in the one long-lived worker -- as the finalists of
+        a full-effort final selection in a warm regime do
+        (``_final_selection_shares_arguments``): a candidate's L2-resident (or
         ``evict_last``-pinned) input lines cannot become hits for the next
         candidate because the next one reads different addresses. That keeps
         the isolation a fresh process per finalist provided without its cost

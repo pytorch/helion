@@ -678,6 +678,27 @@ def launches_traced_tensors(device_function: DeviceFunction) -> bool:
     )
 
 
+def host_changes_no_tensor_in_place(host: HostFunction) -> bool:
+    """Whether the host code is proven to leave every tensor's storage,
+    shape and strides as they were when the kernel was bound.
+
+    The trace gives each parameter a tensor of its own, so what host code
+    does to one name it does not show on another name of the same tensor
+    (``scratch.set_(fresh)`` with ``scratch`` the operand ``a``;
+    KNOWN_GAPS.md, static-layout-outlives-an-in-place-change-under-another-
+    name). A lowering that addresses an operand by the layout of its
+    binding asks this before it takes a kernel it did not take before:
+    every host statement is one ``read_only_host`` reads
+    through, none of whose calls writes a tensor, in place or otherwise.
+
+    The lists name what torch's own functions and methods do, here as in
+    ``_fresh_tensors``: a tensor subclass that overrides a listed method,
+    or answers a listed function through ``__torch_function__``, can do
+    anything behind the name, and no walk over the statements sees it.
+    """
+    return read_only_host(host) is not None
+
+
 def traced_base_test(env: CompileEnvironment) -> Callable[[torch.Tensor], bool]:
     """A test of whether every launch has a tensor at the residue that the trace has it
     at: an argument of the wrapper or an allocation of its own, in a wrapper that does

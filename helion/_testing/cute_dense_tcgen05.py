@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from collections.abc import Generator
 
     from helion.autotuner.config_generation import ConfigGeneration
+    from helion.autotuner.config_spec import ConfigSpec
     from helion.runtime.kernel import BoundKernel
     from helion.runtime.kernel import Kernel
 
@@ -119,6 +120,18 @@ def gb300_target() -> Generator[None, None, None]:
         assert target_facts.per_cta_smem_capacity_bytes(device) == 232448
         assert target_facts.per_cta_smem_budget_bytes(device) == 203776
         yield
+
+
+def tcgen05_overlay_base(spec: ConfigSpec) -> dict[str, object]:
+    """The config a test overlays the keys of a tcgen05 tile on: the
+    autotune-off default, or the spec's own default where the promoted one
+    is another family's tile (a GEMM of one row takes the register-MMA
+    family's, ``CuteTcgen05DefaultTileHeuristic._single_row_default``),
+    which a tile that names no family would be read as."""
+    default = spec.default_config()
+    if default.config.get("cute_matmul_family", "tcgen05") != "tcgen05":
+        default = spec._base_default_config()
+    return dict(default.config)
 
 
 def _wrapper_plan_assignments(

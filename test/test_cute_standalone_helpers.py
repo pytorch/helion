@@ -400,6 +400,25 @@ def test_helper_submodule_import(
         assert exported[consumer].value() == 9
 
 
+def test_the_staged_operand_copy_is_exported(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A dependency-free export of a kernel with a staged GEMM operand copies
+    # the runtime's ``padded_rows`` with its tables
+    # (``stage_aligned_operands.lower_host_staging_copies``): the copy runs
+    # in a process that cannot import helion. Here on CPU operands, which
+    # take the constant pad; ``TestCuteStagedOperandCopyGpu`` runs the
+    # exported copy on the device.
+    helpers = _Helpers()
+    namespace = helpers.require("helion.runtime.cute.staged_operand", {"padded_rows"})
+    with _standalone_helpers(helpers, {}, monkeypatch) as exported:
+        padded_rows = exported[namespace].padded_rows
+        x = torch.arange(35.0).reshape(5, 7)
+        for operand in (x, x.T.contiguous().T, torch.arange(40.0).reshape(5, 8)):
+            staged = padded_rows(operand, 3, (5, 7))
+            expected = torch.constant_pad_nd(operand, [0, 3])
+            assert staged.stride() == expected.stride()
+            assert torch.equal(staged, expected)
+
+
 @pytest.mark.parametrize(
     ("module_name", "helper_name"),
     (

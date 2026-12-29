@@ -14205,6 +14205,7 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
             k=seed_facts.k_hint,
             dtype=fact.lhs_dtype,
             b_major="row" if seed_facts.b_major == "n" else "col",
+            row_union_proved=analysis.dense_row_union_supported,
         )
         # The footprint of a ring counts the bind's device group tables and
         # the dtype of its output, which these facts hold. They are

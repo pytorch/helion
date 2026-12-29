@@ -3928,6 +3928,146 @@ def test_a_batch_of_unaligned_matrices_keeps_one_cta_tiles() -> None:
     assert not pair_seeded(unaligned)
 
 
+def test_a_batch_of_ragged_matrices_runs_the_pairs_over_a_k_tail() -> None:
+    """A batch of matrices on the persistent 256x256 CTA pairs
+    (``batched_pair_matrix``) keeps them when K ends in a partial k-block past
+    the first: bf16 16 x 1000x1000x1000 ran 49.0 us on the flat one-CTA tiles
+    the search was left with, the pairs on a six-stage 64-deep ring 36.6 to
+    38.7 (cuBLAS 36.7; GB300, CUDA graphs over cold inputs). The pairs are
+    seeded and a sample keeps its tile, its k-block and its ring. A K that
+    whole 64-deep k-blocks cover (1088) is capped to them and runs the
+    whole-K pairs; a batch too small for the pairs (2 x 1000x1000x1000: 32
+    pair tiles on 152 SMs) keeps the flat tiles."""
+    kernel = helion.kernel(batched_gemm, backend="cute", static_shapes=True)
+
+    def spec(batch: int, m: int, n: int, k: int) -> ConfigSpec:
+        args = (
+            torch.empty((batch, m, k), dtype=torch.bfloat16),
+            torch.empty((batch, k, n), dtype=torch.bfloat16),
+        )
+        with gb300_target(), forbid_cuda_work():
+            return kernel._bind_isolated(args).config_spec
+
+    def pair_seeds(config_spec: ConfigSpec) -> list[tuple[list[int], int]]:
+        return [
+            (c.config["block_sizes"], c.config["tcgen05_ab_stages"])
+            for c in config_spec.compiler_seed_configs
+            if c.config.get("tcgen05_cluster_m") == 2
+        ]
+
+    tail = spec(16, 1000, 1000, 1000)
+    state = tail._cute_tcgen05_config
+    constraints = state.cluster_m2_search_constraints
+    assert constraints is not None and constraints.k_tail
+    assert not constraints.allow_edge_k_tail_family
+    assert state.output_edge_persistent_admitted
+    assert not state.batched_pair128_matrix
+    assert repair.cluster_m2_bk_is_valid(64, constraints)
+    assert repair.cluster_m2_bk_is_valid(128, constraints)
+    assert ([1, 256, 256, 64], 6) in pair_seeds(tail)
+    with gb300_target(), forbid_cuda_work():
+        gen = ConfigGeneration(tail)
+        for block_k, stages in ((64, 6), (64, 4), (128, 3)):
+            sample = helion.Config(
+                block_sizes=[1, 256, 256, block_k],
+                pid_type="persistent_interleaved",
+                tcgen05_cluster_m=2,
+                tcgen05_ab_stages=stages,
+                tcgen05_acc_stages=2,
+                tcgen05_persistence_model="static_persistent",
+            )
+            normalized = gen.unflatten(gen.flatten(sample)).config
+            assert normalized["block_sizes"] == [1, 256, 256, block_k]
+            assert normalized["tcgen05_cluster_m"] == 2
+            assert normalized["tcgen05_cluster_n"] == 1
+            assert normalized["tcgen05_ab_stages"] == stages
+            assert normalized["pid_type"] == "persistent_interleaved"
+        # A persistent one-CTA sample has no schedule over the ragged
+        # matrices: it runs flat, as before.
+        one_cta = helion.Config(
+            block_sizes=[1, 128, 256, 64], pid_type="persistent_interleaved"
+        )
+        normalized = gen.unflatten(gen.flatten(one_cta)).config
+        assert normalized["tcgen05_cluster_m"] == 1
+        assert normalized["pid_type"] == "flat"
+    # M ragged alone, a K tail of 72 past one 128-deep k-block
+    assert pair_seeds(spec(16, 1000, 512, 200))
+    # a K of 96 runs 64-deep k-blocks (one whole, one of 32)
+    short = spec(16, 1000, 1000, 96)
+    short_constraints = short._cute_tcgen05_config.cluster_m2_search_constraints
+    assert short_constraints is not None and short_constraints.k_tail
+    assert repair.cluster_m2_bk_is_valid(64, short_constraints)
+    assert not repair.cluster_m2_bk_is_valid(128, short_constraints)
+    assert ([1, 256, 256, 64], 6) in pair_seeds(short)
+    flat = spec(2, 1000, 1000, 1000)
+    assert flat._cute_tcgen05_config.cluster_m_search_choices == (1,)
+    assert not pair_seeds(flat)
+    for k, block_k in ((1024, 128), (1088, 64)):
+        whole = spec(16, 1000, 1000, k)
+        whole_constraints = whole._cute_tcgen05_config.cluster_m2_search_constraints
+        assert whole_constraints is not None and not whole_constraints.k_tail
+        assert whole.block_sizes[3].max_size == block_k
+        assert ([1, 256, 256, 64], 6) in pair_seeds(whole)
+
+
+def test_a_batch_of_whole_pair_tiles_over_a_k_tail_keeps_its_static_search() -> None:
+    """A batch of whole 256x256 matrices takes the plain family's CLC
+    schedule over whole k-blocks, the shapes its CLC pairs were run on.
+    Over a K that ends in a partial k-block the pairs are the ones whose
+    producer zero-fills that k-block (``constraints.k_tail``), run on the
+    static schedules alone: the CLC keys stay off the kernel's surface, and
+    a sampled CLC pair comes back static, on its grid of even rounds."""
+    kernel = helion.kernel(batched_gemm, backend="cute", static_shapes=True)
+
+    def bind(k: int) -> ConfigSpec:
+        args = (
+            torch.empty((384, 256, k), dtype=torch.bfloat16),
+            torch.empty((384, k, 256), dtype=torch.bfloat16),
+        )
+        with gb300_target(), forbid_cuda_work():
+            return kernel._bind_isolated(args).config_spec
+
+    def flat_keys(config_spec: ConfigSpec) -> set[str]:
+        return {key for key, _count, _is_sequence in config_spec.flat_key_layout()}
+
+    whole = bind(1024)
+    whole_state = whole._cute_tcgen05_config
+    whole_constraints = whole_state.cluster_m2_search_constraints
+    assert whole_constraints is not None and not whole_constraints.k_tail
+    assert surface._batched_whole_pair_tiles(whole_state)
+    assert surface._plain_clc_persistence_search_enabled(whole_state)
+    assert "tcgen05_persistence_model" in flat_keys(whole)
+
+    tail = bind(1000)
+    state = tail._cute_tcgen05_config
+    constraints = state.cluster_m2_search_constraints
+    assert constraints is not None and constraints.k_tail
+    assert surface._batched_whole_pair_tiles(state)
+    assert not surface._plain_clc_persistence_search_enabled(state)
+    assert "tcgen05_persistence_model" not in flat_keys(tail)
+    assert not any(
+        seed.config.get("tcgen05_persistence_model") == "clc_persistent"
+        for seed in tail.compiler_seed_configs
+    )
+    with gb300_target(), forbid_cuda_work():
+        gen = ConfigGeneration(tail)
+        sample = helion.Config(
+            block_sizes=[1, 256, 256, 128],
+            pid_type="persistent_interleaved",
+            tcgen05_cluster_m=2,
+            tcgen05_ab_stages=3,
+            tcgen05_persistence_model="clc_persistent",
+            tcgen05_strategy="role_local_with_scheduler",
+            tcgen05_warp_spec_scheduler_warps=1,
+            tcgen05_persistent_grid_rounds="even",
+        )
+        normalized = gen.unflatten(gen.flatten(sample)).config
+    assert normalized["block_sizes"] == [1, 256, 256, 128]
+    assert normalized["tcgen05_cluster_m"] == 2
+    assert normalized["tcgen05_persistence_model"] == "static_persistent"
+    assert normalized["tcgen05_persistent_grid_rounds"] == "even"
+
+
 def _pair128_seeds(config_spec: ConfigSpec) -> set[tuple[int, ...]]:
     """The block sizes of the 128- and 256-row CTA pair seeds."""
     return {

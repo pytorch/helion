@@ -210,6 +210,8 @@ def _grid_strategy_stub(
         _tcgen05_fallback_cluster=lambda: False,
         # (the default cap: ``tcgen05_persistent_grid_cap``)
         _tcgen05_persistent_grid_cap=lambda: "sm_pairs",
+        # (every cluster the cap admits: ``tcgen05_persistent_grid_rounds``)
+        tcgen05_launches_even_grid=lambda: False,
         _tcgen05_max_active_clusters_var=lambda: "_MAX_ACTIVE_CLUSTERS",
         pid_info=(None,) * pid_axes,
         grid_size_expr="_NUM_SM",

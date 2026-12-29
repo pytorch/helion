@@ -46,6 +46,7 @@ from ..strategies import TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY
 from ..strategies import TCGEN05_NUM_EPI_WARPS_CONFIG_KEY
 from ..strategies import TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY
 from ..strategies import TCGEN05_WARP_SPEC_C_INPUT_WARPS_KEY
+from ..tcgen05_constants import TCGEN05_AB_RING_SHIFT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_AUX_LOAD_MODE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_AUX_LOAD_MODE_SIMT
 from ..tcgen05_constants import TCGEN05_AUX_LOAD_MODE_TMA
@@ -74,6 +75,9 @@ from ..tcgen05_constants import TCGEN05_GROUPED_FULL_COVERAGE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_RUNTIME_DIRECT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_STATIC_PROBLEM_SIGNATURE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_STATIC_RESERVED_SMS_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_L2_POLICY_A_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_L2_POLICY_B_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_L2_POLICY_NONE
 from ..tcgen05_constants import TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_WARP_REGISTER_REALLOCATION_CONFIG_KEY
@@ -139,6 +143,11 @@ class Tcgen05Knobs:
     aux_load_mode: object | None
     aux_load_placement: object | None
     clc_query_pacing: object
+    # The L2 cache policy of each operand's TMA loads.
+    l2_policy_a: object
+    l2_policy_b: object
+    # Stages moved from A's ring to B's (0: one ring for both operands).
+    ab_ring_shift: object
     c_store_mode: object
     epilogue_layout: object
     ab_startup_prefill: object
@@ -213,6 +222,13 @@ class Tcgen05Knobs:
             clc_query_pacing=config.get(
                 TCGEN05_CLC_QUERY_PACING_CONFIG_KEY, TCGEN05_CLC_QUERY_PACING_TILE
             ),
+            l2_policy_a=config.get(
+                TCGEN05_L2_POLICY_A_CONFIG_KEY, TCGEN05_L2_POLICY_NONE
+            ),
+            l2_policy_b=config.get(
+                TCGEN05_L2_POLICY_B_CONFIG_KEY, TCGEN05_L2_POLICY_NONE
+            ),
+            ab_ring_shift=config.get(TCGEN05_AB_RING_SHIFT_CONFIG_KEY, 0),
             c_store_mode=config.get(
                 TCGEN05_C_STORE_MODE_CONFIG_KEY, TCGEN05_C_STORE_MODE_NORMAL
             ),

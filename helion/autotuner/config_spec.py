@@ -2168,6 +2168,14 @@ class ConfigSpec:
         # ring's refill its idle warps prefetch the tiles' source lines into
         # L2 (``cute_mma_dag_ring_prefetch``); None without such a loop.
         self.cute_mma_dag_ring_prefetch: EnumFragment | None = None
+        # The fixup grid's exchange round: the cycles a CTA lets pass ahead
+        # of its first read of the row tile's records
+        # (``cute_mma_dag_fixup_settle``); None without such a round.
+        self.cute_mma_dag_fixup_settle: EnumFragment | None = None
+        # The region programs' side vectors along a fragment's columns (a
+        # layer norm's weight and bias): staged in shared memory or read as
+        # global packets (``cute_mma_dag_side``); None without one.
+        self.cute_mma_dag_side: EnumFragment | None = None
         # The tcgen05 region renderer's thread-block cluster over a
         # full-slice fragment axis; None where the program has no such axis.
         self.cute_mma_dag_cluster: EnumFragment | None = None

@@ -20,7 +20,10 @@ from ....autotuner.config_fragment import ConfigSpecFragment
 from ....autotuner.config_fragment import EnumFragment
 from ....autotuner.config_fragment import IntegerFragment
 from ....exc import InvalidConfig
+from ..cute_warp_mma_gemm import WARP_MMA_AUX_LOAD_KEY
 from ..cute_warp_mma_gemm import WARP_MMA_FAMILY_KEY
+from ..cute_warp_mma_gemm import WARP_MMA_K_SPLIT_KEY
+from ..cute_warp_mma_gemm import WARP_MMA_STAGES_KEY
 from ..cute_warp_mma_gemm import WARP_MMA_WARPS_KEY
 from ..dense_aligned_n import SWAP_AB_KEY
 from ..dense_aligned_n import TILE_N_KEY
@@ -39,6 +42,7 @@ from ..strategies import TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY
 from ..strategies import TCGEN05_LEGAL_L2_SWIZZLE_SIZES
 from ..strategies import TCGEN05_NUM_EPI_WARPS_CONFIG_KEY
 from ..strategies import TCGEN05_PERSISTENT_GRID_CAP_CONFIG_KEY
+from ..strategies import TCGEN05_PERSISTENT_GRID_ROUNDS_CONFIG_KEY
 from ..strategies import TCGEN05_STRATEGY_CONFIG_KEYS
 from ..tcgen05.knobs import AB_STAGES_KEY
 from ..tcgen05.knobs import ACC_STAGES_KEY
@@ -49,6 +53,7 @@ from ..tcgen05.knobs import GROUPED_WORKLIST_ORIENTATION_KEY
 from ..tcgen05.knobs import MATERIALIZED_PDL_KEY
 from ..tcgen05_constants import TCGEN05_A_SIDE_K_STATS_CACHE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_A_SOURCE_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_AB_RING_SHIFT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_ACC_WAIT_PLACEMENT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_AUX_FRAGMENT_HOIST_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_AUX_LOAD_MODE_CONFIG_KEY
@@ -87,6 +92,7 @@ from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MMA_M_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_L2_POLICY_CONFIG_KEYS
 from ..tcgen05_constants import TCGEN05_LARGE_BN_PROOF_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_LONG_N_SWEEP_L2_GROUPING
 from ..tcgen05_constants import TCGEN05_LONG_N_SWEEP_MIN_TILES
@@ -154,6 +160,12 @@ class Tcgen05ClusterM2SearchConstraints(NamedTuple):
     # the final selection's per-call timing misranks when they split that K
     # (``search_plan.enable_cute_tcgen05_search``).
     whole_k: bool = False
+    # When True, the CTA pairs also take a K that ends in a partial k-block
+    # past the first (``static_k > bk``): a batch of matrices ragged against
+    # the 256x256 pair tile, whose role-local TMA producer zero-fills the last
+    # k-block (``search_plan.enable_cute_tcgen05_search``; ``cute_mma``'s
+    # ``_ragged_batched_pair_config``).
+    k_tail: bool = False
 
 
 class Tcgen05AbStagesThreeSearchConstraints(NamedTuple):
@@ -416,11 +428,17 @@ CUTE_TCGEN05_TUNABLE_KEYS: tuple[str, ...] = (
     TCGEN05_C_STORE_MODE_CONFIG_KEY,
     TCGEN05_NUM_EPI_WARPS_CONFIG_KEY,
     TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY,
+    *TCGEN05_L2_POLICY_CONFIG_KEYS,
+    TCGEN05_AB_RING_SHIFT_CONFIG_KEY,
     TCGEN05_BATCH_RASTER_CONFIG_KEY,
     TCGEN05_PERSISTENT_GRID_CAP_CONFIG_KEY,
+    TCGEN05_PERSISTENT_GRID_ROUNDS_CONFIG_KEY,
     TCGEN05_CLC_QUERY_PACING_CONFIG_KEY,
     WARP_MMA_FAMILY_KEY,
     WARP_MMA_WARPS_KEY,
+    WARP_MMA_STAGES_KEY,
+    WARP_MMA_AUX_LOAD_KEY,
+    WARP_MMA_K_SPLIT_KEY,
     # Pipeline and launch knobs with seeds, search fragments or a default
     # the normalizer fills (the tunables formerly filed as diagnostics).
     TCGEN05_AUX_LOAD_MODE_CONFIG_KEY,
@@ -528,6 +546,14 @@ def _tcgen05_mma_impl_allowed() -> bool:
         "auto",
         "tcgen05",
     )
+
+
+def _mma_impl_unforced() -> bool:
+    """Whether HELION_CUTE_MMA_IMPL leaves the MMA implementation to the
+    compiler (``auto``). Every other value names one, ``tcgen05`` included:
+    ``cute_mma._choose_mma_impl`` then takes it where it fits the tile and
+    the universal MMA where it does not. Read per call for tests."""
+    return os.environ.get("HELION_CUTE_MMA_IMPL", "auto").strip().lower() == "auto"
 
 
 def _tile_in_fragments(

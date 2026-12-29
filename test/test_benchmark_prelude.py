@@ -929,6 +929,8 @@ def test_a_traced_window_behind_a_sequence_reads_from_the_end_of_its_work(
         ),
     )
     monkeypatch.setattr(benchmarking, "_release_l2_pins", lambda buffer: None)
+    # (the stand-in flush buffer is a name: a window's release reads it)
+    monkeypatch.setattr(benchmarking, "_window_release_buffer", lambda buffer: buffer)
     monkeypatch.delenv("HELION_BENCHMARK_CUDAGRAPH", raising=False)
 
     def recorded(

@@ -447,6 +447,11 @@ def test_the_render_of_a_pinned_record_is_unchanged() -> None:
         ' "tcgen05_layout_overrides_d_store_box_n": null}'
     )
     config = _strict(bound, helion.Config.from_dict(winner))
+    # (Normalization names the knobs that are newer than the record, at the
+    # values that render its kernel: operands loaded without an L2 policy,
+    # the cap grid.)
+    winner.update(tcgen05_l2_policy_a="none", tcgen05_l2_policy_b="none")
+    winner.update(tcgen05_persistent_grid_rounds="cap")
     assert dict(config.config) == winner
     pointwise, gemm = _stages(bound, config)
     assert "griddepcontrol_wait" in pointwise

@@ -4,7 +4,10 @@ A one-tile CTA whose A and B rows hold at most
 ``TCGEN05_OPERAND_L2_PREFETCH_MAX_LINES`` 128-byte lines (a one-CTA tile up to
 ``tcgen05_one_cta_l2_prefetch_max_lines``) prefetches them into L2 from its
 A/B-load warps before ``griddepcontrol_wait``, K-major rows shared by several
-tiles split among them (``cute_mma._build_operand_l2_prefetch``), and a flat
+tiles split among them (``cute_mma._build_operand_l2_prefetch``), or, beside a
+clustered kernel's hoisted one-shot TMA-load role, from its last epilogue warp
+behind the tensor-memory allocation barrier and only while the launch's
+dependency is pending (``tcgen05_side_l2_prefetch_warp``), and a flat
 one-CTA kernel's
 epilogue warps prefetch its CTA's footprint there
 (``cute_mma._build_flat_operand_l2_prefetch``). A grid of larger footprints
@@ -31,7 +34,9 @@ import pytest
 import torch
 
 import helion
+from helion._compiler.ast_extension import statement_from_string
 from helion._compiler.cute.cute_mma import _build_tma_l2_prefetch
+from helion._compiler.cute.cute_mma import _gate_l2_prefetch_batches
 from helion._compiler.cute.cute_mma import _InitialPrefetchTmaArgs
 from helion._compiler.cute.cute_mma import _tcgen05_pdl_l2_warmup_kblocks
 from helion._compiler.cute.tcgen05_constants import tcgen05_last_wave_idle_sms
@@ -61,6 +66,29 @@ def _default_code(m: int, n: int, k: int, **overrides: object) -> str:
         bound = plain_mm_into._bind_isolated(bf16_mm_args(m, n, k))
         values = {**bound.config_spec.default_config().config, **overrides}
         return bound.to_code(helion.Config(**values))
+
+
+_PENDING = "not cute.arch.mbarrier_test_wait(tcgen05_l2_warm_release, cutlass.Int32(0))"
+
+
+def _side_prefetch_block(code: str) -> str:
+    """The block in which an epilogue warp issues the operand prefetch of a
+    hoisted one-shot kernel: from its ``if`` to the last line under it."""
+    lines = code.splitlines()
+    params = next(
+        index
+        for index, line in enumerate(lines)
+        if "_l2_pf_tile_sched_params = " in line
+    )
+    # the warp, then the test that the dependency is pending
+    assert lines[params - 2].startswith("    if "), lines[params - 2]
+    assert lines[params - 1] == f"        if {_PENDING}:", lines[params - 1]
+    end = next(
+        index
+        for index in range(params, len(lines))
+        if not lines[index].startswith("        ")
+    )
+    return "\n".join(lines[params - 2 : end])
 
 
 def test_a_small_one_tile_footprint_lands_in_l2_before_the_wait() -> None:
@@ -162,6 +190,128 @@ def test_a_prefetching_one_tile_kernel_keeps_the_prefix_join() -> None:
     assert "\n    cutlass.pipeline.pipeline_init_wait(" not in hoisted
 
 
+def test_a_hoisted_one_shot_role_leaves_the_prefetch_to_an_epilogue_warp() -> None:
+    # bf16 2048x256x512 on 64 full pair tiles of 128x64 (one tile per CTA, no
+    # edge: the one-shot kernel, whose TMA-load role block sits right behind
+    # the cluster's init arrive). Its TMA-load warp (5) goes from its init
+    # wait and first acquire straight to the dependent-launch wait and its
+    # loads, and arrives on the release barrier behind its first stage's
+    # loads. The last of the four epilogue warps (3) initializes that
+    # barrier, and behind the tensor-memory allocation barrier it binds the
+    # CTA's tile under names of its own and issues the prefetch, the block
+    # and each batch of lines only while the barrier is pending.
+    code = _default_code(2048, 256, 512)
+    arrive = code.index("cutlass.pipeline.pipeline_init_arrive(")
+    warp = (
+        "    if cute.arch.make_warp_uniform(cute.arch.warp_idx()) == "
+        "cutlass.Int32({}):\n"
+    )
+    role = code.index(warp.format(5), arrive)
+    block = _side_prefetch_block(code)
+    side = code.index(block)
+    # the barrier: allocated and initialized by the prefetching warp ahead of
+    # the cluster's rendezvous (warp 0's init chain is the longest)
+    init = (
+        "    tcgen05_l2_warm_release = cute.arch.alloc_smem(cutlass.Int64, 1)\n"
+        "    if tcgen05_warp_idx == cutlass.Int32(3):\n"
+        "        with cute.arch.elect_one():\n"
+        "            cute.arch.mbarrier_init(tcgen05_l2_warm_release, 1)\n"
+    )
+    assert code.index(init) < arrive
+    # the TMA-load role: no prefetch; the wait, the first stage's loads, the
+    # arrive (no producer count: the stage has advanced it), the second stage
+    alloc_wait = code.index("tcgen05_tmem_allocator.wait_for_alloc()")
+    assert role < alloc_wait < side
+    role_block = code[role:alloc_wait]
+    assert "cute.arch.prefetch(" not in role_block
+    wait = role_block.index("cute.arch.griddepcontrol_wait()")
+    first_stage = role_block.index("cute.copy(tma_atom_a, ", wait)
+    release = role_block.index(
+        "        if tcgen05_tma_warp:\n"
+        "            with cute.arch.elect_one():\n"
+        "                cute.arch.mbarrier_arrive(tcgen05_l2_warm_release)\n"
+    )
+    assert first_stage < release < role_block.index("cute.copy(tma_atom_a, ", release)
+    assert code.count("cute.arch.mbarrier_arrive(tcgen05_l2_warm_release)") == 1
+    # the block: behind the allocation barrier, ahead of the pointer retrieval
+    assert side < code.index("tcgen05_tmem_allocator.retrieve_ptr(")
+    assert block.startswith(warp.format(3) + f"        if {_PENDING}:\n")
+    assert "cute.arch.griddepcontrol_wait()" not in block
+    # the warp's own scheduler and tile: the role's parameters, renamed
+    # coordinates (it binds the tile's offsets again in its epilogue role)
+    for line in (
+        "_l2_pf_tile_sched = cutlass.utils.StaticPersistentTileScheduler.create(",
+        "_l2_pf_work_tile = ",
+        "virtual_pid_l2_pf = ",
+        "tile_offset_0_l2_pf = pid_0_l2_pf * _BLOCK_SIZE_0",
+        "tile_offset_1_l2_pf = pid_1_l2_pf * _BLOCK_SIZE_1",
+        (
+            "tcgen05_l2_pf_index = tile_offset_0_l2_pf + tcgen05_l2_pf_rank * "
+            "cutlass.Int32(64) + tcgen05_l2_pf_row"
+        ),
+    ):
+        assert line in block, line
+    assert "tile_offset_0 " not in block and "tile_offset_1 " not in block
+    assert code.count("cute.arch.prefetch(") == block.count("cute.arch.prefetch(") == 2
+    # the block's test, and one in each operand loop (two iterations of 32
+    # A rows, one of the 32 B rows: a test in front of each iteration)
+    assert block.count(_PENDING) == 1 + 2
+    assert (
+        "                for tcgen05_l2_pf_i in cutlass.range_constexpr(2):\n"
+        f"                    if {_PENDING}:\n"
+    ) in block
+    assert code.count(_PENDING) == block.count(_PENDING)
+    # An M edge keeps 1500x384x384 off the one-shot form (no hoisted role):
+    # its TMA-load warp keeps the prefetch ahead of its wait
+    # (``test_a_small_one_tile_footprint_lands_in_l2_before_the_wait``).
+    edge = _default_code(1500, 384, 384)
+    assert "_l2_pf_tile_sched_params" not in edge
+    assert "tcgen05_l2_warm_release" not in edge
+
+
+def test_the_batches_of_a_prefetch_loop_stand_behind_the_release_test() -> None:
+    # (``_gate_l2_prefetch_batches``.) A loop of at most
+    # ``TCGEN05_SIDE_L2_PREFETCH_BATCHES`` (4) iterations tests in front of
+    # each; a longer one issues its iterations in four batches (16: four of
+    # four; 10: three of three and one), each behind a test. The loops
+    # inside a batch stay as they were.
+    names = iter(("batch_a", "batch_b"))
+    gated = _gate_l2_prefetch_batches(
+        statement_from_string(
+            "if True:\n"
+            "    lane = cute.arch.lane_idx()\n"
+            "    for i in cutlass.range_constexpr(2):\n"
+            "        for k in cutlass.range_constexpr(8):\n"
+            "            f(i, k)\n"
+            "    if True:\n"
+            "        for j in cutlass.range_constexpr(16):\n"
+            "            g(j)\n"
+            "    for m in cutlass.range_constexpr(10):\n"
+            "        h(m)"
+        ),
+        release="release",
+        names=lambda name: next(names),
+    )
+    pending = "not cute.arch.mbarrier_test_wait(release, cutlass.Int32(0))"
+    assert ast.unparse(gated) == (
+        "if True:\n"
+        "    lane = cute.arch.lane_idx()\n"
+        "    for i in cutlass.range_constexpr(2):\n"
+        f"        if {pending}:\n"
+        "            for k in cutlass.range_constexpr(8):\n"
+        "                f(i, k)\n"
+        "    if True:\n"
+        "        for batch_a in cutlass.range_constexpr(4):\n"
+        f"            if {pending}:\n"
+        "                for j in cutlass.range_constexpr(batch_a * 4, min(16, batch_a * 4 + 4)):\n"
+        "                    g(j)\n"
+        "    for batch_b in cutlass.range_constexpr(4):\n"
+        f"        if {pending}:\n"
+        "            for m in cutlass.range_constexpr(batch_b * 3, min(10, batch_b * 3 + 3)):\n"
+        "                h(m)"
+    )
+
+
 @pytest.mark.parametrize(
     "shape",
     (
@@ -221,7 +371,8 @@ def test_a_one_cta_tile_prefetches_its_own_rows() -> None:
     # each CTA its whole tile's rows (rank 0): bf16 1536x384x256 on 72 one-CTA
     # tiles of 128x64, whose 128 A rows and 64 B rows hold four lines each
     # (768 in all), between the TMA-load warp's first acquire and its
-    # dependent-launch wait.
+    # dependent-launch wait. (No cluster: the TMA-load warp keeps the
+    # prefetch on the one-shot kernel too, ``tcgen05_side_l2_prefetch_warp``.)
     code = _code(
         1536,
         384,
@@ -235,6 +386,7 @@ def test_a_one_cta_tile_prefetches_its_own_rows() -> None:
         tcgen05_persistence_model="static_persistent",
     )
     assert "CtaGroup.ONE" in code
+    assert "_l2_pf_tile_sched_params" not in code
     pf = code.index("tcgen05_l2_pf_rank = cutlass.Int32(0)")
     wait = code.index("cute.arch.griddepcontrol_wait()", pf)
     assert (
@@ -394,6 +546,58 @@ def test_a_one_wave_2x2_cluster_prefetches_its_pairs_tiles() -> None:
     assert "tcgen05_l2_pf_" not in many
 
 
+def test_a_hoisted_2x2_cluster_leaves_the_prefetch_to_an_epilogue_warp() -> None:
+    # bf16 1024x512x512 (A K-major, B N-major) on eight full 2x2 clusters of
+    # 256x64 tiles: one tile per CTA and no edge, so the one-shot kernel,
+    # whose last epilogue warp takes the prefetch as a pair's does
+    # (``test_a_hoisted_one_shot_role_leaves_the_prefetch_to_an_epilogue_warp``).
+    # Its block binds the cluster's tile and both ranks under names of its
+    # own: the CTA's rank in its pair and the pair's rank in the cluster,
+    # which halves the A rows a CTA prefetches.
+    code = _code(
+        1024, 512, 512, lhs_k_major=True, rhs_k_major=False, **CLUSTER_2X2_256x64
+    )
+    assert "_helion_cute_cluster_shape = (2, 2, 1)" in code
+    block = _side_prefetch_block(code)
+    for line in (
+        "_l2_pf_tile_sched = cutlass.utils.StaticPersistentTileScheduler.create(",
+        "_l2_pf_work_tile = ",
+        "virtual_pid_l2_pf = ",
+        "tile_offset_0_l2_pf = pid_0_l2_pf * _BLOCK_SIZE_0",
+        "tile_offset_1_l2_pf = pid_1_l2_pf * _BLOCK_SIZE_1",
+        (
+            "tcgen05_l2_pf_rank = cute.arch.make_warp_uniform("
+            "cute.arch.block_idx_in_cluster()) & cutlass.Int32(1)"
+        ),
+        (
+            "tcgen05_l2_pf_rank_n = cute.arch.make_warp_uniform("
+            "cute.arch.block_idx_in_cluster()) >> cutlass.Int32(1) & cutlass.Int32(1)"
+        ),
+        # A: the CTA's 64 rows of its pair's 128, at the pair's half
+        (
+            "tcgen05_l2_pf_index = tile_offset_0_l2_pf + tcgen05_l2_pf_rank * "
+            "cutlass.Int32(128) + tcgen05_l2_pf_rank_n * cutlass.Int32(64) + "
+            "tcgen05_l2_pf_row"
+        ),
+        # B: one line per K index at the CTA's 32 columns
+        (
+            "tcgen05_l2_pf_point = tile_offset_1_l2_pf + tcgen05_l2_pf_rank * "
+            "cutlass.Int32(32) + cutlass.Int32(0)"
+        ),
+    ):
+        assert line in block, line
+    assert "tile_offset_0 " not in block and "tile_offset_1 " not in block
+    # every prefetch of the kernel: 8 lines a row of A, one of B per K index
+    assert code.count("cute.arch.prefetch(") == block.count("cute.arch.prefetch(")
+    assert block.count("cute.arch.prefetch(") == 8 + 1
+    # the block's test, and one in each operand loop (A's two iterations,
+    # B's sixteen in four batches)
+    assert block.count(_PENDING) == 1 + 2
+    assert "for tcgen05_l2_pf_batch in cutlass.range_constexpr(4):" in block
+    assert code.count(_PENDING) == block.count(_PENDING)
+    assert code.count("cute.arch.mbarrier_arrive(tcgen05_l2_warm_release)") == 1
+
+
 def test_a_one_wave_2x2_cluster_warms_like_a_pair() -> None:
     # bf16 4096x1024x1024 (K-major) on 256x256 tiles in 2x2 clusters: 64
     # tiles, 128 CTAs, leave 20 of the target's SMs idle; the grid's first
@@ -505,22 +709,27 @@ def test_a_mixed_major_pair_prefetches_its_ctas_half_of_the_tile() -> None:
     # 0.934 / 0.950 without, 1.111 / 1.108 with (its RC twin's K-major pair,
     # which took the prefetch already, 1.10-1.12).
     code = _code(1024, 256, 512, lhs_k_major=False, rhs_k_major=True, **PAIR_128x64)
-    pf = code.index("tcgen05_l2_pf_rank = ")
-    wait = code.index("cute.arch.griddepcontrol_wait()", pf)
-    block = code[pf:wait]
-    assert block.startswith(
+    # (32 full pair tiles: the one-shot kernel, the prefetch on its last
+    # epilogue warp)
+    block = _side_prefetch_block(code)
+    assert (
         "tcgen05_l2_pf_rank = cute.arch.make_warp_uniform("
         "cute.arch.block_idx_in_cluster()) & cutlass.Int32(1)"
-    )
+    ) in block
     # A: one line per K index at the CTA's 64-row half of the pair's M tile
     assert (
-        "tcgen05_l2_pf_point = tile_offset_0 + tcgen05_l2_pf_rank * "
+        "tcgen05_l2_pf_point = tile_offset_0_l2_pf + tcgen05_l2_pf_rank * "
         "cutlass.Int32(64) + cutlass.Int32(0)"
     ) in block
-    assert "for tcgen05_l2_pf_i in cutlass.range_constexpr(16):" in block
+    # (the 16 K iterations in four batches, each behind the release test)
+    assert (
+        "for tcgen05_l2_pf_i in cutlass.range_constexpr("
+        "tcgen05_l2_pf_batch * 4, min(16, tcgen05_l2_pf_batch * 4 + 4)):"
+    ) in block
+    assert block.count(_PENDING) == 1 + 2
     # B: the CTA's 32 rows of the pair's 64-row N tile, eight lines each
     assert (
-        "tcgen05_l2_pf_index = tile_offset_1 + tcgen05_l2_pf_rank * "
+        "tcgen05_l2_pf_index = tile_offset_1_l2_pf + tcgen05_l2_pf_rank * "
         "cutlass.Int32(32) + tcgen05_l2_pf_row"
     ) in block
     assert block.count("cute.arch.prefetch(") == 1 + 8
@@ -1071,6 +1280,24 @@ def test_the_warm_up_depth_follows_the_ring_the_k_extent_and_the_line_budget() -
         )
         == 6
     )
+    # the even grid of ``tcgen05_persistent_grid_rounds`` runs 72 pairs in
+    # both waves and leaves 8 SMs idle, enough for the eight warming CTAs;
+    # 146 tiles leave 12 idle SMs behind the cap grid's second wave and 6
+    # behind the even grid's 73 pairs
+    plan = _warmup_plan(1000, 9216, 2304, stages=8, pair_m=256, pair_n=256)
+
+    def warm_waves(work_ctas: int, *, even_rounds: bool) -> int:
+        return _tcgen05_pdl_l2_warmup_kblocks(
+            plan,
+            work_ctas=work_ctas,
+            num_sm=152,
+            one_tile_per_cta=False,
+            even_rounds=even_rounds,
+        )
+
+    assert warm_waves(288, even_rounds=True) == 6
+    assert warm_waves(292, even_rounds=False) == 6
+    assert warm_waves(292, even_rounds=True) == 0
     # under four lines per row: none
     assert warm(_warmup_plan(8000, 9000, 2048, stages=8), idle_sms=8) == 0
     # the lines, not the k-blocks: three 128-deep k-blocks warm six lines per
@@ -1115,6 +1342,9 @@ def test_the_idle_sms_are_those_the_previous_calls_last_wave_leaves() -> None:
     assert idle(288, num_sm=152) == 16
     # three waves, 72 pairs in the last
     assert idle(448, num_sm=152) == 8
+    # no SM pair (a device whose SM count could not be read reports one SM):
+    # no wave to count, where the pair grid's size used to divide by zero
+    assert idle(16, num_sm=1) == 0
 
 
 FLAT_64x8 = {

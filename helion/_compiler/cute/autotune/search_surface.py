@@ -91,6 +91,7 @@ from ..cute_mma_dag import MMA_DAG_DERIVED_KEY
 from ..cute_mma_dag import MMA_DAG_EARLY_TMEM_RETIREMENT_KEY
 from ..cute_mma_dag import MMA_DAG_EPILOGUE_KEY
 from ..cute_mma_dag import MMA_DAG_EXCHANGE_KEY
+from ..cute_mma_dag import MMA_DAG_FIXUP_SETTLE_KEY
 from ..cute_mma_dag import MMA_DAG_KEY
 from ..cute_mma_dag import MMA_DAG_KEY_CLIP_KEY
 from ..cute_mma_dag import MMA_DAG_KEYS
@@ -105,6 +106,7 @@ from ..cute_mma_dag import MMA_DAG_PROBABILITY_SCHEDULE_KEY
 from ..cute_mma_dag import MMA_DAG_QUERY_TMA_KEY
 from ..cute_mma_dag import MMA_DAG_RELEASE_LEAD_KEY
 from ..cute_mma_dag import MMA_DAG_RING_PREFETCH_KEY
+from ..cute_mma_dag import MMA_DAG_SIDE_KEY
 from ..cute_mma_dag import MMA_DAG_SLEEP_WAITS_KEY
 from ..cute_mma_dag import MMA_DAG_SLOT_RELEASE_KEY
 from ..cute_mma_dag import MMA_DAG_SPLIT_KEY
@@ -132,8 +134,10 @@ from ..cute_register_subblocks import PREFETCH_KEY as RSB_PREFETCH_KEY
 from ..cute_register_subblocks import ROLL_KEY as RSB_ROLL_KEY
 from ..cute_register_subblocks import WARPS_KEY as RSB_WARPS_KEY
 from ..cute_warp_mma_gemm import MATMUL_FAMILY_TCGEN05
+from ..cute_warp_mma_gemm import MATMUL_FAMILY_WARP_MMA
 from ..cute_warp_mma_gemm import WARP_MMA_FAMILY_KEY
 from ..cutedsl_compat import fixed_l2_evict_last_store_policy_supported
+from ..cutedsl_compat import hinted_cp_async_available
 from ..cutedsl_compat import readonly_packet_load_supported
 from ..direct_affine_plan import DIRECT_AFFINE_ORDINARY_SCHEDULE
 from ..direct_affine_plan import direct_affine_schedule_choices
@@ -251,6 +255,8 @@ from ..tcgen05_config import surface
 from ..tcgen05_config.knobs import GROUPED_SPECIALIZED_INT
 from ..tcgen05_constants import TCGEN05_GROUPED_MODE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_MODE_WORKLIST_NM
+from ..tcgen05_constants import TCGEN05_L2_POLICY_CONFIG_KEYS
+from ..tcgen05_constants import TCGEN05_L2_POLICY_NONE
 from ..tcgen05_constants import TCGEN05_PROLOGUE_PRECOPY_CONFIG_KEY
 from ..tcgen05_flat_grouped_config import CONVERTER_WARPS as GROUPED_RNA_WARPS
 from ..tcgen05_flat_grouped_config import K_KEY as GROUPED_RNA_K_KEY
@@ -7765,6 +7771,8 @@ def normalize_strategy(
 ) -> None:
     if fix_invalid:
         repair.fix_search_config(config_spec.tcgen05, config)
+        # (after the family is settled)
+        _fix_batched_operand_policy_search_config(config_spec, config, {})
 
     repair.normalize_strategy(
         config_spec.tcgen05,
@@ -7778,6 +7786,9 @@ def normalize_strategy(
     repair.validate_cp_async_a_config(
         config_spec.tcgen05, config, fix_invalid=fix_invalid
     )
+    # (after the strategy's rules: they settle the A/B-load warps that a
+    # ring per operand runs on)
+    repair.normalize_ab_ring_shift(config_spec.tcgen05, config, fix_invalid=fix_invalid)
     _normalize_cute_flash(config_spec, config, fix_invalid=fix_invalid)
     _normalize_cute_flash_gated(config_spec, config, fix_invalid=fix_invalid)
     _normalize_cute_flash_bwd(config_spec, config)
@@ -8255,6 +8266,14 @@ def cute_flat_fields(
             fields["load_eviction_policies"] = EnumFragment(
                 (*batched, empty), search_choices=tuple(batched)
             )
+            # The operand policies would put the same word on the same
+            # copies (``surface.batched_tma_hints``): one coordinate, this
+            # one. They stay beside it where the search also draws the
+            # register-MMA family, whose packets carry a policy and take no
+            # hint (``_fix_batched_operand_policy_search_config``).
+            if not _register_rows_carry_operand_policies(config_spec):
+                for key in TCGEN05_L2_POLICY_CONFIG_KEYS:
+                    fields.pop(key, None)
         if config_spec.tcgen05.grouped_warp_mma_search_supported:
             # A grouped worklist search also measures flat warp alternatives.
             # Preserve their physical thread layout across flatten/unflatten;
@@ -9302,6 +9321,12 @@ def cute_flat_fields(
         prefetch_fragment = config_spec.cute_mma_dag_ring_prefetch
         if prefetch_fragment is not None:
             fields[MMA_DAG_RING_PREFETCH_KEY] = prefetch_fragment
+        settle_fragment = config_spec.cute_mma_dag_fixup_settle
+        if settle_fragment is not None:
+            fields[MMA_DAG_FIXUP_SETTLE_KEY] = settle_fragment
+        side_fragment = config_spec.cute_mma_dag_side
+        if side_fragment is not None:
+            fields[MMA_DAG_SIDE_KEY] = side_fragment
         cluster_fragment = config_spec.cute_mma_dag_cluster
         if cluster_fragment is not None:
             fields[MMA_DAG_CLUSTER_KEY] = cluster_fragment
@@ -9605,7 +9630,15 @@ def trim_reference_config(config_spec: ConfigSpec, config: Config) -> None:
 
 
 def seed_configs(config_spec: ConfigSpec) -> list[Config]:
-    seed_configs = seeds.autotune_seed_configs(config_spec.tcgen05)
+    seed_configs = seeds.even_round_seed_configs(
+        config_spec.tcgen05,
+        seeds.ring_shift_seed_configs(
+            config_spec.tcgen05,
+            seeds.streamed_operand_seed_configs(
+                config_spec.tcgen05, seeds.autotune_seed_configs(config_spec.tcgen05)
+            ),
+        ),
+    )
     if config_spec.cute_flash_search_enabled:
         seed_configs.extend(cute_flash_seed_configs(config_spec))
     if config_spec.cute_flash_gated_search_enabled:
@@ -9638,6 +9671,90 @@ def _batched_tma_slots(spec: ConfigSpec) -> tuple[int, ...]:
     if len(operands) != 2 or set(operands.values()) != {"lhs", "rhs"}:
         return ()
     return tuple(operands)
+
+
+def _register_rows_carry_operand_policies(spec: ConfigSpec) -> bool:
+    """Whether a search of this kernel draws the register-MMA family where
+    its packets carry the operand L2 policies (hinted ``cp.async``:
+    ``repair._pin_warp_mma_inert_knobs``). Beside a batch's hints
+    (``_batched_tma_slots``) the policies are then coordinates
+    of the search, for that family's rows."""
+    return spec.tcgen05.warp_mma_admitted and hinted_cp_async_available()
+
+
+def _fix_batched_operand_policy_search_config(
+    spec: ConfigSpec, config: dict[str, object], overrides: Mapping[str, object]
+) -> tuple[str, ...]:
+    """Return the operand L2 policies to ``none`` on a row of a batch's
+    search that is not the register-MMA family's, where the search draws
+    the policies beside the hints (``cute_flat_fields``), and name the keys
+    returned. The TMA copies of such a row take the hint, and a policy
+    without one is the hint's word on the same copies under a second name;
+    the family's row takes no hint (``_prepare_tma_policies``). So each row
+    has one coordinate for one word. The family is the one the overrides
+    name, where they name one: they are layered over the row behind the fix
+    pass (``_reconcile_overridden_cache_policies`` runs this again there).
+    A policy the overrides name stays, and a config outside a search may
+    name one on the copies (``repair._normalize_operand_l2_policy``)."""
+    family = overrides.get(WARP_MMA_FAMILY_KEY, config.get(WARP_MMA_FAMILY_KEY))
+    if not (
+        _batched_tma_slots(spec)
+        and _register_rows_carry_operand_policies(spec)
+        and family != MATMUL_FAMILY_WARP_MMA
+    ):
+        return ()
+    returned = tuple(
+        key
+        for key in TCGEN05_L2_POLICY_CONFIG_KEYS
+        if key not in overrides
+        and config.get(key, TCGEN05_L2_POLICY_NONE) != TCGEN05_L2_POLICY_NONE
+    )
+    for key in returned:
+        config[key] = TCGEN05_L2_POLICY_NONE
+    return returned
+
+
+def _reconcile_overridden_cache_policies(
+    spec: ConfigSpec, config: dict[str, object], overrides: Mapping[str, object]
+) -> None:
+    """Fit a decoded row to overrides (``autotune_config_overrides``) that
+    name a cache policy for the TMA copies of a batch
+    (``surface.batched_tma_hints``). One copy takes one, and a row that
+    drew the other spelling beside the override's would be refused
+    (``repair._normalize_operand_l2_policy``): an operand policy the
+    overrides name takes the row's hints off the copies, and a hint they
+    name returns the row's operand policies to ``none``. Overrides that
+    name both are refused, as any config that does. Overrides that name
+    the family settle it behind the fix pass, which judged the row by the
+    family it drew: the row is held to its family's word once more."""
+    _fix_batched_operand_policy_search_config(spec, config, overrides)
+    state = spec.tcgen05
+    if (
+        not state.search_enabled
+        or not surface.batched_tma_hints(state)
+        or config.get(WARP_MMA_FAMILY_KEY) == MATMUL_FAMILY_WARP_MMA
+    ):
+        return
+    policy = any(
+        overrides.get(key, TCGEN05_L2_POLICY_NONE) != TCGEN05_L2_POLICY_NONE
+        for key in TCGEN05_L2_POLICY_CONFIG_KEYS
+    )
+    hint = repair._names_staged_load_hint(dict(overrides))
+    if policy and not hint:
+        policies = config.get("load_eviction_policies")
+        if isinstance(policies, str):
+            # One hint for every load, as a config from outside the flat
+            # fields may spell it.
+            if policies in STAGED_LOAD_L2_HINTS:
+                del config["load_eviction_policies"]
+        elif isinstance(policies, (list, tuple)):
+            config["load_eviction_policies"] = [
+                "" if value in STAGED_LOAD_L2_HINTS else value for value in policies
+            ]
+    elif hint and not policy:
+        for key in TCGEN05_L2_POLICY_CONFIG_KEYS:
+            if key in config and key not in overrides:
+                config[key] = TCGEN05_L2_POLICY_NONE
 
 
 def _searched_grouped_tma_slots(spec: ConfigSpec) -> tuple[int, ...]:
@@ -9676,6 +9793,11 @@ def _prepare_tma_policies(state: CuteTcgen05Config, config: dict[str, object]) -
     else:
         slots = _batched_tma_slots(state.config_spec)
         if not slots:
+            return
+        if config.get(WARP_MMA_FAMILY_KEY) == MATMUL_FAMILY_WARP_MMA:
+            # The register-MMA family issues no TMA copy, and its packets take
+            # no hint: they carry the operand policies.
+            config.pop("load_eviction_policies", None)
             return
         values = config.get("load_eviction_policies")
         if isinstance(values, (list, tuple)) and len(values) == 3:
@@ -10305,6 +10427,9 @@ class CuteSearchSurface(BackendSearchSurface):
         returned = surface.repair_search_proposal(
             config_spec.tcgen05, config, overrides
         )
+        returned += _fix_batched_operand_policy_search_config(
+            config_spec, config, overrides
+        )
         returned += _repair_tma_search_policies(config_spec, config, overrides)
         return (
             returned
@@ -10343,6 +10468,7 @@ class CuteSearchSurface(BackendSearchSurface):
                 f"a search of this scalar-keyed worklist requires {GROUPED_SPECIALIZED_INT}=True"
             )
         surface.mark_scalar_offset_pair(config_spec.tcgen05, config)
+        _reconcile_overridden_cache_policies(config_spec, config, overrides)
         _repair_tma_search_policies(config_spec, config, overrides)
         reopen_load_hint_forms(config, overrides)
         reopen_pointer_packets(config_spec, config, overrides)

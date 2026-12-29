@@ -3,8 +3,10 @@
 A kernel whose CTAs meet in a global workspace (the ``cute_mma_dag`` fixup
 split, tcgen05 split-K, the sync counters of merged barrier phases, the
 cached row statistics of a tcgen05 side K-reduction) takes
-the address of a launcher-owned buffer: partial slabs, which are written
-before they are read, and arrival counters, which only ever grow, or the
+the address of a launcher-owned buffer: partial slabs and counters.
+Split-K's slabs are written before they are read; the fixup split's hold
+tagged records, which a launch tells from another launch's and from a
+zeroed word.  The counters (arrivals, tickets) only ever grow, or the
 launch that counted puts them back to zero itself (a persistent split-K's
 reducer, the last consumer tile of a merged sync, the last N tile of a
 side K-reduction's row slot).  So the buffer is zeroed
@@ -21,7 +23,8 @@ An eager launch enqueues that fill on its stream once. A CUDA graph gets a
 buffer of its own, and a fill on the capturing stream is recorded as a node
 of the graph, which every replay then repeats ahead of the kernel: 1.2 us
 for the 132 KiB of a matmul + layernorm fixup grid on GB300, where the
-kernel takes 26 us. A capture cannot zero the buffer elsewhere either: CUDA
+kernel takes 26 us (measured when a partial was one fp32 word; a tagged
+record is two). A capture cannot zero the buffer elsewhere either: CUDA
 bars the capturing thread from the calls a capture cannot record. So, as
 for the partition workspaces (``paged_partition``, whose procedure and
 reasons these spares share), a capture adopts a spare that was zeroed

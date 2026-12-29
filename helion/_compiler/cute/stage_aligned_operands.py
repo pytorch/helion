@@ -15,11 +15,65 @@ rewrites such kernels to re-lay the offending operand out on the host::
     x = torch.constant_pad_nd(x, [0, 63])[..., :4097]
 
 a row-major copy whose row stride is a 128-byte multiple and whose logical
-shape is unchanged (the slice bounds the view, so the pad columns are never
-read). The copy is a fresh allocation at storage offset 0, which the TMA
-proof accepts (``_fresh_tensors`` lists ``torch.constant_pad_nd`` as a fresh
-factory). It costs one read and one write of the operand per call, against
-a GEMM that reads the operand once per output tile column.
+shape is unchanged (the slice bounds the view, so the pad columns are not
+read by a kernel that stays inside its operand). The copy is a fresh
+allocation at storage offset 0, which the TMA proof accepts
+(``_fresh_tensors`` lists ``torch.constant_pad_nd`` as a fresh factory). It
+costs one read and one write of the operand per call, against a GEMM that
+reads the operand once per output tile column.
+
+That statement is what type propagation and every proof over the host code
+read. ``torch.constant_pad_nd`` itself fills the padded rows and then copies
+the operand into them through PyTorch's generic strided copy, which computes
+every element's offset: 20 + 65 us for a bf16 [768, 197, 197] operand on
+GB300 (394-byte rows), ahead of a 23 us GEMM. The generated host function
+makes the copy another way (``CuteBackend.finalize_host_statements``), and
+each staging statement has one lowering:
+
+* An operand of a 16-bit dtype, or an fp32 one of a tcgen05 GEMM, whose
+  rows have a small positive last-axis stride (at most 16 bytes between
+  consecutive elements along the inner axis, so each 32-byte L2 sector
+  serves at least two elements: strides 1..8 at 16 bits), or run along the
+  axis before it (``w.mT``, copied as ``w`` unless it is a large A or shares
+  its left operand with a right operand stored or copied by rows), with
+  offsets that fit Int32 (``_admitted_staged_copy``), is copied
+  by a small kernel emitted into the same module
+  (``lower_host_staged_copies``): the host allocates the padded rows
+  uninitialized and the kernel writes each row once with 16-byte stores,
+  23 us there. The pad columns stay unwritten: every reader addresses the
+  K-wide slice, whose TensorMap zero-fills the K tail itself.
+* Every other operand staged by rows (one whose inner stride is wider than
+  those 16 bytes; an fp32 one off tcgen05, which the copy kernel leaves to
+  PyTorch; an FP8 or int8 one, whose dtype the copy kernel does not spell)
+  is handed to the runtime's copy (``lower_host_staging_copies``), here
+  fp32 rows of K = 4097::
+
+      x = _cute_padded_rows(x, 31, (4097, 4097))[..., :4097]
+
+  which returns the tensor ``torch.constant_pad_nd(x, [0, 31])`` returns,
+  element for element (the pad columns are zero), and makes it with less
+  work for the operand the kernel was bound with: ``torch.cat`` of the
+  operand and a block of zero pad columns that lives across calls is one
+  launch of a kernel that walks rows (``helion.runtime.cute.staged_operand``,
+  which also says which operands keep the constant pad).
+* Of those, an operand whose pad is wider than its rows keeps the statement
+  as the pass wrote it: the block of zero columns that the runtime keeps
+  would be larger than the operand. So does a copy by columns that the copy
+  kernel does not take, and every operand of a binding
+  whose code an unversioned AOT bundle may hold: the bundle's standalone
+  export takes the constant pad and not the import of the runtime's copy.
+
+The kernel object records how many operands a call copies, whichever
+lowering makes the copy (``<kernel>._helion_cute_host_staging_copies``,
+``host_metadata.post_kernel_metadata_statements``): each copy runs launches
+ahead of the kernel's own (the module's copy kernel, or PyTorch's), which
+the autotuner's timers read (``benchmarking.host_staging_copies``).
+
+The statements are the first of the generated host function, so a copy holds
+the operand as the call passed it, and the device code reads the copy. An
+operand that host code of the kernel may change afterwards through another
+name of the same tensor (a second argument, a global, a helper) is therefore
+left in place: condition (5) below.
 
 An argument is eligible for staging when it (1) has rank 2 or 3, static
 strides and nonempty dimensions, (2) fails the
@@ -63,20 +117,6 @@ unaligned row stride or a shifted A with aligned row pitch, the search can
 also time the copy and the dot together. ``generate_precopied_gemm`` only
 changes a stride if the GEMM reads the copy through a TensorMap. Dynamic shapes are left alone;
 ``cute_stage_unaligned_operands=False`` disables the pass.
-
-``torch.constant_pad_nd`` fills the padded rows and then copies the operand
-into them through PyTorch's generic strided copy: 20 + 65 us for a bf16
-[768, 197, 197] operand on GB300 (394-byte rows), ahead of a 23 us GEMM.
-Where the operand's rows have a small positive last-axis stride (at most 16
-bytes between consecutive elements along the inner axis, so each 32-byte L2
-sector serves at least two elements: strides 1..8 for 16-bit dtypes), or run
-along the axis before it (``w.mT``, copied as ``w`` unless it is a large A or
-shares its left operand with a right operand stored or copied by rows), the
-generated host code instead allocates the padded rows uninitialized and
-launches a small copy kernel emitted into the same module
-(``lower_host_staged_copies``), which writes each row once with 16-byte
-stores: 23 us there. The pad columns stay unwritten: every reader addresses
-the K-wide slice, whose TensorMap zero-fills the K tail itself.
 """
 
 from __future__ import annotations
@@ -94,6 +134,7 @@ from torch._subclasses.fake_tensor import FakeTensor
 
 from ... import exc
 from ..ast_extension import ExtendedAST
+from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
 from ..runtime_tensor_guards import _tensor_alias_sources
@@ -121,6 +162,7 @@ if TYPE_CHECKING:
 
     from ...runtime.config import Config
     from ..host_function import HostFunction
+    from ..source_location import SourceLocation
 
 # The existing bind-time policy re-lays out inputs before type
 # propagation. Keep its threshold for multi-dot, batched and ordered
@@ -134,6 +176,9 @@ STAGING_MIN_ELEMENTS = 1 << 18
 # packet-alignment facts.
 STAGED_ALIGNMENT_BYTES = 128
 _TMA_ALIGNMENT_BYTES = 16
+# The generated module's name of ``staged_operand.padded_rows``
+# (``CuteBackend.library_imports``).
+PADDED_ROWS = "_cute_padded_rows"
 
 # (function, positional operand indices, keyword operand names): the two
 # MMA operands only, never the accumulator (``addmm``'s ``input``).
@@ -1588,6 +1633,7 @@ def stage_unaligned_matmul_operands(host: HostFunction) -> bool:
                 node._compiler_inserted = True
         statements.append(statement)
     host.body[:0] = statements
+    cute_env_state(env).host_staging_copies = len(statements)
     return True
 
 
@@ -1610,7 +1656,8 @@ _STAGE_COPY_PACKET_BYTES = 16
 # Admit positive inner strides of at most one 16-byte packet between adjacent
 # elements along the inner axis (strides 1..8 for 16-bit dtypes, so each
 # 32-byte L2 cache sector serves >= 2 elements). Larger strides (such as
-# M-major transposed matrices) keep ``constant_pad_nd``'s tiled copy.
+# an M-major matrix copied by rows) go to the runtime's copy
+# (``lower_host_staging_copies``).
 _STAGE_COPY_MAX_INNER_STRIDE_BYTES = _STAGE_COPY_PACKET_BYTES
 # The copy kernel counts packets and element offsets in Int32, with room
 # above the last packet for the grid-stride loop's final step.
@@ -1686,13 +1733,18 @@ def _staging_call(
 
 def _admitted_staged_copy(statement: ast.AST) -> _StagedCopy | None:
     """The staging copy of ``statement`` (a typed host statement the pass
-    inserted) when the copy kernel can take it: an operand whose last axis, or
-    the last axis of its transpose, has a small positive constant stride (at most
-    ``_STAGE_COPY_MAX_INNER_STRIDE_BYTES`` bytes between consecutive elements:
-    misaligned bases, odd row widths, or small-stride slices such as stride 2,
-    3, 4, or 8), of a dtype the kernel spells, whose packets and element
-    offsets fit Int32. Other staged layouts (an M-major operand re-laid out
-    densely) keep ``constant_pad_nd``, and so do fp32 operands off tcgen05."""
+    inserted) when the copy kernel can take it: an operand whose innermost
+    axis in the order the statement copies it in (its last axis, or its
+    second-to-last where the statement copies by columns, ``.mT``) has a
+    small positive constant stride (at most
+    ``_STAGE_COPY_MAX_INNER_STRIDE_BYTES`` bytes between consecutive
+    elements: misaligned bases, odd row widths, or small-stride slices such
+    as stride 2, 3, 4, or 8), of a dtype the kernel spells, whose packets
+    and element offsets fit Int32. Of the staged operands it does not take
+    (one of another dtype; a wider inner stride; an fp32 one off tcgen05),
+    those copied by rows are the runtime copy's
+    (``lower_host_staging_copies``); one copied by columns keeps its
+    ``torch.constant_pad_nd``."""
     if not (
         isinstance(statement, ExtendedAST)
         and statement._compiler_inserted
@@ -1769,6 +1821,21 @@ def _bounded_copy(copy: _StagedCopy) -> _StagedCopy | None:
     ):
         return None
     return copy
+
+
+def _admitted_staged_copies(
+    host: HostFunction,
+) -> dict[tuple[SourceLocation, str], _StagedCopy]:
+    """The staging statements of ``host.body`` that the copy kernel takes
+    (``_admitted_staged_copy``), by source location and target: what tells
+    their generated statements, in the form code generation kept, from the
+    others."""
+    return {
+        (statement._location, copy.target): copy
+        for statement in host.body
+        if (copy := _admitted_staged_copy(statement)) is not None
+        and isinstance(statement, ExtendedAST)
+    }
 
 
 def stage_copy_kernel_source(name: str, copy: _StagedCopy, *, use_pdl: bool) -> str:
@@ -1991,13 +2058,13 @@ def lower_host_staged_copies(
     kernel launches ahead of the host zero fills' kernels: a kernel whose
     wait moves down behind them (``passes.pdl._late_pdl_wait_names``) starts
     only once their entry waits saw the copies complete.
+
+    Of the staging statements this leaves as they are (operands the copy
+    kernel does not take), those that copy by rows are
+    ``lower_host_staging_copies``'s; one that copies by columns keeps its
+    ``torch.constant_pad_nd``.
     """
-    admitted = {
-        (statement._location, copy.target): copy
-        for statement in host.body
-        if (copy := _admitted_staged_copy(statement)) is not None
-        and isinstance(statement, ExtendedAST)
-    }
+    admitted = _admitted_staged_copies(host)
     env = CompileEnvironment.current()
     precopies = env.config_spec.tcgen05.precopies
     state = cute_env_state(env)
@@ -2091,3 +2158,99 @@ def lower_host_staged_copies(
         assert isinstance(call.func, ast.Attribute)
         emit(copy, ast.unparse(call.func.value), view)
     return result, module
+
+
+def lower_host_staging_copies(
+    host: HostFunction, statements: list[ast.AST]
+) -> list[ast.AST]:
+    """The generated host statements, with the ``torch.constant_pad_nd(x,
+    [0, pad])`` of each staged operand that the copy kernel does not take
+    handed to the runtime's copy: ``PADDED_ROWS(x, pad, <the extents x was
+    bound with>)``.
+
+    One rule gives a staging statement its lowering. The copy kernel takes
+    the operands it admits (``_admitted_staged_copy``: an inner stride of
+    at most 16 bytes in the order the operand is copied in, by rows or by
+    columns, fp16, bf16 or fp32 on tcgen05, offsets within Int32), and
+    ``lower_host_staged_copies`` rewrites their statements. This lowering
+    takes the others that are copied by rows: a wider inner stride along
+    the rows, an fp32 operand off tcgen05, which the copy kernel leaves to
+    PyTorch, and the MMA dtypes that the copy kernel does not spell (FP8,
+    int8); a copy by columns that the copy kernel does not take keeps the
+    constant pad. It leaves an admitted statement alone,
+    so the two never lower one statement, whichever runs first
+    (``CuteBackend.finalize_host_statements`` runs the copy kernel's first).
+
+    The runtime's copy is the constant pad's tensor
+    (``helion.runtime.cute.staged_operand.padded_rows``), so the statement
+    this pass wrote stays what type propagation and the host proofs read,
+    and only the generated host function names the other call. A staging
+    statement is one that this pass inserted, still in the form the pass
+    gave it (``_runtime_copy_operand``). An operand whose pad is wider than
+    its rows (rows of under 64 bytes: fewer than 32 bf16 elements) keeps the
+    constant pad: the block of zero columns that the runtime keeps would be
+    larger than the operand. So does every operand of a host function that
+    binds ``PADDED_ROWS`` itself: a parameter or a local of that name, or
+    the kernel's own name, which the generated module defines behind its
+    imports. The call would read that in the import's place.
+    """
+    if PADDED_ROWS in _bound_names(host) or host.name == PADDED_ROWS:
+        return statements
+    copied = _admitted_staged_copies(host)
+    result: list[ast.AST] = []
+    for statement in statements:
+        operand = _runtime_copy_operand(statement)
+        if operand is not None:
+            name, pad, call = operand
+            tensor = host.params.arguments.get(name)
+            if (
+                isinstance(tensor, torch.Tensor)
+                and pad <= tensor.size(-1)
+                and (cast("ExtendedAST", statement)._location, name) not in copied
+            ):
+                # Only the call is replaced: the statement, its slice and
+                # their source locations stay as codegen wrote them.
+                with cast("ExtendedAST", call):
+                    copy = expr_from_string(
+                        f"{PADDED_ROWS}({name}, {pad}, {tuple(tensor.size())!r})"
+                    )
+                assignment = cast("ExtendedAST", statement)
+                subscript = cast("ExtendedAST", cast("ast.Assign", statement).value)
+                statement = cast(
+                    "ast.AST", assignment.copy(value=subscript.copy(value=copy))
+                )
+        result.append(statement)
+    return result
+
+
+def _runtime_copy_operand(statement: ast.AST) -> tuple[str, int, ast.Call] | None:
+    """``(name, pad, call)`` of a generated staging statement that still
+    names the constant pad, ``name = <torch>.constant_pad_nd(name, [0,
+    pad])[...]``, as ``stage_unaligned_matmul_operands`` inserted it
+    (``_staging_call``, on a statement the compiler inserted): a constant
+    pad that the program wrote stays the program's.  So does a copy by
+    columns (``name = <torch>.constant_pad_nd(name.mT, ...)[...].mT``, the
+    copy kernel's but for a dtype or a stride it does not take): the
+    runtime's copy pads the rows of the operand as it is passed."""
+    if not (
+        isinstance(statement, ExtendedAST)
+        and statement._compiler_inserted
+        and (found := _staging_call(statement)) is not None
+    ):
+        return None
+    name, _view, call, transposed = found
+    if transposed:
+        return None
+    pads = call.args[1]
+    if not (
+        not call.keywords
+        and isinstance(pads, ast.List)
+        and len(pads.elts) == 2
+        and all(
+            isinstance(element, ast.Constant) and type(element.value) is int
+            for element in pads.elts
+        )
+        and cast("ast.Constant", pads.elts[0]).value == 0
+    ):
+        return None
+    return name, cast("int", cast("ast.Constant", pads.elts[1]).value), call

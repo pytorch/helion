@@ -201,6 +201,7 @@ def register_mma_analysis(
     has_leading_passthrough: bool,
     explicit_epi_tile_compatible: bool,
     leading_work_multiplier: int = 1,
+    leading_extent_static: bool = True,
     fixed_block_sizes: tuple[int | None, int | None, int | None] = (None, None, None),
     fixed_n_width: int | None = None,
 ) -> None:
@@ -215,6 +216,7 @@ def register_mma_analysis(
     state.matmul_input_dtype = input_dtype
     state.matmul_has_leading_passthrough = has_leading_passthrough
     state.matmul_leading_work_multiplier = max(1, leading_work_multiplier)
+    state.matmul_leading_extent_static = leading_extent_static
     state.matmul_explicit_epi_tile_compatible = explicit_epi_tile_compatible
 
 
@@ -532,6 +534,43 @@ def _warp_mma_problem(
     return m, n, k, dtype
 
 
+def _warp_mma_whole_k(state: CuteTcgen05Config) -> bool:
+    """Whether the admitted register-MMA GEMM stages its whole K at entry
+    whatever ``cute_warp_mma_stages`` says: the kernels with a cast operand
+    (the ones the tcgen05 family cannot run: ``tcgen05_family_admitted``),
+    whose packets wait in registers for their conversion
+    (``warp_mma_tile_reason``). A GEMM of one row has none
+    (``warp_mma_admission_reason`` refuses a partial M tile beside a cast)
+    and streams K through the family's ring like any other GEMM."""
+    return not state.tcgen05_family_admitted
+
+
+def _warp_mma_whole_m_at_bind(state: CuteTcgen05Config) -> bool:
+    """Whether the admitted register-MMA GEMM was bound to run whole M
+    tiles alone (``warp_mma_tile_reason``'s ``whole_m``): the kernels with
+    a cast operand, the grouped row union, and a kernel whose host code is
+    not proven to change no tensor in place (``host_layouts_bound``, which
+    is False as well in a binding made for an unversioned AOT bundle). Any
+    other plain GEMM's last M tile may be partial. This is what the search
+    surface reads: a search lays its fields out once."""
+    return (
+        _warp_mma_whole_k(state)
+        or state.warp_mma_grouped_extents is not None
+        or not state.host_layouts_bound
+    )
+
+
+def _warp_mma_whole_m(state: CuteTcgen05Config) -> bool:
+    """``_warp_mma_whole_m_at_bind`` as a config meets it: also in a
+    binding that an AOT cache without a structural policy took after it
+    was made (``ConfigSpec.unversioned_aot_owner``). The bundle's export
+    does not take the family's code, and the GEMMs of a partial tile ran
+    the tcgen05 family's there. The K split's field stays in the search
+    surface then, as the searches that exist laid it out, and a config
+    with a partial M tile or a K split is refused or repaired."""
+    return _warp_mma_whole_m_at_bind(state) or state.config_spec.unversioned_aot_owner
+
+
 def register_grouped_row_union_warp_mma(
     state: CuteTcgen05Config,
     env: CompileEnvironment,
@@ -542,6 +581,7 @@ def register_grouped_row_union_warp_mma(
     k: int,
     dtype: torch.dtype,
     b_major: str,
+    row_union_proved: bool,
 ) -> None:
     """Admit the register-MMA family to the proved grouped row-union kernel.
 
@@ -552,10 +592,16 @@ def register_grouped_row_union_warp_mma(
     regime (``detect_warp_mma_gemm`` re-proves the semantics and
     specializes the extents at codegen).  Its 16x8 tiles widen the M / N
     search floors the way the static-shape admission does.
+
+    ``row_union_proved`` is the semantic proof alone
+    (``Tcgen05GroupedWorklistAnalysis.dense_row_union_supported``), not
+    ``state.grouped_row_union_supported``: that flag also holds the device
+    gate of the tcgen05 row-union carrier, whose schedules this family does
+    not use.
     """
     if (
         not state.search_enabled
-        or not state.grouped_row_union_supported
+        or not row_union_proved
         or state.matmul_block_ids is None
         or state.matmul_input_dtype != dtype
         # The body's per-thread interval setup and membership chains
@@ -575,6 +621,7 @@ def register_grouped_row_union_warp_mma(
         num_sms=state.device_sm_count,
         lhs_strides=(k, 1),
         rhs_strides=(n, 1) if b_major == "row" else (1, k),
+        whole_m=True,
     )
     if reason is not None:
         return

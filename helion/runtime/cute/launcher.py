@@ -1275,15 +1275,17 @@ def _mma_dag_fixup_workspace(
     rounds: int,
     slabs: int,
     rows: int,
+    counters: int = 1,
 ) -> torch.Tensor:
-    """The exchange workspace of a ``cute_mma_dag`` fixup split: per partial
-    slab and row tile the ``tiles x rows`` fp32 partials, then one u32
-    arrival counter per row tile (``rounds`` arrivals per launch).  Zeroed once and kept per (device, geometry,
-    stream, capture): the counters only ever grow (a launch's CTAs derive
-    their base from their first ticket), so no launch resets them, and the
+    """The exchange workspace of a ``cute_mma_dag`` fixup split: per slab
+    and row tile ``tiles x rows`` fp32 words of partials (a tagged record
+    takes two slabs), then ``counters`` u32 counters per row tile (its
+    tickets).  Zeroed once and kept per (device, geometry, stream,
+    capture): the counters only ever grow (a launch's CTAs derive its
+    generation from their tickets), so no launch resets them, and the
     cached pointer stays valid for a captured graph."""
     partial_bytes = slabs * tiles * row_tiles * rows * 4
-    counter_bytes = -(-row_tiles * 4 // 256) * 256
+    counter_bytes = -(-row_tiles * 4 * counters // 256) * 256
     stream_handle, capture_id = _cuda_stream_capture_context(device)
     return _cached_exchange_workspace(
         cute_kernel,
@@ -1296,6 +1298,7 @@ def _mma_dag_fixup_workspace(
             rounds,
             slabs,
             rows,
+            counters,
             stream_handle,
             capture_id,
         ),
@@ -5122,6 +5125,7 @@ def _build_cute_schema_and_args(
             rounds=rounds,
             slabs=slabs,
             rows=rows,
+            counters=int(cast("int", plan.get("counters", 1))),
         )
         schema.append(("wrapper_host_scalar", param, "int"))
         exchange_workspaces.append(

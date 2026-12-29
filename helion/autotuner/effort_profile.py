@@ -183,9 +183,19 @@ class FinalSelectionConfig:
     alike, and ranks by the median across rounds. A finalist needs a reading
     in every round to compete; one that fails or misses a round is not timed
     again.
-    Each finalist reads private copies of the kernel arguments when device
-    memory allows, so an L2-resident input of one candidate cannot speed up
-    its rivals.
+    On an NVIDIA CUDA device, where every regime the selection may time in
+    flushes L2 before every timed call and CUDA events or the activity
+    trace time the windows, the finalists share one set of the kernel
+    arguments, and every window first displaces the lines that earlier ones
+    pinned with an evict-last hint: a kernel's time depends on where its
+    operands sit, by more than finalists differ
+    (``PopulationBasedSearch._final_selection_shares_arguments``,
+    ``_final_selection_measurer``). Otherwise (a warm regime, a wall-clock
+    worker, a backend's own steady timer, a ROCm build, a custom baseline
+    that left alone an argument the kernel writes, or, in this process, a
+    kernel that takes the caller's tensor objects alone) each finalist reads
+    private copies of the arguments when device memory allows, so an
+    L2-resident input of one candidate cannot speed up its rivals.
 
     The shortlist is the search's best configs plus every pinned seed,
     whatever the search read for it; a backend whose heuristics plant many

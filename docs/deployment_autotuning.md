@@ -224,7 +224,20 @@ the finishing phase and any backend-specific refinement) the retained
 shortlist is re-timed in the clock regime a deployment timer sees, with a
 thermal warmup, one screen when the shortlist is long, and four rounds of
 500+500 ms steady windows per finalist in alternating order; the median
-across rounds picks the returned config.  (The CuTe backend times each
+across rounds picks the returned config.  On an NVIDIA CUDA device, where
+the selection flushes L2 before every timed call in every regime it may
+time in (the default) and CUDA events or the activity trace time its
+windows, its finalists are timed on one set of the kernel's arguments,
+each window after the L2 lines that earlier windows pinned with evict-last
+hints were displaced: a kernel's time depends on where its operands sit
+(by up to 2.8% for a 5 us GEMM on a GB300, more than finalists differ), so
+a private copy per finalist would rank them by their copies.  A selection
+in a warm regime, one timed by a wall-clock worker or by a backend's own
+steady timer, one on a ROCm build, one of a kernel whose
+`autotune_baseline_fn` left alone an argument that the kernel writes, and
+one in the autotuning process of a kernel that takes the caller's tensor
+objects alone keep the private copies, where device memory allows them.
+(The CuTe backend times each
 window in the benchmark worker per call flushed from the CUDA activity
 trace instead: the warmup and at most 1000 timed calls, traced in one
 session.  A CuTe search that kept CUDA events for its candidates, because
@@ -306,6 +319,17 @@ flush out. On a GB300 the searched configs of memory-bound reductions read
 against 5.25 us), and about the same once every flush is followed by the
 sweep. The option is off by default,
 and searches with it keep their winners apart in the autotune cache.
+Without the option, the windows that share arguments between candidates
+(a search that times its candidates from the CUDA activity trace or, in
+the autotuning process, from batched CUDA graph replays, a search behind a
+benchmark prelude that flushes before every call, a final selection that
+flushes before every call) displace such lines once, before the window,
+with the same sweep over a buffer of its own. A sweep leaves the lines it read in L2 for as
+long as something touches them, so it must not read the buffer the
+window's flushes write: behind one sweep of that buffer a GB300 ran
+cuBLAS's 5 us GEMM 5% slower for the rest of the window, a kernel that
+loads its operands plainly 4% and one that loads them with evict-first
+hints 1%, an order no process that only runs the kernel sees.
 
 Several CuTe configs can generate the same program. When
 `torch.distributed` is initialized, every rank times every config.

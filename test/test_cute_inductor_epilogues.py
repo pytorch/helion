@@ -964,7 +964,10 @@ def test_exposed_erf_epilogue_seeds_two_groups_beside_the_direct_entry() -> None
     the role-local pair on two groups is a seed the search times first: the
     twin of the deepest-ring pair seed, which the search's own
     normalization keeps on two groups and which renders the grouped
-    epilogue."""
+    epilogue. Its 128 pair tiles walk the 74 pairs in two rounds, so the
+    seed list holds it on the even grid (``seeds.even_round_seed_configs``
+    puts each such seed's twin in its place) and the lead, named by value,
+    is that twin."""
     bound = _bind_activation("gelu", 2048, 4096, 3072)
     spec = bound.config_spec
     default = spec.default_config()
@@ -976,6 +979,16 @@ def test_exposed_erf_epilogue_seeds_two_groups_beside_the_direct_entry() -> None
     assert lead.block_sizes == [256, 256, 64]
     assert lead.config["tcgen05_cluster_m"] == 2
     assert lead.config["tcgen05_epi_warp_groups"] == 2
+    assert lead.config["tcgen05_persistent_grid_rounds"] == "even"
+    # the seed as the heuristic names it, which left the list for its twin
+    cap_grid = helion.Config(
+        **{
+            key: value
+            for key, value in lead.config.items()
+            if key != "tcgen05_persistent_grid_rounds"
+        }
+    )
+    assert cap_grid not in spec.compiler_seed_configs
     one_group = {
         key: value
         for key, value in lead.config.items()
@@ -1010,7 +1023,7 @@ def test_exposed_erf_epilogue_seeds_two_groups_beside_the_direct_entry() -> None
     # batched GEMM, whose direct entry is promoted to walk its batches
     # slowest, keeps no second group (the groups need a rank-2 matmul).
     exposed = CuteTcgen05DefaultTileHeuristic.exposed_epilogue_seed_configs
-    assert exposed(bound.env) == [lead]
+    assert exposed(bound.env) == [cap_grid]
     # Nor for facts without an output ring (a row-scatter sink, whose walk
     # runs one group). No kernel has them beside a direct entry today, and a
     # scatter kernel's facts record no erf either
@@ -1022,9 +1035,26 @@ def test_exposed_erf_epilogue_seeds_two_groups_beside_the_direct_entry() -> None
     state.pipeline_smem_facts = facts._replace(no_output_ring=True)
     assert exposed(bound.env) == []
     state.pipeline_smem_facts = facts
-    assert exposed(bound.env) == [lead]
+    assert exposed(bound.env) == [cap_grid]
     spec.compiler_default_config = helion.Config(**one_group)
     assert exposed(bound.env) == []
+
+
+def test_an_exposed_erf_lead_over_a_streamed_operand_carries_its_policy() -> None:
+    """A GELU GEMM one pair tile tall reads every panel of B once, so its
+    seeds load B under ``evict_first``
+    (``seeds.streamed_operand_seed_configs`` puts each seed's twin in its
+    place). The lead is named by value: it is the twin of the two-group
+    seed, not the plain seed that left the list."""
+    spec = _bind_activation("gelu", 256, 32768, 3072).config_spec
+    (lead,) = spec.autotuner_lead_seeds
+    assert lead in spec.compiler_seed_configs
+    assert lead.config["tcgen05_epi_warp_groups"] == 2
+    assert lead.config["tcgen05_l2_policy_b"] == "evict_first"
+    plain = {
+        key: value for key, value in lead.config.items() if key != "tcgen05_l2_policy_b"
+    }
+    assert helion.Config(**plain) not in spec.compiler_seed_configs
 
 
 # Each case fails one term of the gate that the kernel above (GELU,

@@ -8,8 +8,8 @@ to repeat, so a ``cute_cuda_graph`` capture begins by zeroing a spare for
 each eager workspace size in use, and adopts it.
 The bookkeeping is checked with CPU tensors standing in for the buffers;
 the CUDA checks capture a fixup kernel and a split-K kernel and read the
-arrival counters, which grow from replay to replay only where the graph
-holds no fill.
+counters (the fixup grid's tickets, split-K's arrivals), which grow from
+replay to replay only where the graph holds no fill.
 """
 
 from __future__ import annotations
@@ -352,9 +352,10 @@ def _matmul_layernorm(
     return out
 
 
-# Four row tiles of 64 rows over four column tiles: one arrival per column
-# tile, so a launch advances every row tile's counter by the period, 4.
-_ROWS, _TILES, _SLABS, _PERIOD = 64, 4, 2, 4
+# Four row tiles of 64 rows over four column tiles: one ticket per column
+# tile, so a launch advances every row tile's counter by the period, 4.  A
+# partial is a tagged record of eight bytes.
+_ROWS, _TILES, _SLABS, _PERIOD, _RECORD_BYTES = 64, 4, 2, 4, 8
 _FIXUP_ATTRIBUTE = "_helion_mma_dag_fixup_workspace_cache"
 
 
@@ -562,7 +563,7 @@ def _in_use(eager: torch.Tensor) -> tuple[int | None, tuple[int, int]]:
 
 
 def _counters(workspace: torch.Tensor, row_tiles: int = 4) -> list[int]:
-    partial_bytes = _SLABS * _TILES * row_tiles * _ROWS * 4
+    partial_bytes = _SLABS * _TILES * row_tiles * _ROWS * _RECORD_BYTES
     return workspace[partial_bytes:][: row_tiles * 4].view(torch.int32).tolist()
 
 

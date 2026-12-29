@@ -67,6 +67,15 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def _has_sms_for_128_row_pairs(m: int, n: int) -> bool:
+    """Whether the device seeds the 128-row pair family on an ``m x n``
+    grid: where its 256-row pairs take fewer than half the SMs
+    (``repair.plain_pair128_widths``). 2000 x 2000 has 64 of them, so its
+    128-row seeds exist from 130 SMs up; 1000 x 1000 has 16."""
+    sms = torch.cuda.get_device_properties(torch.device(DEVICE)).multi_processor_count
+    return -(-m // 256) * -(-n // 256) < sms // 2
+
+
 def _promotes_b200_defaults() -> bool:
     """The default-tile heuristic promotes on its targets only
     (``CuteTcgen05DefaultTileHeuristic.PROMOTE_TARGETS``), and the default
@@ -562,6 +571,51 @@ class TestCuteTcgen05FlatEdgeGpu(RefEagerTestDisabled, TestCase):
             bound.set_config(config)
             bound(a, b, out)
             torch.testing.assert_close(out, torch.bmm(a, b), rtol=1e-2, atol=1e-1)
+
+    def test_ragged_batched_pair_seeds_run_a_k_tail(self) -> None:
+        # The search's own pair seeds over a batch of ragged matrices whose K
+        # ends in a partial k-block (the planner's ``batched_pair_k_tail``):
+        # 4 x 4 pair tiles a matrix over fifteen 64-deep k-blocks and a tail
+        # of 40 (16 x 1000^3), M ragged alone over a 128-deep k-block and a
+        # tail of 72, and a K of 96 (one 64-deep k-block and half of one).
+        # TMA zero-fills the last k-block and the rows and columns past each
+        # matrix, and the 3-D TMA store clips it. Outputs start as NaN.
+        # Every shape checks that it has such seeds and runs one of them,
+        # the shapes taking the seeds in turn (a compile each).
+        for index, (batch, m, n, k) in enumerate(
+            (
+                (16, 1000, 1000, 1000),
+                (16, 1000, 512, 200),
+                (16, 1000, 1000, 96),
+            )
+        ):
+            a = torch.randn(batch, m, k, device=DEVICE, dtype=torch.bfloat16)
+            b = torch.randn(batch, k, n, device=DEVICE, dtype=torch.bfloat16)
+            out = torch.full(
+                (batch, m, n), float("nan"), device=DEVICE, dtype=torch.bfloat16
+            )
+            bound = _bmm_into.bind((a, b, out))
+            state = bound.config_spec._cute_tcgen05_config
+            self.assertTrue(state.cluster_m2_search_constraints.k_tail)
+            seeds = [
+                seed
+                for seed in bound.config_spec.compiler_seed_configs
+                if seed.get("tcgen05_cluster_m") == 2
+            ]
+            self.assertTrue(seeds, (batch, m, n, k))
+            seed = seeds[index % len(seeds)]
+            code = bound.to_code(seed)
+            self.assertIn("CtaGroup.TWO", code)
+            self.assertIn("tcgen05_gC3d", code)
+            self.assertNotIn("_helion_tcgen05_persistent_total_tiles", code)
+            bound.set_config(seed)
+            bound(a, b, out)
+            torch.testing.assert_close(
+                out,
+                torch.bmm(a.float(), b.float()).to(out.dtype),
+                rtol=1e-2,
+                atol=1e-1,
+            )
 
     def test_ragged_batched_pairs_run_k_tails_and_b_multicast(self) -> None:
         # The persistent pairs over a batch's K tail (on whole tiles, beside
@@ -1337,6 +1391,55 @@ class TestCuteTcgen05RaggedTwoCtaSearch(RefEagerTestDisabled, TestCase):
                 bound(a, b), (a.float() @ b.float()).to(a.dtype), rtol=1e-2, atol=1e-1
             )
 
+    def test_edge_family_128_row_pairs_run_2x2_clusters(self) -> None:
+        # The edge family's 128x128 pair in 2x2 clusters (A multicast across
+        # the two pairs of an M tile) over a partial last N tile and a K
+        # tail: 1000^3 (64 pair tiles, one round), 2000 x 2000 with b
+        # K-major (256 pair tiles on 76 pairs: several rounds on the even
+        # grid) and 1500 x 2200 (a 24-column last N tile). The output starts
+        # as NaN, so a tile left unstored fails the check. A shape runs where
+        # the device seeds the family on its grid.
+        shapes = [
+            shape
+            for shape in (
+                ((1000, 1000, 1000), False, 128, 6),
+                ((2000, 2000, 1000), True, 64, 5),
+                ((1500, 2200, 520), False, 64, 5),
+            )
+            if _has_sms_for_128_row_pairs(*shape[0][:2])
+        ]
+        if not shapes:
+            self.skipTest(
+                "the device seeds the 128-row pair family on none of the grids"
+            )
+        for (m, n, k), b_k_major, block_k, ab_stages in shapes:
+            a = torch.randn(m, k, device=DEVICE, dtype=torch.bfloat16)
+            b = (
+                torch.randn(n, k, device=DEVICE, dtype=torch.bfloat16).T
+                if b_k_major
+                else torch.randn(k, n, device=DEVICE, dtype=torch.bfloat16)
+            )
+            out = torch.full((m, n), float("nan"), device=DEVICE, dtype=torch.bfloat16)
+            bound = plain_mm_into.bind((a, b, out))
+            twins = [
+                seed
+                for seed in bound.config_spec.compiler_seed_configs
+                if seed.get("tcgen05_cta_group") == "two"
+                and seed.get("tcgen05_cluster_n") == 2
+                and seed.config["block_sizes"] == [128, 128, block_k]
+            ]
+            self.assertEqual(len(twins), 1, (m, n, k))
+            (config,) = twins
+            self.assertEqual(config.config["tcgen05_ab_stages"], ab_stages)
+            code = bound.to_code(config)
+            self.assertIn("CtaGroup.TWO, (128, 128)", code)
+            self.assertIn("_launcher(_helion_plain_mm_into, (2, 2, ", code)
+            bound.set_config(config)
+            bound(a, b, out)
+            torch.testing.assert_close(
+                out, (a.float() @ b.float()).to(out.dtype), rtol=1e-2, atol=1e-1
+            )
+
     def test_tall_narrow_edges_run_one_128_row_pair_across_n(self) -> None:
         # The 128-row pair across a whole narrow N
         # (``seeds._narrow_n_stream_pair128_seed_configs``): 39200 rows (306
@@ -1615,7 +1718,9 @@ class TestCuteTcgen05RaggedTwoCtaSearch(RefEagerTestDisabled, TestCase):
                 out, (a.float() @ b.float()).to(out.dtype), rtol=1e-2, atol=1e-1
             )
 
-    def test_output_edge_pairs_clip_the_partial_tiles(self) -> None:
+    def _check_output_edge_pairs(
+        self, cases: tuple[tuple[tuple[int, int, int], list[int], int, str, int], ...]
+    ) -> None:
         # The 16-bit pairs over a partial last M tile (1000 rows: four 256-row
         # pair tiles, the last clipped by the TMA store): the one-wave 256x128
         # pair, a 256x112 pair (56 B rows per CTA, an odd count of 8-row
@@ -1635,18 +1740,6 @@ class TestCuteTcgen05RaggedTwoCtaSearch(RefEagerTestDisabled, TestCase):
         # pair (1000 x 4000 = 4 x 20.8) at the seven AB stages that ring
         # leaves room for: rounds wholly past N store nothing. The output
         # starts as NaN, so a tile left unstored fails the check.
-        cases = (
-            ((1000, 2304, 256), [256, 128, 64], 0, "auto", 4),
-            ((1000, 2048, 256), [256, 256, 64], 0, "two", 4),
-            ((8192, 1000, 512), [256, 256, 64], 0, "two", 4),
-            ((1000, 4000, 512), [256, 256, 64], 192, "two", 7),
-            ((1000, 2048, 256), [256, 128, 64], 112, "two", 4),
-            ((1000, 2880, 256), [256, 256, 64], 160, "two", 4),
-            ((1000, 2560, 256), [256, 256, 64], 144, "two", 4),
-            ((2048, 2000, 256), [256, 256, 64], 240, "two", 4),
-            ((6272, 1024, 512), [256, 256, 64], 176, "two", 8),
-            ((2048, 2000, 256), [256, 256, 64], 208, "two", 4),
-        )
         for (m, n, k), block_sizes, width, cta_group, ab_stages in cases:
             a = torch.randn(m, k, device=DEVICE, dtype=torch.bfloat16)
             b = torch.randn(n, k, device=DEVICE, dtype=torch.bfloat16).T
@@ -1685,6 +1778,30 @@ class TestCuteTcgen05RaggedTwoCtaSearch(RefEagerTestDisabled, TestCase):
             torch.testing.assert_close(
                 out, (a.float() @ b.float()).to(out.dtype), rtol=1e-2, atol=1e-1
             )
+
+    def test_output_edge_pairs_clip_the_partial_tiles(self) -> None:
+        # the widths 32 divides
+        self._check_output_edge_pairs(
+            (
+                ((1000, 2304, 256), [256, 128, 64], 0, "auto", 4),
+                ((1000, 2048, 256), [256, 256, 64], 0, "two", 4),
+                ((8192, 1000, 512), [256, 256, 64], 0, "two", 4),
+                ((1000, 4000, 512), [256, 256, 64], 192, "two", 7),
+                ((1000, 2880, 256), [256, 256, 64], 160, "two", 4),
+            )
+        )
+
+    def test_output_edge_pairs_of_other_widths_clip_the_partial_tiles(self) -> None:
+        # the widths 32 does not divide
+        self._check_output_edge_pairs(
+            (
+                ((1000, 2048, 256), [256, 128, 64], 112, "two", 4),
+                ((1000, 2560, 256), [256, 256, 64], 144, "two", 4),
+                ((2048, 2000, 256), [256, 256, 64], 240, "two", 4),
+                ((6272, 1024, 512), [256, 256, 64], 176, "two", 8),
+                ((2048, 2000, 256), [256, 256, 64], 208, "two", 4),
+            )
+        )
 
     def test_column_major_outputs_clip_the_partial_tiles(self) -> None:
         # The same pairs storing a column-major output: the transposed product
@@ -2094,6 +2211,112 @@ class TestCuteTcgen05RaggedTwoCtaSearch(RefEagerTestDisabled, TestCase):
                 rtol=1e-2,
                 atol=1e-1,
             )
+
+    @unittest.skipUnless(_promotes_b200_defaults(), "pins B200 default tiles")
+    def test_an_epilogue_warps_operand_prefetch_matches_torch(self) -> None:
+        # A one-shot grid of CTA pairs leaves its one-tile operand prefetch
+        # to its last epilogue warp, which issues it behind the
+        # tensor-memory allocation barrier while the launch's dependency is
+        # pending (``tcgen05_side_l2_prefetch_warp``): the autotune-off
+        # default of bf16 2048x256x512 (64 full pairs of 128x64), reading
+        # the output of a 2048x512x256 product. One CUDA graph replays three
+        # such pairs over their own inputs and buffers: each dependent
+        # launch has its CTAs resident while the previous kernel still runs,
+        # so each second kernel prefetches its ``mid`` while the first one
+        # is still writing it (NaN-filled before the replay), and the loads
+        # after its dependent-launch wait must read the written values. A
+        # launch of the second kernel alone (nothing pending: the warp's
+        # test of the release barrier fails) is checked too.
+        c = torch.randn(256, 512, device=DEVICE, dtype=torch.bfloat16).T
+        self._check_an_epilogue_warps_operand_prefetch(2048, c, {})
+
+    @unittest.skipUnless(_promotes_b200_defaults(), "pins B200 default tiles")
+    def test_a_2x2_clusters_epilogue_warp_prefetch_matches_torch(self) -> None:
+        # The same on 2x2 clusters, whose block binds its pair's rank in the
+        # cluster as well: bf16 1024x512x512 over an N-major B on 256x64
+        # tiles (eight clusters of one tile per CTA).
+        c = torch.randn(512, 512, device=DEVICE, dtype=torch.bfloat16)
+        cluster = {
+            "block_sizes": [256, 64, 64],
+            "tcgen05_cluster_m": 2,
+            "tcgen05_cluster_n": 2,
+            "pid_type": "persistent_interleaved",
+            "tcgen05_ab_stages": 2,
+            "tcgen05_flat_role_coordinates": False,
+        }
+        code = self._check_an_epilogue_warps_operand_prefetch(1024, c, cluster)
+        self.assertIn("_helion_cute_cluster_shape = (2, 2, 1)", code)
+        self.assertIn("tcgen05_l2_pf_rank_n = ", code)
+
+    def _check_an_epilogue_warps_operand_prefetch(
+        self, m: int, c: torch.Tensor, overrides: dict[str, object]
+    ) -> str:
+        """Three dependent pairs of ``mid = a @ b; out = mid @ c`` in one
+        CUDA graph, the second kernel (``m`` x 512 by ``c``, its default
+        config under ``overrides``) prefetching ``mid`` from an epilogue
+        warp; its source."""
+        pairs = 3
+        n = c.shape[1]
+        a = [
+            torch.randn(m, 256, device=DEVICE, dtype=torch.bfloat16)
+            for _ in range(pairs)
+        ]
+        b = torch.randn(512, 256, device=DEVICE, dtype=torch.bfloat16).T
+        mid = [
+            torch.empty(m, 512, device=DEVICE, dtype=torch.bfloat16)
+            for _ in range(pairs)
+        ]
+        out = [
+            torch.empty(m, n, device=DEVICE, dtype=torch.bfloat16) for _ in range(pairs)
+        ]
+        first = plain_mm_into.bind((a[0], b, mid[0]))
+        second = plain_mm_into.bind((mid[0], c, out[0]))
+        first.set_config(first.config_spec.default_config())
+        config = helion.Config(
+            **{**second.config_spec.default_config().config, **overrides}
+        )
+        second.set_config(config)
+        code = second.to_code(config)
+        self.assertIn("_l2_pf_tile_sched_params = ", code)
+        self.assertIn(
+            "if not cute.arch.mbarrier_test_wait(tcgen05_l2_warm_release, "
+            "cutlass.Int32(0)):",
+            code,
+        )
+        # compile and load both outside the capture
+        first(a[0], b, mid[0])
+        second(mid[0], c, out[0])
+        torch.cuda.synchronize()
+        torch.testing.assert_close(
+            out[0],
+            (mid[0].float() @ c.float()).to(torch.bfloat16),
+            rtol=1e-2,
+            atol=1e-1,
+        )
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            for i in range(pairs):
+                first(a[i], b, mid[i])
+                second(mid[i], c, out[i])
+        for i in range(pairs):
+            mid[i].fill_(float("nan"))
+            out[i].fill_(float("nan"))
+        torch.cuda.synchronize()
+        graph.replay()
+        torch.cuda.synchronize()
+        for i in range(pairs):
+            expected_mid = (a[i].float() @ b.float()).to(torch.bfloat16)
+            torch.testing.assert_close(mid[i], expected_mid, rtol=1e-2, atol=1e-1)
+            # against the ``mid`` the first kernel wrote (a stale or NaN read
+            # of it would show as whole wrong tiles), not torch's rounding of
+            # it, which the second product would amplify past the tolerance
+            torch.testing.assert_close(
+                out[i],
+                (mid[i].float() @ c.float()).to(torch.bfloat16),
+                rtol=1e-2,
+                atol=1e-1,
+            )
+        return code
 
     def _multi_wave_pair_graph_code(self, m: int, n: int, k: int) -> str:
         # bf16 m x n x k on the 256x256 pair with 6 stages, more tiles than
@@ -2570,7 +2793,11 @@ class TestCuteTcgen05RaggedTwoCtaSearch(RefEagerTestDisabled, TestCase):
 
     def test_the_wide_k_pair_seed_runs_a_k_tail(self) -> None:
         # The [128, 128, 128] ab6 twin of the plain edge seed on a shape whose
-        # K (555) is not a multiple of the K tile.
+        # K (555) is not a multiple of the K tile, on 2x1 clusters and (eight
+        # N tiles: they pair) on 2x2. (The device seeds the family where the
+        # grid's sixteen 256-row pairs take fewer than half its SMs.)
+        if not _has_sms_for_128_row_pairs(777, 999):
+            self.skipTest("the device seeds no 128-row pair on this grid")
         a = torch.randn(777, 555, device=DEVICE, dtype=torch.bfloat16)
         b = torch.randn(555, 999, device=DEVICE, dtype=torch.bfloat16)
         bound = _gemm.bind((a, b))
@@ -2580,39 +2807,78 @@ class TestCuteTcgen05RaggedTwoCtaSearch(RefEagerTestDisabled, TestCase):
             if seed.get("tcgen05_cta_group") == "two"
             and seed.get("block_sizes") == [128, 128, 128]
         ]
-        self.assertEqual(len(seeds), 1)
-        code = bound.to_code(seeds[0])
-        self.assertIn("CtaGroup.TWO", code)
-        bound.set_config(seeds[0])
-        torch.testing.assert_close(
-            bound(a, b), (a.float() @ b.float()).to(a.dtype), rtol=1e-2, atol=1e-1
-        )
-
-    def test_bias_epilogue_runs_the_256_row_pair_family(self) -> None:
-        # Auxiliary epilogues are detected after planning, so a bf16 bias GEMM
-        # at 1000^3 is admitted to the edge family on the 128x128 tile count
-        # but runs the family's 256x256 pairs (the 128-row pair excludes aux
-        # kernels): its cluster_m=2 seeds compile and match torch.
-        a = torch.randn(1000, 1000, device=DEVICE, dtype=torch.bfloat16)
-        b = torch.randn(1000, 1000, device=DEVICE, dtype=torch.bfloat16)
-        bias = torch.randn(1000, device=DEVICE, dtype=torch.bfloat16)
-        bound = _bias_gemm.bind((a, b, bias))
-        spec = bound.config_spec
-        self.assertTrue(spec.tcgen05.aux_kernel_detected)
-        self.assertIn(2, spec._cute_tcgen05_config.cluster_m_search_choices)
-        seeds = [
-            seed
-            for seed in spec.compiler_seed_configs
-            if seed.get("tcgen05_cluster_m") == 2
-        ]
-        self.assertTrue(seeds)
-        expected = (a.float() @ b.float() + bias.float()).to(a.dtype)
+        self.assertEqual([seed.get("tcgen05_cluster_n", 1) for seed in seeds], [1, 2])
         for seed in seeds:
-            self.assertEqual(seed.get("block_sizes")[:2], [256, 256])
+            code = bound.to_code(seed)
+            self.assertIn("CtaGroup.TWO", code)
             bound.set_config(seed)
             torch.testing.assert_close(
-                bound(a, b, bias), expected, rtol=1e-2, atol=1e-1
+                bound(a, b),
+                (a.float() @ b.float()).to(a.dtype),
+                rtol=1e-2,
+                atol=1e-1,
             )
+
+    def test_bias_epilogue_runs_the_edge_familys_pairs(self) -> None:
+        # Auxiliary epilogues are detected after planning, so a bf16 bias GEMM
+        # at 1000^3 is admitted to the edge family on the 128x128 tile count.
+        # A row-vector epilogue runs the family's 128-row pairs (2x1 and 2x2
+        # clusters, the row loaded behind the accumulator wait: every tile on
+        # the clipped TMA store) beside its 256x256 pairs: one seed of each
+        # of the three compiles and matches torch, here and with b K-major on
+        # a grid of several rounds (2000 x 2000: 256 pair tiles). The 256-row
+        # seed runs on every device; the 128-row ones where the device seeds
+        # that family on the grid.
+        for m, n, k, b_k_major in ((1000, 1000, 1000, False), (2000, 2000, 1000, True)):
+            pair128 = _has_sms_for_128_row_pairs(m, n)
+            a = torch.randn(m, k, device=DEVICE, dtype=torch.bfloat16)
+            b = (
+                torch.randn(n, k, device=DEVICE, dtype=torch.bfloat16).T
+                if b_k_major
+                else torch.randn(k, n, device=DEVICE, dtype=torch.bfloat16)
+            )
+            bias = torch.randn(n, device=DEVICE, dtype=torch.bfloat16)
+            bound = _bias_gemm.bind((a, b, bias))
+            spec = bound.config_spec
+            self.assertTrue(spec.tcgen05.aux_kernel_detected)
+            self.assertIn(2, spec._cute_tcgen05_config.cluster_m_search_choices)
+            seeds = [
+                seed
+                for seed in spec.compiler_seed_configs
+                if seed.get("tcgen05_cluster_m") == 2
+            ]
+            self.assertEqual(
+                {
+                    (*seed.config["block_sizes"][:2], seed.get("tcgen05_cluster_n", 1))
+                    for seed in seeds
+                    if seed.get("tcgen05_cta_group") == "two"
+                },
+                {(128, 128, 1), (128, 128, 2)} if pair128 else set(),
+            )
+            self.assertTrue(
+                any(seed.config["block_sizes"][:2] == [256, 256] for seed in seeds)
+            )
+            expected = (a.float() @ b.float() + bias.float()).to(a.dtype)
+            # the first seed of each family: its rows and its N clusters
+            families: dict[tuple[int, int], helion.Config] = {}
+            for seed in seeds:
+                families.setdefault(
+                    (seed.config["block_sizes"][0], seed.get("tcgen05_cluster_n", 1)),
+                    seed,
+                )
+            self.assertEqual(
+                set(families),
+                {(256, 1), (128, 1), (128, 2)} if pair128 else {(256, 1)},
+            )
+            for seed in families.values():
+                if seed.get("tcgen05_cta_group") == "two":
+                    code = bound.to_code(seed)
+                    self.assertIn("tcgen05_tma_store_atom", code)
+                    self.assertNotIn("cute.nvgpu.CopyR2GOp()", code)
+                bound.set_config(seed)
+                torch.testing.assert_close(
+                    bound(a, b, bias), expected, rtol=1e-2, atol=1e-1
+                )
 
     def test_k_tail_defaults_above_the_sm_gate_match_torch(self) -> None:
         # The edge + K-tail default on grids that fill the machine: the 64-deep

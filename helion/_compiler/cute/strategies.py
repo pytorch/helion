@@ -564,6 +564,64 @@ def persistent_grid_cap_from_config(config: Mapping[str, object]) -> str:
     return str(value)
 
 
+# How many clusters a static-persistent tcgen05 launch takes when the problem
+# holds more of them than its cap (``tcgen05_persistent_grid_cap``, or the
+# SMs of a one-CTA or pair grid).  The static scheduler gives cluster ``z``
+# the tiles ``z, z + grid, z + 2 * grid, ...``, so a launch of ``grid``
+# clusters walks ``tiles`` tiles in ``ceil(tiles / grid)`` rounds.  ``cap``
+# (the historical grid) launches every cluster the cap admits,
+# ``min(tiles, cap)``: the clusters past ``tiles % cap`` have no tile in the
+# last round and leave a round early.  ``even`` launches the fewest clusters
+# that need no more rounds, ``ceil(tiles / ceil(tiles / cap))``: fewer CTAs
+# read the operands at a time, and the last round leaves
+# ``rounds * grid - tiles`` of the grid's clusters without a tile, which is
+# fewer than ``rounds`` (512 tiles under a cap of 76: seven rounds, the last
+# on 56 of the 76 clusters, and on 68 of the even grid's 74).  Both grids
+# take the same number of rounds; with at most ``cap`` tiles they are the
+# same grid.  GB300, bf16, one pinned config on either grid, us per call on
+# the matmul sweep's steady timer (a flushed
+# L2 before every call), two processes each: 256x32768x4096 on 256x256x64
+# pairs in 2x2 clusters (64 clusters on the 37 co-resident ones: 27 walk a
+# second tile; even, 32 walk two each) 52.01 -> 51.63 and 51.90 -> 51.59;
+# 512x65536x512 on the same pairs (512 tiles on 76 pairs, seven rounds;
+# even, 74) 28.09 -> 28.06 and 27.93 -> 27.91; bmm 16 x 512x768x1024 on
+# 256x128x64 pairs in 2x2 clusters (96 clusters, three rounds; even, 32)
+# 15.62 -> 15.66 and 15.57 -> 15.57.  A choice of the search, which the
+# seeds of a launch of several rounds start on the even grid.  Two launches
+# keep the cap grid whatever the knob: one with a fallback cluster
+# (``tcgen05_fallback_cluster``: it fills every SM with the clusters and
+# pairs the device forms), and one whose L2 swizzle pads the schedule (the
+# grid then walks more slots than tiles and skips the padding ones, so the
+# rounds of its walk are not the tiles a cluster runs).
+TCGEN05_PERSISTENT_GRID_ROUNDS_CONFIG_KEY = "tcgen05_persistent_grid_rounds"
+TCGEN05_PERSISTENT_GRID_ROUNDS_CAP = "cap"
+TCGEN05_PERSISTENT_GRID_ROUNDS_EVEN = "even"
+TCGEN05_PERSISTENT_GRID_ROUNDS_CHOICES: tuple[str, ...] = (
+    TCGEN05_PERSISTENT_GRID_ROUNDS_CAP,
+    TCGEN05_PERSISTENT_GRID_ROUNDS_EVEN,
+)
+TCGEN05_PERSISTENT_GRID_ROUNDS_DEFAULT = TCGEN05_PERSISTENT_GRID_ROUNDS_CAP
+
+
+def persistent_grid_rounds_from_config(config: Mapping[str, object]) -> str:
+    """Decode ``tcgen05_persistent_grid_rounds`` (default ``cap``)."""
+    value = config.get(
+        TCGEN05_PERSISTENT_GRID_ROUNDS_CONFIG_KEY,
+        TCGEN05_PERSISTENT_GRID_ROUNDS_DEFAULT,
+    )
+    assert value in TCGEN05_PERSISTENT_GRID_ROUNDS_CHOICES, value
+    return str(value)
+
+
+def even_round_grid(tiles: int, cap: int) -> int:
+    """The clusters of ``tcgen05_persistent_grid_rounds="even"``: the fewest
+    whose static walk over ``tiles`` tiles needs no more rounds than ``cap``
+    clusters would (``TCGEN05_PERSISTENT_GRID_ROUNDS_CONFIG_KEY``).  64 tiles
+    under a cap of 37: two rounds either way, on 32 clusters; 512 under 76:
+    seven rounds, on 74."""
+    return -(-tiles // max(1, -(-tiles // cap)))
+
+
 def batch_raster_from_config(config: Mapping[str, object]) -> str:
     """Decode ``tcgen05_batch_raster`` (default ``batch_fastest``)."""
     value = config.get(TCGEN05_BATCH_RASTER_CONFIG_KEY, TCGEN05_BATCH_RASTER_DEFAULT)

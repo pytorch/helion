@@ -173,6 +173,26 @@ def _asserted_view(x: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _transposed_attribute_view(x: torch.Tensor) -> torch.Tensor:
+    y = x.T
+    m, n = y.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        out[tile_m, tile_n] = y[tile_m, tile_n]
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _transposed_function_view(x: torch.Tensor) -> torch.Tensor:
+    y = torch.transpose(torch.t(x), 0, 1).t()
+    m, n = y.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        out[tile_m, tile_n] = y[tile_m, tile_n]
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _absolute_storage_view(x: torch.Tensor) -> torch.Tensor:
     flat = torch.as_strided(x, (x.numel(),), (1,), storage_offset=0)
     out = torch.empty_like(flat)
@@ -206,6 +226,8 @@ def _assert_mutated_view(x: torch.Tensor) -> torch.Tensor:
     [
         _known_view,
         _asserted_view,
+        _transposed_attribute_view,
+        _transposed_function_view,
         _absolute_storage_view,
         _mutated_view,
         _assert_mutated_view,
@@ -227,7 +249,15 @@ def test_host_view_origin_and_effects_are_checked(kernel: Kernel[torch.Tensor]) 
         ),
     ):
         facts = input_view_copy_facts(bound.env, source)
-    assert (facts is not None) == (kernel in (_known_view, _asserted_view))
+    assert (facts is not None) == (
+        kernel
+        in (
+            _known_view,
+            _asserted_view,
+            _transposed_attribute_view,
+            _transposed_function_view,
+        )
+    )
 
 
 @skipUnlessBackends(["cute"])
@@ -472,6 +502,55 @@ class _Limits(Protocol):
 
 _limits = cast("_Limits", ModuleType("limits"))
 _copy = torch.clone
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _picked_transposed_attribute_view(x: torch.Tensor) -> torch.Tensor:
+    y = (x[:, :64].T, x[:, 1:65].T)[_limits.start]
+    m, n = y.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        out[tile_m, tile_n] = y[tile_m, tile_n]
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _picked_transposed_method_view(x: torch.Tensor) -> torch.Tensor:
+    y = (x[:, :64].t(), x[:, 1:65].t())[_limits.start]
+    m, n = y.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        out[tile_m, tile_n] = y[tile_m, tile_n]
+    return out
+
+
+@pytest.mark.parametrize(
+    "kernel", [_picked_transposed_attribute_view, _picked_transposed_method_view]
+)
+@skipUnlessBackends(["cute"])
+def test_a_transposed_view_that_the_wrapper_picks_gets_no_copy_facts(
+    kernel: Kernel[torch.Tensor],
+) -> None:
+    """The binding does not key the index that picks the view, so a later
+    call can launch the one that starts two bytes further on: its placement
+    is not known, and neither spelling of the transpose is followed to the
+    alignment of ``x``."""
+    _limits.start = 0
+    bound = cpu_bind(kernel, (torch.empty((64, 72), dtype=torch.float16),))
+    host = bound.host_function
+    assert host is not None
+    source = _loaded_tensors(bound)[0]
+    bound.env.compiler_fact_specialization_facts |= frozenset({"input_tensor_metadata"})
+    with (
+        bound.env,
+        host,
+        patch(
+            "helion._compiler.cute.input_view_layout.tensor_has_specialized_base_alignment",
+            return_value=True,
+        ),
+    ):
+        assert not bound.env.tensor_placement_is_known(source)
+        assert input_view_copy_facts(bound.env, source) is None
 
 
 def test_conditional_fill_proves_freshness_without_assuming_zero() -> None:

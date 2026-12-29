@@ -316,20 +316,30 @@ class TestAutotunerSearch(AutotunerTestCase):
 
     @pytest.mark.slow
     @onlyBackends(["cute"])
-    def test_short_kernel_search_traces_its_candidates_and_stops_on_ties(self):
+    def test_short_kernel_search_traces_its_candidates_and_walks_on_no_tie(self):
         """A real pattern search of a kernel of a few microseconds on the
         backend that names a short-kernel bound: after its initial
         population the search settles on the trace timer, so its best
         reading leaves out the launch latency that CUDA events read, every
         path decision is taken with a tolerance of at least a tick and a
-        half of the trace's clock, and the path stops well before its
-        generation limit instead of walking on one-tick flips."""
+        half of the trace's clock, and the path walks on only where a
+        neighbor read below its incumbent by more than that, not on
+        one-tick flips.
+
+        How many such steps a path takes is the readings' to say, so the
+        test does not count them: on a GB300 the best neighbor of this
+        kernel read 6 to 15% under an incumbent of 1.5 to 1.7 us in half
+        of the decisions of six runs, at a tolerance of 3%, and a run that
+        walked on at each of the seven decisions its eight generations take
+        failed the count this test made before. That a tie ends a path is
+        checked on readings a test sets
+        (``test_level_rule_and_stop_rule_share_the_timers_tolerance`` in
+        ``test_autotuner_source_aliases.py``)."""
         args = (
             torch.randn([64, 64], device=DEVICE),
             torch.randn([64, 64], device=DEVICE),
         )
         bound_kernel = basic_kernels.add.bind(args)
-        random.seed(123)
         max_generations = 8
         search = PatternSearch(
             bound_kernel,
@@ -339,14 +349,13 @@ class TestAutotunerSearch(AutotunerTestCase):
             copies=1,
             num_neighbors_cap=16,
         )
-        decisions: list[tuple[bool, float, float]] = []
+        decisions: list[tuple[bool, float, float, float]] = []
         check = search._check_early_stopping
 
         def recorded(best: PopulationMember, current: PopulationMember) -> bool:
             stopped = check(best, current)
-            decisions.append(
-                (stopped, search._reading_tolerance(current.perf), current.perf)
-            )
+            tolerance = search._reading_tolerance(current.perf)
+            decisions.append((stopped, tolerance, current.perf, best.perf))
             return stopped
 
         search._check_early_stopping = recorded
@@ -364,8 +373,16 @@ class TestAutotunerSearch(AutotunerTestCase):
             rebenchmark(members, **kwargs)
 
         search.rebenchmark = recorded_rebenchmark
-        with patch.dict(
-            os.environ, {"HELION_AUTOTUNE_FINAL_SELECTION_ROUNDS": "0"}, clear=False
+        # (the search seeds ``random`` from its settings: the same initial
+        # draws every run, whatever the clock; each later generation's
+        # neighbors are those of the config that read best)
+        with (
+            patch.dict(
+                os.environ,
+                {"HELION_AUTOTUNE_FINAL_SELECTION_ROUNDS": "0"},
+                clear=False,
+            ),
+            patch.object(search.settings, "autotune_random_seed", 123),
         ):
             os.environ.pop("HELION_AUTOTUNE_L2_FLUSH", None)
             best = search.autotune()
@@ -388,14 +405,15 @@ class TestAutotunerSearch(AutotunerTestCase):
         )
         self.assertLess(search.best_perf_so_far * 1000.0 + 1.0, events_us)
         self.assertTrue(decisions)
-        for _stopped, tolerance, perf in decisions:
+        self.assertLessEqual(len(decisions), max_generations)
+        for stopped, tolerance, perf, best_perf in decisions:
             self.assertGreaterEqual(tolerance, 0.005)
             self.assertGreaterEqual(
                 tolerance, 1.5 * KERNEL_TRACE_TICK_US / (perf * 1000.0) - 1e-12
             )
-        # the last decision ended the path, before the generation limit
-        self.assertTrue(decisions[-1][0])
-        self.assertLess(len(decisions), max_generations)
+            # a path that walked on took a step beyond the tolerance
+            if not stopped:
+                self.assertGreaterEqual(abs(best_perf / perf - 1.0), tolerance)
 
     @pytest.mark.slow
     @onlyBackends(["triton"])
@@ -1967,6 +1985,47 @@ class TestCandidateTimer(TestCase):
             self.assertFalse(search.traces_candidates)
 
     @pytest.mark.cpu_only
+    def test_a_host_staged_call_moves_to_the_trace_at_any_length(self) -> None:
+        """A call that copies operands on the host ahead of its kernel
+        (``benchmarking.host_staging_copies``) holds PyTorch's dispatch of
+        each copy and the host's gap to the kernel's launch between events,
+        so the events rank none of its configs: its search moves to the
+        trace, which reads a graph replay, also when its best reading is
+        above the backend's bound, and its final selection does not rank by
+        events. A backend that names no bound keeps the events."""
+
+        def staged(search: PopulationBasedSearch) -> list[PopulationMember]:
+            population = self._measured(search, 0.2)
+
+            def staged_host() -> None:
+                pass
+
+            staged_host._helion_cute_host_staging_copies = 2  # pyrefly: ignore [missing-attribute]
+            population[0].fn = staged_host
+            return population
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HELION_AUTOTUNE_L2_FLUSH", None)
+            search = self._search()
+            search._settle_candidate_timer(self._measured(search, 0.2))
+            self.assertFalse(search.traces_candidates)
+            self.assertTrue(search.events_resolve_candidates)
+
+            search = self._search()
+            search._settle_candidate_timer(staged(search))
+            self.assertTrue(search.traces_candidates)
+            self.assertFalse(search.events_resolve_candidates)
+            self.assertTrue(search.benchmark_provider.trace_search_candidates)
+            said = search.log.call_args.args[0]
+            self.assertIn("copies operands on the host", said)
+            self.assertIn("CUDA activity trace", said)
+            self.assertAlmostEqual(search.best_perf_so_far, 0.2 - 0.0046)
+
+            search = self._search(bound=None)
+            search._settle_candidate_timer(staged(search))
+            self.assertFalse(search.traces_candidates)
+
+    @pytest.mark.cpu_only
     def test_a_long_kernel_search_says_that_its_events_resolve_it(self) -> None:
         """A search keeps the event timer for many reasons; only a best
         reading at or above the backend's bound, in the default regime of
@@ -2298,6 +2357,52 @@ class TestCandidateTimer(TestCase):
                 self.assertEqual(search.events_resolve_candidates, resolves)
                 self.assertEqual(search.replays_candidates, replays)
                 self.assertFalse(search.traces_candidates)
+
+    @pytest.mark.cpu_only
+    def test_an_in_process_host_staged_call_moves_to_the_replays(self) -> None:
+        """A call that copies operands on the host ahead of its kernel
+        (``benchmarking.host_staging_copies``) is ranked by no event timer,
+        at any length. Timed in this process, where no trace can run, its
+        search moves to batched graph replays, which keep the device-side
+        gaps of its launches only, also when its best reading is at or above
+        a replay batch of kernel time, and says why; its final selection
+        does not rank by events."""
+
+        def staged_host() -> None:
+            pass
+
+        staged_host._helion_cute_host_staging_copies = 1  # pyrefly: ignore [missing-attribute]
+        batch_ms = SEARCH_REPLAY_BATCH_US / 1000.0
+        for best_ms in (0.2, 2.0 * batch_ms):
+            with self.subTest(best_ms=best_ms), patch.dict(os.environ):
+                os.environ.pop("HELION_AUTOTUNE_L2_FLUSH", None)
+                search = self._search()
+                self._in_process(search)
+                population = self._measured(search, best_ms)
+                population[0].fn = staged_host
+                with self._graphs() as capture:
+                    search._settle_candidate_timer(population)
+                self.assertEqual(capture.call_count, 1)
+                self.assertTrue(search.replays_candidates)
+                self.assertFalse(search.traces_candidates)
+                self.assertFalse(search.events_resolve_candidates)
+                said = search.log.call_args.args[0]
+                self.assertIn("batched CUDA graph replays", said)
+                if best_ms < batch_ms:
+                    self.assertIn(f"(under {SEARCH_REPLAY_BATCH_US:g} us)", said)
+                else:
+                    self.assertIn("copies operands on the host", said)
+                    self.assertNotIn("(under", said)
+                self.assertAlmostEqual(search.best_perf_so_far, best_ms - 0.0046)
+        # (a plain call of that length keeps the events in this process)
+        with patch.dict(os.environ):
+            os.environ.pop("HELION_AUTOTUNE_L2_FLUSH", None)
+            search = self._search()
+            self._in_process(search)
+            with self._graphs():
+                search._settle_candidate_timer(self._measured(search, 2.0 * batch_ms))
+            self.assertFalse(search.replays_candidates)
+            self.assertTrue(search.events_resolve_candidates)
 
     @pytest.mark.cpu_only
     def test_in_process_search_keeps_the_event_timer(self) -> None:
@@ -2920,7 +3025,11 @@ class TestCandidateTimer(TestCase):
         replays times its per-call flushed windows through them, with the
         search's batches or not at all (a finalist without a reading misses
         the round); a window of another regime is timed as that regime
-        says, and a search on the events passes nothing."""
+        says, and a search on the events passes nothing. Either search's
+        per-call flushed selection times its finalists on one argument set
+        on an NVIDIA device, so every window asks for the release of the
+        lines its rivals pinned (``_final_selection_shares_arguments``),
+        whichever timer reads it."""
         seen: list[dict[str, object]] = []
 
         def steady_bench(fn: Callable[[], object], **kwargs: object) -> float:
@@ -2938,13 +3047,18 @@ class TestCandidateTimer(TestCase):
                 patch.dict(os.environ),
                 patch("helion.autotuner.base_search.do_bench", new=steady_bench),
                 patch("helion.autotuner.benchmark_provider.do_bench", new=steady_bench),
+                # (an NVIDIA build's CUDA device wherever the test runs)
+                patch.object(torch.version, "hip", None, create=True),
             ):
                 for name in (
                     "HELION_AUTOTUNE_L2_FLUSH",
                     "HELION_AUTOTUNE_FINAL_L2_FLUSH",
+                    "HELION_AUTOTUNE_TARGET_REGIME",
                 ):
                     os.environ.pop(name, None)
                 search = self._search()
+                search.kernel.env.device = torch.device("cuda")
+                search.kernel.takes_other_tensor_objects = True
                 provider = search.benchmark_provider
                 assert isinstance(provider, LocalBenchmarkProvider)
                 self._in_process(search)
@@ -2953,8 +3067,14 @@ class TestCandidateTimer(TestCase):
                 search.replays_candidates = settled
                 provider.replay_search_candidates = settled
                 member = PopulationMember(lambda: None, [0.035], (0,), helion.Config())
+                # (no second column: the per-call flushed regime is the only
+                # one the selection may time in)
                 policy = SimpleNamespace(
-                    warmup_ms=3, rep_ms=4, thermal_warmup_ms=0, top_k=2
+                    warmup_ms=3,
+                    rep_ms=4,
+                    thermal_warmup_ms=0,
+                    top_k=2,
+                    tiebreak_rounds=0,
                 )
                 seen.clear()
                 with search._final_selection_measurer([member], policy) as measurer:
@@ -2969,6 +3089,9 @@ class TestCandidateTimer(TestCase):
                         {key: window[key] for key in replays if key in window},
                         expected,
                     )
+                    # (the finalists share their arguments: the window
+                    # releases what its rivals pinned, once, ``do_bench``)
+                    self.assertIs(window["release_l2_pins"], True)
                     # a window of replays is read by its median, as the
                     # search's candidates were
                     self.assertEqual(window["return_mode"], "median")
@@ -3370,6 +3493,52 @@ class TestCandidateTimer(TestCase):
             batch_ms = SEARCH_REPLAY_BATCH_US / 1000.0
             self.assertEqual(search._settled_reach(0.010, 0.010), batch_ms)
             self.assertEqual(search._settled_reach(0.010, 0.010, 2), batch_ms)
+
+    @pytest.mark.cpu_only
+    def test_the_reach_counts_the_copies_ahead_of_a_staged_call(self) -> None:
+        """A call that copies an operand on the host ahead of its kernel
+        (``benchmarking.host_staging_copies``) is timed eagerly by the
+        events with the host's gap behind every copy, as a call of several
+        kernels is with the gaps between them: the reach counts each copy
+        as a launch more. Beside a best of 1000 us by events, a config of
+        one kernel behind one copy that reads 2800 us is within reach
+        (2 x 1000 + 1.5 x 1000 us) and is read again; without the copy in
+        the count it would have kept its event reading (1000 + 1.5 x 1000
+        us), as the config at 3600 us does."""
+
+        def staged_host() -> Callable[[], None]:
+            def launch() -> None:
+                pass
+
+            launch._helion_cute_host_staging_copies = 1  # pyrefly: ignore [missing-attribute]
+            return launch
+
+        with patch.dict(os.environ):
+            os.environ.pop("HELION_AUTOTUNE_L2_FLUSH", None)
+            search = self._search()
+            best, within, beyond = (
+                PopulationMember(
+                    staged_host(), [reading], (index,), helion.Config(num_warps=index)
+                )
+                for index, reading in enumerate((1.0, 2.8, 3.6))
+            )
+            traced = {id(best): 0.54, id(within): 0.4}
+            timed: list[list[PopulationMember]] = []
+
+            def rebenchmark(members: list[PopulationMember], **kwargs: object) -> None:
+                timed.append(list(members))
+                for member in members:
+                    member.perfs.append(traced[id(member)])
+
+            search.best_perf_so_far = 1.0
+            with patch.object(search, "rebenchmark", side_effect=rebenchmark):
+                search._settle_candidate_timer([best, within, beyond])
+            # (a staged call moves to the trace above the backend's bound)
+            self.assertTrue(search.traces_candidates)
+            self.assertEqual(timed, [[best, within]])
+            self.assertEqual(within.perfs, [0.4])
+            self.assertEqual(beyond.perfs, [3.6])
+            self.assertEqual(search.best_perf_so_far, 0.4)
 
     @pytest.mark.cpu_only
     def test_the_reach_follows_the_best_reading_the_other_timer_gives(self) -> None:

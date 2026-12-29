@@ -353,7 +353,7 @@ def test_a_window_of_replays_starts_without_the_lines_earlier_windows_pinned(
     }
     for windows in range(1, 3):
         window(subtracts_flush=True, **search)
-        # the 256 MB flush buffer, swept once before each window
+        # a buffer of the flush's 256 MB, swept once before each window
         assert [buffer.numel() for buffer in released_pins] == [1 << 26] * windows
     window(subtracts_flush=False, **search, l2_flush_mode="replay")
     assert len(released_pins) == 3
@@ -766,6 +766,11 @@ def test_timers_hand_the_searchs_batch_to_their_graph_replays(monkeypatch) -> No
     monkeypatch.setattr(runtime.driver, "_active", driver)
     released: list[object] = []
     monkeypatch.setattr(benchmarking, "_release_l2_pins", released.append)
+    # (the stand-in flush buffer is a name: a window's release reads the
+    # buffer that stands beside it, ``_release_window_l2_pins``)
+    monkeypatch.setattr(
+        benchmarking, "_window_release_buffer", lambda buffer: f"beside the {buffer}"
+    )
     asked: list[float | None] = []
 
     def build(
@@ -793,13 +798,24 @@ def test_timers_hand_the_searchs_batch_to_their_graph_replays(monkeypatch) -> No
         )
 
     bench(default_cudagraph=True, replay_batch_us=1024.0)
-    # (the search's batch starts on arguments no earlier window left pinned)
-    assert released == ["buffer"]
+    # (the search's batch starts on arguments no earlier window left pinned,
+    # behind a sweep of a buffer that the batch's flushes do not write)
+    assert released == ["beside the buffer"]
     bench(default_cudagraph=True)
     assert asked == [1024.0, None]
     bench(replay_batch_us=1024.0)  # timed with events: no replays to batch
     assert asked == [1024.0, None]
-    assert released == ["buffer"]
+    assert released == ["beside the buffer"]
+    # (a window that is asked to release, a finalist's on shared arguments,
+    # has done so once when its batch starts)
+    bench(
+        default_cudagraph=True,
+        replay_batch_us=1024.0,
+        release_l2_pins=True,
+        l2_flush_mode="call",
+    )
+    assert asked == [1024.0, None, 1024.0]
+    assert released == ["beside the buffer"] * 2
     asked.clear()
     fns = [lambda: None, lambda: None]
     benchmarking.interleaved_bench(
@@ -1126,6 +1142,8 @@ def test_a_window_reads_a_batched_replay_or_nothing_when_asked(
     )
     monkeypatch.setattr(runtime.driver, "_active", driver)
     monkeypatch.setattr(benchmarking, "_release_l2_pins", lambda buffer: None)
+    # (the stand-in flush buffer is a name: a window's release reads it)
+    monkeypatch.setattr(benchmarking, "_window_release_buffer", lambda buffer: buffer)
     kernel_ms, graph_launch_ms, calls = 0.03, 0.005, [4]
     timed = [0]
 
@@ -2664,7 +2682,7 @@ def test_an_unreadable_trace_window_reads_infinite_or_raises(
 
 @pytest.fixture
 def released_pins(monkeypatch) -> list[torch.Tensor]:
-    """The flush buffers ``_release_l2_pins`` swept during a test."""
+    """The buffers ``_release_l2_pins`` swept during a test."""
     buffers: list[torch.Tensor] = []
     release = benchmarking._release_l2_pins
 
@@ -2743,7 +2761,7 @@ def test_search_timer_traces_every_window_it_is_asked_to(
     for count in range(1, 4):
         traced = traced_us(short_call)
         assert len(windows) == count
-        # the 256 MB flush buffer, swept once before each window
+        # a buffer of the flush's 256 MB, swept once before each window
         assert [buffer.numel() for buffer in released_pins] == [1 << 26] * count
         assert traced > 0.0
     # (a few hundred microseconds on a B200: far longer than the short launch)
@@ -2836,6 +2854,49 @@ def test_search_timer_traces_each_window_once_where_its_estimate_holds(
     assert reading_ms(long_call, False) == pytest.approx(0.30001)
     assert traced_windows == [404, 404, 404, 60]
     assert released == ["buffer"] * 4
+
+
+@trace_test
+def test_a_window_on_shared_arguments_releases_the_pins_first(
+    traced_windows, released_pins
+) -> None:
+    """A window asked to (``release_l2_pins``: a finalist timed on the
+    arguments its rivals ran on) displaces the L2 lines earlier windows
+    pinned before it times anything, once, in the regimes that flush before
+    every call; a warm regime, whose finalists read private copies, and a
+    window that is not asked leave L2 as it is."""
+    small = torch.randn(64, device=DEVICE)
+
+    def call() -> None:
+        torch.add(small, 1.0)
+
+    call()
+    torch.cuda.synchronize()
+
+    def window(regime: str, **asked: bool) -> float:
+        return 1000.0 * benchmarking.do_bench(  # pyrefly: ignore[unsupported-operation]
+            call,
+            return_mode="median",
+            warmup=1,
+            rep=5,
+            pre_warmed=True,
+            l2_flush_mode=regime,
+            **asked,
+        )
+
+    released = 0
+    for regime in ("call", "kernel"):
+        assert 0.0 < window(regime, release_l2_pins=True) < math.inf
+        released += 1
+        # a buffer of the flush's 256 MB
+        assert [buffer.numel() for buffer in released_pins] == [1 << 26] * released
+        assert 0.0 < window(regime) < math.inf
+        assert len(released_pins) == released
+    # (the ``kernel`` windows were read from the trace)
+    assert traced_windows
+    for regime in ("replay", "off"):
+        assert 0.0 < window(regime, release_l2_pins=True) < math.inf
+        assert len(released_pins) == released
 
 
 @trace_test
@@ -3006,6 +3067,101 @@ def test_search_timer_keeps_the_events_where_it_cannot_trace(
         assert len(traced_windows) == window
     # the pins were released before each traced window
     assert len(released_pins) == 3
+
+
+@trace_test
+def test_a_windows_release_reads_a_buffer_its_flushes_do_not_write(
+    monkeypatch, released_pins
+) -> None:
+    """The sweep leaves the lines of the buffer it reads in L2 with the
+    evict-last hint, and they stay there for as long as something touches
+    them. Ahead of a window it therefore reads a buffer of its own, of the
+    flush's size and on its device: the lines of the buffer the window's
+    flushes write would stay through the window, whose calls then run in
+    an L2 that is partly taken (``_release_window_l2_pins``). That buffer
+    lives as long as the window's flush buffer and goes with it, so no
+    memory stays with the process behind its windows; where the device has
+    no room for it, the sweep reads the flush's buffer. Three of the
+    windows that release: a search's traced candidate, a window on shared
+    arguments, a window behind a prelude (a search's window of batched
+    graph replays is the fourth:
+    ``test_timers_hand_the_searchs_batch_to_their_graph_replays``)."""
+    from triton import runtime
+
+    flushed: set[int] = set()
+    clear = runtime.driver.active.clear_cache
+
+    def recording_clear(buffer: torch.Tensor) -> None:
+        flushed.add(buffer.data_ptr())
+        clear(buffer)
+
+    monkeypatch.setattr(runtime.driver.active, "clear_cache", recording_clear)
+    small = torch.randn(64, device=DEVICE)
+
+    def call() -> None:
+        torch.add(small, 1.0)
+
+    call()
+    torch.cuda.synchronize()
+
+    # (release buffers, flushed addresses) of each window: a window's two
+    # buffers are distinct, while the allocator may give a later window's
+    # release buffer the address an earlier window's flush buffer had.
+    windows: list[tuple[list[torch.Tensor], set[int]]] = []
+
+    def window(**asked: object) -> None:
+        before = len(released_pins)
+        flushed.clear()
+        reading = benchmarking.do_bench(
+            call, return_mode="median", warmup=1, rep=5, pre_warmed=True, **asked
+        )
+        assert 0.0 < reading < math.inf  # pyrefly: ignore[unsupported-operation]
+        windows.append((list(released_pins[before:]), set(flushed)))
+
+    window(trace_kernel_durations=True)
+    window(l2_flush_mode="kernel", release_l2_pins=True)
+    window(l2_flush_mode="call", release_l2_pins=True)
+
+    class Work:
+        def run(self) -> None:
+            torch.mul(small, 2.0)
+
+    window(l2_flush_mode="kernel", prelude=Work())
+    assert len(released_pins) == 4
+    flush = runtime.driver.active.get_empty_cache_for_benchmark()
+    assert len(windows) == 4
+    for buffers, addresses in windows:
+        (buffer,) = buffers
+        assert addresses and buffer.data_ptr() not in addresses
+        assert (buffer.numel(), buffer.dtype, buffer.device) == (
+            flush.numel(),
+            flush.dtype,
+            flush.device,
+        )
+    # Every window's flush buffer is gone, and its release buffer with it.
+    assert benchmarking._window_release_buffers == {}
+    # One buffer beside a flush buffer for as long as that one lives ...
+    own = benchmarking._window_release_buffer(flush)
+    assert own is not flush and benchmarking._window_release_buffer(flush) is own
+    assert list(benchmarking._window_release_buffers.values()) == [own]
+    del flush
+    assert benchmarking._window_release_buffers == {}
+    # ... and the flush's buffer where the device has no room for another.
+    flush = runtime.driver.active.get_empty_cache_for_benchmark()
+
+    def no_room(tensor: torch.Tensor) -> torch.Tensor:
+        raise torch.OutOfMemoryError("no memory for the release buffer")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(torch, "empty_like", no_room)
+        assert benchmarking._window_release_buffer(flush) is flush
+    assert benchmarking._window_release_buffers == {}
+    # the sweep that follows every flush of an ``l2_flush_sweep`` block
+    # reads the flush's own buffer, as it did
+    with benchmarking.l2_flush_sweep(True):
+        window(l2_flush_mode="kernel")
+    swept, addresses = windows[-1]
+    assert swept and {buffer.data_ptr() for buffer in swept} <= addresses
 
 
 @trace_test

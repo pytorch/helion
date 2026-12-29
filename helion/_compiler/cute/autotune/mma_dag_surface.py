@@ -49,6 +49,9 @@ from ..cute_mma_dag import MMA_DAG_EXCHANGE_AUTO
 from ..cute_mma_dag import MMA_DAG_EXCHANGE_CHOICES
 from ..cute_mma_dag import MMA_DAG_EXCHANGE_KEY
 from ..cute_mma_dag import MMA_DAG_EXCHANGE_SMEM
+from ..cute_mma_dag import MMA_DAG_FIXUP_SETTLE_CHOICES
+from ..cute_mma_dag import MMA_DAG_FIXUP_SETTLE_DEFAULT
+from ..cute_mma_dag import MMA_DAG_FIXUP_SETTLE_KEY
 from ..cute_mma_dag import MMA_DAG_KEY
 from ..cute_mma_dag import MMA_DAG_KEY_CLIP_KEY
 from ..cute_mma_dag import MMA_DAG_KEY_CLIP_OFF
@@ -85,6 +88,9 @@ from ..cute_mma_dag import MMA_DAG_RELEASE_LEAD_CHOICES
 from ..cute_mma_dag import MMA_DAG_RELEASE_LEAD_KEY
 from ..cute_mma_dag import MMA_DAG_RING_PREFETCH_CHOICES
 from ..cute_mma_dag import MMA_DAG_RING_PREFETCH_KEY
+from ..cute_mma_dag import MMA_DAG_SIDE_CHOICES
+from ..cute_mma_dag import MMA_DAG_SIDE_KEY
+from ..cute_mma_dag import MMA_DAG_SIDE_STAGED
 from ..cute_mma_dag import MMA_DAG_SLEEP_WAITS_KEY
 from ..cute_mma_dag import MMA_DAG_SLOT_RELEASE_BARRIER
 from ..cute_mma_dag import MMA_DAG_SLOT_RELEASE_CHOICES
@@ -119,6 +125,7 @@ from ..cute_mma_dag import epilogue_knob_admitted
 from ..cute_mma_dag import fixup_admitted
 from ..cute_mma_dag import mma_dag_aux_reason
 from ..cute_mma_dag import mma_dag_epilogue_reason
+from ..cute_mma_dag import mma_dag_fixup_settle_reason
 from ..cute_mma_dag import mma_dag_loads_choices
 from ..cute_mma_dag import mma_dag_lookahead_reason
 from ..cute_mma_dag import mma_dag_lowers_some_config
@@ -127,6 +134,7 @@ from ..cute_mma_dag import mma_dag_persistent_reason
 from ..cute_mma_dag import mma_dag_ragged_ceilings
 from ..cute_mma_dag import mma_dag_ring_prefetch_reason
 from ..cute_mma_dag import mma_dag_seed_configs
+from ..cute_mma_dag import mma_dag_side_reason
 from ..cute_mma_dag import paged_attention_clipped_page_lead_choices
 from ..cute_mma_dag import paged_attention_early_retirement_default
 from ..cute_mma_dag import paged_attention_key_clip_choices
@@ -794,6 +802,13 @@ def enable_cute_mma_dag_search(
         and mma_dag_ring_prefetch_reason(facts, MMA_DAG_TCGEN05) is None
         else None
     )
+    # The epilogue's side vectors, staged or global, where the program loads
+    # one (whatever its split axis: every region kernel stages them).
+    config_spec.cute_mma_dag_side = (
+        EnumFragment(choices=MMA_DAG_SIDE_CHOICES)
+        if mma_dag_side_reason(facts, MMA_DAG_TCGEN05) is None
+        else None
+    )
     if (
         not ordered_phase
         and facts.tcgen05 is not None
@@ -820,6 +835,13 @@ def enable_cute_mma_dag_search(
                 )
             )
             if admitted
+            else None
+        )
+        # The pause ahead of the fixup grid's speculative read, where the
+        # grid has a round.
+        config_spec.cute_mma_dag_fixup_settle = (
+            EnumFragment(choices=MMA_DAG_FIXUP_SETTLE_CHOICES)
+            if mma_dag_fixup_settle_reason(facts, MMA_DAG_TCGEN05) is None
             else None
         )
 
@@ -1959,6 +1981,34 @@ def _normalize_cute_mma_dag(
     if config[MMA_DAG_KEY] != MMA_DAG_TCGEN05:
         # (The warp mode's ring is filled by every warp: inert there.)
         config[MMA_DAG_RING_PREFETCH_KEY] = 0
+    settle_fragment = config_spec.cute_mma_dag_fixup_settle
+    settle = config.setdefault(MMA_DAG_FIXUP_SETTLE_KEY, MMA_DAG_FIXUP_SETTLE_DEFAULT)
+    allowed = (
+        (MMA_DAG_FIXUP_SETTLE_DEFAULT,)
+        if settle_fragment is None
+        else settle_fragment.choices
+    )
+    if settle not in allowed or type(settle) is not int:
+        if not fix_invalid:
+            raise InvalidConfig(
+                f"{MMA_DAG_FIXUP_SETTLE_KEY} must be one of {allowed!r}, got {settle!r}"
+            )
+        config[MMA_DAG_FIXUP_SETTLE_KEY] = MMA_DAG_FIXUP_SETTLE_DEFAULT
+    if config[MMA_DAG_KEY] != MMA_DAG_TCGEN05:
+        # (The fixup grid is the tensor-memory mode's: inert elsewhere.)
+        config[MMA_DAG_FIXUP_SETTLE_KEY] = MMA_DAG_FIXUP_SETTLE_DEFAULT
+    side_fragment = config_spec.cute_mma_dag_side
+    side = config.setdefault(MMA_DAG_SIDE_KEY, MMA_DAG_SIDE_STAGED)
+    allowed = (MMA_DAG_SIDE_STAGED,) if side_fragment is None else side_fragment.choices
+    if side not in allowed:
+        if not fix_invalid:
+            raise InvalidConfig(
+                f"{MMA_DAG_SIDE_KEY} must be one of {allowed!r}, got {side!r}"
+            )
+        config[MMA_DAG_SIDE_KEY] = MMA_DAG_SIDE_STAGED
+    if config[MMA_DAG_KEY] != MMA_DAG_TCGEN05:
+        # (The side vectors are staged by the tensor-memory mode alone.)
+        config[MMA_DAG_SIDE_KEY] = MMA_DAG_SIDE_STAGED
     cluster_fragment = config_spec.cute_mma_dag_cluster
     cluster = config.setdefault(MMA_DAG_CLUSTER_KEY, 1)
     allowed = (1,) if cluster_fragment is None else cluster_fragment.choices
@@ -2482,6 +2532,8 @@ def _normalize_cute_mma_dag(
             config[MMA_DAG_RING_PREFETCH_KEY] = 0
             config[MMA_DAG_CLUSTER_KEY] = 1
             config[MMA_DAG_SPLIT_KEY] = MMA_DAG_SPLIT_CLUSTER
+            config[MMA_DAG_FIXUP_SETTLE_KEY] = MMA_DAG_FIXUP_SETTLE_DEFAULT
+            config[MMA_DAG_SIDE_KEY] = MMA_DAG_SIDE_STAGED
             return
         new_sizes, config[MMA_DAG_WARPS_KEY], config[MMA_DAG_STAGES_KEY] = repaired
         if not repaired_to_chain:
@@ -2658,9 +2710,11 @@ def _normalize_cute_mma_dag(
             config[MMA_DAG_PERSISTENT_KEY] = 0
             config[MMA_DAG_SLOT_RELEASE_KEY] = MMA_DAG_SLOT_RELEASE_BARRIER
             config[MMA_DAG_UNROLL_KEY] = 1
-            # (The region renderer's ring prefetch as well; the planner
-            # declines a prefetch under the chain.)
+            # (The region renderer's ring prefetch and side vectors as well;
+            # the planner declines a prefetch under the chain.  The fixup
+            # pause is pinned below, with the split at one CTA.)
             config[MMA_DAG_RING_PREFETCH_KEY] = 0
+            config[MMA_DAG_SIDE_KEY] = MMA_DAG_SIDE_STAGED
     else:
         # The epilogue form is the tensor-memory region renderer's.
         config[MMA_DAG_EPILOGUE_KEY] = MMA_DAG_EPILOGUE_ROW
@@ -2669,8 +2723,17 @@ def _normalize_cute_mma_dag(
     # persistent tcgen05 launch is the generic persistent_interleaved
     # program ids at its CTAs per SM.
     if config.get(MMA_DAG_KEY) != MMA_DAG_TCGEN05:
-        # (A repair that left the tensor-memory mode: no plain K loop.)
+        # (A repair that left the tensor-memory mode: no plain K loop, and
+        # no staged side vector.)
         config[MMA_DAG_RING_PREFETCH_KEY] = 0
+        config[MMA_DAG_SIDE_KEY] = MMA_DAG_SIDE_STAGED
+    if (
+        config.get(MMA_DAG_KEY) != MMA_DAG_TCGEN05
+        or config[MMA_DAG_CLUSTER_KEY] == 1
+        or config[MMA_DAG_SPLIT_KEY] not in MMA_DAG_SPLIT_GRID
+    ):
+        # (No fixup grid, so no round: the pause is inert.)
+        config[MMA_DAG_FIXUP_SETTLE_KEY] = MMA_DAG_FIXUP_SETTLE_DEFAULT
     if config.get(MMA_DAG_KEY) == MMA_DAG_TCGEN05 and config[MMA_DAG_PERSISTENT_KEY]:
         config["pid_type"] = "persistent_interleaved"
         config["num_sm_multiplier"] = config[MMA_DAG_PERSISTENT_KEY]

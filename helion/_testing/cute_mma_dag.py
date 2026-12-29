@@ -16,7 +16,9 @@ from typing import TYPE_CHECKING
 import pytest
 import torch
 
+from . import DEVICE
 from . import in_ref_eager_mode
+from .cute_mma_dag_views import seeded_grad_x
 import helion
 import helion.language as hl
 
@@ -206,6 +208,66 @@ def assert_tf32_bf16_dot(
 
 
 CPU_DEVICE = "cpu"
+
+
+def tf32_se_block_bwd_dw(
+    grad_out: torch.Tensor, x: torch.Tensor, s: torch.Tensor
+) -> torch.Tensor:
+    """``se_block_bwd_dw`` of the tf32 form that ``seeded_grad_x``
+    (``cute_mma_dag_views``) is of ``se_block_bwd_dx``: the widened
+    transposed half tile of x as A, the derived chain as B."""
+    m, n = x.size()
+    grad_w = torch.zeros([n, n], dtype=torch.float32, device=x.device)
+    for tile_n1, tile_n2 in hl.tile([n, n]):
+        acc_w = hl.zeros([tile_n1, tile_n2], dtype=torch.float32)
+        for tile_m in hl.tile(m):
+            grad_to_w = (
+                2.0
+                * grad_out[tile_m, tile_n2].to(torch.float32)
+                * x[tile_m, tile_n2].to(torch.float32)
+                * s[tile_m, tile_n2].to(torch.float32)
+                * (1.0 - s[tile_m, tile_n2].to(torch.float32))
+            )
+            acc_w += x[tile_m, tile_n1].to(torch.float32).T @ grad_to_w
+        grad_w[tile_n1, tile_n2] = acc_w.to(x.dtype)
+    return grad_w
+
+
+TF32_SE_BLOCK: dict[str, Callable[..., torch.Tensor]] = {
+    "se_block_bwd_dx": seeded_grad_x,
+    "se_block_bwd_dw": tf32_se_block_bwd_dw,
+}
+
+
+def bind_se_block(name: str, *, precision: str | None = None) -> BoundKernel:
+    """``TF32_SE_BLOCK[name]`` bound on CPU at (256, 128) fp16 operands,
+    under the dot precision ``precision`` where one is given."""
+    m, n = 256, 128
+    f16 = torch.float16
+    x = torch.empty((m, n), dtype=f16, device=CPU_DEVICE)
+    w = torch.empty((n, n), dtype=f16, device=CPU_DEVICE)
+    args: tuple[object, ...] = (x, x, w, x) if name == "se_block_bwd_dx" else (x, x, x)
+    settings = {} if precision is None else {"dot_precision": precision}
+    fn = TF32_SE_BLOCK[name]
+    return helion.kernel(fn, backend="cute", static_shapes=True, **settings).bind(args)  # type: ignore[arg-type]
+
+
+def se_block_inputs(m: int = 512, n: int = 256) -> dict[str, torch.Tensor]:
+    """Seeded fp16 operands of ``TF32_SE_BLOCK``'s kernels on the test
+    device: ``x``, ``w``, the gate ``s = sigmoid(x @ w)`` and the output
+    gradient ``grad``."""
+    generator = torch.Generator(device=DEVICE).manual_seed(0)
+
+    def randn(*shape: int, scale: float = 1.0) -> torch.Tensor:
+        values = torch.randn(
+            shape, device=DEVICE, dtype=torch.float32, generator=generator
+        )
+        return (values * scale).to(torch.float16)
+
+    x = randn(m, n)
+    w = randn(n, n, scale=0.05)
+    grad = randn(m, n)
+    return {"x": x, "w": w, "s": torch.sigmoid(x @ w), "grad": grad}
 
 
 def compiled_path_mark() -> pytest.MarkDecorator:

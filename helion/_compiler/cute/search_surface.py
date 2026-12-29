@@ -55,6 +55,10 @@ from .tcgen05.tile_factor import analyze_tcgen05_tile_factor
 from .tcgen05.tile_factor import bind_tile_factor_to_block_source
 from .tcgen05.tmem_a_xform import tmem_a_kvec_tma_eligible_count
 from .tcgen05_config import facts
+from .tcgen05_config import seeds
+from .tcgen05_constants import TCGEN05_SMALL_GRID_ONE_CTA_MIN_SM_FRACTION
+from .tcgen05_constants import TCGEN05_SPLIT_K_DEFAULT_MIN_K_TILES
+from .tcgen05_constants import TCGEN05_SPLIT_K_DEFAULT_TILE
 
 log = logging.getLogger(__name__)
 
@@ -65,6 +69,7 @@ if TYPE_CHECKING:
 
     from ...autotuner.config_spec import BlockSizeSpec
     from ...autotuner.config_spec import ConfigSpec
+    from ..autotuner_heuristics.registry import CompilerHeuristicSpecializationFact
     from ..device_ir import DeviceIR
     from ..device_ir import GraphInfo
     from ..device_ir_analysis import DeviceIRAnalysis
@@ -476,6 +481,130 @@ def _cute_tcgen05_radix_store(
             tensor = cast("torch.fx.Node", store.args[0]).meta["val"]
             return layout, tensor.element_size()
     return None
+
+
+# The longest K of a short-M GEMM over K-contiguous weights that stays plain
+# for the register-MMA family beyond that family's latency-bound regime
+# (``_config_swap_default_serves``).
+_PLAIN_SHORT_M_MAX_K = 4096
+
+
+def _config_swap_default_serves(
+    env: CompileEnvironment,
+    device_ir: DeviceIR,
+    candidate: _CuteMmaNode,
+    plan: CuteTcgen05SearchPlan | None,
+) -> bool:
+    """Whether a plain bind of ``plan``'s GEMM has the swapped one-CTA tile
+    as a config's ``tcgen05_swap_ab`` to stand in for the default a
+    bind-time swap gives it: the kernel is eligible for the config-level
+    swap, the tile exists for whole 64-column N tiles and 64-deep K blocks
+    (``seeds._dense_swap_ab_seed_configs``), both operands pass the
+    TensorMap proof that swap is searched and seeded under
+    (``surface.dense_swap_ab_search_enabled``), and K is no longer than the
+    longest one timed at parity.  The bind-time swap's default does not
+    split K, which the config-level tile cannot: a GEMM whose K loop is as
+    long as the split-K default takes
+    (``TCGEN05_SPLIT_K_DEFAULT_MIN_K_TILES`` blocks of 64) and whose
+    swapped tile's grid is below the fraction of the SMs from which the
+    default heuristic runs a persistent one-CTA tile instead
+    (``TCGEN05_SMALL_GRID_ONE_CTA_MIN_SM_FRACTION``; the device's SM count
+    is known) binds swapped (bf16 16x1024x4096: 64 k-blocks and 32 CTAs
+    on 148 modelled SMs, where origin/main's default runs 16 K slices).
+    The seeds are built once the surface is registered, behind gates this
+    bind has to pass now, or its default
+    would be the zero-filled base tile where ``origin/main`` swapped: the
+    kernel is one launch (a root beside a fission plan, dependent phases or
+    ordered barrier phases has no config-level swap,
+    ``dense_swap_ab_plain_kernel``), and the bounds the kernel registers for
+    its block sizes (``hl.register_block_size``) hold the first seed's tile
+    (``seeds.dense_swap_ab_one_cta_tiles``), the one that was timed.
+
+    GB300, bf16 over K-contiguous weights, autotune off, the plain bind's
+    swapped tile against the bind-time swap's default: 8x256x256 2.79 us
+    against 2.90, 40x256x256 3.05 against 3.05, 8x512x1024 3.95 against
+    5.67, 16x4096x4096 10.24 against 10.20 (there both are the persistent
+    [8, 64, 128] tile); 16x1024x8192 10.78 against 10.11 and 32x8192x8192
+    33.66 against 30.09.  The config-level tile does not split K.  The
+    bind-time swap's default splits it from 32 k-blocks on wherever the
+    swapped grid has too few tiles for its persistent one-CTA tile, as at
+    16x1024x8192 (16 slices); every timed kernel inside the bound has an
+    unsplit bind-time default.  Not timed: the kernels inside the bound
+    whose bind-time default is another unsplit tile (for example a flat
+    [M, 64, 64] one at K = 512 and on a small grid with a K loop under 32
+    k-blocks, as at 32x2048x1024, or a persistent tile of twice the rows
+    or columns from N = 8192 on)."""
+    from .cute_mma import operands_tma_provable
+
+    # (imported at the call: the CPU targets patch the planner's SM count on
+    # its module, and the guard has to read the count the planner reads)
+    from .tcgen05.search_plan import _cuda_num_sms_or_zero
+
+    if plan is None or not plan.dense_swap_ab_eligible:
+        return False
+    m, n, k = plan.static_m, plan.static_n, plan.static_k
+    if (
+        m is None
+        or n is None
+        or k is None
+        or n % 64
+        or k % 64
+        or k > _PLAIN_SHORT_M_MAX_K
+        or _roots_launch_separately(env, device_ir)
+    ):
+        return False
+    tiles = seeds.dense_swap_ab_one_cta_tiles(m, n, k, is_fp8=plan.is_fp8)
+    # The tile cannot split K (``repair._normalize_skinny_swap_ab``).  Where
+    # the bind-time swap's default splits it, a K loop as long as the
+    # split-K default takes on a grid too small for the default heuristic
+    # to run a persistent one-CTA tile instead, the GEMM keeps that default.
+    tile_m, tile_n, _tile_k = tiles[0]
+    num_sms = _cuda_num_sms_or_zero(env.device)
+    grid = -(-m // tile_m) * (n // tile_n)
+    k_tiles = -(-k // TCGEN05_SPLIT_K_DEFAULT_TILE)
+    if num_sms <= 0 or (
+        k_tiles >= TCGEN05_SPLIT_K_DEFAULT_MIN_K_TILES
+        and grid < TCGEN05_SMALL_GRID_ONE_CTA_MIN_SM_FRACTION * num_sms
+    ):
+        return False
+    specs = env.config_spec.block_sizes
+    for shape, size in zip((plan.m, plan.n, plan.k), tiles[0], strict=True):
+        block_id = env.get_block_id(shape)
+        if block_id is None or block_id not in specs.valid_block_ids():
+            return False
+        spec = specs.block_id_lookup(block_id)
+        if not spec.min_size <= size <= spec.max_size:
+            return False
+    # An operand that starts off a 16-byte boundary (a view one element into
+    # its storage) has no config-level swapped tile: its plain default would
+    # be the zero-filled base tile.  ``matmul_inputs_tma_provable`` says so
+    # once the surface is registered
+    # (``CuteTcgen05ClusterM2FfiHeuristic.register_facts``); the same proof
+    # is asked here, under the registration that hook reads the operands
+    # with.  A compile without the bound arguments (the materialization
+    # planner's) has their layout alone to go by.
+    operands = candidate.operands
+    if not all(
+        isinstance(operand.source_fake, torch.Tensor)
+        and _tensor_tma_aligned(operand.source_fake)
+        for operand in (operands.lhs, operands.rhs)
+    ):
+        return False
+    if not (
+        env.runtime_arg_values_by_name or env.bound_runtime_input_specialization_results
+    ):
+        return True
+    facts: frozenset[CompilerHeuristicSpecializationFact] = (
+        frozenset({"input_tensor_metadata"})
+        if env.settings.static_shapes
+        else frozenset()
+    )
+    saved = env.compiler_fact_specialization_facts
+    env.compiler_fact_specialization_facts = saved | facts
+    try:
+        return operands_tma_provable(env, operands)
+    finally:
+        env.compiler_fact_specialization_facts = saved
 
 
 def _finalize_cute_tcgen05_search_planning(
@@ -1007,11 +1136,13 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
         from .cute_mma import tcgen05_member_major_offered
         from .cute_mma import tcgen05_swap_ab_multi_phase_admissible
         from .cute_mma import tcgen05_swap_ab_preferred
+        from .cute_warp_mma_gemm import _static_int as _warp_mma_static_int
         from .loop_nesting import k_loop_in_a_loop
         from .mma_support import cute_fp32_dot_uses_tf32
         from .tcgen05.search_plan import _plan_cute_tcgen05_search_candidate
         from .tcgen05.search_plan import enable_cute_tcgen05_search
         from .tcgen05.search_plan import tcgen05_tf32_layout_supported
+        from .tcgen05_config.knobs import _mma_impl_unforced
 
         # The same structural analyzer gates tcgen05 search and codegen
         # for every matrix rank. This prevents transformed loads from
@@ -1167,7 +1298,10 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
 
                     try:
                         warp_mma_store_matches(
-                            device_ir.graphs, node, candidate.operands
+                            device_ir.graphs,
+                            node,
+                            candidate.operands,
+                            allow_unbound=True,
                         )
                     except exc.BackendUnsupported:
                         continue
@@ -1304,6 +1438,58 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
             isinstance(graph, IfGraphInfo) and graph.graph_id not in side_store_if_gids
             for graph in device_ir.graphs
         )
+        # A GEMM of one row runs the tcgen05 family's zero-filled tile
+        # (``tcgen05_shape_rejected``), and the register-MMA family, which
+        # runs the row as one partial 16-row tile, is offered beside it
+        # (``CuteTcgen05SearchPlan.single_row``). The planner offers that
+        # family for one row only where it can run the kernel: one GEMM
+        # body its detector takes (``gemm_body``, the kernel's single
+        # matmul among its conditions as for a cast operand) that meets
+        # the conditions of ``warp_mma_sole_family_reason``, where
+        # ``HELION_CUTE_MMA_IMPL`` names no implementation (one that does,
+        # ``tcgen05`` too, asked for another lowering than this family's),
+        # and where the family's grid is allowed: it runs the flat pid type
+        # alone, which ``autotune_force_persistent`` takes away. Any other
+        # one-row GEMM keeps the plan it has without this family.
+        # The question is asked of a static, unbatched M of one alone, on
+        # the program's operands as written (no such GEMM binds swapped
+        # below: ``tcgen05_swap_ab_preferred`` takes eight rows or more):
+        # no other GEMM's plan reads the answer.
+        single_row_family = False
+        if (
+            gemm_body
+            and _mma_impl_unforced()
+            and "flat" in config_spec.allowed_pid_types
+            and not mma_candidates[0][0].operands.has_leading_passthrough
+            and _warp_mma_static_int(env, mma_candidates[0][0].operands.lhs.matrix_rows)
+            == 1
+        ):
+            from .cute_warp_mma_gemm import warp_mma_sole_family_reason
+
+            single_row_family = (
+                warp_mma_sole_family_reason(
+                    device_ir, mma_candidates[0][3], mma_candidates[0][0]
+                )
+                is None
+            )
+        # (``CuteTcgen05SearchPlan.host_layouts_bound``)
+        # A binding made for an unversioned AOT bundle
+        # (``ConfigSpec.unversioned_aot_bundle``) is planned like one whose
+        # host code is not proven: the register-MMA family keeps the whole
+        # M tiles it ran there before it took a partial one. The family's
+        # module imports its runtime helpers, which the bundle's standalone
+        # export does not take, and a GEMM of a ragged M or of one row ran
+        # the tcgen05 family's code there, which a bundle can export. The
+        # plan reads what the binding knew when it was made; a cache that
+        # takes the binding afterwards is each config's to answer for
+        # (``facts._warp_mma_whole_m``).
+        from .promote_output_axis import host_changes_no_tensor_in_place
+
+        host_layouts_bound = (
+            not config_spec.unversioned_aot_bundle
+            and device_ir.host_function is not None
+            and host_changes_no_tensor_in_place(device_ir.host_function)
+        )
 
         def small_n_flags(
             candidates: list[tuple[_CuteMmaNode, torch.Tensor, torch.Tensor, object]],
@@ -1393,6 +1579,8 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 ),
                 has_prologue=candidate.operands.prologue is not None,
                 simt_gemv_b_cast=simt_gemv_prologue_b_cast_facts(candidate.operands),
+                single_row_family=single_row_family,
+                host_layouts_bound=host_layouts_bound,
             )
 
         multi_phase_swapped = False
@@ -1420,11 +1608,35 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
             # (whose detector takes the program's operands unpermuted, in
             # the root's (M, N) order; ``enable_cute_tcgen05_search`` offers
             # it for an admitted plan of one GEMM body): it stays plain.
-            should_swap = plain_plan is None or not (
-                plain_plan.warp_mma_admitted
+            # The orientation is every config's and the swapped view has no
+            # register-MMA lowering, so a bind-time swap would take the
+            # family's seeds from the search: bf16 16x4096x4096 over
+            # K-contiguous weights on GB300, cold full-effort searches, 9.19
+            # us on the family's 16x16 K ring (0.75 of cuBLAS) against 10.04
+            # on the swapped tile (0.85). Beyond the family's latency-bound
+            # regime (``CuteTcgen05SearchPlan.warp_mma_latency_bound``) the
+            # GEMM stays plain only where a config's ``tcgen05_swap_ab`` can
+            # run the swapped tile as the autotune-off default
+            # (``_config_swap_default_serves``,
+            # ``CuteTcgen05Config.swap_ab_default_preferred``); elsewhere it
+            # binds swapped.
+            stays_plain = (
+                plain_plan is not None
+                and plain_plan.warp_mma_admitted
                 and gemm_body
                 and mma_candidates[0][0].operands.prologue is None
             )
+            swapped_default = (
+                stays_plain
+                and plain_plan is not None
+                and not plain_plan.warp_mma_latency_bound
+            )
+            if swapped_default and not _config_swap_default_serves(
+                env, device_ir, mma_candidates[0][0], plain_plan
+            ):
+                stays_plain = swapped_default = False
+            should_swap = not stays_plain
+            config_spec.tcgen05.swap_ab_default_preferred = swapped_default
         elif (
             not one_swap_group
             and len(device_ir.root_ids) >= 2

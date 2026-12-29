@@ -476,6 +476,12 @@ def tcgen05_transposes_skinny_product(
             num_sms=num_sms,
             lhs_strides=a_strides,
             rhs_strides=b_strides,
+            # (the latency-bound regime the rule was measured against: a
+            # short M the family runs on a K ring is found by a search, and
+            # this rule serves callers that run the default config; so is
+            # an M the family runs on a partial last tile)
+            admit_short_m=False,
+            whole_m=True,
         )
         is not None
         # (operands TMA loads neither way round stay as written)
@@ -1691,6 +1697,10 @@ class CuteTcgen05SearchPlan:
     static_n: int | None
     static_k: int | None
     leading_work_multiplier: int
+    # Whether that multiplier is the leading (batch) extents' product: False
+    # for a batched GEMM whose leading extent is not static, which counts as
+    # one batch.
+    leading_extent_static: bool
     is_fp8: bool
     is_small_n: bool
     # Small N is necessarily a partial tcgen05 N tile, so it needs explicit
@@ -1712,12 +1722,38 @@ class CuteTcgen05SearchPlan:
     # searched only on static, latency-bound problems with the operand
     # layouts its ldmatrix paths move (see ``warp_mma_admission_reason``).
     warp_mma_admitted: bool = False
+    # Whether it is admitted in the latency-bound regime its whole-K tiles
+    # were measured in (whole 16-row atoms below ``WARP_MMA_MAX_MACS``), not
+    # for a short M on a K ring or for a partial M tile alone
+    # (``warp_mma_admission_reason``'s ``admit_short_m``, ``whole_m``).
+    # helion.inductor's ``tcgen05_transposes_skinny_product`` asks this, and
+    # so does the default of a few-row GEMM that a bind-time swap would run
+    # transposed (``search_surface.register_search_surface``): admitted
+    # beyond this regime it stays plain and takes the swapped tile as its
+    # default (``CuteTcgen05Config.swap_ab_default_preferred``).
+    warp_mma_latency_bound: bool = False
     simt_gemv_admitted: bool = False
     # False when an operand is a cast the tcgen05 pipeline cannot feed to the
     # tensor core (a bare ``load.to(bf16)`` of an int16 tile): only the
     # register-MMA family runs the kernel and the search offers that family
     # alone.
     tcgen05_family_admitted: bool = True
+    # True for a GEMM of one static row (a vector times a matrix) on which
+    # the register-MMA family is offered beside the tcgen05 family's
+    # zero-filled tile (``tcgen05_shape_rejected``): the family runs the row
+    # as one partial 16-row tile, where it admits the shape and is sure of a
+    # config that runs the kernel
+    # (``_plan_cute_tcgen05_search_candidate``'s ``single_row_family``).
+    single_row: bool = False
+    # True when the kernel's host code is proven to change no tensor in
+    # place (``promote_output_axis.host_changes_no_tensor_in_place``), so
+    # the layouts the operands were bound with are the ones the kernel
+    # launches on. The register-MMA family, which addresses its operands by
+    # the bound strides, runs whole M tiles alone where that is not proven
+    # (``warp_mma_admission_reason``'s ``whole_m``). False as well in a
+    # binding made for an unversioned AOT bundle, whose export does not
+    # take the family's code (``search_surface.register_search_surface``).
+    host_layouts_bound: bool = False
     # True when the search takes a small N's zero-filled tcgen05 tile
     # (``tcgen05_small_n_zero_fills``) over ``min_search_n``, the scalar
     # fallback's block, which stays the floor a provided config keeps.
@@ -1803,6 +1839,8 @@ def _plan_cute_tcgen05_search_candidate(
     swapped_prologue: bool = False,
     has_prologue: bool = False,
     simt_gemv_b_cast: SimtGemvPrologueBCastFacts | None = None,
+    single_row_family: bool = False,
+    host_layouts_bound: bool = False,
 ) -> _CuteTcgen05SearchPlanningResult:
     """Plan one candidate and retain guards even when the candidate is rejected.
 
@@ -1812,6 +1850,13 @@ def _plan_cute_tcgen05_search_candidate(
     ``operand_casts`` says an operand is an in-register integer cast only
     the register-MMA family lowers: the candidate is rejected unless that
     family is admitted, and the plan withholds the tcgen05 family.
+    ``single_row_family`` says the register-MMA family is sure of a config
+    that runs the candidate's kernel
+    (``cute_warp_mma_gemm.warp_mma_sole_family_reason``): a GEMM of one
+    static row, which the tcgen05 family runs as one zero-filled tile, is
+    offered that family beside it where it is, and not where it is not.
+    ``host_layouts_bound`` says the kernel's host code is proven to change
+    no tensor in place (``CuteTcgen05SearchPlan.host_layouts_bound``).
     ``batched_ab_tma`` says the tcgen05 pipeline loads both operands of a
     batched candidate through TMA (``batched_pair_matrix``); without the
     operand analysis (``plan_cute_tcgen05_search``) it is not proved.
@@ -2273,6 +2318,7 @@ def _plan_cute_tcgen05_search_candidate(
         # keeps the SIMT lowering.
         return reject()
     leading_work_multiplier = 1
+    leading_extent_static = True
     if has_leading_passthrough:
         rank4_dual_b_rhs = (
             dual_b_count > 1 and rhs_source is not None and rhs_source.ndim == 4
@@ -2282,8 +2328,15 @@ def _plan_cute_tcgen05_search_candidate(
         )
         if rank4_batch_extent is not None:
             leading_work_multiplier = max(rank4_batch_extent, 1)
-        elif not is_rank4_nested and lead_tensor is not None:
-            static_leading = _static_problem_extent(env, lead_tensor.shape[0])
+        elif is_rank4_nested:
+            leading_extent_static = False
+        else:
+            static_leading = (
+                _static_problem_extent(env, lead_tensor.shape[0])
+                if lead_tensor is not None
+                else None
+            )
+            leading_extent_static = static_leading is not None
             if static_leading is not None:
                 leading_work_multiplier = max(static_leading, 1)
         if static_m is not None and static_n is not None and static_k is not None:
@@ -2412,8 +2465,9 @@ def _plan_cute_tcgen05_search_candidate(
     rhs_source_major = _tcgen05_tma_matrix_major(
         rhs if rhs_source is None else rhs_source
     )
-    warp_mma_admitted = (
-        warp_mma_admission_reason(
+
+    def warp_mma_reason(*, admit_short_m: bool, whole_m: bool) -> str | None:
+        return warp_mma_admission_reason(
             static_m=static_m,
             static_n=static_n,
             static_k=static_k,
@@ -2425,9 +2479,41 @@ def _plan_cute_tcgen05_search_candidate(
             lhs_strides=static_strides(lhs_source),
             rhs_strides=static_strides(rhs_source),
             operands_permuted=operands_permuted,
+            admit_short_m=admit_short_m,
+            # (a cast operand is staged over the whole K: no ring, so no
+            # short-M admission past what the whole K holds)
+            whole_k=operand_casts,
+            whole_m=whole_m,
         )
-        is None
+
+    warp_mma_admitted = (
+        # (A batch whose extent is not static has no register-MMA lowering,
+        # ``detect_warp_mma_gemm``; ``leading_work_multiplier`` is 1 there.)
+        leading_extent_static
+        and warp_mma_reason(admit_short_m=True, whole_m=not host_layouts_bound) is None
     )
+    # (``CuteTcgen05SearchPlan.warp_mma_latency_bound``)
+    warp_mma_latency_bound = (
+        warp_mma_admitted and warp_mma_reason(admit_short_m=False, whole_m=True) is None
+    )
+    # One static row (a vector times a matrix) runs the tcgen05 family's
+    # zero-filled tile (``tcgen05_shape_rejected``; bf16 1x4096x4096 on GB300
+    # ran 15.0 us on the SIMT lowering it had before that tile, against 9.5
+    # for the Triton backend's mma.sync kernel and 8.8 for the register-MMA
+    # family on 8 and on 16 rows of the same B). The register-MMA family
+    # runs the row as one partial 16-row tile (``warp_mma_tile_reason``) and
+    # is offered beside the tcgen05 family where it admits the shape and is
+    # sure of a config that runs the kernel (``single_row_family``); any
+    # other one-row GEMM (a batch of rows among them) keeps its plan without
+    # this family.
+    single_row = (
+        single_row_family
+        and static_m == 1
+        and not has_leading_passthrough
+        and warp_mma_admitted
+    )
+    if static_m == 1 and not single_row:
+        warp_mma_admitted = False
     if has_prologue and simt_gemv_b_cast is None:
         simt_gemv_admitted = False
     else:
@@ -2556,6 +2642,7 @@ def _plan_cute_tcgen05_search_candidate(
             static_n=static_n,
             static_k=static_k,
             leading_work_multiplier=leading_work_multiplier,
+            leading_extent_static=leading_extent_static,
             is_fp8=is_fp8,
             is_small_n=is_small_n,
             small_n_supports_role_local_tma=supports_small_n_role_local_tma,
@@ -2569,8 +2656,11 @@ def _plan_cute_tcgen05_search_candidate(
             min_search_m=min_search_m,
             min_search_n=min_search_n,
             warp_mma_admitted=warp_mma_admitted,
+            warp_mma_latency_bound=warp_mma_latency_bound,
             simt_gemv_admitted=simt_gemv_admitted,
             tcgen05_family_admitted=not operand_casts,
+            single_row=single_row,
+            host_layouts_bound=host_layouts_bound,
             small_n_zero_fills=small_n_zero_fills,
             narrow_k_major_b=(
                 min_search_n == max_search_n == 8
@@ -2723,6 +2813,7 @@ def enable_cute_tcgen05_search(
         has_leading_passthrough=has_leading_passthrough,
         explicit_epi_tile_compatible=explicit_epi_tile_compatible,
         leading_work_multiplier=plan.leading_work_multiplier,
+        leading_extent_static=plan.leading_extent_static,
         fixed_block_sizes=(
             (
                 _fixed_matmul_block_size(m_block_id),
@@ -2905,6 +2996,8 @@ def enable_cute_tcgen05_search(
     m_edge = False
     # the K tile ceiling before an output edge's whole-K cap below
     flat_max_search_k = max_search_k
+    # (a batch of ragged matrices on the CTA pairs over a K tail: below)
+    batched_pair_k_tail = False
     if static_m is not None and static_n is not None and static_k is not None:
         # The edge + K-tail CtaGroup.TWO family (``allow_edge_cluster_m2_search``
         # below also asks for a K tail): ragged in both M and N, or, for
@@ -2955,6 +3048,22 @@ def enable_cute_tcgen05_search(
         )
         m_edge = static_m % max_search_m != 0
         n_edge = static_n % max_search_n != 0
+        # A batch of matrices on the CTA pairs (``batched_pair_matrix``) whose
+        # K ends in a partial k-block past the first one of any K tile the
+        # pairs run: their role-local TMA producer zero-fills it
+        # (``cute_mma``'s ``_ragged_batched_pair_config``), as over the
+        # 128-row pairs' K tail (``batched_pair128_matrix``, which keeps its
+        # own family). bf16 16 x 1000x1000x1000 (GB300, CUDA graphs over
+        # cold inputs; cuBLAS 36.7 us, 256x112 tiles in 4x1 clusters): the
+        # flat one-CTA winner of the search without the pairs 49.0, the
+        # persistent 256x256x64 pair on a six-stage ring 38.7, on a grid of
+        # even rounds 36.6 to 36.8.
+        batched_pair_k_tail = (
+            plan.batched_pair_matrix
+            and not batched_pair128
+            and static_k > max_search_k
+            and static_k % max_search_k != 0
+        )
         # An unbatched plain 16-bit GEMM whose N = 64 holds max_tcgen05_m at
         # 128 (so max_tcgen05_n == 64; wide-N shapes with 128 < M < 256 keep
         # max_tcgen05_n >= 128 and stay off), with TMA-aligned operands and
@@ -2995,8 +3104,11 @@ def enable_cute_tcgen05_search(
                 and input_dtype.itemsize == 2
             )
             # a batch of matrices on the CTA pairs (``batched_pair_matrix``),
-            # K whole
-            or (plan.batched_pair_matrix and static_k % max_search_k == 0)
+            # K whole or ending in a tail past the first k-block
+            or (
+                plan.batched_pair_matrix
+                and (static_k % max_search_k == 0 or batched_pair_k_tail)
+            )
             # or on the 128-row pairs over an M edge, an N edge or a K tail
             # (``batched_pair128_matrix``)
             or batched_pair128
@@ -3045,6 +3157,9 @@ def enable_cute_tcgen05_search(
             max_search_k = whole_k_tile
     cluster_m2_max_k_tiles = tcgen05_two_cta_max_k_tiles(input_dtype.itemsize)
     max_cluster_m2_search_k = cluster_m2_max_k_tiles * max_search_k
+    # The batched pairs' K tail (``batched_pair_k_tail`` above), where no
+    # whole K tile was left to cap the search to.
+    allow_batched_pair_k_tail = False
     fixed_n_tile = spec.tcgen05.matmul_fixed_block_sizes[1]
     fixed_n_two_cta_tile = (
         fixed_n_tile
@@ -3144,8 +3259,14 @@ def enable_cute_tcgen05_search(
             )
         if allow_k_tail_persistent_pid_types and narrow_whole_n:
             spec._cute_tcgen05_config.k_tail_persistent_n = widest_whole_n
+        allow_batched_pair_k_tail = (
+            batched_pair_k_tail
+            and output_edge_shape
+            and static_k % max_search_k != 0
+            and max_search_n >= TCGEN05_TWO_CTA_BLOCK_N
+        )
         allow_full_tile_cluster_m2_search = (
-            allow_whole_k_persistent_pid_types
+            (allow_whole_k_persistent_pid_types or allow_batched_pair_k_tail)
             and (
                 (
                     max_search_m >= 128
@@ -3196,6 +3317,8 @@ def enable_cute_tcgen05_search(
         # these tiles cannot fill a quarter of the SMs).
         allow_one_wave_cluster_m2_search = (
             allow_full_tile_cluster_m2_search
+            # (a K tail runs on the 256x256 pairs alone)
+            and not allow_batched_pair_k_tail
             # the one-wave two-CTA tiles run whole M tiles, or a 16-bit
             # output edge's partial last M tile, which the pair's TMA store
             # clips (bf16 1000x2304x2048: 72 256x128 pairs, one per SM pair,
@@ -3254,6 +3377,8 @@ def enable_cute_tcgen05_search(
         and spec._cute_tcgen05_config.tile_factor is None
     )
     spec._cute_tcgen05_config.tcgen05_family_admitted = plan.tcgen05_family_admitted
+    spec._cute_tcgen05_config.single_row_gemm = plan.single_row and warp_mma_admitted
+    spec._cute_tcgen05_config.host_layouts_bound = plan.host_layouts_bound
     spec._cute_tcgen05_config.tcgen05_min_search_m = plan.min_search_m
     dense_swap_ab_admitted = (
         plan.dense_swap_ab_eligible
@@ -3261,7 +3386,9 @@ def enable_cute_tcgen05_search(
         and not spec._cute_tcgen05_config.swap_ab
     )
     spec._cute_tcgen05_config.output_edge_persistent_admitted = output_edge_shape and (
-        allow_whole_k_persistent_pid_types or batched_pair128
+        allow_whole_k_persistent_pid_types
+        or batched_pair128
+        or allow_batched_pair_k_tail
     )
     spec._cute_tcgen05_config.dense_swap_ab_eligible = dense_swap_ab_admitted
     spec._cute_tcgen05_config.batched_pair128_matrix = batched_pair128
@@ -3350,8 +3477,10 @@ def enable_cute_tcgen05_search(
                 # winner's 8.4). fp8 kernels keep the pair count above.
                 # Auxiliary epilogues are detected after planning
                 # (``tcgen05.aux_kernel_detected``), so a 16-bit kernel
-                # with one is admitted on this count too and runs the
-                # family's 256x256 pairs, which the pair-128 gate excludes.
+                # with one is admitted on this count too: a row-vector
+                # epilogue runs the 128-row pairs as well
+                # (``repair.edge_pair128_rowvec_aux``), any other the
+                # family's 256x256 pairs, which the pair-128 gate leaves it.
                 edge_rows = plan.leading_work_multiplier * -(
                     -static_m // TCGEN05_TWO_CTA_EDGE_PAIR128_BLOCK
                 )
@@ -3391,6 +3520,8 @@ def enable_cute_tcgen05_search(
                 allow_fp8_small_grid_cluster_m2_search = False
                 allow_one_wave_cluster_m2_search = False
                 allow_single_k_tile_two_cta_search = False
+    # (its persistent schedules are the pairs': none without them)
+    allow_batched_pair_k_tail = allow_batched_pair_k_tail and allow_cluster_m2_search
     if (
         output_edge_shape
         and allow_whole_k_persistent_pid_types
@@ -3459,6 +3590,7 @@ def enable_cute_tcgen05_search(
             # (the 128-row pairs' own schedules: ``batched_pair128_matrix``)
             or batched_pair128
             or batched_one_cta_ragged
+            or allow_batched_pair_k_tail
             or dense_swap_ab_admitted
             or plan.swapped_prologue_narrow_n
             or prologue_raw_mode == "tma_shifted"
@@ -3473,6 +3605,7 @@ def enable_cute_tcgen05_search(
         cluster_m2_one_wave_only=one_wave_only_cluster_m2_search,
         cluster_m2_edge_pair128_only=edge_pair128_only,
         cluster_m2_whole_k=cluster_m2_whole_k,
+        cluster_m2_k_tail=allow_batched_pair_k_tail,
         ab_stages_three_dtype_bytes=lhs.dtype.itemsize,
         ab_stages_three_device=lhs.device,
         ab_stages_three_output_dtype_bytes=output_dtype_bytes,

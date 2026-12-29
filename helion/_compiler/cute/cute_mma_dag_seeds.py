@@ -44,6 +44,7 @@ from .cute_mma_dag import MMA_DAG_EPILOGUE_STREAM_COLS
 from .cute_mma_dag import MMA_DAG_EPILOGUE_STREAMED
 from .cute_mma_dag import MMA_DAG_EXCHANGE_AUTO
 from .cute_mma_dag import MMA_DAG_EXCHANGE_KEY
+from .cute_mma_dag import MMA_DAG_FIXUP_SETTLE_KEY
 from .cute_mma_dag import MMA_DAG_KEY
 from .cute_mma_dag import MMA_DAG_KEY_CLIP_BOTH
 from .cute_mma_dag import MMA_DAG_KEY_CLIP_KEY
@@ -71,6 +72,8 @@ from .cute_mma_dag import MMA_DAG_PROBABILITY_SCHEDULE_SERIAL
 from .cute_mma_dag import MMA_DAG_QUERY_TMA_KEY
 from .cute_mma_dag import MMA_DAG_RELEASE_LEAD_KEY
 from .cute_mma_dag import MMA_DAG_RING_PREFETCH_KEY
+from .cute_mma_dag import MMA_DAG_SIDE_GLOBAL
+from .cute_mma_dag import MMA_DAG_SIDE_KEY
 from .cute_mma_dag import MMA_DAG_SLEEP_WAITS_KEY
 from .cute_mma_dag import MMA_DAG_SLOT_RELEASE_BARRIER
 from .cute_mma_dag import MMA_DAG_SLOT_RELEASE_KEY
@@ -137,6 +140,13 @@ from .pdl_release import capture_policy_available
 # The prefetch distance the pair seed's twin carries
 # (``cute_mma_dag_ring_prefetch``).
 RING_PREFETCH_SEED = 4
+# The pause ahead of the exchange round's read that another twin of the
+# pair seed carries (``cute_mma_dag_fixup_settle``): a pair grid's tiles are
+# wide, and the CTAs of its row tiles store further apart than the default
+# pause waits (matmul + layer norm at 2048^3, fp16, GB300, eight 128 x 256
+# tiles a row tile under the split epilogue: 18.05 us at the default, 17.62
+# at 1000 cycles).
+FIXUP_SETTLE_SEED = 1000
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -1134,6 +1144,13 @@ class MmaDagSeedPlanner:
                                     wider_config[MMA_DAG_EPILOGUE_KEY] = (
                                         MMA_DAG_EPILOGUE_STREAMED
                                     )
+                            if spec.cute_mma_dag_side is not None:
+                                # The grid's narrowest tiles read their
+                                # side vectors as global packets
+                                # (``MMA_DAG_SIDE_KEY``: staging them cost
+                                # the kernel of this grid 1.5% at
+                                # matmul_layernorm (512, 1024, 1024)).
+                                wider_config[MMA_DAG_SIDE_KEY] = MMA_DAG_SIDE_GLOBAL
                             wider_fixup_seeds.append(Config.from_dict(wider_config))
                         if (
                             split_exchange
@@ -1238,6 +1255,18 @@ class MmaDagSeedPlanner:
                                                 {
                                                     **pair_config,
                                                     MMA_DAG_RING_PREFETCH_KEY: RING_PREFETCH_SEED,
+                                                }
+                                            )
+                                        )
+                                    if spec.cute_mma_dag_fixup_settle is not None:
+                                        # ... and with a longer pause ahead
+                                        # of the round's speculative read
+                                        # (``FIXUP_SETTLE_SEED``).
+                                        pair_seeds.append(
+                                            Config.from_dict(
+                                                {
+                                                    **pair_config,
+                                                    MMA_DAG_FIXUP_SETTLE_KEY: FIXUP_SETTLE_SEED,
                                                 }
                                             )
                                         )

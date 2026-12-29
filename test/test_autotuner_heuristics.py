@@ -16006,6 +16006,12 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
                         base_view["tcgen05_fallback_cluster"] = pairs[0].config.get(
                             "tcgen05_fallback_cluster", False
                         )
+                        # (a fallback cluster launches no even grid,
+                        # ``repair.even_grid_differs``: the pair's seed alone
+                        # carries the even rounds)
+                        rounds = "tcgen05_persistent_grid_rounds"
+                        self.assertEqual(config[rounds], "cap")
+                        base_view[rounds] = pairs[0].config[rounds]
                     self.assertEqual(
                         base_view,
                         {

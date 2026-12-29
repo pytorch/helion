@@ -77,6 +77,7 @@ from helion.runtime.settings import _get_backend
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Iterator
+    from collections.abc import Sequence
     from pathlib import Path
     from typing_extensions import Self
 
@@ -178,7 +179,10 @@ def _make_search(
     search.log = AutotuningLogger(settings)
     search.args = ()
     search.kernel = SimpleNamespace(
-        env=SimpleNamespace(process_group_name=process_group_name)
+        env=SimpleNamespace(
+            process_group_name=process_group_name, device=torch.device("cuda")
+        ),
+        takes_other_tensor_objects=True,
     )
     search.benchmark_provider = SimpleNamespace(mutated_arg_indices=[])
     # no family knobs: the family quota admits nothing (``_family_search``
@@ -256,6 +260,7 @@ def _shared_source_spec(flash: bool, *members: PopulationMember) -> SimpleNamesp
 def _mock_worker_provider(search: PopulationBasedSearch) -> Mock:
     provider = Mock(spec=LocalBenchmarkProvider)
     provider._subprocess_benchmark_uses_wall_clock.return_value = False
+    provider._caller_snapshot = None
     search.benchmark_provider = provider
     return provider
 
@@ -4518,6 +4523,7 @@ class TestFinalSelection(TestCase):
         search = _make_search([member], policy=policy)
         provider = Mock(spec=LocalBenchmarkProvider)
         provider.mutated_arg_indices = []
+        provider._caller_snapshot = None
         provider.private_argument_copies_affordable.return_value = False
         provider.steady_window_benchmark_available.return_value = True
         provider._subprocess_benchmark_uses_wall_clock.return_value = False
@@ -4632,6 +4638,330 @@ class TestFinalSelection(TestCase):
                 )
                 self.assertEqual(measurer.measure(0, 3, 4), 2.0)
             self.assertEqual(seen[-1]["l2_flush_mode"], "replay")
+
+    def test_per_call_flushed_finalists_share_one_argument_set(self) -> None:
+        """A selection that flushes L2 before every timed call times its
+        finalists on the arguments they share, and every window first
+        displaces the lines earlier ones pinned: a private copy per
+        finalist would rank finalists by where their copies sit. A warm
+        regime, in the ranking column or the second one, a wall-clock
+        worker, a backend's own steady bench and a ROCm build's device keep
+        the copies; a device that is no CUDA device (XPU) has no copies to
+        keep and shares its arguments without the release, as it did."""
+        members = [_member(32, 1.0), _member(64, 2.0)]
+        policy = FinalSelectionConfig(top_k=2, rounds=2, screen_rep_ms=0)
+        search = _make_search(members, policy=policy)
+        provider = Mock(spec=LocalBenchmarkProvider)
+        provider.mutated_arg_indices = []
+        provider._caller_snapshot = None
+        provider.private_argument_copies_affordable.return_value = True
+        provider.steady_window_benchmark_available.return_value = True
+        provider._subprocess_benchmark_uses_wall_clock.return_value = False
+        provider.worker_kernel_timer_available.return_value = True
+        provider.benchmark_isolated.return_value = [1.0]
+        search.benchmark_provider = provider
+        backend = SimpleNamespace(
+            get_do_bench=lambda: None, default_final_selection_regime=lambda: None
+        )
+        search.config_spec = SimpleNamespace(backend=backend)
+
+        # (an NVIDIA build wherever the test runs; the ROCm case names its own)
+        nvidia = {"hip": None}
+
+        def window(env: dict[str, str], selected: FinalSelectionConfig = policy):
+            """The keywords of finalist 1's window under ``env``."""
+            with (
+                patch.dict(os.environ, env),
+                patch.object(
+                    base_search_module, "kernel_timer_available", return_value=True
+                ),
+                patch.object(torch.version, "hip", nvidia["hip"], create=True),
+            ):
+                _clear_regime_envs()
+                os.environ.update(env)
+                provider.benchmark_isolated.reset_mock()
+                provider.private_argument_copies_affordable.reset_mock()
+                provider.release_private_argument_copies.reset_mock()
+                with search._final_selection_measurer(members, selected) as measurer:
+                    self.assertIsInstance(measurer, _WorkerFinalSelectionMeasurer)
+                    self.assertEqual(measurer.measure(1, 3, 4), 1.0)
+                return provider.benchmark_isolated.call_args.kwargs
+
+        def shared(kwargs: dict[str, object]) -> bool:
+            if kwargs["args_slots"] == [None]:
+                self.assertIs(kwargs["release_l2_pins"], True)
+                # (the copies are not even sized)
+                provider.private_argument_copies_affordable.assert_not_called()
+                provider.release_private_argument_copies.assert_not_called()
+                return True
+            self.assertEqual(kwargs["args_slots"], [1])
+            self.assertNotIn("release_l2_pins", kwargs)
+            return False
+
+        resident = {"HELION_AUTOTUNE_L2_FLUSH": "0"}
+        self.assertTrue(shared(window({})))
+        self.assertTrue(shared(window({"HELION_AUTOTUNE_L2_FLUSH": "1"})))
+        backend.default_final_selection_regime = lambda: "kernel"
+        self.assertTrue(shared(window({})))
+        # a worker that cannot trace times the backend's column per call
+        provider.worker_kernel_timer_available.return_value = False
+        self.assertEqual(window({})["l2_flush_mode"], "call")
+        self.assertTrue(shared(window({})))
+        provider.worker_kernel_timer_available.return_value = True
+        # a warm ranking regime: a rival's lines would be hits
+        self.assertFalse(shared(window(resident)))
+        self.assertFalse(
+            shared(window({**resident, "HELION_AUTOTUNE_FINAL_L2_FLUSH": "0"}))
+        )
+        # ... with or without its per-call flushed second column
+        self.assertFalse(
+            shared(window(resident, dataclasses.replace(policy, tiebreak_rounds=0)))
+        )
+        # a warm second column under a per-call flushed ranking, which a
+        # selection without that column does not time
+        target = {"HELION_AUTOTUNE_TARGET_REGIME": "replay"}
+        self.assertFalse(shared(window(target)))
+        self.assertTrue(
+            shared(window(target, dataclasses.replace(policy, tiebreak_rounds=0)))
+        )
+        self.assertTrue(shared(window({"HELION_AUTOTUNE_TARGET_REGIME": "call"})))
+        backend.default_final_selection_regime = lambda: None
+        # the wall-clock timer does not know the pins
+        provider._subprocess_benchmark_uses_wall_clock.return_value = True
+        self.assertFalse(shared(window({})))
+        provider._subprocess_benchmark_uses_wall_clock.return_value = False
+        # the pins, and the measurement behind the rule, are an NVIDIA L2's
+        nvidia["hip"] = "7.2"
+        self.assertFalse(shared(window({})))
+        nvidia["hip"] = None
+        # a custom baseline left alone an argument that the kernel writes:
+        # only what the baseline wrote is cloned and put back, so on shared
+        # arguments a finalist would be timed on what its rivals left there
+        provider._caller_snapshot = object()
+        self.assertFalse(shared(window({})))
+        provider._caller_snapshot = None
+        # ... and a device that is no CUDA device was never given copies
+        # (the provider refuses them for its tensors): its finalists share
+        # their arguments as before, without the release
+        cuda = search.kernel.env.device
+        search.kernel.env.device = torch.device("xpu")
+        provider.private_argument_copies_affordable.return_value = False
+        self.assertEqual(window({})["args_slots"], [None])
+        self.assertNotIn("release_l2_pins", window({}))
+        provider.private_argument_copies_affordable.return_value = True
+        search.kernel.env.device = cuda
+        self.assertTrue(shared(window({})))
+        # copies that do not fit were never the rule's to grant
+        provider.private_argument_copies_affordable.return_value = False
+        self.assertEqual(window(resident)["args_slots"], [None])
+        self.assertNotIn("release_l2_pins", window(resident))
+        provider.private_argument_copies_affordable.return_value = True
+
+        # in this process: the event timer releases, a backend's bench cannot
+        provider.steady_window_benchmark_available.return_value = False
+        seen: list[dict[str, object]] = []
+
+        def fake_do_bench(fn: Callable[[], object], **kwargs: object) -> float:
+            seen.append(kwargs)
+            return 2.0
+
+        private = base_search_module._PrivateBenchmarkArgs(("spare",), [("a",), ("b",)])
+        with (
+            patch.dict(os.environ, {}),
+            patch.object(base_search_module, "do_bench", new=fake_do_bench),
+            patch.object(
+                search, "_private_benchmark_args", return_value=private
+            ) as copies,
+            patch.object(torch.version, "hip", None, create=True),
+        ):
+            _clear_regime_envs()
+            with search._final_selection_measurer(members, policy) as measurer:
+                self.assertIsInstance(measurer, _InProcessFinalSelectionMeasurer)
+                self.assertEqual(measurer.measure(1, 3, 4), 2.0)
+                self.assertIs(measurer.args_by_fn[0], measurer.args_by_fn[1])
+            copies.assert_not_called()
+            self.assertIs(seen[-1]["release_l2_pins"], True)
+            os.environ["HELION_AUTOTUNE_L2_FLUSH"] = "0"
+            with search._final_selection_measurer(members, policy) as measurer:
+                self.assertEqual(measurer.measure(1, 3, 4), 2.0)
+                self.assertEqual(measurer.args_by_fn, [("a",), ("b",)])
+            self.assertNotIn("release_l2_pins", seen[-1])
+            _clear_regime_envs()
+            backend.get_do_bench = lambda: fake_do_bench
+            with (
+                patch.object(base_search_module, "do_bench", new=lambda: None),
+                search._final_selection_measurer(members, policy) as measurer,
+            ):
+                self.assertEqual(measurer.measure(1, 3, 4), 2.0)
+                self.assertEqual(measurer.args_by_fn, [("a",), ("b",)])
+            self.assertNotIn("release_l2_pins", seen[-1])
+
+    def test_shared_in_process_finalists_start_each_window_on_the_callers_values(
+        self,
+    ) -> None:
+        """In this process the finalists of a per-call flushed selection run
+        on one clone of the arguments the kernel writes. Every window starts
+        on the caller's values, copied into that clone: a finalist is not
+        timed on what its rivals' windows left there, and the clone keeps
+        its address. The copy goes through the clone's storage, so it also
+        restores an argument that requires grad and one whose alias is an
+        expanded view."""
+        policy = FinalSelectionConfig(top_k=2, rounds=2, screen_rep_ms=0)
+
+        def window_starts(
+            written: torch.Tensor, read: torch.Tensor
+        ) -> tuple[list[list[float]], Sequence[object]]:
+            """What the first and second call of three windows found in the
+            written argument, and the arguments the finalists shared."""
+            starts: list[list[float]] = []
+
+            def writes(out: torch.Tensor, x: torch.Tensor) -> None:
+                starts.append(out.tolist())
+                with torch.no_grad():
+                    out.add_(x)
+
+            members = [
+                PopulationMember(
+                    writes,
+                    [perf],
+                    (block,),
+                    helion.Config(block_sizes=[block]),
+                    status="ok",
+                )
+                for block, perf in ((32, 1.0), (64, 2.0))
+            ]
+            search = _make_search(members, policy=policy)
+            search.args = (written, read)
+            provider = Mock(spec=LocalBenchmarkProvider)
+            provider.mutated_arg_indices = [0]
+            provider._caller_snapshot = None
+            provider.private_argument_copies_affordable.return_value = True
+            provider.steady_window_benchmark_available.return_value = False
+            provider._subprocess_benchmark_uses_wall_clock.return_value = False
+            search.benchmark_provider = provider
+            backend = SimpleNamespace(
+                get_do_bench=lambda: None, default_final_selection_regime=lambda: None
+            )
+            search.config_spec = SimpleNamespace(backend=backend)
+
+            def two_calls(fn: Callable[[], object], **kwargs: object) -> float:
+                fn()
+                fn()
+                return 2.0
+
+            with (
+                patch.dict(os.environ, {}),
+                patch.object(base_search_module, "do_bench", new=two_calls),
+                patch.object(torch.version, "hip", None, create=True),
+            ):
+                _clear_regime_envs()
+                with search._final_selection_measurer(members, policy) as measurer:
+                    self.assertIsInstance(measurer, _InProcessFinalSelectionMeasurer)
+                    shared = measurer.args_by_fn[0]
+                    self.assertIs(measurer.args_by_fn[1], shared)
+                    self.assertIsNot(shared[0], written)
+                    address = shared[0].data_ptr()
+                    for index in (0, 1, 0):
+                        self.assertEqual(measurer.measure(index, 3, 4), 2.0)
+                    self.assertEqual(shared[0].data_ptr(), address)
+            provider.private_argument_copies_affordable.assert_not_called()
+            return starts, shared
+
+        def check(written: torch.Tensor, read: torch.Tensor) -> Sequence[object]:
+            """Each window's first call reads the caller's values, its second
+            what the first left."""
+            first = written.detach().tolist()
+            second = (written.detach() + read).tolist()
+            starts, shared = window_starts(written, read)
+            self.assertEqual(starts, [first, second] * 3)
+            self.assertEqual(written.detach().tolist(), first)
+            return shared
+
+        read = torch.ones(4)
+        self.assertIs(check(torch.arange(4.0), read)[1], read)
+        # an argument that requires grad (a parameter a kernel updates)
+        check(torch.nn.Parameter(torch.arange(4.0)), read)
+        # a read-only alias of the written argument is cloned with it; as
+        # an expanded view it overlaps itself, and no copy into it works
+        base = torch.arange(5.0)
+        shared = check(base[:4], base[4:].expand(4))
+        self.assertEqual(base.tolist(), [0.0, 1.0, 2.0, 3.0, 4.0])
+        self.assertEqual(
+            cast("torch.Tensor", shared[0]).untyped_storage()._cdata,
+            cast("torch.Tensor", shared[1]).untyped_storage()._cdata,
+        )
+        # an argument PyTorch reads negated or conjugated: its storage holds
+        # other bytes than its clone's, alone and beside an alias
+        negated = torch._neg_view(torch.arange(1.0, 5.0))
+        self.assertTrue(negated.is_neg())
+        self.assertEqual(negated.tolist(), [-1.0, -2.0, -3.0, -4.0])
+        check(negated, read)
+        base = torch.arange(1.0, 6.0)
+        check(torch._neg_view(base[:4]), base[4:].expand(4))
+        conjugated = torch.complex(torch.zeros(4), torch.arange(1.0, 5.0)).conj()
+        self.assertTrue(conjugated.is_conj())
+        check(conjugated, torch.ones(4, dtype=torch.complex64))
+
+    def test_shared_in_process_finalists_run_on_tensor_objects_of_their_window(
+        self,
+    ) -> None:
+        """A finalist whose host code changes an argument's layout
+        (``out.t_()``) leaves the next window the caller's: each window runs
+        on tensor objects of its own on the shared clone's memory. A kernel
+        that takes the caller's tensor objects alone keeps the private
+        copies."""
+        policy = FinalSelectionConfig(top_k=2, rounds=2, screen_rep_ms=0)
+        written = torch.arange(4.0).reshape(2, 2)
+        starts: list[list[list[float]]] = []
+
+        def transposes(out: torch.Tensor) -> None:
+            starts.append(out.tolist())
+            out.t_()
+
+        members = [
+            PopulationMember(
+                transposes,
+                [perf],
+                (block,),
+                helion.Config(block_sizes=[block]),
+                status="ok",
+            )
+            for block, perf in ((32, 1.0), (64, 2.0))
+        ]
+        search = _make_search(members, policy=policy)
+        search.args = (written,)
+        provider = Mock(spec=LocalBenchmarkProvider)
+        provider.mutated_arg_indices = [0]
+        provider._caller_snapshot = None
+        provider.private_argument_copies_affordable.return_value = False
+        provider.steady_window_benchmark_available.return_value = False
+        provider._subprocess_benchmark_uses_wall_clock.return_value = False
+        search.benchmark_provider = provider
+        backend = SimpleNamespace(
+            get_do_bench=lambda: None, default_final_selection_regime=lambda: None
+        )
+        search.config_spec = SimpleNamespace(backend=backend)
+
+        def one_call(fn: Callable[[], object], **kwargs: object) -> float:
+            fn()
+            return 2.0
+
+        with (
+            patch.dict(os.environ, {}),
+            patch.object(base_search_module, "do_bench", new=one_call),
+            patch.object(torch.version, "hip", None, create=True),
+        ):
+            _clear_regime_envs()
+            with search._final_selection_measurer(members, policy) as measurer:
+                for index in (0, 1, 0):
+                    self.assertEqual(measurer.measure(index, 3, 4), 2.0)
+            self.assertEqual(starts, [written.tolist()] * 3)
+            self.assertEqual(written.shape, (2, 2))
+            provider.private_argument_copies_affordable.assert_not_called()
+            search.kernel.takes_other_tensor_objects = False
+            with search._final_selection_measurer(members, policy) as measurer:
+                self.assertEqual(measurer.restored, [])
+            provider.private_argument_copies_affordable.assert_called_once()
 
     def test_final_selection_logs_and_reports_its_regime(self) -> None:
         fast = _member(32, 1.00)
@@ -4907,6 +5237,7 @@ class TestFinalSelection(TestCase):
             search, member = self._trace_backend_search(events_resolve=events_resolve)
             provider = Mock(spec=LocalBenchmarkProvider)
             provider.mutated_arg_indices = []
+            provider._caller_snapshot = None
             provider.private_argument_copies_affordable.return_value = False
             provider.steady_window_benchmark_available.return_value = True
             provider._subprocess_benchmark_uses_wall_clock.return_value = False
@@ -6985,6 +7316,120 @@ class TestPrivateKernelArgs(TestCase):
             },
         )
         self.assertEqual(calls[0].kwargs["l2_flush_mode"], "replay")
+
+    @pytest.mark.cpu_only
+    def test_worker_measurer_asks_every_shared_window_to_release_the_pins(
+        self,
+    ) -> None:
+        provider = Mock()
+        provider.benchmark_isolated.return_value = [0.5]
+        fn = lambda: None  # noqa: E731
+        with _WorkerFinalSelectionMeasurer(
+            provider,
+            [fn, fn],
+            private_copies=False,
+            timeout_s=1.0,
+            l2_flush_mode="kernel",
+            release_l2_pins=True,
+        ) as measurer:
+            self.assertEqual(measurer.warm(1, 100), 0.5)
+            self.assertEqual(measurer.measure(1, 3, 4), 0.5)
+            self.assertEqual(measurer.measure(0, 3, 4, l2_flush_mode="call"), 0.5)
+        for call_ in provider.benchmark_isolated.call_args_list:
+            self.assertEqual(call_.kwargs["args_slots"], [None])
+            self.assertIs(call_.kwargs["release_l2_pins"], True)
+        provider.release_private_argument_copies.assert_not_called()
+        # a finalist's own copy holds no rival's lines
+        with self.assertRaises(AssertionError):
+            _WorkerFinalSelectionMeasurer(
+                provider, [fn], private_copies=True, timeout_s=1.0, release_l2_pins=True
+            )
+
+    @pytest.mark.cpu_only
+    def test_benchmark_job_releases_the_pins_where_its_timer_can(self) -> None:
+        """A job asked to release the pinned lines names that to the event
+        and trace timer; the wall-clock timer, which does not know them, and
+        a job that is not asked are called as before."""
+        seen: list[tuple[str, dict[str, object]]] = []
+
+        def fake(name: str) -> Callable[..., float]:
+            def bench(fn: Callable[[], object], **kwargs: object) -> float:
+                seen.append((name, kwargs))
+                return 1.5
+
+            return bench
+
+        with (
+            patch(
+                "helion.autotuner.benchmark_job._load_compiled_fn_for_worker",
+                return_value=lambda *args: args,
+            ),
+            patch("helion.autotuner.benchmark_job._unload_compiled_fn"),
+            patch(
+                "helion.autotuner.benchmark_job.load_trusted_kernel_args",
+                return_value=("shared",),
+            ),
+            patch("helion.autotuner.benchmark_job.do_bench", side_effect=fake("event")),
+            patch(
+                "helion.autotuner.benchmark_job.do_bench_generic",
+                side_effect=fake("wall"),
+            ),
+            patch(
+                "helion.autotuner.benchmark_job.kernel_timer_unready_reason",
+                return_value=None,
+            ),
+        ):
+            job = functools.partial(BenchmarkJob, object(), "args.pt")  # type: ignore[arg-type]
+            for kwargs in (
+                {"l2_flush_mode": "call", "release_l2_pins": True},
+                {"l2_flush_mode": "kernel", "release_l2_pins": True},
+                {"use_wall_clock": True, "release_l2_pins": True},
+                {"l2_flush_mode": "call"},
+            ):
+                self.assertEqual(job(**kwargs)(), 1.5, kwargs)
+        self.assertEqual(
+            [name for name, _ in seen], ["event", "event", "wall", "event"]
+        )
+        self.assertEqual(
+            [kwargs.get("release_l2_pins") for _, kwargs in seen],
+            [True, True, None, None],
+        )
+
+    @pytest.mark.cpu_only
+    def test_provider_names_the_release_to_the_job_only_where_asked(self) -> None:
+        captured: list[BenchmarkJob] = []
+        provider = object.__new__(LocalBenchmarkProvider)
+        provider._input_bank_count = 1
+        provider._precompile_args_path = "unused"
+        provider._subprocess_wrapper_unloadable = False
+        provider._isolated_timings_budgeted = False
+        provider._benchmark_worker = None
+        provider._prelude_path = None
+        provider.trace_search_candidates = False
+        provider.worker_profiled = False
+        provider.mutated_arg_indices = []
+        provider.settings = Settings()
+        provider._subprocess_benchmark_enabled = lambda: True
+        provider._subprocess_benchmark_uses_wall_clock = lambda: False
+        provider._probe_long_kernel = lambda: False
+        provider._worker_compile_timeout = lambda: 30
+        provider._get_benchmark_worker = lambda: SimpleNamespace(
+            run=lambda job, **kwargs: captured.append(job) or 4.0
+        )
+        fn = lambda: None  # noqa: E731
+        with patch(
+            "helion.autotuner.benchmark_provider._serialize_compiled_fn",
+            return_value=None,
+        ):
+            for asked in ({"release_l2_pins": True}, {}):
+                self.assertEqual(
+                    provider.benchmark_isolated(
+                        [fn], warmup=1, rep=50, l2_flush_mode="kernel", **asked
+                    ),
+                    [4.0],
+                )
+        self.assertEqual([job.release_l2_pins for job in captured], [True, False])
+        self.assertEqual([job.args_slot for job in captured], [None, None])
 
     def test_benchmark_job_times_in_the_regime_it_names(self) -> None:
         seen: list[dict[str, object]] = []

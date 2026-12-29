@@ -204,6 +204,10 @@ class CuteEnvState:
     fission_plan: MaterializedFissionPlan | None = None
     dependent_phase_plan: DependentPhasePlan | None = None
     active_merged_phase_sync: MergedPhaseSyncPlan | None = None
+    # How many operands ``stage_aligned_operands`` re-lays out on the host in
+    # every call (launches ahead of the kernel's own: the module's copy
+    # kernel, or PyTorch's).
+    host_staging_copies: int = 0
     half_atomic_output_promotions: dict[str, torch.dtype] = dataclasses.field(
         default_factory=dict
     )
@@ -735,6 +739,18 @@ class CuteTcgen05State:
     # statement after which ``program_id`` re-emits the TMA-load warp's
     # role block (see ``cute_mma`` ``tcgen05_hoist_tma_role``).
     tma_role_hoist_anchor: ast.stmt | None = None
+    # The operand L2 prefetch of a one-tile CTA that an epilogue warp issues
+    # in place of the hoisted TMA-load role (``cute_mma``
+    # ``tcgen05_side_l2_prefetch_warp``): the statement, which reads the
+    # tile's offsets, that warp's index, and the test under which the warp
+    # runs it (the dependency is pending). ``program_id`` renders it under
+    # tile coordinates of the warp's own in a block
+    # (``side_operand_l2_prefetch_block``, set once the role-local TMA-load
+    # block is built) that it places behind the tensor-memory allocation
+    # barrier (``side_operand_l2_prefetch_anchor``).
+    side_operand_l2_prefetch: tuple[ast.stmt, int, str] | None = None
+    side_operand_l2_prefetch_block: ast.stmt | None = None
+    side_operand_l2_prefetch_anchor: ast.stmt | None = None
     # Row-union kernels whose TMA-load role is hoisted: the cluster
     # ``pipeline_init_wait`` the role executes once in its prelude, after
     # its scheduler setup and ahead of its persistent loop.

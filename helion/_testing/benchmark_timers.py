@@ -61,6 +61,8 @@ def stand_in_event_timer(
     monkeypatch.setattr(
         benchmarking, "_release_l2_pins", lambda buffer: log.append(sweep)
     )
+    # (the stand-in flush buffer is a name: a window's release reads it)
+    monkeypatch.setattr(benchmarking, "_window_release_buffer", lambda buffer: buffer)
     for name in TIMER_SETTINGS:
         monkeypatch.delenv(name, raising=False)
     return log
@@ -103,6 +105,8 @@ def stand_in_trace(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         benchmarking, "_trace_marker", launch(benchmarking._TRACE_MARKER, 1)
     )
     monkeypatch.setattr(benchmarking, "_cuda_kernel_events", traced)
+    # (a stand-in flush buffer is a name: a window's release reads it)
+    monkeypatch.setattr(benchmarking, "_window_release_buffer", lambda buffer: buffer)
     event = SimpleNamespace(record=lambda: None, elapsed_time=lambda end: 1.0)
     device = SimpleNamespace(
         Event=lambda enable_timing: event, synchronize=lambda: None

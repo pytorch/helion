@@ -19,6 +19,11 @@ after the dependent-launch release):
   init and :func:`init_pipeline_barriers` spreads the inits over the warps
   the caller names (the epilogue warps are idle during the prologue), the
   way cuBLAS's nvjet kernels do.
+
+The module is the one runtime every tcgen05 kernel imports, so it also hands
+the generated code the L2 cache policy words of the AB pipeline's TMA copies
+(``l2_policy_evict_first`` / ``l2_policy_evict_last``, for
+``tcgen05_l2_policy_a`` / ``_b``).
 """
 
 from __future__ import annotations
@@ -46,6 +51,8 @@ from cutlass.pipeline.profiling import register_barrier
 from packaging.version import Version
 
 from .cutedsl_compat import installed_cute_dsl_version
+from .device.ptx import l2_policy_evict_first  # noqa: F401
+from .device.ptx import l2_policy_evict_last  # noqa: F401
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
