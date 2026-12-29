@@ -162,8 +162,13 @@ class PassContext:
     # Pre-rename name -> the canonical name ``ast_rename`` collapses it to.
     rename_groups: dict[str, str]
     # Autotuner-selected reload mode per rolled or persistent reduction
-    # block ("auto" / "register" / "gmem").
+    # block ("auto" / "register" / "gmem").  A block whose sweeps are staged
+    # in shared memory (``stage_modes``) is a "gmem" one here: its sweeps
+    # keep their global loads until ``stage_sweep_packets`` stages them.
     reload_modes: dict[int, str]
+    # The blocks whose ``cute_reduction_reloads`` entry stages the sweeps'
+    # packets in shared memory ("smem" / "smem_prefetch").
+    stage_modes: dict[int, str]
     dynamic_trip_counts: dict[str, tuple[int, str]]
     new_var: Callable[[str], str]
     # Launch shape and block grid (final after ``freeze_pass_context``).
@@ -252,7 +257,9 @@ def _tensor_dtypes_str_skip(fn: DeviceFunction, env: CompileEnvironment) -> dict
     return tensor_dtypes
 
 
-def _reload_modes(fn: DeviceFunction, env: CompileEnvironment) -> dict[int, str]:
+def _configured_reload_modes(
+    fn: DeviceFunction, env: CompileEnvironment
+) -> dict[int, str]:
     reload_cfg = cast(
         "list[str]", fn.config.config.get("cute_reduction_reloads", []) or []
     )
@@ -261,6 +268,31 @@ def _reload_modes(fn: DeviceFunction, env: CompileEnvironment) -> dict[int, str]
             reload_cfg, block_id, "auto"
         )
         for block_id in env.config_spec.cute_reduction_reloads.valid_block_ids()
+    }
+
+
+def _stage_modes(fn: DeviceFunction, env: CompileEnvironment) -> dict[int, str]:
+    """The reduction blocks whose sweeps ``stage_sweep_packets`` stages in
+    shared memory, with their mode."""
+    from ..stage_sweep_packets import STAGE_MODES
+
+    return {
+        block_id: mode
+        for block_id, mode in _configured_reload_modes(fn, env).items()
+        if mode in STAGE_MODES
+    }
+
+
+def _reload_modes(fn: DeviceFunction, env: CompileEnvironment) -> dict[int, str]:
+    """The reload mode of each reduction block as the register passes read
+    it: a block staged in shared memory reloads from global memory
+    (``"gmem"``) for them, and ``stage_sweep_packets`` then replaces those
+    loads."""
+    from ..stage_sweep_packets import STAGE_MODES
+
+    return {
+        block_id: "gmem" if mode in STAGE_MODES else mode
+        for block_id, mode in _configured_reload_modes(fn, env).items()
     }
 
 
@@ -402,6 +434,7 @@ def build_pass_context(ctx: DeviceBodyContext) -> PassContext:
         proven_tensor_size_values=fn.proven_tensor_size_values(),
         rename_groups={k: v[0] for k, v in fn._variable_renames.items()},
         reload_modes=_reload_modes(fn, env),
+        stage_modes=_stage_modes(fn, env),
         dynamic_trip_counts=fn.cute_state.lanes.dynamic_reduction_trips,
         new_var=lambda name: fn.new_var(name, dce=False),
         exact_thread_block_dims=_exact_thread_block_dims(fn.tile_strategy),
@@ -525,6 +558,75 @@ def _pair_lane_math_on(s: _DeviceBodyState | _KernelDefState) -> bool:
     if binds_module_name((HostFunction.current().name,)):
         return False
     return bool(config.get("cute_pair_lane_math", s.ctx.pair_lane_math_offered))
+
+
+def _names_no_helper(s: _KernelDefState, helpers: Iterable[str]) -> bool:
+    """Whether the kernel has no name of its own for one of ``helpers``, the
+    device helpers a pass calls: the generated module defines the host
+    function, by the user's name for it, after its imports, and a parameter
+    or a local of the device function hides the module's name, so the calls
+    the pass writes would reach the kernel's object."""
+    names = {HostFunction.current().name}
+    for node in ast.walk(s.definition):
+        if isinstance(node, ast.arg):
+            names.add(node.arg)
+        elif isinstance(node, ast.Name):
+            names.add(node.id)
+    return names.isdisjoint(helpers)
+
+
+def _fixed_point_sums_on(s: _KernelDefState) -> bool:
+    """``cute_fixed_point_sums``, but not in a binding whose code an
+    unversioned AOT bundle may hold (``ConfigSpec.unversioned_aot_code``: the
+    sums are calls of ``fixed_point_sums_runtime``, imports that a standalone
+    export of such a bundle does not take), nor for a kernel with a name of its
+    own for one of the helpers the pass calls (``fixed_point_sums.HELPER_IMPORTS``,
+    ``_names_no_helper``).  Such a kernel keeps its fp64 statements."""
+    from ..fixed_point_sums import HELPER_IMPORTS
+
+    if not s.ctx.config.get("cute_fixed_point_sums", False):
+        return False
+    if s.ctx.env.config_spec.unversioned_aot_code:
+        return False
+    return _names_no_helper(s, HELPER_IMPORTS)
+
+
+def _lane_quotients_on(s: _KernelDefState) -> bool:
+    """``cute_lane_quotients``, but not in a binding whose code an
+    unversioned AOT bundle may hold (``ConfigSpec.unversioned_aot_code``:
+    the pair is a call of ``lane_quotients_runtime``, an import that a
+    standalone export of such a bundle does not take, where it took the
+    kernel's code with its two divisions), nor for a kernel with a name of
+    its own for the helper the pass calls (``lane_quotients.HELPER_IMPORTS``,
+    ``_names_no_helper``).  Such a kernel keeps its two divisions."""
+    from ..lane_quotients import HELPER_IMPORTS
+
+    if not s.ctx.config.get("cute_lane_quotients", False):
+        return False
+    if s.ctx.env.config_spec.unversioned_aot_code:
+        return False
+    return _names_no_helper(s, HELPER_IMPORTS)
+
+
+def _widen_lane_words_on(s: _KernelDefState) -> bool:
+    """Where the pairs are on (``_pair_lane_math_on``: the widened lanes are
+    the pairs'), but not where ``share_row_invariant_operands`` is to stage
+    an operand: under its knob, in a CTA of several row groups of a kernel
+    it takes (the tests it starts with).  That pass stages an operand's
+    packets of 16-bit carriers and leaves a packet of words its loads in
+    every group; the knob asks for the image, so the operand's packets keep
+    their carriers there, and with them every other packet of the kernel."""
+    from ..share_row_invariant_operands import stores_a_row_before_its_reductions
+
+    if not _pair_lane_math_on(s):
+        return False
+    dims = s.ctx.exact_thread_block_dims
+    return not (
+        s.ctx.config.get("cute_share_invariant_operands", False)
+        and dims is not None
+        and dims[1] * dims[2] >= 2
+        and stores_a_row_before_its_reductions(HostFunction.current().device_ir)
+    )
 
 
 def _fast_math(s: _DeviceBodyState) -> bool:
@@ -1445,6 +1547,35 @@ def _split_lane_loads(s: _DeviceBodyState) -> None:
     s.kernel_body = split_lane_loads(s.kernel_body, s.ctx.constexpr_values)
 
 
+def _has_carried_folds(s: _DeviceBodyState) -> bool:
+    return bool(cute_codegen_state(s.fn.codegen).carried_folds)
+
+
+def _complete_carried_folds(s: _DeviceBodyState) -> None:
+    # Behind the lane unroll: the trace-time copies of a lane loop are the
+    # groups whose lanes the fold combines in a tree.
+    from ..carried_fold_lowering import complete_carried_folds
+
+    s.kernel_body = complete_carried_folds(
+        s.kernel_body,
+        [*cute_codegen_state(s.fn.codegen).carried_folds.values()],
+        s.ctx.new_var,
+        fold_valid_groups=bool(s.ctx.config.config.get("cute_fold_valid_groups")),
+    )
+
+
+def _wants_guarded_valid_copies(s: _DeviceBodyState) -> bool:
+    return _has_carried_folds(s) and bool(
+        s.ctx.config.config.get("cute_fold_valid_groups")
+    )
+
+
+def _guard_valid_copies(s: _DeviceBodyState) -> None:
+    from ..carried_fold_lowering import guard_valid_copies
+
+    s.kernel_body = guard_valid_copies(s.kernel_body)
+
+
 def _prefetch_reduction_packets(s: _DeviceBodyState) -> None:
     # Preserve the global FMA decisions above. This optional pass
     # moves only raw packet loads/cache writes across a proven
@@ -1462,6 +1593,41 @@ def _prefetch_reduction_packets(s: _DeviceBodyState) -> None:
         reload_modes=ctx.reload_modes,
         argument_names=set(ctx.argument_names),
         proven_disjoint_tensor_pairs=ctx.proven_disjoint_tensor_pairs,
+        rename_groups=ctx.rename_groups,
+    )
+
+
+def _wants_staged_sweeps(s: _DeviceBodyState) -> bool:
+    return bool(s.ctx.stage_modes) and s.ctx.exact_thread_block_dims is not None
+
+
+def _stage_sweep_packets(s: _DeviceBodyState) -> None:
+    # The sweeps of a staged block still hold the global packet loads the
+    # emitters gave them (a "gmem" block for the register passes), in the
+    # lane loops ``fuse_two_pass_loads`` reads.
+    from .. import target_facts
+    from ..stage_sweep_packets import stage_sweep_packets
+
+    ctx = s.ctx
+    exact_thread_block_dims = ctx.exact_thread_block_dims
+    assert exact_thread_block_dims is not None
+    s.kernel_body = stage_sweep_packets(
+        s.kernel_body,
+        constexpr_values=ctx.constexpr_values,
+        thread_block_dims=exact_thread_block_dims,
+        tensor_dtypes=ctx.tensor_dtypes_str_skip,
+        stage_modes=ctx.stage_modes,
+        argument_names=set(ctx.argument_names),
+        scalar_argument_names={
+            argument.name
+            for argument in s.fn.arguments
+            if isinstance(argument, (NumericArgument, TensorPropertyArg))
+        },
+        parameter_names=set(ctx.signature_names),
+        proven_disjoint_tensor_pairs=ctx.proven_disjoint_tensor_pairs,
+        smem_capacity_bytes=target_facts.max_smem_per_block(
+            ctx.env.device, ctx.target_device_capability
+        ),
         rename_groups=ctx.rename_groups,
     )
 
@@ -2184,6 +2350,34 @@ def _pack_half_extremum_folds(s: _KernelDefState) -> None:
     )
 
 
+def _fixed_point_sums(s: _KernelDefState) -> None:
+    from ..fixed_point_sums import fixed_point_sums
+
+    renames = s.ctx.rename_groups
+    s.definition.body = fixed_point_sums(
+        s.definition.body,
+        tensor_dtypes={
+            renames.get(name, name): dtype
+            for name, dtype in s.ctx.tensor_dtypes_str_skip.items()
+        },
+    )
+
+
+def _lane_quotients(s: _KernelDefState) -> None:
+    from ..lane_quotients import lane_quotients
+
+    s.definition.body = lane_quotients(s.definition.body)
+
+
+def _widen_lane_words(s: _KernelDefState) -> None:
+    from ..widen_lane_words import widen_lane_words
+
+    s.definition.body = widen_lane_words(
+        s.definition.body,
+        target_device_capability=s.ctx.target_device_capability,
+    )
+
+
 def _pair_lane_math(s: _KernelDefState) -> None:
     from .._ast_pass_utils import call_path_str
     from ..pair_lane_math import pair_lane_math
@@ -2215,6 +2409,11 @@ def _pair_lane_math(s: _KernelDefState) -> None:
             and call_path_str(argument.annotation) == constexpr
         ),
         hoisted=frozenset(s.hoisted_lane_values),
+        # A binding whose code an unversioned AOT bundle may hold keeps the
+        # pairs it had: each pair of a log1p, an erf or a tanh is a helper
+        # that the bundle's standalone export does not take.
+        typed_extrema=not s.ctx.env.config_spec.unversioned_aot_code,
+        exact_division=s.ctx.exact_division,
     )
 
 
@@ -2734,6 +2933,14 @@ DEVICE_BODY_PASSES: tuple[DeviceBodyPass, ...] = (
         provides=("fragment_mma_rewritten",),
     ),
     DeviceBodyPass(
+        "stage_sweep_packets",
+        _wants_staged_sweeps,
+        _stage_sweep_packets,
+        # Ahead of the lane unroll, which then groups the stage's loads as
+        # it groups global ones; packets move, arithmetic stays.
+        requires=(LAUNCH_SHAPE, "fma_fused", "fragment_mma_rewritten"),
+    ),
+    DeviceBodyPass(
         "plan_lane_unroll",
         _always,
         _plan_lane_unroll,
@@ -2765,6 +2972,12 @@ DEVICE_BODY_PASSES: tuple[DeviceBodyPass, ...] = (
         "split_lane_loads",
         _always,
         _split_lane_loads,
+        requires=("lane_loads_unrolled",),
+    ),
+    DeviceBodyPass(
+        "complete_carried_folds",
+        _has_carried_folds,
+        _complete_carried_folds,
         requires=("lane_loads_unrolled",),
     ),
     DeviceBodyPass(
@@ -2932,6 +3145,18 @@ DEVICE_BODY_PASSES: tuple[DeviceBodyPass, ...] = (
         _issue_packets_first,
         requires=("exact_divisions_hoisted", "carried_values_cut"),
     ),
+    DeviceBodyPass(
+        "guard_valid_copies",
+        _wants_guarded_valid_copies,
+        _guard_valid_copies,
+        # The last pass that rewrites the body: every pass above reads the
+        # group's condition and its two copies as the plain statements
+        # ``complete_carried_folds`` wrote.
+        # ``issue_packets_first`` leaves them that: it shares packets
+        # between the lane loops a tile loop holds directly, inlines that
+        # loop, and hoists only a scalar load that both copies run.
+        requires=("carried_values_cut",),
+    ),
 )
 
 KERNEL_DEF_PASSES: tuple[KernelDefPass, ...] = (
@@ -2987,6 +3212,26 @@ KERNEL_DEF_PASSES: tuple[KernelDefPass, ...] = (
         _always,
         _validate_shared_arenas,
         requires=(RENAMED, "published_scalars_lowered", "register_producers_lowered"),
+    ),
+    KernelDefPass(
+        "fixed_point_sums",
+        _fixed_point_sums_on,
+        _fixed_point_sums,
+        # After the renames: an accumulator is one name, written by its
+        # lane block alone.  Ahead of every pass that rewrites an element
+        # load (the guards, the predicated and hinted loads): it types an
+        # element by the plain load it is bound to, and the calls it leaves
+        # are no statements any of them moves.
+        requires=(RENAMED,),
+    ),
+    KernelDefPass(
+        "lane_quotients",
+        _lane_quotients_on,
+        _lane_quotients,
+        # After the renames: a quotient and the sums it divides are one name
+        # each.  Ahead of ``select_native_warp_reductions``: it tells a
+        # group-uniform value by the shuffle fold that made it.
+        requires=(RENAMED,),
     ),
     KernelDefPass(
         "hoist_vector_broadcast_loads",
@@ -3108,13 +3353,30 @@ KERNEL_DEF_PASSES: tuple[KernelDefPass, ...] = (
         requires=(RENAMED,),
     ),
     KernelDefPass(
+        "widen_lane_words",
+        _widen_lane_words_on,
+        _widen_lane_words,
+        # Last of the passes that match a packet's lanes: the lanes it
+        # widens from their packet's words are no longer the 16-bit carriers
+        # every pass above matches, and it takes the packed pairs as
+        # ``pair_lane_math`` left them.  ``share_row_invariant_operands``
+        # behind it matches no lane: it reads whole packet calls, and where
+        # it is to stage them this pass does not run.
+        requires=(RENAMED,),
+    ),
+    KernelDefPass(
         "share_row_invariant_operands",
         # The pass declines a CTA of one row group itself.
         _config_flag("cute_share_invariant_operands"),
         _share_row_invariant_operands,
         # After every pass that rewrites a load (the policy lowerings, the
-        # staged images, the element-load hints): it reads the final packet
-        # calls and copies them verbatim into the lead group's staging.
+        # staged images, the element-load hints, the packets that
+        # ``widen_lane_words`` loads as words): it reads the final packet
+        # calls and copies them verbatim into the lead group's staging.  A
+        # packet of words is no carrier as wide as its tensor's elements,
+        # and the pass would leave that operand its loads in every group,
+        # which is why the widening stays out of the CTAs this pass stages
+        # in (``_widen_lane_words_on``).
         # Before ``insert_spread_pad`` and ``check_smem_budget`` (the
         # backend's finalize step), which count its images.
         requires=(RENAMED,),

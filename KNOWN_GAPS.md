@@ -3446,7 +3446,8 @@ inputs with two seeds, six element layouts and three loop layouts.
 
 - Area: `torch.fmax` and `torch.fmin` on the Triton backend, and
   `torch.maximum`, `torch.minimum` and 16-bit `torch.fmax` and
-  `torch.fmin` on the CuTe backend.
+  `torch.fmin` on the CuTe backend; there also float32 `torch.fmax` and
+  `torch.fmin` as the combine function of `hl.reduce`.
 - What is wrong: Of two zeros of opposite sign, eager on a B200 returns
   +0.0 as the larger and -0.0 as the smaller in either operand order.
   Eager on the CPU does not order them. The kernel is
@@ -3469,7 +3470,18 @@ inputs with two seeds, six element layouts and three loop layouts.
   Each kernel row that differs from eager on a B200 differs in one pair
   of four and returns its second operand. Inductor's
   `where(isnan(y) | (y < x), x, y)` returns `y` for two zeros. The CuTe
-  rows and Triton's float32 row are origin/main a2f18c2d0.
+  rows and Triton's float32 row are origin/main a2f18c2d0. The CuTe
+  float32 row is the statement's. As the combine function of `hl.reduce`
+  (`hl.reduce(torch.fmax, x[tile, :], dim=1)`) the two are Inductor's
+  select and return their second operand: -0 +0 +0 -0 for the four pairs
+  on a GB300, for `torch.fmax` and for `torch.fmin`. Over a longer row of
+  zeros the result has the sign of the last zero that the last of the
+  row's threads folded (read from the fold, not measured). A tile loop
+  that folds each tile's such reduction into a carried value with the
+  same call (`peak = torch.fmax(peak, hl.reduce(torch.fmax, x[tile_m,
+  tile_n], dim=1))`) is no part of this gap: CuTe keeps it one element
+  a trip, where the statement is the native call. Under `fast_math` it
+  is folded with the select, by the user's opt-in (docs/backends.md).
 - Since: on `main` when this entry was added.
 - Why deferred: IEEE 754 leaves this zero to the implementation and
   eager's two devices differ, so the right answer is a decision first.
@@ -4305,8 +4317,10 @@ inputs with two seeds, six element layouts and three loop layouts.
   that `hl.specialize` fixes, `abs(-300)` and a function from outside the
   kernel that is passed 300 (211 each). On the Triton backend a combine
   function of `hl.reduce` that clamps its maximum at 300 returns 44 for
-  the seven of eight rows whose maximum is larger (the CuTe backend
-  refuses a custom combine function).
+  the seven of eight rows whose maximum is larger. The CuTe backend
+  lowers that combine function as well and converts the bound in the same
+  way (its code takes the minimum with `cutlass.Uint8(44)`): on a GB300
+  both backends return 44 for those seven rows.
 
   A written bound keeps its conversion in a kernel that holds a clamp of
   an integer tensor by a bound that is not written, or that registers a
@@ -5058,7 +5072,10 @@ inputs with two seeds, six element layouts and three loop layouts.
 
 - Area: CuTe backend, `load_eviction_policies` slots of kernels with an
   `if` that block sizes decide, from `ConfigSpec.memory_op_facts` and
-  `DeviceIR.config_memory_op_facts`, and the seeds that read them.
+  `DeviceIR.config_memory_op_facts`, and the seeds that read them. The
+  streaming-input and row-stream-retention seeds take their slots from
+  the loads that their config's code lowers
+  (`cute_row_stream_retention._code_load_facts`).
 - What is wrong: The facts number the loads of both branches. CuTe
   emits the live branch alone, so every load behind the `if` has an
   earlier slot in the code than its fact gives, and a policy set at a
@@ -5082,7 +5099,7 @@ inputs with two seeds, six element layouts and three loop layouts.
 - Why deferred: A fix renumbers the slots in the code or in the facts.
   Either changes which loads existing configs reach, pinned configs and
   autotune caches among them, and the seeds must be measured again on a
-  GPU.
+  GPU. A renumbering in the code also has to reach `_code_load_facts`.
 - Pinned by: `test/test_better_benchmark_polish.py`
   (`test_a_pick_that_lowers_an_if_has_no_load_moves`).
 
@@ -6372,6 +6389,79 @@ inputs with two seeds, six element layouts and three loop layouts.
 - Pinned by: The `legacy_options` eager case in
   `test/test_decorated_tuple_combine.py` preserves the working tuple
   callback. No test requires the compiled failure.
+
+## reduce-combine-traced-on-one-element-vectors
+
+- Area: `hl.reduce` with a combine function whose result depends on the
+  rank or the shape of its operands, where the compiler lowers the combine
+  function from a graph traced on tensors of shape `[1]`
+  (`helper_function.trace_combine_graph`). The CuTe backend always does
+  (`Backend.trace_scalar_combines` is False for it): its scans on `main`,
+  and its fold of a custom combine function
+  (`reduce_ops._fold_custom_reduce`). Triton, Gluon and TileIR trace a
+  reduction's combine function on rank-zero operands and fall back to
+  shape `[1]` where that trace raises an error that is not Helion's or
+  returns a result of another dtype than its operand.
+  `triton-scalar-view-rank-in-scan-combines` has Triton's scans.
+- What is wrong: the reference mode calls the combine function with two
+  elements, tensors of rank zero (`helion/language/reduce_ops.py`,
+  `t[tuple(full_idx)]`). A combine function that tells rank zero from
+  shape `[1]` is another function in the two modes:
+
+  ```python
+  def combine(a, b):
+      return a + b + a.ndim
+
+  # In a kernel, for tile t over the rows of x:
+  out[t] = hl.reduce(combine, x[t, :], dim=1)
+  ```
+
+  For a row of eight zeros the reference mode returns 0. The CuTe fold
+  lowers the graph traced on `[1]` (`v_0 = _reduce_left + _reduce_right`,
+  `v_1 = 1`, `v_2 = v_0 + v_1`), which adds the constant 1 at each of the
+  seven combines, so the compiled row is 7. That is read from the
+  generated code, rendered on the CPU; it was not run on a device.
+  Triton's helper for this combine function is right
+  (`v_1 = tl.full([], 0.0, tl.float32)`). It is wrong for one that takes
+  the fallback:
+
+  ```python
+  def combine(a, b):
+      return a + b + a.to(torch.int64) * 0 + a.ndim
+  ```
+
+  On int32 operands the result is int64. For an int32 `x` of 4 by 8 zeros
+  and block size 4 the reference mode returns `[0, 0, 0, 0]` and Triton's
+  code, run in Triton's CPU interpreter, `[7, 7, 7, 7]`. The CuTe
+  backend's own case on `main` is a scan: `hl.associative_scan(combine,
+  x[t], dim=0)` over a 1-D `x` with the first combine function adds the
+  constant 1 at each step of the scan (`v_0 = scan_peer + scan_value`,
+  `v_1 = 1`, `v_2 = v_0 + v_1`) where the reference mode adds 0 (rendered
+  on the CPU).
+- Since: on `main` when this entry was added: Triton's fallback case is
+  reproduced at origin/main 00c43f38b, the CuTe scan at bb3a64893. The
+  CuTe backend refuses a custom combine function in `hl.reduce` there,
+  and reaches the gap for reductions since it folds one.
+- Why deferred: on the CuTe backend, tracing a combine function on
+  rank-zero operands as Triton does changes the graph of every scan over
+  a 1-D input and of every `hl.reduce` that compiles there on `main`
+  (the backend recognizes a built-in combine function by that graph,
+  `reduce_ops._builtin_reduction_type`), and of every custom combine
+  function that it folds: the shapes in it and the decompositions its
+  operators take, so the generated code would have to be compared and
+  the device suites of the scans and the reductions run. The cost lies
+  in the scans and the built-in reductions, which work today; tracing
+  the reductions alone on rank zero would leave the scans' part. On
+  Triton the fallback is for the graphs that the native region of
+  `tl.reduce` cannot take as traced on rank zero, a result that the
+  promotion of rank-zero operands widens among them; tracing those on
+  rank zero too takes a rule for where such a result is narrowed that
+  agrees with the reference mode. Refusing the callbacks that tell the
+  ranks apart takes a second trace of every combine function and a rule
+  for when two graphs are the same function, which would also refuse
+  callbacks that work today wherever the two traces merely decompose
+  differently.
+- Pinned by: none.
 
 ## index-tensor-out-of-bounds
 
@@ -11794,6 +11884,139 @@ inputs with two seeds, six element layouts and three loop layouts.
   pid types together with those repairs, for every tcgen05 GEMM under
   the setting, judged with the setting on a device.
 - Pinned by: none.
+
+## fp32-quotient-within-2-ulp-or-contracted
+
+- Area: every float32 `/` that a kernel writes, without `fast_math`, on
+  the Triton and the CuTe backend. A mean spelled `torch.sum(x, -1) / n`
+  is such a quotient. The statistics are not: `torch.mean`, and the mean
+  and the variance of `torch.var`, `torch.std` and `torch.var_mean`,
+  divide their sum by the count with the correctly rounded division
+  (`inductor_lowering_extra._divided_by_count`), except a `torch.mean`
+  that the staged epilogue of a fused GEMM computes (3). A quotient whose
+  node rounds it to an integer
+  (`rounding_mode=`, `//`) and `torch.addcdiv`'s are `div.rn` as well
+  (`GenerateASTFromInductor.div_rn`), and a quotient of two 16-bit
+  tensors has an entry of its own
+  (`quotient-of-16-bit-tensors-read-before-it-is-rounded`).
+- What is wrong: the `/` is `div.full.f32` (on CuTe the launcher's
+  `-prec-div=0`), which is within 2 ulp and is not the IEEE quotient
+  (`(n * c) / n` is not `c`), and which ptxas computes as a product with
+  the divisor's reciprocal that the device compilers contract into an add
+  that reads it. Measured on a GB300 at the default configs, with the
+  same counts on both backends unless one is named, on operands for which
+  eager's statements are exact:
+  (1) A quotient that an add or a subtract reads is contracted into it,
+  and a difference that the statements make exactly 0 is not 0:
+
+      mean = torch.sum(row, dim=-1) / n
+      out[tile, :] = row - mean[:, None]
+
+  for rows of one bf16 value `c` gives `-c * 2**-25` at `n = 768` where
+  eager gives 0: `FFMA R4, R7, -0.00130208..., R4`, an `add.f32` that
+  libNVVM's `-fma=1` leaves unrounded. With 256 such rows (-9.7 to 11.3)
+  every row of `out` holds a nonzero at `n` = 96, 192, 384 and 768 and
+  none does at 1024, for the count as a Python number, a scalar argument
+  and a tensor element. With 257 rows (-7.3 to 13.1) every
+  element is off at 7, 768 and 1000 (3.9e-7 to 6.2e-7); at 96 every
+  element is on Triton, and on CuTe for the Python number only, so what
+  is contracted depends on the code of the config. A LayerNorm's
+  statements on that mean with a tensor count (`var = torch.sum(d * d,
+  dim=-1) / n`, `d * torch.rsqrt(var + eps) * w + b`) are off in every
+  element where eager returns the bias: by 0.341 at 768 columns and 0.526
+  at 1000 with an epsilon of 1e-12, by 1.2e-4 and 2.0e-4 with 1e-5.
+  `fp_contraction=False` stops the contraction and leaves the quotient of
+  (2): 0.686 in 177,000 of 257,000 elements at 1000 columns.
+  With static shapes and a Python-number divisor Inductor's `div_prim`
+  writes `sum * (1 / n)` before Helion's handler sees a division, and
+  that written product is contracted (`fuse_fma`, libNVVM, Triton's fp
+  fusion); only `fp_contraction=False` closes it.
+  `examples/layer_norm.py::layer_norm_fwd` divides by a Python number: on
+  Triton in float32 it returns the bias of such rows off by 0.455 at 768
+  columns with an epsilon of 1e-12 (1.5e-4 with 1e-5) in every element;
+  on CuTe it equals `F.layer_norm` at 768 and at 1000 returns what eager's
+  own statements do, 0.863 from `F.layer_norm` in 177,000 of 257,000
+  elements (3.8e-4 with 1e-5). `examples/matmul_layernorm.py`,
+  `examples/jagged_layer_norm.py` and `examples/welford.py` centre on a
+  `/` the same way (read, not run).
+  (2) A quotient that nothing contracts is still `div.full.f32`'s. With
+  300 rows of one bf16 value (-9.7 to 11.3) and `cnt` a float32 tensor
+  that holds the number of columns:
+
+      means[tile] = torch.sum(row, dim=-1) / cnt[tile]
+      centred = row - means[tile][:, None]
+
+  `centred` is not 0 in 186,000 of 300,000 elements at 1000 columns
+  (9.5e-7), in 1,089 of 9,900 at 33 and in none at 384. A LayerNorm's
+  statements on that mean are off by 1.04 in those elements at 1000
+  columns with an epsilon of 1e-12 and by 4.5e-4 with 1e-5 (0.229 and
+  8.0e-5 at 33 columns); so are they when a first kernel stores the means
+  and a second one centres on them. `row - (scale[tile] * mean)[:, None]`
+  with a tensor `scale` that holds 1.0, and
+  `row - torch.sqrt(mean * mean)[:, None]` on rows of nonnegative values,
+  leave 9.5e-7 in the same 186,000 elements.
+  `quot[tile] = a[tile] / b[tile]; out[tile] = quot[tile] - c[tile]` with
+  `a = c * b` exactly (`c` 65,536 bf16 values from -40 to 60, `b`
+  integers from 3 to 999) leaves 3.8e-6 in 11,880 elements.
+  A compare, a truncation and a floor read the quotient's last bit as a
+  whole unit: `torch.where(a[tile] / b[tile] >= c[tile], 1.0, 0.0)` with
+  `a = c * b` exactly (`c` from 1 to 61) is 0 where eager returns 1 in
+  2,746 of 65,536 elements, and `(a[tile] / b[tile]).to(torch.int32)` and
+  `torch.floor(a[tile] / b[tile])` with `a` an exact multiple of `b` (1 to
+  3999 times an integer from 3 to 999) are one below eager's in 3,109 of
+  65,536; the compare and the truncation the same with
+  `fp_contraction=False`.
+  Under `cute_exact_division` the CuTe backend returns eager's bits in
+  every kernel of (1) and (2) whose divisor is a tensor, the compare, the
+  truncation and the floor among them. A Python-number divisor stays the
+  contracted product. For a scalar argument the rows of (1) then differ
+  from eager's own statement, a product with the scalar's reciprocal on a
+  CUDA device, in 177,000 of 257,000 elements at 1000 columns: those in
+  which eager's statement is not 0.
+  (3) The staged epilogue of a fused GEMM computes a kernel's
+  `torch.mean` itself, in place of the lowering's division
+  (`tcgen05/epilogue_dag.py` takes `aten.mean.dim` among its row and
+  subgroup reductions; `tcgen05/staged_epilogue.py` finishes it). Where
+  the epilogue guards its columns (`col_guard_needed`: the column block
+  does not divide the matmul's width, outside the head-pair layout),
+  every tile divides its sum with `/` by its own guarded count, full
+  tiles included. Otherwise, and for a subgroup, it is the product with
+  the host's reciprocal of the count, the form of eager's CUDA
+  `torch.mean`, written with a `*` that a reader may contract as in (1).
+  So the `torch.mean` of a matmul's columns is the lowering's `div.rn`
+  at the configs that keep its statements and one of these two at those
+  whose epilogue is staged.
+  The fused matmul moments (`cute_mma_dag_tcgen05_regions.py`,
+  `emit_second_moment` and Chan's update: `value - total / width`) take
+  no `torch.mean`: they match a mean that the kernel writes as
+  `torch.sum(...) / extent` (`aten.div.Tensor`), a quotient of (1), and
+  write it with `/` again. Both read, not run: no tcgen05 kernel was
+  launched for this entry.
+- Since: (1) and (2) on CuTe since `div.full.f32` became the default
+  (aaf24f4d9, #4462), and on Triton on `main` when the entry was added,
+  as (3) was.
+- Why deferred: (1) and (2) are the default numerics of every fp32 `/`
+  on both backends. Closing them is the IEEE division as the default
+  (`cute_exact_division` on CuTe, about nine more instructions per
+  division that its hoist does not take, the reverse of #4462;
+  `tl.div_rn` on Triton) with a Python-number divisor kept a division.
+  `AGENTS.md` leaves a change to the numerics of fp32 `/` to the user,
+  and it changes the generated code and the timing of every kernel that
+  divides, which takes measurements on an idle GPU to judge. Rounding
+  only the reader (`add.rn.f32`) stops the contraction and leaves (2).
+  Rounding only the quotients that an add or a subtract reads leaves the
+  stored, multiplied, compared and truncated ones of (2), and it has to
+  be decided once for a quotient: a reduction that runs in a loop of its
+  own is generated from a copy of the division, and a quotient that this
+  reduction and a subtract both read must not get two values. (3) The
+  staged epilogue is part of the fused GEMM, whose code and results the
+  rounded statistics leave as they are: the rounded division there
+  replaces a product of the form eager's CUDA `torch.mean` has, or a
+  `/`, in the epilogue of kernels that are tuned and timed, and judging
+  it takes tcgen05 launches and timings on a B300-class GPU.
+- Pinned by: `test/test_cute_tcgen05_staged_epilogue.py::test_staged_epilogue_guards_amin_mean_int64_target_and_ewg_refusal`
+  (the staged mean's product with the reciprocal, (3)); none for (1) and
+  (2).
 
 ## cute-reduction-in-a-serial-loop-inside-the-lanes
 

@@ -96,6 +96,23 @@ def test_relaxed_carries_bind_only_complete_rows_and_k_tiles() -> None:
             bound.to_code(helion.Config.from_dict(bad))
 
 
+def test_a_means_rounded_division_is_a_pure_row_expression() -> None:
+    # A mean's division by its count is the round-to-nearest one: that call
+    # and no other with a rounding mode (``is_rounded_division``).
+    nearest = "rounding=cute.math.RoundingMode.NEAREST_EVEN"
+    for call, pure in (
+        (f"cute.math.div(x, y, {nearest})", True),
+        (f"cutlass.Float32(cute.math.div(x, cutlass.Float32(n), {nearest}))", True),
+        (f"cute.math.div(x, y, {nearest}, approx=True)", False),
+        (f"cute.math.div(x, y, False, True, {nearest})", False),
+        (f"cute.math.div(touch_memory(), y, {nearest})", False),
+        ("cute.math.div(x, y, rounding=mode())", False),
+        ("cute.math.div(x, y, rounding=None)", False),
+    ):
+        row = ast.parse(call, mode="eval").body
+        assert pure_row_expression(row, set()) is pure, call
+
+
 @pytest.mark.slow
 def test_ordinary_warp_dot_seed_owns_only_the_plain_down_projection() -> None:
     # This real graph contains both the positive BF16 matrix*vector pair

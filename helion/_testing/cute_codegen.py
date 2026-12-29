@@ -530,6 +530,21 @@ def without_unrolled_masked_row_seeds() -> Generator[None, None, None]:
 
 
 @contextmanager
+def without_packed_register_row_twins() -> Generator[None, None, None]:
+    """Seed families without the launch-bound twins of the register rows
+    (``packed_register_row_seed_configs``), which ``postprocess_seed_configs``
+    appends after every family: for a test that pins an older family as the
+    last of a kernel's seeds or compares whole seed lists.  The twins' own
+    tests are ``test/test_cute_packed_register_row_seeds.py``.
+    """
+    with patch(
+        "helion._compiler.cute.autotune.heuristics.packed_register_row_seed_configs",
+        return_value=[],
+    ):
+        yield
+
+
+@contextmanager
 def forbid_native_compile() -> Generator[list[MagicMock], None, None]:
     """Fail if CuTe DSL compilation runs; a no-op when cutlass is not installed."""
     with ExitStack() as stack:

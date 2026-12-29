@@ -185,6 +185,7 @@ from .cute import sm107_grouped_offsets_seeds
 from .cute import with_packets_beside
 from .cute_block_scaled import CuteBlockScaledMmaHeuristic
 from .cute_bounded_loop_cache import CuteBoundedLoopCacheHeuristic
+from .cute_carried_fold import CuteCarriedFoldHeuristic
 from .cute_column_per_sm import CuteColumnPerSmHeuristic
 from .cute_companion_pipeline import CuteCompanionPipelineHeuristic
 from .cute_dot_row_reduction import CuteDotRowReductionHeuristic
@@ -232,6 +233,8 @@ from .cute_mma_dag import CuteMmaDagHeuristic
 from .cute_mxfp8_epilogue_coverage import register_mxfp8_epilogue_coverage
 from .cute_nvfp4_attention import CuteNvfp4AttentionHeuristic
 from .cute_packed_operand import register_packed_operand_coverage
+from .cute_packed_register_row import CutePackedRegisterRowHeuristic
+from .cute_packed_register_row import packed_register_row_seed_configs
 from .cute_packet_scans import CutePacketScanHeuristic
 from .cute_privatize_atomics import CutePrivatizeAtomicsHeuristic
 from .cute_radix_selection import CuteRadixSelectionHeuristic
@@ -420,6 +423,7 @@ _CUTE_HEURISTIC_CLASSES: tuple[AutotunerHeuristicType, ...] = (
     CuteCompanionPipelineHeuristic,
     CuteCoalescedTransposeCopyHeuristic,
     CuteFragmentWideCtaHeuristic,
+    CuteCarriedFoldHeuristic,
 )
 
 
@@ -722,8 +726,10 @@ def postprocess_seed_configs(
         env.config_spec.autotuner_heuristics.append(
             CutePointwiseMinBlocksHeuristic.name
         )
-    # The row-packet families, after every older family.
-    for family, row_seeds in row_packet_seed_configs(env, device_ir):
+    # The row-packet families, after every older family: none without a
+    # row plan, one entry per family with one.
+    row_families = row_packet_seed_configs(env, device_ir)
+    for family, row_seeds in row_families:
         if row_seeds:
             configs.extend(row_seeds)
             env.config_spec.autotuner_heuristics.append(family)
@@ -761,15 +767,29 @@ def postprocess_seed_configs(
         else []
     )
     older = [seed for seed in configs if seed not in held]
-    retention = row_stream_retention_seed_configs(env, device_ir, older) if held else []
+    # (the row-packet families' plan stands in for the reduction tile family
+    # on a grid above one row per CTA, where that family plants no seed and
+    # so holds none)
+    row_plan = bool(row_families)
+    retention = (
+        row_stream_retention_seed_configs(env, device_ir, older, row_plan=row_plan)
+        if held
+        else []
+    )
     if not retention:
         older = configs
-        retention = row_stream_retention_seed_configs(env, device_ir, configs)
+        retention = row_stream_retention_seed_configs(
+            env, device_ir, configs, row_plan=row_plan
+        )
     configs = [*older, *retention]
     if retention:
         env.config_spec.autotuner_heuristics.append(
             CuteRowStreamRetentionHeuristic.name
         )
+    # Twins of the register-row seeds above under a launch bound that packs
+    # their 16-bit values: taken from the row seeds here, appended behind
+    # every seed below, so none of those is derived from a twin.
+    packed_rows = packed_register_row_seed_configs(env, device_ir, configs)
     grid_carrier = next(
         (seed for seed in configs if grid_init_carrier(env.config_spec, seed.config)),
         None,
@@ -1053,7 +1073,7 @@ def postprocess_seed_configs(
         if packets:
             configs.extend(packets)
             env.config_spec.autotuner_heuristics.append(CuteTilePacketsHeuristic.name)
-    # Threads that store several copies of a row: behind every other seed (the rule
+    # Threads that store several copies of a row: behind the seeds above (the rule
     # above counts those ahead of it), and the compiler's pick for such a kernel.  A
     # kernel without a seed starts from its default config, and keeps doing so.
     repeated_rows = (
@@ -1124,6 +1144,12 @@ def postprocess_seed_configs(
         elif grouped := sm107_grouped_offsets_seeds(env, device_ir):
             configs.extend(grouped)
             env.config_spec.compiler_default_config = grouped[0]
+    # The launch-bound twins taken from the row seeds above, behind every
+    # family and the promoted default: the seeds a kernel had keep their
+    # positions, and no seed above was derived from a twin.
+    if packed_rows:
+        configs.extend(packed_rows)
+        env.config_spec.autotuner_heuristics.append(CutePackedRegisterRowHeuristic.name)
     # The seeds of a row beside others reduced on its threads.
     lead = env.config_spec.autotuner_lead_seeds
     lead[:] = with_packets_beside(env, device_ir, lead)
@@ -1311,6 +1337,207 @@ def register_idle_blocks_coverage(env: CompileEnvironment) -> None:
             carries=lambda seed: may_end_idle_blocks(seed.config),
             witness=False,
         )
+
+
+# The lanes a thread takes of an inner tile loop in the twin carriers of
+# ``cute_fixed_point_sums``: one group, unrolled.
+_FIXED_POINT_GROUP_LANES = 8
+
+
+def register_fixed_point_sums_coverage(
+    env: CompileEnvironment, device_ir: DeviceIR
+) -> None:
+    """Cover ``cute_fixed_point_sums`` on the first compiler seeds, each
+    thread on one cell of the grid.
+
+    The knob is off by default, so every seed renders as before.  The pass
+    takes the fp64 sums a thread keeps in scalar accumulators, a group of
+    lanes at a time.  A seed that gives a thread several cells of the grid
+    keeps them on vector lanes with an accumulator per lane in a register
+    fragment (which the pass leaves alone), or walks them one after the
+    other with one load in flight.  So each carrier is a compiler seed with
+    ``cute_vector_widths`` of one and, on every grid dim, a tile of as many
+    cells as the dim has threads: the same threads, one cell each, the
+    lanes they unroll along the reduction one group; a tile loop's sums are
+    combined once, after it (``cute_defer_tile_reduce``, where offered).  Its
+    witness takes that cell's sums in integers.  A witness is an extra
+    candidate, measured like any other: it loses where the fp64 unit is as
+    fast as the integer ones.
+
+    A carrier whose reduction has several threads a cell is followed by a
+    single twin: the same CTA with those threads moved onto the innermost
+    grid dim, one thread a cell.  A thread converts its integer sums to
+    fp64 once and the cell's threads fold them in fp64, so a cell on one
+    thread takes one conversion and no fold, and a warp's fp64 instructions
+    serve 32 cells; the seeds' reductions have 8 to 32 threads a cell, and a
+    search does not always walk down to one (a GB300, three cold searches
+    of one statistics kernel: two ended on one thread a cell, the later one
+    at 10.05 us in its own timer, and one on two threads at 10.78 us
+    without having timed the other).
+
+    A carrier whose threads walk several lanes of a tile loop inside the
+    grid (a tile of more elements than it has threads) is followed by a twin
+    whose tile gives each thread ``_FIXED_POINT_GROUP_LANES`` lanes, all
+    unrolled (``cute_lane_unroll``).  The integer sums pay a branch and a
+    window test a group of lanes, and a thread's lanes in one unrolled block
+    are one group whose index math and masks are the block's, not each
+    lane's; a search does not always walk from the seed's tile to that one
+    (a GB300: 68 us for the carrier's witness, 31 us for its twin's, and of
+    two cold searches of that kernel one ended at 31 us and one at 33 us).
+    """
+    spec = env.config_spec
+    key = "cute_fixed_point_sums"
+    if not spec.cute_fixed_point_sum_sites or key not in spec._flat_fields():
+        return
+    grid = {block for blocks in device_ir.grid_block_ids for block in blocks}
+    generation = spec.create_config_generation()
+    carriers: list[Config] = []
+    seen: set[str] = set()
+    for _flat, seed in generation.seed_flat_config_pairs():
+        values = deepcopy(seed.config)
+        widths = values.get("cute_vector_widths")
+        if isinstance(widths, list):
+            values["cute_vector_widths"] = [1] * len(widths)
+        sizes = values.get("block_sizes")
+        threads = values.get("num_threads")
+        if not (isinstance(sizes, list) and isinstance(threads, list)):
+            # A seed that leaves the threads to the launch: nothing to place.
+            continue
+        for index, item in enumerate(spec.block_sizes):
+            count = spec.num_threads.config_get(list(threads), item.block_id, 0)
+            if item.block_id in grid and isinstance(count, int) and count >= 1:
+                sizes[index] = count
+        if "cute_defer_tile_reduce" in spec._flat_fields():
+            # A tile loop's sums combined once, after it: one conversion
+            # and one fp64 fold a thread instead of one a tile.
+            values["cute_defer_tile_reduce"] = True
+        try:
+            _scalar_flat, scalar = generation.canonicalize_flat(
+                generation.flatten(Config.from_dict(values))
+            )
+        except InvalidConfig:
+            continue
+        identity = repr(sorted(scalar.config.items()))
+        if identity not in seen:
+            seen.add(identity)
+            carriers.append(scalar)
+        # The single twin: the reduction's threads moved onto the grid, one
+        # thread a cell of as many cells a CTA as it had threads.
+        single = deepcopy(scalar.config)
+        single_sizes = single.get("block_sizes")
+        single_threads = single.get("num_threads")
+        if isinstance(single_sizes, list) and isinstance(single_threads, list):
+            factor = 1
+            for item in spec.reduction_loops:
+                if item.block_id not in spec.num_threads.valid_block_ids():
+                    continue
+                index = spec.num_threads.block_id_to_index(item.block_id)
+                count = single_threads[index] if index < len(single_threads) else 0
+                if isinstance(count, int) and count > 1:
+                    factor *= count
+                    single_threads[index] = 1
+            cells = [
+                index
+                for index, item in enumerate(spec.block_sizes)
+                if item.block_id in grid
+                and isinstance(
+                    spec.num_threads.config_get(list(single_threads), item.block_id, 0),
+                    int,
+                )
+                and spec.num_threads.config_get(list(single_threads), item.block_id, 0)
+                >= 1
+            ]
+            if factor > 1 and cells:
+                # The innermost grid dim takes them: its cells are the ones
+                # a warp's lanes load side by side.
+                index = cells[-1]
+                block_id = spec.block_sizes[index].block_id
+                single_sizes[index] *= factor
+                single_threads[spec.num_threads.block_id_to_index(block_id)] *= factor
+                try:
+                    _single_flat, alone = generation.canonicalize_flat(
+                        generation.flatten(Config.from_dict(single))
+                    )
+                except InvalidConfig:
+                    alone = None
+                if alone is not None:
+                    identity = repr(sorted(alone.config.items()))
+                    if identity not in seen:
+                        seen.add(identity)
+                        carriers.append(alone)
+        # The twin: each thread's lanes of an inner tile loop in one
+        # unrolled block.
+        twin = deepcopy(scalar.config)
+        twin_sizes = twin.get("block_sizes")
+        twin_threads = twin.get("num_threads")
+        if not (
+            "cute_lane_unroll" in spec._flat_fields()
+            and isinstance(twin_sizes, list)
+            and isinstance(twin_threads, list)
+        ):
+            continue
+        walked = False
+        for index, item in enumerate(spec.block_sizes):
+            count = spec.num_threads.config_get(list(twin_threads), item.block_id, 0)
+            if (
+                item.block_id not in grid
+                and isinstance(count, int)
+                and count >= 1
+                and twin_sizes[index] > count
+            ):
+                twin_sizes[index] = count * _FIXED_POINT_GROUP_LANES
+                walked = True
+        if not walked:
+            continue
+        twin["cute_lane_unroll"] = _FIXED_POINT_GROUP_LANES
+        try:
+            _twin_flat, block = generation.canonicalize_flat(
+                generation.flatten(Config.from_dict(twin))
+            )
+        except InvalidConfig:
+            continue
+        identity = repr(sorted(block.config.items()))
+        if identity not in seen:
+            seen.add(identity)
+            carriers.append(block)
+    _register_knob_witnesses(
+        env, key=key, mechanism="cute.fixed_point_sums", candidates=carriers
+    )
+
+
+def register_lane_quotients_coverage(env: CompileEnvironment) -> None:
+    """Cover ``cute_lane_quotients`` on the first compiler seeds that fold
+    every reduction across a thread group of one warp.
+
+    The knob is off by default, so every seed renders as before.  The pass
+    pairs two fp64 quotients of sums that a thread group folded with warp
+    shuffles: the group's lanes then hold the same sums, and its two halves
+    can divide different operands.  A seed with one thread a reduction has
+    no second lane, and one whose group is larger than a warp folds through
+    shared memory, which the pass does not read; neither carries a witness.
+    (A group of fewer threads that are no run of lanes folds that way too:
+    its witness renders as its carrier.)  A witness is an extra candidate,
+    measured like any other: it loses where a division's fp64 instructions
+    cost less than the shuffle and selects that replace them.
+    """
+    spec = env.config_spec
+    if not spec.cute_lane_quotient_sites:
+        return
+    reductions = [item.block_id for item in spec.reduction_loops]
+
+    def carries(seed: Config) -> bool:
+        threads = seed.config.get("num_threads")
+        if not isinstance(threads, list) or not reductions:
+            return False
+        counts = [
+            spec.num_threads.config_get(list(threads), block_id, 0)
+            for block_id in reductions
+        ]
+        return all(isinstance(count, int) and 2 <= count <= 32 for count in counts)
+
+    _register_knob_witnesses(
+        env, key="cute_lane_quotients", mechanism="cute.lane_quotients", carries=carries
+    )
 
 
 def register_uniform_lane_compares_coverage(env: CompileEnvironment) -> None:
@@ -1650,6 +1877,8 @@ def register_coverage_groups(env: CompileEnvironment, device_ir: DeviceIR) -> No
     register_matmul_min_blocks_coverage(env, device_ir)
     register_pair_lane_math_coverage(env)
     register_idle_blocks_coverage(env)
+    register_fixed_point_sums_coverage(env, device_ir)
+    register_lane_quotients_coverage(env)
     register_uniform_lane_compares_coverage(env)
     if env.config_spec.cute_share_invariant_operand_fires is None:
         # Automatic seeds are off: the shape's layout, its bytes and the

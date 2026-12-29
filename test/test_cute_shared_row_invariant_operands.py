@@ -48,6 +48,7 @@ from helion._compiler.cute.share_row_invariant_operands import (
 )
 from helion._compiler.cute.share_row_invariant_operands import staging_declines
 from helion._testing import DEVICE
+from helion._testing import cpu_render_target
 from helion._testing import patch_target_facts
 from helion._testing.cute_codegen import cpu_bind
 from helion.autotuner.benchmark_provider import _searching_candidates
@@ -1712,3 +1713,56 @@ def test_a_store_through_a_leading_ellipsis_writes_the_dims_it_spans() -> None:
     ]
     assert stores
     assert all(_stores_a_row(node) for node in stores)
+
+
+def test_the_widening_stays_out_of_a_cta_whose_operands_are_staged() -> None:
+    """A bf16 residual LayerNorm at four rows of 96 threads a CTA: a lane
+    reads its weight and its bias through one 16-byte packet each, and
+    packed pairs alone read them.  Without ``cute_share_invariant_operands``
+    the two packets load as words; under it they keep their carriers and
+    group 0 stages them, as it does without the pairs; in a CTA of one row
+    group the share pass stages nothing and they load as words again."""
+    words = "ir.VectorType.get([4], cutlass.Uint32.mlir_type)"
+    with cpu_render_target():
+        unshared = _code(
+            _residual_layer_norm, _args(), _config(4, threads=96, share=False)
+        )
+        shared = _code(_residual_layer_norm, _args(), _config(4, threads=96))
+        one_group = _code(_residual_layer_norm, _args(), _config(1, threads=96))
+    for code in (unshared, shared, one_group):
+        assert "_packed_f32x2(" in code
+    assert unshared.count(words) == 2 and "_shr_img_" not in unshared
+    assert all(
+        f"{operand}.iterator" in line
+        for operand, line in zip(
+            ("in2", "in3"),
+            [line for line in unshared.splitlines() if words in line],
+            strict=True,
+        )
+    )
+    assert "cutlass.Uint32.mlir_type" not in shared
+    assert shared.count("cute.arch.store(_shr_img_") == 2
+    assert "block=(96, 1, 1)" in one_group
+    assert one_group.count(words) == 2 and "_shr_img_" not in one_group
+
+
+def test_paired_lanes_and_shared_operand_images_render_on_one_kernel() -> None:
+    """Both knobs on the kernel the shared images were measured on (a bf16
+    residual LayerNorm, two one-warp rows a CTA): a lane reads its weight
+    and bias through the tuple of its three packets, which the widening
+    would leave on their 16-bit carriers and does not see (it stays out of
+    a CTA whose operands are staged), so group 0 stages all six packets as
+    it does without the pairs."""
+    with cpu_render_target():
+        bound = cpu_bind(_residual_layer_norm, _args())
+        config = bound.config_spec.normalized_config(
+            helion.Config.from_dict({**_config(2), "cute_pair_lane_math": True})
+        )
+        assert config.config[KEY] is True
+        assert config.config["cute_pair_lane_math"] is True
+        code = bound.to_code(config)
+    assert "_packed_f32x2(" in code
+    assert "cutlass.Uint32.mlir_type" not in code
+    assert code.count("cute.arch.store(_shr_img_") == 6
+    assert code.count("= cute.arch.load(_shr_img_") == 6
+    assert code.count("cute.arch.barrier()") == 1

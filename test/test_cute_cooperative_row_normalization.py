@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import ast
+from dataclasses import replace
 
 import pytest
 import torch
 
 import helion
 from helion import exc
+from helion._compiler.cute._ast_pass_utils import is_rounded_division
+from helion._compiler.cute._ast_pass_utils import parse_expr
 from helion._compiler.cute.cooperative_row_normalization import NormalizedRow
 from helion._compiler.cute.cooperative_row_normalization import _complete_consumer
 from helion._compiler.cute.cooperative_row_normalization import _tile_coordinate
@@ -141,3 +144,26 @@ def test_distributed_consumer_cannot_drop_an_extra_effect_or_live_copy() -> None
     assert sweep_signature(
         [*payload, *ast.parse("other.store(copy)").body], "inverse"
     ) != (*plan.sweep, ast.dump(ast.parse("other.store(copy)").body[0]))
+
+
+def test_the_cooperative_statistic_divides_as_the_kernels_statement_does() -> None:
+    # The template computes the row's statistic again from its own sum, with
+    # the division ``paired_sweeps`` found in the kernel's statement: the
+    # round-to-nearest one of a ``torch.mean``, ``div.approx`` under
+    # ``fast_math``, else ``/``.
+    row = NormalizedRow(2, "data", "weight", "out", 256, "eps", "acc", "inv", "tid")
+    plain = "cute.math.rsqrt(total / cutlass.Float32(256) + eps)"
+    assert row.inverse_rms("total") == plain
+    rounded = parse_expr(replace(row, rounded=True).inverse_rms("total"))
+    assert isinstance(rounded, ast.Call) and not rounded.keywords
+    mean_square = rounded.args[0]
+    assert isinstance(mean_square, ast.BinOp)
+    assert is_rounded_division(mean_square.left)
+    assert [ast.unparse(operand) for operand in mean_square.left.args] == [
+        "cutlass.Float32(total)",
+        "cutlass.Float32(256)",
+    ]
+    assert replace(row, approximate=True).inverse_rms("total") == (
+        "cute.math.rsqrt(cute.math.div(cutlass.Float32(total), "
+        "cutlass.Float32(256), approx=True, ftz=True) + eps, fastmath=True)"
+    )

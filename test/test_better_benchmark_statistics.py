@@ -43,6 +43,17 @@ multiply a gradient by an input shifted by a saved mean, in blocks whose last
 one is partial. ``test_a_lane_past_the_data_adds_nothing_to_a_split_sum``
 holds the lanes past the end of a channel's data to adding nothing, also
 where the saved mean is infinite.
+
+All of that is the ports' default mode. Five of the split BatchNorm ports
+state a second form for Helion's ``fast_math`` setting (``FIRST_LEVEL``): with
+it on, their first statistics level is Inductor's recurrence in fp32
+(PORTING.md, "The fast-math mode"), which is faster on a GB300 and less
+accurate. Two tests run that mode of the five (``common.load_port`` with the
+backend's fast-math name) beside the default one in the same process: the
+first level stores fp32 Welford partials, and the statistics ``forward``
+returns stay within the errors measured for the mode at the ports' shape
+points, which the default mode's half an ulp is not held to there. The other
+ports have the one form.
 """
 
 from __future__ import annotations
@@ -60,7 +71,9 @@ from helion._testing import is_xpu
 from helion._testing import onlyOn
 from helion._testing import output_only
 from helion._testing import skipIfNotCUDA
+from helion._testing import skipIfRefEager
 from helion._testing import skipUnlessBackends
+from helion._testing.cute_better_benchmark import common as _common
 from helion.runtime.settings import _get_backend
 
 if TYPE_CHECKING:
@@ -94,31 +107,20 @@ _RowStatistics = tuple[
 ]
 
 
-def _common() -> types.ModuleType:
-    """``benchmarks/cute/better_benchmark/common.py``, which loads the ports.
-    A test that needs a port skips where the import cannot find
-    ``benchmarks.cute.better_benchmark``, as in fbcode's test targets, which
-    do not package ``benchmarks/``; imported at module level, it failed the
-    module's listing there. Any other failing import still fails the test."""
-    try:
-        from benchmarks.cute.better_benchmark import common
-    except ModuleNotFoundError as error:
-        if error.name not in {
-            "benchmarks",
-            "benchmarks.cute",
-            "benchmarks.cute.better_benchmark",
-        }:
-            raise
-        pytest.skip("benchmarks/ is not packaged with the tests")
-
-    return common
-
-
 @functools.cache
 def _port(repro: str) -> types.ModuleType:
     """The port of ``repro`` on the backend under test, loaded once per test
     process: its kernels keep what they compiled from one test to the next."""
     return _common().load_port(repro, _get_backend())
+
+
+@functools.cache
+def _fast_math_port(repro: str) -> types.ModuleType:
+    """The fast-math mode of the port of ``repro`` on the backend under test
+    (every kernel built with Helion's ``fast_math`` setting), a module of its
+    own beside ``_port(repro)``."""
+    common = _common()
+    return common.load_port(repro, _get_backend() + common.FAST_MATH_SUFFIX)
 
 
 def _f32(value: float) -> float:
@@ -1133,6 +1135,199 @@ def test_the_looped_kernels_sum_in_fp64_at_a_folding_config() -> None:
     )
     exact = _combined_moments(partials, _bounds(397, 128))
     _assert_partials("e790 level 1", combined, exact, everything)
+
+
+# The five ports that have a fast-math mode of their own (the other ports of
+# ``PORTS`` have the one form): the first statistics kernel of each and its
+# arguments for an activation of ``PORTS[repro].rows`` rows (the blocks of
+# ``levels[0]``).
+FIRST_LEVEL: dict[str, tuple[str, Callable[[torch.Tensor], tuple[object, ...]]]] = {
+    "var_mean_42fad1ece813": (
+        "bn_welford_partials",
+        lambda x: (x.view(64, 120, x.size(1)),),
+    ),
+    "var_mean_var_mean_mean_0efb69a14422": (
+        "bn_welford_partials",
+        lambda x: (x.view(49, 83, x.size(1)),),
+    ),
+    "var_mean_mean_5a1b8c788e4b": (
+        "bn_welford_row_partials",
+        lambda x: (x.view(64, 120, x.size(1)),),
+    ),
+    "var_mean_mean_e790938418f4": ("bn_welford_row_partials", lambda x: (x, 40)),
+    "var_mean_var_mean_5cc92f5d49c1": (
+        "bn_welford_partials",
+        lambda x: (x.view(5, 193, x.size(1)), 4),
+    ),
+}
+
+
+# The reference of ``hl.reduce`` with a combine function folds one element
+# at a time in Python (about 0.1 ms an element: a quarter of an hour for a
+# port's 7.9 million), and the mode's accuracy is the compiled kernels'.
+_COMPILED_FOLD = "the Welford form's hl.reduce is folded by compiled kernels"
+# Triton folds a block of 120 or 83 rows as a tree over 128 padded lanes: 3.6
+# MB of PTX for each of these ports' kernels at the default config, and 1.5 MB
+# for the default mode's.  ptxas takes 8 s for the two on a GB300 host; CI's
+# A10G job did not finish them in its 180 s, nor the Intel job in its 60 s.
+# CuTe, the ports' backend, folds them here.  Triton folds the looped ports'
+# chunks, and every port's mode at its image's blocks
+# (``test_fast_math_forward_stays_within_the_measured_errors``).
+_PADDED_FOLDS = frozenset(
+    {
+        "var_mean_42fad1ece813",
+        "var_mean_var_mean_mean_0efb69a14422",
+        "var_mean_mean_5a1b8c788e4b",
+    }
+)
+
+
+@onlyOn(["cuda", "xpu"])
+@skipIfRefEager(_COMPILED_FOLD)
+@pytest.mark.parametrize("repro", list(FIRST_LEVEL))
+def test_fast_math_folds_a_block_with_the_fp32_recurrence(repro: str) -> None:
+    # The first level of the fast-math mode, at its default config: Inductor's
+    # three fp32 workspaces (the default mode stores four, three in fp64),
+    # holding each block's mean, m2 and count as an fp32 Welford fold leaves
+    # them.
+    if repro in _PADDED_FOLDS and _get_backend() != "cute":
+        pytest.skip("the padded fold's Triton kernel is 3.6 MB of PTX")
+    spec = PORTS[repro]
+    port = _fast_math_port(repro)
+    assert port.FAST_MATH and not _port(repro).FAST_MATH
+    name, arguments = FIRST_LEVEL[repro]
+    assert getattr(port, name).settings.fast_math
+    x = _activation(spec.rows)
+    partials = getattr(port, name)(*arguments(x))
+    assert len(partials) == 3
+    mean, m2, weight = partials
+    assert mean.dtype == m2.dtype == weight.dtype == torch.float32
+    _, exact_mean, exact_m2, exact_weight = _block_moments(
+        x.to(torch.float64), spec.levels[0]
+    )
+    assert (weight == exact_weight).all()
+    # (the 1e25 channels are beyond what fp32 squares hold: below)
+    ordinary = torch.ones([CHANNELS], dtype=torch.bool, device=DEVICE)
+    ordinary[[INFINITY, HUGE, HUGE_ONE]] = False
+    # fp32 statistics of the block, however a config folds it: far from the
+    # 1e-13 the default mode's fp64 partials are held to, and within what
+    # an fp32 chain of this length loses.
+    spread = (exact_m2 / exact_weight).sqrt()[:, ordinary]
+    error = (mean.to(torch.float64) - exact_mean)[:, ordinary].abs()
+    assert (error <= 1e-5 * (exact_mean[:, ordinary].abs() + spread)).all()
+    error = (m2.to(torch.float64) - exact_m2)[:, ordinary].abs()
+    assert (error <= 1e-4 * exact_m2[:, ordinary]).all()
+    # The squared deviation of one 1e25 among ordinary values overflows fp32:
+    # the block's m2 is no finite number, where the default mode's fp64
+    # moment is.
+    block = next(
+        i for i, (lo, hi) in enumerate(spec.levels[0]) if lo <= spec.rows // 3 < hi
+    )
+    assert not torch.isfinite(m2[block, HUGE_ONE])
+    exact = _port(repro)
+    default_m2 = getattr(exact, name)(*arguments(x))[2]
+    assert default_m2.dtype == torch.float64
+    assert torch.isfinite(default_m2[block, HUGE_ONE])
+    # A block with an infinity has no finite mean, as in the default mode.
+    block = next(
+        i for i, (lo, hi) in enumerate(spec.levels[0]) if lo < spec.rows // 2 + 1 < hi
+    )
+    assert not torch.isfinite(mean[block, INFINITY])
+
+
+# What ``forward`` of the fast-math mode may lose on the test images: the mean
+# |error| in fp32 ulps, over the ordinary channels, of the batch mean, of rstd
+# and of the running variance. The bounds are the errors measured for the mode
+# at the ports' shape points whose blocks are as long as the test's
+# (PORTING.md, "The fast-math mode": the default configs, the looser backend),
+# where the default mode is held to half an ulp in every channel:
+# - the three ports whose block is a dim fold 4 to 16 rows here: rstd 0.24 to
+#   0.27 at blocks of up to 2,450 rows, the batch mean 0.24 and 0.50 and the
+#   running variance 0.25 to 0.26 at the selected points;
+# - var_mean_mean_e790938418f4 folds nine blocks of 680 rows and one of 24, on
+#   Triton a tree over each chunk and the chunks in sequence: rstd 0.36 and the
+#   batch mean 0.71 to 1.77 at its shape points of ten blocks (on a GB300; the
+#   test's rstd is 0.336 there and was 0.363 on CI's H100, so its bound is 0.4);
+# - var_mean_var_mean_5cc92f5d49c1 folds four blocks of 1024 elements the same
+#   way: rstd 0.53 to 1.63 and the batch mean 1.15 to 5.27 at blocks of 784 to
+#   6,272 elements.
+# The looped ports' running variance follows rstd's variance (``var + eps`` is
+# ``rstd ** -2``): twice rstd's bound.
+FAST_MATH_BOUNDS: dict[str, tuple[float, float, float]] = {
+    "var_mean_42fad1ece813": (0.5, 0.3, 0.3),
+    "var_mean_var_mean_mean_0efb69a14422": (0.5, 0.3, 0.3),
+    "var_mean_mean_5a1b8c788e4b": (0.5, 0.3, 0.3),
+    "var_mean_mean_e790938418f4": (1.8, 0.4, 0.8),
+    "var_mean_var_mean_5cc92f5d49c1": (5.3, 1.65, 3.3),
+}
+# CuTe folds the looped ports' loop over a block's rows as one reduction (a
+# tree over each thread's elements, whatever the tile's size: the carried fold
+# of docs/backends.md), which is tighter than a sequence of chunks: rstd 0.25
+# to 0.27 and the batch mean 0.27 to 0.92 at var_mean_mean_e790938418f4's
+# shape points, rstd 0.28 to 0.29 and the batch mean 0.48 to 1.35 at
+# var_mean_var_mean_5cc92f5d49c1's blocks of 784 to 1,568 elements.
+CUTE_FAST_MATH_BOUNDS: dict[str, tuple[float, float, float]] = {
+    "var_mean_mean_e790938418f4": (0.95, 0.3, 0.6),
+    "var_mean_var_mean_5cc92f5d49c1": (1.4, 0.36, 0.72),
+}
+
+
+@onlyOn(["cuda", "xpu"])
+@skipIfRefEager(_COMPILED_FOLD)
+@pytest.mark.parametrize("repro", list(FIRST_LEVEL))
+def test_fast_math_forward_stays_within_the_measured_errors(repro: str) -> None:
+    if is_xpu() and repro == "var_mean_mean_e790938418f4":
+        pytest.skip(
+            "ocloc dies with SIGSEGV on the default mode's row partials at this "
+            "image (https://github.com/intel/intel-xpu-backend-for-triton/issues/9291)"
+        )
+    spec = PORTS[repro]
+    port = _fast_math_port(repro)
+    n, h, w = spec.image
+    rows = _activation(n * h * w)
+    x = rows.view(n, h, w, CHANNELS).permute(0, 3, 1, 2)
+    running_mean, running_var = _running_statistics(CHANNELS)
+    old_mean = running_mean.to(torch.float64)
+    old_var = running_var.to(torch.float64)
+    mean, rstd = spec.forward_statistics(port, x, running_mean, running_var)
+    # Without the channels of 1e25: their squared deviations overflow fp32
+    # (from a masked row's zero, in the looped ports, for a constant channel
+    # too), and the mode leaves them without a usable rstd.
+    ordinary = torch.ones([CHANNELS], dtype=torch.bool, device=DEVICE)
+    ordinary[[INFINITY, HUGE, HUGE_ONE]] = False
+    exact_mean, exact_var, exact_rstd = _statistics_of(
+        rows.to(torch.float64)[:, ordinary], spec.eps
+    )
+    unbias, momentum, keep = _f32(spec.unbias), _f32(MOMENTUM), _f32(KEEP)
+    exact_running_var = exact_var * unbias * momentum + old_var[ordinary] * keep
+    bounds = FAST_MATH_BOUNDS[repro]
+    if _get_backend() == "cute":
+        bounds = CUTE_FAST_MATH_BOUNDS.get(repro, bounds)
+    mean_bound, rstd_bound, var_bound = bounds
+    nonzero = exact_mean != 0
+    errors = _ulp_errors(mean[ordinary][nonzero], exact_mean[nonzero])
+    assert errors.abs().mean().item() <= mean_bound
+    assert _ulp_errors(rstd[ordinary], exact_rstd).abs().mean().item() <= rstd_bound
+    errors = _ulp_errors(running_var[ordinary], exact_running_var)
+    assert errors.abs().mean().item() <= var_bound
+    # The levels above the first are the default mode's fp64: the running
+    # mean is the update of the mean forward returns, rounded once.
+    _assert_correctly_rounded(
+        "running_mean",
+        running_mean[ordinary],
+        mean[ordinary].to(torch.float64) * momentum + old_mean[ordinary] * keep,
+    )
+    # A channel with an infinity has NaN statistics, as in the default mode
+    # and in Inductor's recurrence.
+    for statistic in (mean, rstd, running_mean, running_var):
+        assert torch.isnan(statistic[INFINITY])
+    # The default mode of the same process is the port it was: its rstd is
+    # the correctly rounded one where this mode's is not held to it.
+    exact_port_mean, exact_port_rstd = spec.forward_statistics(
+        _port(repro), x, *_running_statistics(CHANNELS)
+    )
+    _assert_correctly_rounded("default mean", exact_port_mean[ordinary], exact_mean)
+    _assert_correctly_rounded("default rstd", exact_port_rstd[ordinary], exact_rstd)
 
 
 # The ports whose split kernel multiplies a gradient by an input shifted by

@@ -23,7 +23,7 @@ def layernorm_no_bias_fwd(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor
     out = torch.empty([rows, hidden], dtype=x.dtype, device=x.device)
     for tile_r in hl.tile(rows):
         row = x[tile_r, :].to(torch.float32)
-        # torch.mean divides by the count, as Inductor does (a constant
+        # torch.mean divides by the count, correctly rounded (a constant
         # divisor would become a reciprocal multiply).
         mean = torch.mean(row, dim=-1, keepdim=True)
         centered = row - mean

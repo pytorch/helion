@@ -85,6 +85,8 @@ def _run(
     constants: dict[str, int] | None = None,
     parameters: frozenset[str] | None = None,
     constexpr_parameters: frozenset[str] = frozenset(),
+    typed_extrema: bool = True,
+    exact_division: bool = False,
 ) -> str:
     body = ast.parse(textwrap.dedent(source)).body
     names = [node for statement in body for node in ast.walk(statement)]
@@ -105,6 +107,8 @@ def _run(
         constants=constants,
         parameters=parameters,
         constexpr_parameters=constexpr_parameters,
+        typed_extrema=typed_extrema,
+        exact_division=exact_division,
     )
     assert all(map(operator.is_, body, setup))
     return ast.unparse(ast.Module(body=body[len(setup) :], type_ignores=[]))
@@ -1086,6 +1090,47 @@ def test_a_call_may_end_in_a_product_unless_known_not_to() -> None:
     assert code.count(ADD_PAIR) == 1 and "u, u_b = " in code, code
 
 
+def test_a_rounded_division_is_no_product() -> None:
+    # A mean is the round-to-nearest division (``div.rn.f32``), a quotient
+    # rounded once: the difference from it pairs, as a LayerNorm's centring
+    # did while its mean was a ``/`` by 768.  Without a rounding mode, with
+    # none (``rounding=None``, the plain division) or with a flag the DSL
+    # obeys before the mode (``approx``, ``full``, by keyword or by
+    # position) the call may end in a product.
+    source = """\
+        m = cute.math.div(cutlass.Float32(total), cutlass.Float32({count}){rounding})
+        packet = cute.arch.load(ptr, vector_type)
+        vals = []
+        for v in cutlass.range_constexpr(2):
+            x = cutlass.Float32(packet[v])
+            d = x - m
+            vals.append(cutlass.BFloat16(d))
+        """
+    rounded = ", rounding=cute.math.RoundingMode.NEAREST_EVEN"
+    assert SUB_PAIR in _run(source.format(count="n", rounding=rounded))
+    for flags in (
+        "",
+        ", rounding=None",
+        f"{rounded}, approx=True",
+        f"{rounded}, full=True",
+        f", False, True{rounded}",
+    ):
+        assert SUB_PAIR not in _run(source.format(count="n", rounding=flags)), flags
+    # At any count, and whichever division ``/`` is: the call is no ``/``,
+    # which is a possible product by default and at a power of two under
+    # ``cute_exact_division`` (``test_a_quotient_may_be_a_product``).
+    for count in ("768", "256", "1"):
+        for exact_division in (False, True):
+            code = _run(
+                source.format(count=count, rounding=rounded),
+                exact_division=exact_division,
+            )
+            assert SUB_PAIR in code, (count, exact_division)
+    module = source.format(count="_RDIM_SIZE_1", rounding=rounded)
+    assert SUB_PAIR in _run(module, constants={"_RDIM_SIZE_1": 1024})
+    assert SUB_PAIR in _run(module, parameters=frozenset({"total", "ptr"}))
+
+
 @pytest.mark.parametrize(
     "store",
     [
@@ -1170,6 +1215,115 @@ def test_a_shuffle_reduction_by_max_is_no_product() -> None:
     assert code.count(SUB_PAIR) == 1 and "d, d_b = " in code, code
 
 
+def test_a_difference_from_an_fp32_extremum_pairs() -> None:
+    # A row's shift folded with a loop invariant (the maximum of a softmax
+    # with a sink column): ``cute.math.max`` of fp32 operands is an fp32
+    # value and no product, so the differences reading it pair.  With an
+    # operand of unknown type the extremum's type is unknown too.
+    source = """\
+        peak = cute.math.max(cutlass.Float32(amax), cutlass.Float32(sink), propagate_nan=True)
+        low = cute.math.min(cutlass.Float32(amax), 0.0)
+        other = cute.math.max(cutlass.Float32(amax), unknown, propagate_nan=True)
+        vals = []
+        for v in cutlass.range_constexpr(2):
+            x = cutlass.Float32(frag[v])
+            d = x - peak
+            f = d - low
+            e = x - other
+            vals.append(cutlass.BFloat16(f))
+            vals.append(cutlass.BFloat16(e))
+        """
+    code = _run(source)
+    assert code.count(SUB_PAIR) == 2, code
+    assert "d, d_b = " in code and "f, f_b = " in code, code
+    # Without the extremum's type (a binding whose code an unversioned AOT
+    # bundle may hold) the differences stay scalar, as they were.
+    assert SUB_PAIR not in _run(source, typed_extrema=False)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _log1p_below_a_floored_maximum(
+    x: torch.Tensor, top: torch.Tensor, floor: torch.Tensor
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        shift = torch.maximum(top[tile], floor[tile])
+        out[tile, :] = torch.log1p(shift[:, None] - x[tile, :])
+    return out
+
+
+def test_an_unversioned_aot_bundle_pairs_no_log1p_by_an_extremums_type() -> None:
+    # A paired log1p is a call of a helper that the standalone export of an
+    # unversioned AOT bundle does not take.  The log1p of a difference from
+    # the maximum of two row values pairs by the extremum's type: not in a
+    # binding whose code such a bundle may hold, which keeps the scalar
+    # log1p it had.
+    args = (torch.empty(64, 256), torch.empty(64), torch.empty(64))
+    helper = "_cute_log1p_f32x2"
+    with mock_cuda_unavailable(), forbid_native_compile():
+        bound = cpu_bind(_log1p_below_a_floored_maximum, args)
+        config = bound.config_spec.default_config().config | {"cute_vector_widths": [2]}
+        config = bound.config_spec.normalized_config(helion.Config(**config))
+        assert helper in bound.to_code(config)
+        held = cpu_bind(_log1p_below_a_floored_maximum, args)
+        held.config_spec.unversioned_aot_owner = True
+        assert helper not in held.to_code(config)
+
+
+@pytest.mark.parametrize(
+    ("extremum", "pairs"),
+    [
+        # LLVM folds these to the product, which the scalar difference then
+        # contracts into one FMA: a pair would subtract the rounded product.
+        ("cute.math.max(prod, cutlass.Float32(float('-inf')))", False),
+        ("cute.math.max(prod, -1e999, propagate_nan=True)", False),
+        ("cute.math.min(cutlass.Float32(float('inf')), prod)", False),
+        ("cute.math.max(prod, cutlass.Float32(float('nan')))", False),
+        ("cute.math.max(prod, prod)", False),
+        ("cute.math.max(prod, same)", False),
+        ("cute.math.max(prod, cutlass.Float32(prod))", False),
+        ("cute.math.max(prod, prod * 1.0)", False),
+        ("cute.arch.fmax(prod - 0.0, prod)", False),
+        ("cute.arch.fmax(-prod, prod * -1.0)", False),
+        ("cute.math.max(prod, cutlass.Float32(cutlass.Float64(prod)))", False),
+        # Two products may be one value, in a spelling nothing here matches.
+        ("cute.math.max(prod, cutlass.Float32(c) * cutlass.Float32(d))", False),
+        ("cute.arch.fmax(prod, cutlass.Float32(float('-inf')))", False),
+        ("cute.arch.fmin(prod, prod)", False),
+        # A module name of no known value may be such a constant ...
+        ("cute.arch.fmax(prod, unknown)", False),
+        # ... and a parameter the launch passes is a device value.
+        ("cute.arch.fmax(prod, passed)", True),
+        # These stay extrema: a select behind a compare, which no sum
+        # contracts across, whatever its operands are.
+        ("cute.math.max(prod, 0.0)", True),
+        ("cute.math.max(prod, cutlass.Float32(float('inf')))", True),
+        ("cute.math.max(prod, cutlass.Float32(sink))", True),
+        ("cute.arch.fmax(prod, cutlass.Float32(sink))", True),
+        # ... and one that folds to a value that is no product.
+        ("cute.math.max(cutlass.Float32(amax), cutlass.Float32(float('-inf')))", True),
+        ("cute.arch.fmax(cutlass.Float32(amax), unknown)", True),
+    ],
+)
+def test_a_difference_from_an_extremum_llvm_folds_to_a_product_stays_scalar(
+    extremum: str, pairs: bool
+) -> None:
+    source = f"""\
+        prod = cutlass.Float32(a) * cutlass.Float32(b)
+        same = prod
+        peak = {extremum}
+        vals = []
+        for v in cutlass.range_constexpr(2):
+            x = cutlass.Float32(frag[v])
+            d = x - peak
+            vals.append(cutlass.BFloat16(d))
+        """
+    # (every other name the kernel reads is the module's: ``unknown``)
+    parameters = frozenset({"a", "b", "c", "d", "amax", "sink", "passed"})
+    code = _run(source, parameters=parameters)
+    assert code.count(SUB_PAIR) == int(pairs), code
+
+
 def test_a_scalar_load_of_an_fp32_tensor_is_a_plain_operand() -> None:
     # A partial row tile's row value, ``(t.iterator + i).load() if mask else
     # 0``: an fp32 value (the tensor is fp32) and a memory read, no product,
@@ -1244,10 +1398,10 @@ def test_a_widened_bf16_lane_stays_in_its_scalar_add() -> None:
     assert code.count(SUB_PAIR) == 1 and "f, f_b = " in code, code
 
 
-def test_a_quotient_by_a_constant_may_be_a_product() -> None:
-    # LLVM rewrites a division by a power of two as the multiply by its exact
-    # reciprocal, which a following sum fuses into an FFMA: the sum reading
-    # it stays scalar.  A quotient by a DSL value stays a division.
+def test_a_quotient_may_be_a_product() -> None:
+    # An fp32 ``/`` is ``div.full.f32``, which ptxas ends in a product with
+    # the divisor's reciprocal and contracts into the sum that reads it (an
+    # FFMA): the sum stays scalar, whatever the divisor.
     source = """\
         w = cutlass.Float32(wp)
         vals = []
@@ -1257,19 +1411,122 @@ def test_a_quotient_by_a_constant_may_be_a_product() -> None:
             y = q + w
             vals.append(cutlass.BFloat16(y))
         """
-    assert ADD_PAIR not in _run(source.format(divisor="2.0"))
-    assert ADD_PAIR in _run(source.format(divisor="w"))
-    # 192 has no exact reciprocal, so the quotient stays a division (a
-    # layernorm's mean over 192 columns); 256 does.
-    assert ADD_PAIR in _run(source.format(divisor="cutlass.Float32(192)"))
-    assert ADD_PAIR not in _run(source.format(divisor="cutlass.Float32(256)"))
+    module = source.format(divisor="cutlass.Float32(_RDIM_SIZE_1)")
+    for divisor in ("2.0", "w", "cutlass.Float32(192)", "cutlass.Float32(256)"):
+        assert ADD_PAIR not in _run(source.format(divisor=divisor)), divisor
+    assert ADD_PAIR not in _run(module, constants={"_RDIM_SIZE_1": 192})
+
+    # Under ``cute_exact_division`` the ``/`` is the IEEE division, which
+    # rounds once.  LLVM still rewrites a division by a power of two as the
+    # multiply by its exact reciprocal, which the sum fuses; a quotient by a
+    # DSL value stays a division.
+    # 192 has no exact reciprocal, so the quotient stays a division; 256
+    # does.
+    for divisor, paired in (
+        ("2.0", False),
+        ("w", True),
+        ("cutlass.Float32(192)", True),
+        ("cutlass.Float32(256)", False),
+    ):
+        code = _run(source.format(divisor=divisor), exact_division=True)
+        assert (ADD_PAIR in code) is paired, divisor
     # So does the value of a module constant (an rdim of 1024 or 192); one of
     # unknown value, a name neither the body nor the kernel's parameters
     # bind, may be a power of two.
-    module = source.format(divisor="cutlass.Float32(_RDIM_SIZE_1)")
-    assert ADD_PAIR not in _run(module, constants={"_RDIM_SIZE_1": 1024})
-    assert ADD_PAIR in _run(module, constants={"_RDIM_SIZE_1": 192})
-    assert ADD_PAIR not in _run(module, parameters=frozenset({"wp", "frag"}))
+    for constants, paired in (
+        ({"_RDIM_SIZE_1": 1024}, False),
+        ({"_RDIM_SIZE_1": 192}, True),
+    ):
+        code = _run(module, constants=constants, exact_division=True)
+        assert (ADD_PAIR in code) is paired, constants
+    parameters = frozenset({"wp", "frag"})
+    assert ADD_PAIR not in _run(module, parameters=parameters, exact_division=True)
+
+
+def test_a_quotient_beside_a_mean_stays_scalar() -> None:
+    # A statistic's rounded division is no product, but a quotient the
+    # kernel writes with ``/`` beside it may be one: their difference stays
+    # scalar at any count, and so does the difference of two such quotients.
+    # Under ``cute_exact_division`` a ``/`` by a device value is the IEEE
+    # quotient and the difference pairs, unless the mean is itself a ``/``
+    # by a power of two, which LLVM turns into a product.
+    source = """\
+        m = {mean}
+        w = cutlass.Float32(wp)
+        packet = cute.arch.load(ptr, vector_type)
+        vals = []
+        for v in cutlass.range_constexpr(2):
+            x = cutlass.Float32(packet[v])
+            q = x / w
+            d = q - m
+            vals.append(cutlass.BFloat16(d))
+        """
+    nearest = "rounding=cute.math.RoundingMode.NEAREST_EVEN"
+    quotient = "cutlass.Float32(total) / cutlass.Float32({count})"
+    rounded = (
+        f"cute.math.div(cutlass.Float32(total), cutlass.Float32({{count}}), {nearest})"
+    )
+    for mean, pairs_when_exact in (
+        (rounded.format(count=256), True),
+        (rounded.format(count=768), True),
+        (quotient.format(count=768), True),
+        (quotient.format(count=256), False),
+    ):
+        assert SUB_PAIR not in _run(source.format(mean=mean)), mean
+        code = _run(source.format(mean=mean), exact_division=True)
+        assert (SUB_PAIR in code) is pairs_when_exact, mean
+
+
+def test_a_quotient_beside_addcdivs_stays_scalar() -> None:
+    # ``addcdiv``'s quotient is the rounded division too, computed in the
+    # lane: its sum with a load pairs, its sum with a quotient the kernel
+    # writes does not, whatever it divides by.
+    source = """\
+        w = cutlass.Float32(wp)
+        packet = cute.arch.load(ptr, vector_type)
+        other = cute.arch.load(ptr2, vector_type)
+        vals = []
+        for v in cutlass.range_constexpr(2):
+            x = cutlass.Float32(packet[v])
+            y = cutlass.Float32(other[v])
+            q = {first}
+            m = cute.math.div(cutlass.Float32(x), cutlass.Float32({divisor}), rounding=cute.math.RoundingMode.NEAREST_EVEN)
+            d = q + m
+            vals.append(cutlass.BFloat16(d))
+        """
+    for divisor in ("y", "w", "3.0"):
+        assert ADD_PAIR not in _run(source.format(first="x / w", divisor=divisor))
+        assert ADD_PAIR in _run(source.format(first="y", divisor=divisor)), divisor
+
+
+@pytest.mark.parametrize(
+    ("behind", "paired"),
+    [
+        ("d = cutlass.Float32(base) - peak", False),
+        ("out = cutlass.BFloat16(peak)", False),
+        ("", True),
+    ],
+    ids=["a difference", "another reader", "no reader"],
+)
+def test_a_product_forwarded_to_a_name_read_behind_the_loop_feeds_a_sum(
+    behind: str, paired: bool
+) -> None:
+    # ``peak`` forwards the product and is read behind the lane loop, where
+    # a difference contracts the last lane's product: the multiply stays
+    # scalar.  The loop body alone shows no sum, and a name that is read
+    # behind the loop is carried whatever reads it there.  Forwarded to a
+    # name that only the body reads, the product packs.
+    source = f"""\
+        vals = []
+        for v in cutlass.range_constexpr(2):
+            a = cutlass.Float32(frag[v])
+            b = cutlass.Float32(other[v])
+            prod = a * b
+            peak = prod
+            vals.append(cutlass.BFloat16(peak))
+        {behind}
+        """
+    assert (MUL_PAIR in _run(source)) is paired
 
 
 @pytest.mark.parametrize(
@@ -1298,6 +1555,105 @@ def test_a_product_through_a_module_constant_of_one_feeds_its_sum(
     parameters = frozenset({"wp", "cp", "ptr", "vector_type"})
     code = _run(source, constants=constants, parameters=parameters)
     assert (MUL_PAIR in code) is paired
+
+
+@pytest.mark.parametrize(
+    ("extremum", "paired"),
+    [
+        # LLVM folds these to the product, which the scalar difference
+        # behind them contracts: the multiply rounds nowhere and stays
+        # scalar.
+        ("cute.arch.fmax(prod, prod)", False),
+        ("cute.arch.fmax(prod, cutlass.Float32(prod))", False),
+        ("cute.arch.fmax(prod, prod * 1.0)", False),
+        ("cute.arch.fmax(-prod, prod * -1.0)", False),
+        # (another product may be this one)
+        ("cute.arch.fmax(prod, a * a)", False),
+        # (also beside an operand of no known type, which is ``prod``)
+        ("cute.arch.fmax(prod * float(1), a * b)", False),
+        ("cute.arch.fmax(prod, cutlass.Float32(float('-inf')))", False),
+        ("cute.arch.fmin(cutlass.Float32(float('inf')), prod)", False),
+        # (a module name of no known value may be the identity)
+        ("cute.arch.fmax(prod, unknown)", False),
+        # These stay extrema, which round the product they select.
+        ("cute.arch.fmax(prod, passed)", True),
+        ("cute.arch.fmax(prod, cutlass.Float32(sink))", True),
+        ("cute.arch.fmax(prod, 0.0)", True),
+    ],
+)
+def test_a_product_through_an_extremum_llvm_folds_feeds_its_sum(
+    extremum: str, paired: bool
+) -> None:
+    source = f"""\
+        vals = []
+        for v in cutlass.range_constexpr(2):
+            a = cutlass.Float32(frag[v])
+            b = cutlass.Float32(other[v])
+            prod = a * b
+            peak = {extremum}
+            d = cutlass.Float32(base) - peak
+            vals.append(cutlass.BFloat16(d))
+        """
+    # (every other name the kernel reads is the module's: ``unknown``)
+    code = _run(source, parameters=frozenset({"base", "sink", "passed"}))
+    assert (MUL_PAIR in code) is paired, code
+    # (the difference pairs where the extremum is no product)
+    assert (SUB_PAIR in code) is paired, code
+
+
+@pytest.mark.parametrize("form", ["ahead", "in the loop", "nested"])
+def test_a_chain_of_extrema_of_products_is_classified_once_a_link(
+    monkeypatch: pytest.MonkeyPatch, form: str
+) -> None:
+    # Each link is an extremum of the link before it and a product of its
+    # own, so each may be a product.  An extremum is asked whether both of
+    # its operands may be products and which of them it may fold to: were
+    # each operand asked twice, the work would double with every link.  A
+    # name is settled once (``_Fixpoint``), ahead of the loop for the
+    # difference that reads the chain and inside it for the product that
+    # feeds it, and an extremum asks each operand once, also where the
+    # chain is one expression.
+    def source(links: int) -> str:
+        chain = ["t0 = cutlass.Float32(a0) * cutlass.Float32(b0)"]
+        if form == "nested":
+            nested = "t0"
+            for i in range(1, links + 1):
+                nested = (
+                    f"cute.arch.fmax({nested}, "
+                    f"cutlass.Float32(a{i}) * cutlass.Float32(b{i}))"
+                )
+            chain.append(f"t{links} = {nested}")
+        else:
+            chain += [
+                f"t{i} = cute.arch.fmax(t{i - 1}, cutlass.Float32(a{i}) * cutlass.Float32(b{i}))"
+                for i in range(1, links + 1)
+            ]
+        body = ["x = cutlass.Float32(frag[v])", f"d = x - t{links}"]
+        if form == "in the loop":
+            body, chain = [body[0], *chain, body[1]], []
+        lines = [*chain, "vals = []", "for v in cutlass.range_constexpr(2):"]
+        lines += [f"    {line}" for line in [*body, "vals.append(cutlass.BFloat16(d))"]]
+        return "\n".join(lines) + "\n"
+
+    asked = 0
+    limit: int | None = None
+    may_be_product = pair_lane_math._Products.may_be_product
+
+    def counted(self: object, node: ast.expr) -> bool:
+        nonlocal asked
+        asked += 1
+        # (at once: the doubled work of 24 links takes minutes)
+        assert limit is None or asked <= limit, (asked, limit)
+        return may_be_product(self, node)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(pair_lane_math._Products, "may_be_product", counted)
+    for links in (6, 24):
+        asked = 0
+        code = _run(source(links))
+        assert SUB_PAIR not in code and MUL_PAIR not in code, code
+        # Four times the links, a few times the work (2**18 times with
+        # every operand asked twice).
+        limit = 8 * asked
 
 
 def test_kernel_parameters_may_be_one_tensor() -> None:
@@ -3122,6 +3478,30 @@ def test_gelu_pairs_its_products_and_fma_but_not_what_could_contract() -> None:
     args = tuple(torch.empty(1 << 14) for _ in range(3))
     code = _render(_sums_of_folded_products, args, _config(_EXP))
     assert code.count(ADD_PAIR) == 1, code
+
+
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    cute_exact_division=False,
+)
+def _quotient_plus(x: torch.Tensor, y: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] / y[tile] + z[tile]
+    return out
+
+
+def test_the_sum_of_a_quotient_pairs_under_the_exact_division_only() -> None:
+    # The default ``/`` (``div.full.f32``) ends in a product, which ptxas
+    # contracts into the sum that reads it: that sum stays scalar.  The
+    # IEEE ``/`` of ``cute_exact_division`` rounds once and its sum pairs;
+    # the pipeline tells the pass which of the two the kernel has.
+    args = tuple(torch.empty(1 << 14) for _ in range(3))
+    assert ADD_PAIR not in _render(_quotient_plus, args, _config(_EXP))
+    exact = with_exact_division(_quotient_plus)
+    assert _render(exact, args, _config(_EXP)).count(ADD_PAIR) == 1
 
 
 @helion.kernel(backend="cute", autotune_effort="none")

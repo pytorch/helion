@@ -44,6 +44,15 @@ Implementations (``--impls``):
   ``common.pin_roundtrip``): the same text but for its source-line
   comments, or the same whole text for a record made before autotune
   records held the digest without them
+- ``helion_triton_fast_math`` / ``helion_cute_fast_math`` (only when named):
+  the port's fast-math mode, every kernel built with Helion's ``fast_math``
+  setting and pinned to the autotune record of that mode
+  (``<repro>__<shape>__<backend>_fast_math.json``, ``autotune.py --backend
+  <backend>_fast_math``). It is an implementation of its own beside the
+  default mode's, with its own module, slot and timings, so both modes are
+  timed against the same baselines in one process. Every port entry names
+  the mode its kernels were built in (``fast_math``); list a fast-math mode
+  behind the ports and before the memcopy (``common.bench_listing``)
 - ``inductor_helion_pretuned`` (only when named): helion.inductor's output
   code for the point (``inductor_pretuned/<repro_id>.py``, written by
   ``inductor_pretuned.py``),
@@ -227,7 +236,6 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from benchmarks.cute.better_benchmark import common
-from benchmarks.cute.better_benchmark import rng_check
 import torch
 from torch._inductor.graph import GraphLowering
 from torch.profiler import ProfilerActivity
@@ -353,41 +361,16 @@ def _profile_kernels(replay: Callable[[], None], calls: int = 10) -> dict[str, A
 def _replayed(
     call: Callable[[list[Any]], Any], fresh_inputs: Callable[[], list[Any]]
 ) -> Callable[..., Any]:
-    """``call`` run the way the timers run it: warmed up eagerly (on other
-    inputs: a repro can write into its inputs), then captured in a CUDA graph
-    on the given inputs and replayed once. The checks judge this, not an
-    eager call, because an implementation may take another path under
-    capture: the oracles of the dropout repros draw their random numbers in
-    the kernel from Inductor's seed (``tl.rand``) while capturing, and load
-    a random tensor matching eager's otherwise.
-
-    The replay runs on poisoned memory (``common.POISON_BYTE``; ``poison``
-    names another byte, for ``common.check_written``). The capture allocates
-    the call's outputs and writes nothing, so between the capture and the
-    replay the outputs that the call allocated are filled with the byte, and
-    so is the memory the allocator holds free, the buffers that the captured
-    call freed among it: what the replay does not write is then that byte,
-    not the zeros of fresh device memory or what an earlier call left.
-
-    The replay draws its random numbers from the generator state the caller
-    left (the gate's seed, ``rng_check``): the warm-up and its fresh inputs
-    (``make_inputs`` reseeds) move the generator, and a graph that draws its
-    seed table from it (``prims.inductor_seeds``) otherwise drew from
-    wherever they left it, so even the default Inductor compile's masks
-    differed from its own direct call's."""
+    """``call`` run the way the timers run it: warmed up eagerly, then
+    captured in a CUDA graph on the given inputs and replayed once, on
+    poisoned memory and from the generator state the caller left
+    (``common.replay_on_poisoned_memory``; ``poison`` names another byte
+    than ``common.POISON_BYTE``, for ``common.check_written``). The checks
+    judge this, not an eager call, because an implementation may take
+    another path under capture."""
 
     def run(inputs: list[Any], poison: int = common.POISON_BYTE) -> Any:
-        state = rng_check.rng_state()
-        call(fresh_inputs())
-        torch.cuda.synchronize()
-        held = common.allocated_blocks()
-        graph, outputs = common.capture_graph(lambda: call(inputs))
-        common.poison_free_memory(poison)
-        common.poison_new_outputs(outputs, held, poison)
-        rng_check.set_rng_state(state)
-        graph.replay()
-        torch.cuda.synchronize()
-        return outputs
+        return common.replay_on_poisoned_memory(call, inputs, fresh_inputs, poison)
 
     return run
 
@@ -408,6 +391,18 @@ def pinned_port(
     tuned = common.autotune_record(configs_dir, repro_id, shape, backend)
     info["decorators"] = common.per_kernel(tuned["kernels"], "decorator")
     info.update(common.timed_record_fields(tuned))
+    # The mode the pinned kernels are built in (Helion's fast_math setting),
+    # which must be the record's: a port may define other kernels for the
+    # other mode, and a record made before records named the mode is of the
+    # mode its file names (``common.record_fast_math``).
+    info["fast_math"] = common.builds_with_fast_math(backend)
+    tuned_mode = common.record_fast_math(tuned, backend)
+    if tuned_mode != info["fast_math"]:
+        raise RuntimeError(
+            f"the autotune record of {repro_id} on {backend} was tuned with "
+            f"fast_math={tuned_mode}, and its kernels would now be "
+            f"built with fast_math={info['fast_math']}"
+        )
     return common.load_port(repro_id, backend, pinned=info["decorators"]), tuned
 
 
@@ -1461,7 +1456,7 @@ def main() -> None:
         "--impls",
         default=",".join(common.ALL_IMPLS),
         help="comma-separated, of common.ALL_IMPLS (the default), "
-        "inductor_noassert and common.OPT_IN_IMPLS",
+        "common.FAST_MATH_IMPLS, inductor_noassert and common.OPT_IN_IMPLS",
     )
     parser.add_argument(
         "--noassert",

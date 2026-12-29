@@ -28,7 +28,7 @@ def select_add_layernorm(
     out = torch.empty([rows, channels], dtype=hidden.dtype, device=hidden.device)
     for tile_r in hl.tile(rows):
         x = hidden[tile_r, :].to(torch.float32) + pairs[tile_r, :, 0].to(torch.float32)
-        # torch.mean divides by the count, as Inductor does (a constant
+        # torch.mean divides by the count, correctly rounded (a constant
         # divisor would become a reciprocal multiply).
         mean = torch.mean(x, dim=-1, keepdim=True)
         centered = x - mean

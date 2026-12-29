@@ -492,17 +492,92 @@ def _reduced_block_id(node: torch.fx.Node) -> int | None:
     )
 
 
+def _custom_reduced_block_id(node: torch.fx.Node) -> int | None:
+    """``_reduced_block_id`` of an ``hl.reduce`` with a combine function of
+    the user's own, for which ``dim=None`` on a vector names its one dim, as
+    the lowering resolves it.  (Under a built-in combine ``None`` keeps its
+    reading in ``_block_has_user_reduce``: every block.)"""
+    dim = node.args[2] if len(node.args) > 2 else None
+    inputs = node.args[1]
+    first = cast(
+        "torch.fx.Node", inputs[0] if isinstance(inputs, (tuple, list)) else inputs
+    )
+    value = cast("torch.Tensor", first.meta["val"])
+    if dim is None:
+        if value.ndim != 1:
+            return None
+        dim = 0
+    # As the lowering finds the dim's strategy
+    # (``reduce_ops._dim_reduction_strategy``): a dim of no block's symbol
+    # (a row gathered by ``hl.arange``) is the reduction block of its extent.
+    return CompileEnvironment.current().resolve_block_id(
+        value.shape[cast("int", dim) % value.ndim]
+    )
+
+
 def _block_has_user_reduce(fn: DeviceFunction, block_index: int) -> bool:
     """Whether an ``hl.reduce`` may reduce ``block_index`` (``_reduced_block_id``
     is the block or None).  Its masked elements fold the user's ``other`` (0
     by default), which need not be its combine's identity: under a sum,
     ``other=1.0`` counts the padded slots, so their number is part of its
     result."""
+    from .reduce_ops import has_custom_combine
+
     env = CompileEnvironment.current()
     canonical = env.canonical_block_id(block_index)
     return any(
         block_id is None or env.canonical_block_id(block_id) == canonical
-        for block_id in map(_reduced_block_id, _kernel_calls(fn, (_reduce,)))
+        for block_id in (
+            _custom_reduced_block_id(node)
+            if has_custom_combine(node, fn.codegen.get_graph(cast("int", node.args[0])))
+            else _reduced_block_id(node)
+            for node in _kernel_calls(fn, (_reduce,))
+        )
+    )
+
+
+def _block_has_custom_reduce(fn: DeviceFunction, block_index: int) -> bool:
+    """Whether an ``hl.reduce`` with a combine function of the user's own
+    that this config's code runs reduces ``block_index``, or may (a dim of
+    no block): its threads join their accumulators through warp shuffles
+    (``reduce_ops._fold_custom_reduce``).
+
+    Only the graphs the roots reach under this config count
+    (``loop_nesting.constexpr_live_graph_ids``): not the side of a branch
+    that its block sizes leave out, nor the copies that reduction rolling's
+    analysis left unreferenced."""
+    from ..device_ir import control_flow_child_graph_ids
+    from ..host_function import HostFunction
+    from .loop_nesting import constexpr_live_graph_ids
+    from .reduce_ops import has_custom_combine
+
+    env = CompileEnvironment.current()
+    canonical = env.canonical_block_id(block_index)
+    graphs = fn.codegen.codegen_graphs
+    device_ir = HostFunction.current().device_ir
+    live = constexpr_live_graph_ids(device_ir, graphs, fn.config)
+    if live is None:
+        # No branch that this config decides: every graph the roots reach,
+        # both sides of each branch among them.
+        reached: set[int] = set()
+        pending = list(device_ir.root_ids)
+        while pending:
+            graph_id = pending.pop()
+            if graph_id not in reached:
+                reached.add(graph_id)
+                for node in graphs[graph_id].graph.nodes:
+                    pending.extend(control_flow_child_graph_ids(node))
+        live = frozenset(reached)
+    return any(
+        has_custom_combine(node, fn.codegen.get_graph(cast("int", node.args[0])))
+        and (
+            (block_id := _custom_reduced_block_id(node)) is None
+            or env.canonical_block_id(block_id) == canonical
+        )
+        for graph in graphs
+        if graph.graph_id in live
+        for node in graph.graph.nodes
+        if node.target is _reduce
     )
 
 
@@ -1329,9 +1404,12 @@ class CutePersistentReductionEmitter(
         # Indexed reductions (argmin/argmax) on CuTe only have a
         # warp-level reduction primitive that takes
         # ``threads_in_group <= 32``. A variable-length lane walk also
-        # combines per-thread partials with this warp primitive.
-        if self.runtime_extent or _block_has_indexed_reduction(
-            strategy.fn, strategy.block_index
+        # combines per-thread partials with this warp primitive, and so
+        # does the fold of a custom ``hl.reduce``.
+        if (
+            self.runtime_extent
+            or _block_has_indexed_reduction(strategy.fn, strategy.block_index)
+            or _block_has_custom_reduce(strategy.fn, strategy.block_index)
         ):
             max_threads = min(max_threads, _CUTE_WARP_REDUCTION_THREADS)
         return max_threads
@@ -3061,7 +3139,9 @@ class CuteLoopedReductionEmitter(
         # correct for threads_in_group<=32. Cap to warp size whenever
         # the rolled reduction will fold an indexed reduction over this
         # block.
-        if _block_has_indexed_reduction(fn, block_index):
+        if _block_has_indexed_reduction(fn, block_index) or _block_has_custom_reduce(
+            fn, block_index
+        ):
             max_threads = min(max_threads, _CUTE_WARP_REDUCTION_THREADS)
         return max_threads
 

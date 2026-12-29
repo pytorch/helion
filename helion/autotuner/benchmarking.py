@@ -198,7 +198,11 @@ def final_selection_l2_flush_mode(backend_default: str | None = None) -> str:
     runs resident; the per-call flush (default) and ``replay`` searches keep
     their own regime. A backend may name the regime that replaces the
     default per-call flush (``backend_default``: CuTe times its finalists by
-    their trace kernel durations, ``kernel``). ``HELION_AUTOTUNE_FINAL_L2_FLUSH``
+    their trace kernel durations, ``kernel``; a search hands its backend's
+    regime on unless its CUDA events resolved its candidates and the
+    environment names no regime,
+    ``PopulationBasedSearch._events_rank_finalists``).
+    ``HELION_AUTOTUNE_FINAL_L2_FLUSH``
     (``0``/``1``/``replay``/``kernel``) names the final selection's regime
     explicitly.
     """
@@ -222,6 +226,22 @@ def final_selection_target_regime() -> str:
     regime = _l2_flush_mode_from_env(_TARGET_REGIME_ENV)
     assert regime is not None
     return regime
+
+
+def final_selection_regime_named() -> bool:
+    """Whether the environment names a regime of the final selection: its
+    own (``HELION_AUTOTUNE_FINAL_L2_FLUSH``), the search's, which it then
+    follows (``HELION_AUTOTUNE_L2_FLUSH``), or the one it selects by
+    (``HELION_AUTOTUNE_TARGET_REGIME``).  A selection whose regimes are all
+    the defaults may choose its timer (a search whose CUDA events resolve
+    its configs ranks its finalists with them,
+    ``PopulationBasedSearch._events_rank_finalists``); a named one is run
+    as named."""
+    return (
+        _l2_flush_mode_from_env(_FINAL_L2_FLUSH_ENV) is not None
+        or _l2_flush_mode_from_env(_L2_FLUSH_ENV) is not None
+        or final_selection_target_regime() != "auto"
+    )
 
 
 def untraced_regime(regime: str | None) -> str | None:
@@ -1316,6 +1336,16 @@ def central_mean(samples: Sequence[float]) -> float:
     return statistics.fmean(kept)
 
 
+def positive_central_mean(samples: Sequence[float]) -> float:
+    """``central_mean`` of the positive ``samples``, the reading of a
+    window of event-timed calls (``do_bench`` with ``return_mode="all"``):
+    a non-positive sample is a flush subtraction swamped by interference
+    (``_positive_median``), and a window without a positive one reads
+    ``inf``, so it cannot win."""
+    positive = [sample for sample in samples if sample > 0]
+    return central_mean(positive) if positive else math.inf
+
+
 def launch_count(fn: Callable[..., object]) -> int:
     """How many kernels one call of ``fn`` (a generated host function, or a
     partial of one) launches: one, or what the host function of a multi-stage
@@ -1359,6 +1389,7 @@ def _maybe_cudagraph_replay(
     default_enabled: bool = False,
     replay_launches: bool = False,
     process_group_name: str | None = None,
+    required: bool = False,
 ) -> Callable[[], T]:
     """``fn`` as a replay of one CUDA graph capturing a call of it when
     ``HELION_BENCHMARK_CUDAGRAPH`` says so; unset, when ``default_enabled``
@@ -1370,15 +1401,28 @@ def _maybe_cudagraph_replay(
     their batches and repetitions from whether a call is a replay
     (``_build_batched_replays`` agrees the sizes, only on ranks that all
     replay), and a kernel that holds a collective hangs when ranks launch it
-    different numbers of times."""
+    different numbers of times.
+
+    With ``required`` the result is a replay or an error: where the switch
+    is off, graphs are unavailable or the capture fails, this raises
+    instead of handing back the eager call. For a caller that compares
+    calls which must all run from graphs."""
     if not _env_get_bool(
         _BENCHMARK_CUDAGRAPH_ENV,
-        default=default_enabled or (replay_launches and _launches_several_kernels(fn)),
+        default=required
+        or default_enabled
+        or (replay_launches and _launches_several_kernels(fn)),
     ):
+        if required:
+            raise RuntimeError(
+                f"{_BENCHMARK_CUDAGRAPH_ENV} turns CUDA graph benchmarking off"
+            )
         return fn
 
     reason = _cudagraph_unavailable_reason()
     if reason is not None:
+        if required:
+            raise RuntimeError(f"CUDA graph benchmarking is unavailable: {reason}")
         _log.debug("Skipping CUDA graph benchmarking: %s", reason)
         return fn
 
@@ -1386,6 +1430,8 @@ def _maybe_cudagraph_replay(
     try:
         replay = _make_cudagraph_replay(fn)
     except Exception:
+        if required:
+            raise
         _log.debug("CUDA graph benchmark capture failed; falling back", exc_info=True)
     if not all_ranks_agree(replay is not fn, process_group_name):
         return fn
@@ -1602,6 +1648,7 @@ def interleaved_bench(
     process_group_name: str | None = None,
     l2_flush_mode: str | None = None,
     replay_batch_us: float | None = None,
+    require_cudagraph: bool = False,
 ) -> list[float]:
     """
     Benchmark multiple functions at once, interleaving their executions to reduce
@@ -1622,6 +1669,13 @@ def interleaved_bench(
         fns: List of functions to benchmark
         repeat: Number of times to repeat each benchmark
         desc: Optional description for progress bar
+        default_cudagraph: Replay each function from a CUDA graph unless
+            ``HELION_BENCHMARK_CUDAGRAPH`` says otherwise; a function that
+            cannot be captured is timed as an eager call
+        require_cudagraph: Replay every function from a CUDA graph or raise:
+            no function is timed as an eager call beside the others' replays.
+            Not with ``process_group_name``: a rank that raised would leave
+            its peers waiting for the batch size it never sends
         max_total_ms: Optional wall-clock budget for the whole timed loop;
             ``repeat`` is lowered so one measured sweep times ``repeat`` fits
             (never below three), and so are the samples of batches that hold
@@ -1648,6 +1702,11 @@ def interleaved_bench(
     """
     if not fns:
         return []
+    if require_cudagraph and process_group_name is not None:
+        raise ValueError(
+            "interleaved_bench does not agree on a required CUDA graph capture "
+            "across the ranks of a process group"
+        )
 
     from triton import runtime
 
@@ -1687,8 +1746,15 @@ def interleaved_bench(
         )
         repeat = min(repeat, _budgeted_repeats(budget_sweeps))
     di.synchronize()
+    # (``required`` is named only where the caller asked for it, as the
+    # other callers of the capture name what they ask)
+    capture = (
+        functools.partial(_maybe_cudagraph_replay, required=True)
+        if require_cudagraph
+        else _maybe_cudagraph_replay
+    )
     benchmark_functions = [
-        _maybe_cudagraph_replay(
+        capture(
             fn,
             default_enabled=default_cudagraph,
             process_group_name=process_group_name,

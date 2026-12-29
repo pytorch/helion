@@ -16,13 +16,14 @@ import helion
 from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.triton.backend import TritonBackend
 from helion._testing.cute_codegen import forbid_native_compile
+from helion._testing.cute_sweep_kernels import layer_norm
+from helion._testing.cute_sweep_kernels import rms_norm
 from helion.autotuner.benchmark_provider import _MultiShapeAutotuneArgs
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.config_spec import BlockSizeSpec
 from helion.autotuner.config_spec import ConfigSpec
 from helion.autotuner.config_spec import ReductionLoopSpec
 from helion.exc import InvalidConfig
-import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
 
@@ -207,33 +208,6 @@ def test_encoding_capability_fingerprint_is_shape_invariant(
         "reduction_loop_full_extent_encoding_v2",
         1,
     ) in first.structural_fingerprint()
-
-
-def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
-    m, n = x.size()
-    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
-    for tile_m in hl.tile(m):
-        acc = x[tile_m, :].to(torch.float32)
-        variance = torch.mean(acc * acc, dim=-1)
-        inv_rms = torch.rsqrt(variance + eps)
-        out[tile_m, :] = (acc * inv_rms[:, None] * weight[:].to(torch.float32)).to(
-            x.dtype
-        )
-    return out
-
-
-def layer_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
-    m, n = x.size()
-    out = torch.empty_like(x)
-    for rows in hl.tile(m):
-        values = x[rows, :].float()
-        mean = values.sum(-1) / n
-        centered = values - mean[:, None]
-        variance = (centered * centered).sum(-1) / n
-        out[rows, :] = (
-            centered * torch.rsqrt(variance + eps)[:, None] * weight[:].float()
-        ).to(x.dtype)
-    return out
 
 
 @pytest.mark.parametrize("widths", [(4, 8), (128, 129), (4096, 4097), (513, 7168)])

@@ -37,6 +37,7 @@ grep for it.
 | `runtime_hooks.py`, `launch_shape.py`, `standalone.py` | the host-side hooks, the structural launch-shape check, the standalone exporter |
 | `target_facts.py`, `_codegen_modules.py` | the target model and the per-CTA SMEM probes, the op-handler modules registered through `@_decorators.codegen(op, "cute")` |
 | `smem_footprint.py` | the shared memory a rendered kernel allocates (its reduce helpers' buffers and unrolled copies included), the per-block check, the `cute_pdl_spread` pad's input |
+| `pdl_release.py`, `pdl_defer_wait.py`, `passes/pdl.py` | where a `cute_pdl` kernel waits and releases its dependents; `cute_pdl_defer_wait`: a wait-mode argument and a second wait ahead of the first written tensor, with the contract the launcher's capture guard reads (`helion/runtime/cute/capture_pdl*.py`) |
 | `helion/runtime/cute/` | `launcher.py`, `host_wrappers/`, the launch caches and descriptors, the compile cache |
 
 ## 2. The compile pipeline, hook by hook
@@ -109,7 +110,16 @@ the launcher runs the module.  The CuTe backend plugs in at these points:
    memory maximum is `BackendUnsupported`, not a libNVVM failure),
    `launch_attributes.module_statements`, `project_launch_block`, and,
    after the installers that read plain stores,
-   `passes.pipeline.run_scalar_store_policy` (`cute_scalar_store_policy`). Core
+   `passes.pipeline.run_scalar_store_policy` (`cute_scalar_store_policy`), and last
+   `pdl_defer_wait.finalize` (`cute_pdl_defer_wait`: the entry wait becomes
+   the wait of mode 0 and a second one precedes the first statement that
+   names a written tensor, on the definition every pass saw in its plain
+   `cute_pdl` form; `pdl_defer_wait.reserve` gave the kernel its wait-mode
+   argument in `lower_owned_lane_loop`, before the launch call is rendered,
+   and `pdl_defer_wait.contract_statements` renders its contract in
+   `finalize_host_statements`, against the launch arguments that
+   `drop_unused_scratch_arguments` left).
+   Core
    code then splices explicit
    `hl.pdl_*` entry/exit markers after every body rewrite, preserving source
    order. Explicit markers govern the launch protocol and disable automatic
@@ -2089,7 +2099,7 @@ everything the passes read besides the body, built once per render
 (`build_pass_context`).  `DEVICE_BODY_PROLOGUE` issues each atomic on the
 leader thread of the launch axes claimed after it, lowers the collective
 matmuls and decides the launch shape; `freeze_pass_context` seals it;
-`DEVICE_BODY_PASSES` (from `insert_deferred_barriers` to `jam_grid_lanes`)
+`DEVICE_BODY_PASSES` (from `expand_packet_scans` to `guard_valid_copies`)
 rewrite the body; `KERNEL_DEF_PASSES` run
 after `ast_rename` over the `FunctionDef`; `test/test_cute_pass_pipeline.py`
 pins the three tables' order.  Every entry is a

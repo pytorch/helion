@@ -2606,7 +2606,7 @@ class GenerateASTFromInductor(DefaultHandler):
 
     def div_rn(self, a: object, b: object) -> str:  # type: ignore[override]
         """The round-to-nearest quotient a lowering asks for (floor division,
-        ``addcdiv``).
+        ``addcdiv``, a statistic's sum over its count).
 
         Inductor's Triton ``div_rn`` picks ``tl.div_rn`` by the dtype its
         operands carry, and the names this handler passes carry none, so it
@@ -2614,8 +2614,15 @@ class GenerateASTFromInductor(DefaultHandler):
         quotient (``div.full`` gives 33 / 33 just below 1, so ``33 // 33``
         was 0).
 
-        ``addcdiv`` asks so that its quotient rounds as eager's, not because
-        an integer comes out of it: under ``fast_math`` it keeps ``/``.
+        ``addcdiv`` and the statistics (``torch.mean``, ``torch.var``) ask
+        so that their quotient rounds as eager's, not because an integer
+        comes out of it: under ``fast_math`` they keep ``/``.
+
+        A quotient that keeps ``/`` (those, a float64 one, any on a backend
+        without a rounded division) is this handler's ``truediv``, which is
+        what Inductor's own ``div_rn`` comes to for operands without a
+        dtype.  It is not asked: PyTorch before 2.12 has no ``div_rn`` among
+        its op overrides.
         """
         node = V.current_node
         if (
@@ -2623,9 +2630,19 @@ class GenerateASTFromInductor(DefaultHandler):
             and node is not None
             and not rounds_its_quotient(node)
         ):
-            return self._default("div_rn", (a, b), {})
-        exact = self._div_rn(a, b, self._division_dtype())
-        return self._default("div_rn", (a, b), {}) if exact is None else exact
+            return self.truediv(a, b)
+        dtype = self._division_dtype()
+        if dtype is None and node is not None:
+            # ``torch.var_mean`` divides its variance's sum at a node of two
+            # tensors: in their dtype.
+            results = node.meta.get("val")
+            if isinstance(results, (tuple, list)) and all(
+                isinstance(result, torch.Tensor) for result in results
+            ):
+                dtypes = {result.dtype for result in results}
+                dtype = dtypes.pop() if len(dtypes) == 1 else None
+        exact = self._div_rn(a, b, dtype)
+        return self.truediv(a, b) if exact is None else exact
 
     def mul_rn(self, a: object, b: object) -> str:  # type: ignore[override]
         """The product a lowering rounds before it uses it: the backend's

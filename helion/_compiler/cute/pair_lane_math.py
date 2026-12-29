@@ -36,12 +36,19 @@ sums that read it.  By operation:
   a packed ``.rn`` operation.  So a product pairs only when no sum, no
   difference and no call that could inline one reads it (also through
   ``* 1``, ``/ 1`` or their -1 forms, which NVVM folds away), and a sum or a
-  difference only when no operand may be a product (a ``*``, a call other
-  than a load, a conversion, an extremum, an fma or a sum, a quotient by a
-  constant, a select of either, or a value of unknown type or origin): the
-  scalar forms of the paired operations had nothing to contract with, and
-  the operations left scalar can contract with what they could before (which
-  one they fuse is the compiler's choice).  An element of a register
+  difference only when no operand may be a product (a ``*``, a ``/``, a call
+  other than a load, a conversion, an extremum, an fma, a sum or a
+  round-to-nearest division, a select of either, or a value of unknown type
+  or origin): the scalar forms of the paired operations had nothing to
+  contract with, and the operations left scalar can contract with what they
+  could before (which one they fuse is the compiler's choice).  An
+  fp32 ``/`` is ``div.full.f32``, which ptxas ends in a product with the
+  divisor's reciprocal and contracts into the sum or the difference that
+  reads it, whatever it divides by; under ``Settings.cute_exact_division``
+  it is the IEEE quotient, a product only where its divisor may be a power
+  of two.  The round-to-nearest division (``div.rn.f32``: a statistic's sum
+  over its count, ``addcdiv``'s quotient) rounds once and is no product at
+  any divisor.  An element of a register
   fragment or list may be a product when the kernel puts one into it (read
   in the store's own block) or uses it in any way that could write it
   unseen, through an alias or a view included; a loaded packet's element
@@ -276,6 +283,7 @@ from ._ast_pass_utils import _PURE_OPERATOR_CALLS
 from ._ast_pass_utils import call_path_str
 from ._ast_pass_utils import deep_clone
 from ._ast_pass_utils import is_constexpr_range
+from ._ast_pass_utils import is_rounded_division
 from ._ast_pass_utils import live_in
 from ._ast_pass_utils import loop_extent
 from ._ast_pass_utils import loop_live_end
@@ -491,6 +499,8 @@ def pair_lane_math(
     parameters: frozenset[str] | None = None,
     constexpr_parameters: frozenset[str] = frozenset(),
     hoisted: frozenset[str] = frozenset(),
+    typed_extrema: bool = True,
+    exact_division: bool = False,
 ) -> list[ast.stmt]:
     """Pair the math calls, exact divisions and fp32 arithmetic of the V-loops in
     ``body``; ``tensor_dtypes`` maps tensor arguments to their element types
@@ -503,8 +513,12 @@ def pair_lane_math(
     ``cutlass.Constexpr`` ones among ``parameters``).  The other parameters
     are runtime values, which may alias each other.  ``hoisted`` names the lanes'
     values that ``hoist_vector_broadcast_loads`` loads ahead of their loop (module
-    docstring, "What moves").  ``body`` is returned
-    as it is unless it is in the forms the module docstring gives."""
+    docstring, "What moves").  ``typed_extrema``: a
+    ``cute.math.max`` or ``min`` of fp32 values is one (``_FP32_EXTREMUM_CALLS``).
+    ``exact_division`` (``Settings.cute_exact_division``) says that the
+    kernel's fp32 ``/`` is the IEEE division, where it is ``div.full.f32``
+    without (``_Products.may_be_product``).  ``body`` is returned as it is
+    unless it is in the forms the module docstring gives."""
     if (
         fast_math
         or target_device_capability is None
@@ -581,6 +595,8 @@ def pair_lane_math(
         integers,
         unpacked=_unpacked(body, walked),
         hoisted=hoisted,
+        typed_extrema=typed_extrema,
+        exact_division=exact_division,
     )
     # Every container outside the input's forms counts as escaped.
     followed, storage, accounted = _followed_containers(
@@ -700,6 +716,12 @@ class _Definitions:
     # The answers of the walks over what the kernel binds its names to
     # (``_packet_valued`` and its kin), each name decided once.
     walks: dict[str, _Fixpoint] = dataclasses.field(default_factory=dict)
+    # Whether an extremum of fp32 values is one (``_FP32_EXTREMUM_CALLS``).
+    typed_extrema: bool = True
+    # Whether the kernel's fp32 ``/`` is the IEEE division
+    # (``Settings.cute_exact_division``), where it is ``div.full.f32``
+    # without.
+    exact_division: bool = False
 
     def walk(self, kind: str, start: bool, decide: Callable[[str], bool]) -> _Fixpoint:
         """The answers of the walk ``kind``."""
@@ -2239,8 +2261,16 @@ _FP32_RESULT_CALLS = frozenset(
         *_LIBRARY_PAIRS,
     }
 )
+# Extrema whose result is a DSL fp32 value when every operand is one or a
+# trace-time number: a row's maximum folded with a loop invariant, as the
+# statistics of a softmax with a sink column compute their shift.
+_FP32_EXTREMUM_CALLS = frozenset({"cute.math.max", "cute.math.min"})
 # Calls that read an fp32 argument without contracting it into a sum: value
-# conversions and the explicit fma (whose operands are already unfused).
+# conversions, the explicit fma (whose operands are already unfused) and
+# ``cute.arch.fmax`` / ``fmin`` where they stay extrema (one that LLVM folds
+# to the argument passes it on to its own readers, ``_use_feeds_a_sum``).
+# ``cute.math.max`` / ``min`` are not listed: a product they read stays
+# scalar.
 _NON_CONTRACTING_CONSUMERS = frozenset(
     {
         "cutlass.BFloat16",
@@ -2254,8 +2284,17 @@ _NON_CONTRACTING_CONSUMERS = frozenset(
         "cute.arch.fmin",
     }
 )
+# The extrema, with the trace-time operand LLVM folds each away with:
+# ``max(x, -inf)`` and ``min(x, inf)`` are ``x`` (``_extremum_folds``).
+_EXTREMUM_IDENTITIES = {
+    "cute.arch.fmax": -math.inf,
+    "cute.math.max": -math.inf,
+    "cute.arch.fmin": math.inf,
+    "cute.math.min": math.inf,
+}
 # Calls whose result is no product: the fma and the exact division's fast
-# path (which ends in one) round once, min and max select an operand, and
+# path (which ends in one) round once, min and max select an operand (one
+# that LLVM folds to an operand is that operand, ``_extremum_folds``), and
 # the rest load.  Any other call, a math function or an inlined ``@cute.jit``
 # helper alike, may end in an ``fmul`` (``_ends_without_product``); a
 # shuffle reduction ends in its combine or returns its operand
@@ -2964,10 +3003,14 @@ class _Kinds:
         accounted: frozenset[str] = frozenset(),
         unpacked: Mapping[str, list[ast.expr]] | None = None,
         summaries: dict[str, frozenset[str]] | None = None,
+        typed_extrema: bool = True,
+        exact_division: bool = False,
     ) -> None:
+        self.typed_extrema = typed_extrema
         self.local = local
         self.definitions = definitions
         self.lane = lane
+        self.exact_division = exact_division
         self.tensor_dtypes = tensor_dtypes or {}
         self.escaped = escaped
         self.constexpr_indices = constexpr_indices
@@ -2986,6 +3029,14 @@ class _Kinds:
         self.cache: dict[str, str | None] = {}
         self.resolving: set[str] = set()
         self._kernel_wide: _Kinds | None = None
+        self._products: _Products | None = None
+
+    def products(self) -> _Products:
+        """The product analysis over these kinds: one instance, so that
+        every reader shares the answers it has settled."""
+        if self._products is None:
+            self._products = _Products(self)
+        return self._products
 
     def kernel_wide(self) -> _Kinds:
         """These kinds without the loop body's own assignments, for the
@@ -3004,6 +3055,8 @@ class _Kinds:
                 self.accounted,
                 self.unpacked,
                 self.summaries,
+                self.typed_extrema,
+                self.exact_division,
             )
         return self._kernel_wide
 
@@ -3255,6 +3308,13 @@ class _Kinds:
                 return (
                     _F32
                     if any(self.kind(argument) == _F32 for argument in node.args)
+                    else None
+                )
+            if path in _FP32_EXTREMUM_CALLS and self.typed_extrema:
+                kinds = {self.kind(argument) for argument in node.args}
+                return (
+                    _F32
+                    if _F32 in kinds and kinds <= {_F32, _PY_FLOAT, _PY_INT}
                     else None
                 )
             if (
@@ -3755,6 +3815,23 @@ def _fp32_bits(node: ast.expr) -> int | None:
     return (-bits.value if negative else bits.value) & 0xFFFFFFFF
 
 
+def _float_literal(node: ast.expr) -> float | None:
+    """The value of ``float('-inf')`` and its like: how generated code
+    spells an infinity or a NaN, which have no literal."""
+    if not _is_call(node, "float", 1):
+        return None
+    assert isinstance(node, ast.Call)
+    argument = node.args[0]
+    if not isinstance(argument, ast.Constant) or not isinstance(
+        argument.value, (str, int, float)
+    ):
+        return None
+    try:
+        return float(argument.value)
+    except ValueError:
+        return None
+
+
 def _trace_value(
     node: ast.expr, kinds: _Kinds, seen: frozenset[str] = frozenset()
 ) -> int | float | None:
@@ -3765,6 +3842,9 @@ def _trace_value(
     bits = _fp32_bits(node)
     if bits is not None:
         return struct.unpack("f", struct.pack("I", bits))[0]
+    literal = _float_literal(node)
+    if literal is not None:
+        return literal
     if isinstance(node, ast.Constant):
         value = node.value
         return (
@@ -3851,6 +3931,56 @@ def _fold_operand(node: ast.BinOp, kinds: _Kinds) -> tuple[ast.expr, bool] | Non
     return None
 
 
+def _identity_folds(node: ast.Call, path: str, kinds: _Kinds) -> list[ast.expr]:
+    """The operands LLVM may fold the two-operand extremum ``node`` (at
+    ``path``) to beside a trace-time constant: the other operand of one
+    that is the extremum's identity (``max(x, -inf)``, ``min(x, inf)``), a
+    NaN, or one whose value is not plain to see (``_trace_value``; an
+    operand that is not shown to be a device value may be such a constant,
+    ``_constants``)."""
+    left, right = node.args
+    identity = _EXTREMUM_IDENTITIES[path]
+    folds = []
+    for constant, operand in ((left, right), (right, left)):
+        if not _constants(constant, kinds):
+            # A device value on every path: nothing folds with it.
+            continue
+        value = _trace_value(constant, kinds)
+        if value is None or math.isnan(value) or _as_f32(value) == identity:
+            folds.append(operand)
+    return folds
+
+
+def _extremum_folds(
+    node: ast.Call, path: str, kinds: _Kinds, products: _Products
+) -> list[ast.expr]:
+    """The operands LLVM may fold the extremum ``node`` (at ``path``) to, so
+    that a product among them still reaches the sum that reads the
+    extremum.
+
+    - The other operand of a trace-time constant that is the extremum's
+      identity, a NaN, or of a value that is not plain to see
+      (``_identity_folds``).
+    - Both operands where each may be a product.  LLVM folds an extremum of
+      one value with itself (``max(x, x)``), however the kernel spells the
+      two operands: an alias, a cast that changes nothing, ``x * 1.0``,
+      ``-x`` beside ``x * -1.0``.  No spelling is matched here.  Two
+      operands that are one value are both products or neither, by the
+      analysis every pairing rests on (``_Products.may_be_product`` follows
+      those spellings), so two operands that may both be products may be
+      one, and an extremum with an operand that is no product does not fold
+      to the other.
+
+    An extremum that stays selects one of its operands behind a compare,
+    which no sum contracts across.  A call of another arity than two may be
+    any of its operands."""
+    if len(node.args) != 2 or all(map(products.may_be_product, node.args)):
+        # (whatever a constant reading of one operand found: ``x * float(1)``
+        # has no known type and is ``x``)
+        return [*node.args]
+    return _identity_folds(node, path, kinds)
+
+
 def _fma_folds(node: ast.Call, kinds: _Kinds) -> frozenset[str]:
     """What LLVM may fold the fma ``node`` into: ``"add"`` for a
     multiplicand of 1 or -1 (``fma(x, 1.0, z)`` is ``x + z``), ``"mul"``
@@ -3883,7 +4013,7 @@ class _Products:
         if not self.kinds.local:
             return self
         if self._kernel_wide is None:
-            self._kernel_wide = _Products(self.kinds.kernel_wide())
+            self._kernel_wide = self.kinds.kernel_wide().products()
         return self._kernel_wide
 
     def holds_product(self, container: str) -> bool:
@@ -3958,18 +4088,28 @@ class _Products:
                 # Computed at trace time.
                 return False
             if isinstance(node.op, ast.Div):
-                # LLVM turns a division by a power of two into the multiply
-                # by its exact reciprocal, which a following add then fuses:
-                # a quotient by what may be a trace-time constant may be a
+                # An fp32 ``/`` is ``div.full.f32`` (the launcher's
+                # ``-prec-div=0``), which ptxas ends in a product with the
+                # divisor's reciprocal and contracts into an add or a
+                # subtract that reads it (``x - s / 768`` is one FFMA): any
+                # such quotient may be a product.  Under
+                # ``Settings.cute_exact_division`` the ``/`` is the IEEE
+                # division, which rounds once, except that LLVM turns a
+                # division by a power of two into the multiply by its exact
+                # reciprocal, which a following add then fuses: there a
+                # quotient by what may be a trace-time constant may be a
                 # product, unless every value it may have shows that it is
                 # no power of two.  A value of unknown type counts as fp32.
-                return bool(
+                return not kinds.exact_division or bool(
                     _constants(node.right, kinds) & {_ONE, _POWER_OF_TWO, _UNKNOWN}
                 )
             return isinstance(node.op, ast.Mult)
         if isinstance(node, ast.IfExp):
             return self.may_be_product(node.body) or self.may_be_product(node.orelse)
         if isinstance(node, ast.Call):
+            if _float_literal(node) is not None:
+                # ``float('inf')``: a number.
+                return False
             path = call_path_str(node.func)
             if path in (_FP32_CTOR, _FP64_CTOR):
                 # Widening to fp64 is exact, and LLVM folds the round trip
@@ -3990,8 +4130,27 @@ class _Products:
             if _is_call(node, _FMA_CALL, 3) and "mul" in _fma_folds(node, kinds):
                 # Folded into the product of its multiplicands.
                 return True
+            if path in _EXTREMUM_IDENTITIES:
+                return self.extremum_may_be_product(node, path)
             return not _ends_without_product(node, path)
         return True
+
+    def extremum_may_be_product(self, node: ast.Call, path: str) -> bool:
+        """Whether the extremum ``node`` (at ``path``) may be a product:
+        folded to an operand, it is what that operand is
+        (``_extremum_folds``).  Each operand is asked once, so an
+        expression of nested extrema costs no more than its operands (asked
+        whether both may be products and again which the extremum may fold
+        to, the work would double with every level)."""
+        answers = [self.may_be_product(operand) for operand in node.args]
+        if len(node.args) != 2 or all(answers):
+            return any(answers)
+        folds = _identity_folds(node, path, self.kinds)
+        return any(
+            answer
+            for operand, answer in zip(node.args, answers, strict=True)
+            if any(operand is fold for fold in folds)
+        )
 
     def reduction_may_be_product(self, node: ast.Call, path: str) -> bool:
         """Whether the DSL's shuffle reduction ``node`` (at ``path``) may be
@@ -4041,9 +4200,14 @@ class _Products:
 def _ends_without_product(node: ast.Call, path: str | None) -> bool:
     """Whether the call ``node`` (at ``path``) is known to end in no product:
     a load, an allocation or a bitcast, a conversion to a type other than
-    fp32, a ``_NON_PRODUCT_CALLS`` call, or a grouped reduction by sum,
-    max, min or any."""
+    fp32, a ``_NON_PRODUCT_CALLS`` call, the round-to-nearest division
+    (``div.rn.f32``, the quotient of ``CuteHandlerOpOverrides.div_rn``: it
+    rounds once, where ptxas ends ``/``, ``div.full.f32``, in a product;
+    ``is_rounded_division`` says which calls are not that division), or a
+    grouped reduction by sum, max, min or any."""
     if isinstance(node.func, ast.Attribute) and node.func.attr == "bitcast":
+        return True
+    if is_rounded_division(node):
         return True
     if _scalar_load_tensor(node) is not None or _fills_container(node):
         return True
@@ -4194,6 +4358,13 @@ def _use_feeds_a_sum(
         if _is_call(parent, _FMA_CALL, 3) and "add" in _fma_folds(parent, kinds):
             # Folded into the sum of its other operands.
             return True
+        if path in _EXTREMUM_IDENTITIES and any(
+            operand is node
+            for operand in _extremum_folds(parent, path, kinds, kinds.products())
+        ):
+            # LLVM may fold the extremum to this operand (``fmax(t, t)``,
+            # ``fmax(t, -inf)``): what reads the extremum then reads ``t``.
+            return _use_feeds_a_sum(parent, statements, parents, kinds, carried, seen)
         # Any other call may add it, a container it is appended to included
         # (a later loop may read the element into a sum).
         return path not in _NON_CONTRACTING_CONSUMERS
@@ -4226,8 +4397,10 @@ def _arithmetic_pairs(
         definitions.accounted,
         definitions.unpacked,
         definitions.summaries,
+        definitions.typed_extrema,
+        definitions.exact_division,
     )
-    products = _Products(kinds)
+    products = kinds.products()
     parents = _parents(body)
     result: dict[int, str] = {}
     for index, statement in enumerate(body):

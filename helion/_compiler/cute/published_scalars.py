@@ -12,6 +12,7 @@ from typing import cast
 import torch
 
 from ..ast_extension import ExtendedAST
+from ._ast_pass_utils import is_rounded_division
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -280,10 +281,14 @@ def _recipe(
         # Admit only the emitter's two-operand div ABI. Its semantic flags must
         # be literal booleans: never replay mutable settings or host IR state.
         # Keep the exact flags (including their absence) in the recipe/cache key.
+        # The other spelling is the round-to-nearest division of a statistic's
+        # count: its one keyword names a member of an enum.
+        rounded = is_rounded_division(node)
         if func == "cute.math.div" and (
             len(node.args) != 2
             or len({kw.arg for kw in node.keywords}) != len(node.keywords)
-            or any(
+            or not rounded
+            and any(
                 kw.arg not in {"approx", "ftz"}
                 or not isinstance(kw.value, ast.Constant)
                 or type(kw.value.value) is not bool
@@ -313,6 +318,11 @@ def _recipe(
             slots.update(item.slots)
         keywords = []
         for keyword in node.keywords:
+            if rounded:
+                keywords.append(
+                    ast.keyword(arg=keyword.arg, value=_clone(keyword.value))
+                )
+                continue
             item = _recipe(keyword.value, values, published)
             if keyword.arg is None or item is None:
                 return None

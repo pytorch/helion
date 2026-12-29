@@ -12,6 +12,7 @@ import torch
 from ..compile_environment import CompileEnvironment
 from ..device_function import TensorArg
 from ._ast_pass_utils import assigned_name
+from ._ast_pass_utils import rounded_division
 from ._ast_pass_utils import same_expr
 from .warp_row_partition import sweep_tensor_base
 
@@ -145,17 +146,24 @@ def paired_sweeps(
         and isinstance(total := calc.args[0], ast.BinOp)
         and isinstance(total.op, ast.Add)
         and isinstance(total.right, (ast.Name, ast.Constant))
-        and (
-            _matches(
+    ):
+        return None
+    # The mean's round-to-nearest division by its count.
+    mean = rounded_division(
+        f"cutlass.Float32({stat})", f"cutlass.Float32(cutlass.Float32({n}))"
+    )
+    rounded = _matches(calc, f"cute.math.rsqrt({mean} + {ast.unparse(total.right)})")
+    if not (
+        rounded
+        or _matches(
+            calc,
+            f"cute.math.rsqrt({stat} / cutlass.Float32({n}) + {ast.unparse(total.right)})",
+        )
+        or (
+            env.settings.fast_math
+            and _matches(
                 calc,
-                f"cute.math.rsqrt({stat} / cutlass.Float32({n}) + {ast.unparse(total.right)})",
-            )
-            or (
-                env.settings.fast_math
-                and _matches(
-                    calc,
-                    f"cute.math.rsqrt(cute.math.div(cutlass.Float32({stat}), cutlass.Float32(cutlass.Float32({n})), approx=True, ftz=True) + {ast.unparse(total.right)}, fastmath=True)",
-                )
+                f"cute.math.rsqrt(cute.math.div(cutlass.Float32({stat}), cutlass.Float32(cutlass.Float32({n})), approx=True, ftz=True) + {ast.unparse(total.right)}, fastmath=True)",
             )
         )
     ):
@@ -194,6 +202,7 @@ def paired_sweeps(
                 inverse,
                 tid,
                 approximate=bool(calc.keywords),
+                rounded=rounded,
             )
     names = {
         key: fn.new_var(f"publication_{key}", dce=False)

@@ -361,10 +361,12 @@ class ResidentReductionOptions:
     so is ``static_memory_limit``, the part of it that a target below sm_90
     compiles as static memory, which the stage is and the scratch of the sums is
     not.  So is ``reload_blocks``: the reduction blocks whose
-    ``cute_reduction_reloads`` entry is ``"gmem"``, a per-block knob that the
-    config spec resolves. ``stage_once_blocks`` are those whose entry is
-    ``"gmem"`` or ``"auto"``: a pipelined schedule keeps the features that
-    every row reads (LayerNorm's weight) in its stage, not in registers.
+    ``cute_reduction_reloads`` entry is ``"gmem"`` or a staged mode, which
+    these schedules run as ``"gmem"`` (``passes.pipeline._reload_modes``), a
+    per-block knob that the config spec resolves. ``stage_once_blocks`` are
+    those whose entry is ``"gmem"`` (a staged mode among them) or ``"auto"``:
+    a pipelined schedule keeps the features that every row reads (LayerNorm's
+    weight) in its stage, not in registers.
     """
 
     group_rows: int = 1

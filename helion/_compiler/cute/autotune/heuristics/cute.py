@@ -78,6 +78,7 @@ from ... import target_facts
 from ...affine_vector_io import PACKET_DTYPES
 from ...analysis.elementwise_kernel import computes_each_element
 from ...analysis.match_common import node_tensor
+from ...compile_options import CUTE_COMPILER_PIPELINE_KEY
 from ...cutedsl_compat import cp_async_supported
 from ...cutedsl_compat import tcgen05_runtime_n_ptx_compatible
 from ...cutedsl_compat import warn_tcgen05_runtime_n_ptx_fallback
@@ -4780,10 +4781,15 @@ def _cute_streaming_input_cache_policies(
     stride-1 dim another axis indexes gets no policy: its CTA reads one
     element per line, or the whole reduced extent, which the seed does not
     size.)  The slots are numbered as the code for ``config`` lowers the
-    loads (``DeviceIR.config_memory_op_facts``): a reduction rolled in
-    several passes loads its input again in each, and
+    loads (``cute_row_stream_retention._code_load_facts``): a reduction
+    rolled in several passes loads its input again in each,
     rolling lowers a per-channel weight, which every CTA of a channel tile
-    shares, ahead of the loop.  Two views keep the policy where neighbors
+    shares, ahead of the loop, and of an ``if`` that the config's block
+    sizes decide only the branch taken is lowered, so the loads behind it
+    take the slots that follow that branch's (the facts that count both
+    branches, ``DeviceIR.config_memory_op_facts``, would put the policy on
+    another load); a config whose code does not compile gets no policy.
+    Two views keep the policy where neighbors
     read lines marked evict-first again from DRAM: one whose CTAs read the
     same elements (an ``as_strided`` batch stride below the rows inside it;
     the strides are not checked for overlap), and one whose storage offset
@@ -4797,12 +4803,19 @@ def _cute_streaming_input_cache_policies(
     inside the kernel: 27.7 against 24.0 us for a channels-last spatial mean
     over 127 MB of bf16 on B200, where the evict-first stream writes back
     4-9 MB instead of 45-49 MB (ncu)."""
+    # (that module imports this one)
+    from .cute_row_stream_retention import _code_load_facts
+
     grid_block_ids = {item.block_id for item in spec.block_sizes}
-    facts = device_ir.config_memory_op_facts(spec.normalized_config(config))
+    policies = [""] * spec.load_eviction_policies.length
+    facts = _code_load_facts(
+        CompileEnvironment.current(), device_ir, spec.normalized_config(config)
+    )
+    if facts is None:
+        return policies
     loads = collections.Counter(
         fact.tensor_name for fact in facts if fact.kind == "load"
     )
-    policies = [""] * spec.load_eviction_policies.length
     for fact in facts:
         if (
             fact.eviction_index is not None
@@ -10543,6 +10556,24 @@ class CuteMaskedRolledClusterHeuristic(AutotunerHeuristic):
     and eight blocks per SM (+21%), with 8-element vectors (+4%) or with
     three blocks per SM (+7%); its 128 elements per thread spill under
     register reloads (+190%).
+
+    A kernel whose later sweep reads the row again is also seeded with the
+    CTA's slice staged in shared memory (``smem_prefetch``,
+    ``stage_sweep_packets``): the slice is read from global memory once, by
+    ``cp.async`` copies that are all in flight before the first use, and the
+    later sweep's other packets (a normalization's weight) are loaded into
+    registers meanwhile.  Those seeds give each thread at most
+    ``STAGED_ELEMENTS`` elements in 16-byte packets (fewer where the row is
+    short of that in a cluster of one: 64 on 256 threads at 16384 columns),
+    the most whose side packets the pass keeps
+    in registers, on 128 and on 256 threads (a cluster half the size), with
+    one chunk per slice and no block count for ptxas to meet, where the row
+    is whole slices.  Measured on GB300 (sm_103, 1200 W), RMSNorm bf16
+    ``[16384, 131072]``, interleaved with the handwritten Quack kernel at
+    its best config (1.197 ms): the gmem seed's tuned config 1.252 ms; 128
+    threads in a cluster of 8 staged 1.200 ms, and the same without the side
+    packets in registers (``smem``) 1.307, with one or two blocks per SM
+    asked for 1.335, with 16-element vectors 1.236.
     """
 
     # A register seed's elements of the row per thread: what its cluster is
@@ -10554,6 +10585,10 @@ class CuteMaskedRolledClusterHeuristic(AutotunerHeuristic):
     GMEM_ELEMENTS = 128
     GMEM_PACKETS_PER_CHUNK = 2
     GMEM_THREADS_PER_SM = 1024
+    # A staged seed's elements of the row per thread, at the most: what the
+    # staging pass keeps of a later sweep's side packets in registers
+    # (``stage_sweep_packets._PREFETCH_SLOTS``).
+    STAGED_ELEMENTS = 128
 
     name = "cute_masked_rolled_cluster"
     backend = "cute"
@@ -10686,7 +10721,32 @@ class CuteMaskedRolledClusterHeuristic(AutotunerHeuristic):
                         max(1, cls.GMEM_THREADS_PER_SM // threads),
                     )
                 )
-        seeds = [*register_seeds, *gmem_seeds]
+        # At 131072 bf16 columns: 128 threads in a cluster of 8 and 256 in a
+        # cluster of 4, one 16384- or 32768-element chunk each.
+        staged_seeds: list[Config] = []
+        if len(sweeps) >= 2 and not scalar_row:
+            for threads in (128, 256):
+                cluster = min(
+                    16, next_power_of_2(-(-extent // (threads * cls.STAGED_ELEMENTS)))
+                )
+                chunk = extent // cluster
+                # Rows that whole packets tile only: the seed's geometry
+                # was measured on those.  (The pass stages a padded slice
+                # too where a search names the mode: its packets past the
+                # row copy the anchor packet the sweeps load.)
+                if (
+                    extent % (cluster * threads * vec)
+                    or chunk // threads > cls.STAGED_ELEMENTS
+                    or (
+                        spec.max_reduction_loop is not None
+                        and chunk > spec.max_reduction_loop
+                    )
+                ):
+                    continue
+                staged_seeds.append(
+                    make_seed(threads, chunk, cluster, vec, "smem_prefetch", 0)
+                )
+        seeds = [*register_seeds, *gmem_seeds, *staged_seeds]
         independent = [
             Config.from_dict(
                 deepcopy(seed.config) | {"cute_independent_reduction": True}
@@ -18718,7 +18778,73 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
             # identity order puts the rows on thread x: a warp then reads 64
             # bytes of each of 8 rows), as the packet tiles above do.
             values["loop_orders"] = orders
-        return [Config(**values)]
+        seeds = [Config(**values)]
+        shared = cls._row_tile_shared_axis(spec, candidates, vec_block, outer, rows)
+        if (
+            # (the tile of a flattened primary, which the second seed was
+            # timed on: a primary that keeps its tile axes has the one seed)
+            flattened
+            and shared is not None
+            and fragments[shared].high >= cls.ROW_TILE_SHARED_ROWS
+            and spec.supports_config_key(CUTE_COMPILER_PIPELINE_KEY)
+        ):
+            # Each thread walks ``ROW_TILE_SHARED_ROWS`` rows of an axis that
+            # a packet operand does not index, at its packet position: that
+            # operand's packets come from L1 after the first row and a CTA
+            # launch covers the rows.  Under the default pipeline the load of
+            # an operand indexed by the rows is issued where its value is
+            # first used, a row's divisor in the middle of the lanes, and
+            # every row of the thread waits for it there; opt2 keeps the
+            # loads ahead of the arithmetic.  The gain needs both, and either
+            # alone reads level with the seed above, so a search that starts
+            # there finds the pair only by chance: of three cold searches of
+            # gpt-oss's sink-softmax normalize one left for tiles of 16 rows
+            # of the other outer axis (better-benchmark's
+            # max_amax_sum_bbcd2529e855, ``[64, 1000, 1000]`` bf16, in its
+            # port on a GB300: 50.0 us at the seed above, 49.3 with four
+            # shared rows, 50.0 with opt2, 44.3 with both; 46.3 at 16 rows of
+            # the other axis).
+            shared_values = deepcopy(values)
+            shared_values["block_sizes"] = _seq_config_list(
+                spec.block_sizes,
+                {
+                    **tiles,
+                    outer: rows,
+                    shared: cls.ROW_TILE_SHARED_ROWS,
+                    vec_block: row_tile,
+                },
+            )
+            shared_values[CUTE_COMPILER_PIPELINE_KEY] = "opt2"
+            seeds.append(Config(**shared_values))
+        return seeds
+
+    # Rows of the shared axis a thread walks in the second row-tile seed.
+    ROW_TILE_SHARED_ROWS = 4
+
+    @staticmethod
+    def _row_tile_shared_axis(
+        spec: ConfigSpec, candidates: list[int], vec_block: int, outer: int, rows: int
+    ) -> int | None:
+        """The outer axis of a row tile whose rows share a packet operand: one
+        that a load along the vector axis does not index (and that gathers
+        nothing), the axis the fewest loads index first, the outermost on a
+        tie.  None when there is no such axis, or it is the axis that already
+        holds the CTA's rows."""
+        loads = [
+            set(op.subscript_block_ids)
+            for op in spec.memory_op_facts
+            if op.kind == "load"
+        ]
+        axes = candidates[:-1]
+        for axis in sorted(
+            axes, key=lambda bid: (sum(bid in ids for ids in loads), axes.index(bid))
+        ):
+            if any(
+                vec_block in ids and axis not in ids and None not in ids
+                for ids in loads
+            ):
+                return None if axis == outer and rows > 1 else axis
+        return None
 
     # Wide row packets: bytes per lane load, lanes across the contiguous axis,
     # packet loads hoisted per thread, and the CTA's thread budget.

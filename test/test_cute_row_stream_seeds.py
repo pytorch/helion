@@ -14,6 +14,7 @@ The GPU numerics of the warp rows are at the end of the module.
 
 from __future__ import annotations
 
+from collections import Counter
 from typing import TYPE_CHECKING
 from typing import Any
 from unittest.mock import patch
@@ -23,6 +24,7 @@ import torch
 
 import helion
 from helion._compiler.cute.autotune.heuristics import cute_row_stream_retention
+from helion._compiler.cute.autotune.heuristics.cute import CuteReductionTileHeuristic
 from helion._compiler.cute.autotune.heuristics.cute_lane_unrolled_warp_rows import (
     CuteLaneUnrolledWarpRowsHeuristic,
 )
@@ -31,6 +33,9 @@ from helion._compiler.cute.autotune.heuristics.cute_lane_unrolled_warp_rows impo
 )
 from helion._compiler.cute.autotune.heuristics.cute_row_stream_retention import (
     CuteRowStreamRetentionHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute_row_stream_retention import (
+    _code_load_facts,
 )
 from helion._compiler.cute.autotune.heuristics.cute_row_stream_retention import (
     row_stream_retention_seed_configs,
@@ -132,6 +137,193 @@ def _printed_norm(
         y = (summed - mean) * weight[None, :].to(torch.float32)
         out[tile, :] = y.to(out.dtype)
     return out
+
+
+def _branch_load_norm(
+    residual: torch.Tensor, x: torch.Tensor, extra: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor:
+    # ``_two_stream_norm`` with a third per-row operand loaded in a branch
+    # that the row tile's block size decides, ahead of the two streams.
+    rows, hidden = x.shape
+    out = torch.empty([rows, hidden], dtype=x.dtype, device=x.device)
+    block_size = hl.register_block_size(rows)
+    for tile in hl.tile(rows, block_size=block_size):
+        if block_size >= 16:
+            shift = extra[tile, :].to(torch.float32)
+        else:
+            shift = extra[tile, :].to(torch.float32) * 2.0
+        summed = residual[tile, :].to(torch.float32) + x[tile, :].to(torch.float32)
+        summed = summed + shift
+        mean = torch.mean(summed, dim=-1, keepdim=True)
+        centered = summed - mean
+        var = torch.mean(centered * centered, dim=-1, keepdim=True)
+        y = centered * torch.rsqrt(var + 1e-5) * weight[None, :].to(torch.float32)
+        out[tile, :] = y.to(out.dtype)
+    return out
+
+
+def _runtime_branch_load_norm(
+    residual: torch.Tensor, x: torch.Tensor, extra: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor:
+    # ``_branch_load_norm`` with a branch decided when the kernel runs.
+    rows, hidden = x.shape
+    out = torch.empty([rows, hidden], dtype=x.dtype, device=x.device)
+    for tile in hl.tile(rows):
+        if tile.id > 0:
+            shift = extra[tile, :].to(torch.float32)
+        else:
+            shift = extra[tile, :].to(torch.float32) * 2.0
+        summed = residual[tile, :].to(torch.float32) + x[tile, :].to(torch.float32)
+        summed = summed + shift
+        mean = torch.mean(summed, dim=-1, keepdim=True)
+        centered = summed - mean
+        var = torch.mean(centered * centered, dim=-1, keepdim=True)
+        y = centered * torch.rsqrt(var + 1e-5) * weight[None, :].to(torch.float32)
+        out[tile, :] = y.to(out.dtype)
+    return out
+
+
+def _hinted_branch_load_norm(
+    residual: torch.Tensor, x: torch.Tensor, extra: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor:
+    # ``_branch_load_norm`` whose loads in the branch name a policy of
+    # their own, so they take no ``load_eviction_policies`` slot.
+    rows, hidden = x.shape
+    out = torch.empty([rows, hidden], dtype=x.dtype, device=x.device)
+    block_size = hl.register_block_size(rows)
+    for tile in hl.tile(rows, block_size=block_size):
+        if block_size >= 16:
+            shift = hl.load(
+                extra, [tile, slice(None)], eviction_policy="evict_first"
+            ).to(torch.float32)
+        else:
+            shift = (
+                hl.load(extra, [tile, slice(None)], eviction_policy="evict_first").to(
+                    torch.float32
+                )
+                * 2.0
+            )
+        summed = residual[tile, :].to(torch.float32) + x[tile, :].to(torch.float32)
+        summed = summed + shift
+        mean = torch.mean(summed, dim=-1, keepdim=True)
+        centered = summed - mean
+        var = torch.mean(centered * centered, dim=-1, keepdim=True)
+        y = centered * torch.rsqrt(var + 1e-5) * weight[None, :].to(torch.float32)
+        out[tile, :] = y.to(out.dtype)
+    return out
+
+
+def _live_branch_load_norm(
+    residual: torch.Tensor, x: torch.Tensor, extra: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor:
+    # ``_branch_load_norm`` whose load takes a slot only in the branch that
+    # block sizes below 16 take.
+    rows, hidden = x.shape
+    out = torch.empty([rows, hidden], dtype=x.dtype, device=x.device)
+    block_size = hl.register_block_size(rows)
+    for tile in hl.tile(rows, block_size=block_size):
+        if block_size >= 16:
+            shift = hl.load(
+                extra, [tile, slice(None)], eviction_policy="evict_first"
+            ).to(torch.float32)
+        else:
+            shift = extra[tile, :].to(torch.float32) * 2.0
+        summed = residual[tile, :].to(torch.float32) + x[tile, :].to(torch.float32)
+        summed = summed + shift
+        mean = torch.mean(summed, dim=-1, keepdim=True)
+        centered = summed - mean
+        var = torch.mean(centered * centered, dim=-1, keepdim=True)
+        y = centered * torch.rsqrt(var + 1e-5) * weight[None, :].to(torch.float32)
+        out[tile, :] = y.to(out.dtype)
+    return out
+
+
+def _zero_divisor_branch_norm(
+    residual: torch.Tensor, x: torch.Tensor, extra: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor:
+    # ``_branch_load_norm`` with a test that divides by zero at eight rows.
+    rows, hidden = x.shape
+    out = torch.empty([rows, hidden], dtype=x.dtype, device=x.device)
+    block_size = hl.register_block_size(rows)
+    for tile in hl.tile(rows, block_size=block_size):
+        if 37 % (block_size - 8) == 5:
+            shift = extra[tile, :].to(torch.float32)
+        else:
+            shift = extra[tile, :].to(torch.float32) * 2.0
+        summed = residual[tile, :].to(torch.float32) + x[tile, :].to(torch.float32)
+        summed = summed + shift
+        mean = torch.mean(summed, dim=-1, keepdim=True)
+        centered = summed - mean
+        var = torch.mean(centered * centered, dim=-1, keepdim=True)
+        y = centered * torch.rsqrt(var + 1e-5) * weight[None, :].to(torch.float32)
+        out[tile, :] = y.to(out.dtype)
+    return out
+
+
+def _negative_shift_branch_norm(
+    residual: torch.Tensor, x: torch.Tensor, extra: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor:
+    # ``_branch_load_norm`` with a test that shifts by -1 at eight rows.
+    rows, hidden = x.shape
+    out = torch.empty([rows, hidden], dtype=x.dtype, device=x.device)
+    block_size = hl.register_block_size(rows)
+    for tile in hl.tile(rows, block_size=block_size):
+        if (1 << (block_size - 9)) == 128:
+            shift = extra[tile, :].to(torch.float32)
+        else:
+            shift = extra[tile, :].to(torch.float32) * 2.0
+        summed = residual[tile, :].to(torch.float32) + x[tile, :].to(torch.float32)
+        summed = summed + shift
+        mean = torch.mean(summed, dim=-1, keepdim=True)
+        centered = summed - mean
+        var = torch.mean(centered * centered, dim=-1, keepdim=True)
+        y = centered * torch.rsqrt(var + 1e-5) * weight[None, :].to(torch.float32)
+        out[tile, :] = y.to(out.dtype)
+    return out
+
+
+def _nested_zero_divisor_branch_norm(
+    residual: torch.Tensor, x: torch.Tensor, extra: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor:
+    # The same test inside a branch that eight rows do not take.
+    rows, hidden = x.shape
+    out = torch.empty([rows, hidden], dtype=x.dtype, device=x.device)
+    block_size = hl.register_block_size(rows)
+    for tile in hl.tile(rows, block_size=block_size):
+        if block_size > 8:
+            if 37 % (block_size - 8) == 5:
+                shift = extra[tile, :].to(torch.float32)
+            else:
+                shift = extra[tile, :].to(torch.float32) * 2.0
+        else:
+            shift = extra[tile, :].to(torch.float32) * 3.0
+        summed = residual[tile, :].to(torch.float32) + x[tile, :].to(torch.float32)
+        summed = summed + shift
+        mean = torch.mean(summed, dim=-1, keepdim=True)
+        centered = summed - mean
+        var = torch.mean(centered * centered, dim=-1, keepdim=True)
+        y = centered * torch.rsqrt(var + 1e-5) * weight[None, :].to(torch.float32)
+        out[tile, :] = y.to(out.dtype)
+    return out
+
+
+def _stream_hints(bound: Any, twin: helion.Config) -> Counter[tuple[str, str]]:
+    """The hinted packet loads in the code of ``twin``, counted as
+    ``(tensor, policy)`` pairs: ``retained`` for the ``l1_l2_last`` helper,
+    ``streamed`` for the read-only evict-first one, any other helper under
+    its own name."""
+    body = bound.to_code(bound.config_spec.normalized_config(twin))
+    body = body.split("def _helion_")[1].split("\ndef ")[0]
+    policies = {"l1_l2_evict_last": "retained", "nc_l2_evict_first": "streamed"}
+    hints: Counter[tuple[str, str]] = Counter()
+    for line in body.splitlines():
+        if "= _cute_load_" not in line:
+            continue
+        helper = line.split("=")[1].split("(")[0].strip()
+        tensor = line.split("(")[1].split(".iterator")[0]
+        policy = next((v for k, v in policies.items() if k in helper), helper)
+        hints[(tensor, policy)] += 1
+    return hints
 
 
 def _kernel(fn: Any) -> helion.Kernel:
@@ -424,6 +616,180 @@ def test_streams_are_the_per_row_reduction_inputs() -> None:
     # Rows as long as the tile axis: the lane is told by its subscript, not
     # by its extent.
     assert list(row_streams(square.config_spec, facts)) == ["residual", "x"]
+
+
+def test_rows_above_one_per_cta_get_the_twins_of_their_row_packet_seeds() -> None:
+    # DeiT's residual LayerNorm: 25216 rows of 192 bf16 elements, two streams
+    # of 9 MiB.  The grid's occupancy floor starts the row axis above one row
+    # per CTA, so the reduction-tile heuristic declines the kernel and its
+    # row seeds are the subwarp rows of the row plan.
+    bound = _bind(
+        _two_stream_norm, (25216, 192), (25216, 192), (192,), dtype=torch.bfloat16
+    )
+    spec = bound.config_spec
+    with bound.env:
+        assert not CuteReductionTileHeuristic.is_eligible(
+            bound.env, bound.host_function.device_ir
+        )
+    twins = _retention_seeds(bound)
+    assert CuteRowStreamRetentionHeuristic.name in spec.autotuner_heuristics
+    # Two carriers, a twin per stream.  The rolled row loads each stream in
+    # each of its three sweeps (slots 0 to 5, the streams in turn), and all
+    # of a stream's slots take its policy; the broadcast weight's has none.
+    unhinted = [""] * (spec.load_eviction_policies.length - 6)
+    assert [twin.config["load_eviction_policies"] for twin in twins] == [
+        ["l1_l2_last", "nc_l2_first"] * 3 + unhinted,
+        ["nc_l2_first", "l1_l2_last"] * 3 + unhinted,
+    ] * 2
+    carriers = [
+        {
+            key: value
+            for key, value in twin.config.items()
+            if key not in ("load_eviction_policies", "cute_wide_packet_hints")
+        }
+        for twin in twins
+    ]
+    assert carriers[0] == carriers[1] != carriers[2] == carriers[3]
+    # The carriers are the subwarp rows: several rows per CTA, the row one
+    # rolled trip of packets.
+    seeds = [dict(seed.config) for seed in spec.compiler_seed_configs]
+    for carrier in (carriers[0], carriers[2]):
+        assert carrier in seeds
+        assert carrier["block_sizes"][0] > 1
+        assert carrier["reduction_loops"] == [192]
+    code = bound.to_code(spec.normalized_config(twins[-1]))
+    assert "_cute_load_l1_l2_evict_last" in code
+    assert "_cute_load_nc_l2_evict_first" in code
+    # Without a branch the policy slots of a config's code are those of its
+    # facts.
+    with bound.env:
+        device_ir = bound.host_function.device_ir
+        for carrier in (carriers[0], carriers[2]):
+            config = spec.normalized_config(helion.Config.from_dict(carrier))
+            assert [
+                (fact.kind, fact.tensor_name, fact.eviction_index)
+                for fact in _code_load_facts(bound.env, device_ir, config) or ()
+            ] == [
+                (fact.kind, fact.tensor_name, fact.eviction_index)
+                for fact in device_ir.config_memory_op_facts(config)
+            ]
+
+
+def test_twins_take_the_slots_of_the_branch_their_block_sizes_take() -> None:
+    # A third per-row operand is loaded in both branches of an ``if`` on the
+    # block size, ahead of the two streams.  The lowering emits only the
+    # branch the eight rows of a carrier take, so the streams' slots in its
+    # code are one below those of the facts that count both branches.
+    bound = _bind(
+        _branch_load_norm,
+        (25216, 192),
+        (25216, 192),
+        (25216, 192),
+        (192,),
+        dtype=torch.bfloat16,
+    )
+    spec = bound.config_spec
+    device_ir = bound.host_function.device_ir
+    twins = _retention_seeds(bound)
+    assert len(twins) == 4
+    assert all(twin.config["block_sizes"] == [8] for twin in twins)
+    assert [_stream_hints(bound, twin) for twin in twins[:2]] == [
+        Counter({("residual", "retained"): 1, ("x", "streamed"): 1}),
+        Counter({("residual", "streamed"): 1, ("x", "retained"): 1}),
+    ]
+    # With the slots of both branches the same seeds' twins hint the second
+    # stream and the broadcast weight.
+    seeds = [seed for seed in spec.compiler_seed_configs if seed not in twins]
+    with (
+        bound.env,
+        patch.object(
+            cute_row_stream_retention,
+            "_code_load_facts",
+            lambda env, device_ir, config: device_ir.config_memory_op_facts(config),
+        ),
+    ):
+        shifted = row_stream_retention_seed_configs(
+            bound.env, device_ir, seeds, row_plan=True
+        )
+    assert len(shifted) == 4
+    assert _stream_hints(bound, shifted[0]) == Counter(
+        {("x", "retained"): 1, ("weight", "streamed"): 1}
+    )
+
+
+def test_the_code_s_load_facts_follow_the_branch_a_config_takes() -> None:
+    def slots(bound: Any, rows: int) -> list[tuple[str, int]] | None:
+        spec = bound.config_spec
+        carrier = next(
+            seed
+            for seed in spec.compiler_seed_configs
+            if cute_row_stream_retention._is_carrier(seed)
+        )
+        config = spec.normalized_config(
+            helion.Config.from_dict(
+                carrier.config | {"block_sizes": [rows], "num_threads": [0, 8]}
+            )
+        )
+        facts = _code_load_facts(bound.env, bound.host_function.device_ir, config)
+        return (
+            None
+            if facts is None
+            else [
+                (fact.tensor_name, fact.eviction_index)
+                for fact in facts
+                if fact.kind == "load"
+            ][:3]
+        )
+
+    shapes = ((25216, 192), (25216, 192), (25216, 192), (192,))
+    # A test on the config's path that is undefined at eight rows (37 % 0,
+    # 1 << -1): no facts, as the lowering makes no code, and the bind's
+    # seeds are made without the twins of the eight-row carriers.
+    for fn in (_zero_divisor_branch_norm, _negative_shift_branch_norm):
+        top = _bind(fn, *shapes, dtype=torch.bfloat16)
+        assert not _retention_seeds(top)
+        with top.env:
+            assert slots(top, 8) is None
+            assert slots(top, 16) == [("extra", 0), ("residual", 1), ("x", 2)]
+    # The same test in a branch the config does not take is never
+    # evaluated.
+    nested = _bind(_nested_zero_divisor_branch_norm, *shapes, dtype=torch.bfloat16)
+    with nested.env:
+        assert slots(nested, 8) == [("extra", 0), ("residual", 1), ("x", 2)]
+        assert slots(nested, 16) == [("extra", 0), ("residual", 1), ("x", 2)]
+
+
+@pytest.mark.parametrize(
+    "fn,reason",
+    [
+        # Both branches are emitted, the ``if`` side first, as the facts
+        # count them.
+        (_runtime_branch_load_norm, "a branch decided at run time"),
+        # The branch's loads take no slot, so none moves when the lowering
+        # drops a branch.
+        (_hinted_branch_load_norm, "loads with a policy of their own"),
+        # The eight rows of the carriers take the branch whose load has a
+        # slot; the branch they leave out has none.
+        (_live_branch_load_norm, "a branch not taken without a slot"),
+    ],
+)
+def test_a_branch_that_moves_no_slot_keeps_its_twins(fn: Any, reason: str) -> None:
+    bound = _bind(
+        fn, (25216, 192), (25216, 192), (25216, 192), (192,), dtype=torch.bfloat16
+    )
+    twins = _retention_seeds(bound)
+    assert len(twins) == 4, reason
+    assert (
+        CuteRowStreamRetentionHeuristic.name in bound.config_spec.autotuner_heuristics
+    )
+    assert all(twin.config["block_sizes"] == [8] for twin in twins)
+    # The streams behind the branch take the slots the twins set: the hints
+    # of the first carrier's twins are on their two streams and nowhere
+    # else (the row is one trip held in registers: one load of each).
+    assert [_stream_hints(bound, twin) for twin in twins[:2]] == [
+        Counter({("residual", "retained"): 1, ("x", "streamed"): 1}),
+        Counter({("residual", "streamed"): 1, ("x", "retained"): 1}),
+    ], reason
 
 
 def test_seeds_set_only_existing_fields_at_every_shape() -> None:

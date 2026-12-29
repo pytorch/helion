@@ -1967,6 +1967,57 @@ class TestCandidateTimer(TestCase):
             self.assertFalse(search.traces_candidates)
 
     @pytest.mark.cpu_only
+    def test_a_long_kernel_search_says_that_its_events_resolve_it(self) -> None:
+        """A search keeps the event timer for many reasons; only a best
+        reading at or above the backend's bound, in the default regime of
+        eager per-call flushed calls, says that an event step is small
+        against its kernel (``events_resolve_candidates``, by which the
+        final selection ranks per call instead of from the trace)."""
+
+        def settled(
+            best_ms: float,
+            prepare: Callable[[PopulationBasedSearch], None] | None = None,
+            **env: str,
+        ) -> PopulationBasedSearch:
+            search = self._search()
+            if prepare is not None:
+                prepare(search)
+            with patch.dict(os.environ, env, clear=False):
+                if "HELION_AUTOTUNE_L2_FLUSH" not in env:
+                    os.environ.pop("HELION_AUTOTUNE_L2_FLUSH", None)
+                search._settle_candidate_timer(self._measured(search, best_ms))
+            return search
+
+        def prelude(search: PopulationBasedSearch) -> None:
+            search._benchmark_prelude = BenchmarkPrelude((PreludeStep(len, ((),)),), ())
+
+        def cannot_trace(search: PopulationBasedSearch) -> None:
+            search._kernel_timer_usable = Mock(return_value=False)
+            search.benchmark_provider.restart_profiled_benchmark_worker = Mock()
+
+        self.assertFalse(self._search().events_resolve_candidates)
+        for best_ms in (0.064, 0.3):
+            search = settled(best_ms)
+            self.assertTrue(search.events_resolve_candidates)
+            self.assertFalse(search.traces_candidates)
+        # a short kernel, whether or not the worker can trace it
+        self.assertFalse(settled(0.0164).events_resolve_candidates)
+        search = settled(0.0164, cannot_trace)
+        self.assertFalse(search.traces_candidates)
+        self.assertFalse(search.events_resolve_candidates)
+        with patch.object(
+            PopulationBasedSearch, "performance_unit", new_callable=lambda: "ratio"
+        ):
+            self.assertFalse(settled(0.3).events_resolve_candidates)
+        self.assertFalse(settled(0.3, prelude).events_resolve_candidates)
+        self.assertFalse(
+            settled(0.3, HELION_AUTOTUNE_L2_FLUSH="0").events_resolve_candidates
+        )
+        self.assertFalse(
+            settled(0.3, HELION_BENCHMARK_CUDAGRAPH="1").events_resolve_candidates
+        )
+
+    @pytest.mark.cpu_only
     def test_a_search_without_a_bound_reads_no_search_state(self) -> None:
         """A search of a backend that names no bound returns before it reads
         anything else, so a stand-in search that tests build without
@@ -2219,6 +2270,34 @@ class TestCandidateTimer(TestCase):
                     )
                 else:
                     self.assertEqual(population[0].perfs, [best_ms])
+
+    @pytest.mark.cpu_only
+    def test_in_process_events_resolve_a_kernel_from_a_replay_batch_on(self) -> None:
+        """The final selection ranks by CUDA events where they resolved the
+        search's candidates (``events_resolve_candidates``). In a search
+        that times in this process an event sample holds the launch's time
+        on the host, which a kernel under a replay batch of kernel time does
+        not hide: its events resolve its configs from that bound on, not
+        from the backend's, whether it moved to the replays below the bound
+        or (on a device without CUDA graphs) kept the events there."""
+        batch_ms = SEARCH_REPLAY_BATCH_US / 1000.0
+        for best_ms, graphs, resolves, replays in (
+            (0.090, True, False, True),
+            (0.090, False, False, False),
+            (batch_ms - 0.001, False, False, False),
+            (batch_ms, True, True, False),
+            (1.5, False, True, False),
+        ):
+            with self.subTest(best_ms=best_ms, graphs=graphs), patch.dict(os.environ):
+                os.environ.pop("HELION_AUTOTUNE_L2_FLUSH", None)
+                search = self._search()
+                self._in_process(search)
+                population = self._measured(search, best_ms)
+                with self._graphs(available=graphs):
+                    search._settle_candidate_timer(population)
+                self.assertEqual(search.events_resolve_candidates, resolves)
+                self.assertEqual(search.replays_candidates, replays)
+                self.assertFalse(search.traces_candidates)
 
     @pytest.mark.cpu_only
     def test_in_process_search_keeps_the_event_timer(self) -> None:
@@ -2890,6 +2969,9 @@ class TestCandidateTimer(TestCase):
                         {key: window[key] for key in replays if key in window},
                         expected,
                     )
+                    # a window of replays is read by its median, as the
+                    # search's candidates were
+                    self.assertEqual(window["return_mode"], "median")
                 self.assertEqual(seen[2]["l2_flush_mode"], "replay")
                 self.assertFalse(replays.keys() & seen[2].keys())
 

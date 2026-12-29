@@ -86,7 +86,8 @@ def finish_capture_launch(
     """Patch only a uniquely identified new kernel; otherwise retain EARLY.
 
     The caller's warmed, audited wrapper enqueues exactly one kernel, with a
-    final dynamic Int32 wait-mode parameter initialized to zero. Comparing the
+    final dynamic wait-mode parameter of 4 or 8 bytes (an Int32, or the
+    Int64 a launch passes a Python integer as) initialized to zero. Comparing the
     whole graph's node sets also detects concurrent submissions to other streams
     in this capture. No decision relies on a pre-enqueue stream-tail snapshot.
 
@@ -386,8 +387,12 @@ class CudaCaptureDriver:
     ) -> bool:
         # The warmed wrapper schema and compiler's final argument contract
         # supply the declared ABI.
-        if not parameter_sizes or parameter_sizes[-1] != 4:
+        # The mode is the last parameter: the paired kernel's Int32, or the
+        # Int64 a launch passes a Python integer as (the wait mode of a
+        # deferred dependency wait).
+        if not parameter_sizes or parameter_sizes[-1] not in (4, 8):
             return False
+        mode_type = ctypes.c_int32 if parameter_sizes[-1] == 4 else ctypes.c_int64
         params = _KernelParams()
         if self.library.cuGraphKernelNodeGetParams_v2(node, ctypes.byref(params)):
             return False
@@ -398,14 +403,17 @@ class CudaCaptureDriver:
             ):
                 return False
         sizes = self._kept_parameter_sizes(function, parameter_sizes)
-        if sizes is None:
+        # An 8-byte mode has the size of a pointer and of any other integer: where
+        # the kernel lost a parameter, the sizes do not say that its last one is
+        # the mode, and the node keeps the wait it has.
+        if sizes is None or (parameter_sizes[-1] == 8 and sizes != parameter_sizes):
             return False
-        mode_value = ctypes.c_int32(mode)
+        mode_value = mode_type(mode)
         if params.parameters:
             pointers = tuple(params.parameters[: len(sizes)])
             if any(pointer is None for pointer in pointers) or params.extra:
                 return False
-            if ctypes.c_int32.from_address(pointers[-1]).value != 0:
+            if mode_type.from_address(pointers[-1]).value != 0:
                 return False
             # GetParams' arrays AND argument bytes belong to the node and expire
             # when SetParams modifies it. Copy both levels before that call.
@@ -413,7 +421,9 @@ class CudaCaptureDriver:
                 ctypes.create_string_buffer(ctypes.string_at(pointer, size), size)
                 for pointer, size in zip(pointers, sizes, strict=True)
             ]
-            ctypes.memmove(values[-1], ctypes.byref(mode_value), 4)
+            ctypes.memmove(
+                values[-1], ctypes.byref(mode_value), ctypes.sizeof(mode_type)
+            )
             copied = (ctypes.c_void_p * len(values))(
                 *(ctypes.addressof(value) for value in values)
             )

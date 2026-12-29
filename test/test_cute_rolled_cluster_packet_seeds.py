@@ -22,6 +22,7 @@ from helion._compiler.cute.autotune.heuristics.cute_rolled_cluster_packet import
 from helion._compiler.cute.prefetch_reduction_packets import _containers
 from helion._testing import cpu_render_target
 from helion._testing.cute_codegen import forbid_native_compile
+from helion._testing.cute_codegen import without_packed_register_row_twins
 from helion._testing.cute_codegen import without_unrolled_masked_row_seeds
 from helion.autotuner.config_fragment import EnumFragment
 from helion.autotuner.config_generation import ConfigGeneration
@@ -237,11 +238,14 @@ def test_full_fused_population_contains_both_packet_profiles() -> None:
 # appended after every family, are pinned in their own module.
 @without_unrolled_masked_row_seeds()
 def test_legacy_seed_prefix_and_default_are_unchanged() -> None:
-    with patch.object(
-        CuteRolledClusterPacketHeuristic, "get_seed_configs", return_value=[]
-    ):
-        previous = bind(4, 7168, torch.bfloat16)
-    current = bind(4, 7168, torch.bfloat16)
+    # (the launch-bound twins of the register rows follow every family, this
+    # one too: without them its seeds are the last)
+    with without_packed_register_row_twins():
+        with patch.object(
+            CuteRolledClusterPacketHeuristic, "get_seed_configs", return_value=[]
+        ):
+            previous = bind(4, 7168, torch.bfloat16)
+        current = bind(4, 7168, torch.bfloat16)
     old = previous.config_spec.compiler_seed_configs
     assert current.config_spec.compiler_seed_configs[: len(old)] == old
     assert len(current.config_spec.compiler_seed_configs) > len(old)

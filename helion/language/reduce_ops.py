@@ -66,7 +66,12 @@ def reduce(
         input_tensor: Input tensor or tuple of tensors to reduce
         dim: The dimension along which to reduce (None for all dimensions)
         other: Value for masked/padded elements (default: 0)
-               For tuple inputs, can be tuple of values with same length
+               For tuple inputs, can be tuple of values with same length.
+               Where padded elements are left out of the reduction (the
+               reference mode, and on the CuTe backend a combine that it
+               does not recognize as a built-in reduction: see the CuTe
+               section of docs/backends.md), it is the result of an empty
+               reduction.
         keep_dims: If True, reduced dimensions are retained with size 1
 
     Returns:
@@ -78,7 +83,8 @@ def reduce(
     Note:
         - combine_fn must be associative and commutative
         - For standard reductions, use PyTorch functions directly (faster)
-        - Masked elements use the 'other' value during reduction
+        - Masked elements use the 'other' value during reduction, except
+          where they are left out of it (see ``other``)
     """
     raise exc.NotInsideKernel
 
@@ -262,6 +268,7 @@ def _(
     from .._compiler.device_ir import args_to_proxies
     from .._compiler.helper_function import create_combine_function_wrapper
     from .._compiler.helper_function import extract_helper_function_name
+    from .._compiler.helper_function import reduction_layouts_differ
     from .._compiler.helper_function import trace_combine_graph
 
     is_tuple_input = isinstance(input_tensor, (tuple, list))
@@ -275,6 +282,7 @@ def _(
     assert callable(combine_fn), "combine_fn must be callable"
     # Extract the function name before wrapping
     original_function_name = extract_helper_function_name(combine_fn)
+    layouts_differ = reduction_layouts_differ(combine_fn, input_tensor)
     combine_fn = create_combine_function_wrapper(
         combine_fn, input_tensor, target_format="tuple", reduction_mode="compiled"
     )
@@ -285,6 +293,7 @@ def _(
         HelperFunctionGraphInfo,
         node_args=[],
         original_function_name=original_function_name,
+        layouts_differ=layouts_differ,
     )
 
     # Validate other parameter for mask_node_inputs

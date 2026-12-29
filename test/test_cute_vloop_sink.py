@@ -2510,6 +2510,44 @@ def test_strided_reduction_seeds_stream_their_input_evict_first(
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _column_sum_past_a_branch(x: torch.Tensor, shift: torch.Tensor) -> torch.Tensor:
+    """A column sum with a per-column operand loaded on either side of a
+    branch that the tile's block size decides, ahead of the stream."""
+    out = torch.empty([x.size(1)], dtype=torch.float32, device=x.device)
+    block = hl.register_block_size(x.size(1))
+    for tile_c in hl.tile(x.size(1), block_size=block):
+        if block >= 64:
+            offset = shift[tile_c].to(torch.float32)
+        else:
+            offset = shift[tile_c].to(torch.float32) * 2.0
+        out[tile_c] = torch.sum(x[:, tile_c].float(), 0) + offset
+    return out
+
+
+def test_strided_reduction_seeds_hint_the_slot_their_code_gives_the_stream(
+    cpu_only: None,
+) -> None:
+    """The lowering emits only the branch that a config's block sizes take
+    and numbers the loads as it emits them, so the stream's slot is the one
+    behind that branch's load: the facts that count the loads of both
+    branches put the policy one slot later, on no load of the seed's code
+    (and on another tensor's, in a kernel with more loads)."""
+    bound, seeds = _bind_with_sink_seeds(
+        _column_sum_past_a_branch,
+        (torch.empty(2048, 1000, dtype=torch.bfloat16), torch.empty(1000)),
+    )
+    assert bound.config_spec.load_eviction_policies.length == 4
+    wide = [seed for seed in seeds if _seed_spans_a_line(seed, 2)]
+    assert wide, seeds
+    for seed in wide:
+        assert seed["load_eviction_policies"] == ["", "l1_l2_first", "", ""], seed
+    code = bound.to_code(bound.config_spec.normalized_config(helion.Config(**wide[0])))
+    assert re.search(r"_cute_load_v16b_if\(_vsink_ptr \+ .*'l1_l2_first'\)", code), code
+    shift_loads = [line for line in code.splitlines() if "shift.iterator" in line]
+    assert shift_loads and not any("first" in line for line in shift_loads), code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _spatial_mean_of_sum(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     """The mean of each ``[N, H*W, C]`` column of ``x + y``."""
     batch, _, channels = x.shape

@@ -1,12 +1,14 @@
 """Loop-carried values of a CuTe device loop.
 
 ``prepare_device_loop`` runs before the body of a device loop is rendered
-(``CuteBackend.prepare_device_loop``): the lane-merged carry check and the
-integer-reduction hoist.  ``finish_device_loop_body`` runs after it
-(``CuteBackend.finish_device_loop_body``): the hoist's finalization and the
-``_cute_join_cast`` of every carried value whose DSL type may differ from
-its FX dtype (``carried_type_joins``).  ``finish_while_loop_body`` casts
-the floats that a ``while`` loop carries
+(``CuteBackend.prepare_device_loop``): the lane-merged carry check, the
+integer-reduction hoist and the carried fold of an ``hl.reduce`` with a
+combine function of the user's own (``carried_fold_lowering``).
+``finish_device_loop_body`` runs after it
+(``CuteBackend.finish_device_loop_body``): the hoist's and the fold's
+finalization and the ``_cute_join_cast`` of every carried value whose DSL
+type may differ from its FX dtype (``carried_type_joins``).
+``finish_while_loop_body`` casts the floats that a ``while`` loop carries
 (``CuteBackend.finish_while_loop_body``).
 """
 
@@ -233,13 +235,16 @@ def prepare_gather_range(loop: DeviceLoopState, cg: GenerateAST) -> None:
 def prepare_device_loop(
     graph_info: ForLoopGraphInfo, state: CodegenState, device_loop: DeviceLoopState
 ) -> None:
-    """Check the lane-merged carries, plan the integer-reduction hoist and mark the stores that need no order."""
+    """Check the lane-merged carries, plan the integer-reduction hoist or the
+    carried fold and mark the stores that need no order."""
+    from . import carried_fold_lowering
     from .integer_loop_reduction import prepare
 
     mark_unordered_stores(graph_info, state, device_loop)
     _check_device_range(state, device_loop)
     check_lane_merged_carries(state, graph_info, device_loop)
     device_loop.integer_reduction_hoist = prepare(graph_info, state, device_loop)
+    carried_fold_lowering.plan(graph_info, state, device_loop)
 
 
 def carried_type_joins(
@@ -283,9 +288,18 @@ def finish_device_loop_body(
     outputs: list[object],
     initials: dict[int, str],
 ) -> None:
-    """Finalize the hoisted reduction and cast the retyped carries in ``outputs``."""
+    """Finalize the hoisted reduction or the carried fold and cast the
+    retyped carries in ``outputs``."""
+    from . import carried_fold_lowering
+
     _check_unwidened_range(state, device_loop)
     joins = carried_type_joins(state, initials)
+    fold = carried_fold_lowering.loop_plan(state.codegen, device_loop)
+    if fold is not None:
+        # The fold assigns the carried names behind the loop, each in its
+        # dtype: the body carries none of them.
+        carried_fold_lowering.finish(fold, state, outputs, initials)
+        joins = {}
     hoist = device_loop.integer_reduction_hoist
     if hoist is not None and hoist.final_call is not None:
         # The CTA collective after the loop finalizes the carry

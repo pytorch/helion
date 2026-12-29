@@ -39,7 +39,10 @@ from ..pdl_release import DEFAULT_SMEM_PER_SM
 from ..pdl_release import SMEM_ALLOCATION_UNIT
 from ..pdl_release import SPREAD_KEEP_HELPER
 from ..pdl_release import SPREAD_PAD_NAME
+from ..pdl_release import block_barriers_per_sm
 from ..pdl_release import is_release
+from ..pdl_release import last_wave_guard
+from ..pdl_release import padded_grid_is_resident
 from ..pdl_release import resident_ctas_per_sm
 from ..pdl_release import spread_pad_bytes
 from ..smem_footprint import kernel_smem_footprint
@@ -220,7 +223,12 @@ def _pdl_release_placement(fn: DeviceFunction) -> str:
     source, which waits before it releases (``host_zero_fill_launches``).
     The paged attention schedule takes ``entry`` for ``launch``: its
     capture contract needs every trigger after its wait (``LaunchEffects``),
-    and its placements were measured on its own catalogue."""
+    and its placements were measured on its own catalogue.  So does a
+    kernel that ``cute_pdl_defer_wait`` gave a wait mode
+    (``pdl_defer_wait.reserve``, which runs ahead of this question): it
+    enters the same guard as an audited predecessor, and a dependent that
+    the guard lets read ahead of its wait behind this kernel's entry wait
+    relies on this kernel having waited before it released."""
     placement = "none"
     if not fn.cute_state.tcgen05.pdl_entry_wait:
         placement = cast(
@@ -237,7 +245,9 @@ def _pdl_release_placement(fn: DeviceFunction) -> str:
         placement = "auto"
     if placement == "auto":
         placement = _implicit_pdl_release(fn, "entry")
-    if placement == "launch" and _paged_attention(fn):
+    if placement == "launch" and (
+        _paged_attention(fn) or fn.cute_state.lanes.pdl_deferred_wait is not None
+    ):
         placement = "entry"
     return placement
 
@@ -285,12 +295,76 @@ def insert_spread_pad(
     idle device (``_pdl_spread_statements``).  The pad goes in after every
     body pass, sized against the body they left (a fused two-pass cache
     allocates late); ``constexpr_values`` resolves the constexpr names of
-    its sizes and trip counts."""
+    its sizes and trip counts.
+
+    A pad also settles what the release placement had to estimate.  The
+    last wave's guard is placed ahead of the body passes, against a resident
+    capacity that reads ``cute_min_blocks_per_mp`` as the kernel's occupancy
+    (``pdl_resident_capacity``).  With the pad in, a grid whose launch proves
+    it resident at once (``_padded_grid_is_resident``) has no last wave: the
+    CTAs ahead of the guard would only hold the dependents back until they
+    exit, so the guard gives way to the plain release that a one-wave grid
+    gets (``_release_at_entry``; var_mean_var_mean_mean_0efb69a14422's
+    combine kernel, 352 one-warp CTAs padded to three per SM on 152 SMs, at
+    ``cute_min_blocks_per_mp`` 2: the port's captured sequence reads 32.3 us
+    behind the guard and 28.8 behind the plain release)."""
     if pdl_applies(fn) and fn.config.config.get(CUTE_PDL_SPREAD_KEY):
         index = _pdl_spread_index(definition.body)
-        definition.body[index:index] = _pdl_spread_statements(
-            fn, definition, constexpr_values
-        )
+        pad = _pdl_spread_statements(fn, definition, constexpr_values)
+        if pad and _padded_grid_is_resident(fn):
+            index -= _release_at_entry(definition.body)
+        definition.body[index:index] = pad
+
+
+def _release_at_entry(body: list[ast.stmt]) -> int:
+    """Replace the last wave's guard of ``body`` by the release it guards;
+    returns how many statements that took out (one, or none without a
+    guard).  The guard is the two statements ``_last_wave_release``
+    rendered and nothing that resembles them (``last_wave_guard``): right
+    behind the wait, or leading the body where the wait is a late one
+    (``_place_late_pdl_wait``)."""
+    wait = [ast.unparse(statement) for statement in body].index(
+        "cute.arch.griddepcontrol_wait()"
+    )
+    for start in (wait + 1, 0):
+        guard = last_wave_guard(body[start : start + 2])
+        if guard is not None:
+            body[start : start + 2] = guard.body
+            return 1
+    return 0
+
+
+def _padded_grid_is_resident(fn: DeviceFunction) -> bool:
+    """Whether the grid of a kernel that ``cute_pdl_spread`` padded is
+    resident at once as far as the launch proves it
+    (``padded_grid_is_resident``).  Left to the estimate: a launch in
+    clusters, whose CTAs the hardware places a cluster at a time, and a
+    kernel that may hold tensor memory, of which an SM has a pool of its
+    own that the bound does not count: the tcgen05 entry-wait path, a
+    lowering that launches with an occupancy of its own, a matmul lowered
+    through tcgen05 and every lowering that launches through a wrapper
+    plan (the native MMA, attention and recurrence bodies)."""
+    env = CompileEnvironment.current()
+    lanes = fn.cute_state.lanes
+    tcgen05 = fn.cute_state.tcgen05
+    ctas = pdl_launch_ctas(fn)
+    if ctas is None or lanes.launch_block is None:
+        return False
+    if max(lanes.simt_cluster_n, lanes.grid_cluster_n) > 1:
+        return False
+    if (
+        tcgen05.pdl_entry_wait
+        or tcgen05.min_blocks_per_mp is not None
+        or tcgen05.matmul_fx_nodes
+        or cute_codegen_state(fn.codegen).wrapper_plans
+    ):
+        return False
+    return padded_grid_is_resident(
+        ctas,
+        env.config_spec.num_sm,
+        math.prod(lanes.launch_block),
+        block_barriers_per_sm(env.config_spec.target_device_capability),
+    )
 
 
 def _resident_threads_per_sm(device: torch.device) -> int:
@@ -714,6 +788,9 @@ def _implicit_pdl_release(fn: DeviceFunction, default: str) -> str:
     occupancy the lowering launches with, else ``cute_min_blocks_per_mp``
     when the config asked for one).
     A launch shape or SM count codegen cannot know takes ``default``.
+    The guard of a kernel that ``cute_pdl_spread`` pads gives way to the
+    plain release once the pad is in, where the launch proves the padded
+    grid resident at once (``insert_spread_pad``).
     """
     if _launch_fits_one_wave(fn):
         return default

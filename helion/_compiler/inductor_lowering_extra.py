@@ -559,7 +559,6 @@ def _var_mean_sum(
     ``hl.arange``'s lanes by the range's length (``_padded_range_lengths``),
     a tile dim by the tile's extent, and a jagged tile dim refused."""
     from torch._inductor.lowering import _validate_reduction_axis
-    from torch._inductor.lowering import div
     from torch._inductor.lowering import square
     from torch._inductor.lowering import sub
     from torch._inductor.lowering import sum_
@@ -587,7 +586,9 @@ def _var_mean_sum(
         constant = ir.IndexingConstant(
             index=divisor, dtype=x.get_dtype(), device=device
         )
-        return div(total, ir.ExpandView.create(constant, list(total.get_size())))
+        return _divided_by_count(
+            total, ir.ExpandView.create(constant, list(total.get_size()))
+        )
 
     # ``mean``'s lowering, as x is in the computation dtype already.
     x_mean = mean(x, axis, keepdim=True)
@@ -710,6 +711,32 @@ def _reduced_dim_extent(size: sympy.Expr, padded_length: int | None) -> sympy.Ex
     return extent
 
 
+def _divided_by_count(total: TensorBox, count: ir.IRNode) -> TensorBox:
+    """A statistic's sum over its count (``torch.mean``, the mean and the
+    variance of ``torch.var``, ``torch.std`` and ``torch.var_mean``): the
+    correctly rounded quotient (``ops.div_rn``), which for a row of one
+    value whose sum is exact is that value at every count, as eager's
+    ``var_mean`` is.
+
+    The backends' fp32 ``/`` is ``div.full.f32``, which ptxas computes as a
+    product with the divisor's rounded reciprocal and contracts into an add
+    or a subtract that reads it: ``x - torch.mean(x)`` was then
+    ``fma(sum, -RN(1 / n), x)``, ``-c * 2**-25`` for a row of the constant
+    ``c`` over 768 elements where the statement gives 0, and a LayerNorm of
+    such a row was off by its weight times 0.03 ``c``.  The rounded
+    reciprocal product itself misses ``c`` at 30% of the counts up to
+    65536 (7 and 1000 among them), so rounding the product would not do.
+    ``fast_math`` keeps ``/`` (``GenerateASTFromInductor.div_rn``), and so
+    does a float64 statistic, whose ``/`` is correctly rounded already.
+    A mean the kernel writes itself, ``torch.sum(x, -1) / n``, does not
+    come through here and keeps ``/``, and neither does a ``torch.mean``
+    that the CuTe backend fuses into a GEMM's staged epilogue, which
+    divides with ``/`` where it guards its columns and multiplies by the
+    count's reciprocal where it does not (``KNOWN_GAPS.md``,
+    ``fp32-quotient-within-2-ulp-or-contracted``)."""
+    return make_pointwise(lambda total, count: ops.div_rn(total, count))(total, count)
+
+
 @register_inductor_lowering(
     # The overloads Helion traces, spelled out: a packet registers only
     # itself when inductor's own table already lists its overloads.
@@ -723,9 +750,9 @@ def mean(
     *,
     dtype: torch.dtype | None = None,
 ) -> TensorBox:
-    """Inductor's ``mean`` with the divisor of a tile dim being the tile's extent."""
+    """Inductor's ``mean`` with the divisor of a tile dim being the tile's
+    extent, and the correctly rounded quotient (``_divided_by_count``)."""
     from torch._inductor.lowering import _validate_reduction_axis
-    from torch._inductor.lowering import div
     from torch._inductor.lowering import sum_
 
     if dtype is not None:
@@ -743,7 +770,7 @@ def mean(
     assert device is not None
     denom_box = ir.IndexingConstant(index=denom, dtype=x.get_dtype(), device=device)
     expanded = ir.ExpandView.create(denom_box, list(sum_result.get_size()))
-    return to_dtype(div(sum_result, expanded), output_dtype)
+    return to_dtype(_divided_by_count(sum_result, expanded), output_dtype)
 
 
 def _is_host_scalar(operand: int) -> bool:

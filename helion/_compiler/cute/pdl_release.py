@@ -91,7 +91,11 @@ one), sized against what the body allocates as ``smem_footprint`` bounds
 it: its own allocations and the buffers of the shared-memory reduces it
 calls (``spread_pad_bytes`` says which bound).  Other device helpers that
 allocate on their own are not seen; they only raise the total, and the
-slack each CTA keeps covers small ones.
+slack each CTA keeps covers small ones.  A pad also settles the release
+placement where the launch alone proves that the padded grid is resident at
+once (``padded_grid_is_resident``): such a kernel releases at plain entry
+whatever occupancy its config asks ptxas for
+(``passes.pdl.insert_spread_pad``).
 """
 
 from __future__ import annotations
@@ -102,9 +106,14 @@ from typing import TYPE_CHECKING
 
 from ..zero_fill_kernels import ZERO_FILL_KERNEL_PREFIX
 from ..zero_fill_kernels import helper_kernel_names
+from .paged_attention_registers import SETMAXNREG_MAX
+from .paged_attention_registers import SM_REGISTERS
+from .paged_attention_registers import THREADS_PER_WARP
 from .target_facts import DEFAULT_MAX_SMEM_PER_BLOCK
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from ...autotuner.config_spec import ConfigSpec
 
 CUTE_PDL_RELEASE_CHOICES: tuple[str, ...] = (
@@ -197,7 +206,100 @@ def resident_ctas_per_sm(
     return cap
 
 
+# Every barrier a CTA can name (PTX ``bar.sync``: 0 through 15).
+BARRIERS_PER_CTA = 16
+
+
+def block_barriers_per_sm(capability: tuple[int, int] | None) -> int:
+    """The block barriers of one SM in CUDA's occupancy model
+    (``cuda_occupancy.h`` of CUDA 13.0, ``cudaOccMaxBlocksPerSMBlockBarrierLimit``):
+    64 on sm_90, sm_100 and sm_103 (twice the 32 CTAs the SM holds), 24 on
+    sm_101, sm_110 and sm_120 (the 24 CTAs of those parts); 0 for a part the
+    model does not list or an unknown one."""
+    if capability is None:
+        return 0
+    major, minor = capability[:2]
+    if (major, minor) in ((10, 1), (11, 0)) or major == 12:
+        return 24
+    if major in (9, 10, 11):
+        return 64
+    return 0
+
+
+def padded_grid_is_resident(
+    ctas: int, num_sm: int, threads_per_cta: int, barriers_per_sm: int
+) -> bool:
+    """Whether a static grid that ``cute_pdl_spread`` pads is resident at
+    once whatever code its CTAs run, by the limits of CUDA's occupancy
+    model that a launch without tensor memory meets.
+
+    The pad admits ``ceil(ctas / num_sm)`` CTAs per SM by shared memory, the
+    density an idle device spreads the grid at (its premise, and this
+    function's: ``smem_footprint`` sees the body's allocations up to the
+    slack each CTA keeps).  That many are resident when the SM's registers
+    and block barriers hold them, and the launch alone bounds both: a
+    thread owns at most ``SETMAXNREG_MAX`` of the SM's ``SM_REGISTERS``
+    registers, so eight warps of any code fit, which is also inside every
+    thread and CTA limit; and a CTA names at most ``BARRIERS_PER_CTA`` of
+    the SM's ``barriers_per_sm`` barriers (``block_barriers_per_sm``).
+    ``cute_min_blocks_per_mp`` does not enter: it is a floor on what ptxas
+    leaves room for, and a floor below the pad's density says nothing about
+    the density the kernel runs at.  Tensor memory is the caller's to rule
+    out (``passes.pdl._padded_grid_is_resident``).  A grid past these
+    bounds may be resident at once too; nothing here proves it, and it
+    keeps the estimate of ``resident_ctas_per_sm``.
+    """
+    if ctas <= 0 or num_sm <= 0 or threads_per_cta <= 0:
+        return False
+    density = -(-ctas // num_sm)
+    warps = -(-threads_per_cta // THREADS_PER_WARP)
+    resident_warps = SM_REGISTERS // (SETMAXNREG_MAX * THREADS_PER_WARP)
+    return (
+        density * warps <= resident_warps
+        and density * BARRIERS_PER_CTA <= barriers_per_sm
+    )
+
+
+def last_wave_guard(statements: Sequence[ast.AST]) -> ast.If | None:
+    """The guard among ``statements`` when they are exactly what
+    ``cute_pdl_release: last_wave`` renders
+    (``passes.pdl._last_wave_release``): the CTA's index assigned to a
+    ``pdl_cta`` name, then an ``if`` that compares that name with ``>=``,
+    whose body is the release alone and whose else branch is a lone
+    ``pass``.  A kernel's own statements keep the user's names, so a pass
+    that rewrites the guard asks for all of it."""
+    if len(statements) != 2:
+        return None
+    index, guard = statements
+    if not (
+        isinstance(index, ast.Assign)
+        and len(index.targets) == 1
+        and isinstance(index.targets[0], ast.Name)
+        and index.targets[0].id.startswith("pdl_cta")
+        and isinstance(guard, ast.If)
+    ):
+        return None
+    test = guard.test
+    if not (
+        isinstance(test, ast.Compare)
+        and isinstance(test.left, ast.Name)
+        and test.left.id == index.targets[0].id
+        and len(test.ops) == 1
+        and isinstance(test.ops[0], ast.GtE)
+        and len(guard.body) == 1
+        and is_release(guard.body[0])
+        and len(guard.orelse) == 1
+        and isinstance(guard.orelse[0], ast.Pass)
+    ):
+        return None
+    return guard
+
+
 CUTE_PDL_SPREAD_KEY = "cute_pdl_spread"
+# ``cute_pdl_defer_wait``: the wait of a ``cute_pdl`` kernel deferred to its
+# first written tensor where a captured launch proves that safe
+# (``pdl_defer_wait``).
+CUTE_PDL_DEFER_WAIT_KEY = "cute_pdl_defer_wait"
 # Shared memory per SM of the sm_90 / sm_100 parts (228 KiB), the default
 # when the device cannot be queried, and the slice of an SM's shared memory
 # the system reserves for every resident CTA.
@@ -274,6 +376,11 @@ def spread_pad_bytes(
 
 
 _WAIT_CALL = "cute.arch.griddepcontrol_wait()"
+# ``<kernel>.<attribute> = {...}``: the contract of a kernel with a deferred
+# dependency wait (``pdl_defer_wait``), which the launcher reads
+# (``helion.runtime.cute.capture_pdl_launch``, which names it again: the
+# runtime does not import the compiler).
+DEFER_WAIT_ATTRIBUTE = "_helion_cute_pdl_defer_wait"
 _RELEASE_CALL = "cute.arch.griddepcontrol_launch_dependents()"
 
 
@@ -347,11 +454,28 @@ def device_kernels(module: ast.Module) -> list[ast.FunctionDef]:
 
 def _capture_wait_params(module: ast.Module) -> dict[str, str] | None:
     """The wait-mode parameter of every kernel of ``module`` whose wrapper
-    plan carries the audited paired capture contract, by kernel name; ``None``
+    plan carries the audited paired capture contract, or that carries the
+    contract of a deferred dependency wait (``cute_pdl_defer_wait``,
+    ``DEFER_WAIT_ATTRIBUTE``), by kernel name; ``None``
     when a plan launches with ``use_pdl`` (a family that owns its dependent
     launch)."""
     capture_waits: dict[str, str] = {}
     for node in module.body:
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Attribute)
+            and node.targets[0].attr == DEFER_WAIT_ATTRIBUTE
+            and isinstance(node.targets[0].value, ast.Name)
+        ):
+            try:
+                contract = ast.literal_eval(node.value)
+            except (ValueError, TypeError):
+                continue
+            mode = contract.get("mode_param") if isinstance(contract, dict) else None
+            if isinstance(mode, str):
+                capture_waits[node.targets[0].value.id] = mode
+            continue
         if (
             isinstance(node, ast.Assign)
             and len(node.targets) == 1

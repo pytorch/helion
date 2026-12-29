@@ -597,6 +597,7 @@ def test_a_lane_loop_group_that_is_no_power_of_two_is_declined() -> None:
         ),
     ],
 )
+@pytest.mark.cpu_only
 def test_a_reduction_after_the_blocks_loop_combines_its_threads(
     num_threads: list[int], combine: str
 ) -> None:
@@ -610,7 +611,8 @@ def test_a_reduction_after_the_blocks_loop_combines_its_threads(
     assert combine in body, code
     assert f"group_span={num_threads[0]}" in body, code
     assert "mean_extra = cutlass.Float32(acc)" not in body, code
-    assert "/ _BLOCK_SIZE_0" in body, code
+    # The mean divides by the block's size, with the rounded division.
+    assert "cutlass.Float32(_BLOCK_SIZE_0), rounding=" in body, code
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

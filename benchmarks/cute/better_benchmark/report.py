@@ -159,9 +159,16 @@ IMPLS = (
 )
 PORTS = {"helion_cute": "cute", "helion_triton": "triton"}
 # The numerics column names an implementation by its name's last part
-# (cd=, max=, cute=, pretuned=, ...), but for helion.inductor compiled cold:
-# "helion=" would read as a verdict on the ports.
-NUMERICS_LABELS = {"inductor_helion": "cold"}
+# (cd=, max=, cute=, pretuned=, ...), but for helion.inductor compiled cold
+# ("helion=" would read as a verdict on the ports) and for the ports'
+# fast-math modes, whose names end alike.
+NUMERICS_LABELS = {
+    "inductor_helion": "cold",
+    **{
+        impl: impl.removeprefix("helion_").replace(common.FAST_MATH_SUFFIX, "_fm")
+        for impl in common.FAST_MATH_IMPLS
+    },
+}
 # T5's relative-position-bias backward, the selection's longest kernel under
 # Inductor by far: it dominates any time-weighted total.
 OUTLIERS = ["sum_sum_sum_d2c97d17f3dc"]
@@ -796,7 +803,9 @@ def summarize(
     """One kernel's row: its timings, speedups and %SOL, and which timings
     the aggregates count given the activity of its bench record and of its
     ports' autotune records (``autotunes``, by backend), none of a port timed
-    on another record than its point's current one (``timed_record_issue``)."""
+    on another record than its point's current one (``timed_record_issue``)
+    and none of a port that a plain implementation name timed in its
+    fast-math mode."""
     tuned = autotunes or {}
     issues: dict[str, str] = {}
     if issue := common.activity_issue(record, include_unsampled):
@@ -808,6 +817,17 @@ def summarize(
         info = record["impls"].get(impl) or {}
         if info.get("status") != "ok":
             continue
+        if info.get("fast_math"):
+            # ``bench.py`` built the port under Helion's fast_math setting
+            # (HELION_FAST_MATH in a bench run by hand; a campaign's jobs
+            # clear it): a timing of the port's fast-math mode under the
+            # default mode's name. It shows and does not count: a number of
+            # one mode is never a number of the other (PORTING.md, "Counts
+            # and statistics").
+            issues[f"{backend} mode"] = (
+                "fast_math: timed with Helion's fast_math setting on, which "
+                "is not the port's default mode"
+            )
         config = tuned.get(backend)
         if issue := timed_record_issue(info, config):
             issues[f"{backend} autotune"] = issue
@@ -911,10 +931,11 @@ def summarize(
         for impl in common.GATED_IMPLS
         # Of the Inductor compiles those the row names (listed), and
         # helion.inductor's code only where the bench timed it: the cold
-        # compile is opt-in, and a point without pinned code skips it.
+        # compile is opt-in, and a point without pinned code skips it. A
+        # port's fast-math mode likewise: it is timed only when named.
         if (impl in listed or impl not in common.INDUCTOR_IMPLS)
         and (
-            impl not in common.OPT_IN_IMPLS
+            impl not in (*common.OPT_IN_IMPLS, *common.FAST_MATH_IMPLS)
             or (record["impls"].get(impl) or {}).get("status") not in (None, "skipped")
         )
     }
@@ -971,7 +992,9 @@ def summarize(
     def counted(impl: str) -> bool:
         if row[impl] is None or "bench" in issues:
             return False
-        return impl not in PORTS or f"{PORTS[impl]} autotune" not in issues
+        return impl not in PORTS or not (
+            {f"{PORTS[impl]} autotune", f"{PORTS[impl]} mode"} & set(issues)
+        )
 
     row["counted"] = [impl for impl in IMPLS if counted(impl)]
     return row

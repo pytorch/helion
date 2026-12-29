@@ -416,6 +416,11 @@ def execute_thread_program(
                 [dtype(0)]
                 * operator.index(*size if isinstance(size, tuple) else [size])
             ),
+            # The round-to-nearest quotient of a statistic's count.
+            math=SimpleNamespace(
+                RoundingMode=SimpleNamespace(NEAREST_EVEN="rn"),
+                div=lambda a, b, rounding=None: operator.truediv(a, b),
+            ),
         ),
         "_default_cute_launcher": launcher,
         "_grouped_reduce": _grouped_reduce,
