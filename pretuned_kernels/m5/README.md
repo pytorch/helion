@@ -11,6 +11,54 @@ nightly builds. Never run an unreviewed checkout outside the sandbox. This
 worker does not fetch, install, or publish anything, and is not itself a
 security boundary.
 
+### Confined nightly on macOS
+
+The nightly requires **macOS 27 or newer** for the MPP int4b/uint4b tests.
+From a **trusted** checkout, use a dedicated venv provisioned in advance with
+Helion's test dependencies (`dev`) and `mlx` for the two Metal export tests.
+The benchmark itself does not import those test dependencies. The nightly
+never installs packages. Run these commands separately on an idle, exclusively
+reserved GPU. The host is responsible for scheduling and for holding its GPU
+lock around the invocation.
+Use fresh output paths outside the checkout for each run.
+
+```sh
+python -I -S -B scripts/m5/run.py --check
+python -I -S -B scripts/m5/run.py --out "$HOME/m5-first"
+python -I -S -B scripts/m5/run.py --out "$HOME/m5-next" --baseline "$HOME/m5-first/report.json"
+```
+
+The launcher downloads just Helion main from the fixed public Git remote.
+First it runs the revision's `pytest.mark.m5` tests serially on the Metal
+backend, including slow tests. Use `@pytest.mark.m5` on an M5-specific test
+or class, or `pytest.mark.m5` in `pytestmark` for a module, in a
+`test/test_*.py` file. Keep the normal backend and device guards. To avoid
+importing unrelated backends, discovery collects only test modules containing
+the literal word `m5`, then selects with `-m m5`. Keep that name visible in
+the test file; do not hide it behind a differently named decorator or a
+collection hook. This mark does not change other CI lanes.
+
+A missing test selection, no native tests, a collection error, a skip, an
+expected failure or any non-passing test blocks timing. Inspect `unit-tests.log`
+in the private output directory. Only after success does the launcher run the
+trusted suite against the same compiler in a new offline macOS sandbox with
+fresh caches. No credentials, inherited Python paths, user home,
+or network are needed by the worker. The sandbox requires Apple Xcode or
+Command Line Tools and `sandbox-exec`. The check mode tests policy enforcement
+in the worker and a child and reads the macOS thermal state without a fetch or
+GPU measurement. There is no unconfined fallback. The launcher also pins the
+shared Metal timer and thermal reader from the trusted checkout. Only the test
+sandbox permits signals within that same sandbox, to test process-group cleanup.
+Both workers check that they cannot signal the host supervisor.
+The trusted launcher uses the repository's process supervisor and checks that
+its group has drained before reading results. On exit 3, retain the GPU lock
+for inspection. The launcher preserves the temporary directory and prints its
+path. macOS process groups do not account for detached descendants;
+the offline sandbox still applies to children. After confirmed cleanup, a
+failure to delete temporary files prints a warning with their path without
+changing the worker's result. No schedule or upload is created.
+Keep `worker.log`, the raw reports and per-case samples private.
+
 `--out` must be new. The runner checks which Helion package is imported and
 records its actual Git revision. This is a separate entry point, not a new job in
 the Linux pretuned matrix. It runs the kernels directly via Helion on MPS, not
