@@ -11645,6 +11645,17 @@ def _cute_raw_barrier_hoist_loop(
 
 @_decorators.codegen(load, "cute")
 def _(state: CodegenState) -> object:
+    if state.fx_node is not None and (
+        retried := cute_env_state(CompileEnvironment.current()).retried_scan_blocks
+    ):
+        # Decide on ordering before choosing a scalar, bool or packet load.
+        from .scan_ops import load_on_retried_scan_axis
+
+        return load_on_retried_scan_axis(state, _codegen_load, retried)
+    return _codegen_load(state)
+
+
+def _codegen_load(state: CodegenState) -> object:
     # A store that may reach this load, earlier in the same loop body or in an
     # earlier iteration, or through device pointers, is a cross-thread
     # read-after-write on global memory; emit a CTA barrier so the store is

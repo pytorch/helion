@@ -640,11 +640,9 @@ def apply_cluster_split(
     if cluster_split_races(strategy, block_id):
         return
     if _rereads_stored_tile(strategy, block_id):
-        # Refused, not declined: without the split every thread walks
-        # ``cl`` times the elements, and an in-place scan that then takes
-        # the serial fallback across a thread's lanes reads what its earlier
-        # lanes stored (KNOWN_GAPS.md,
-        # cute-serial-scan-rereads-stored-source).
+        # Keep the existing refusal for this shared check. Declining the
+        # split would still let a rank sort or gather reread elements
+        # another lane has stored. Only the scan protects those reads.
         raise exc.BackendUnsupported(
             "cute",
             "cute_cluster_n > 1 would split a tile that a scan, a sort or a "

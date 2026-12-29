@@ -280,6 +280,12 @@ class CuteEnvState:
     packet_scans_disabled: bool = False
     # Views whose live layout was not proved while emitting this kernel.
     physical_view_sites: frozenset[SourceLocation] = frozenset()
+    # Scan axes regenerated to protect a serial scan's inputs, mapped
+    # to their original traversal direction (True for descending), or
+    # None for the last attempt with one element per thread.
+    retried_scan_blocks: dict[int, bool | None] = dataclasses.field(
+        default_factory=dict
+    )
     # ``resident_while_plan``'s memo for the traced graphs, which live as
     # long as the environment (``cute/resident_while.py``).
     resident_while_plans: ResidentWhileMemo = dataclasses.field(default_factory=dict)
@@ -909,6 +915,13 @@ class CuteLaneState:
     # scans over them, by their result (``cute/packet_scans.py``).
     packet_scan_rows: dict[str, PacketScanRow] = dataclasses.field(default_factory=dict)
     packet_scans: dict[str, PacketScan] = dataclasses.field(default_factory=dict)
+    # Steps of in-thread scans over a lane loop that a reduction splits.  The
+    # split sees each step's inputs and outputs, and each sweep that uses it
+    # gets the complete step (including its carry update) afterwards.
+    lane_scans: dict[str, tuple[str, ...]] = dataclasses.field(default_factory=dict)
+    scan_snapshots: dict[tuple[int, torch.fx.Node], str] = dataclasses.field(
+        default_factory=dict
+    )
     # The lane loops of persistent rows of packets that pad nothing
     # (``cute_vector_widths`` above 1, no row mask) and load along the row
     # under an ``extra_mask`` (the parts of a cat), by lane variable: the

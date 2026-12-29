@@ -289,6 +289,10 @@ def run_root_lane_passes(codegen: GenerateAST) -> None:
     # per row, V register accumulators, one grouped combine.
     if codegen.device_function.config.config.get("cute_vloop_sink") is True:
         sink_root_vector_loops(codegen)
+    if scans := fn.cute_state.lanes.lane_scans:
+        from ..scan_ops import expand_lane_scans
+
+        expand_lane_scans(fn.body, scans)
 
 
 def static_constexpr_values(codegen: GenerateAST) -> dict[str, int]:

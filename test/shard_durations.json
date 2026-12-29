@@ -432,6 +432,7 @@
  "test/test_cute_scalar_staging_layout.py": 5.6,
  "test/test_cute_scalar_store_policy.py": 0.8,
  "test/test_cute_scaled_sub_fusion.py": 24.7,
+ "test/test_cute_scan_in_place.py": 20.4,
  "test/test_cute_scan_numerics.py": 18.9,
  "test/test_cute_scan_tile_atomics.py": 70.1,
  "test/test_cute_scan_warp_totals.py": 24.3,

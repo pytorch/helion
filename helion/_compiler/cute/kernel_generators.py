@@ -43,6 +43,7 @@ from .packet_scans import PacketScanRefused
 from .register_tile_admission import RegisterTileUnsupported
 from .ring_mma_dot import RingMmaNotApplied
 from .ring_mma_dot import ring_mma_off_config
+from .scan_reloads import ScanNeedsLanes
 from .sink_vector_loops import VloopSinkNotApplied
 from .sink_vector_loops import vloop_sink_off_config
 from .state import cute_env_state
@@ -511,12 +512,20 @@ class CuteRegeneration(RetryPolicy):
     - A reshape of a padded fragment may have no provable logical layout.
       Regenerate with that view and the views it meets in physical order,
       including any operand already emitted before the proof failed.
+    - A serial scan can read a prefix after an earlier lane has stored
+      over its input. Give the axis to one thread to carry the prefix,
+      or ask for one thread per element to finish a store through a view
+      before the load. Keep the tile and its lane order. These choices
+      change the per-thread strategy of the same tile, so a caller's
+      graphs keep their loops and are reused. A load beside the scan
+      that cannot be saved can still request one element per thread.
 
     The retries compose: the register tile is admitted afresh on the knob-off
     pass, and the sink pass runs on the rolled body of a rejected register
     tile.  Each fires at most once per ``generate_ast`` call (its repair
-    switches off what raised it), that of the whole tiles once per root and that of
-    a view once per site.
+    switches off what raised it), that of the whole tiles once per root, that of
+    a view once per site and that of serial scans once per axis and layout. The last
+    attempt on an axis never goes back to the one-thread walk.
 
     ``run`` starts all of this over, from the first config, where it ends in a refusal
     and an access got a packet that plain arithmetic does not prove, and may generate
@@ -533,6 +542,7 @@ class CuteRegeneration(RetryPolicy):
         WholeTileProductsTooLarge,
         PacketScanRefused,
         PhysicalViewRequired,
+        ScanNeedsLanes,
     )
 
     def _run_without_refused_packets(
@@ -630,6 +640,8 @@ class CuteRegeneration(RetryPolicy):
         packet_scans_disabled = env_state.packet_scans_disabled
         physical_views = env_state.physical_view_sites
         env_state.physical_view_sites = frozenset()
+        retried_scan_blocks = env_state.retried_scan_blocks
+        env_state.retried_scan_blocks = {}
         try:
             yield
         finally:
@@ -639,6 +651,7 @@ class CuteRegeneration(RetryPolicy):
             env_state.scalar_whole_tile_roots = scalar_roots
             env_state.packet_scans_disabled = packet_scans_disabled
             env_state.physical_view_sites = physical_views
+            env_state.retried_scan_blocks = retried_scan_blocks
 
     def repair(
         self, signal: BaseException, config: Config, *, caller_graphs: bool
@@ -687,6 +700,13 @@ class CuteRegeneration(RetryPolicy):
                 return None
             env_state.physical_view_sites |= {signal.site}
             return config
+        if isinstance(signal, ScanNeedsLanes):
+            tried = env_state.retried_scan_blocks
+            axis = signal.block_id
+            if axis in tried and (not signal.one_step or tried[axis] is None):
+                return None
+            tried[axis] = None if signal.one_step else signal.descending
+            return signal.repair(config)
         assert isinstance(signal, VloopSinkLayoutRefused)
         if caller_graphs or env_state.vloop_sink_reduction_layout_disabled:
             return None

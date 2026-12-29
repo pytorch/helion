@@ -45,6 +45,11 @@ element rescan.  So does a scan emitted inside a lane loop that also hosts a
 reduction over a lane-looped block (``hl.cumsum(row) / row.sum()``): the
 two-pass lane-reduction split cannot carry the scan prefix across its
 accumulate / consume passes (see :func:`_cute_scan_lane_hosts_reduction`).
+If a store could replace an input before the last read, the serial walk
+must finish before the store or use saved values. A scan across multiple
+lane steps can retry with one thread walking that axis. A step that shares
+its loop with a reduction is expanded after the split in every pass that
+uses it (:func:`_defer_lane_scan`).
 The serial fallback visits the scanned positions in scan order too, i.e.
 descending for a reverse scan, so both lowerings apply a non-commutative
 combine with the same operand order.
@@ -66,6 +71,7 @@ from __future__ import annotations
 import ast
 import contextlib
 import dataclasses
+from itertools import starmap
 import operator
 import re
 from typing import TYPE_CHECKING
@@ -76,6 +82,9 @@ import torch
 from ... import exc
 from ...language import _decorators
 from ...language.scan_ops import _associative_scan
+from ..ast_extension import expr_from_string
+from ..ast_extension import statement_from_string
+from ..compile_environment import CompileEnvironment
 from .dtypes import CUTLASS_DTYPE_NAME
 from .dtypes import CUTLASS_RESPELLED_DTYPES
 from .dtypes import CUTLASS_UNSIGNED_DTYPE_NAMES
@@ -83,11 +92,13 @@ from .dtypes import cute_cast_text
 from .dtypes import cute_unsigned_buffer_read
 from .dtypes import cute_unsigned_read
 from .packet_scans import emit_packet_scan
+from .state import cute_env_state
 from .view_ops import refuse_unlisted_forms
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Iterator
+    from collections.abc import Mapping
 
     from ..device_ir import DeviceIR
     from ..device_ir import HelperFunctionGraphInfo
@@ -102,7 +113,6 @@ if TYPE_CHECKING:
 def _(state: CodegenState) -> ast.AST | list[ast.AST]:
     from torch.fx.node import Node
 
-    from ..compile_environment import CompileEnvironment
     from ..device_ir import HelperFunctionGraphInfo
     from .indexing import CuteSortableLoad
 
@@ -186,7 +196,7 @@ def _(state: CodegenState) -> ast.AST | list[ast.AST]:
     load, descending, axis, output = sorted_source
     dtype_str = CompileEnvironment.current().backend.dtype_str(input_tensor.dtype)
 
-    def read(position: str, variables: list[str]) -> list[str]:
+    def read(position: str, out_pos: str, variables: list[str]) -> list[str]:
         """The value of that rank, or its index in the row."""
         lines, *outputs = cute_rank_sort_lines(
             state, load, axis, descending, position, indent="    "
@@ -235,7 +245,7 @@ def _cute_serial_scan_position(
 
 def _cute_recover_scan_load(
     node: object,
-) -> tuple[CuteSortableLoad, list[torch.dtype]] | None:
+) -> tuple[CuteSortableLoad, list[torch.dtype], torch.fx.Node] | None:
     """Walk back from a scan tuple-element node to its ``CuteSortableLoad``.
 
     The value stream is usually a direct ``load`` that already carries
@@ -244,8 +254,8 @@ def _cute_recover_scan_load(
     those are pass-throughs for a per-lane scalar in CuTe, so we follow them
     back to the underlying scalar load.
 
-    Returns the load and the dtypes that its element is converted to on the way
-    to the scan, in that order, or ``None`` if no load is found.
+    Returns the load, the dtypes it is converted to in order, and the FX
+    load node that identifies the read, or ``None`` if no load is found.
     """
     from torch.fx.node import Node
 
@@ -259,7 +269,7 @@ def _cute_recover_scan_load(
         seen.add(current)
         load = current.meta.get("cute_sortable_load")
         if isinstance(load, CuteSortableLoad):
-            return load, conversions[::-1]
+            return load, conversions[::-1], current
         converts = current.target is torch.ops.prims.convert_element_type.default
         if is_cute_shape_chain_target(current.target) or converts:
             if converts:
@@ -269,6 +279,44 @@ def _cute_recover_scan_load(
                 continue
         break
     return None
+
+
+def _scan_sources(
+    state: CodegenState,
+    block_id: int,
+    inputs: list[object],
+    *,
+    parallel_declined: str | None = None,
+) -> tuple[
+    list[tuple[CuteSortableLoad, list[torch.dtype]]],
+    list[torch.fx.Node],
+    list[tuple[torch.fx.Node, torch.fx.Node]],
+]:
+    """The recovered streams and writes that can reach them.
+
+    A serial walk requires a load for every stream. A retry that can
+    run the register scan may also have computed inputs.
+    """
+    # scan_ops loads before helion.Config, which device_ir imports.
+    from .scan_reloads import conflicting_stores
+
+    loads: list[tuple[CuteSortableLoad, list[torch.dtype]]] = []
+    sources: list[torch.fx.Node] = []
+    for node in inputs:
+        recovered = _cute_recover_scan_load(node)
+        if recovered is None:
+            if parallel_declined is None:
+                continue
+            raise exc.BackendUnsupported(
+                "cute",
+                "hl.associative_scan / hl.cumsum of a computed tile (not a "
+                "load): the serial fallback re-reads loads only, and the "
+                f"register scan does not apply because {parallel_declined}",
+            )
+        load, conversions, source = recovered
+        loads.append((load, conversions))
+        sources.append(source)
+    return loads, sources, list(conflicting_stores(state, block_id, sources))
 
 
 def _cute_strip_mask_term(mask_expr: str, scan_mask_var: str | None) -> str | None:
@@ -321,7 +369,6 @@ def cute_serial_axis(
     state: CodegenState, value: torch.Tensor, dim: int, what: str
 ) -> CuteSerialAxis:
     """The serial walk of dim ``dim`` of ``value`` in the current scope."""
-    from ..compile_environment import CompileEnvironment
     from ..tile_strategy import PerThreadFlattenedTileStrategy
     from .cute_reshape import _get_dim_local_coord
     from .cute_reshape import _resolve_dim_block_id
@@ -420,7 +467,6 @@ def cute_reread_index(
     lane-validity bounds, but not for an ``extra_mask`` that varies along
     the walked dim: such a load is refused.
     """
-    from ..compile_environment import CompileEnvironment
     from .cute_reshape import _resolve_dim_block_id
     from .emitters.memory_access import _cute_tensor_dim_size_expr
 
@@ -517,7 +563,6 @@ def _cute_inline_combine_graph(
     of the kernel are, so they compute in PyTorch's dtypes, with their keywords,
     and keep a NaN where it does.
     """
-    from ..ast_extension import expr_from_string
     from ..device_ir import HelperFunctionGraphInfo
     from ..inductor_lowering import GraphInterpreter
 
@@ -588,7 +633,7 @@ def _cute_codegen_tuple_scan(
 
 def _cute_codegen_serial_scan(
     state: CodegenState,
-    helper_graph_info: object,
+    helper_graph_info: HelperFunctionGraphInfo,
     input_nodes: list[object],
     dim: int,
     reverse: bool,
@@ -607,7 +652,11 @@ def _cute_codegen_serial_scan(
     for the refusal of a stream that is not a load.
     """
 
-    from ..compile_environment import CompileEnvironment
+    from .lane_loops.barriers import is_barrier
+    from .scan_reloads import ScanNeedsLanes
+    from .scan_reloads import different_mapping
+    from .scan_reloads import follows_load
+    from .scan_reloads import single_step_site
 
     # Fake-tensor metadata lives on the per-stream input nodes (the scan node
     # itself produces a tuple and may carry no ``val``).
@@ -620,22 +669,67 @@ def _cute_codegen_serial_scan(
     env = CompileEnvironment.current()
     axis = cute_serial_axis(state, first_val, dim, "associative_scan")
 
-    # Recover a scalar load per tuple element.
-    loads: list[tuple[CuteSortableLoad, list[torch.dtype]]] = []
-    for node in input_nodes:
-        recovered = _cute_recover_scan_load(node)
-        if recovered is None:
-            raise exc.BackendUnsupported(
-                "cute",
-                "hl.associative_scan / hl.cumsum of a computed tile (not a "
-                "load): the serial fallback re-reads loads only, and the "
-                f"register scan does not apply because {parallel_declined}",
-            )
-        loads.append(recovered)
+    loads, sources, conflicts = _scan_sources(
+        state, axis.block_id, input_nodes, parallel_declined=parallel_declined
+    )
+    snapshots = state.device_function.cute_state.lanes.scan_snapshots
+    use_saved = False
+    site = (
+        single_step_site(state, axis.block_id, sources, conflicts)
+        if conflicts
+        else None
+    )
+    if conflicts and site is None:
+        geometry = _cute_scan_geometry(state, axis.block_id)
+        descending = bool(
+            geometry is not None
+            and geometry.lane_var is not None
+            and geometry.owner.scan_lane_directions.get(geometry.lane_var)
+        )
+        for source, write in conflicts:
+            if not follows_load(state, source, write) and (
+                different_mapping(source, write) or descending != reverse
+            ):
+                raise ScanNeedsLanes(axis.block_id, source, write, one_step=True)
+        if geometry is None or geometry.threads != 1 or geometry.lane_var is None:
+            raise ScanNeedsLanes(axis.block_id, *conflicts[0], descending=descending)
+        if any(starmap(different_mapping, conflicts)):
+            _snapshot_scan_loads(state, geometry, descending, dim, conflicts)
+        # Reversing the loop would reverse other accesses too. A store
+        # can be safe in the original order and clobber a later load in
+        # the other order.
+        if (
+            descending == reverse
+            and geometry.vec_lane_var is None
+            and not geometry.inner_lanes
+            and _cute_scan_lane_hosts_reduction(state)
+            and _cute_scan_prepare_lane_direction(geometry, reverse)
+        ):
+            if reverse and geometry.mask_expr is None:
+                # A padded hl.arange ends before the last physical lane.
+                geometry = dataclasses.replace(
+                    geometry, mask_expr=axis.valid(axis.position)
+                )
+            return _defer_lane_scan(state, geometry, helper_graph_info, vals, reverse)
+
+        # Opposite scans share one lane order. The one walking against
+        # that order only needs the current element and elements *yet to
+        # be visited*. Use the saved value for the current one: a store
+        # may already have replaced it between the load and this scan.
+        conflicts = [
+            pair for pair in conflicts if (axis.block_id, pair[0]) not in snapshots
+        ]
+        if conflicts and not (
+            descending != reverse
+            and _cute_scan_prepare_lane_direction(geometry, descending)
+        ):
+            raise ScanNeedsLanes(axis.block_id, *conflicts[0])
+        assert state.fx_node is not None
+        use_saved = any(write < state.fx_node for _, write in conflicts)
 
     new_var = state.device_function.new_var
 
-    def read(position: str, variables: list[str]) -> list[str]:
+    def read(position: str, out_pos: str, variables: list[str]) -> list[str]:
         """Re-load each stream at the scanned position.
 
         The loaded element is converted to the scanned dtype as the kernel
@@ -644,10 +738,18 @@ def _cute_codegen_serial_scan(
         ``idxs.float()``.  Each load is guarded so an out-of-range position
         (partial final tile) reads 0 instead of faulting."""
         lines: list[str] = []
-        for variable, (load, conversions) in zip(variables, loads, strict=True):
+        for variable, (load, conversions), node in zip(
+            variables, loads, sources, strict=True
+        ):
             index_exprs, mask_terms = cute_reread_index(state, load, axis, position)
+            # Each snapshot holds the original storage type. Two operands
+            # can use the same load with different conversions.
+            saved = snapshots.get((axis.block_id, node))
             element = cute_unsigned_read(
-                f"{load.tensor_name}[{', '.join(index_exprs)}]", load.dtype
+                saved.format(position=position)
+                if saved is not None
+                else f"{load.tensor_name}[{', '.join(index_exprs)}]",
+                load.dtype,
             )
             mask_expr = " and ".join(f"({term})" for term in mask_terms)
             source = load.dtype
@@ -664,11 +766,39 @@ def _cute_codegen_serial_scan(
                 )
                 lines.append(f"    {name} = {text}")
                 text, source = name, dtype
-        return lines
+        if not use_saved:
+            return lines
 
-    return _cute_serial_fold(
+        # The current operands have already gone through their casts.
+        # Initialize the variables before the CuTe branch and run the
+        # entire read, including intermediate casts, only for other lanes.
+        args = state.ast_args[1]
+        held = args if isinstance(args, (list, tuple)) else [args]
+        current = []
+        for variable, val, arg in zip(variables, vals, held, strict=True):
+            assert isinstance(arg, ast.AST)
+            dtype_str = env.backend.dtype_str(val.dtype)
+            current.append(f"    {variable} = {dtype_str}({ast.unparse(arg)})")
+        return [
+            *current,
+            f"    if {position} != {out_pos}:",
+            *(f"    {line}" for line in lines),
+        ]
+
+    body = state.codegen.statements_stack[-1]
+    start = len(body)
+    result = _cute_serial_fold(
         state, helper_graph_info, axis, [val.dtype for val in vals], reverse, read
     )
+    if site is not None:
+        walk = body[start:]
+        del body[start:]
+        if any(starmap(different_mapping, conflicts)) and (
+            site == len(body) or not is_barrier(body[site])
+        ):
+            walk.append(statement_from_string("cute.arch.sync_threads()"))
+        body[site:site] = walk
+    return result
 
 
 def _cute_serial_fold(
@@ -677,17 +807,14 @@ def _cute_serial_fold(
     axis: CuteSerialAxis,
     dtypes: list[torch.dtype],
     reverse: bool,
-    read: Callable[[str, list[str]], list[str]],
+    read: Callable[[str, str, list[str]], list[str]],
 ) -> list[ast.AST]:
     """A loop in which every thread folds the elements along ``axis`` up to its
     own, one accumulator for each scanned stream (of ``dtypes``).
 
     ``read`` gives the statements, indented for the loop, that assign the
-    elements at a position to the variables it is given.  Returns the
-    accumulators."""
-    from ..ast_extension import expr_from_string
-    from ..ast_extension import statement_from_string
-    from ..compile_environment import CompileEnvironment
+    elements at the scanned position to the variables it is given. Its
+    second argument is this lane's output position. Returns the accumulators."""
 
     env = CompileEnvironment.current()
     index_dtype = env.index_type()
@@ -710,7 +837,7 @@ def _cute_serial_fold(
     position, position_lines = _cute_serial_scan_position(
         state, scan_i, axis.extent, reverse
     )
-    value_lines = read(position, value_vars)
+    value_lines = read(position, out_pos, value_vars)
     include_expr = _cute_scan_include_expr(axis, position, out_pos, reverse)
 
     # Inline the user's combine graph (4-space indented to sit inside the scan
@@ -767,6 +894,295 @@ def _cute_serial_fold(
     )
 
     return [expr_from_string(acc_var) for acc_var in acc_vars]
+
+
+_LANE_SCAN = "_helion_lane_scan"
+
+
+def _snapshot_scan_loads(
+    state: CodegenState,
+    geometry: _CuteScanGeometry,
+    reverse: bool,
+    dim: int,
+    conflicts: list[tuple[torch.fx.Node, torch.fx.Node]],
+) -> None:
+    """Read a row once at its load if a store can overwrite a future lane.
+
+    A shifted slice of the same tensor or a view at another offset can
+    overwrite the next element even in a register scan. Keep the values
+    for every use of this load, including a scan in the other direction.
+    """
+    from .scan_reloads import ScanNeedsLanes
+    from .scan_reloads import different_mapping
+    from .scan_reloads import follows_load
+
+    cg = state.codegen
+    snapshots = state.device_function.cute_state.lanes.scan_snapshots
+    for source, store in conflicts:
+        key = (geometry.block_id, source)
+        if not different_mapping(source, store) or key in snapshots:
+            continue
+        entries = cg.statements_owned_by_node(source)
+        if not (
+            geometry.threads == 1
+            and geometry.lane_var is not None
+            and all(
+                follows_load(state, source, write)
+                for load, write in conflicts
+                if load is source
+            )
+            and len(entries) == 1
+            and entries[0][0] is cg.statements_stack[-1]
+            and isinstance(stmt := entries[0][1], ast.Assign)
+            and stmt in entries[0][0]
+            and _cute_scan_prepare_lane_direction(geometry, reverse)
+        ):
+            raise ScanNeedsLanes(geometry.block_id, source, store)
+        body = entries[0][0]
+        axis = cute_serial_axis(
+            state, state.proxy_tensor_arg(1), dim, "associative_scan"
+        )
+        original = cast("CuteSortableLoad", source.meta["cute_sortable_load"])
+        fill, stmt.value, snapshots[key] = _scan_snapshot(
+            state, geometry, reverse, axis, original
+        )
+        body.insert(body.index(stmt), fill)
+
+
+def _scan_snapshot(
+    state: CodegenState,
+    geometry: _CuteScanGeometry,
+    reverse: bool,
+    axis: CuteSerialAxis,
+    load: CuteSortableLoad,
+) -> tuple[ast.AST, ast.expr, str]:
+    """A copy in the first lane, this lane's element, and access to any element."""
+    fn = state.device_function
+    index = fn.new_var("scan_copy")
+    saved = fn.new_var("scan_saved")
+    size = geometry.extent
+    dtype = CompileEnvironment.current().backend.dtype_str(load.dtype)
+    slots = size * geometry.carry_slots
+    geometry.hoist(f"{saved} = cute.make_rmem_tensor(({slots},), {dtype})")
+    base = f"({geometry.carry_index}) * {size} + " if geometry.inner_lanes else ""
+    indices, terms = cute_reread_index(state, load, axis, index)
+    mask = " and ".join(f"({term})" for term in terms)
+    read = cute_unsigned_read(f"{load.tensor_name}[{', '.join(indices)}]", load.dtype)
+    # Use the lane loop's own first-iteration test, which the placement
+    # pass recognizes as an access made once per tile.
+    assert geometry.lane_var is not None
+    position = (
+        geometry.lane_var if geometry.vec_lane_var is None else geometry.lane_position
+    )
+    first = size - 1 if reverse else 0
+    fill = (
+        f"if {position} == {first}:\n"
+        f"    for {index} in range({size}):\n"
+        f"        {saved}[{base}{index}] = {read} if {mask} else {dtype}(0)"
+    )
+    if _cute_scan_lane_hosts_reduction(state):
+        # Like the scan step, fill the table in every pass that needs
+        # the load. Both the load and a walk of it use the marker's result.
+        table = fn.new_var("scan_table")
+        fn.cute_state.lanes.lane_scans[table] = (fill, f"{table} = {saved}")
+        fill = f"{table} = {_LANE_SCAN}({base}{position}, {ast.unparse(load.expr)})"
+    else:
+        table = saved
+    element = f"{table}[{base}{{position}}]"
+    current = expr_from_string(
+        cute_unsigned_read(element.format(position=position), load.dtype)
+    )
+    assert isinstance(current, ast.expr)
+    return statement_from_string(fill), current, element
+
+
+def load_on_retried_scan_axis(
+    state: CodegenState,
+    emit: Callable[[CodegenState], object],
+    retried: Mapping[int, bool | None],
+) -> object:
+    """A retry changes which thread sees a store first. Protect other
+    loads of the same lanes too, e.g. the z in out[t] = cumsum(x[t]) + z[t]
+    when all three are offset views of one allocation. In a single step
+    order the access with a block barrier. Across steps keep the values
+    at the original load or request the single step if that is not safe.
+    """
+    from .cute_reshape import _resolve_dim_block_id
+    from .indexing import CUTE_SCALAR_LOAD_SITE_META
+    from .indexing import CuteScalarLoadSite
+    from .indexing import CuteSortableLoad
+    from .lane_loops.barriers import is_barrier
+    from .scan_reloads import ScanNeedsLanes
+    from .scan_reloads import conflicting_stores
+    from .scan_reloads import different_mapping
+    from .scan_reloads import follows_load
+    from .scan_reloads import one_step
+    from .scan_reloads import uniform_walk
+
+    source = state.fx_node
+    assert source is not None
+    if not source.users:
+        # A slice used only for its shape still owns its barrier and
+        # eviction slot. The ordinary emitter handles both and returns
+        # no value for the scan retry to save or synchronize.
+        return emit(state)
+    tile = source.meta["val"]
+    if not isinstance(tile, torch.Tensor):
+        return emit(state)
+    # A copy along one axis fixes the other coordinates. It cannot
+    # protect a column a later iteration of another axis will read. A
+    # barrier along one axis cannot order iterations of the other either.
+    # Check the complete set before emitting any part of the load.
+    active = [b for b in retried if state.codegen.active_device_loops.get(b)]
+    conflicts = list(
+        dict.fromkeys(
+            pair
+            for block in active
+            for pair in conflicting_stores(state, block, [source])
+        )
+    )
+    if not any(starmap(different_mapping, conflicts)):
+        return emit(state)
+    walks = [block for block in active if not one_step(state, block)]
+    if not walks:
+        if not uniform_walk(state):
+            raise ScanNeedsLanes(active[0], *conflicts[0], one_step=True)
+        # A store in another graph may be on either side of this load.
+        # Even a later write in this graph can precede the next iteration.
+        body = state.codegen.statements_stack[-1]
+        if not body or not is_barrier(body[-1]):
+            state.add_statement("cute.arch.sync_threads()")
+        value = emit(state)
+        if not isinstance(value, ast.expr):
+            raise ScanNeedsLanes(active[0], *conflicts[0], one_step=True)
+        # Materialize the value here. A barrier ahead of the expression
+        # that reads the pointer would not order the read before a store.
+        held = state.device_function.new_var("scan_input")
+        state.add_statement(statement_from_string(f"{held} = {{value}}", value=value))
+        state.add_statement("cute.arch.sync_threads()")
+        return expr_from_string(held)
+
+    block = walks[0]
+    if len(active) != 1:
+        # Each attempt removes a lane loop or the retry policy refuses
+        # the layout if the threads cannot cover the entire tile.
+        raise ScanNeedsLanes(block, *conflicts[0], one_step=True)
+
+    descending = retried[block]
+    dim = next(
+        (
+            d
+            for d in range(tile.ndim)
+            if _resolve_dim_block_id(state.codegen, tile, d) == block
+        ),
+        None,
+    )
+    geometry = _cute_scan_geometry(state, block)
+    tensor = state.proxy_arg(0)
+    if not (
+        descending is not None
+        and dim is not None
+        and geometry is not None
+        and geometry.threads == 1
+        and geometry.lane_var is not None
+        and isinstance(tensor, torch.Tensor)
+        and tensor.dtype is not torch.bool
+        and state.proxy_arg(2) is None
+        and all(follows_load(state, source, write) for _, write in conflicts)
+    ):
+        # A varying extra_mask must run on its own element. A store
+        # ahead of the load has to finish across the entire axis.
+        raise ScanNeedsLanes(block, *conflicts[0], one_step=True)
+    direction = geometry.owner.scan_lane_directions.get(geometry.lane_var, descending)
+    if not _cute_scan_prepare_lane_direction(geometry, direction):
+        raise ScanNeedsLanes(block, *conflicts[0], one_step=True)
+    previous = source.meta.get(CUTE_SCALAR_LOAD_SITE_META)
+    value = emit(state)
+    site = source.meta.get(CUTE_SCALAR_LOAD_SITE_META)
+    if (
+        site is previous
+        or not isinstance(site, CuteScalarLoadSite)
+        or not isinstance(value, ast.expr)
+    ):
+        raise ScanNeedsLanes(block, *conflicts[0], one_step=True)
+    original = CuteSortableLoad(
+        value,
+        tensor,
+        tile,
+        None,
+        site.tensor_name,
+        site.index_exprs,
+        site.mask_expr,
+        tensor.dtype,
+    )
+    try:
+        axis = cute_serial_axis(state, tile, dim, "associative_scan")
+        fill, current, saved = _scan_snapshot(
+            state, geometry, direction, axis, original
+        )
+    except exc.BackendUnsupported as error:
+        # A recorded scalar address need not follow the axis: it can
+        # contain a literal zero for a singleton or an indirect index.
+        # The single-step layout can still issue the original load.
+        raise ScanNeedsLanes(block, *conflicts[0], one_step=True) from error
+    state.device_function.cute_state.lanes.scan_snapshots[block, source] = saved
+    state.codegen.add_statement(fill)
+    return current
+
+
+def _defer_lane_scan(
+    state: CodegenState,
+    geometry: _CuteScanGeometry,
+    helper_graph_info: HelperFunctionGraphInfo,
+    vals: list[torch.Tensor],
+    reverse: bool,
+) -> list[ast.AST]:
+    """Keep the scan step together when a reduction splits the lane loop.
+
+    Each pass that uses the scan walks the entire row, so it can compute
+    the prefix anew, seeding it on the first lane. The split takes the
+    backward slice of the reduction inputs and of the stores separately.
+    Leave it one assignment depending on all streams and the lane. A
+    separate carry update would be outside both slices.
+    """
+    emitter = _CuteScanEmitter(state, geometry, helper_graph_info, reverse)
+    arg = state.ast_args[1]
+    args = arg if isinstance(arg, (list, tuple)) else [arg]
+    streams = [
+        emitter.stream(cast("ast.AST", value), val)
+        for value, val in zip(args, vals, strict=True)
+    ]
+    with emitter.capture() as steps:
+        outs = emitter.emit_lane_loop_scan(streams)
+    assert geometry.lane_var is not None
+    inputs = [geometry.lane_var, *(stream.value for stream in streams)]
+    if geometry.mask_expr is not None and reverse:
+        inputs.append(geometry.mask_expr)
+    state.device_function.cute_state.lanes.lane_scans[outs[0]] = tuple(steps)
+    emitter.emit(f"{', '.join(outs)} = {_LANE_SCAN}({', '.join(inputs)})")
+    return [expr_from_string(out) for out in outs]
+
+
+def expand_lane_scans(
+    body: list[ast.AST], scans: Mapping[str, tuple[str, ...]]
+) -> None:
+    """Give each copy of a scan its carry update after the lane split."""
+
+    class Expand(ast.NodeTransformer):
+        def visit_Assign(self, node: ast.Assign) -> ast.AST | list[ast.AST]:
+            if (
+                isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Name)
+                and node.value.func.id == _LANE_SCAN
+            ):
+                target = node.targets[0]
+                if isinstance(target, ast.Tuple):
+                    target = target.elts[0]
+                assert isinstance(target, ast.Name)
+                return [statement_from_string(step) for step in scans[target.id]]
+            return node
+
+    Expand().visit(ast.Module(body=cast("list[ast.stmt]", body), type_ignores=[]))
 
 
 def _cute_scan_tile_base(state: CodegenState, block_id: int) -> str | None:
@@ -840,8 +1256,6 @@ def cute_rank_sort_lines(
     takes two terms of its own: without them a NaN ranked first next to the
     true first element and the last ranks went to no element.
     """
-    from ..compile_environment import CompileEnvironment
-
     env = CompileEnvironment.current()
     dtype_str = env.backend.dtype_str(load.dtype)
     index_dtype = env.index_type()
@@ -970,12 +1384,47 @@ class _CuteScanGeometry:
     # turns need one barrier a step, not two.
     totals_take_turns: bool = False
 
+    def hoist(self, text: str) -> None:
+        """Place thread-private or shared storage before the lane loops."""
+        from ..tile_strategy import DeviceGridState
+
+        if isinstance(self.owner, DeviceGridState):
+            assert self.owner.hoist_parent_statements is not None
+            self.owner.hoist_parent_statements.append(statement_from_string(text))
+        else:
+            self.owner.outer_prefix.append(statement_from_string(text))
+
+    @property
+    def lane_position(self) -> str:
+        """An element's position when one thread walks the axis."""
+        assert self.lane_var is not None and self.threads == 1
+        position = f"cutlass.Int32({self.lane_var})"
+        if self.vec_lane_var is not None:
+            position = (
+                f"{position} * {self.vec_width} + cutlass.Int32({self.vec_lane_var})"
+            )
+        return position
+
     @property
     def carry_slots(self) -> int:
         slots = 1
         for lane in self.inner_lanes:
             slots *= lane.extent
         return slots
+
+    @property
+    def carry_index(self) -> str:
+        """Flatten the nested lane coordinates, one slot per independent scan."""
+        terms: list[str] = []
+        stride = 1
+        for lane in reversed(self.inner_lanes):
+            terms.append(
+                f"({lane.index_expr}) * {stride}"
+                if stride > 1
+                else f"({lane.index_expr})"
+            )
+            stride *= lane.extent
+        return " + ".join(reversed(terms))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1243,10 +1692,10 @@ def _cute_scan_lane_hosts_reduction(state: CodegenState) -> bool:
     reductions of the current graph are known before codegen reaches them
     through their :class:`ReductionLowering` (and the matmul facts of scalar
     contractions), so the scan can decline up front and keep the serial
-    fallback, which carries nothing across lanes.
+    fallback. Where the fallback needs a carry to protect an input from
+    a write, it defers the step until after this split.
     """
     from ...language.matmul_ops import MATMUL_FACT_ID_META
-    from ..compile_environment import CompileEnvironment
     from ..inductor_lowering import ReductionLowering
     from ..tile_strategy import DeviceGridState
     from ..tile_strategy import DeviceLoopState
@@ -1359,8 +1808,6 @@ class _CuteScanEmitter:
         helper_graph_info: HelperFunctionGraphInfo,
         reverse: bool,
     ) -> None:
-        from ..compile_environment import CompileEnvironment
-
         self.state = state
         self.geometry = geometry
         self.helper_graph_info = helper_graph_info
@@ -1375,23 +1822,13 @@ class _CuteScanEmitter:
         return self.state.device_function.new_var(name)
 
     def emit(self, text: str) -> None:
-        from ..ast_extension import statement_from_string
-
         if self._blocks:
             self._blocks[-1].append(text)
         else:
             self.state.codegen.add_statement(statement_from_string(text))
 
     def hoist(self, text: str) -> None:
-        from ..ast_extension import statement_from_string
-        from ..tile_strategy import DeviceGridState
-
-        owner = self.geometry.owner
-        if isinstance(owner, DeviceGridState):
-            assert owner.hoist_parent_statements is not None
-            owner.hoist_parent_statements.append(statement_from_string(text))
-        else:
-            owner.outer_prefix.append(statement_from_string(text))
+        self.geometry.hoist(text)
 
     @contextlib.contextmanager
     def block(self, header: str) -> Iterator[None]:
@@ -1516,17 +1953,8 @@ class _CuteScanEmitter:
             self.hoist(f"{var} = cute.make_rmem_tensor(({slots},), {stream.dtype_str})")
         if valid is not None:
             self.hoist(f"{valid} = cute.make_rmem_tensor(({slots},), cutlass.Int32)")
-        terms: list[str] = []
-        stride = 1
-        for lane in reversed(self.geometry.inner_lanes):
-            terms.append(
-                f"({lane.index_expr}) * {stride}"
-                if stride > 1
-                else f"({lane.index_expr})"
-            )
-            stride *= lane.extent
         slot = self.new_var("scan_slot")
-        self.emit(f"{slot} = " + " + ".join(reversed(terms)))
+        self.emit(f"{slot} = {self.geometry.carry_index}")
         return _CuteScanCarry(values, valid, slot)
 
     def load_carry(self, carry: _CuteScanCarry) -> tuple[list[str], str | None]:
@@ -1567,13 +1995,7 @@ class _CuteScanEmitter:
         geometry = self.geometry
         assert geometry.lane_var is not None
         position = self.new_var("scan_pos")
-        position_expr = f"cutlass.Int32({geometry.lane_var})"
-        if geometry.vec_lane_var is not None:
-            position_expr = (
-                f"cutlass.Int32({geometry.lane_var}) * {geometry.vec_width}"
-                f" + cutlass.Int32({geometry.vec_lane_var})"
-            )
-        self.emit(f"{position} = {position_expr}")
+        self.emit(f"{position} = {geometry.lane_position}")
         first = geometry.extent - 1 if self.reverse else 0
         rest = self.new_var("scan_rest")
         self.emit(f"{rest} = {position} != cutlass.Int32({first})")
@@ -2041,8 +2463,6 @@ def _packet_scan_row(
 
 def _cute_scan_axis_is_unit(size: object) -> bool:
     """Whether the scanned axis statically has exactly one element."""
-    from ..compile_environment import CompileEnvironment
-
     if isinstance(size, int):
         return size == 1
     if isinstance(size, torch.SymInt):
@@ -2065,7 +2485,6 @@ def _cute_try_parallel_scan(
     """
     from torch.fx.node import Node
 
-    from ..ast_extension import expr_from_string
     from .cute_reshape import _resolve_dim_block_id
     from .iota_utils import cute_padded_range_length
 
@@ -2129,8 +2548,31 @@ def _cute_try_parallel_scan(
             "block, whose two-pass split cannot carry the scan prefix (a "
             "config that puts the reduced block on threads avoids the lane loop)"
         )
+    retried = cute_env_state(CompileEnvironment.current()).retried_scan_blocks
+    conflicts: list[tuple[torch.fx.Node, torch.fx.Node]] = []
+    if block_id in retried:
+        from .scan_reloads import different_mapping
+
+        _, _, conflicts = _scan_sources(state, block_id, input_nodes)
+        if geometry.threads > 1 and any(starmap(different_mapping, conflicts)):
+            return "the stores and loads through two views need a barrier"
+        # Keep the old order of all the other accesses. A reverse scan
+        # previously using an ascending serial walk must not reverse the
+        # loop on a retry and expose another input to an earlier store.
+        direction = retried[block_id]
+        if (
+            conflicts
+            and geometry.lane_var
+            and (
+                direction is None
+                or not _cute_scan_prepare_lane_direction(geometry, direction)
+            )
+        ):
+            return "the lane loop cannot keep its original order"
     if not _cute_scan_prepare_lane_direction(geometry, reverse):
         return "the lane loop cannot be visited in scan order"
+    if conflicts:
+        _snapshot_scan_loads(state, geometry, reverse, dim, conflicts)
     emitter = _CuteScanEmitter(state, geometry, helper_graph_info, reverse)
     streams = [
         emitter.stream(cast("ast.AST", arg), cast("torch.Tensor", value))
