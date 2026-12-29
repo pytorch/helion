@@ -74,6 +74,7 @@ from .base_cache import AutotuneCacheBase
 from .base_cache import BoundKernelInMemoryCacheKey
 from .base_cache import LooseAutotuneCacheKey
 from .base_cache import _requires_uncached_tuning
+from .base_cache import is_search_off
 from .base_search import _code_digest
 from .benchmark_provider import _MultiShapeAutotuneArgs
 from .benchmark_provider import _searching_candidates
@@ -2306,6 +2307,9 @@ class AOTAutotuneCache(AutotuneCacheBase):
 
     def autotune(self, *, skip_cache: bool = False) -> Config:
         """Perform autotuning based on current mode."""
+        if is_search_off.get():
+            # The workflows and the measure mode launch the kernel.
+            return super().autotune(skip_cache=skip_cache)
         self._maybe_run_input_fn_workflows()
 
         if self.mode == "collect":

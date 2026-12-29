@@ -1850,6 +1850,15 @@ class DeviceIR:
         self._has_atomic_ops: bool | None = None
 
     @property
+    def has_assertions(self) -> bool:
+        """Whether device code checks a value (``torch._assert_async``)."""
+        target = torch.ops.aten._assert_async.msg
+        return any(
+            info.graph.find_nodes(op="call_function", target=target, sort=False)
+            for info in self.graphs
+        )
+
+    @property
     def source_graphs(self) -> list[GraphInfo]:
         """The graphs with every reduction over its whole axis, as traced."""
         return self.graphs if self.unrolled_graphs is None else self.unrolled_graphs

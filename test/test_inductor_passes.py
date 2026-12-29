@@ -12,6 +12,7 @@ import sys
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 import unittest
+from unittest.mock import Mock
 from unittest.mock import patch
 
 import pytest
@@ -388,6 +389,47 @@ class TestTunerProcess(TestCase):
         restored = tuner._Failed.capture(Unpicklable("lost")).restore()
         self.assertIs(type(restored), RuntimeError)
         self.assertRegex(str(restored), r"Unpicklable: lost$")
+
+    def test_lost_context(self):
+        # A launch of the search ended the process's CUDA context, which the next use
+        # of the context reports: the parent gets the error, an earlier one if there is
+        # one, and starts another process for the next search.
+        lost = RuntimeError("CUDA error: device-side assert triggered")
+        search = tuner._Search(
+            *("key", "path", "kernel", "job"),
+            0,
+            0,
+            "pci",
+            {},
+            {},
+            "",
+            None,
+            False,
+            False,
+            {},
+        )
+        for reply, message in (
+            (tuner._Found(helion.Config()), "device-side assert"),
+            (tuner._Failed.capture(ValueError("no config")), "no config"),
+        ):
+            replies: list[object] = []
+            connection = SimpleNamespace(
+                # It takes one search.
+                poll=Mock(side_effect=[True]),
+                recv=lambda: search,
+                send=replies.append,
+            )
+            with (
+                patch.object(tuner, "Connection", return_value=connection),
+                patch.object(tuner, "_set_pdeathsig"),
+                patch.object(tuner, "_in_tuner", False),
+                patch.object(tuner, "_reply", return_value=reply),
+                patch.object(torch.cuda, "synchronize", side_effect=lost),
+            ):
+                tuner.serve(0)
+            (failed,) = replies
+            self.assertIsInstance(failed, tuner._Failed)
+            self.assertIn(message, str(failed.restore()))
 
     def test_out_of_memory(self):
         # Behind another call, copies of that call's arguments may be what does

@@ -233,6 +233,8 @@ Bare host tensors and non-scalar or non-Boolean predicates are rejected.
 Scalar indices on reads and stores must be proved nonnegative after normalizing
 a literal such as `x[-1]`. The proof recognizes direct grid coordinates and
 tile origins, but not an arbitrary displacement such as `out[i + 1]`.
+A tensor index is made of `tile.index` and `hl.arange(n)`, whose ranges it knows,
+by arithmetic that keeps it in the dimension, such as `table[(tile.index + 1) % n]`.
 Unmasked reads also require proof that scalar and tensor indices stay below
 the dimension size.
 A tile slice must have a nonnegative origin. For an unmasked read, the entire

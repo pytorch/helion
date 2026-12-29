@@ -2976,7 +2976,11 @@ class Kernel(Generic[_R]):
         # Fresh traces cannot share bounds, but compatible frontend programs can
         # keep an explicitly selected configuration. No inputs or launchers live
         # here, and the fixed bound avoids growth from arbitrary Python branches.
+        # They have a lock of their own: a lowering of Inductor asks for one with
+        # Dynamo's compile lock held, for which an eager bind may wait that holds
+        # ``_bind_lock``.
         self._fresh_selections: OrderedDict[Hashable, Config] = OrderedDict()
+        self._fresh_selections_lock = threading.Lock()
         self._warned_fresh_selection = False
         self._warned_uncovered_specializations: set[str] = set()
         # Fast dispatch cache: maps a cheap, fine-grained argument key (exact
@@ -6340,7 +6344,6 @@ class Kernel(Generic[_R]):
         with self._bind_lock:
             self._bound_kernels.clear()
             self._opaque_bindings.clear()
-            self._fresh_selections.clear()
             self._dispatch_cache.clear()
             self._prepared_call = None
             # The bindings of a since-changed backend are gone; key by the
@@ -6366,7 +6369,10 @@ class Kernel(Generic[_R]):
                 self._late_descriptor_extractors = {}
                 self._has_specialization_extras = False
                 self._specialization_generation += 1
-                self._reset_generation += 1
+                with self._fresh_selections_lock:
+                    # Together: a binding from before stores none behind this.
+                    self._reset_generation += 1
+                    self._fresh_selections.clear()
                 self._fast_dispatch_schemas = {}
 
     @property
@@ -7722,17 +7728,18 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         )
 
     def _warn_fresh_selection(self) -> None:
-        with self.kernel._bind_lock:
-            if not self.kernel._warned_fresh_selection:
-                self.kernel._warned_fresh_selection = True
-                log.warning(
-                    "Kernel %s selected configs cannot be retained for fresh or evicted "
-                    "bindings with unproved input layouts or custom or opaque "
-                    "config domains. Calls may repeat autotuning. "
-                    "Explicit BoundKernel.set_config "
-                    "remains available.",
-                    self.kernel.name,
-                )
+        with self.kernel._fresh_selections_lock:
+            if self.kernel._warned_fresh_selection:
+                return
+            self.kernel._warned_fresh_selection = True
+        log.warning(
+            "Kernel %s selected configs cannot be retained for fresh or evicted "
+            "bindings with unproved input layouts or custom or opaque "
+            "config domains. Calls may repeat autotuning. "
+            "Explicit BoundKernel.set_config "
+            "remains available.",
+            self.kernel.name,
+        )
 
     def _remember_fresh_selection(self, key: Hashable | None) -> None:
         from ..autotuner.base_cache import should_skip_cache
@@ -7746,7 +7753,7 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         if _immutable_fragment_key(self._config.config) is None:
             self._warn_fresh_selection()
             return
-        with self.kernel._bind_lock:
+        with self.kernel._fresh_selections_lock:
             if self._reset_generation != self.kernel._reset_generation:
                 return
             selections = self.kernel._fresh_selections
@@ -7763,7 +7770,7 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         key = self._fresh_selection_key
         if key is None:
             return None
-        with self.kernel._bind_lock:
+        with self.kernel._fresh_selections_lock:
             if self._reset_generation != self.kernel._reset_generation:
                 return None
             selections = self.kernel._fresh_selections

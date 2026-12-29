@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import contextlib
 import functools
 import gc
@@ -2221,8 +2222,8 @@ def check_max_pool_gradient(
             grad = torch.full(offsets.shape, -0.0, device=DEVICE)
             mask = torch.zeros(*size, device=DEVICE, dtype=torch.bool)
         fn = max_pool_gradient(kernel_size, stride, padding, start, dtype)
-        # The index is indirect: no device assert of it, which a Helion kernel
-        # cannot emit (Inductor's check_bounds), for the scatter and the gather.
+        # The index is indirect: no device assert of it (Inductor's check_bounds),
+        # which a Helion kernel does not make, for the scatter and the gather.
         with config.patch(assert_indirect_indexing=False):
             sources = test.compile(
                 fn,
@@ -2407,10 +2408,55 @@ class TestStridedInputs(InductorBackendTestCase):
             self.assertEqual([t.tolist() for t in got], [[2, 1][-size:], [8, 9, 10]])
 
 
+def check_one_hot(test: InductorBackendTestCase, backend: str) -> None:
+    """The decomposition of one_hot asserts on the device that all class ids are in
+    range. A failed assertion is in test_device_assertions.py: it ends the process."""
+    x = torch.arange(96, device=DEVICE).view(12, 8) % 10
+    # 4,096 ids of rows that are not contiguous: a loop accumulates the two checks.
+    rows = torch.arange(32 * 129, device=DEVICE).view(32, 129) % 1000
+    for fn, ids in (
+        (lambda x: F.one_hot(x, 10), x),
+        (lambda x: F.one_hot(x, 10).float().sum(0), x),
+        (lambda x: F.one_hot(x[:, 1:], 1000).sum((0, 1)), rows),
+        (lambda x: F.one_hot(x[:, 1:4], 10), x),
+        (lambda x: F.one_hot(x, 10), x[:0]),
+    ):
+        sources = test.compile(fn, ids, expected=fn(ids), tol=0, backend=backend)
+        checks = "\n".join(sources).count("torch._assert_async(")
+        test.assertEqual(checks, 2)
+
+
+def check_message_of_an_assertion(test: InductorBackendTestCase, backend: str) -> None:
+    """The source of a kernel is rewritten and put into a string of the module that
+    calls it: a message comes through as it is."""
+    message = 'row __arg0__ of __arg99__: """" 100% \\n \n {x}'
+
+    def fn(x: torch.Tensor) -> torch.Tensor:
+        torch._assert_async(torch.all(x >= 0), message)
+        return x * 2
+
+    x = torch.arange(96.0, device=DEVICE)
+    sources = test.compile(fn, x, expected=x * 2, tol=0, backend=backend)
+    messages = [
+        call.args[1].value
+        for source in sources
+        for call in ast.walk(ast.parse(ast.literal_eval(f'"""{source}"""')))
+        if isinstance(call, ast.Call)
+        and ast.unparse(call.func).endswith("_assert_async")
+    ]
+    test.assertEqual(messages, [message])
+
+
 # The CuTe lane, where CuTe DSL is installed, runs this.
 @skipIfNotCUDA()
 @onlyBackends(["cute"])
 class TestInductorCute(InductorBackendTestCase):
+    def test_one_hot(self):
+        check_one_hot(self, "cute")
+
+    def test_message_of_an_assertion(self):
+        check_message_of_an_assertion(self, "cute")
+
     @pytest.mark.slow
     @needs_native_matmul
     def test_matmul_reduction(self):
@@ -7084,7 +7130,7 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
     @parametrize("case", ["check_bounds", "dynamic_index", "where_index"])
     def test_gather_unsupported(self, case):
         # check_bounds: Inductor checks an index of unknown range, Triton with
-        # tl.device_assert; Helion kernels have none. dynamic_index: x[i] into a
+        # tl.device_assert; Helion kernels do not. dynamic_index: x[i] into a
         # dynamic dim, which a negative i wraps by. where_index: x[arange - 1], at
         # the direct index Where(p0 - 1 < 0, p0 + 9, p0 - 1).
         x = torch.randn(64, 100, device=DEVICE)
@@ -7279,6 +7325,12 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
 
     def test_split_axes(self):
         check_split_axes(self, "triton")
+
+    def test_one_hot(self):
+        check_one_hot(self, "triton")
+
+    def test_message_of_an_assertion(self):
+        check_message_of_an_assertion(self, "triton")
 
     def test_sliding_window_unfold(self):
         check_sliding_window_unfold(self, "triton")

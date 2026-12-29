@@ -158,6 +158,8 @@ def backend_ops(backend: str) -> OrderedSet[str]:
     # Metal inherits a plain multiply, which can fuse with the next add.
     if cls.mul_rn is OpOverrides.mul_rn:
         missing.add("mul_rn")
+    if not get_backend(backend).lowers_device_assertions:
+        missing.add("device_assert_async")
     # hl._div_rn calls the backend's handler even under fast_math.
     handler = type(get_backend(backend).handler_op_overrides())
     if handler.div_rn is HandlerOpOverrides.div_rn:

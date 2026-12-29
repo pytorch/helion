@@ -33,6 +33,7 @@ from torch._inductor.ir import IRNode
 from torch._inductor.ir import Layout
 from torch._inductor.ir import MultiOutputLayout
 from torch._inductor.ir import MutationOutput
+from torch._inductor.ir import NoneLayout
 from torch._inductor.ir import ReinterpretView
 from torch._inductor.ir import TemplateBuffer
 from torch._inductor.ir import TensorBox
@@ -54,10 +55,13 @@ import torch.utils._pytree as pytree
 from torch.utils._sympy.symbol import SymT
 from torch.utils._sympy.symbol import free_symbol_is_type
 
+from ... import exc
+from ...autotuner.base_cache import without_a_search
 from ...language import memory_ops
 from ...language.loops import static_range
 from .._dynamo.higher_order_ops import _rebuild_container_args
 from .._dynamo.higher_order_ops import get_helion_kernel
+from .._dynamo.higher_order_ops import helion_kernel_wrapper_checking
 from .._dynamo.higher_order_ops import helion_kernel_wrapper_functional
 from .._dynamo.higher_order_ops import helion_kernel_wrapper_mutation
 from .._dynamo.higher_order_ops import plain_constant_args
@@ -588,6 +592,84 @@ class HelionTemplateBuffer(TemplateBuffer):
             cloned_inputs=self._cloned_inputs,
         )
 
+    def _checks_on_the_device(self) -> bool:
+        host_function = self._bound_kernel.host_function
+        return host_function is not None and host_function.device_ir.has_assertions
+
+    def _config_without_a_search(self) -> Config:
+        """The config of a kernel that checks a value on the device: the one that an eager
+        call has selected, else the given one, or the first of several given ones that
+        renders.  If none are given, the one that an eager call left in the autotune
+        cache, else the default.  ``force_autotune`` sets given ones and the cache aside.
+        A search would launch the kernel on the example inputs, zeros or random numbers,
+        for which the check may fail where it holds for those of the call: that ends the
+        CUDA context."""
+        bound = self._bound_kernel
+        if (config := bound._config) is not None:
+            return config
+        if (config := bound._retained_fresh_selection()) is not None:
+            return config
+        if (config := bound._user_provided_config()) is not None:
+            return config
+        if bound.kernel._selects_given_config():
+            config = self._first_given_config()
+        elif (cached := self._cached_config()) is not None:
+            return cached
+        else:
+            tuner = self._tuning_kernel()
+            with self._call_facts(tuner):
+                config = tuner._unsearched_default_config()
+        log.info(
+            "%s checks a value on the device: no search, which would launch it on "
+            "example inputs. Runs %s",
+            bound.kernel.name,
+            config,
+        )
+        return config
+
+    def _first_given_config(self) -> Config:
+        given = self._bound_kernel.kernel.configs
+        if (admit := self._bound_kernel.settings.autotune_config_filter) is not None:
+            given = [each for each in map(admit, given) if each is not None]
+        if not given:
+            raise exc.NoConfigFound(": autotune_config_filter drops each given one")
+        return next(filter(self._renders, given), given[0])
+
+    def _cached_config(self) -> Config | None:
+        """The config that the autotune cache has for an eager call, by whose key it is
+        asked: this kernel has no search under the facts of a render (``_call_facts``),
+        which would have written one by their key."""
+        assert self._autotune_args is not None
+        bound = self._bound_kernel
+        try:
+            with without_a_search():
+                config = bound.env.backend.autotune(
+                    bound,
+                    bound.kernel.normalize_args(*self._autotune_args),
+                    force=False,
+                )
+        except exc.NoConfigFound:
+            return None
+        # A cache of the application may give one of another structural policy.
+        config = bound._normalize_config(config)
+        if self._renders(config):
+            return config
+        log.warning(
+            "%s checks a value on the device, and this compiled function cannot have the "
+            "config that the autotune cache holds, %s: it runs the default config",
+            bound.kernel.name,
+            config,
+        )
+        return None
+
+    def _renders(self, config: Config) -> bool:
+        """Whether the backend accepts ``config`` for this kernel."""
+        try:
+            self._build_and_unparse(config, rename_with_placeholders=True)
+        except (exc.BackendUnsupported, exc.InvalidConfig):
+            return False
+        return True
+
     def _tunes_on_own_binding(self) -> bool:
         """Whether the lowering tunes through a binding of its own
         (``_tuning_kernel``): its binding is the kernel's cached one, which
@@ -632,6 +714,7 @@ class HelionTemplateBuffer(TemplateBuffer):
         use_fusion_autotune = (
             self._autotune_args is not None
             and hook_outputs
+            and bk.settings.torch_compile_fusion
             and bk.settings.autotune_with_torch_compile_fusion
         )
         # A config tuned under the render's facts is cached by them, on disk
@@ -643,7 +726,9 @@ class HelionTemplateBuffer(TemplateBuffer):
             if bk.reads_inductor_call_facts
             else ()
         )
-        if use_fusion_autotune:
+        if self._checks_on_the_device() and self._autotune_args is not None:
+            cfg = self._config_without_a_search()
+        elif use_fusion_autotune:
             fusion_key = (tuple(sorted(hook_outputs.items())), facts)
             bk_cache = self._fusion_config_cache.get(bk)
             if bk_cache is not None and fusion_key in bk_cache:
@@ -1020,6 +1105,8 @@ class HelionTemplateBuffer(TemplateBuffer):
         )
         buf.allow_prologue_fusion = prologue_enabled
         buf.allow_epilogue_fusion = fusion_enabled
+        if buf._checks_on_the_device():
+            _DeviceCheck(buf)
         for inp in mutated_nodes:
             V.graph.never_reuse_buffers.add(inp.get_name())
 
@@ -2349,6 +2436,27 @@ def lower_helion_kernel(
     return result
 
 
+class _DeviceCheck(ExternKernel):
+    """Reads the kernel of ``buffer`` for the check that it makes.  Inductor removes a
+    template whose results nothing reads: it asks extern kernels for side effects, and no
+    template.  This one has no code."""
+
+    def __init__(self, buffer: HelionTemplateBuffer) -> None:
+        super().__init__(None, NoneLayout(device=buffer.get_device()), [buffer])
+        self.name = V.graph.register_buffer(self)
+        V.graph.register_operation(self)
+
+    def should_allocate(self) -> bool:
+        return False
+
+    def has_side_effects(self) -> bool:
+        return True
+
+    def codegen(self, wrapper: PythonWrapperCodegen) -> None:
+        pass
+
+
+@register_lowering(helion_kernel_wrapper_checking, type_promotion_kind=None)
 @register_lowering(helion_kernel_wrapper_functional, type_promotion_kind=None)
 def lower_helion_kernel_functional(
     *,
