@@ -2900,6 +2900,28 @@ class TestMatmulFusion(TestCase):
         self.assertIn("torch.addmm(", dot)
         self.assertNotIn("torch.relu(", dot)
 
+    @unittest.skipUnless(
+        hasattr(config, "avoid_modular_indexing"),
+        "Inductor has no option avoid_modular_indexing",
+    )
+    def test_an_operand_whose_reindex_is_refused_is_stored(self):
+        # The loops of the matmul read s at y % 16 and r % 32. Under the option Inductor
+        # refuses them.
+        def fn(x, s, w):
+            return (x * s).reshape(128, 256) @ w
+
+        args = [
+            cuda_tensor(*shape, dtype=torch.bfloat16)
+            for shape in ((8, 16, 8, 32), (1, 16, 1, 32), (256, 128))
+        ]
+        (dot,) = helion_sources(fn, *args, avoid_modular_indexing=False)
+        self.assertIn("% 16", dot)
+        self.assertIn("torch.addmm(", dot)
+        operand, dot = helion_sources(fn, *args, avoid_modular_indexing=True)
+        self.assertIn(" * ", operand)
+        self.assertIn("torch.addmm(", dot)
+        self.assertNotIn(" * ", dot)
+
 
 class TestMatmulPlan(TestCase):
     @skipUnlessBackends(["cute"])
