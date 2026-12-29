@@ -308,6 +308,9 @@ class CuteCodegenState:
         int, dict[str, tuple[int | None, int | None, int | None]]
     ] = dataclasses.field(default_factory=dict)
     wrapper_plans: list[dict[str, object]] = dataclasses.field(default_factory=list)
+    # The storages that the kernel only loads from, None until the first question
+    # (``memory_ops._cute_only_loaded``).
+    storages_never_written: frozenset[torch.UntypedStorage] | None = None
     # The TMA-load warps' bulk L2 prefetches (``cute_mma._build_tma_l2_prefetch``),
     # emptied when the host wrapper does not bake the tensor layouts
     # (``CuteBackend.finalize_host_statements``).
@@ -841,12 +844,13 @@ class CuteLaneState:
     vloop_sink_stores: dict[str, CuteVloopStoreFact] = dataclasses.field(
         default_factory=dict
     )
-    # The hoisted tile packets loaded by a predicated load, which leaves
-    # zeros where the packet's guard fails (``LanePacketEmitter.hoist_load``
-    # under ``cute_guarded_lanes``): their lanes take no select against the
-    # mask.  Each with the load it is where that guard is known to hold, as
-    # a template over its ``{pointer}`` (``guarded_lanes`` renders it for a
-    # packet whose whole predicate the guard of its store implies).
+    # The hoisted packets of a tile or a rolled row loaded by a predicated load,
+    # which leaves zeros where the packet's guard fails
+    # (``LanePacketEmitter.hoist_load`` under ``cute_guarded_lanes``): their
+    # lanes take no select against the mask.  Each with the load it is where
+    # that guard is known to hold, as a template over its ``{pointer}``
+    # (``guarded_lanes`` renders it for a packet whose whole predicate the
+    # guard of its store implies).
     zero_filled_packets: dict[str, str] = dataclasses.field(default_factory=dict)
     # The hoisted packets of a looped reduction whose lanes take no select
     # although their guard turns threads off: no consumer observes those
@@ -878,6 +882,9 @@ class CuteLaneState:
     # guarded packets predicated, zeros where the guard fails: a part of a cat
     # a channel does not read issues no load.
     vector_row_lanes: dict[str, str] = dataclasses.field(default_factory=dict)
+    # The other lane loops of such rows, which load along the row through an index
+    # (``cute_indexed_packets``): the same for the tensors that the kernel only loads.
+    indexed_row_lanes: dict[str, str] = dataclasses.field(default_factory=dict)
     # ``cute_vloop_sink`` shaped the code ahead of the sink (it kept the
     # vectorized grid axis on thread x, or respelled a flattened tile's index
     # for it); when no V-loop is sunk after all, codegen restarts with the

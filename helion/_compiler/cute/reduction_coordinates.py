@@ -25,19 +25,27 @@ from torch._inductor.ir import Reduction
 from torch.fx import Node
 
 from ...language import _tracing_ops
+from ...language import matmul_ops
 from ...language import memory_ops
 from ...language import tile_ops
+from ..compile_environment import CompileEnvironment
 from ..device_ir import ForLoopGraphInfo
 from ..device_ir import ReductionLoopGraphInfo
 from ..device_ir import RootGraphInfo
 from ..device_ir import control_flow_parent_entries
 from ..inductor_lowering import ReductionLowering
+from ..matmul_utils import matmul_contraction_block_ids
+from .indexing import is_cute_unit_stride_iota_index
 from .matmul_utils import SHAPE_QUERY_TARGETS
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from collections.abc import Iterable
     from collections.abc import Iterator
+    from collections.abc import Sequence
 
-    from ..compile_environment import CompileEnvironment
+    from ...runtime.config import Config
+    from ..device_ir import DeviceIR
     from ..device_ir import GraphInfo
     from ..generate_ast import GenerateAST
 
@@ -49,6 +57,147 @@ def reduced_block_ids(codegen: GenerateAST) -> set[int]:
         for graph in codegen.codegen_graphs
         for node in graph.graph.nodes
         if isinstance(lowering := node.meta.get("lowering"), ReductionLowering)
+    }
+
+
+def combined_block_ids(codegen: GenerateAST) -> set[int]:
+    """The blocks that the kernel reduces, scans or contracts, by canonical id.
+    A full slice over any other one is a row that it only copies or fills."""
+    env = CompileEnvironment.current()
+    spec = env.config_spec
+    return {
+        env.canonical_block_id(block_id)
+        for block_id in (
+            *reduced_block_ids(codegen),
+            *spec.cute_user_reduce_block_ids,
+            *spec.cute_scanned_block_ids,
+            *matmul_contraction_block_ids(),
+        )
+    }
+
+
+def rows_stored_by_index(codegen: GenerateAST) -> set[int]:
+    """The blocks of the rows that the kernel only copies, to where an index
+    tensor says (``cache[index[y], :] = ...``), by canonical id."""
+    return {
+        block_id
+        for graph in codegen.codegen_graphs
+        for node in graph.graph.find_nodes(op="call_function", target=memory_ops.store)
+        if any(map(_places_elements, _subscript(node)))
+        for block_id in _rows_of(node.args[2])
+    } - combined_block_ids(codegen)
+
+
+def loads_indexed_packets(config: Config, codegen: GenerateAST, row: int) -> bool:
+    """Whether the config loads packets in the row of the block ``row`` wherever
+    ``chunk_lanes`` proves them (``cute_indexed_packets``).  A row that is only
+    copied, to where an index says, is the affine packet pass's, which stores
+    packets through an index as well.  An unversioned AOT bundle launches its code
+    for inputs at any address (``ConfigSpec.unversioned_aot_code``): none there."""
+    env = CompileEnvironment.current()
+    return (
+        config.config.get("cute_indexed_packets") is True
+        and not env.config_spec.unversioned_aot_code
+        and env.canonical_block_id(row) not in rows_stored_by_index(codegen)
+    )
+
+
+def rows_loaded_by_index(
+    graphs: Iterable[GraphInfo], takes: Callable[[torch.Tensor], bool] | None = None
+) -> set[int]:
+    """The blocks of the rows, by canonical id, along which a load reads through an
+    index tensor other than the row's own index: a transposed row ``x[64 * (r //
+    32) + r % 32]``, a row at a gathered base ``x[1024 * idx[tile_y][:, None] +
+    r]``.  A gathered row ``x[idx[tile_y], :]`` is the affine packet pass's, and
+    no lanes step through the scales of a product (``_holds_scales``).  With
+    ``takes`` only the loads of the host tensors it accepts count."""
+
+    def counts(source: object) -> bool:
+        if takes is None:
+            return True
+        tensor = source.meta.get("val") if isinstance(source, Node) else None
+        return isinstance(tensor, torch.Tensor) and takes(tensor)
+
+    return {
+        block_id
+        for info in graphs
+        for node in info.graph.find_nodes(op="call_function", target=memory_ops.load)
+        if not _holds_scales(node) and counts(node.args[0])
+        for index in filter(_places_elements, _subscript(node))
+        for block_id in _rows_of(index)
+    }
+
+
+def rows_loaded_under_a_mask(graphs: Iterable[GraphInfo]) -> set[int]:
+    """The blocks of the rows, by canonical id, that a load with an ``extra_mask``
+    reads: a part of a cat under its channel range."""
+    return {
+        block_id
+        for info in graphs
+        for node in info.graph.find_nodes(op="call_function", target=memory_ops.load)
+        if (node.args[2] if len(node.args) > 2 else node.kwargs.get("extra_mask"))
+        is not None
+        for block_id in _rows_of(node)
+    }
+
+
+def loads_rows_by_index(device_ir: DeviceIR) -> bool:
+    """Whether the kernel has a load that ``cute_indexed_packets`` is for: one along
+    a row, that the kernel reduces or copies, through an index tensor or, in a row
+    that ``reduction_loops`` rolls, under a mask.  (A tile and a persistent row
+    under a mask load packets without it.)  Structure only: whether the kernel may
+    also write the loaded tensor depends on the call, and a config of one call is
+    good for another."""
+    env = CompileEnvironment.current()
+    rolled = env.config_spec.rollable_reduction_block_ids()
+    return bool(
+        rows_loaded_by_index(device_ir.graphs)
+        or rows_loaded_under_a_mask(device_ir.graphs)
+        & {env.canonical_block_id(block_id) for block_id in rolled}
+    )
+
+
+def _holds_scales(node: Node) -> bool:
+    """Whether the value of ``node`` is only the scales of ``hl.dot_scaled``, one for
+    32 columns of an operand, which the product reads where it needs them."""
+    return all(
+        user.target is matmul_ops.dot_scaled
+        and {i for i, arg in enumerate(user.args) if arg is node} <= {1, 4}
+        for user in node.users
+    )
+
+
+def _subscript(node: Node) -> Sequence[object]:
+    index = node.args[1] if len(node.args) > 1 else None
+    return index if isinstance(index, (list, tuple)) else ()
+
+
+def _places_elements(index: object) -> bool:
+    """Whether ``index`` is a tensor that no row steps through by itself."""
+    return (
+        isinstance(index, Node)
+        and isinstance(index.meta.get("val"), torch.Tensor)
+        and not is_cute_unit_stride_iota_index(index)
+    )
+
+
+def _rows_of(node: object) -> set[int]:
+    """The rows that the value of ``node`` spans, by canonical id."""
+    value = node.meta.get("val") if isinstance(node, Node) else None
+    if not isinstance(value, torch.Tensor):
+        return set()
+    env = CompileEnvironment.current()
+    # A power-of-two rdim is a plain int (``padded_extent_dim``), which
+    # ``resolve_block_id`` matches to its reduction block.
+    blocks = {
+        env.resolve_block_id(size)
+        for size in value.shape
+        if not env.known_equal(size, 1)
+    }
+    return {
+        env.canonical_block_id(block_id)
+        for block_id in blocks
+        if block_id is not None and env.block_sizes[block_id].reduction
     }
 
 

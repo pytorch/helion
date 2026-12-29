@@ -1727,6 +1727,11 @@ class ConfigSpec:
         # (``guarded_lanes.has_guarded_lane_sites``), so
         # ``cute_guarded_lanes`` is tunable at every extent.
         self.cute_guarded_lane_sites = False
+        # Set by DeviceIR analysis: a load along a reduced or copied row through an
+        # index tensor or, in a row that ``reduction_loops`` can roll, under a mask
+        # (``reduction_coordinates.loads_rows_by_index``), so
+        # ``cute_indexed_packets`` is tunable.
+        self.cute_indexed_row_sites = False
         # Set by DeviceIR analysis: an fp32 ``torch.maximum`` / ``minimum``
         # of two tensors (``handler_ops.has_fp32_extrema``), so
         # ``cute_fmnmx_extrema`` is tunable.

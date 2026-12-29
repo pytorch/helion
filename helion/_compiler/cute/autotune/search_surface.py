@@ -6115,6 +6115,19 @@ def normalize_knobs(
     )
     _normalize_gated_boolean(
         config,
+        "cute_indexed_packets",
+        # Structure only: whether an index steps by one over a vector's lanes
+        # depends on the config's widths.
+        enabled=config_spec.cute_indexed_row_sites,
+        requirement=(
+            "a load along a reduced or copied row through an index tensor or, "
+            "in a row that reduction_loops can roll, with an extra_mask"
+        ),
+        fix_invalid=fix_invalid,
+        fill=False,
+    )
+    _normalize_gated_boolean(
+        config,
         "cute_fmnmx_extrema",
         enabled=fmnmx_extrema_offered(config_spec),
         requirement=(
@@ -8228,6 +8241,10 @@ def cute_flat_fields(
             # extent) the pass leaves the code as it is (``guard_lanes``);
             # a padded packet still loads predicated.
             fields["cute_guarded_lanes"] = BooleanFragment()
+        if config_spec.cute_indexed_row_sites:
+            # Packets through an index, or under a mask, that is proven one
+            # packet's; the same elements and values.
+            fields["cute_indexed_packets"] = BooleanFragment()
         if fmnmx_extrema_offered(config_spec):
             # An fp32 maximum / minimum as one FMNMX.NaN instead of two
             # compares and a select; the same values but for the sign of a

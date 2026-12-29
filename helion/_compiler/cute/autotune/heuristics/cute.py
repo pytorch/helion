@@ -5997,6 +5997,8 @@ class _CuteColumnSeedHeuristic(AutotunerHeuristic):
     CACHE_SPECIALIZATION_FACTS = frozenset({"input_tensor_metadata"})
     # The input dtypes the seeds load as one 16-byte vector per thread.
     SEED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+    # The rows of a thread that a pass over the row lanes unrolls.
+    LANE_UNROLL = 8
 
     @classmethod
     def _shape_seeds(
@@ -6163,8 +6165,8 @@ class _CuteColumnSeedHeuristic(AutotunerHeuristic):
     ) -> Config:
         """A coalesced seed: ``block_sizes`` and ``num_threads`` by block id,
         the vector width ``vec`` on the column block, a strided lane layout on
-        the reduced one, ``cute_vloop_sink`` and the row lane loop unrolled 8
-        deep, and the other ``knobs``."""
+        the reduced one, ``cute_vloop_sink`` and the row lane loop unrolled
+        ``LANE_UNROLL`` deep, and the other ``knobs``."""
         return Config.from_dict(
             {
                 "block_sizes": _seq_config_list(spec.block_sizes, block_sizes),
@@ -6176,7 +6178,7 @@ class _CuteColumnSeedHeuristic(AutotunerHeuristic):
                     spec.cute_lane_layouts, {reduced_block_id: "strided"}
                 ),
                 "cute_vloop_sink": True,
-                "cute_lane_unroll": 8,
+                "cute_lane_unroll": _CuteColumnSeedHeuristic.LANE_UNROLL,
                 **knobs,
             }
         )
@@ -7136,22 +7138,25 @@ class CuteGatheredSplitColumnHeuristic(_CuteColumnSeedHeuristic):
     a seed the search is a draw: on GB300 two of eight cold searches of the
     2f4a2365eba8 kernel above ended at 8.0 and 11.1 us, against 5.3-6.9 for
     the others, all on scalar lanes (the search floors the split axis at 4
-    splits per CTA, ``raise_grid_block_minimums``). Seed one split per CTA,
-    the column tile as 8 threads of 16-byte packets (64 bf16 columns),
-    ``ROW_THREADS`` row threads with a strided lane layout over the split's
-    rows (up to ``ROWS`` per chunk), sinking on and the row lane loop
-    unrolled 8 deep, as the column seeds do: 6.34 us for that kernel
-    (trace timer, kernel alone), against 7.50 for its best past search
-    config and 7.3-8.6 for the split column heuristic's shapes (the commit
-    that added it has the other kernels).
+    splits per CTA, ``raise_grid_block_minimums``).
+
+    Seed one split and one row of the other grid axes per CTA, sinking on, and
+    let the extents and the device size the rest:
+
+    - the column tile is a cache line of packets, a thread each, or the columns
+      where they are fewer, and halves while the grid leaves SMs idle;
+    - the row threads, a strided lane layout, are as many as the rows feed while
+      every CTA of the grid is resident at once: more leave CTAs to a second
+      wave;
+    - a chunk is the rows that the lane loop unrolls, ``LANE_UNROLL`` for each
+      row thread, and the carried sum combines once, after the row loop.
     """
 
     name = "cute_gathered_split_column"
     # After the others (a seed only).
     priority = 107
-    COLUMN_THREADS = 8
-    ROW_THREADS = 16
-    ROWS = 128
+    # The row threads follow from the SM count.
+    CACHE_SPECIALIZATION_FACTS = frozenset({"input_tensor_metadata", "device_num_sm"})
 
     @classmethod
     def _match(
@@ -7235,7 +7240,11 @@ class CuteGatheredSplitColumnHeuristic(_CuteColumnSeedHeuristic):
         column_block_id, reduced_block_id, source = match
         vec = _cute_tile_seed_vec_width_for_dtype(source.dtype)
         sunk = flat_gather_lane.flat_gather_sink_vec_width(
-            env, device_ir, {column_block_id}, {reduced_block_id}
+            env,
+            device_ir,
+            {column_block_id},
+            {reduced_block_id},
+            lane_invariant_loads=True,
         )
         # The sink proves one packet width for every gather of the loop (16
         # bytes of the widest dtype): a seed of other packets would not sink.
@@ -7246,16 +7255,70 @@ class CuteGatheredSplitColumnHeuristic(_CuteColumnSeedHeuristic):
         return match
 
     @classmethod
+    def register_facts(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> frozenset[CompilerHeuristicSpecializationFact]:
+        """The shared hook's facts and, for every kernel ``_match`` takes, the SM
+        count, which can decide whether the heuristic fires at all: 128 CTAs of 64
+        bf16 columns, under blocks of at most 32, get no seed on 114 SMs, and one
+        of 32 columns on 132.  ``CACHE_SPECIALIZATION_FACTS`` does not key a
+        binding that the heuristic did not fire for."""
+        facts = super().register_facts(env, device_ir)
+        if (
+            env.settings.disable_autotuner_heuristics
+            or cls._match(env, device_ir) is None
+        ):
+            return facts
+        sm_count: frozenset[CompilerHeuristicSpecializationFact] = frozenset(
+            {"device_num_sm"}
+        )
+        return facts | sm_count
+
+    @classmethod
     def get_seed_configs(
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> list[Config]:
         plan = cls._plan(env, device_ir)
         if plan is None:
             return []
+        spec = env.config_spec
+        column_block_id, reduced_block_id, source = plan
+        blocks = {item.block_id: item for item in spec.block_sizes}
+        vec = _cute_tile_seed_vec_width_for_dtype(source.dtype)
+        columns = max(1, blocks[column_block_id].size_hint)
+        rows = next_power_of_2(max(1, blocks[reduced_block_id].size_hint))
+        others = math.prod(
+            -(-max(1, item.size_hint) // item.min_size)
+            for item in spec.block_sizes
+            if item.block_id not in (column_block_id, reduced_block_id)
+        )
+        num_sm = _device_num_sm(env)
+        # (The column tile rounds up: 48 columns of bf16 hold a tile of 64.)
+        line = CuteStridedReductionHeuristic.STREAM_LINE_BYTES // PACKET_BYTES
+        column_threads = max(1, min(line, next_power_of_2(columns) // vec))
+        ctas = others * -(-columns // (column_threads * vec))
+        while num_sm is not None and ctas < num_sm and column_threads > 1:
+            column_threads //= 2
+            ctas = others * -(-columns // (column_threads * vec))
+        threads = column_threads * max(1, rows // cls.LANE_UNROLL)
+        while threads > column_threads and (
+            threads > MAX_THREADS_PER_BLOCK
+            or num_sm is not None
+            and num_sm * resident_ctas_per_sm(threads, 0) < ctas
+            and resident_ctas_per_sm(threads // 2, 0) > resident_ctas_per_sm(threads, 0)
+        ):
+            threads //= 2
+        row_threads = threads // column_threads
+        knobs: dict[str, object] = {}
+        if reduced_block_id in spec.cute_carried_tile_sum_blocks:
+            knobs["cute_defer_tile_reduce"] = True
         return cls._shape_seeds(
-            env.config_spec,
+            spec,
             plan,
-            ((cls.COLUMN_THREADS, cls.ROW_THREADS, cls.ROWS),),
+            ((column_threads, row_threads, row_threads * cls.LANE_UNROLL),),
+            vec=vec,
+            blocks=None,
+            **knobs,
         )
 
 

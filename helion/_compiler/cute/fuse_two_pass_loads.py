@@ -79,7 +79,6 @@ from ._ast_pass_utils import loop_live_end
 from ._ast_pass_utils import names_read
 from ._ast_pass_utils import substitute_names
 from ._ast_pass_utils import tensor_roots_may_alias
-from .cache_policy_loads import _CUTE_CACHE_LOAD_HELPER_NAMES
 from .packet_access import call_write_roots
 from .packet_access import is_store_call as _is_store_call  # noqa: F401
 from .packet_access import match_packet_access
@@ -100,6 +99,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Collection
     from collections.abc import Mapping
+    from collections.abc import Set as AbstractSet
 
 # Elements of a thread's register cache under ``"auto"`` reloads: a sweep
 # group whose cache would hold more reloads from memory instead.
@@ -500,10 +500,12 @@ def _arch_scalar_dtype(node: ast.AST) -> str | None:
     return access.carrier if access is not None and access.kind == "arch_load" else None
 
 
-def _load_kind(node: ast.AST) -> str | None:
+def _load_kind(node: ast.AST, predicated: AbstractSet[str] = frozenset()) -> str | None:
     """Classify the load shape into ``"masked"`` / ``"unmasked"`` / ``"vec"``.
 
-    Returns None when ``node`` doesn't look like a gmem load we can fuse.
+    Returns None when ``node`` doesn't look like a gmem load we can fuse.  A packet
+    with a predicate (``_cute_load_v16b_if``) is one only of tensors in ``predicated``,
+    those that the kernel never writes.
     """
     node = _unwrap_persistent_branch_vec_load(node)
     if _looks_like_tracked_load(node) is not None:
@@ -512,7 +514,7 @@ def _load_kind(node: ast.AST) -> str | None:
     # (``(ptr).load()`` has no hint kwargs), so "vec" additionally requires
     # a VectorType dtype argument; scalar arch loads fall through to
     # "unmasked" and cache in the dtype they name (``_arch_scalar_dtype``).
-    if _vec_width(node) is not None:
+    if _vec_width(node, predicated) is not None:
         return "vec"
     if (call := _looks_like_unmasked_load(node)) is not None:
         # A ``cute.arch.load`` caches as a scalar only in a scalar dtype it
@@ -527,14 +529,22 @@ def _load_kind(node: ast.AST) -> str | None:
     return None
 
 
-def _vec_width(node: ast.AST) -> int | None:
-    """Extract the V from ``cute.arch.load(ptr, ir.VectorType.get([V], ...))``
-    or its L2-hinted helper form.
+def _vec_width(node: ast.AST, predicated: AbstractSet[str] = frozenset()) -> int | None:
+    """Extract the V from ``cute.arch.load(ptr, ir.VectorType.get([V], ...))``,
+    its L2-hinted helper form or, of tensors in ``predicated``, the one with a mask
+    (``_cute_load_v16b_if(ptr, mask, ir.VectorType.get([V], ...))``), whose lanes
+    are zeros where it fails.
 
     Returns None when the expression isn't a recognised vec load.
     """
     access = match_packet_access(node)
-    if access is not None and access.kind in ("packet", "hinted_packet"):
+    if access is not None and (
+        access.kind in ("packet", "hinted_packet")
+        or (
+            access.kind == "masked_packet"
+            and _tensor_arg_roots(node, predicated) is not None
+        )
+    ):
         return access.width
     return None
 
@@ -702,17 +712,19 @@ def _scalar_load_ptr_text(node: ast.AST) -> str | None:
 
 def _plain_vec_load_spelling(node: ast.AST) -> ast.AST:
     """A cache-hinted vector load helper call respelled as the plain
-    ``cute.arch.load(ptr, vec_type)`` it stands for, so the hinted and
-    unhinted twins of one load match across sweeps; other nodes unchanged."""
-    if (
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id in _CUTE_CACHE_LOAD_HELPER_NAMES
-    ):
-        plain = cast("ast.Call", clone_ast(node))
+    ``cute.arch.load(ptr, vec_type)`` it stands for, and a predicated one
+    without its hint, so the hinted and unhinted twins of one load match
+    across sweeps; other nodes unchanged."""
+    access = match_packet_access(node)
+    if access is None or access.kind not in ("hinted_packet", "masked_packet"):
+        return node
+    plain = cast("ast.Call", clone_ast(node))
+    if access.kind == "masked_packet":
+        # The hint follows the pointer, the mask and the vector type.
+        del plain.args[3:]
+    else:
         plain.func = cast("ast.expr", expr_from_string("cute.arch.load"))
-        return plain
-    return node
+    return plain
 
 
 def _scalar_load_key(node: ast.AST, tensor_dtypes: dict[str, str]) -> str | None:
@@ -805,7 +817,7 @@ def _contains_arch_attribute(node: ast.AST) -> bool:
 
 def _tensor_arg_roots(
     node: ast.AST,
-    tensor_names: set[str],
+    tensor_names: AbstractSet[str],
 ) -> frozenset[str] | None:
     """Return kernel tensor arguments whose storage an expression addresses.
 
@@ -1376,6 +1388,7 @@ class _CuteFuseTwoPassLoads:
         forwardable_tensors: Collection[str] = (),
         carry_vector_values: bool = True,
         cache_gathers: bool = False,
+        predicated_tensors: AbstractSet[str] = frozenset(),
     ) -> None:
         super().__init__()
         self._counter = 0
@@ -1434,6 +1447,8 @@ class _CuteFuseTwoPassLoads:
         # "cutlass.Float32"); resolves the cache dtype for unmasked
         # scalar loads.
         self._tensor_dtypes = tensor_dtypes or {}
+        # The tensors whose packets with a predicate are cached (``_load_kind``).
+        self._predicated = predicated_tensors
         # Per-axis thread dims for the CUDA thread block.  Used by the
         # SMEM-backed cache path to (a) size the SMEM allocation by
         # total thread count and (b) emit a linear per-thread slot
@@ -1445,6 +1460,9 @@ class _CuteFuseTwoPassLoads:
         )
         self._thread_block_dims = dims
         self._thread_count = dims[0] * dims[1] * dims[2]
+
+    def _load_kind(self, node: ast.AST) -> str | None:
+        return _load_kind(node, self._predicated)
 
     def _canonical_aliases(self, local: dict[str, str]) -> dict[str, str]:
         """Resolve aliases proved by explicit copy assignments."""
@@ -1924,7 +1942,7 @@ class _CuteFuseTwoPassLoads:
             )
             for index, inner in enumerate(vloop.body):
                 if not (
-                    is_name_assign(inner) and _load_kind(inner.value) == "unmasked"
+                    is_name_assign(inner) and self._load_kind(inner.value) == "unmasked"
                 ):
                     continue
                 definitions = self._pure_definitions_before(
@@ -1992,7 +2010,7 @@ class _CuteFuseTwoPassLoads:
             for index, inner in enumerate(vloop.body):
                 if not (
                     is_name_assign(inner)
-                    and _load_kind(inner.value) in ("masked", "unmasked")
+                    and self._load_kind(inner.value) in ("masked", "unmasked")
                 ):
                     continue
                 definitions = self._pure_definitions_before(
@@ -2086,7 +2104,7 @@ class _CuteFuseTwoPassLoads:
             return False
         if is_pure_expression(statement.value):
             return True
-        return _load_kind(statement.value) is not None and all(
+        return self._load_kind(statement.value) is not None and all(
             _is_proven_relocatable_call(node, allow_load=True)
             or call_path_str(node.func) == _PERSISTENT_BRANCH_VEC_LOAD
             for node in ast.walk(statement.value)
@@ -3083,13 +3101,15 @@ class _CuteFuseTwoPassLoads:
                     and len(s.targets) == 1
                     and isinstance(s.targets[0], ast.Name)
                 ):
-                    kind = _load_kind(s.value)
+                    kind = self._load_kind(s.value)
                     if kind is None:
                         continue
                     dtype = self._dtype_for_load_kind(s.value, kind)
                     if dtype is None:
                         continue
-                    v_width = _vec_width(s.value) if kind == "vec" else 1
+                    v_width = (
+                        _vec_width(s.value, self._predicated) if kind == "vec" else 1
+                    )
                     if kind == "vec" and v_width is None:
                         continue
                     first_definitions = self._pure_definitions_before(
@@ -3171,7 +3191,7 @@ class _CuteFuseTwoPassLoads:
                     # As for a tracked load: the dtype a masked load's default
                     # or a ``cute.arch.load`` names (an fp8 raw byte is a
                     # Uint8), else the tensor's.
-                    kind = _load_kind(load.value)
+                    kind = self._load_kind(load.value)
                     dtype = (
                         self._dtype_for_load_kind(load.value, kind)
                         if kind is not None
@@ -3251,7 +3271,7 @@ class _CuteFuseTwoPassLoads:
                         and len(s.targets) == 1
                         and isinstance(s.targets[0], ast.Name)
                     ):
-                        kind = _load_kind(s.value)
+                        kind = self._load_kind(s.value)
                         if kind is None:
                             continue
                         # A fused vector load is deleted, and the reads of its
@@ -3426,7 +3446,9 @@ class _CuteFuseTwoPassLoads:
                 scope_loads: dict[int, str] = {}
                 for index in range(first_loop_index + 1, sweeps[-1][0]):
                     statement = new_body[index]
-                    if not (is_name_assign(statement) and _load_kind(statement.value)):
+                    if not (
+                        is_name_assign(statement) and self._load_kind(statement.value)
+                    ):
                         continue
                     key = _canonical_load_text(
                         statement.value,
@@ -3734,7 +3756,7 @@ class _CuteFuseTwoPassLoads:
                             )
                         )
                         continue
-                    if _load_kind(s.value) is None:
+                    if self._load_kind(s.value) is None:
                         continue
                     key = first_keys.get(id(s))
                     if key is None:
@@ -3884,7 +3906,7 @@ class _CuteFuseTwoPassLoads:
                         and len(s.targets) == 1
                         and isinstance(s.targets[0], ast.Name)
                     ):
-                        kind = _load_kind(s.value)
+                        kind = self._load_kind(s.value)
                         if kind is not None:
                             key = matched_by_index.get(statement_index)
                             if key is None:
@@ -4114,6 +4136,7 @@ def fuse_two_pass_loads(
     forwardable_tensors: Collection[str] = (),
     carry_vector_values: bool = True,
     cache_gathers: bool = False,
+    predicated_tensors: AbstractSet[str] = frozenset(),
 ) -> list[ast.stmt]:
     """Apply two-pass load fusion to a list of statements (the device kernel
     body). Returns the (possibly modified) body.
@@ -4169,6 +4192,9 @@ def fuse_two_pass_loads(
     as the load's token.  Off, such a gather reloads in every sweep, as the
     cache's register cost then stays what it was.
 
+    ``predicated_tensors`` names the tensors that the kernel never writes: their
+    packets with a predicate are cached as others are, with zeros where it fails.
+
     ``forwardable_tensors`` names kernel-local scratch tensors
     (``scratch_tensors.kernel_local_scratch``).  A later sweep's load of what
     a first sweep stored into one reads the stored value from the cache, as
@@ -4195,5 +4221,6 @@ def fuse_two_pass_loads(
         forwardable_tensors=forwardable_tensors,
         carry_vector_values=carry_vector_values,
         cache_gathers=cache_gathers,
+        predicated_tensors=predicated_tensors,
     )
     return transformer.transform(body)

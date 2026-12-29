@@ -782,9 +782,16 @@ class NodeArgsGraphInfo(GraphInfo):
     def _carried_initials(self, state: CodegenState) -> dict[int, str]:
         """The initial variable of each loop output, per output index, that
         the phi after the loop merges the output with (the carried values)."""
+        return {index: name for index, name, _ in self._carried(state)}
+
+    def _carried_values(self, state: CodegenState) -> dict[str, object]:
+        """The FX value of each variable of ``_carried_initials``."""
+        return {name: phi.meta.get("val") for _, name, phi in self._carried(state)}
+
+    @staticmethod
+    def _carried(state: CodegenState) -> Iterator[tuple[int, str, torch.fx.Node]]:
         if state.fx_node is None:
-            return {}
-        initials: dict[int, str] = {}
+            return
         for user in state.fx_node.users:
             if user.target is not operator.getitem:
                 continue
@@ -793,8 +800,7 @@ class NodeArgsGraphInfo(GraphInfo):
                     continue
                 initial = state.env.get(cast("torch.fx.Node", phi.args[0]))
                 if isinstance(initial, ast.Name):
-                    initials[cast("int", user.args[1])] = initial.id
-        return initials
+                    yield cast("int", user.args[1]), initial.id, phi
 
 
 @dataclasses.dataclass
@@ -851,6 +857,7 @@ class ForLoopGraphInfo(NodeArgsGraphInfo):
                     device_loop,
                     needs_barrier_before=self.needs_barrier_before,
                 ),
+                state.codegen.carried_values(self._carried_values(state)),
             ):
                 outputs = [
                     *codegen_call_with_graph(
@@ -1753,6 +1760,7 @@ class WhileLoopGraphInfo(NodeArgsGraphInfo):
             state.codegen.divergent_control_flow(),
             state.codegen.set_statements(body_statements),
             state.codegen.carrying(initials.values()),
+            state.codegen.carried_values(self._carried_values(state)),
         ):
             # The body reads copies of its inputs, as a for loop's body does:
             # the merges after the loop give an input's name to its updated

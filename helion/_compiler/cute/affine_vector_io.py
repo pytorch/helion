@@ -193,6 +193,7 @@ from .dtypes import CUTLASS_UNSIGNED_DTYPE_NAMES
 from .lane_invariant_division import LaunchExtents
 from .lane_invariant_division import uniform_load_predicates
 from .memory_ops import tensor_proven_base_alignment
+from .packet_access import PacketAccess
 from .packet_access import match_packet_access
 from .packet_access import render_masked_packet_load
 from .packet_access import render_packet_load
@@ -537,10 +538,12 @@ def _register_tensor_accesses(
     )
 
 
-def _loaded_vectors(body: list[ast.stmt], *, hinted: bool) -> set[str]:
+def _loaded_vectors(
+    body: list[ast.stmt], *, hinted: bool, predicated: AbstractSet[str] = frozenset()
+) -> set[str]:
     """The names of the immutable MLIR vectors that ``body`` loads, with those
     loaded under a cache hint or a predicate (zeros where it is false) if
-    ``hinted``."""
+    ``hinted``, and those loaded from the tensors ``predicated`` under a predicate."""
     tree = ast.Module(body=body, type_ignores=[])
     writes = Counter(
         node.id
@@ -555,6 +558,13 @@ def _loaded_vectors(body: list[ast.stmt], *, hinted: bool) -> set[str]:
         for name in _binding_write_roots(node)
     }
     kinds = {"packet", "hinted_packet"} | ({"masked_packet"} if hinted else set())
+
+    def loads(access: PacketAccess) -> bool:
+        return access.kind in kinds or (
+            access.kind == "masked_packet"
+            and _single_tensor_iterator_root(access.pointer) in predicated
+        )
+
     return {
         node.targets[0].id
         for node in ast.walk(tree)
@@ -564,7 +574,7 @@ def _loaded_vectors(body: list[ast.stmt], *, hinted: bool) -> set[str]:
         and writes[node.targets[0].id] == 1
         and node.targets[0].id not in mutations
         and (access := match_packet_access(node.value)) is not None
-        and access.kind in kinds
+        and loads(access)
         and access.width
         and (
             not access.keywords
@@ -575,14 +585,17 @@ def _loaded_vectors(body: list[ast.stmt], *, hinted: bool) -> set[str]:
     }
 
 
-def _loaded_vector_register_reads(body: list[ast.stmt]) -> frozenset[str]:
-    """Recognize extracts from immutable, already loaded MLIR vectors.
+def _loaded_vector_register_reads(
+    body: list[ast.stmt], predicated: AbstractSet[str] = frozenset()
+) -> frozenset[str]:
+    """Recognize extracts from immutable, already loaded MLIR vectors
+    (``_loaded_vectors``).
 
     These reads retain their lane order. The vector's global load remains at
     its original location; only a later disjoint output store can be packed.
     A rebound or mutated binding cannot establish this register value.
     """
-    vectors = _loaded_vectors(body, hinted=False)
+    vectors = _loaded_vectors(body, hinted=False, predicated=predicated)
     return frozenset(
         ast.dump(node, include_attributes=False)
         for node in ast.walk(ast.Module(body=body, type_ignores=[]))
@@ -3973,6 +3986,7 @@ def vectorize_affine_tile_lanes(
     inline_asm: bool = False,
     masked_packets: bool = False,
     copied_rows: frozenset[str] = frozenset(),
+    predicated_tensors: AbstractSet[str] = frozenset(),
 ) -> list[ast.stmt]:
     """``store_tiers`` (``cute_store_packet_tiers``): a fragment that fails
     a store's alignment guard stores narrower packets instead of scalars
@@ -3984,7 +3998,8 @@ def vectorize_affine_tile_lanes(
     inline assembly proven to be scalar arithmetic does not keep a loop
     from its packets (see the module docstring).  ``copied_rows``: the lane
     variables of the full slices that only copies walk (see the module
-    docstring)."""
+    docstring).  ``predicated_tensors``: a loop that reads their packets with a
+    predicate packs its stores too (``_loaded_vectors``)."""
     from ..device_function import ConstExprArg
     from ..device_function import TensorArg
     from .scalar_integer import integer_address_parameter_kinds
@@ -4155,7 +4170,7 @@ def vectorize_affine_tile_lanes(
         private_accesses=private_accesses,
         storage=frozenset(caches),
         register_accesses=register_accesses
-        | _loaded_vector_register_reads(body)
+        | _loaded_vector_register_reads(body, predicated_tensors)
         | _copied_row_register_reads(body, copied_rows)
         | _register_tensor_accesses(
             body, (argument.name for argument in device_function.arguments)

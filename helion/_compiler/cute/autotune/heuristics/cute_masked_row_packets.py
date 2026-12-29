@@ -178,7 +178,7 @@ def _masks_whole_packets(device_ir: DeviceIR, mask: object, row: int, vec: int) 
     such, behind added axes (``part[None, :]``), where ``index`` is the index
     of ``row``'s tile plus integers (``_row_shifts``) and ``bound`` is a
     Python integer that differs from their sum by a multiple of ``vec``.  The
-    seed-time reading of ``memory_ops._cute_lane_uniform_compare``, by which
+    seed-time reading of ``chunk_lanes.one_comparison``, by which
     the lowering keeps a masked load's packet: it folds the integers of a
     compare, where a load's subscript is asked of each of its own
     (``_loads_packets``), and it proves more forms (``<=`` and ``>``, ``|``),

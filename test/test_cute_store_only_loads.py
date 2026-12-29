@@ -684,6 +684,27 @@ def test_unselected_packets_keep_the_plain_exact_division() -> None:
         )
 
 
+@helion.kernel(backend="cute", static_shapes=True, cute_exact_division=True)
+def _scaled_sums_of_picked_rows(x: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([ids.size(0)], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(ids.size(0)):
+        row = x[ids[tile_m], :].float()
+        out[tile_m] = torch.sum(row / torch.amax(row, -1)[:, None], -1)
+    return out
+
+
+@pytest.mark.parametrize("guarded", [False, True])
+def test_the_zeros_of_a_predicated_packet_are_a_select(guarded: bool) -> None:
+    # They would send the last threads of every row through the loop twice.
+    config = _rows_config(torch.float32, 64)
+    config.config["cute_guarded_lanes"] = guarded
+    with cpu_target():
+        args = torch.empty(8, _WIDTH), torch.empty(8, dtype=torch.int32)
+        code = _render(_scaled_sums_of_picked_rows, args, config)
+    assert ("_cute_load_v16b_if(x.iterator" in code) is guarded
+    assert "_cute_exact_div_" not in code
+
+
 def test_rolled_reduction_copies_hold_the_load_and_its_sweeps() -> None:
     """The copies of a load in a rolled reduction are its loads in the
     sweeps the graph running it runs: the root graph is one object under

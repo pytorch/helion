@@ -10412,6 +10412,52 @@ inputs with two seeds, six element layouts and three loop layouts.
   a component packet's, in
   `test/test_cute_component_packets.py::test_group_refusal_accepts_a_whole_group`.
 
+## cute-early-packet-reads-ahead-of-a-store
+
+- Area: CuTe tile loops, and rows that `reduction_loops` rolls, that load a
+  packet without a predicate and store to the same memory
+  (`pipeline_inner_loads`).
+- What is wrong: the first packet of a trip is loaded one trip ahead, before
+  the statements of the trip ahead of it run. Nothing asks whether these store
+  to the elements it loads, so it holds the values from before the store. (The
+  further packets of `cute_pipeline_row_packets` do ask, and a packet with a
+  predicate rides only where the kernel never writes its tensor.) At
+  `block_sizes [1, 64]`, `num_threads [1, 16]`, `cute_vector_widths [1, 4]`,
+  with an fp32 `x` of 8 x 256:
+
+  ```python
+  for ty in hl.tile(4, block_size=rows):
+      total = hl.zeros([ty])
+      for tx in hl.tile(256, block_size=cols):
+          v = x[ty, tx]
+          total = total + v.sum(1)
+          hl.store(
+              x,
+              [ty.index[:, None], tx.index[None, :] + 64],
+              v + 1,
+              extra_mask=(tx.index + 64 < 256)[None, :],
+          )
+      out[ty] = total
+  ```
+
+  Each trip should load what the one before it stored. On a B200 all four sums
+  are wrong in each of 20 launches, with `static_shapes` and without, also
+  where the store goes to a view of `x` that is a second argument.
+
+  The rows of a tensor can overlap as well. With `x = memory.as_strided((4,
+  1024), (256, 1))` and `x[ty, tx] = v + 1` as the store, at `block_sizes [4,
+  256]`, `num_threads [0, 64]`, three of four sums are wrong in each of 20
+  launches: another thread stores what the next packet of a row loads.
+
+  An update in place whose rows are apart, `x[ty, tx] = f(x[ty, tx])`, is right.
+- Since: on `main` when the entry was added.
+- Why deferred: the pass would have to prove that a store and the next packet
+  touch different elements: by their addresses in one row, by the strides
+  between rows and by the offsets of views. To wait for every store to the
+  tensor instead would take the early loads from updates in place, which work
+  today, and only timings can judge that.
+- Pinned by: none.
+
 ## cute-static-shapes-leave-overlapping-arguments-unordered
 
 - Area: CuTe barrier walk for tensor arguments that share storage, with
