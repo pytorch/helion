@@ -2,7 +2,16 @@
 
 from __future__ import annotations
 
+import ast
+import functools
+import math
+import operator
+from typing import TYPE_CHECKING
+from typing import NamedTuple
+
+import sympy
 import torch
+from torch._inductor.codegen.simd import constant_repr
 from torch._inductor.codegen.triton import TritonOverrides
 from torch._inductor.codegen.triton import maybe_upcast_float32
 from torch._inductor.codegen.triton import triton_compute_type
@@ -12,20 +21,458 @@ from torch._inductor.virtualized import V
 from torch._prims_common import Number
 from torch._prims_common import is_integer_dtype
 
+from ..ast_extension import expr_from_string
+from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
+from ..device_function import ConstExprArg
 from ..device_function import DeviceFunction
 from ..inductor_lowering_extra import in_place_overload
+from ..inductor_lowering_extra import int_past_a_double
 from ..inductor_lowering_extra import keeps_negative_nan_literal
+from ..inductor_lowering_extra import scalar_operation_args
+from ..inductor_lowering_extra import value_before_copies
 from .backend import _FP8
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 # The integer dtypes that Triton promotes to int32 beside an int32 value.
 _NARROWER_THAN_INT32 = frozenset({torch.int8, torch.uint8, torch.int16, torch.uint16})
-# The float dtypes whose ``ldexp`` is scaled in float64.
+# These dtypes read integer constants through fp32 and scale ldexp in fp64.
 _NARROWER_THAN_FLOAT64 = frozenset({torch.float16, torch.bfloat16, torch.float32})
 
 
 # The dtypes whose exp is computed in fp32 (fp16 and bf16 are upcast for it).
 _FAST_EXP_DTYPES = frozenset({torch.float32, torch.float16, torch.bfloat16})
+
+_ROUNDINGS: dict[object, str] = {
+    math.ceil: "ceil",
+    math.floor: "floor",
+    math.trunc: "trunc",
+    round: "nearbyint",
+}
+
+
+_CONSTEXPR_BINARY: dict[object, str] = {
+    operator.add: "+",
+    operator.sub: "-",
+    operator.mul: "*",
+    operator.truediv: "/",
+    operator.floordiv: "//",
+    operator.mod: "%",
+    operator.pow: "**",
+    operator.and_: "&",
+    operator.or_: "|",
+    operator.xor: "^",
+    operator.lshift: "<<",
+    operator.rshift: ">>",
+}
+
+
+def _negative_zero_test(fn: DeviceFunction) -> str:
+    """Test the sign of a constexpr result before Triton converts it."""
+    from .inline_triton_ops import inline_module_names
+
+    name = fn.reserve_module_helper_name(
+        "_helion_negative_zero",
+        "_helion_negative_zero_",
+        _negative_zero_test,
+        source_names=inline_module_names(fn),
+    )
+    fn.codegen.ensure_module_statements(
+        f"@triton.constexpr_function\ndef {name}(x):\n"
+        "    from math import copysign\n"
+        "    return x == 0.0 and copysign(1.0, x) < 0.0",
+        generated_helpers=True,
+    )
+    return name
+
+
+class _ScalarExpression(NamedTuple):
+    """A constexpr or a device expression built from kernel arguments.
+
+    A computed constexpr can be negative zero even when every operand
+    is nonzero (underflow, or the remainder of an exact multiple).
+    """
+
+    value: ast.AST
+    constexpr: bool = True
+    may_be_zero: bool = True
+
+    def float_literal(self) -> float | None:
+        value = self.value
+        if isinstance(value, ast.UnaryOp) and isinstance(value.op, ast.USub):
+            value = value.operand
+            if isinstance(value, ast.Constant) and type(value.value) is float:
+                return -value.value
+        elif isinstance(value, ast.Constant) and type(value.value) is float:
+            return value.value
+        return None
+
+    def materialize(
+        self, fn: DeviceFunction, dtype: torch.dtype, *, fill: bool = False
+    ) -> ast.AST:
+        if not self.constexpr:
+            return self.value
+        # A fill already supplies the dtype in its enclosing tl.full.
+        result = (
+            self.value
+            if fill
+            else expr_from_string(
+                f"tl.full([], {{x}}, {triton_type(dtype)})", x=self.value
+            )
+        )
+        if not self.may_be_zero or isinstance(self.value, ast.Constant):
+            return result
+        # Older Triton versions replace either zero sign with a null value
+        # in tl.full. For e * -0.0 the sign depends on the constexpr e.
+        bits = expr_from_string(HelionTritonOverrides.constant(-0.0, dtype))
+        if self.float_literal() == 0.0:
+            return bits
+        return expr_from_string(
+            "{bits} if {test}({x}) else {result}",
+            bits=bits,
+            test=ast.Name(_negative_zero_test(fn), ast.Load()),
+            x=self.value,
+            result=result,
+        )
+
+
+def _config_expression(
+    source: torch.fx.Node,
+    fn: DeviceFunction,
+    dtype: torch.dtype,
+    has_rounding: Callable[[torch.fx.Node], bool],
+    *,
+    integer_result: bool,
+) -> _ScalarExpression | None:
+    """Recover the scalar before a device assignment gave it a dtype.
+
+    A host expression has its own constexpr argument, including the host
+    arithmetic lifted from a device loop. Device-local tunables are literals.
+    Follow copies through nested graphs only when the loop does not update
+    the value. Replay arithmetic in FX order, since SymPy may reassociate it.
+    For a double consumer, an expression mixing a tunable with a runtime
+    argument must also read its constexpr terms in double.
+    """
+    from ...language._tracing_ops import _get_symnode
+    from ...language.tunable_ops import _get_tunable
+    from ..host_function import HostFunction
+    from ..inductor_lowering import SympyExprLowering
+    from ..inductor_lowering import config_scalar_value
+    from ..variable_origin import TensorSizeOrigin
+    from ..variable_origin import TensorStrideOrigin
+
+    bindings: list[ast.stmt] = []
+    reads_config = False
+    tunables = CompileEnvironment.current().tunable_symbols
+
+    def remainder(left: ast.AST, right: ast.AST) -> ast.AST:
+        # Python gives even an exact multiple's zero the divisor's sign.
+        # Take fmod before correcting it. TileIR has no libdevice.
+        rem = fn.new_var("config_remainder")
+        operation = (
+            "libdevice.fmod({a}, {b})"
+            if CompileEnvironment.current().backend.uses_triton_compiler
+            else "{a} % {b}"
+        )
+        bindings.append(statement_from_string(f"{rem} = {operation}", a=left, b=right))
+        negative = HelionTritonOverrides.constant(-0.0, dtype)
+        return expr_from_string(
+            f"tl.where({rem} == 0, tl.where({{b}} < 0, {negative}, 0.0), "
+            f"tl.where(({rem} < 0) != ({{b}} < 0), {rem} + {{b}}, {rem}))",
+            b=right,
+        )
+
+    def expression(node: object) -> _ScalarExpression | None:
+        if isinstance(node, (float, int)):
+            # scalar_literal_expr(-0.0) is a tensor. Keep the sign in the
+            # Python number while it participates in constexpr arithmetic.
+            return _ScalarExpression(
+                expr_from_string(constant_repr(node)),
+                may_be_zero=isinstance(node, float) and node == 0.0,
+            )
+        if not isinstance(node, torch.fx.Node):
+            return None
+        # Reuse a runtime integer already computed in scope. In
+        # particular, // and % already have Python's sign corrections,
+        # and an integer power is an exact product or a proved shift.
+        value = node.meta.get("val")
+        if (
+            dtype is torch.float64
+            and isinstance(value, torch.SymInt)
+            and not has_rounding(node)
+            and isinstance(expr := value.node.expr, sympy.Expr)
+            and expr.free_symbols - tunables
+            and (integer := fn.expr_to_var_info.get(expr)) is not None
+            and integer.fx_node is node
+        ):
+            return _ScalarExpression(expr_from_string(integer.name), False)
+        node = value_before_copies(node, fn)
+        return None if node is None else read(node)
+
+    @functools.cache
+    def read(node: torch.fx.Node) -> _ScalarExpression | None:
+        nonlocal reads_config
+        if node.target is _get_symnode:
+            value = node.meta["val"]
+            if not isinstance(value, (torch.SymInt, torch.SymFloat)):
+                return None
+            expr = value._sympy_()
+            if not isinstance(expr, sympy.Expr):
+                return None
+            arg = fn._expr_args.get(expr)
+            if isinstance(arg, ConstExprArg):
+                reads_config = True
+                # A host expression like h = -e has a symbol of its own.
+                # Only a known nonzero literal can skip the sign test.
+                return _ScalarExpression(
+                    expr_from_string(arg.name),
+                    may_be_zero=fn.constexpr_literals().get(arg.name) in (0, None),
+                )
+            # Nested graphs can capture a tunable of the outer device
+            # loop as a symbol with no host argument.
+            host = HostFunction.current()
+            if expr not in host.expr_to_origin:
+                reads_config = True
+                return expression(host.resolve_tunable_expr(expr, fn.config))
+            if dtype is torch.float64:
+                # Sizes and strides have their own argument tables. Use the
+                # argument itself, never a local assigned inside a loop.
+                if arg is not None:
+                    arg_value = expr_from_string(arg.name)
+                elif isinstance(
+                    host.expr_to_origin[expr].origin,
+                    (TensorSizeOrigin, TensorStrideOrigin),
+                ):
+                    arg_value = expr_from_string(fn._lift_sympy_arg(expr))
+                else:
+                    return None
+                if isinstance(value, torch.SymFloat):
+                    # A runtime float can cross the same rounding boundary
+                    # as the config value. Read its original bits too.
+                    if arg is not None and has_rounding(source):
+                        arg_value = expr_from_string(fn.scalar_double(arg.host_str()))
+                    else:
+                        arg_value = expr_from_string(
+                            "tl.cast({x}, tl.float64)", x=arg_value
+                        )
+                return _ScalarExpression(arg_value, False)
+            return None
+        lowering = node.meta.get("lowering")
+        if node.target is _get_tunable or (
+            isinstance(lowering, SympyExprLowering) and lowering.of_the_config
+        ):
+            reads_config = True
+            return expression(config_scalar_value(node, fn.config, fn.graph_infos()))
+        if (rounding := _ROUNDINGS.get(node.target)) is not None:
+            if (
+                dtype is not torch.float64
+                or len(scalar_operation_args(node)) != 1
+                or not CompileEnvironment.current().backend.uses_triton_compiler
+            ):
+                return None
+            rounded = expression(node.args[0])
+            if rounded is None:
+                return None
+            result = expr_from_string(
+                f"(libdevice.{rounding}(tl.cast({{x}}, tl.float64)) + 0.0)",
+                x=rounded.materialize(fn, dtype),
+            )
+            # An immediate float consumer can take the whole double,
+            # including one outside int64. Integer arithmetic needs the
+            # integer itself, e.g. for // and % with negative operands.
+            if integer_result or node is not value_before_copies(source, fn):
+                result = expr_from_string("tl.cast({x}, tl.int64)", x=result)
+            constexpr = False
+        elif node.target is operator.pos:
+            return expression(node.args[0])
+        elif node.target in (operator.neg, operator.abs, torch.sym_float):
+            operand = expression(node.args[0])
+            if operand is None:
+                return None
+            constexpr = operand.constexpr
+            if node.target is operator.neg:
+                result = expr_from_string("-{x}", x=operand.value)
+            elif node.target is torch.sym_float:
+                if not constexpr:
+                    return _ScalarExpression(
+                        expr_from_string("tl.cast({x}, tl.float64)", x=operand.value),
+                        False,
+                    )
+                result = expr_from_string("{x} * 1.0", x=operand.value)
+            elif constexpr:
+                # abs() on a Triton value would materialize fp32.
+                result = expr_from_string(
+                    "0.0 if {x} == 0 else (-{x} if {x} < 0 else {x})", x=operand.value
+                )
+            else:
+                result = expr_from_string("tl.abs({x})", x=operand.value)
+        elif (op := _CONSTEXPR_BINARY.get(node.target)) is not None:
+            a, b = map(expression, node.args)
+            if a is None or b is None:
+                return None
+            constexpr = a.constexpr and b.constexpr
+            integer = isinstance(node.meta["val"], torch.SymInt)
+            if constexpr or (
+                integer and op in ("+", "-", "*", "&", "|", "^", "<<", ">>")
+            ):
+                result = expr_from_string(f"{{a}} {op} {{b}}", a=a.value, b=b.value)
+            elif integer and op in ("//", "%"):
+                helper = "div_floor_integer" if op == "//" else "remainder_integer"
+                result = expr_from_string(
+                    f"triton_helpers.{helper}({{a}}, {{b}})", a=a.value, b=b.value
+                )
+            elif (
+                integer
+                and op == "**"
+                and isinstance(power := node.args[1], int)
+                and power >= 0
+            ):
+                # The integer printer expands a fixed power into products.
+                base = sympy.Symbol(ast.unparse(a.value), integer=True)
+                text = CompileEnvironment.current().backend.sympy_printer_expr(
+                    sympy.Pow(base, power)
+                )
+                result = expr_from_string(text)
+            elif op in ("+", "-", "*", "/", "%") and isinstance(
+                node.meta["val"], torch.SymFloat
+            ):
+                left, right = a.materialize(fn, dtype), b.materialize(fn, dtype)
+                result = (
+                    remainder(left, right)
+                    if op == "%"
+                    else expr_from_string(f"{{a}} {op} {{b}}", a=left, b=right)
+                )
+            else:
+                return None
+        else:
+            return None
+        if node is source:
+            return _ScalarExpression(result, constexpr)
+        # Keep shared subexpressions linear in the graph size (repeated
+        # q + q). A constexpr binding must be outside static_range loops,
+        # whose second iteration cannot reassign a constexpr.
+        name = fn.new_var("config_value")
+        annotation = ": tl.constexpr" if constexpr else ""
+        bindings.append(
+            statement_from_string(f"{name}{annotation} = {{value}}", value=result)
+        )
+        return _ScalarExpression(expr_from_string(name), constexpr)
+
+    result = expression(source)
+    if result is None or not reads_config:
+        return None
+    # A runtime binding can depend on a local integer (including a loop
+    # coordinate). Only the constexpr bindings belong in the preamble.
+    for binding in bindings:
+        if isinstance(binding, ast.AnnAssign):
+            fn.preamble.append(binding)
+        else:
+            fn.codegen.add_statement(binding)
+    return result
+
+
+def config_float_operands(
+    node: torch.fx.Node, fn: DeviceFunction
+) -> dict[torch.fx.Node, ast.AST]:
+    """Read each config float in the precision of this use. Triton infers
+    fp32 for normal Python floats and fp64 for subnormals and large values,
+    including before tl.cast. tl.full builds the constant in the given dtype.
+    """
+    from ...language import _MEMORY_OPS
+    from ...language.atomic_ops import atomic_cas
+    from ...language.creation_ops import full
+    from ...language.memory_ops import load
+    from ..inductor_lowering import InductorLowering
+    from ..inductor_lowering import division_dtype
+    from ..inductor_lowering import opmath_scalar_dtype
+    from ..inductor_lowering import scale_check
+
+    @functools.cache
+    def has_rounding(source: torch.fx.Node) -> bool:
+        original = value_before_copies(source, fn)
+        return (
+            original is not None
+            and isinstance(original.meta.get("val"), (torch.SymInt, torch.SymFloat))
+            and (
+                original.target in _ROUNDINGS
+                or any(map(has_rounding, original.all_input_nodes))
+            )
+        )
+
+    replacements: dict[torch.fx.Node, ast.AST] = {}
+    for source in node.all_input_nodes:
+        val = source.meta.get("val")
+        if not isinstance(val, (torch.SymFloat, torch.SymInt)):
+            continue
+        lowering = node.meta.get("lowering")
+        if isinstance(lowering, InductorLowering):
+            if scale_check(node, source) is not None:
+                continue
+            dtype = (
+                torch.float32
+                if lowering.computes_in_fp32 or opmath_scalar_dtype(node) is not None
+                else division_dtype(node)
+            )
+        elif (
+            node.target in _MEMORY_OPS
+            and node.target is not load
+            and (
+                node.args[2] is source
+                or node.target is atomic_cas
+                and node.args[3] is source
+            )
+        ):
+            dest = node.args[0]
+            if isinstance(dest, tuple):
+                # A stack store addresses the members, whose dtype comes
+                # from the template tensor, before the pointer table.
+                dest = dest[0]
+            assert isinstance(dest, torch.fx.Node)
+            dtype = dest.meta["val"].dtype
+        elif node.target in (
+            full,
+            torch.ops.aten.full.default,
+            torch.ops.aten.scalar_tensor.default,
+        ):
+            dtype = node.meta["val"].dtype
+        else:
+            continue
+        if dtype is None:
+            continue
+        rounded = has_rounding(source)
+        if not rounded and (
+            isinstance(val, torch.SymInt) or dtype not in (torch.float32, torch.float64)
+        ):
+            continue
+        # The rounding selects an integer before the tensor's dtype
+        # matters. Even an int8 or fp32 consumer needs the fp64 product.
+        work = torch.float64 if rounded else dtype
+        scalar = _config_expression(
+            source, fn, work, has_rounding, integer_result=not dtype.is_floating_point
+        )
+        if scalar is not None:
+            # A normal float literal already materializes in fp32. Keep
+            # constexpr names explicit since their values can vary.
+            if (
+                dtype is torch.float32
+                and (literal := scalar.float_literal()) is not None
+                and 2.0**-126 <= abs(literal) <= torch.finfo(torch.float32).max
+            ):
+                continue
+            value = scalar.materialize(
+                fn,
+                work,
+                fill=not isinstance(lowering, InductorLowering)
+                and node.target not in _MEMORY_OPS,
+            )
+            if rounded:
+                if isinstance(val, torch.SymFloat) and dtype is torch.float32:
+                    value = expr_from_string("tl.cast({x}, tl.float32)", x=value)
+                fn.replayed_roundings.add(value)
+            replacements[source] = value
+    return replacements
 
 
 def _fast_expf_function() -> str:
@@ -201,6 +648,10 @@ class HelionTritonOverrides(TritonOverrides):
     def _shaped_constant(
         value: bool | float, dtype: torch.dtype, shape: list[int]
     ) -> str:
+        if dtype in _NARROWER_THAN_FLOAT64 and int_past_a_double(value):
+            # Inductor otherwise prints float(value), losing low bits
+            # before Triton can round the integer to fp32.
+            return f"tl.full({shape}, tl.cast({value}, tl.float32), {triton_compute_type(dtype)})"
         number = compared_fp8_number(value, dtype)
         if number is not None:
             return TritonOverrides._shaped_constant(number, torch.float32, shape)

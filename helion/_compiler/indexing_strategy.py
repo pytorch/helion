@@ -27,6 +27,7 @@ from .. import exc
 from .._compat import block_ptr_offsets_must_fit_int32
 from .._compat import fp8_block_ptr_padding_broken
 from .._compat import get_tensor_descriptor_fn_name
+from .._compat import is_hip
 from .._compat import tensor_descriptor_supports_dtype
 from .._utils import next_power_of_2
 from .ast_extension import ExtendedAST
@@ -3685,13 +3686,29 @@ class PointerIndexingStrategy(IndexingStrategy):
                 output_size,
                 index=subscript,
             )
-        return expr_from_string(
+        # AMD LLVM cannot select BUFFER_ATOMIC_SWAP on f64 (gfx942/gfx950).
+        # Convert to the target dtype as tl.atomic_xchg would, then exchange
+        # the bits with the native 64-bit integer swap.
+        exchange_bits = (
+            op == "atomic_xchg" and fake_tensor.dtype == torch.float64 and is_hip()
+        )
+        if exchange_bits:
+            name = f"{name}.to(tl.pointer_type(tl.int64))"
+            value = expr_from_string(
+                "tl.cast({value}, tl.float64).to(tl.int64, bitcast=True)", value=value
+            )
+        atomic = expr_from_string(
             f"tl.{op}({name} + {{offset}}, {{value}}, mask={{mask}}, sem={{sem}})",
             offset=indexing.broadcast_offset(state, output_size),
             value=value,
             mask=indexing.mask_expr,
             sem=sem,
         )
+        if exchange_bits:
+            return expr_from_string(
+                "{atomic}.to(tl.float64, bitcast=True)", atomic=atomic
+            )
+        return atomic
 
 
 class BlockPtrIndexingStrategy(IndexingStrategy):

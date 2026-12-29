@@ -42,6 +42,7 @@ from torch._inductor.virtualized import V
 from torch._ops import OpOverload
 from torch._prims_common import ELEMENTWISE_TYPE_PROMOTION_KIND
 from torch._prims_common import elementwise_dtypes
+from torch._prims_common import is_integer_dtype
 from torch.fx._lazy_graph_module import _LazyGraphModule
 from torch.fx.experimental import proxy_tensor
 from torch.fx.experimental.sym_node import SymNode
@@ -50,10 +51,14 @@ from torch.fx.node import Argument
 from torch.fx.node import Node
 from torch.fx.node import map_arg
 from torch.utils._sympy.functions import CeilToInt
+from torch.utils._sympy.functions import FloorDiv
 from torch.utils._sympy.functions import FloorToInt
 from torch.utils._sympy.functions import IntTrueDiv
+from torch.utils._sympy.functions import PythonMod
 from torch.utils._sympy.functions import RoundToInt
 from torch.utils._sympy.functions import TruncToInt
+from torch.utils._sympy.symbol import SymT
+from torch.utils._sympy.symbol import symbol_is_type
 
 from .. import exc
 from ..exc import InductorLoweringError
@@ -82,13 +87,23 @@ from .helper_function import HelperCodegen
 from .helper_function import traced_on_vectors
 from .host_function import HostFunction
 from .host_function import float_rounding
+from .inductor_lowering_extra import DEVICE_SCALE
+from .inductor_lowering_extra import DEVICE_SCALE_CHECK
+from .inductor_lowering_extra import HOST_SCALAR_CHECKS
+from .inductor_lowering_extra import INDUCTOR_ALPHA
+from .inductor_lowering_extra import DeviceScale
+from .inductor_lowering_extra import HostScalarCheck
+from .inductor_lowering_extra import ScaleExpression
+from .inductor_lowering_extra import _wrapped_integer
 from .inductor_lowering_extra import check_scalar_operand
+from .inductor_lowering_extra import check_scale
 from .inductor_lowering_extra import compound_sixteen_bit_dtype
 from .inductor_lowering_extra import fp32_operands
 from .inductor_lowering_extra import host_number_read_in
 from .inductor_lowering_extra import int_past_a_double
 from .inductor_lowering_extra import names_a_carried_value
 from .inductor_lowering_extra import power_keeps_eagers_steps
+from .inductor_lowering_extra import scaled_add
 from .inductor_lowering_extra import settled_by_the_config
 from .inductor_lowering_extra import wrapped_by_eagers_sub
 from .node_masking import inductor_masked_value
@@ -434,11 +449,28 @@ def _with_the_scale_eager_reads(
     too.  Inductor's lowering takes the ``or`` of the one term and the product of
     the other, which is an int64 for an int: 2 for ``alpha=2``."""
     keyword = _SCALE_KEYWORDS.get(functional_target(node))
-    if keyword is None:
+    if keyword is None or keyword not in node.kwargs:
         return arguments
+    dtype = division_dtype(node)
+    if (
+        dtype is not None
+        and CompileEnvironment.current().backend.lowers_symbolic_scales
+    ):
+        check_scale(node, node.kwargs[keyword], dtype)
+        if (
+            node.target is torch.ops.aten.addcmul.default
+            and is_integer_dtype(dtype)
+            and isinstance(value := node.kwargs[keyword], (float, int))
+        ):
+            # Build a representable literal even when the checked value
+            # fits only the accumulator. A nonfinite value fails the check
+            # unless the operation is skipped.
+            args, kwargs = arguments
+            assert isinstance(kwargs, dict)
+            factor = int(value) if math.isfinite(value) else 0
+            return args, {**kwargs, keyword: _wrapped_integer(factor, dtype)}
     args, kwargs = arguments
     assert isinstance(kwargs, dict)
-    dtype = division_dtype(node)
     if dtype is torch.bool and isinstance(kwargs.get(keyword), int):
         return args, {**kwargs, keyword: bool(kwargs[keyword])}
     if dtype not in (
@@ -481,6 +513,34 @@ def _with_the_destination_of_a_copy(
     return (destination, *args[1:]), kwargs
 
 
+def _readers_round_quotient(node: Node, dtype: torch.dtype) -> bool:
+    """Whether every use already rounds the quotient to its tensor dtype."""
+    from ..language.creation_ops import full
+    from ..language.memory_ops import store
+
+    triton = CompileEnvironment.current().backend.codegen_name == "triton"
+    for user in node.users:
+        if user.target is store and user.args[2] is node:
+            destination = user.args[0]
+            if (
+                isinstance(destination, Node)
+                and isinstance(tensor := destination.meta["val"], torch.Tensor)
+                and tensor.dtype == dtype
+            ):
+                continue
+        # Triton's fills and float tests cast their input to the traced
+        # dtype even when they use a wider dtype for the result or test.
+        if triton and user.target in (
+            full,
+            torch.ops.aten.isinf.default,
+            torch.ops.aten.isnan.default,
+            torch.ops.aten.signbit.default,
+        ):
+            continue
+        return False
+    return bool(node.users)
+
+
 def _rounded_result_dtype(node: Node) -> torch.dtype | None:
     """The 16-bit dtype ``node``'s float32 result is rounded to, as eager
     rounds it before the next op, or None to leave it as computed."""
@@ -500,6 +560,14 @@ def _rounded_result_dtype(node: Node) -> torch.dtype | None:
         # reciprocal's 1.0 / x. Round the completed FX op, not its inner math.
         dtype = node.meta["val"].dtype
         if dtype in (torch.float16, torch.bfloat16):
+            return dtype
+    if _is_plain_true_division(node):
+        # A tensor / tensor quotient can still be in fp32. For example,
+        # 65504 / 0.5 in fp16 must overflow before an isfinite or a sum.
+        dtype = node.meta["val"].dtype
+        if dtype in (torch.float16, torch.bfloat16) and not _readers_round_quotient(
+            node, dtype
+        ):
             return dtype
     return None
 
@@ -780,8 +848,22 @@ def prepare_node_lowering(
             if _has_no_lowering(node.target):
                 raise _eager_kernel_refusal(node.target)
             try:
-                # pyrefly: ignore [bad-argument-type]
-                result = graph_lowering.call_function(node.target, *arguments)
+                args, kwargs = arguments
+                assert isinstance(args, tuple) and isinstance(kwargs, dict)
+                keyword = _SCALE_KEYWORDS.get(node.target)
+                if (
+                    keyword is not None
+                    and INDUCTOR_ALPHA not in node.meta
+                    and isinstance(scale := kwargs.get(keyword), TensorBox)
+                    and CompileEnvironment.current().backend.lowers_symbolic_scales
+                ):
+                    dtype = division_dtype(node)
+                    assert dtype is not None
+                    result = scaled_add(node.target, args, scale, dtype)
+                    in_fp32 = dtype in (torch.float16, torch.bfloat16)
+                else:
+                    # pyrefly: ignore [bad-argument-type]
+                    result = graph_lowering.call_function(node.target, *arguments)
                 # A compound operation of 16-bit floats is lowered again, on
                 # operands widened to fp32, and its fp32 result rounded once
                 # (``compound_sixteen_bit_dtype``).  A lowering that has
@@ -799,8 +881,12 @@ def prepare_node_lowering(
                 # truncating division by a host scalar is compound with its
                 # one step (``_truncates_a_host_scalar_division``).
                 if (
-                    len(graph_lowering.buffers) == prior_buffers
+                    not in_fp32
+                    and len(graph_lowering.buffers) == prior_buffers
                     and not power_keeps_eagers_steps(node)
+                    # A decimal scale and its first product must round
+                    # to the operand dtype before nearbyint.
+                    and node.target is not torch.ops.aten.round.decimals
                     and not _is_floor_division(node)
                     and not _keeps_inductors_subtraction(node)
                     and (
@@ -1158,12 +1244,22 @@ class InductorLowering(Lowering):
         backend = CompileEnvironment.current().backend
         fake_val = source.meta["val"]
         opmath_dtype = opmath_scalar_dtype(node)
+        if (
+            scale := scale_operand(
+                ctx.cg,
+                node,
+                source,
+                ctx.cg.device_function.user_sympy_expr,
+                value,
+            )
+        ) is not None:
+            return scale
         if (dtype := float_rounding_dtype(node, source)) is not None:
             # ``math.floor(s)`` of a float scalar among float tensors:
             # the float rounding, in the dtype the operator converts an
             # integer to (float32 for the opmath of 16-bit tensors, as
             # below).  The rounding of float32 scalars is a float32.
-            text = ctx.cg.device_function.float_rounding_expr(fake_val)
+            text = ctx.cg.device_function.float_rounding_expr(fake_val, value)
             assert text is not None
             if opmath_dtype is not None:
                 dtype = torch.float32
@@ -1349,8 +1445,244 @@ def size1_reduction_positions(
     return positions
 
 
+def _device_scale_operand(
+    cg: CodegenInterface,
+    node: Node,
+    check: DeviceScale,
+    value: ast.AST | None,
+    source: Node,
+    symbol: Callable[[sympy.Expr], str],
+) -> ast.AST:
+    """Check the scale before narrowing it, in the branch that uses it.
+
+    Evaluating the original expression in fp32 can produce infinity, which
+    eager accepts as a literal, even when the finite double overflows. An
+    integer product can likewise wrap in a tile coordinate's int32.
+    """
+    backend = CompileEnvironment.current().backend
+    overflow: str | None = None
+
+    def wide(text: str, as_float: bool) -> str:
+        if as_float:
+            # A cast can already have read a Python literal in fp32.
+            return backend.full_expr([], text, torch.float64)
+        return backend.cast_expr(text, backend.dtype_str(torch.int64))
+
+    def operand(arg: ScaleExpression | sympy.Expr | float, as_float: bool) -> str:
+        if isinstance(arg, ScaleExpression):
+            name = render(arg)
+            return name if arg.floating == as_float else wide(name, as_float)
+        if isinstance(arg, sympy.Expr):
+            if (
+                as_float
+                and isinstance(arg, sympy.Symbol)
+                and symbol_is_type(arg, (SymT.FLOAT, SymT.UNBACKED_FLOAT))
+                and (info := HostFunction.current().expr_to_origin.get(arg)) is not None
+                and info.origin.is_host()
+            ):
+                return cg.device_function.scalar_double(info.origin.host_str())
+            name = symbol(arg)
+            if (
+                not as_float
+                and node.target is not torch.ops.aten.add.Tensor
+                and backend.codegen_name == "triton"
+            ):
+                # Triton can specialize an integer argument as uint64.
+                # An int64 cast would wrap before the overflow check.
+                # Materialize constexpr arguments too, as in loop_starts.
+                cg.add_statement(
+                    statement_from_string(
+                        f"tl.static_assert(tl.where(True, {name}, {name}).dtype != "
+                        "tl.uint64, 'scale operand must fit int64')"
+                    )
+                )
+            return wide(name, as_float)
+        return wide(constant_repr(arg), as_float)
+
+    @functools.cache
+    def render(expr: ScaleExpression) -> str:
+        nonlocal overflow
+        args = [operand(part, expr.floating or expr.rounding) for part in expr.operands]
+        if expr.target in (operator.floordiv, operator.truediv, operator.mod):
+            error = backend.device_error_stmt("division by zero in scale")
+            cg.add_statement(statement_from_string(f"if {args[1]} == 0:\n    {error}"))
+        if expr.rounding:
+            limit = wide("float('inf')", True)
+            error = backend.device_error_stmt("cannot round a nonfinite scale")
+            cg.add_statement(
+                statement_from_string(
+                    f"if ~(({args[0]} < {limit}) & ({args[0]} > -{limit})):\n    {error}"
+                )
+            )
+            text = backend.float_rounding_expr(expr.operation, args[0])
+            if expr is not check.expression:
+                text = wide(text, False)
+        elif expr.target is operator.abs:
+            text = backend.sympy_printer_expr(
+                cast("sympy.Expr", sympy.Abs(sympy.Symbol(args[0])))
+            )
+        elif expr.target in (operator.floordiv, operator.mod) and not expr.floating:
+            # Keep Python's sign corrections for integer division.
+            operation = FloorDiv if expr.target is operator.floordiv else PythonMod
+            parts = (sympy.Symbol(a, integer=True) for a in args)
+            text = backend.sympy_printer_expr(cast("sympy.Expr", operation(*parts)))
+        elif expr.target is operator.mod:
+            # A device remainder takes the dividend's sign. Python
+            # corrects the sign to the divisor's, even for a zero.
+            a, b = args
+            rem = cg.lift(expr_from_string(f"{a} % {b}"), prefix="scale_rem").id
+            zero = backend.where_expr(
+                f"{b} < 0",
+                wide(backend.scalar_literal_expr(-0.0), True),
+                wide("0.0", True),
+            )
+            corrected = backend.where_expr(
+                f"({rem} < 0) != ({b} < 0)", f"{rem} + {b}", rem
+            )
+            text = backend.where_expr(f"{rem} == 0", zero, corrected)
+        elif expr.target is operator.pow:
+            exponent = expr.operands[1]
+            assert isinstance(exponent, int)
+            text = backend.sympy_printer_expr(
+                sympy.Pow(sympy.Symbol(args[0]), exponent)
+            )
+        elif expr.target in (torch.sym_float, operator.pos):
+            text = args[0]
+        else:
+            text = expr.operation.format(*args)
+        result = cg.lift(expr_from_string(text), prefix="scale").id
+        if (
+            expr is check.expression
+            and not expr.floating
+            and is_integer_dtype(check.dtype)
+        ):
+            # Comparing the already wrapped result with int64 bounds
+            # cannot detect an overflowing integer scale. Test the last
+            # operation as well, before the accumulator takes the value.
+            a = args[0]
+            if expr.target is operator.add:
+                overflow = f"(({a} ^ {result}) & ({args[1]} ^ {result})) < 0"
+            elif expr.target is operator.sub:
+                overflow = f"(({a} ^ {result}) & ({a} ^ {args[1]})) < 0"
+            elif expr.target in (operator.abs, operator.neg):
+                overflow = f"{a} == {-(2**63)}"
+            elif expr.target is operator.mul:
+                b = args[1]
+                # Exact division recovers a factor iff the product fit.
+                # Never divide by zero or INT64_MIN by -1.
+                special = f"(({b} == 0) | ({b} == -1))"
+                divisor = backend.where_expr(special, wide("1", False), b)
+                overflow = (
+                    f"(({b} == -1) & ({a} == {-(2**63)})) | "
+                    f"(~{special} & (({result} // ({divisor})) != {a}))"
+                )
+        return result
+
+    if check.expression is None:
+        fake = source.meta["val"]
+        floating = isinstance(fake, (float, torch.SymFloat))
+        if value is not None:
+            text = ast.unparse(value)
+        elif isinstance(fake, (int, float)):
+            text = constant_repr(fake)
+        else:
+            text = symbol(fake._sympy_())
+        scalar = cg.lift(expr_from_string(wide(text, floating)), prefix="scale").id
+    else:
+        scalar = render(check.expression)
+        # Keep the last rounding as a double until after the range check.
+        floating = check.expression.floating or check.expression.rounding
+    dtype = check.dtype
+    if dtype is torch.float64 or (
+        dtype.is_floating_point and not floating and torch.finfo(dtype).max >= 2**64
+    ):
+        return expr_from_string(scalar)
+    if dtype.is_floating_point:
+        limit = torch.finfo(dtype).max
+        bound = wide(repr(limit), True)
+        infinity = wide("float('inf')", True)
+        condition = (
+            f"(({scalar} > {bound}) & ({scalar} < {infinity})) | "
+            f"(({scalar} < -{bound}) & ({scalar} > -{infinity}))"
+        )
+    else:
+        bounds = torch.iinfo(dtype)
+        if floating:
+            low = wide(repr(float(bounds.min)), True)
+            high = wide(repr(float(bounds.max + 1)), True)
+            condition = f"~(({scalar} >= {low}) & ({scalar} < {high}))"
+        elif dtype is torch.int64:
+            if overflow is None:
+                return expr_from_string(scalar)
+            condition = overflow
+        else:
+            low = bounds.min if dtype.is_signed else -bounds.max
+            condition = f"({scalar} < {low}) | ({scalar} > {bounds.max})"
+            if overflow is not None:
+                condition = f"({overflow}) | ({condition})"
+    error = backend.device_error_stmt(check.message)
+    cg.add_statement(statement_from_string(f"if {condition}:\n    {error}"))
+    if (
+        is_integer_dtype(dtype)
+        and check.expression is not None
+        and check.expression.rounding
+    ):
+        # Restore the integer after the check. Narrowing the double
+        # directly to int8 need not wrap like narrowing the accumulator.
+        return expr_from_string(wide(scalar, False))
+    return expr_from_string(scalar)
+
+
+def scale_check(node: Node, source: Node) -> HostScalarCheck | DeviceScale | None:
+    """The check that supplies a replacement for this operand, if any."""
+    keyword = _SCALE_KEYWORDS.get(node.target)
+    if keyword is None or node.kwargs.get(keyword) is not source:
+        return None
+    if (device := node.meta.get(DEVICE_SCALE)) is not None:
+        return device
+    check = node.meta.get(DEVICE_SCALE_CHECK)
+    if check is None and (checks := node.meta.get(HOST_SCALAR_CHECKS)):
+        check = checks[0]
+    if check is not None and (
+        is_integer_dtype(check.scale_dtype) or isinstance(check.scalar, ScaleExpression)
+    ):
+        return check
+    return None
+
+
+def scale_operand(
+    cg: CodegenInterface,
+    node: Node,
+    source: Node,
+    symbol: Callable[[sympy.Expr], str],
+    value: ast.AST | None = None,
+) -> ast.AST | None:
+    """Give the operation the same number whose conversion we checked."""
+    check = scale_check(node, source)
+    if isinstance(check, DeviceScale):
+        return _device_scale_operand(cg, node, check, value, source, symbol)
+    if check is not None:
+        return cg.device_function.checked_scale(
+            check, on_device=DEVICE_SCALE_CHECK in node.meta
+        )
+    return None
+
+
+def emit_scale_check(cg: CodegenInterface, node: Node) -> None:
+    if (check := node.meta.get(DEVICE_SCALE_CHECK)) is not None:
+        # Only the device can decide whether this branch or iteration
+        # executes. Specialize on the overflow bit, so valid scales
+        # share the normal kernel and pay no device-side check.
+        fn = cg.device_function
+        overflow = fn.new_var("scale_overflow")
+        fn.constexpr_arg(overflow, fn.scale_failure(check))
+        error = CompileEnvironment.current().backend.device_error_stmt(check.message)
+        cg.add_statement(statement_from_string(f"if {overflow}:\n    {error}"))
+
+
 class PointwiseLowering(InductorLowering):
     def codegen(self, ctx: LoweringContext, node: torch.fx.Node) -> object:
+        emit_scale_check(ctx.cg, node)
         if node.target is torch.ops.aten.clone.default:
             result = CompileEnvironment.current().backend.emit_virtual_clone(ctx, node)
             if result is not None:
@@ -2661,7 +2993,8 @@ class GenerateASTFromInductor(DefaultHandler):
         divisor above 2**126 gives 0, so it is only emitted when the
         ``fast_math`` setting opts the kernel into approximations.  Like
         Triton's ``/``, the result stays fp32 (half-precision and integer
-        operands are promoted to fp32 first); the consumer casts.  TileIR
+        operands are promoted to fp32 first). A 16-bit true division rounds
+        at the node boundary (``_rounded_result_dtype``). TileIR
         shares the Triton codegen but has no libdevice ``fast_dividef``, so
         it keeps ``/`` under the setting.
 
@@ -3131,6 +3464,8 @@ def _unpack_opsvalue(value: object) -> str:
 
 class GraphInterpreter(LoweringContext, Interpreter):
     def __init__(self, graph: torch.fx.Graph, cg: CodegenInterface) -> None:
+        from ..language._tracing_ops import TUNABLE_INTEGER
+
         super().__init__(_LazyGraphModule({}, graph), garbage_collect_values=False)
         self.cg = cg
         self.env = self.env
@@ -3140,6 +3475,24 @@ class GraphInterpreter(LoweringContext, Interpreter):
             value = node.meta.get("val")
             if isinstance(value, (torch.SymInt, torch.SymFloat, torch.SymBool)):
                 self.names.setdefault((type(value), value.node.expr), node)
+        # An expression used only by a checked scale is evaluated at
+        # that use or by the wrapper. Printing its old value as well can
+        # execute invalid arithmetic and require a backend to implement
+        # operations that no longer run on the device (e.g. math.floor).
+        self.replayed_scales: set[Node] = set()
+        for node in reversed(graph.nodes):
+            if TUNABLE_INTEGER not in node.meta and not isinstance(
+                node.meta.get("lowering"), SympyExprLowering
+            ):
+                continue
+            if node.users and all(
+                user in self.replayed_scales
+                or isinstance(check := scale_check(user, node), HostScalarCheck)
+                or isinstance(check, DeviceScale)
+                and check.expression is not None
+                for user in node.users
+            ):
+                self.replayed_scales.add(node)
 
     def to_ast(self, value: object) -> ast.AST:
         """
@@ -3346,6 +3699,8 @@ class GraphInterpreter(LoweringContext, Interpreter):
             self.cg.record_codegen_result(node, result)
 
     def run_node(self, n: Node) -> object:
+        if n in self.replayed_scales:
+            return None
         if self.cg.device_function.inband_polls:
             from .triton.distributed_ops import flush_inband_polls
 
@@ -3358,7 +3713,7 @@ class GraphInterpreter(LoweringContext, Interpreter):
                 V.set_current_node(n),
             ):
                 try:
-                    # Operands exchanged between threads for this node only.
+                    # Operand substitutions for this node only.
                     exchanged: dict[torch.fx.Node, ast.AST] = {}
                     # ``has_current``: test_cute_fx_replay replays ``run_node``
                     # with no CompileEnvironment.

@@ -45,6 +45,9 @@ from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 from torch.fx.node import map_arg
 from torch.fx.traceback import preserve_node_meta
 from torch.utils import _pytree as pytree
+from torch.utils._sympy.functions import FloorDiv
+from torch.utils._sympy.symbol import SymT
+from torch.utils._sympy.symbol import symbol_is_type
 
 from .. import Config
 from .. import exc
@@ -111,11 +114,13 @@ from .inductor_lowering import codegen_call_with_graph
 from .inductor_lowering import outer_nodes_of_placeholders
 from .inductor_lowering import prepare_graph_lowerings
 from .inductor_lowering import replays_a_config_scalar
+from .inductor_lowering_extra import DEVICE_SCALE_CHECK
 from .inductor_lowering_extra import HOST_SCALAR_CHECKS
 from .inductor_lowering_extra import INTEGER_POWER_SCALAR
 from .inductor_lowering_extra import HostScalarCheck
 from .inductor_lowering_extra import host_number_read_in
 from .inductor_lowering_extra import in_place_overload
+from .inductor_lowering_extra import scale_expression
 from .infinity_comparisons import drop_ruled_out_infinities
 from .logical_reduction_dims import install_logical_reduction_decompositions
 from .matmul_utils import tensor_matmul_replacement
@@ -158,12 +163,14 @@ from .type_info import tensor_may_have_many_elements
 from .type_info import tile_spanned_by_slice
 from .unflattened_loops import pin_unflattened_loops
 from .variable_origin import AttributeOrigin
+from .variable_origin import BlockSizeOrigin
 from .variable_origin import CollectionLengthOrigin
 from .variable_origin import DeviceOrigin
 from .variable_origin import GetItemOrigin
 from .variable_origin import NameOrigin
 from .variable_origin import Origin
 from .variable_origin import TensorStrideOrigin
+from .variable_origin import TileBeginOrigin
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -373,6 +380,42 @@ def _computed_as_eager(
     return as_eager
 
 
+def _ldexp_decomp(
+    x: torch.Tensor, n: torch.Tensor
+) -> torch.Tensor | NotImplementedType:
+    """ATen's product form of ldexp (BinaryOps.cpp, _pow2).
+
+    Keep the scaling kernel for a float and an integer exponent. Otherwise
+    give the power its own node so that it is rounded before multiplication
+    and the two operations promote independently. A tensor base also keeps
+    Inductor from replacing pow with exp2.
+    """
+    if (
+        x.is_complex()
+        or n.is_complex()
+        or (x.is_floating_point() and not n.is_floating_point())
+    ):
+        return NotImplemented
+    if not n.is_floating_point():
+        n = n.to(torch.get_default_dtype())
+    elif n.ndim == 0 and x.is_floating_point() and x.dtype != torch.float32:
+        # ATen uses a zero-dimensional base in x's dtype here. Only
+        # another zero-dimensional tensor promotes with that base.
+        n = n.to(torch.promote_types(x.dtype, n.dtype))
+    scale = torch.pow(torch.full_like(n, 2.0), n)
+    if (
+        x.device.type == "cpu"
+        and x.ndim > 0
+        and scale.ndim == 0
+        and x.dtype in (torch.float16, torch.bfloat16)
+        and scale.dtype != x.dtype
+    ):
+        # ATen's mul_cpu_reduced_float reads a scalar multiplier in fp32.
+        # Narrowing 2**16 first would overflow even for an fp16 x of 0.5.
+        return (x.float() * scale.float()).to(x.dtype)
+    return x * scale
+
+
 def _floor_divide_in_place_decomp(
     x: torch.Tensor, divisor: torch.Tensor | float
 ) -> torch.Tensor:
@@ -451,6 +494,11 @@ def _in_place_pairs() -> tuple[
             listed[getattr(packet, name)] = _kept_in_the_tensor(functional)
     found: dict[torch._ops.OpOverload, Callable[..., torch.Tensor]] = {}
     for op in lowerings:
+        # Helion temporarily registers the functional decimal lowering
+        # while compiling. Its presence on the first lookup must not
+        # decide which in-place operations the trace supports.
+        if op is torch.ops.aten.round.decimals:
+            continue
         if isinstance(op, torch._ops.OpOverload) and torch.Tag.pointwise in op.tags:
             in_place = in_place_overload(op)
             if (
@@ -469,8 +517,7 @@ def _in_place_decompositions(
     (``_in_place_pairs``): those listed, and those found that ``decomp_table``
     does not decompose already (``aten.clamp_min_``, ``aten.floor_divide_``
     keep their way).  ``aten.round_.decimals`` is not among them and stays
-    refused: Inductor decomposes ``aten.round.decimals`` and has no lowering
-    of it."""
+    refused: the decimal lowering covers the functional overload only."""
     listed, found = _in_place_pairs()
     table = {
         in_place: decomposition
@@ -517,6 +564,65 @@ def _host_tensor_stride(
     return symbolic(value, dim % tensor.ndim)
 
 
+_STANDARD_FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+
+
+def _keep_decimal_rounding(table: dict[Any, Callable[..., object]]) -> None:
+    """Keep floating-point rounds for our dtype-aware lowering."""
+    op = torch.ops.aten.round.decimals
+    decompose = table.get(op)
+    if decompose is None:
+        return
+
+    def round_to_places(x: torch.Tensor, decimals: int = 0) -> object:
+        if type(decimals) is int and x.dtype in _STANDARD_FLOAT_DTYPES:
+            return NotImplemented
+        return decompose(x, decimals=decimals)
+
+    table[op] = round_to_places
+
+
+def keep_integer_masked_fill(
+    table: dict[torch._ops.OpOverload, Callable[..., object]],
+) -> None:
+    """Keep an integer fill as an integer until the scalar tensor is built.
+
+    The standard decomposition converts the number to Python float before
+    calling where. A double can lose the bit that breaks a tie in fp32.
+    A floating tensor already determines where's dtype for an int scalar.
+    """
+    op = torch.ops.aten.masked_fill.Scalar
+    decompose = table.get(op)
+    if decompose is None:
+        return
+
+    def masked_fill(a: torch.Tensor, mask: torch.Tensor, value: object) -> object:
+        if a.dtype in _STANDARD_FLOAT_DTYPES and (
+            (type(value) is int and abs(value) > 2**24)
+            or (
+                isinstance(value, torch.SymInt)
+                and CompileEnvironment.current().config_may_fix(value)
+            )
+        ):
+            return torch.where(mask, value, a).contiguous()
+        return decompose(a, mask, value)
+
+    table[op] = masked_fill
+
+
+def _base_decomp_table() -> dict[torch._ops.OpOverload, Callable[..., object]]:
+    # Inductor also keys the table by higher-order operators. Keep those
+    # entries when copying it for FX, which expects OpOverload on older torch.
+    table: dict[Any, Callable[..., object]] = select_decomp_table().copy()
+    _keep_decimal_rounding(table)
+    if (
+        CompileEnvironment.has_current()
+        and CompileEnvironment.current().backend.lowers_ldexp_product
+    ):
+        table[torch.ops.aten.ldexp.Tensor] = _ldexp_decomp
+    return table
+
+
 def combine_decomp_table() -> dict[torch._ops.OpOverload, Callable[..., object]]:
     def reject_assertion(*args: object, **kwargs: object) -> None:
         # Combine calls have no effect contract: an unused result can discard
@@ -525,9 +631,7 @@ def combine_decomp_table() -> dict[torch._ops.OpOverload, Callable[..., object]]
             "device assertions in hl.reduce or hl.associative_scan combine functions"
         )
 
-    # Inductor also keys the table by higher-order operators. Keep those
-    # entries when copying it for FX, which expects OpOverload on older torch.
-    table: dict[Any, Callable[..., object]] = select_decomp_table().copy()
+    table = _base_decomp_table()
     table[torch.ops.aten._assert_async.default] = reject_assertion
     table[torch.ops.aten._assert_async.msg] = reject_assertion
     return table
@@ -536,7 +640,7 @@ def combine_decomp_table() -> dict[torch._ops.OpOverload, Callable[..., object]]
 def _get_custom_decomp_table() -> dict[torch._ops.OpOverload, Callable[..., object]]:
     from ..language._gelu_tanh_approx import install_gelu_decomp
 
-    decomp_table: dict[Any, Callable[..., object]] = select_decomp_table().copy()
+    decomp_table = _base_decomp_table()
     # An inherited no-op for the message overload would erase both checks.
     # Keep FX's effectful message form unless the backend explicitly overrides it.
     decomp_table.pop(torch.ops.aten._assert_async.msg, None)
@@ -583,9 +687,52 @@ def _slot_itself(slot: object) -> object:
     return slot
 
 
+def _captured_tunable_integer(value: object) -> bool:
+    """A compound integer computed solely from device-declared tunables."""
+    if not isinstance(value, torch.SymInt) or isinstance(value.node.expr, sympy.Symbol):
+        return False
+    host = HostFunction.current()
+    env = CompileEnvironment.current()
+    expr = host.compiler_state.float_source_expr(value.node.expr)
+    return env.is_tunable_expr(expr) and expr.free_symbols.isdisjoint(
+        host.expr_to_origin
+    )
+
+
+def _has_float_symbol(expr: sympy.Basic) -> bool:
+    return any(
+        symbol_is_type(symbol, (SymT.FLOAT, SymT.UNBACKED_FLOAT))
+        for symbol in expr.free_symbols
+    )
+
+
+def _can_feed_scale(value: torch.fx.Node) -> bool:
+    """Keep scalar computations that can reach a scale or another graph.
+
+    A tensor operand ends the scalar chain. The alpha and value of
+    scaled operations are keyword operands, including for in-place calls.
+    """
+    pending = [value]
+    seen = set()
+    while pending:
+        node = pending.pop()
+        if node in seen:
+            continue
+        seen.add(node)
+        for user in node.users:
+            if user.kwargs.get("value") is node or user.kwargs.get("alpha") is node:
+                return True
+            result = user.meta.get("val")
+            if isinstance(result, proxy_tensor.py_sym_types):
+                pending.append(user)
+            elif not isinstance(result, torch.Tensor):
+                return True
+    return False
+
+
 def _dedupe_symints(graph: torch.fx.Graph) -> None:
-    """PyTorch's ``dedupe_symints``, but two numbers that are computed from floats of the
-    config merge only where one operation computes them from the same operands.
+    """PyTorch's ``dedupe_symints``, but two numbers computed from config
+    or argument floats merge only for the same operation and operands.
 
     PyTorch keeps one node for each SymPy expression, and SymPy adds the constants of a
     sum: ``(h + 0.1) + 2.2`` and ``h + (0.1 + 2.2)`` have one expression.  With one node
@@ -594,10 +741,10 @@ def _dedupe_symints(graph: torch.fx.Graph) -> None:
         low = cutlass.Float64(2.0)
         high = cutlass.Float64(2.0)  # Python has 2.0000000000000004
 
-    Only a number that ``config_scalar_value`` can compute from its operands stands for
-    itself.  Any other has the number of its expression, or that of the node that it
-    merges with: in a nested loop ``n + 0.5`` reads ``n = math.ceil(h + 0.1 + 2.2)`` as
-    an expression, and is right where the outer loop has the same sum.
+    A nested loop can capture ``n = math.ceil(h + 0.1 + 2.2)`` as just a
+    SymPy expression. It cannot replay the additions that produced ``n``.
+    Match ``n + 0.5`` to an outer argument for the same sum only once
+    we have the parent's FX operands (``_reuse_outer_scalars``).
 
     Of several nodes with one expression the first names it in the code
     (``GraphInterpreter.names``).
@@ -606,6 +753,9 @@ def _dedupe_symints(graph: torch.fx.Graph) -> None:
     from_inputs: set[torch.fx.Node] = set()
     from_floats: set[torch.fx.Node] = set()
     replayed: set[torch.fx.Node] = set()
+    # Track the integer feeding a float expression when it cannot be
+    # replayed. None means it can be replayed or has distinct sources.
+    from_captures: dict[torch.fx.Node, torch.fx.Node | None] = {}
     for node in graph.nodes:
         value = node.meta.get("val")
         if not isinstance(value, proxy_tensor.py_sym_types):
@@ -621,18 +771,117 @@ def _dedupe_symints(graph: torch.fx.Graph) -> None:
         if node.op == "placeholder":
             continue
         key: tuple[object, ...] = expression
-        if replays_a_config_scalar(node) and replayed.issuperset(inputs):
+        # Keep runtime inputs (including captured expressions like m - block_size)
+        # in the replay so (q + 1e18) - 1e18 stays distinct from q. A compound
+        # capture of device tunables needs the exactness check below instead.
+        scalar_input = node.target is _tracing_ops._get_symnode
+        captured_integer = scalar_input and _captured_tunable_integer(value)
+        if (scalar_input and not captured_integer) or (
+            replays_a_config_scalar(node) and replayed.issuperset(inputs)
+        ):
             replayed.add(node)
             if node in from_floats:
                 # The operands are merged already.  Their text tells -0.0 from 0.0.
                 key = (*expression, node.target, repr(node.args))
+        if captured_integer and _has_float_symbol(value.node.expr):
+            # _record_tunable_integers still needs each capture's parent
+            # proxy. Two different roundings can have the same expression
+            # and debug name. Keep their uses distinct through arithmetic too.
+            key = (*expression, node)
+            from_floats.add(node)
+            from_captures[node] = None if node in replayed else node
+        elif from_captures and (
+            sources := {from_captures[arg] for arg in inputs if arg in from_captures}
+        ):
+            # Scale replay can follow more operations than config replay
+            # (e.g. math.trunc). Keep the operands through those steps too.
+            if isinstance(value, torch.SymInt):
+                from_captures[node] = None if node in replayed else node
+            else:
+                from_captures[node] = sources.pop() if len(sources) == 1 else None
+            # A sum like n + (g - n) can name a local copy of g. Keep
+            # that fallback when the integer has a single source, even
+            # when n is itself a truncation of a captured number.
+            previous = first.get(expression)
+            if not (
+                from_captures[node] is not None
+                and isinstance(value, torch.SymFloat)
+                and previous is not None
+                and previous.target is _new_var
+                and not _can_feed_scale(node)
+                and CompileEnvironment.current().is_tunable_expr(
+                    HostFunction.current().compiler_state.float_source_expr(
+                        value.node.expr
+                    )
+                )
+            ):
+                key = (*expression, node.target, repr(node.args), repr(node.kwargs))
         if key in first:
             node.replace_all_uses_with(first[key])
             graph.erase_node(node)
         elif from_inputs.issuperset(inputs):
             first[key] = node
-            first.setdefault(expression, node)
+            # An expression-only lookup later must not pick a capture either.
+            if node not in from_captures:
+                first.setdefault(expression, node)
             from_inputs.add(node)
+
+
+def _reuse_outer_scalars(
+    graph: torch.fx.Graph,
+    inputs: LiftGraphArgs,
+    node_args: list[torch.fx.Node],
+    captures: dict[torch.fx.Node, torch.fx.Node],
+) -> None:
+    """Reuse a loop argument computed from the same captured integers.
+
+    The argument alone may have the right value for a config. Its SymPy
+    expression can also match a different computation, even one that uses
+    the same integer. Compare the operations back to the parent proxies.
+    """
+    # A carried float may have the same initial value, then change.
+    # Reuse only a name bound once, as for named copies in _trace_graph.
+    counts = HostFunction.current().binding_counts
+    names = inputs.get_graph_arg_names()
+    if inputs.leading_tensor is not None:
+        names.insert(0, "")
+    by_expr: dict[sympy.Basic, list[tuple[torch.fx.Node, torch.fx.Node]]] = {}
+    for arg, source, name in zip(
+        graph.find_nodes(op="placeholder"), node_args, names, strict=True
+    ):
+        if isinstance(value := arg.meta["val"], torch.SymFloat) and counts[name] == 1:
+            by_expr.setdefault(value.node.expr, []).append((arg, source))
+    if not by_expr:
+        return
+
+    @functools.cache
+    def matches(inner: torch.fx.Node, outer: torch.fx.Node) -> bool:
+        if inner in captures:
+            return captures[inner] is outer
+        if (
+            inner.target is not outer.target
+            or not inner.all_input_nodes
+            or inner.kwargs
+            or outer.kwargs
+            or len(inner.args) != len(outer.args)
+        ):
+            return False
+        return all(
+            matches(a, b)
+            if isinstance(a, torch.fx.Node) and isinstance(b, torch.fx.Node)
+            else type(a) is type(b) and repr(a) == repr(b)
+            for a, b in zip(inner.args, outer.args, strict=True)
+        )
+
+    # Match uses before replacing their operands with placeholders.
+    for node in reversed(graph.nodes):
+        if node.op == "call_function" and isinstance(
+            value := node.meta.get("val"), torch.SymFloat
+        ):
+            for arg, source in by_expr.get(value.node.expr, ()):
+                if matches(node, source):
+                    node.replace_all_uses_with(arg)
+                    break
 
 
 def _make_fx(fn: Callable[..., object], *args: object) -> torch.fx.Graph:
@@ -3335,11 +3584,8 @@ class DeviceIR:
         def walk(graph_id: int) -> Iterator[HostScalarCheck]:
             for node in self.graphs[graph_id].graph.nodes:
                 yield from node.meta.get(HOST_SCALAR_CHECKS, ())
-                if node.op == "call_function" and _tracing_ops.is_for_loop_target(
-                    node.target
-                ):
-                    for child in control_flow_child_graph_ids(node):
-                        yield from walk(child)
+                for child in control_flow_child_graph_ids(node):
+                    yield from walk(child)
 
         for root_id in self.root_ids:
             yield from walk(root_id)
@@ -3813,6 +4059,7 @@ class WalkDeviceAST(NodeVisitor):
         hf = device_ir.host_function
         self.tuple_constants = hf.tuple_constants if hf is not None else None
         self.scope: dict[str, object] = {}
+        self._tunable_float_copies: set[sympy.Basic] = set()
         # Static unrolling changes values without changing the shared AST types.
         # Preserve their actual input paths for folded comparison guards.
         self.scope_origins: dict[str, _StaticOrigin] = {}
@@ -4042,6 +4289,48 @@ class WalkDeviceAST(NodeVisitor):
         )
         return tuple(ordered)
 
+    def _record_tunable_integers(
+        self, graph: torch.fx.Graph, tracer: proxy_tensor.PythonKeyTracer
+    ) -> dict[torch.fx.Node, torch.fx.Node]:
+        """Keep the source of a rounded tunable captured by a nested loop.
+
+        The child has only an integer expression, and the parent's copy can
+        disappear as dead. Check the parent's FX operands before that happens.
+        SymPy alone cannot distinguish e from (e + 1e18) - 1e18. Return
+        the parent nodes so a computation on several captures can check
+        every operand even when only one needs an outer name.
+        """
+        # A direct declaration can be rounded in the parent itself, or
+        # in a middle loop which reads a proven invariant copy.
+        tunables = self._tunable_float_copies | {
+            v._sympy_()
+            for v in CompileEnvironment.current().tunable_values.values()
+            if isinstance(v, torch.SymFloat)
+        }
+        if not tunables:
+            return {}
+
+        captures: dict[torch.fx.Node, torch.fx.Node] = {}
+        for node in graph.find_nodes(
+            op="call_function", target=_tracing_ops._get_symnode
+        ):
+            value = node.meta["val"]
+            if (
+                isinstance(value, torch.SymInt)
+                and (expr := _traced_expr(value)) is not None
+                and expr.free_symbols
+                and (expr.free_symbols <= tunables or _captured_tunable_integer(value))
+                and value in tracer.symnode_tracker
+            ):
+                (proxy,) = args_to_proxies(tracer, (value,))[0]
+                assert isinstance(proxy, torch.fx.Proxy)
+                captures[node] = proxy.node
+                if expr.free_symbols <= tunables:
+                    integer = scale_expression(proxy.node, tunable_floats=tunables)
+                    if integer is not None:
+                        node.meta[_tracing_ops.TUNABLE_INTEGER] = integer
+        return captures
+
     def _trace_graph(
         self,
         inputs: LiftGraphArgs,
@@ -4073,6 +4362,18 @@ class WalkDeviceAST(NodeVisitor):
                         and host_function.binding_counts[name] <= 1
                     ):
                         named_copies[value.untyped_storage()] = value
+                    elif (
+                        isinstance(value, torch.SymFloat)
+                        and host_function.binding_counts[name] == 1
+                        and any(
+                            inputs.values[name] is t
+                            and t._sympy_() not in host_function.expr_to_origin
+                            for t in CompileEnvironment.current().tunable_values.values()
+                        )
+                    ):
+                        # Compare by identity. An expression like (e + 1e18)
+                        # - 1e18 has e's symbol but can have a different value.
+                        subgraph_walker._tunable_float_copies.add(value._sympy_())
             subgraph_walker.scope.update(scope)
             result, outputs_holder = build_fn(subgraph_walker)
             return result
@@ -4081,10 +4382,14 @@ class WalkDeviceAST(NodeVisitor):
             graph = proxy_tensor.make_fx(
                 runner, decomposition_table=_get_custom_decomp_table()
             )(*inputs.get_graph_args()).graph
+            captures = self._record_tunable_integers(graph, tracer)
+            node_args = inputs.get_node_args(tracer)
+            if any(_tracing_ops.TUNABLE_INTEGER not in n.meta for n in captures):
+                _reuse_outer_scalars(graph, inputs, node_args, captures)
             graph_id = self.device_ir.add_graph(
                 graph,
                 graph_info_cls=graph_info_cls,
-                node_args=inputs.get_node_args(tracer),
+                node_args=node_args,
                 **graph_kwargs,
             )
         assert outputs_holder is not None
@@ -6674,6 +6979,101 @@ def refuse_replaced_power_scalars(device_ir: DeviceIR) -> None:
                     )
 
 
+def _scale_reach(
+    graph_id: int,
+    device_ir: DeviceIR,
+    parents: dict[int, tuple[int, torch.fx.Node]],
+    reached: dict[int, tuple[sympy.Expr, ...]],
+) -> tuple[sympy.Expr, ...] | None:
+    """Positive extents for a scale under a branch or a computed loop.
+
+    A linear condition on a tile's begin holds somewhere iff it holds
+    at the endpoint that maximizes it. Two conditions on the same axis
+    need not hold at the same coordinate. Leave those, and data-dependent
+    conditions, for the actual operation on the device.
+    """
+    env = CompileEnvironment.current()
+    host = HostFunction.current()
+    used: set[int] = set()
+    guards: list[sympy.Expr] = []
+    while graph_id not in reached:
+        if graph_id not in parents:
+            return None
+        parent, node = parents[graph_id]
+        if node.target is _tracing_ops._if:
+            test = _traced_expr(node.args[0])
+            if not isinstance(
+                test, (sympy.Gt, sympy.Ge, sympy.Lt, sympy.Le, sympy.Eq, sympy.Ne)
+            ):
+                return None
+            if not all(arg.is_integer for arg in test.args):
+                return None
+            if node.args[2] == graph_id:
+                test = test.negated
+            if isinstance(test, (sympy.Eq, sympy.Ne)):
+                guards.append(sympy.Piecewise((1, test), (0, True)))
+            else:
+                inclusive = int(isinstance(test, (sympy.Ge, sympy.Le)))
+                guards.append(sympy.Add(test.gts, -test.lts, inclusive))
+        elif _tracing_ops.is_for_loop_target(node.target):
+            loop = device_ir.graphs[graph_id]
+            assert isinstance(loop, ForLoopGraphInfo)
+            for block in loop.block_ids:
+                starts = env.loop_starts.get(block)
+                size = _traced_expr(env.block_sizes[block].size)
+                if size is None or not starts or len(starts) != 1:
+                    return None
+                step = _traced_expr(starts[0][1])
+                if step is None:
+                    return None
+                guards.append(sympy.Mul(size, step))
+        else:
+            return None
+        graph_id = parent
+
+    result = list(reached[graph_id])
+    for guard in reversed(guards):
+        for symbol in guard.free_symbols:
+            info = host.expr_to_origin.get(symbol)
+            if symbol in env.tunable_symbols:
+                continue
+            if info is None:
+                return None
+            origin = info.origin
+            if origin.is_host() or isinstance(origin, BlockSizeOrigin):
+                continue
+            if not isinstance(origin, TileBeginOrigin):
+                return None
+            block = origin.block_id
+            starts = env.loop_starts.get(block)
+            if block in used or not starts or len(starts) != 1:
+                return None
+            used.add(block)
+            begin = _traced_expr(starts[0][0])
+            axis = env.block_sizes[block]
+            size = _traced_expr(axis.size)
+            if (
+                begin is None
+                or size is None
+                or not host.is_host_scalar_expr(begin)
+                or not host.is_host_scalar_expr(size)
+            ):
+                return None
+            # The coordinate must occur only as a linear term.
+            coefficient = guard.coeff(symbol)
+            if coefficient not in (1, -1) or sympy.Add(
+                guard, sympy.Mul(-coefficient, symbol)
+            ).has(symbol):
+                return None
+            if coefficient == 1:
+                width = axis.symbol()
+                last = FloorDiv(sympy.Add(size, -1), width)
+                begin = sympy.Add(begin, sympy.Mul(last, width))
+            guard = guard.xreplace({symbol: begin})
+        result.append(guard)
+    return tuple(result)
+
+
 def settle_host_scalar_checks(device_ir: DeviceIR) -> None:
     """Keep the checks of host scalars (``HostScalarCheck``) of the
     operations that the host function knows a launch to reach, and settle
@@ -6684,9 +7084,9 @@ def settle_host_scalar_checks(device_ir: DeviceIR) -> None:
     operation has an iteration: a kept check records the sizes of those
     loops (``reached``) and is made when all of them are positive.  Under a
     branch (``if``, ``while``), or in a loop whose range or step the device
-    loop computes, the host function cannot tell whether the operation is
-    reached: the check is dropped (the kernel computes as it did without
-    one), or, when the check has a ``refusal``, the kernel is refused.
+    loop computes, a scale can have a more precise host guard
+    (``_scale_reach``), or be checked on the device. A power's check is
+    dropped there, or the kernel is refused when it has a ``refusal``.
     A check names its scalar and the sizes of its loops as the trace has
     them (``_traced_expr``), so it reads the values of each call; a kept
     check one of whose symbols the shape environment replaced by a value
@@ -6783,6 +7183,7 @@ def settle_host_scalar_checks(device_ir: DeviceIR) -> None:
             device_ir.root_ids, device_ir.grid_block_ids, strict=True
         )
     }
+    parents: dict[int, tuple[int, torch.fx.Node]] = {}
     walk = list(around)
     while walk:
         graph_id = walk.pop()
@@ -6790,6 +7191,7 @@ def settle_host_scalar_checks(device_ir: DeviceIR) -> None:
             for child in control_flow_child_graph_ids(node):
                 if child in around:
                     continue
+                parents[child] = (graph_id, node)
                 own: tuple[sympy.Expr, ...] = ()
                 if _tracing_ops.is_for_loop_target(node.target):
                     loop = device_ir.graphs[child]
@@ -6812,6 +7214,13 @@ def settle_host_scalar_checks(device_ir: DeviceIR) -> None:
                 ]
                 continue
             for check in checks:
+                if check.scale_dtype is not None:
+                    path = _scale_reach(info.graph_id, device_ir, parents, reached)
+                    if path is None:
+                        node.meta[DEVICE_SCALE_CHECK] = check
+                    else:
+                        node.meta[HOST_SCALAR_CHECKS] = [check._replace(reached=path)]
+                    continue
                 if check.refusal:
                     with node.meta["location"]:
                         raise env.backend.unsupported(check.refusal)

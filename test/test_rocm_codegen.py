@@ -1,12 +1,14 @@
 """Triton code generation for ROCm targets.
 
-Source checks bind on CPU against modelled ROCm GPUs: the pipeline stages
-of chained-dot loops (``Backend.loop_pipeline_stages``) and the loads of
-one-wide matmul operand tiles (``Backend.squeezes_unit_tile_loads``).
+Checks bind on CPU against modelled ROCm GPUs for the pipeline stages
+of chained-dot loops (``Backend.loop_pipeline_stages``), the loads of
+one-wide matmul operand tiles (``Backend.squeezes_unit_tile_loads``) and
+double-precision atomic exchanges.
 """
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import pytest
@@ -17,7 +19,11 @@ from helion._hardware import HardwareInfo
 from helion._testing import cpu_render_target
 from helion._testing import skipIfRefEager
 from helion._testing import skipUnlessBackends
+from helion._testing.triton_codegen import interpret_triton_selection
 import helion.language as hl
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["triton"])]
 
@@ -838,3 +844,35 @@ def test_unit_tile_load_forms_that_keep_their_rank():
     loads = _loads(code)
     assert ("r", False) in loads
     assert ("k", True) in loads
+
+
+@skipIfRefEager("interprets generated code")
+def test_fp64_atomic_xchg_preserves_bits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def exchange(x, values, live):
+        old = torch.empty_like(x[1])
+        for tile in hl.tile(x.size(1)):
+            hl.atomic_xchg(x, [0, tile], 0.1)
+            old[tile] = hl.atomic_xchg(
+                x, [1, tile], values[tile], sem="acq_rel", extra_mask=live[tile]
+            )
+        return old
+
+    x = torch.tensor(
+        [[-1.0] * 5, [-0.0, 1.0, 0.3, 2.0, float("nan")]], dtype=torch.float64
+    )
+    values = torch.tensor([1.5, 2.5, -0.0, 3.5, -4.5], dtype=torch.float32)
+    live = torch.tensor([True, False, True, False, True])
+    args = (x, values, live)
+    code = _render(exchange, args, "gfx950", block_sizes=[8])
+    # A floating buffer swap aborts AMD LLVM, even if its result is unused.
+    assert code.count("tl.atomic_xchg(x.to(tl.pointer_type(tl.int64))") == 2
+    assert "sem='acq_rel'" in code
+    before = x[1].clone()
+    old = interpret_triton_selection(code, args, tmp_path / "exchange.py", monkeypatch)
+    assert isinstance(old, torch.Tensor)
+    assert torch.equal(old[live].view(torch.int64), before[live].view(torch.int64))
+    assert torch.equal(x[0], torch.full_like(x[0], 0.1))
+    expected = torch.where(live, values.double(), before)
+    assert torch.equal(x[1].view(torch.int64), expected.view(torch.int64))

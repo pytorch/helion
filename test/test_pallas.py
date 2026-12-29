@@ -1811,16 +1811,22 @@ class TestPallas(TestCase):
         check(result[0], pow_of_minus_half, pow_rtol)
         check(result[1], pow_of_minus_half, pow_rtol)
 
-        _code, result = code_and_output(
+        code, result = code_and_output(
             rounded, (x.to(torch.bfloat16),), block_sizes=[128]
         )
-        # ``jnp.power`` of bf16 operands, as at upstream main.  A real TPU
-        # takes the logarithm in bf16: log2(2e19), 64.1, is 64 there, so the
-        # root of 2e19 is 2**32 for 4.47e9, 3.76e-2 relative (CI's TPU job;
-        # KNOWN_GAPS.md, pallas-16-bit-power-computed-on-16-bit-lanes).
-        bf16_rtol = 1e-2 if is_pallas_interpret() else 1e-1
-        check(result[0], pow_of_half, bf16_rtol)
-        check(result[1], pow_of_minus_half, bf16_rtol)
+        # On TPU a bf16 logarithm here gave 2**32 for 4.47e9. The
+        # interpreter was already accurate, so check the computation dtype
+        # too. Both literals round in bf16 before the fp32 power.
+        for exponent in ("0.5", "-0.5"):
+            self.assertRegex(
+                code,
+                r"(\w+) = lax.convert_element_type\(v, jnp.float32\)\s+"
+                rf"(\w+) = jnp.array\({re.escape(exponent)}, dtype=jnp.float32\)\s+"
+                r"(\w+) = jnp.power\(\1, \2\)\s+"
+                r"\w+ = lax.convert_element_type\(\3, jnp.bfloat16\)",
+            )
+        check(result[0], pow_of_half, 1e-2)
+        check(result[1], pow_of_minus_half, 1e-2)
 
         # The table is that of eager's CUDA kernel.  On another device an
         # fp16 power has no kernel but pow (eager's CPU kernel): -0.5 is no
@@ -1861,6 +1867,60 @@ class TestPallas(TestCase):
             _code, result = code_and_output(zero_and_half, (narrow,), block_sizes=[128])
             check(result[0], [1.0] * 8, 0)
             check(result[1], [0.0, 0.0, inf, inf, nan, 2.0, 0.5, 17.3205], 2e-3)
+
+    def test_ldexp_rounds_the_power_before_promoting_the_product(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def scaled(x: torch.Tensor, n: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+            for tile in hl.tile(x.size(0)):
+                out[tile] = torch.ldexp(x[tile], n[tile])
+            return out
+
+        # A half power overflows at 16 even when the eventual product
+        # fits. A bf16 power of 0.5 is rounded even in an fp32 product.
+        single, half, bf16 = torch.float32, torch.float16, torch.bfloat16
+        pairs = [
+            (single, bf16),
+            (bf16, single),
+            (torch.int32, single),
+            (torch.int32, torch.int32),
+        ]
+        if is_pallas_interpret():
+            # TPU Mosaic cannot load float16 vectors.
+            pairs += [(single, half), (half, single), (bf16, half), (half, half)]
+        for dtype, exponent_dtype in pairs:
+            with self.subTest(x=dtype, n=exponent_dtype):
+                x = torch.tensor([0.5, 0.75, -1.5, 3.0], dtype=dtype).repeat(32)
+                n = torch.tensor([16.0, 0.5, 1.5, -2.0], dtype=exponent_dtype).repeat(
+                    32
+                )
+                expected = torch.ldexp(x, n)
+                args = (
+                    x.to(DEVICE),
+                    n.to(DEVICE),
+                    torch.empty_like(expected, device=DEVICE),
+                )
+                _code, result = code_and_output(scaled, args, block_sizes=[128])
+                torch.testing.assert_close(result.cpu(), expected, rtol=4e-6, atol=0)
+
+    @skipIfPallasTpu("Mosaic cannot load float16 vectors")
+    def test_ldexp_promotes_a_scalar_exponent_before_broadcast(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def scaled(x: torch.Tensor, n: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = torch.ldexp(x[tile], n[0])
+            return out
+
+        # An fp16 base and bf16 exponent give an fp32 power, in either
+        # order. Eager on CPU keeps that scalar in fp32 for the product.
+        for dtype, exponent_dtype in (
+            (torch.float16, torch.bfloat16),
+            (torch.bfloat16, torch.float16),
+        ):
+            x = torch.full((128,), 0.5, dtype=dtype, device=DEVICE)
+            n = torch.full((1,), 16.0, dtype=exponent_dtype, device=DEVICE)
+            _code, result = code_and_output(scaled, (x, n), block_sizes=[128])
+            torch.testing.assert_close(result, torch.ldexp(x, n[0]), rtol=0, atol=0)
 
     def test_a_power_by_a_float_that_both_arms_assign_compiles(self) -> None:
         """A float power by a name that both arms of a branch of the device
@@ -12558,6 +12618,36 @@ class TestPallasJaxFn(TestCase):
                 jax.jit(module.mutate_and_scale)(x, jnp.empty_like(x))
             )
             self.assertTrue(bool(jnp.all(out == 2.0)))
+
+
+@onlyBackends(["pallas"])
+def test_a_narrow_scalar_power_rounded_to_one_preserves_rows():
+    @helion.kernel(backend="pallas", static_shapes=True, autotune_effort="none")
+    def power(x):
+        out = torch.empty_like(x)
+        for t in hl.tile(x.size(0), block_size=128):
+            out[t] = (1.001 ** x[t]).sum()
+        return out
+
+    x = torch.ones(128, device=DEVICE, dtype=torch.bfloat16)
+    code, result = code_and_output(power, (x,))
+    torch.testing.assert_close(result, torch.full_like(x, 128), rtol=0, atol=0)
+    # The interpreter also accepts a scalar bf16 comparison. Mosaic needs
+    # the sum to stay in fp32 until after the check for a zero result.
+    assert re.search(r"jnp\.sum\(\w+, axis=0, dtype=jnp\.float32\)", code)
+
+
+@onlyBackends(["pallas"])
+def test_rounded_decimal_point_uses_division():
+    @helion.kernel(backend="pallas", static_shapes=True, autotune_effort="none")
+    def rnd(x):
+        out = torch.empty_like(x)
+        for t in hl.tile(x.size(0), block_size=128):
+            out[t] = torch.round(x[t], decimals=2)
+        return out
+
+    x = torch.full((128,), 0.15, device=DEVICE)
+    torch.testing.assert_close(rnd(x), torch.round(x, decimals=2), rtol=0, atol=0)
 
 
 if __name__ == "__main__":

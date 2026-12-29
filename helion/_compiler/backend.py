@@ -1032,6 +1032,13 @@ class Backend(abc.ABC):
         return FloorDivision.INDUCTOR
 
     @property
+    def lowers_ldexp_product(self) -> bool:
+        """Whether to trace the product form of ldexp as separate operations
+        so each gets its own dtype. Backends that refuse this form need the
+        original node for their diagnostic."""
+        return False
+
+    @property
     def refuses_bool_power_by_loop_bool(self) -> bool:
         """Whether a power of a bool tensor by a bool that the device loop
         computes (``x ** (n + n > 4)``) is refused by name
@@ -1394,6 +1401,10 @@ class Backend(abc.ABC):
 
     def device_error_stmt(self, message: str) -> str:
         raise exc.BackendUnsupported(self.name, "checking a device precondition")
+
+    def double_from_bits(self, bits: str) -> str:
+        """Read a Python double transported as a signed int64."""
+        raise exc.BackendUnsupported(self.name, "reading an fp64 scale")
 
     def persistent_range_str(
         self, begin: str, end: str, step: str | None
@@ -3026,6 +3037,10 @@ class Backend(abc.ABC):
 
     _pre_inductor_squeeze = False
 
+    # The backend implements the rounded product, quotient and fused add
+    # used by the lowering for a nonliteral alpha or value.
+    lowers_symbolic_scales = False
+
     def pre_inductor_lowering(self, node: torch.fx.Node) -> Lowering | None:
         """Return a backend-owned lowering that must bypass Inductor IR.
 
@@ -3093,8 +3108,8 @@ class Backend(abc.ABC):
         node: torch.fx.Node,
         operand_env: Mapping[torch.fx.Node, object],
     ) -> dict[torch.fx.Node, ast.AST]:
-        """Operand ASTs substituted while lowering ``node`` only (values other
-        threads own); empty for a plain lowering."""
+        """Operand ASTs substituted while lowering ``node`` only, e.g. values
+        other threads own or constants typed for a particular use."""
         return {}
 
     def prepare_graph_codegen(self, cg: GenerateAST, graph: torch.fx.Graph) -> None:

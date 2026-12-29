@@ -27,6 +27,7 @@ import ast
 import math
 import operator
 import re
+import struct
 import warnings
 
 import pytest
@@ -39,6 +40,7 @@ from helion._testing import cpu_render_target
 from helion._testing import skipIfRefEagerMark
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
+from helion._testing.cute_codegen import cuda_metadata_trace
 from helion._testing.cute_codegen import kernel_body
 from helion._testing.cute_codegen import power_expression
 from helion.autotuner.config_fragment import EnumFragment
@@ -216,6 +218,62 @@ def _by_an_int_tunable_of_the_loop(x: torch.Tensor) -> torch.Tensor:
         out[0, tile] = u + e
         out[1, tile] = u * e
     return out
+
+
+def _masked_integer_constants(x: torch.Tensor) -> torch.Tensor:
+    e = hl.register_tunable("big", EnumFragment((2**62 + 2**38 + 1, 3)))
+    h = e + 1
+    out = torch.empty([5, x.size(0)], dtype=x.dtype, device=x.device)
+    for tile in hl.tile(x.size(0)):
+        u = x[tile]
+        out[0, tile] = u.masked_fill(u > 0, e)
+        out[1, tile] = u.masked_fill(u < 0, h)
+        out[2, tile] = u.masked_fill(u == 0, 2**62 + 2**38 + 1)
+        out[3, tile] = u * (2**31 + 129)
+        out[4, tile] = u.masked_fill(u > 1, e + 2)
+    return out
+
+
+def test_masked_fill_keeps_the_integer_until_conversion() -> None:
+    body = _body(_masked_integer_constants, torch.empty(64))
+    for name in ("e", "h"):
+        assert _bound_in_the_kernel(f"{name}_fp32", torch.float32, name) in body
+        assert f" = cutlass.Float32({name}_fp32)" in body
+    assert " + 0.0" not in body
+    assert body.count(f"cutlass.Float32({float(2**62 + 2**39)!r})") == 2
+    assert f" = {float(2**31 + 256)!r}" in body
+
+
+def test_masked_fill_rounds_the_integer_with_fp8_inputs() -> None:
+    def apply(x):
+        e = hl.register_tunable("big", EnumFragment((2**62 + 2**38 + 1, 3)))
+        out = torch.empty_like(x, dtype=torch.float32)
+        for tile in hl.tile(x.size(0)):
+            u = x[tile].float()
+            out[tile] = u.masked_fill(u > 0, e)
+        return out
+
+    body = _body(apply, torch.empty(64, dtype=torch.float8_e4m3fn))
+    assert _bound_in_the_kernel("e_fp32", torch.float32) in body, body
+    assert "cutlass.Float32(e_fp32)" in body
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_integer_literal_is_rounded_before_16_bit_arithmetic(
+    dtype: torch.dtype,
+) -> None:
+    def apply(x):
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            out[tile] = x[tile] + (2**31 + 129)
+        return out
+
+    # CUDA reads the scalar in fp32. For bf16 x = -2**31, the result
+    # is 256, whereas a double addition would leave 129.
+    with cuda_metadata_trace():
+        body = _body(apply, torch.empty(64, dtype=dtype))
+    assert f" = {float(2**31 + 256)!r}" in body, body
+    assert str(2**31 + 129) not in body
 
 
 def _a_fill_compared_and_widened(
@@ -1234,8 +1292,8 @@ def test_a_16_bit_result_of_numbers_is_computed_in_fp32() -> None:
     roundings.  The DSL computes numbers in doubles, and one rounding of
     that double is another number where the fp32 result is a midpoint of
     two numbers of the dtype.  So the number is written as fp32 holds it
-    and the result is rounded through fp32.  A conversion is of the number
-    that it reads: once."""
+    and the result is rounded through fp32. A conversion follows the
+    installed torch's cast from the source dtype."""
     with cpu_render_target(fake_device_sm_count=148):
         body = _body(_sixteen_bit_results_at_a_midpoint, torch.empty(64))
     results = re.findall(r"^ +(?:mul|mul_1|div) = (.*)$", body, re.MULTILINE)
@@ -1244,14 +1302,15 @@ def test_a_16_bit_result_of_numbers_is_computed_in_fp32() -> None:
         "cutlass.Float16(605.0)",
         "cutlass.Float16(19.0)",
     ]
-    # One rounding of each double: the lower neighbor.
+    # A single rounding of each double gives the lower neighbor. Use
+    # binary16 directly since older torch casts doubles through fp32.
     near, small, part = 1.0009765625, 0.08062744140625, 74.375
     for double, held in (
         (near * 1.0004878044128418, 1.0009765625),
         (small * 7500.54765625, 604.5),
         (part / 3.916084051132202, 18.984375),
     ):
-        assert torch.tensor(double, dtype=torch.float64).half().item() == held
+        assert struct.unpack("e", struct.pack("e", double))[0] == held
     # The numbers: fp32's 7500.54765625, and the fp32 reciprocal.
     assert " = 7500.5478515625\n" in body
     reciprocal = (1.0 / torch.tensor(3.916084051132202)).item()
@@ -1259,8 +1318,11 @@ def test_a_16_bit_result_of_numbers_is_computed_in_fp32() -> None:
     assert reciprocal != 1.0 / 3.916084051132202
     # The conversion: 3.685546875 from the double, 3.6875 through fp32.
     beside = torch.tensor(3.6865234076976776, dtype=torch.float64)
-    assert (beside.half().item(), beside.float().half().item()) == (3.685546875, 3.6875)
-    assert " = cutlass.Float16(3.685546875)\n" in body
+    assert struct.unpack("e", struct.pack("e", beside.item()))[0] == 3.685546875
+    assert beside.float().half().item() == 3.6875
+    converted = beside.half().item()
+    assert converted in (3.685546875, 3.6875)
+    assert f" = cutlass.Float16({converted!r})\n" in body
 
 
 def test_a_power_of_a_number_multiplies_as_eager_does() -> None:

@@ -1886,6 +1886,7 @@ class CuteBackend(Backend):
 
     _pre_inductor_squeeze = True
     widens_for_created_tensors = True
+    lowers_symbolic_scales = True
 
     @classmethod
     def default_defends_final_selection(cls) -> bool:
@@ -3467,6 +3468,9 @@ class CuteBackend(Backend):
     def decomp_table_overrides(
         self, table: dict[torch._ops.OpOverload, Callable[..., object]]
     ) -> None:
+        from ..device_ir import keep_integer_masked_fill
+
+        keep_integer_masked_fill(table)
         # CuTe lowers these native numeric extrema directly. Preserve their
         # distinction from NaN-propagating minimum/maximum during tracing.
         table.pop(torch.ops.aten.fmin.default, None)
@@ -5097,6 +5101,17 @@ class CuteBackend(Backend):
             def constant(value: bool | float, dtype: torch.dtype) -> str:
                 from ..compile_environment import CompileEnvironment
                 from ..inductor_lowering_extra import keeps_negative_nan_literal
+                from .dtypes import round_scalar
+                from .handler_ops import reads_constant_in_fp32
+
+                # Above 2**24 fp32 can lose integer bits. Round the operand
+                # first, including where the DSL would promote it to Float64.
+                if (
+                    type(value) is int
+                    and abs(value) > 2**24
+                    and reads_constant_in_fp32(dtype)
+                ):
+                    value = round_scalar(value, torch.float32)
 
                 # The DSL types a Python int as Int32, or Int64 outside that
                 # range. Eager first converts the scalar to the tensor dtype,
@@ -6214,6 +6229,9 @@ class CuteBackend(Backend):
         if step is not None and step != "1":
             args.append(step)
         return f"range({', '.join(f'{dtype}({arg})' for arg in args)})"
+
+    def double_from_bits(self, bits: str) -> str:
+        return f"cutlass.Int64({bits}).bitcast(cutlass.Float64)"
 
     def device_error_stmt(self, message: str) -> str:
         return (

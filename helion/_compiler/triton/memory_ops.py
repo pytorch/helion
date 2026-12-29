@@ -256,7 +256,7 @@ def _(state: CodegenState) -> ast.AST:
     # One rounding of float scalars stored to a float tensor: the float
     # rounding, with no integer in between.
     if isinstance(tensor, torch.Tensor) and tensor.dtype.is_floating_point:
-        text = state.device_function.float_rounding_expr(state.proxy_arg(2))
+        text = state.device_function.float_rounding_expr(state.proxy_arg(2), value)
         if text is not None:
             value = expr_from_string(text)
         # Write signed zeros by their bits, even when a zero is the
@@ -278,6 +278,12 @@ def _(state: CodegenState) -> ast.AST:
         if number is not None:
             backend = CompileEnvironment.current().backend
             value = expr_from_string(backend.scalar_literal_expr(number))
+        elif (
+            tensor.dtype == torch.float64
+            and type(stored) is float
+            and math.isfinite(stored)
+        ):
+            value = expr_from_string("tl.full([], {x}, tl.float64)", x=value)
         elif tensor.dtype == torch.float8_e5m2 and isinstance(
             stored, (float, torch.SymFloat)
         ):

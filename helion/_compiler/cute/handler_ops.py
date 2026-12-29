@@ -40,8 +40,8 @@ from ..inductor_lowering import _unpack_opsvalue
 from ..inductor_lowering import division_dtype
 from ..inductor_lowering import functional_target
 from ..inductor_lowering import rounds_its_quotient
-from ..inductor_lowering_extra import carried_by_its_loop
 from ..inductor_lowering_extra import power_multiplies_as_eager
+from ..inductor_lowering_extra import value_before_copies
 from ._ast_pass_utils import rounded_division
 from .dtypes import FP8_DTYPES
 from .dtypes import cast_operand_text
@@ -1677,48 +1677,6 @@ def _fill_value(node: torch.fx.Node) -> object:
     return node
 
 
-def _value_read(
-    node: torch.fx.Node, device_function: DeviceFunction
-) -> torch.fx.Node | None:
-    """The node whose value ``node`` reads: itself, or, for an argument of a
-    loop's or a branch's graph (a placeholder, and the copy that
-    ``_new_var`` makes of one), the node of the enclosing graph that is
-    passed in.  None where the loop that runs the graph assigns the name
-    again: inside that loop it is the value that the loop carries
-    (``carried_by_its_loop``).  A branch's graph, and a loop that only
-    reads the name, read the value ahead of them, whatever a later
-    statement assigns.  None also for an argument of a graph that is none
-    of ``device_function``'s, and for one of a combine function, which is
-    called on many elements: what it stands for is not known."""
-    from ..device_ir import HelperFunctionGraphInfo
-    from ..device_ir import NodeArgsGraphInfo
-
-    while True:
-        if node.target is _tracing_ops._new_var:
-            (copied,) = node.args
-            assert isinstance(copied, torch.fx.Node)
-            node = copied
-        elif node.op == "placeholder":
-            # The graphs that this config's code is generated from.
-            info = next(
-                (
-                    info
-                    for info in device_function.graph_infos()
-                    if info.graph is node.graph
-                ),
-                None,
-            )
-            if not isinstance(info, NodeArgsGraphInfo) or isinstance(
-                info, HelperFunctionGraphInfo
-            ):
-                return None
-            node = info.placeholder_to_outer_arg(node)
-            if carried_by_its_loop(info, node):
-                return None
-        else:
-            return node
-
-
 def _a_number_when_traced(value: object, device_function: DeviceFunction) -> bool:
     """Whether ``value``, an argument of a node of the device graph, is a
     number to the DSL when it traces the kernel, by what the graph says: a
@@ -1740,7 +1698,7 @@ def _a_number_when_traced(value: object, device_function: DeviceFunction) -> boo
         return isinstance(value, (int, float))
     fake = value.meta.get("val")
     if isinstance(fake, torch.Tensor):
-        value = _value_read(value, device_function)
+        value = value_before_copies(value, device_function)
         if value is None:
             return False
         filled = _fill_value(value)
@@ -1825,7 +1783,7 @@ def _holds_a_root(value: torch.fx.Node, device_function: DeviceFunction) -> bool
     of numbers alone.  A fill holds none.  Each node is asked once."""
     known = device_function.cute_state.holds_a_root
     if value not in known:
-        read = _value_read(value, device_function)
+        read = value_before_copies(value, device_function)
         held = False
         if read is not None and _fill_value(read) is read:
             if read.target in _SAME_ELEMENTS:
@@ -1854,7 +1812,7 @@ def _expressions_with_a_root(
 
     An expression does not end at a graph: the argument of a loop's or a
     branch's graph is the number that the enclosing graph passes in
-    (``_value_read``), so a root inside a branch keeps the fill ahead of
+    (``value_before_copies``), so a root inside a branch keeps the fill ahead of
     the branch, two graphs out as one, and a fill that a root reads keeps
     what a loop or a branch computes from it.  The function of a scan or
     a reduction is no part of one: its parameters are values, and no node
@@ -1887,7 +1845,7 @@ def _expressions_with_a_root(
                 join(node, arg)
             if node.op == "placeholder":
                 # The argument of a loop's or a branch's graph.
-                passed = _value_read(node, device_function)
+                passed = value_before_copies(node, device_function)
                 if passed is not None:
                     join(node, passed)
         kept = {node for node in numbers if _holds_a_root(node, device_function)}
@@ -2204,9 +2162,11 @@ def converted_scalar(
     one, the fills, the store of a scalar, and the computed fragment's
     two.  ``node`` is the node that converts, where it is not the node
     being lowered: a fill."""
-    converted = integer_to_float_expr(x, dtype, src_dtype, device_function)
+    # Round constants from the integer itself before considering the fp8
+    # workaround. A rounded float has no integer conversion for MLIR to fold.
+    converted = rounded_number(x, dtype, src_dtype, device_function, fill, node)
     if converted is None:
-        converted = rounded_number(x, dtype, src_dtype, device_function, fill, node)
+        converted = integer_to_float_expr(x, dtype, src_dtype, device_function)
     return converted
 
 
@@ -2245,16 +2205,46 @@ def rounded_number(
     converting = V.current_node if node is None else node
     if keeps_the_dsls_doubles(converting, device_function):
         return None
-    rounded = _is_rounded(dtype, fill)
+    # A symbolic addcmul scale is compared with one in the computation
+    # dtype. Without rounding, the DSL can fold this test on the Python
+    # double (e.g. 1 + 2**-30), selecting the wrong product to fuse.
+    compare_in_fp32 = (
+        dtype is torch.float32
+        and src_dtype is torch.float32
+        and isinstance(converting, torch.fx.Node)
+        and converting.target is torch.ops.aten.addcmul.default
+        and isinstance(converting.kwargs.get("value"), torch.fx.Node)
+    )
+    rounded = _is_rounded(dtype, fill or compare_in_fp32)
     integer = src_dtype in _INTEGER_SOURCES
     # A float of an operation of numbers alone is rounded for fp32 as well:
     # no value of the kernel is beside it for the DSL to convert it to.
     alone = dtype in _ROUNDED_SUFFIX and lowers_numbers_alone(device_function)
     if not (rounded or integer or src_dtype is None or alone):
         return None
-    converted = config_constant_in_dtype(x, dtype, device_function, fill, integer)
+    converted = config_constant_in_dtype(
+        x, dtype, device_function, fill or compare_in_fp32, integer
+    )
     if converted is None:
         number = literal_number(x, device_function)
+        if (
+            number is None
+            and fill
+            and integer
+            and rounded
+            and isinstance(node, torch.fx.Node)
+        ):
+            # An expression computed in the loop, e.g. masked_fill(mask,
+            # e + 1), has neither a constexpr parameter nor a literal.
+            # Only use its config value when the graph proves it is fixed.
+            arg = _fill_value(node)
+            if (
+                isinstance(arg, torch.fx.Node)
+                and (source := value_before_copies(arg, device_function)) is not None
+            ):
+                number = CompileEnvironment.current().config_value(
+                    source.meta.get("val"), device_function.config
+                )
         if number is None and alone:
             number = _float_of_numbers_alone(x, device_function)
         if (
@@ -2335,6 +2325,18 @@ def lowers_numbers_alone(
     )
 
 
+def reads_constant_in_fp32(dtype: torch.dtype) -> bool:
+    """Inductor can label an fp32 operand with the 16-bit result dtype."""
+    if dtype is torch.float32:
+        return True
+    node = V.current_node
+    return (
+        dtype in (torch.float16, torch.bfloat16)
+        and isinstance(node, torch.fx.Node)
+        and _rounded_result_dtype(node) == dtype
+    )
+
+
 def number_operand_in_fp32(
     value: float, device_function: DeviceFunction, dtype: torch.dtype = torch.float32
 ) -> float:
@@ -2358,11 +2360,9 @@ def number_operand_in_fp32(
     select or a comparison to the dtype, once."""
     if not (math.isfinite(value) and lowers_numbers_alone(device_function)):
         return value
-    if dtype != torch.float32:
-        node = V.current_node
-        if not isinstance(node, torch.fx.Node) or _rounded_result_dtype(node) != dtype:
-            return value
-    return round_scalar(value, torch.float32)
+    return (
+        round_scalar(value, torch.float32) if reads_constant_in_fp32(dtype) else value
+    )
 
 
 def number_result_in_dtype(

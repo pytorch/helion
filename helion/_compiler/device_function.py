@@ -9,6 +9,7 @@ import enum
 import itertools
 import logging
 import math
+import struct
 import threading
 from typing import TYPE_CHECKING
 from typing import Any
@@ -76,6 +77,8 @@ if TYPE_CHECKING:
     from .device_ir import HelperFunctionGraphInfo
     from .generate_ast import GenerateAST
     from .indexing_strategy import IndexingStrategy
+    from .inductor_lowering_extra import HostScalarCheck
+    from .inductor_lowering_extra import ScaleExpression
     from .program_id import ProgramIDs
     from .tile_dependency import Range
     from .tile_dependency import TileDependencyGraph
@@ -647,6 +650,9 @@ class DeviceFunction:
         self.pre_wait_block: list[ast.stmt] = []
         self._grid_length_checks: set[str] = set()
         self._host_grid_operands: dict[sympy.Expr, str] = {}
+        self.replayed_roundings: set[ast.AST] = set()
+        self._scale_values: dict[tuple[ScaleExpression, str | None], str] = {}
+        self._scalar_doubles: dict[str, str] = {}
         self.signed_host_grid_bounds: set[sympy.Expr] = set()
         self.host_grid_size_exprs: set[sympy.Expr] = set()
         self._device_grid_products: dict[sympy.Expr, str] = {}
@@ -1207,6 +1213,13 @@ class DeviceFunction:
 
     def host_grid_arg(self, prefix: str, host_expr: str) -> str:
         """Pass a Python range operand without repeating its arithmetic on the device."""
+        name = self._host_var(prefix)
+        self.host_constexpr_def(name, host_expr)
+        self.arguments.append(SymbolArgument(name, name))
+        return name
+
+    def _host_var(self, prefix: str) -> str:
+        """A temporary that cannot shadow a user name in the wrapper."""
         code = HostFunction.current().fn.__code__
         host_names = {
             *code.co_names,
@@ -1217,8 +1230,6 @@ class DeviceFunction:
         name = self.new_var(prefix)
         while name in host_names:
             name = self.new_var(prefix)
-        self.host_constexpr_def(name, host_expr)
-        self.arguments.append(SymbolArgument(name, name))
         return name
 
     def root_grid_operand(self, expr: sympy.Expr, prefix: str) -> str:
@@ -1519,7 +1530,7 @@ class DeviceFunction:
             expr = expr.xreplace(replacements)
         return self.sympy_expr(expr)
 
-    def float_rounding_expr(self, value: object) -> str | None:
+    def float_rounding_expr(self, value: object, operand: object = None) -> str | None:
         """Device text for ``value`` as a float where it is one rounding of
         float scalars to an integer (``host_function.float_rounding``) and
         the backend rounds a float as a float
@@ -1530,6 +1541,10 @@ class DeviceFunction:
         backend = CompileEnvironment.current().backend
         if rounded is None or not backend.rounds_floats_as_floats:
             return None
+        # A per-use replay already rounded in double, in source order.
+        # Rebuilding the symbolic operand here could read its fp32 local.
+        if isinstance(operand, ast.AST) and operand in self.replayed_roundings:
+            return ast.unparse(operand)
         rounding, operand = rounded
         if rounding is None:
             # The float of a rounding that a host statement computed: the
@@ -2174,9 +2189,159 @@ class DeviceFunction:
             )
         return name
 
+    def _scale_value(self, scalar: ScaleExpression, reach: str | None) -> str:
+        """Evaluate a scale in source order, once per shared subexpression.
+
+        Guard the computation itself, e.g. for 1 / scale in an empty loop.
+        With device-only control flow, an arithmetic error must likewise be
+        reported only if the operation runs. None signals it at that use.
+        """
+
+        if (key := (scalar, reach)) in self._scale_values:
+            return self._scale_values[key]
+        host = HostFunction.current()
+        lines: list[str] = []
+        names: dict[ScaleExpression, str] = {}
+
+        def render(arg: ScaleExpression | sympy.Expr | float) -> str:
+            if isinstance(arg, (int, float)):
+                return host.constexpr_literal_expr(arg)
+            if isinstance(arg, sympy.Expr):
+                return self._host_scalar_text(arg)
+            if arg not in names:
+                if arg.operation in ("abs", "round", "ceil", "floor", "trunc"):
+                    module = builtins if arg.operation in ("abs", "round") else math
+                    name = host.import_from_module(
+                        vars(module), arg.operation
+                    ).host_str()
+                    text = f"{name}({', '.join(map(render, arg.operands))})"
+                else:
+                    text = arg.operation.format(*map(render, arg.operands))
+                name = names[arg] = self._host_var("scale_value")
+                lines.append(f"    {name} = {text}")
+            return names[arg]
+
+        name = self._scale_values[key] = render(scalar)
+        if reach is None:
+            # floor, ceil and trunc raise ValueError on NaN. A skipped
+            # branch must not fail while evaluating its launch arguments.
+            errors = ", ".join(
+                host.import_from_module(vars(builtins), error).host_str()
+                for error in ("ArithmeticError", "ValueError")
+            )
+            lines = ["try:", *lines, f"except ({errors}):", f"    {name} = None"]
+        elif reach:
+            lines = [f"if {reach}:", *lines, "else:", f"    {name} = 0"]
+        else:
+            for line in lines:
+                self.codegen.host_statements.append(
+                    statement_from_string(line.lstrip())
+                )
+            return name
+        self.codegen.host_statements.append(statement_from_string("\n".join(lines)))
+        return name
+
+    def _host_scalar_text(
+        self, scalar: sympy.Expr | ScaleExpression, reach: str | None = ""
+    ) -> str:
+        """A checked scalar in the generated host function."""
+        from .device_ir import _host_text
+        from .inductor_lowering_extra import ScaleExpression
+
+        host = HostFunction.current()
+        if isinstance(scalar, ScaleExpression):
+            return self._scale_value(scalar, reach)
+        # The scalar as the trace has it, before the shape environment
+        # replaced a symbol of it by its value at the first call, so that the
+        # check reads each call's value: by the host variable that holds it,
+        # else by its symbols' host names; a tunable without a host name
+        # takes the config's value.
+        # A scale can be tile.block_size. The host needs the width of
+        # this config, even when its name exists only in device code.
+        scalar = substitute_configured_block_sizes(scalar, self.config)
+        origin = host.expr_to_origin.get(scalar)
+        if origin is not None and origin.origin.is_host():
+            return origin.origin.host_str()
+        return _host_text(scalar) or host.sympy_expr(scalar, self.config)
+
+    def _scalar_reach(self, reached: tuple[sympy.Expr, ...]) -> str:
+        sizes = []
+        for size in reached:
+            if not size.is_number:
+                sizes.append(f"({self._host_scalar_text(size)}) > 0")
+            elif int(size) <= 0:
+                return "False"
+        return " and ".join(sizes)
+
+    def scale_failure(self, check: HostScalarCheck) -> str:
+        """The host boolean passed to an operation under device control."""
+        from .inductor_lowering_extra import ScaleExpression
+
+        text = self._host_scalar_text(check.scalar, None)
+        failure = check.failure.format(scalar=text)
+        if isinstance(check.scalar, ScaleExpression):
+            return f"{text} is None or {failure}"
+        return failure
+
+    def scalar_double(self, text: str) -> str:
+        """Keep a host operand of a scale or rounding in double precision.
+
+        The usual float argument is fp32. A finite 1e39 would already
+        arrive as infinity and pass the device's scale overflow check.
+        """
+        if text not in self._scalar_doubles:
+            host = HostFunction.current()
+            pack = host.import_from_module(vars(struct), "pack").host_str()
+            unpack = host.import_from_module(vars(struct), "unpack").host_str()
+            bits = self.new_var("scalar_bits")
+            self.arguments.append(
+                SymbolArgument(bits, f"{unpack}('q', {pack}('d', {text}))[0]")
+            )
+            self._scalar_doubles[text] = (
+                CompileEnvironment.current().backend.double_from_bits(bits)
+            )
+        return self._scalar_doubles[text]
+
+    def checked_scale(self, check: HostScalarCheck, *, on_device: bool) -> ast.AST:
+        """Pass the number checked by the wrapper. Recomputing it on the
+        device can reassociate or round its operands. Truncate integer
+        scales before launch rounds a Python float to fp32. A skipped
+        operation can still reach the launcher with an invalid scale."""
+        from .inductor_lowering_extra import ScaleExpression
+
+        host = HostFunction.current()
+        assert check.scale_dtype is not None
+        # Let the device convert an integer directly to fp32. Going
+        # through a Python float can round it twice near 2**63.
+        floating = (
+            check.scale_dtype.is_floating_point
+            and isinstance(check.scalar, ScaleExpression)
+            and check.scalar.floating
+        )
+        convert = host.import_from_module(
+            vars(builtins), "float" if floating else "int"
+        ).host_str()
+        reach = None if on_device else self._scalar_reach(check.reached)
+        text = self._host_scalar_text(check.scalar, reach)
+        converted = f"{convert}({text})"
+        zero = "0.0" if floating else "0"
+        if on_device:
+            converted = f"{zero} if {self.scale_failure(check)} else {converted}"
+        elif reach:
+            converted = f"{converted} if {reach} else {zero}"
+        if floating and check.scale_dtype is torch.float64:
+            return expr_from_string(self.scalar_double(converted))
+        name = self.new_var("float_scale" if floating else "integer_scale")
+        env = CompileEnvironment.current()
+        if check.scalar.free_symbols <= env.tunable_symbols and not reach:
+            self.constexpr_arg(name, converted)
+        else:
+            self.arguments.append(SymbolArgument(name, converted))
+        return expr_from_string(name)
+
     def host_scalar_check(
         self,
-        scalar: sympy.Expr,
+        scalar: sympy.Expr | ScaleExpression,
         failure: str,
         message: str,
         reached: tuple[sympy.Expr, ...] = (),
@@ -2188,29 +2353,13 @@ class DeviceFunction:
         Eager reaches the op when the loops around it have an iteration: the
         check is made when every size of ``reached`` is positive, and not at
         all when one of them is known not to be.  Each check is made once."""
-        from .device_ir import _host_text
-
         host = HostFunction.current()
-        # The scalar as the trace has it, before the shape environment
-        # replaced a symbol of it by its value at the first call, so that the
-        # check reads each call's value: by the host variable that holds it,
-        # else by its symbols' host names; a tunable without a host name
-        # takes the config's value.
-        origin = host.expr_to_origin.get(scalar)
-        if origin is not None and origin.origin.is_host():
-            text = origin.origin.host_str()
-        else:
-            text = _host_text(scalar) or host.sympy_expr(scalar, self.config)
-        condition = failure.format(scalar=text)
-        sizes = []
-        for size in reached:
-            if not size.is_number:
-                size_text = _host_text(size) or host.sympy_expr(size, self.config)
-                sizes.append(f"{size_text} > 0")
-            elif int(size) <= 0:
-                return
-        if sizes:
-            condition = " and ".join([*sizes, f"({condition})"])
+        reach = self._scalar_reach(reached)
+        if reach == "False":
+            return
+        condition = failure.format(scalar=self._host_scalar_text(scalar, reach))
+        if reach:
+            condition = f"{reach} and ({condition})"
         # The builtin is named through the generated module's import of
         # ``builtins`` (``import_from_module``, under an alias that no variable
         # of the kernel has), as the root grid's checks name ``ValueError`` and

@@ -46,8 +46,10 @@ from ..inductor_lowering import GenerateASTFromInductor
 from ..inductor_lowering import PointwiseLowering
 from ..inductor_lowering import ReductionLowering
 from ..inductor_lowering import SympyExprLowering
+from ..inductor_lowering import emit_scale_check
 from ..inductor_lowering import install_inductor_kernel_handlers
 from ..inductor_lowering import opmath_scalar_dtype
+from ..inductor_lowering import scale_operand
 from . import target_facts
 from .analysis.gathered_bf16_mma import gathered_phase_region
 from .atomic_consumer_fusion import AtomicConsumerRegion
@@ -416,6 +418,7 @@ class FragmentCompiler(
         return None
 
     def pointwise(self, node: Node, values: dict[Node, object]) -> Fragment:
+        emit_scale_check(self.cg, node)
         lowering = cast("PointwiseLowering | ReductionLowering", node.meta["lowering"])
         inputs = lowering.input_nodes(node)
         lookup: dict[str, tuple[Node, Fragment]] = {}
@@ -431,7 +434,12 @@ class FragmentCompiler(
                     if self.checked_root
                     else ()
                 )
-                scalar = self.value_scalar(value, tensor_dtypes)
+                scale = scale_operand(self.cg, node, source, self.sym)
+                scalar = (
+                    ast.unparse(scale)
+                    if scale is not None
+                    else self.value_scalar(value, tensor_dtypes)
+                )
                 value = Fragment((), torch.float32, lambda _, scalar=scalar: scalar)
             lookup[name] = (source, value)
         fake = node.meta["val"]

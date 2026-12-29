@@ -32,6 +32,7 @@ import pytest
 import torch
 
 import helion
+from helion import _compat
 from helion._compiler.backend import FloorDivision
 from helion._compiler.flydsl.backend import FlyDSLBackend
 from helion._compiler.inductor_lowering import GenerateASTFromInductor
@@ -143,6 +144,27 @@ def _plain(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     for tile in hl.tile(x.size(0)):
         out[tile] = x[tile] / y[tile]
     return out
+
+
+def _read_quotient(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([3, x.size(0)], dtype=torch.float32, device=x.device)
+    for tile in hl.tile(x.size(0)):
+        q = x[tile] / y[tile]
+        out[0, tile] = q
+        out[1, tile] = q - q
+        out[2, tile] = q * y[tile].float()
+    return out
+
+
+def _quotient_case(
+    dtype: torch.dtype, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    # A half overflow must be visible to the subtraction. For either
+    # dtype a wider store and an fp32 product must see the rounded quotient.
+    x = torch.tensor([65504, 1, 3, 11], dtype=dtype, device=device).repeat(16)
+    y = torch.tensor([0.5, 3, 7, 13], dtype=dtype, device=device).repeat(16)
+    q = x / y
+    return x, y, torch.stack([q, q - q, q * y.float()])
 
 
 def _truncated_in_place(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
@@ -274,6 +296,17 @@ def _truncated_by_a_number_then_added(x: torch.Tensor, y: torch.Tensor) -> torch
     out = torch.empty_like(x)
     for tile in hl.tile(x.size(0)):
         out[tile] = torch.div(x[tile], 7, rounding_mode="trunc") + y[tile]
+    return out
+
+
+def _truncated_by_xpu_numbers(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([4, x.size(0)], dtype=torch.float32, device=x.device)
+    for tile in hl.tile(x.size(0)):
+        v = x[tile]
+        out[0, tile] = torch.div(v, 41, rounding_mode="trunc").float()
+        out[1, tile] = torch.div(v, 0.1, rounding_mode="trunc").float()
+        out[2, tile] = torch.div(v, 65, rounding_mode="trunc").float()
+        out[3, tile] = torch.div(v, 7, rounding_mode="trunc").float()
     return out
 
 
@@ -471,6 +504,21 @@ def _render(
         return _DEBUG_DTYPE_ASSERT.sub("", code)
 
 
+def _run_on_cpu(code: str, args: tuple[object, ...]) -> torch.Tensor:
+    if _get_backend() == "cute":
+        result = run_cute_thread_program(code, args)
+    else:
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            pytest.MonkeyPatch.context() as monkeypatch,
+        ):
+            result = interpret_triton_selection(
+                code, args, Path(directory) / "division.py", monkeypatch, libdevice=True
+            )
+    assert isinstance(result, torch.Tensor)
+    return result
+
+
 def _floor_divisions_on_the_cpu(
     x: torch.Tensor, y: torch.Tensor, arguments: list[float]
 ) -> list[torch.Tensor]:
@@ -483,26 +531,7 @@ def _floor_divisions_on_the_cpu(
             helion.kernel(floor_divisions, static_shapes=True), (x, y, arguments[0])
         )
         code = bound.to_code(bound.config_spec.default_config())
-    rows = []
-    for argument in arguments:
-        args = (x, y, argument)
-        if _get_backend() == "cute":
-            rows.append(run_cute_thread_program(code, args))
-            continue
-        with (
-            tempfile.TemporaryDirectory() as directory,
-            pytest.MonkeyPatch.context() as monkeypatch,
-        ):
-            rows.append(
-                interpret_triton_selection(
-                    code,
-                    args,
-                    Path(directory) / "floor_divisions.py",
-                    monkeypatch,
-                    libdevice=True,
-                )
-            )
-    return typing.cast("list[torch.Tensor]", rows)
+    return [_run_on_cpu(code, (x, y, argument)) for argument in arguments]
 
 
 @functools.cache
@@ -563,6 +592,22 @@ def _skip_unless_the_interpreter_runs_the_minimum(
 @skipIfTileIR("TileIR keeps `/` for a rounded quotient (tl.div_rn was not tried there)")
 class TestRoundedDivision(TestCase):
     @pytest.mark.cuda
+    def test_true_division_rounds_before_another_op_on_device(self) -> None:
+        kernel = helion.kernel(_read_quotient, static_shapes=True)
+        for dtype in (torch.float16, torch.bfloat16):
+            x, y, expected = _quotient_case(dtype, DEVICE)
+            _, result = code_and_output(kernel, (x, y))
+            torch.testing.assert_close(result, expected, rtol=0, atol=0, equal_nan=True)
+
+    @skipIfRefEager("runs the generated code")
+    def test_true_division_rounds_before_another_op_reads_it(self) -> None:
+        for dtype in (torch.float16, torch.bfloat16):
+            x, y, expected = _quotient_case(dtype, torch.device("cpu"))
+            code = _render(_read_quotient, dtype)
+            result = _run_on_cpu(code, (x, y))
+            torch.testing.assert_close(result, expected, rtol=0, atol=0, equal_nan=True)
+
+    @pytest.mark.cuda
     def test_multiples_divide_to_their_factor(self) -> None:
         x, y = _multiples()
         for fn, mode in (
@@ -610,6 +655,59 @@ class TestRoundedDivision(TestCase):
             self.assertIn("tl.div_rn(", code)
             rounded = f", {cast}), tl.float32)" in code
             self.assertEqual(rounded, dtype == torch.bfloat16)
+
+    @pytest.mark.cuda
+    @skipIfCute("XPU kernels are Triton's")
+    @unittest.skipUnless(DEVICE.type == "xpu", "compare with XPU eager")
+    def test_xpu_scalar_truncation_matches_eager(self) -> None:
+        kernel = helion.kernel(_truncated_by_xpu_numbers, static_shapes=True)
+        for dtype in (torch.float16, torch.bfloat16):
+            x = torch.tensor([41, 1, -2144, 1800, 14344], dtype=dtype, device=DEVICE)
+            _, result = code_and_output(kernel, (x,))
+            expected = torch.stack(
+                [
+                    torch.div(x, d, rounding_mode="trunc").float()
+                    for d in (41, 0.1, 65, 7)
+                ]
+            )
+            torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+    @skipIfCute("XPU kernels are Triton's")
+    @skipIfRefEager("runs the generated code")
+    def test_xpu_scalar_truncation_computes_in_float32(self) -> None:
+        # XPU switched to direct division in 2.16. 41 * reciprocal(41)
+        # is below one, bf16(0.1) changes 1 / 0.1, and rounding -2144 / 65
+        # to half before truncation gives -33. Reading as float32 exposes
+        # a missing final rounding (1800 / 7 in bf16).
+        installed = _compat.requires_torch_version
+        for dtype, direct in (
+            (torch.float16, False),
+            (torch.bfloat16, False),
+            (torch.float16, True),
+            (torch.bfloat16, True),
+        ):
+
+            def version(minimum: str, direct: bool = direct) -> bool:
+                return direct if minimum == "2.16" else installed(minimum)
+
+            x = torch.tensor([41, 1, -2144, 1800, 14344], dtype=dtype)
+            with (
+                cpu_render_target(),
+                patch.object(_compat, "requires_torch_version", version),
+            ):
+                bound = cpu_bind(
+                    helion.kernel(_truncated_by_xpu_numbers, static_shapes=True), (x,)
+                )
+                with patch.object(bound.env, "device", torch.device("xpu")):
+                    code = bound.to_code(bound.config_spec.default_config())
+            self.assertEqual(code.count("tl.div_rn("), 4 if direct else 0, code)
+            result = _run_on_cpu(code, (x,))
+            divisors = torch.tensor([41, 0.1, 65, 7], dtype=torch.float32)[:, None]
+            quotients = (
+                x.float() / divisors if direct else x.float() * divisors.reciprocal()
+            )
+            expected = quotients.trunc().to(dtype).float()
+            torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
     @pytest.mark.cuda
     def test_addcdiv_divides_as_eager_does(self) -> None:
