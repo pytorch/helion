@@ -255,6 +255,8 @@ markers = [
   # the GPU jobs. Apply at module level only when every test in the module
   # passes with CUDA_VISIBLE_DEVICES="".
   "cpu_only: passes without an accelerator",
+  # Selection only; keep normal device guards and CPU/CI lane assignments.
+  "m5: required by the local Apple M5 Max nightly, including slow tests",
   # Fresh-interpreter replays, real autotune searches, and stress tests.
   # Pull requests run `-m 'not slow'`; pushes to main run everything.
   "slow: spawns interpreters or runs a real autotune search",

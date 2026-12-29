@@ -19,8 +19,12 @@ from typing import TYPE_CHECKING
 from typing import Callable
 
 if TYPE_CHECKING:
+    import torch
+
     from .providers import Bound
 
+# A change is real when it exceeds this multiple of the calibrated noise.
+NOISE_MULTIPLIER = 2.0
 NS_TO_MS = 1e-6
 # Retained batch outputs are capped by bytes so large cells cannot exhaust
 # unified memory; the batch shrinks instead.
@@ -91,19 +95,36 @@ def kernel_ms(bound: Bound, output_bytes: int) -> Batch:
     bound.complete([bound.call() for _ in range(n)])
     events = bound.events() if bound.events is not None else None
     bound.sync()
+    return time_batch(
+        lambda: [bound.call() for _ in range(n)], bound.complete, events, n
+    )
+
+
+def time_batch(
+    enqueue: Callable[[], object],
+    complete: Callable[[object], None],
+    events: tuple[torch.mps.Event, torch.mps.Event] | None,
+    n: int,
+) -> Batch:
+    """Time n warm calls. The caller controls input rotation and output lifetime."""
     if events is not None:
         events[0].record()
     t0 = time.perf_counter_ns()
-    outs = [bound.call() for _ in range(n)]
+    outs = enqueue()
     t1 = time.perf_counter_ns()
     if events is not None:
         events[1].record()
-    bound.complete(outs)
+    complete(outs)
     t2 = time.perf_counter_ns()
     enqueue_ms = (t1 - t0) * NS_TO_MS / n
     if events is not None:
         return Batch(events[0].elapsed_time(events[1]) / n, enqueue_ms, "mps_events")
     return Batch((t2 - t0) * NS_TO_MS / n, enqueue_ms, "wall_batched")
+
+
+def ratio_spread(ratios: list[float]) -> float:
+    """The largest relative deviation of one block's ratio from 1."""
+    return max(*ratios, 1 / min(ratios)) - 1
 
 
 def sync_floor(

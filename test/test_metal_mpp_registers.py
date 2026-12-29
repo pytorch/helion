@@ -132,6 +132,7 @@ class TestLayout(TestCase):
         invalid = tuple(((0, lane), coop_layout.INVALID) for lane in range(32))
         self.assertIsNone(coop_layout.factor(invalid, 1))
 
+    @pytest.mark.m5
     def test_k_order(self) -> None:
         """Between two register operands the K positions are relabelled so
         each lane's elements of a row are adjacent: an M4's lanes hold K
@@ -236,6 +237,7 @@ class TestRegisterCodegen(TestCase):
                         r"\+ \(\(offset_2 / 8\) \* 3\)\)\);",
                     )
 
+    @pytest.mark.m5
     def test_view_operand(self) -> None:
         """At 8 rows x stays a device view of its half tensor, read one
         16-deep step at a time beside the weight's cooperative tensor, so
@@ -657,6 +659,7 @@ class TestRegisterCodegen(TestCase):
         self.assertIn("if (_mrl0_v0) {", msl)
         self.assertRegex(msl, r"\} else _mr_a\d+\[0\] = 0;")
 
+    @pytest.mark.m5
     def test_fast_half_families(self) -> None:
         """The affine split's GPU table, read from the device's name: on for
         the M5 and M6 families on macOS 26.2 or newer, off for the M1 to M4
@@ -684,6 +687,7 @@ class TestRegisterCodegen(TestCase):
             ):
                 self.assertEqual(coop_layout.fast_half_inputs(), fast)
 
+    @pytest.mark.m5
     def test_affine_split(self) -> None:
         """Where half inputs run faster (forced here), a K tile within one
         group has one scale and bias per weight row: x times the codes in
@@ -1017,6 +1021,7 @@ class TestCodeWindows(TestCase):
     """A lane's run of packed codes read from one window of words
     (``bit_windows``)."""
 
+    @pytest.mark.m5
     def test_windows(self) -> None:
         """On an M5's layout (mocked), each lane's 4 adjacent K positions of a
         weight row read their codes from one window: the words its first
@@ -1066,6 +1071,7 @@ class TestCodeWindows(TestCase):
                         loop,
                     )
 
+    @pytest.mark.m5
     def test_windows_read_through_a_device_pointer(self) -> None:
         """A window loads its words through a ``const device`` pointer, which
         MLX's ``constant`` binding of a small input cannot take: the packed
@@ -1079,6 +1085,7 @@ class TestCodeWindows(TestCase):
         self.assertTrue("const device ushort* _mbw0_p" in source, "no window")
         self.assertIn("w", launch.msl.device_views)
 
+    @pytest.mark.m5
     def test_word_forms(self) -> None:
         """On an M5's layout (mocked), windows over 8-bit words, three bytes
         whose last is read clamped to the row as the last code reads its next
@@ -1276,6 +1283,7 @@ class TestRolledSteps(TestCase):
         self.assertEqual(msl.count("#pragma clang loop unroll(disable)"), 1)
         self.assertIn("const short _fs = _fc * 8 + 7;", msl)
 
+    @pytest.mark.m5
     def test_windows(self) -> None:
         """A rolled chunk's steps still read their packed codes from windows
         (``bit_windows``), the chunk index folded into the first code's bit:

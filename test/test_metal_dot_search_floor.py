@@ -242,6 +242,7 @@ class TestMetalDotSearchFloor(unittest.TestCase):
         spec.normalize(searched, _fix_invalid=True)
         self.assertEqual(searched["block_sizes"][inner], 8)
 
+    @pytest.mark.m5
     def test_8_row_fragments_keep_off_the_16x16_atom(self) -> None:
         """Where the 16x16 atom is available (the M5's), an 8-row fragment
         tile lowers on the 8x8 atom (``fragment_mma.nax_refusal``), a 16-row

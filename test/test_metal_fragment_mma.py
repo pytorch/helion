@@ -1658,6 +1658,7 @@ class TestFragmentNativeDtypeAndFoldSplit(unittest.TestCase):
             torch.testing.assert_close(out.cpu().double(), ref, atol=1e-5, rtol=1e-5)
 
 
+@pytest.mark.m5
 @_requires_mps
 @unittest.skipUnless(
     sys.platform == "darwin"

@@ -4653,6 +4653,7 @@ class TestMppMatmul(_MppCase):
         out, _, _ = _run(masked_rows, (a3, b3, lim, nbm3, nbn3), config)
         _close(out, torch.zeros(45, 90, dtype=torch.float64))
 
+    @pytest.mark.m5
     def test_extent_range_fragments(self) -> None:
         """``test_extent_range``'s row bases loaded from data, past int32's
         top and below 0, on fragments of each atom the GPU runs: the masks
@@ -4701,6 +4702,7 @@ class TestMppMatmul(_MppCase):
                     r"\(45 - 1\)\)\)\) \* 72\)",
                 )
 
+    @pytest.mark.m5
     def test_literal_base_fragments(self) -> None:
         """A row index of ``tile.index`` plus a literal stays masked at the
         tensor's end on fragments, plain and staged: the tiles cover the
@@ -4973,6 +4975,7 @@ class TestMppStaging(_MppCase):
                 )
                 self.assertIn("spaces=[1, 1]", code)
 
+    @pytest.mark.m5
     def test_factored_k_fragments(self) -> None:
         """:meth:`test_factored_k`'s K held as parts on fragments
         (``metal_matmul="fragment"``), against float64: a computed lhs from a
@@ -8769,6 +8772,7 @@ class TestMppLaneJamRejects(_MppCase):
             "would run 128 copies of its Scalar work per thread (max 64)",
         )
 
+    @pytest.mark.m5
     def test_lane_reduction(self) -> None:
         """A lane reduction whose lane body holds a ``for``, the op's K loop,
         with the row sum in the Scalar layout (``no_mpp_lines``).  Where the
@@ -11228,6 +11232,7 @@ class TestMppInt8(_MppCase):
         nibbles = torch.stack([w & 0xF, w >> 4], dim=1).reshape(96, 48) - 8
         self._exact(out, x.cpu().double() @ nibbles.double())
 
+    @pytest.mark.m5
     def test_fragment_config(self) -> None:
         """8x8 fragments refuse int8 operands, so under a fragment config the
         kernel's hl.dot calls keep the scalar contraction; a GPU with neural
@@ -12005,6 +12010,7 @@ class TestMppNibbles(_MppCase):
                 torch.testing.assert_close(out, row_major, atol=0, rtol=0)
                 _close(out, _d(x) @ _nibble_codes(wpt, signed=False).T)
 
+    @pytest.mark.m5
     @_mpp_4bit_formats
     def test_odd_k_keeps_the_codes_computed(self) -> None:
         """A K loop ending in an odd code takes no 4-bit view, which reads
@@ -12239,6 +12245,7 @@ class TestMppNibbles(_MppCase):
                     ref = _d(xq) @ _nibble_codes(wpt, signed=True).T
                     torch.testing.assert_close(view.cpu().double(), ref, atol=0, rtol=0)
 
+    @pytest.mark.m5
     @_mpp_4bit_formats
     def test_centered_unsigned_nibbles_and_2d_stepped_grids(self) -> None:
         """Centered unsigned 4-bit codes ``(nib - 8)`` match exact int64 math
