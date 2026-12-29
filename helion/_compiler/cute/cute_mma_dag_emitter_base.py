@@ -51,6 +51,7 @@ from .cute_mma_dag import _is_pointwise
 from .cute_mma_dag import _node_inputs
 from .cute_mma_dag import _storage
 from .cute_mma_dag import _tile_index_position
+from .cute_mma_dag import added_dims
 from .cute_mma_dag import loop_bound_terms
 from .cute_mma_dag import loop_trip_range
 from .cute_mma_dag import rounded_dot_dtype
@@ -296,7 +297,6 @@ class _Evaluator:
     def evaluate(self, node: Node, coords: Coords) -> str:
         from ...language import _tracing_ops
         from ...language import creation_ops
-        from ...language import view_ops
 
         em = self.emitter
         if node.op == "call_function" and node.target is _tracing_ops._new_var:
@@ -412,8 +412,7 @@ class _Evaluator:
         elif node.op == "call_function" and node.target is _tracing_ops._get_symnode:
             val = node.meta["val"]
             result = em.df.sympy_expr(val._sympy_())
-        elif node.op == "call_function" and node.target is view_ops.subscript:
-            index = cast("list[object]", node.args[1])
+        elif (index := added_dims(node)) is not None:
             base_coords = tuple(
                 coord
                 for coord, item in zip(coords, index, strict=True)
@@ -511,7 +510,6 @@ class _Evaluator:
         uniform over the pair is rendered once; everything else lane by lane
         through ``evaluate``, which memoizes per (node, coords) so the two
         paths share their inputs."""
-        from ...language import view_ops
 
         lo, hi = lanes
         if lo.coords == hi.coords and lo.element == hi.element and lo.reg == hi.reg:
@@ -549,8 +547,7 @@ class _Evaluator:
                     hi._replace(coords=_permute_in(resolved, hi.coords)),
                 ),
             )
-        elif resolved.op == "call_function" and resolved.target is view_ops.subscript:
-            index = cast("list[object]", resolved.args[1])
+        elif (index := added_dims(resolved)) is not None:
             names = self.pair(
                 cast("Node", resolved.args[0]),
                 (
@@ -596,7 +593,6 @@ class _Evaluator:
         expand -- ``k_i.transpose(-2, -1)`` of ``k_i.to(bf16)``), whose
         rounding a consumer that rounds itself may perform instead; None
         when a pointwise op or anything else sits between."""
-        from ...language import view_ops
 
         source = self.program.resolve(node)
         while source.op == "call_function":
@@ -612,7 +608,7 @@ class _Evaluator:
                     torch.ops.aten.transpose.int,
                     torch.ops.aten.expand.default,
                 )
-                or source.target is view_ops.subscript
+                or added_dims(source) is not None
             ):
                 source = self.program.resolve(cast("Node", source.args[0]))
                 continue

@@ -4547,7 +4547,7 @@ def _takes_collective_mma(device_ir: DeviceIR) -> bool:
     from .....language import tile_ops
     from ....device_ir import RootGraphInfo
     from ...cute_mma_dag import _is_pointwise
-    from ...cute_mma_dag import _view_index
+    from ...cute_mma_dag import added_dims
 
     others = (
         operator.getitem,
@@ -4570,7 +4570,7 @@ def _takes_collective_mma(device_ir: DeviceIR) -> bool:
             node.op != "call_function"
             or node.target in others
             or _is_pointwise(node)
-            or _view_index(node) is not None
+            or added_dims(node) is not None
             for info in device_ir.graphs
             if isinstance(info, RootGraphInfo)
             for node in info.graph.nodes

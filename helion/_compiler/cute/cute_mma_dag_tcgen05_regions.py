@@ -2965,6 +2965,9 @@ def plan_tcgen05_regions(
                 # ``region_program_reason``.)
                 assert load.row_map is None
                 route = ROUTE_SYNC
+            if load.gather is not None:
+                # (``emit_packet_pass``)
+                route = ROUTE_SYNC
             if load.windows and route not in (ROUTE_INPLACE, ROUTE_CONVERT):
                 # A windowed tile's box lands the window's whole rows; only
                 # a pass over the landed tile masks the rows at and past the

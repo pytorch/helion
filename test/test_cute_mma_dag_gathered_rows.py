@@ -167,7 +167,41 @@ def key_gradient(
     return out
 
 
-def _case(name: str) -> tuple[Callable[..., torch.Tensor], tuple[torch.Tensor, ...]]:
+def picked_keys(
+    q: torch.Tensor, k: torch.Tensor, best: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    """The listed keys against each head; -1 names none and scores zero."""
+    tokens, heads, d = q.shape
+    for t_tile, j in hl.tile([tokens, best.size(1)], block_size=[1, None]):
+        t = t_tile.begin
+        z = hl.zeros([j, heads], dtype=torch.float32)
+        for i in hl.tile(d):
+            at = best[t, j]
+            keys = hl.load(k, [at, i], extra_mask=(at >= 0)[:, None])
+            z = hl.dot(keys, q[t, :, i].T, acc=z)
+        out[t, j] = torch.clamp(z, min=0.0).sum(-1)
+    return out
+
+
+def shifted_product(
+    x: torch.Tensor, w: torch.Tensor, low: float, out: torch.Tensor
+) -> torch.Tensor:
+    """A convolution along the rows as four products: the rows of step ``s`` are the
+    tile's, ``s`` places up; every other row holds a number that the kernel is called
+    with."""
+    n, d = x.shape
+    for i, j in hl.tile([n, w.size(2)]):
+        acc = hl.zeros([i, j], dtype=torch.float32)
+        for s in range(4):
+            held = i.index - s >= 0
+            for k in hl.tile(d):
+                rows = hl.load(x, [i.index - s, k], extra_mask=held[:, None])
+                acc = hl.dot(rows, w[s, k, j], acc=acc)
+        out[i, j] = torch.where(i.index[:, None] % 2 == 0, acc, low)
+    return out
+
+
+def _case(name: str) -> tuple[Callable[..., torch.Tensor], tuple[Any, ...]]:
     gen = torch.Generator(DEVICE).manual_seed(0)
 
     def draw(*shape: int) -> torch.Tensor:
@@ -195,6 +229,14 @@ def _case(name: str) -> tuple[Callable[..., torch.Tensor], tuple[torch.Tensor, .
         best = lists(24, 128, 256)
         out = torch.empty(24, 128, device=DEVICE)
         return picked_scores, (draw(24, 32, 64), draw(256, 64) * 0.1, best, out)
+    if name == "keys":
+        best = lists(24, 128, 256)
+        best[:, 100:] = -1
+        out = torch.empty(24, 128, device=DEVICE)
+        return picked_keys, (draw(24, 32, 128), draw(256, 128), best, out)
+    if name == "shifted":
+        out = torch.empty(96, 64, device=DEVICE)
+        return shifted_product, (draw(96, 64), draw(4, 64, 64), -3.0, out)
     if name in ("nearest", "named"):
         counts = torch.tensor([48, 0, 7, 33, 48], device=DEVICE)
         starts = torch.cat([counts.new_zeros(1), counts.cumsum(0)]).int()
@@ -220,7 +262,7 @@ def _case(name: str) -> tuple[Callable[..., torch.Tensor], tuple[torch.Tensor, .
 @functools.cache
 def _bound(
     name: str,
-) -> tuple[Any, tuple[torch.Tensor, ...], torch.Tensor]:
+) -> tuple[Any, tuple[Any, ...], torch.Tensor]:
     """A program's bound kernel, its inputs and the reference's result."""
     kernel, args = _case(name)
     want = helion.kernel(kernel, ref_mode=helion.RefMode.EAGER)(*args).clone()
@@ -245,10 +287,25 @@ def _check(name: str, config: dict[str, object]) -> None:
 # one warp exchanges nothing, two share a tile's rows and four its columns too.
 @pytest.mark.parametrize("warps", [1, 2, 4])
 @pytest.mark.parametrize(
-    "name", ["picked", "unaligned", "causal", "stages", "nearest", "named", "gradient"]
+    "name",
+    [
+        "picked",
+        "unaligned",
+        "causal",
+        "stages",
+        "nearest",
+        "named",
+        "shifted",
+        "gradient",
+    ],
 )
 def test_matches_reference_on_the_tensor_cores(name: str, warps: int) -> None:
-    blocks = {"nearest": [16], "named": [16], "gradient": [32, 32]}.get(name, [16, 32])
+    blocks = {
+        "nearest": [16],
+        "named": [16],
+        "gradient": [32, 32],
+        "shifted": [32, 32, 32],
+    }.get(name, [16, 32])
     _check(
         name,
         {
@@ -263,3 +320,54 @@ def test_matches_reference_on_the_tensor_cores(name: str, warps: int) -> None:
 def test_transposed_value_in_tensor_memory() -> None:
     require_blackwell_tcgen05_runtime()
     _check("gradient", {"block_sizes": [64, 64], "cute_mma_dag": "tcgen05"})
+
+
+# (One, two and four steps of K; a ring of one slot, refilled behind the product,
+# and of more, filled ahead of it.)
+@pytest.mark.parametrize(
+    ("blocks", "stages"), [([64, 128], 1), ([128, 64], 2), ([64, 32], 3)]
+)
+def test_picked_rows_in_tensor_memory(blocks: list[int], stages: int) -> None:
+    require_blackwell_tcgen05_runtime()
+    _check(
+        "keys",
+        {
+            "block_sizes": blocks,
+            "cute_mma_dag": "tcgen05",
+            "cute_mma_dag_stages": stages,
+        },
+    )
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def product_of_rows_ahead(
+    x: torch.Tensor, w: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    """Each row's product is that of the row eight places down."""
+    n, d = x.shape
+    for i, j in hl.tile([n, w.size(1)]):
+        acc = hl.zeros([i, j], dtype=torch.float32)
+        for k in hl.tile(d):
+            acc = hl.dot(x[i.index + 8, k], w[k, j], acc=acc)
+        out[i, j] = acc
+    return out
+
+
+def test_rows_past_the_tensor_read_as_zero() -> None:
+    gen = torch.Generator(DEVICE).manual_seed(0)
+    x = torch.randn(96, 64, generator=gen, device=DEVICE, dtype=torch.bfloat16)
+    # (No rows of the test's own follow the 96 that the kernel is given.)
+    rest = torch.full((32, 64), float("nan"), dtype=x.dtype, device=DEVICE)
+    x = torch.cat([x, rest])[:96]
+    w = torch.randn(64, 64, generator=gen, device=DEVICE, dtype=torch.bfloat16)
+    out = torch.full((96, 64), float("nan"), device=DEVICE)
+    bound = product_of_rows_ahead.bind((x, w, out))
+    config = bound.config_spec.normalized_config(
+        helion.Config(
+            block_sizes=[32, 32, 32], cute_mma_dag="warp", cute_mma_dag_warps=2
+        )
+    )
+    assert "cp_async_16_zfill" in bound.to_code(config)
+    bound.compile_config(config)(x, w, out)
+    want = torch.nn.functional.pad(x[8:].float(), (0, 0, 0, 8)) @ w.float()
+    torch.testing.assert_close(out, want, rtol=1e-3, atol=1e-3)

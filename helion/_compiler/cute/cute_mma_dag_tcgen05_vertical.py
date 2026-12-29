@@ -266,6 +266,8 @@ def _is_2d_row_major_tma_access(
         and rows == access.dims[0].extent
         and cols == access.dims[1].extent
         and access.index_map is None
+        and access.row_map is None
+        and access.gather is None
         and not access.grouped
         and not access.windows
         and all(
