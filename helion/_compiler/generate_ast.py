@@ -571,6 +571,22 @@ class GenerateAST(NodeVisitor, CodegenInterface):
             return None
         return loops[-1].strategy.index_var(block_id)
 
+    def range_reduction_block(self, length: object) -> int | None:
+        """The reduction dim whose positions a range of ``length`` elements holds
+        (``hl.arange(x[:, t].size(0))``), if its loop is active, rolled or not.  The
+        range is that loop's index then, and starts at its offset."""
+        env = CompileEnvironment.current()
+        if not isinstance(length, torch.SymInt):
+            return None
+        block_id = env.resolve_block_id(length)
+        if (
+            block_id is None
+            or not env.block_sizes[block_id].reduction
+            or not self.active_device_loops.get(block_id)
+        ):
+            return None
+        return block_id
+
     def mask_var(self, block_idx: int) -> str | None:
         if loops := self.active_device_loops[block_idx]:
             return loops[-1].strategy.mask_var(block_idx)

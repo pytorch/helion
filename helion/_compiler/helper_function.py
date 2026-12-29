@@ -68,6 +68,10 @@ class CodegenInterface(ABC):
         """Index of the rolled reduction loop over the dim of extent ``size``."""
         return None
 
+    def range_reduction_block(self, length: object) -> int | None:
+        """The reduction dim whose positions a range of ``length`` elements holds."""
+        return None
+
 
 def extract_helper_function(helper_fn: object) -> types.FunctionType:
     """Extract the actual function from a Kernel object or return as-is.

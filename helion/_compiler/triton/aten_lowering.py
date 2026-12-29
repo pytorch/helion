@@ -545,17 +545,11 @@ def _triton_iota_expr(
     # intact elsewhere so loads, stores and reductions retain their tail masks.
     length = length_arg.meta["val"] if isinstance(length_arg, Node) else length_arg
     env = CompileEnvironment.current()
-    block_id = (
-        env.resolve_block_id(length) if isinstance(length, torch.SymInt) else None
-    )
+    block_id = ctx.cg.range_reduction_block(length)
     expr: str | None = None
     reused_coordinate = False
-    if (
-        block_id is not None
-        and env.block_sizes[block_id].reduction
-        and isinstance(ctx.cg, GenerateAST)
-        and ctx.cg.active_device_loops.get(block_id)
-    ):
+    if block_id is not None:
+        assert isinstance(ctx.cg, GenerateAST)
         # A full-axis iota shares the reduction's physical tile and logical
         # coordinate. Reusing that coordinate preserves both padded constexpr
         # capacity and the offset of a rolled reduction's later tiles.
