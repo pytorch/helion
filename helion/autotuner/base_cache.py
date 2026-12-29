@@ -594,6 +594,10 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
             torch.cuda.synchronize()
             torch.cuda.empty_cache()
 
+    def _run_search(self, *, skip_cache: bool) -> Config:
+        """Run the search of the active trial."""
+        return self.autotuner.autotune(skip_cache=skip_cache)
+
     def _run_one_trial(
         self,
         i: int,
@@ -619,7 +623,7 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
         # Swap so logging/error-reporting reflects the active trial.
         self.autotuner = trial_autotuner
         self.autotuner.log(f"Best-of-K trial {i + 1}/{k} starting (seed={trial_seed})")
-        trial_config = trial_autotuner.autotune(skip_cache=skip_cache)
+        trial_config = self._run_search(skip_cache=skip_cache)
         trial_low_water_perf = trial_autotuner.best_perf_so_far
         if (
             # (a custom autotuner need not be a search)
@@ -670,7 +674,7 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
         settings = self.autotuner.settings
         k = settings.autotune_best_of_k
         if k <= 1:
-            return self.autotuner.autotune(skip_cache=skip_cache)
+            return self._run_search(skip_cache=skip_cache)
         if self._autotuner_factory is None:
             raise RuntimeError(
                 "autotune_best_of_k > 1 requires a registered _autotuner_factory; "

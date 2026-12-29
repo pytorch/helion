@@ -766,8 +766,11 @@ class LFBOPatternSearch(PatternSearch):
         )
         # Configs the budget never attempted are no evidence for the
         # structural qualification (they were dropped from the population).
+        # (An earlier winner that was timed is no candidate of its any more.)
         initial_population = [
-            member for member in initial_population if member.status != "skipped"
+            member
+            for member in [*initial_population, *self._given_by_earlier_searches]
+            if member.status != "skipped"
         ]
 
         # Compute adaptive compile timeout based on initial population compile times
@@ -1545,16 +1548,9 @@ class LFBOPatternSearch(PatternSearch):
     ) -> list[tuple[PopulationMember, tuple[tuple[str, object], ...]]]:
         """Select starts and structural values each qualification path must retain."""
         if not self.config_spec.cute_flash_search_enabled:
-            # One path per kernel: an initial population keeps its source
-            # aliases, and after the verification an alias reads what its
+            # One path per kernel: after the verification an alias reads what its
             # kernel reads, so the two would sort side by side.
-            return [
-                (member, ())
-                for member in self._one_member_per_kernel(self.population)[
-                    : self.copies
-                ]
-                if math.isfinite(member.perf)
-            ]
+            return [(member, ()) for member in self._starting_members()]
         eligible = [member for member in self.population if math.isfinite(member.perf)]
         selection_limit = getattr(self, "_flash_promoted_path_limit", self.copies)
         if selection_limit <= 1:

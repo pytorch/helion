@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from collections.abc import Sequence
+import contextlib
 import dataclasses
 import enum
 import hashlib
@@ -9,6 +10,7 @@ import inspect
 import itertools
 import json
 import logging
+import operator
 import os
 from pathlib import Path
 import platform
@@ -23,6 +25,8 @@ from torch._inductor.runtime.cache_dir_utils import cache_dir
 from .._compat import extract_device
 from .._compat import get_device_name
 from ..runtime.config import Config
+from ..runtime.config import _config_key
+from ..runtime.config_cache import ConfigSet
 from ..runtime.cute.structural_config import decode_structural_policy
 from ..runtime.structural_policy import bound_structural_policy
 from ..runtime.structural_policy import require_same_structural_policy
@@ -37,6 +41,8 @@ from .base_search import PopulationBasedSearch
 from .benchmark_provider import LocalBenchmarkProvider
 from .benchmarking import _resolve_l2_flush_mode
 from .benchmarking import final_selection_l2_flush_mode
+from .config_fragment import IntegerFragment
+from .config_fragment import _same_search_value
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -45,6 +51,7 @@ if TYPE_CHECKING:
     from ..runtime.settings import Settings
     from ..runtime.structural_policy import StructuralPolicy
     from .base_search import BaseSearch
+    from .config_fragment import ConfigSpecFragment
 
 log: logging.Logger = logging.getLogger(__name__)
 
@@ -396,6 +403,7 @@ class SavedBestConfig:
     config_spec_hash: str
     flat_config: tuple[object, ...] | None
     cute_structural_policy: StructuralPolicy | None = None
+    key_fields: Mapping[str, object] = dataclasses.field(default_factory=dict)
 
     def to_mutable_flat_config(self) -> list[object]:
         """Return the stored flat_config as a mutable list."""
@@ -430,30 +438,93 @@ def parse_cache_entry(raw: str) -> SavedBestConfig:
                 if "cute_structural_policy" in data
                 else None
             ),
+            key_fields=fields,
         )
-    except (KeyError, TypeError, json.JSONDecodeError) as e:
+    except (AttributeError, KeyError, TypeError, json.JSONDecodeError) as e:
         raise ValueError(f"malformed cache entry: {e}") from e
 
 
 def iter_cache_entries(
-    cache_path: Path, *, max_scan: int | None = None
+    cache_path: Path, *, max_scan: int | None = None, holding: str = ""
 ) -> Iterator[SavedBestConfig]:
-    """Yield parsed cache entries from *cache_path*, newest first.
+    """Yield parsed cache entries from *cache_path*, newest first: of the
+    ``max_scan`` newest files, those whose text holds ``holding``.
 
     Corrupt or unparsable files are skipped with a warning.
     """
     if not cache_path.exists():
         return
 
-    files = list(cache_path.glob("*.best_config"))
-    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    files: list[tuple[float, Path]] = []
+    for p in cache_path.glob("*.best_config"):
+        # (another process may have removed the file)
+        with contextlib.suppress(OSError):
+            files.append((p.stat().st_mtime, p))
+    files.sort(key=operator.itemgetter(0), reverse=True)
 
-    for p in itertools.islice(files, max_scan):
-        # parse_cache_entry consolidates KeyError/TypeError/JSONDecodeError into ValueError.
+    for _, p in itertools.islice(files, max_scan):
+        # (parse_cache_entry raises ValueError for all that a malformed text can be)
         try:
-            yield parse_cache_entry(p.read_text())
+            if holding in (raw := p.read_text()):
+                yield parse_cache_entry(raw)
         except (OSError, ValueError) as e:
             log.warning("Skipping corrupt cache file %s: %s", p.name, e)
+
+
+# What a cache key says of the kernel. The rest of it says how it was searched.
+_KERNEL_FIELDS = (
+    "kernel_source_hash",
+    "specialization_key",
+    "extra_results",
+    "extra_cache_key",
+    "backend",
+    "hardware",
+)
+
+
+def _within_limits(config: Config, search: BaseSearch) -> bool:
+    """Whether ``config`` keeps to the limits that the user sets for ``search``.
+
+    The source of a kernel can name a limit that it does not hold::
+
+        chunk = hl.register_tunable("chunk", CHUNK)  # IntegerFragment(0, 3) before
+        size = hl.register_block_size(LOW, HIGH)
+
+    With ``CHUNK = IntegerFragment(1, 2)`` a winner with ``chunk=0`` is one of the
+    same source.  It would win again, with a value that the user has ruled out.  Where
+    a tunable does not list its values, no winner that names one is taken.
+
+    The compiler can raise ``HIGH``: a matmul's block is 16 rows or more on Triton,
+    also where the kernel asks for 8 at most.  (A block below ``LOW`` is raised to
+    it: ``BlockSizeSpec._normalize``.)"""
+
+    def admits(fragment: ConfigSpecFragment, value: object) -> bool:
+        if type(fragment) is IntegerFragment and type(value) is int:
+            return fragment.low <= value <= fragment.high
+        values = fragment.search_values(limit=4096) or ()
+        return any(_same_search_value(value, other) for other in values)
+
+    spec = search.config_spec
+    sizes = cast("Sequence[int]", config.get("block_sizes", ()))
+    return (
+        # (``flat`` is ruled out under ``autotune_force_persistent``, and a config of
+        # the CuTe backend that ran as ``flat`` does not name its ``pid_type``)
+        (
+            config.pid_type in spec.allowed_pid_types
+            or not spec.supports_config_key("pid_type")
+        )
+        and all(
+            (bounds := block.registered_bounds) is None
+            or size <= max(bounds[1], block.max_size)
+            for block, size in zip(spec.block_sizes, sizes, strict=False)
+        )
+        and all(
+            name not in config or admits(fragment, config[name])
+            for name, fragment in spec.user_defined_tunables.items()
+        )
+        and (config.get("advanced_controls_file") or "")
+        in ("", *(search.settings.autotune_search_acf or ()))
+    )
 
 
 class LocalAutotuneCache(AutotuneCacheBase):
@@ -608,6 +679,62 @@ class LocalAutotuneCache(AutotuneCacheBase):
         require_same_structural_policy(
             policy, bound_structural_policy(self.kernel), context="Cached config"
         )
+
+    def _run_search(self, *, skip_cache: bool) -> Config:
+        search = self.autotuner
+        if (
+            skip_cache
+            or not isinstance(search, PopulationBasedSearch)
+            or not search.starts_from_earlier_winners
+            or not (winners := self._find_earlier_winners(search))
+        ):
+            return super()._run_search(skip_cache=skip_cache)
+        search._earlier_winners = winners
+        try:
+            return super()._run_search(skip_cache=skip_cache)
+        finally:
+            search._earlier_winners = ()
+
+    def _find_earlier_winners(self, search: PopulationBasedSearch) -> list[Config]:
+        """What earlier searches returned for this kernel, newest first.
+
+        In ``A; B`` the key of B names A too.  Once A is another kernel, or
+        the compiler has another seed for B, B is no hit and is searched
+        again, and its old winner is a config to start from.  One that this
+        search cannot hold as it is, with an option that it has no place for
+        say, is left out: that would start it from a config that never won."""
+        limit = search.settings.autotune_best_available_max_configs
+        # (the ranks of a process group can hold other caches)
+        if limit <= 0 or self.kernel.env.process_group_name is not None:
+            return []
+        winners = ConfigSet()
+        kernel = {name: self.key.field_text(name) for name in _KERNEL_FIELDS}
+        for entry in iter_cache_entries(
+            get_helion_cache_dir(), holding=self.key.kernel_source_hash
+        ):
+            options = dict(entry.config)
+            if not options.get(file := "advanced_controls_file"):
+                # A winner without a control file. In a search that lists some it has
+                # to say so: its row would hold the first of them.
+                options.pop(file, None)
+                if search.settings.autotune_search_acf:
+                    options[file] = ""
+            config = Config.from_dict(options)
+            if (
+                kernel.items() <= entry.key_fields.items()
+                and entry.cute_structural_policy == bound_structural_policy(self.kernel)
+                and self._can_reuse(config)
+                and not self._refused(config)
+                and (row := search.config_gen.transfer_seed(config)) is not None
+                and _config_key(config) <= _config_key(row[1])
+                and _within_limits(config, search)
+            ):
+                winners.add(config)
+                if len(winners) == limit:
+                    break
+        if winners:
+            search.log(f"Found {len(winners)} earlier winner(s) of this kernel")
+        return list(winners)
 
     def put(self, config: Config) -> None:
         path = self._get_local_cache_path()

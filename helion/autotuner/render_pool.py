@@ -52,7 +52,8 @@ config the parent generates itself leaves the sizes its code generation
 specialized in the bound kernel's shape environment, and the workers
 forked afterwards generate with those integers. The parent generates a
 config whose worker failed or timed out, which includes every config that
-code generation refuses, and a batch of fewer than two. On a backend
+code generation refuses, and a batch of fewer than two (one config gets a worker
+where the search asks for it: ``BenchmarkProvider.renders_one_in_worker``). On a backend
 whose renders register specializations on the kernel (CuTe), a selected config
 whose timed source came from a worker is rendered again in the parent,
 after the search and outside its budget

@@ -72,7 +72,7 @@ def _config_value_key(value: object) -> Hashable:
     return kind, cast("Hashable", value)
 
 
-def _config_key(config: Config) -> Hashable:
+def _config_key(config: Config) -> frozenset[tuple[str, Hashable]]:
     """Ignore option order; preserve code-relevant identity within each value."""
     return frozenset(
         (name, _config_value_key(value)) for name, value in config.config.items()

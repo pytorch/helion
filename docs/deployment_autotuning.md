@@ -156,7 +156,8 @@ and runs many more generations (often ~10 minutes).
 {py:class}`~helion.autotuner.heuristic_search.HeuristicSearch` with a budget
 of 100 timed configs, not `LFBOTreeSearch`. It has no initial population: it
 starts from the kernel's seed configs (`autotune_seed_configs`, then the
-compiler's) and does not read the cached configs of other shapes. Like every
+compiler's) and from what earlier searches of the kernel returned (below), and
+reads no cached config of another kernel. Like every
 CuTe search below `"full"` effort it runs under a time budget of 600 seconds
 unless `autotune_budget_seconds` is set. `helion.inductor`'s kernels are
 tuned at `"quick"` effort: on CuTe a kernel that another kernel of its
@@ -240,10 +241,11 @@ run at the sustained power-capped clock, see every body in contention and
 not only the one the search's boost-clock windows preferred. The
 shortlist holds the search's best configs and the configs the search
 pinned, whatever it read for them. The pattern searches (the default
-search among them) pin the compiler's seeds, the user's seed configs and
-the autotuning reference config; a differential-evolution search pins
-them only when it starts from the best available configs
-(`from_best_available`).
+search among them) pin the compiler's seeds, the user's seed configs,
+the autotuning reference config and, where they start `from_random`, what
+earlier searches of the kernel returned; a differential-evolution search
+pins the first three, and only when it starts from the best available
+configs (`from_best_available`).
 On the CuTe backend, whose heuristics plant 50 to 170 seeds for a
 tensor-core kernel, a compiler seed read beyond 1.25x of the search's
 best reading loses its pinned place, except the best four compiler
@@ -636,8 +638,10 @@ the search ranks `cute_pdl` by its eager timing as on any other kernel, or
 The initial population strategy determines how the autotuner generates
 its starting set of configurations before beginning the search:
 
-- **`from_random`** (default for `"full"`): Generates a fully random
-  initial population, maximizing diversity in the search space.
+- **`from_random`** (default for `"full"`): Generates a random initial
+  population behind the seeds and the default configuration, maximizing
+  diversity in the search space, and adds what earlier searches of the
+  same kernel returned (below).
 
 - **`from_best_available`** (default for `"quick"`; on the CuTe backend
   where the kernel keeps `LFBOTreeSearch` or names another search that
@@ -674,12 +678,38 @@ export HELION_AUTOTUNE_EFFORT=full
 export HELION_AUTOTUNER_INITIAL_POPULATION=from_best_available
 ```
 
-Related settings for `from_best_available` (see {doc}`api/settings`):
+With `from_random` a search also starts from what earlier searches of the same
+kernel left in the local cache. A cache key names more than the kernel: the
+kernels that run ahead of it, as `A` in `A; B`, the compiler's seeds and the
+CUDA version, for example. When one of these changes, the old result is no
+cache hit any more, but the new search times it behind its own first configs,
+which stay as they are. The kernel's source, the specialization of its
+arguments, the backend and the GPU must be the same. (With
+`static_shapes=False`, sizes that are not specialized can differ, so an old
+result can be one of another size.) The search must also be able to hold the
+config as it was saved, within the limits that you set now: the values of
+`hl.register_tunable`, the bounds of `hl.register_block_size`,
+`autotune_force_persistent` and the files of `autotune_search_acf`.
+
+This is so in `LFBOTreeSearch`, `LFBOPatternSearch`, `PatternSearch`, the
+differential evolution searches and `HeuristicSearch`, which has no such
+strategy. In the first three the fastest old result also starts a search path
+of its own, beside the `copies` others (not for flash attention on the CuTe
+backend, whose paths follow its pipelines).
+`HELION_BEST_AVAILABLE_MAX_CONFIGS=0` keeps every search from the cached
+configs, also one that starts `from_best_available`, unless it is given a limit
+of its own (`helion.from_cache(max_configs=5)`). A forced search
+(`HELION_FORCE_AUTOTUNE=1`) and the search of a process group use no old
+results of the kernel. But with `from_best_available` they still look for
+cached configs, except a forced search for flash attention on the CuTe
+backend.
+
+Related settings (see {doc}`api/settings`):
 
 | Setting | Environment Variable | Default | Description |
 |---------|---------------------|---------|-------------|
-| `autotune_best_available_max_configs` | `HELION_BEST_AVAILABLE_MAX_CONFIGS` | 20 | Maximum cached configs to seed |
-| `autotune_best_available_max_cache_scan` | `HELION_BEST_AVAILABLE_MAX_CACHE_SCAN` | 500 | Maximum cache files to scan |
+| `autotune_best_available_max_configs` | `HELION_BEST_AVAILABLE_MAX_CONFIGS` | 20 | Maximum cached configs to seed, and maximum old results of the kernel |
+| `autotune_best_available_max_cache_scan` | `HELION_BEST_AVAILABLE_MAX_CACHE_SCAN` | 500 | Maximum cache files that `from_best_available` scans |
 
 A backend can decline the random draws that pad the initial population of
 an iterative search, under either strategy: the draws behind the seeds, the
@@ -727,10 +757,13 @@ candidates are timed as their workers finish (CuTe), the config that the
 kernel runs with untuned can still wait when the budget of the first
 batch is spent, because others compiled sooner: it gets one attempt
 then, however long it compiles and past the share below as well, and so
-does the search's default. A search
-that hands over another batch while none of them worked has three more
-for it: `LFBOTreeSearch` goes on from a `from_best_available` population
-without random padding, the one it starts from at `"quick"` effort, to
+does the search's default. A search that starts from old results of its
+kernel ([above](#initial-population-strategies)) times the newest of them
+also when the budget is spent, and the others if time is left (for one
+shape and without a precompile pool in a share of it, as below). A search that
+hands over another batch while none of them worked has three more for it:
+`LFBOTreeSearch` goes on from a `from_best_available` population without
+random padding, the one it starts from at `"quick"` effort, to
 one batch of random configs (not for a kernel with the CuTe flash search
 surface), and `HeuristicSearch` from its seeds to the config the kernel
 runs with untuned and to one batch of random configs. A multi-shape

@@ -4496,9 +4496,10 @@ class ConfigSpec:
         the kernel, a cache hit and a seed do not come through here. The
         first two reach no search: the kernel compiles the config as written
         and takes the hit from the cache as saved. A seed is transferred
-        onto the flat fields (``ConfigGeneration.flatten``), and a cached
-        config that seeds a search reaches it as the flat config its entry
-        holds."""
+        onto the flat fields (``ConfigGeneration.flatten``), as is a config
+        that an earlier search of the kernel returned. The cached configs of a
+        ``from_best_available`` population reach the search as the flat
+        configs that their entries hold."""
         options = {
             key: _copy_config_structure(value) for key, value in config.config.items()
         }
