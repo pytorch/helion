@@ -19,6 +19,7 @@ import cuda.bindings.driver as _standalone_cuda_driver
 # pyrefly: ignore [missing-import]
 from cuda.bindings.driver import CUstream  # noqa: F401  # Emitted wrapper annotation.
 import cutlass
+from cutlass._mlir import ir as _standalone_ir
 from cutlass.base_dsl.compiler import ExtraCompilerOpts
 import cutlass.cute as cute
 from cutlass.cute.runtime import make_ptr
@@ -340,6 +341,50 @@ cast("Any", _StandaloneCuTeDSL).mangle_name = _standalone_mangler(
 )
 
 
+def _standalone_align_int64(_dsl: object, module: Any, _name: str) -> None:  # noqa: ANN401
+    """State the alignment of the loads and stores of 64-bit integers.
+
+    The DSL's ``Pointer.load`` and ``Pointer.store`` state none, and LLVM then
+    takes that of its default data layout, 4 bytes for an ``i64`` (8 for a
+    ``double``). NVPTX splits an access that is aligned to less than its size, so
+    an ``int64`` element was read by two ``ld.global.b32`` and written by two
+    ``st.global.b32``. The DSL knows the alignment of a tensor's pointer, which
+    the launch checked: an address that is a multiple of 4 alone keeps the two
+    accesses. (An address that the kernel reads itself, a row of a stack tensor,
+    was one access before: ``cute.make_ptr`` tells LLVM that it is a multiple of
+    the element's size.)
+
+    The DSL calls it with the traced module, before its passes
+    (``trace_finalize_hooks``)."""
+
+    ir = cast("Any", _standalone_ir)
+    advance = ir.WalkResult.ADVANCE
+    int64 = ir.IntegerType.get_signless(64, context=module.context)
+    eight = ir.IntegerAttr.get(int64, 8)
+
+    def visit(op: Any) -> object:  # noqa: ANN401
+        if op.name == "llvm.load":
+            word, address = op.results[0], op.operands[0]
+        elif op.name == "llvm.store":
+            word, address = op.operands
+        else:
+            return advance
+        source = address.owner
+        if (
+            word.type != int64
+            or "alignment" in op.attributes
+            or isinstance(source, ir.Block)
+            or source.name != "builtin.unrealized_conversion_cast"
+        ):
+            return advance
+        pointer = source.operands[0]
+        if isinstance(pointer, cute.Pointer) and pointer.alignment >= 8:
+            op.attributes["alignment"] = eight
+        return advance
+
+    module.operation.walk(visit)
+
+
 def _standalone_compile(
     wrapper: object,
     launch_args: Sequence[object],
@@ -445,7 +490,9 @@ def _standalone_compile(
         outer = _STANDALONE_NAMES.neutral
         _STANDALONE_NAMES.neutral = True
         try:
-            return cute.compile[tuple(compile_options)](wrapper, *launch_args)
+            return cute.compile[tuple(compile_options)](
+                wrapper, *launch_args, trace_finalize_hooks=_standalone_align_int64
+            )
         finally:
             _STANDALONE_NAMES.neutral = outer
             # The DSL keeps the functions of its last trace, which it does not read
