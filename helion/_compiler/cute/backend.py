@@ -7785,10 +7785,10 @@ class CuteBackend(Backend):
     def host_attribute_statements(
         self, host: HostFunction, host_def: ast.stmt
     ) -> list[ast.stmt]:
-        from .stage_aligned_operands import staged_copy_launches
+        from .stage_aligned_operands import launches_with_helpers
 
-        launches = staged_copy_launches(host_def)
-        if not launches:
+        launches = launches_with_helpers(host_def, host.name)
+        if launches == 1:
             return []
         return [
             statement_from_string(f"{host.name}._helion_cute_launches = {launches}")

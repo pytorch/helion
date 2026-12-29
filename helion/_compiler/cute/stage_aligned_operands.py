@@ -100,7 +100,7 @@ from ..runtime_tensor_guards import _tensor_alias_sources
 from ..runtime_tensor_guards import register_tensor_alias_specializations
 from ..runtime_tensor_guards import runtime_tensors_have_disjoint_storage
 from ..type_info import TensorType
-from ..zero_fill_kernels import STAGE_COPY_KERNEL_PREFIX
+from ..zero_fill_kernels import helper_kernel_names
 from ..zero_fill_kernels import stage_copy_kernel_name
 from . import mma_support
 from ._ast_pass_utils import name_assignment
@@ -1881,26 +1881,24 @@ def _materialize_negative_view(owner: str, target: str) -> str:
     )
 
 
-def staged_copy_launches(host_def: ast.stmt) -> int:
-    """How many kernels a host function with staging copies launches per call,
-    0 without copies. The timers read the copies and the GEMM as a unit then.
-    Without this count they include the gap between two launches on the host. A
-    zero-filled output can add a launch of its own:
+def launches_with_helpers(host_def: ast.stmt, kernel_name: str) -> int:
+    """Count a launch and its staging copies and dependent zero fills.
 
-        _launcher(_helion_stage_copy_0_helion_mm, (7,), x, x_staged, ...)
-        _launcher(_helion_zero_fill_0_helion_mm, ...)
-        _launcher(_helion_mm, (64,), x, w, out, block=(32, 6, 1))
+    Each helper runs once per call. A fill with a dynamic size can fall
+    back to a memset, which still precedes the main launch. Use the same
+    name check as precompilation so a user kernel named zero_fill_demo
+    or stage_copy_demo never counts as its own helper.
     """
-    kernels = [
-        ast.unparse(node.args[0])
+    launched = {
+        node.args[0].id: None
         for node in ast.walk(host_def)
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
         and node.func.id == "_launcher"
-    ]
-    copies = any(name.startswith(STAGE_COPY_KERNEL_PREFIX) for name in kernels)
-    # KNOWN_GAPS: cute-zero-fill-launches-without-a-copy-are-not-counted
-    return len(kernels) if copies else 0
+        and node.args
+        and isinstance(node.args[0], ast.Name)
+    }
+    return 1 + len(helper_kernel_names(launched, kernel_name))
 
 
 def lower_host_staged_copies(

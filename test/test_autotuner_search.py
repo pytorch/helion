@@ -33,6 +33,7 @@ from helion._testing import DEVICE
 from helion._testing import TestCase
 from helion._testing import onlyBackends
 from helion._testing import skipIfRefEager
+from helion._testing.benchmark_timers import stand_in_event_timer
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.search_harness import mock_kernel
 from helion._testing.search_harness import prepare_search
@@ -43,8 +44,10 @@ from helion.autotuner import HeuristicSearch
 from helion.autotuner import LFBOPatternSearch
 from helion.autotuner import LFBOTreeSearch
 from helion.autotuner import PatternSearch
+from helion.autotuner import benchmarking
 from helion.autotuner.aot_cache import AOTAutotuneCache
 from helion.autotuner.base_cache import AutotuneCacheBase
+from helion.autotuner.base_cache import _UncachedAutotuneCache
 from helion.autotuner.base_search import BaseSearch
 from helion.autotuner.base_search import PopulationBasedSearch
 from helion.autotuner.base_search import PopulationMember
@@ -1542,6 +1545,7 @@ class TestSearchRandomState(TestCase):
             _autotuner_factory=lambda: search,
             _trial_faults=None,
             _best_of_k_trials_read_replays=False,
+            _best_of_k_trials_traced=False,
         )
         with (
             skip_accuracy_baseline(),
@@ -2608,11 +2612,9 @@ class TestCandidateTimer(TestCase):
                 )
 
     @pytest.mark.cpu_only
-    def test_the_best_of_k_round_reads_rocm_trials_on_their_replays(self) -> None:
-        """On ROCm the best-of-K round reads its trials' configs on batched
-        graph replays when a trial settled on them: CUDA events there read
-        every short kernel at one floor. A trial records it; on an NVIDIA
-        build, or after trials on the events, the round keeps the events."""
+    def test_the_best_of_k_round_reads_trials_on_their_replays(self) -> None:
+        """A trial that settles on replays sets the round's timer on
+        either CUDA or ROCm. An event-only search keeps its timer."""
         trial = self._search()
         trial.autotune = Mock(return_value=helion.Config())  # pyrefly: ignore[bad-assignment]
         trial.best_perf_so_far = 0.002
@@ -2622,6 +2624,7 @@ class TestCandidateTimer(TestCase):
             _format_performance=str,
             _trial_faults=None,
             _best_of_k_trials_read_replays=False,
+            _best_of_k_trials_traced=False,
             autotuner=None,
         )
         AutotuneCacheBase._run_one_trial(cache, 0, 2, 7, skip_cache=False)  # pyrefly: ignore[bad-argument-type]
@@ -2640,8 +2643,16 @@ class TestCandidateTimer(TestCase):
                 LLMSeededSearch.ranks_by_graph_replays.fget(hybrid),  # pyrefly: ignore[missing-attribute]
                 ranks,
             )
-        for rocm, trials_read_replays in ((True, True), (True, False), (False, True)):
-            with self.subTest(rocm=rocm, trials_read_replays=trials_read_replays):
+        for traced in (True, False):
+            hybrid = SimpleNamespace(
+                hybrid_stage_breakdown={"second_stage_traced": traced}
+            )
+            self.assertIs(
+                LLMSeededSearch._ranks_by_trace.fget(hybrid),  # pyrefly: ignore[missing-attribute]
+                traced,
+            )
+        for trials_read_replays in (True, False):
+            with self.subTest(trials_read_replays=trials_read_replays):
                 kernel = mock_kernel(Settings(autotune_log_level=logging.CRITICAL))
                 search = BaseSearch(cast("_AutotunableKernel", kernel), ())
                 read_on_replays: list[bool] = []
@@ -2666,21 +2677,161 @@ class TestCandidateTimer(TestCase):
                     _autotuner_factory=lambda search=search: search,
                     _trial_faults=None,
                     _best_of_k_trials_read_replays=trials_read_replays,
+                    _best_of_k_trials_traced=False,
                 )
                 with (
                     skip_accuracy_baseline(),
                     patch.object(LocalBenchmarkProvider, "setup"),
                     patch.object(LocalBenchmarkProvider, "cleanup"),
-                    patch(
-                        "helion.autotuner.base_cache._worker_replays_stand_in_for_the_trace",
-                        return_value=rocm,
-                    ),
                 ):
                     perfs = AutotuneCacheBase._run_rebench_round(  # pyrefly: ignore[bad-argument-type]
                         cache, [helion.Config()]
                     )
                 self.assertEqual(perfs, [0.002])
-                self.assertEqual(read_on_replays, [rocm and trials_read_replays])
+                self.assertEqual(read_on_replays, [trials_read_replays])
+
+    @pytest.mark.cpu_only
+    def test_best_of_k_keeps_the_replay_fallback_per_finalist(self) -> None:
+        """Only the second finalist misses its launch or batch capture.
+        It still gets a finite reading, and the first keeps its batch."""
+        configs = [helion.Config(num_warps=n) for n in (2, 4)]
+        kernel = mock_kernel(
+            Settings(
+                autotune_log_level=logging.CRITICAL,
+                autotune_accuracy_check=False,
+                autotune_precompile=None,
+                autotune_benchmark_subprocess=True,
+            ),
+            is_cacheable=lambda: True,
+            compile_config=lambda config, **kwargs: lambda: None,
+            bench_compile_config=lambda config, **kwargs: lambda: None,
+        )
+        kernel.config_spec.backend.prefers_wall_clock_bench = lambda: False
+
+        def search() -> BaseSearch:
+            return BaseSearch(cast("_AutotunableKernel", kernel), ())
+
+        worker = Mock()
+        worker.run.side_effect = lambda job, **kwargs: do_bench(
+            lambda: None, return_mode="median", **job._replay_kwargs()
+        )
+
+        def setup(provider: LocalBenchmarkProvider) -> None:
+            provider._precompile_args_path = "unused"
+            provider._benchmark_worker = worker
+
+        with (
+            pytest.MonkeyPatch.context() as monkeypatch,
+            skip_accuracy_baseline(),
+            patch.object(LocalBenchmarkProvider, "setup", setup),
+            patch("helion.autotuner.benchmark_provider.synchronize_device"),
+            patch("helion.autotuner.benchmark_provider._serialize_compiled_fn"),
+            patch.object(
+                benchmarking, "_cudagraph_unavailable_reason", return_value=None
+            ),
+            patch.object(kernel, "supports_subprocess_benchmark") as supports_worker,
+        ):
+            # The fake events always read 2 ms. A two-call batch reads 1 ms
+            # per call. A single replay or an eager launch reads 2 ms.
+            stand_in_event_timer(monkeypatch)
+
+            def replay() -> None:
+                pass
+
+            batch = (2, [replay], None)
+            for in_worker in (False, True):
+                supports_worker.return_value = in_worker
+                for miss in ("launch", "batch"):
+                    worker.reset_mock()
+                    cache = _UncachedAutotuneCache(search(), autotuner_factory=search)
+                    cache._best_of_k_trials_read_replays = True
+                    second = (
+                        RuntimeError("capture failed") if miss == "launch" else replay
+                    )
+                    with (
+                        self.subTest(in_worker=in_worker, miss=miss),
+                        patch.object(
+                            benchmarking,
+                            "_make_cudagraph_replay",
+                            side_effect=[replay, second],
+                        ) as capture,
+                        patch.object(
+                            benchmarking,
+                            "_build_batched_replays",
+                            side_effect=[
+                                batch,
+                                benchmarking.BatchedReplayUnavailable(2),
+                            ],
+                        ) as build,
+                    ):
+                        self.assertEqual(cache._run_rebench_round(configs), [1.0, 2.0])
+                        self.assertEqual(worker.run.call_count, 2 if in_worker else 0)
+                        self.assertEqual(capture.call_count, 2)
+                        self.assertEqual(build.call_count, 1 if miss == "launch" else 2)
+                        self.assertEqual(
+                            build.call_args.kwargs["replay_batch_us"],
+                            SEARCH_REPLAY_BATCH_US,
+                        )
+
+    @pytest.mark.cpu_only
+    def test_best_of_k_probes_the_fresh_trace_worker_and_keeps_one_scale(self) -> None:
+        trial = self._search()
+        trial.autotune = Mock(return_value=helion.Config())  # pyrefly: ignore[bad-assignment]
+        trial.traces_candidates = True
+        trial.best_perf_so_far = 0.002
+        configs = [helion.Config(num_warps=n) for n in (2, 4)]
+        cache = SimpleNamespace(
+            _autotuner_factory=lambda: trial,
+            _run_search=trial.autotune,
+            _format_performance=str,
+            _trial_faults=None,
+            _best_of_k_trials_read_replays=False,
+            _best_of_k_trials_traced=False,
+            _best_of_k_rebench_traced=False,
+            autotuner=None,
+        )
+        AutotuneCacheBase._run_one_trial(cache, 0, 2, 7, skip_cache=False)  # pyrefly: ignore[bad-argument-type]
+        assert cache._best_of_k_trials_traced
+
+        def round_perfs(available: bool) -> list[float]:
+            search = self._search()
+            cache._autotuner_factory = lambda: search
+            search._kernel_timer_usable = lambda: available
+            provider = search.benchmark_provider
+            assert isinstance(provider, LocalBenchmarkProvider)
+
+            def benchmark(
+                batch: list[helion.Config], *, desc: str
+            ) -> list[BenchmarkResult]:
+                timings = (
+                    [0.003, 0.002]
+                    if provider.trace_search_candidates
+                    else [0.006, 0.006]
+                )
+                return [
+                    BenchmarkResult(c, Mock(), t, "ok", None)
+                    for c, t in zip(batch, timings, strict=True)
+                ]
+
+            with (
+                patch.object(search, "_prepare"),
+                patch.object(search, "benchmark_batch", benchmark),
+                patch.object(provider, "setup"),
+                patch.object(provider, "cleanup") as cleanup,
+                patch.object(provider, "restart_profiled_benchmark_worker") as restart,
+            ):
+                perfs = AutotuneCacheBase._run_rebench_round(cache, configs)  # pyrefly: ignore[bad-argument-type]
+                cleanup.assert_called_once()
+                assert restart.called == (
+                    not available and not cache._best_of_k_rebench_traced
+                )
+                return perfs
+
+        assert round_perfs(True) == [0.003, 0.002]
+        assert round_perfs(False) == [math.inf, math.inf]
+        cache._best_of_k_rebench_traced = False
+        assert round_perfs(False) == [0.006, 0.006]
+        assert round_perfs(True) == [0.006, 0.006]
 
     @pytest.mark.cpu_only
     def test_final_selection_reads_per_call_flushed_windows_from_the_replays(

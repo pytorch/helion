@@ -3077,6 +3077,29 @@ def _autotune_cache_key(bound, args):
         return LocalAutotuneCache(BaseSearch(bound, args)).key
 
 
+@onlyBackends(["triton"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_grid_device_fact_partitions_persistent_keys():
+    args = (torch.empty(17), 0, 1)
+
+    def keys(mixed):
+        with patch(
+            "helion.autotuner.config_spec.ConfigSpec.grid_needs_device_key",
+            return_value=mixed,
+        ):
+            kernel = helion.kernel(_specialized_offset.fn, autotune_effort="none")
+            bound = _bind_with_fired_facts(kernel, args)
+            cache_key = _autotune_cache_key(bound, args)
+            return cache_key.stable_hash(), kernel.specialization_key(args)
+
+    with cpu_render_target():
+        same = keys(False)
+        different = keys(True)
+        assert same[0] != different[0]
+        assert same[1] != different[1]
+        assert same == keys(False)
+
+
 @onlyBackends(["triton", "cute"])
 @skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_keys_that_outlive_the_process_name_the_extras_of_a_grown_schema():

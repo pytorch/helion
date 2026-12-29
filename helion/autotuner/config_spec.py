@@ -1392,6 +1392,13 @@ class ConfigSpec:
         ):
             device = torch.device("cuda", torch.cuda.current_device())
         self.device = device
+        # A direct spec can leave the ordinal implicit. Freeze the grid
+        # target without changing how the backend models such a spec.
+        self._grid_device = device
+        if (
+            device is None or (device.type == "cuda" and device.index is None)
+        ) and torch.cuda.is_available():
+            self._grid_device = torch.device("cuda", torch.cuda.current_device())
         self._cdna_tunables = supports_amd_cdna_tunables(device)
         self._amd_tunable_arch = (
             amd_tunable_arch(device) if self.backend_name == "triton" else None
@@ -4357,14 +4364,51 @@ class ConfigSpec:
         if invalid_keys:
             raise InvalidConfig(f"Invalid config keys {sorted(invalid_keys)!r}")
 
+    def grid_compute_units(self, *, device: torch.device | None = None) -> int:
+        """The target's physical SM or CU count, before reserved_sms.
+
+        Off-device renders and specs for invisible ordinals retain the
+        modelled grid budget (separate from the persistent grid size).
+        """
+        # An external search may create the config spec before resolving
+        # the target. Use its explicit ordinal for workload guidance.
+        if device is None or (device.type == "cuda" and device.index is None):
+            device = self._grid_device
+        if (
+            device is not None
+            and device.type == "cuda"
+            and device.index is not None
+            and torch.cuda.is_available()
+            and device.index < torch.cuda.device_count()
+        ):
+            return device_num_sm(device)
+        return num_compute_units()
+
+    def grid_needs_device_key(self) -> bool:
+        """Whether two visible NVIDIA targets can have different floors.
+
+        ROCm already includes CU count in the device key. Check only at
+        bind time and avoid a per-call guard on homogeneous machines.
+        """
+        if (
+            not self.grid_block_ids
+            or self._grid_device is None
+            or self._grid_device.type != "cuda"
+            or torch.version.hip is not None
+            or not torch.cuda.is_available()
+            or (count := torch.cuda.device_count()) <= 1
+        ):
+            return False
+        units = self.grid_compute_units()
+        return any(device_num_sm(i) != units for i in range(count))
+
     def raise_grid_block_minimums(self) -> None:
         """Raise search floors for grid block dimensions based on problem size.
 
         Very small block sizes produce enormous grids that the autotuner
         wastes time exploring.  This heuristic floors each root grid so its
         program count (the product of its dimensions' block counts) stays
-        within a budget derived from the target's CU count on visible
-        ROCm devices or from ``num_compute_units`` otherwise.
+        within a budget derived from the target's SM or CU count.
 
         The budget is shared across the dimensions of one grid by water
         filling: a dimension that cannot use its even share of the budget
@@ -4382,19 +4426,7 @@ class ConfigSpec:
         if not self.grid_block_ids:
             return
 
-        # The ROCm binding key includes the unreserved CU count for the
-        # device being compiled. Do not use a different device's floor.
-        if (
-            torch.version.hip is not None
-            and self.device is not None
-            and self.device.type == "cuda"
-            and self.device.index is not None
-            and self.device.index < torch.cuda.device_count()
-        ):
-            units = device_num_sm(self.device)
-        else:
-            units = num_compute_units()
-        budget = units * GRID_PROGRAMS_PER_COMPUTE_UNIT
+        budget = self.grid_compute_units() * GRID_PROGRAMS_PER_COMPUTE_UNIT
         for grid in self._grid_floor_groups():
             specs: list[BlockSizeSpec] = []
             for grid_bid in grid:

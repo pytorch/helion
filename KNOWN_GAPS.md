@@ -6148,38 +6148,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   `test/test_decorated_tuple_combine.py` preserves the working tuple
   callback. No test requires the compiled failure.
 
-## grid-floors-use-the-current-gpu
-
-- Area: grid block-size search floors
-  (`ConfigSpec.raise_grid_block_minimums`) on Triton, Gluon, TileIR, CuTe
-  and FlyDSL, in a process using NVIDIA GPUs with different SM counts.
-- What is wrong: floors come from a budget of `num_compute_units() * 64`
-  programs, and `num_compute_units` reads `torch.cuda.current_device()`,
-  not the kernel's bound device, then caches its first answer. With
-  simulated devices of 128 and 148 units it returns 128 for both, while a
-  fresh process with device 1 current gets 148.
-
-  ```python
-  for tile in hl.tile(x.size(0)):  # x: fp32, [262145, 64]
-      out[tile] = x[tile, :].sum(-1)
-  ```
-
-  This loop starts its search at blocks of 32 rows with 128 units and of
-  16 with 148 (CuTe, CPU bind, probe patched), and seeds that read the
-  floors follow. These are reproduced configuration results, not
-  measurements on mixed hardware.
-- Since: on `main` when the entry was added (the probe and the floors
-  reproduced at `377b8f286`, the floors again at `a5e5b3a09` and at
-  `fd96941c2`).
-- Why deferred: a whole fix puts the SM count into the binding key of
-  every kernel with a floored grid, which changes which bound kernels and
-  search spaces devices share. It must be agreed with the CPU models that
-  give the two probes different counts, and checking needs a machine with
-  two kinds of GPU.
-- Pinned by: none for the NVIDIA case.
-  `test_same_arch_partitions_and_indexless_spec` in
-  `test/test_flatten_dot_stores.py` covers the ROCm floor.
-
 ## index-tensor-out-of-bounds
 
 - Area: loads and stores through an index tensor in device loops on
@@ -10985,28 +10953,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   the calls do read a plain launch of 8 us at 6 and 3 us; 12 us longer,
   with every call at -4 us, is no reading: "zero or less").
 
-## best-of-k-picks-by-cuda-events
-
-- Area: `autotune_best_of_k > 1` (`AutotuneCacheBase._run_rebench_round`)
-  of a CuTe pattern, LFBO or differential-evolution search that settles
-  on a finer timer than CUDA events after its initial population
-  (`PopulationBasedSearch._settle_candidate_timer`): the CUDA activity
-  trace in the benchmark worker for a kernel under 64 us, or batched graph
-  replays in the autotuning process for one under 1024 us. (On ROCm the
-  round reads its trials' configs on the replays the trials settled on.)
-- What is wrong: each trial ranks candidates on the settled timer, the
-  CUDA activity trace under 64 us or batched graph replays under 1024 us.
-  The round that picks among the trials builds a fresh search whose
-  `benchmark_batch` provider has not settled, so it reads CUDA events
-  around one flushed launch. On a B200 that reads in steps of about 2 us
-  with the launch latency included. Configs that the trials told apart
-  can tie, and `min` returns the first tied trial, whichever is faster.
-- Since: on `main` since best-of-K (#2652) met the trace-timed searches.
-- Why deferred: the round would have to settle the fresh search's timer
-  as a search does. That changes which config best-of-K returns for CuTe
-  on NVIDIA, where it has to be measured.
-- Pinned by: none.
-
 ## torch-compile-keeps-the-first-outcome-of-a-host-decision
 
 - Area: Dynamo's capture of a kernel call with dynamic inputs, on every
@@ -11712,29 +11658,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   commit that added this entry does not touch. And a program that updates a saved
   tensor by a kernel on purpose, such as a cache, would raise.
 - Pinned by: none.
-
-## cute-zero-fill-launches-without-a-copy-are-not-counted
-
-- Area: the CuTe backend, `staged_copy_launches`
-  (`helion/_compiler/cute/stage_aligned_operands.py`) and its reader
-  `benchmarking.launch_count`; kernels whose host function launches zero
-  fills (`cute_pdl=True`) and no staging copy.
-- What is wrong: such a wrapper launches a fill kernel and then its own,
-  but sets no `_helion_cute_launches`, so `launch_count` returns 1:
-
-      out = torch.empty([m, n], dtype=a.dtype, device=a.device)
-      extra = torch.zeros([m, n], dtype=a.dtype, device=a.device)
-
-  The timers of a search then read the gap between the two launches on the
-  host as time of the kernel, and `_settled_reach` bounds the reading by one
-  launch. The results of the kernel are right.
-- Since: on `main` when the entry was added.
-- Why deferred: counting the fills changes how the search of every kernel
-  with a dependent zero fill is timed, e.g. FlashAttention backward and column
-  reductions. That needs searches of those kernels before and after.
-- Pinned by: `test_cute_flash_bwd_row_mma.py` and `test_cute_pdl.py` compare
-  whole modules with and without `cute_pdl` and expect no count.
-
 ## cute-reduction-in-a-serial-loop-inside-the-lanes
 
 - Area: the CuTe backend, a reduction over a dim of a tile in a device loop

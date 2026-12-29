@@ -304,6 +304,7 @@ def build_initial_prompt(
     flat_fields = config_spec._flat_fields()
     workload_hints = compute_workload_hints(
         args,
+        compute_units=config_spec.grid_compute_units(device=kernel.env.device),
         flat_fields=flat_fields,
         backend=config_spec.backend_name,
         workload_traits=detect_workload_traits(kernel, config_spec=config_spec),

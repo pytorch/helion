@@ -49,7 +49,6 @@ from test.test_cute_dynamic_vector_reduction import _rolled_config
 import helion
 from helion import exc
 from helion._compiler.cute.backend import CuteBackend
-from helion._compiler.cute.host_zero_fill_launches import MAX_FILL_NUMEL
 from helion._compiler.cute.pdl_release import ZERO_FILL_KERNEL_PREFIX
 from helion._compiler.cute.pdl_release import generic_release_rendered
 from helion._compiler.cute.pdl_release import resident_ctas_per_sm
@@ -64,10 +63,16 @@ from helion._testing import skipIfNotCUDA
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_dense_tcgen05 import plain_mm_into as _plain_mm_into
 from helion._testing.cute_mma_dag import flat_bmm as _flat_bmm
+from helion._testing.cute_pdl import _ATTRIBUTE
+from helion._testing.cute_pdl import _RELEASE
 from helion._testing.cute_pdl import CONTROL_DELAY as _CONTROL_DELAY
 from helion._testing.cute_pdl import PRODUCER_BLOCK as _BLOCK
 from helion._testing.cute_pdl import PRODUCER_GRID as _PRODUCER_GRID
 from helion._testing.cute_pdl import WAIT_CALL as _WAIT
+from helion._testing.cute_pdl import _assert_only_the_dependent_launch_differs
+from helion._testing.cute_pdl import _fill_kernels
+from helion._testing.cute_pdl import _last_wave_guard
+from helion._testing.cute_pdl import _on_and_off
 from helion._testing.cute_pdl import attribute_only_control as _attribute_only_control
 from helion._testing.cute_pdl import kernel_definition as _kernel_def
 from helion._testing.cute_pdl import produce as _produce
@@ -133,22 +138,6 @@ def two_roots(x: torch.Tensor, y: torch.Tensor) -> tuple[torch.Tensor, torch.Ten
     return out_x, out_y
 
 
-_RELEASE = "cute.arch.griddepcontrol_launch_dependents()"
-_ATTRIBUTE = "._helion_cute_use_pdl = True"
-# Attribute names of calls that touch memory or take part in dependent launch.
-_MEMORY_TOKENS = (
-    "load",
-    "store",
-    "copy",
-    "atomic",
-    "cp_async",
-    "tma",
-    "mbarrier",
-    "fence",
-    "griddepcontrol",
-)
-
-
 def _launch(code: str) -> tuple[str, int]:
     """The kernel's launcher call's grid expression and its CTA's thread
     count (not the launch of a zero-fill kernel, ``_fill_kernels``)."""
@@ -172,226 +161,8 @@ def _launch(code: str) -> tuple[str, int]:
     return ast.unparse(call.args[1]), threads
 
 
-def _fill_kernels(code: str) -> list[ast.FunctionDef]:
-    """The zero-fill kernels a ``cute_pdl`` kernel's host zero fills launch
-    as (``host_zero_fill_launches``): one per surviving ``torch.zeros``."""
-    return [
-        node
-        for node in ast.parse(code).body
-        if isinstance(node, ast.FunctionDef)
-        and node.name.startswith(ZERO_FILL_KERNEL_PREFIX)
-    ]
-
-
-def _on_and_off(bound: Any, config: dict[str, object]) -> tuple[str, str]:
-    spec = bound.config_spec
-    base = {key: value for key, value in config.items() if key != "cute_pdl"}
-    on = bound.to_code(
-        spec.normalized_config(helion.Config.from_dict(base | {"cute_pdl": True}))
-    )
-    off = bound.to_code(spec.normalized_config(helion.Config.from_dict(base)))
-    return on, off
-
-
 def _codes(kernel: helion.Kernel, args: tuple, **config: object) -> tuple[str, str]:
     return _on_and_off(cpu_bind(kernel, args), config)
-
-
-def _release_block(kernel: ast.FunctionDef, start: int) -> int:
-    """The number of statements of the entry release at ``start``: the plain
-    release, or ``last_wave``'s CTA index and guard; 0 when none is there."""
-    statements = [ast.unparse(s) for s in kernel.body[start : start + 2]]
-    if statements[:1] == [_RELEASE]:
-        return 1
-    if len(statements) == 2 and statements[0] == _CTA_INDEX:
-        return 2
-    return 0
-
-
-def _late_wait_names(code: str) -> set[str]:
-    """The host names of the zero fills launched as fill kernels: behind
-    them a kernel's wait moves down to the first touch of a filled tensor
-    (``passes.pdl.place_late_wait``)."""
-    fills = {fill.name for fill in _fill_kernels(code)}
-    names: set[str] = set()
-    for node in ast.walk(ast.parse(code)):
-        # ``_launcher(fill, (grid,), out.view(-1), block=...)``
-        if not (
-            isinstance(node, ast.Expr)
-            and isinstance(node.value, ast.Call)
-            and len(node.value.args) >= 3
-            and isinstance(node.value.args[0], ast.Name)
-            and node.value.args[0].id in fills
-        ):
-            continue
-        view = node.value.args[2]
-        if (
-            isinstance(view, ast.Call)
-            and isinstance(view.func, ast.Attribute)
-            and isinstance(view.func.value, ast.Name)
-        ):
-            names.add(view.func.value.id)
-    return names
-
-
-def _statements_ahead_of_the_wait(
-    kernel: ast.FunctionDef, filled: set[str] = frozenset()
-) -> list[str]:
-    """The wait is a top-level statement of the kernel body and nothing ahead
-    of it touches memory, at any nesting depth: no tensor indexing and no
-    call that loads, stores, copies, syncs a barrier or speaks
-    ``griddepcontrol``.  Returns what does precede it.
-
-    A kernel whose zero fills launch as fill kernels (``filled`` names them)
-    may wait late, below a memory-touching loop, right before the first
-    touch of a filled tensor; its entry release then leads the body.  Such
-    a kernel's statements ahead of the wait may touch memory but never a
-    filled tensor; the release block is left out of the returned list.  So
-    is the plain release right before the wait (``launch``)."""
-    waits = [
-        index
-        for index, statement in enumerate(kernel.body)
-        if ast.unparse(statement) == _WAIT
-    ]
-    assert len(waits) == 1, ast.unparse(kernel)[:600]
-    ahead = kernel.body[: waits[0]]
-    if (
-        waits[0] > 0
-        and _release_block(kernel, 0)
-        and any(isinstance(statement, (ast.For, ast.While)) for statement in ahead)
-    ):
-        # The late form: the entry release leads, a memory-touching loop
-        # runs ahead of the wait and no statement ahead touches a filled
-        # tensor.
-        ahead = ahead[_release_block(kernel, 0) :]
-        for statement in ahead:
-            assert not any(
-                isinstance(node, ast.Name) and node.id in filled
-                for node in ast.walk(statement)
-            ), ast.unparse(statement)
-        return [ast.unparse(statement) for statement in ahead]
-    if ahead and ast.unparse(ahead[-1]) == _RELEASE:
-        ahead = ahead[:-1]
-    for statement in ahead:
-        for node in ast.walk(statement):
-            assert not isinstance(node, ast.Subscript), ast.unparse(statement)
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-                assert not any(token in node.func.attr for token in _MEMORY_TOKENS), (
-                    ast.unparse(statement)
-                )
-    return [ast.unparse(statement) for statement in ahead]
-
-
-def _assert_only_the_dependent_launch_differs(on: str, off: str) -> list[str]:
-    kernel = _kernel_def(on)
-    ahead = _statements_ahead_of_the_wait(kernel, _late_wait_names(on))
-    main = ast.unparse(kernel)
-    assert main.count(_WAIT) == 1
-    attributes = [
-        ast.unparse(node)
-        for node in ast.parse(on).body
-        if isinstance(node, ast.Assign) and ast.unparse(node).endswith(_ATTRIBUTE)
-    ]
-    assert attributes.count(f"{kernel.name}{_ATTRIBUTE}") == 1
-    # The default placement (``auto``) releases the dependents right after
-    # the wait while the grid fits in one wave (``_implicit_pdl_release``);
-    # a grid that needs more waves, or one sized at runtime, releases from
-    # the CTAs of its last wave (``_last_wave_guard``).
-    assert main.count(_RELEASE) == 1
-    _last_wave_guard(on)
-    # A host zero fill the kernel keeps launches as a fill kernel of the
-    # module, itself waiting and releasing at entry, ahead of the kernel.
-    for fill in _fill_kernels(on):
-        assert [ast.unparse(s) for s in fill.body[:2]] == [_WAIT, _RELEASE]
-        assert attributes.count(f"{fill.name}{_ATTRIBUTE}") == 1
-    assert _WAIT not in off and _ATTRIBUTE not in off and _RELEASE not in off
-    assert ZERO_FILL_KERNEL_PREFIX not in off
-    assert _without_dependent_launch(on) == ast.unparse(ast.parse(off))
-    return ahead
-
-
-_ZEROS_OF_EMPTY = {
-    "empty": "zeros",
-    "empty_like": "zeros_like",
-    "new_empty": "new_zeros",
-}
-
-
-def _is_fill_launch(statement: ast.stmt, fills: set[str]) -> bool:
-    """Whether ``statement`` launches one of the ``fills`` kernels: the plain
-    launch, or, for a tensor the host sizes at runtime, the launch behind the
-    host bound on the element count with the memset (``zero_()``) past it
-    (the fill kernel counts in Int32: ``MAX_FILL_NUMEL``)."""
-    if isinstance(statement, ast.If):
-        if len(statement.body) != 1 or not _is_fill_launch(statement.body[0], fills):
-            return False
-        assert ast.unparse(statement.test).endswith(f".numel() < {MAX_FILL_NUMEL}")
-        assert [ast.unparse(s) for s in statement.orelse] == [
-            f"{ast.unparse(statement.test).split('.numel()')[0]}.zero_()"
-        ]
-        return True
-    return (
-        isinstance(statement, ast.Expr)
-        and isinstance(statement.value, ast.Call)
-        and isinstance(statement.value.args[0], ast.Name)
-        and statement.value.args[0].id in fills
-    )
-
-
-def _without_dependent_launch(code: str) -> str:
-    """``code`` without the launch attribute, the wait and the release (the
-    plain one or the index and guard of ``last_wave``), and without the
-    zero-fill kernels (their definitions, attributes and launches; the
-    ``empty`` each launch follows reads ``zeros`` again), unparsed (comments
-    dropped) for comparison with the knob-off code."""
-    module = ast.parse(code)
-    name = _kernel_def(code).name
-    fills = {fill.name for fill in _fill_kernels(code)}
-    attributes = {f"{owner}{_ATTRIBUTE}" for owner in (name, *fills)}
-    module.body = [
-        node
-        for node in module.body
-        if not (isinstance(node, ast.Assign) and ast.unparse(node) in attributes)
-        and not (isinstance(node, ast.FunctionDef) and node.name in fills)
-    ]
-    (kernel,) = [
-        node
-        for node in module.body
-        if isinstance(node, ast.FunctionDef) and node.name == name
-    ]
-    statements = [ast.unparse(s) for s in kernel.body]
-    wait = statements.index(_WAIT)
-    if wait > 0 and statements[wait - 1] == _RELEASE:
-        # The release right ahead of the wait (``launch``), below whatever
-        # the passes hoisted above both.
-        del kernel.body[wait - 1 : wait + 1]
-    elif wait > 0 and _release_block(kernel, 0):
-        # The late wait: the release block leads the body, the wait follows
-        # the loop ahead of the first touch of a filled tensor.
-        del kernel.body[wait]
-        del kernel.body[: _release_block(kernel, 0)]
-    else:
-        del kernel.body[wait : wait + 1 + _release_block(kernel, wait + 1)]
-    if fills:
-        (host,) = [
-            node
-            for node in module.body
-            if isinstance(node, ast.FunctionDef) and node.name != name
-        ]
-        body: list[ast.stmt] = []
-        for statement in host.body:
-            if not _is_fill_launch(statement, fills):
-                body.append(statement)
-                continue
-            allocation = body[-1]
-            assert isinstance(allocation, ast.Assign)
-            factory = allocation.value
-            assert isinstance(factory, ast.Call) and isinstance(
-                factory.func, ast.Attribute
-            )
-            factory.func.attr = _ZEROS_OF_EMPTY[factory.func.attr]
-        host.body = body
-    return ast.unparse(module)
 
 
 def test_rank1_noncoherent_loads_need_an_ordered_grid() -> None:
@@ -455,7 +226,9 @@ def test_a_kernel_named_like_a_fill_kernel_keeps_its_kernel_proper(
     is the one the generator's rule names for it, and the release check
     reads the former and never the latter."""
     bound = cpu_bind(zero_fill_demo, (torch.empty(1024, 1024, dtype=torch.bfloat16),))
-    on, _ = _on_and_off(bound, _ATOMIC_COLUMN_SUM)
+    on, off = _on_and_off(bound, _ATOMIC_COLUMN_SUM)
+    assert "zero_fill_demo._helion_cute_launches = 2" in on
+    assert "_helion_cute_launches" not in off
     fill = f"{ZERO_FILL_KERNEL_PREFIX}0_helion_zero_fill_demo"
 
     def kernels(code: str) -> dict[str, ast.FunctionDef]:
@@ -1032,39 +805,10 @@ def test_the_implicit_release_counts_the_launch_grid(cpu_only: None) -> None:
         assert _last_wave_guard(code) == guard, num_sm
 
 
-_CTA_INDEX = (
-    "pdl_cta = cutlass.Int32(cute.arch.block_idx()[0]) + "
-    "cutlass.Int32(cute.arch.grid_dim()[0]) * "
-    "(cutlass.Int32(cute.arch.block_idx()[1]) + "
-    "cutlass.Int32(cute.arch.grid_dim()[1]) * cutlass.Int32(cute.arch.block_idx()[2]))"
-)
 _GRID_CTAS = (
     "cutlass.Int32(cute.arch.grid_dim()[0]) * cutlass.Int32(cute.arch.grid_dim()[1])"
     " * cutlass.Int32(cute.arch.grid_dim()[2])"
 )
-
-
-def _last_wave_guard(code: str) -> str | None:
-    """The condition of the guard ``last_wave`` adds after the wait when the
-    grid needs more than one wave (preceded by the CTA's dispatch-order
-    index; the release is the guard's only statement, the else branch is
-    empty); ``None`` when the kernel releases at plain entry (the release is
-    the statement right after the wait) or right ahead of the wait
-    (``launch``)."""
-    kernel = _kernel_def(code)
-    statements = [ast.unparse(s) for s in kernel.body]
-    wait = statements.index(_WAIT)
-    if wait > 0 and statements[wait - 1] == _RELEASE:
-        return None
-    # The release block follows the wait, or leads the body ahead of a late
-    # wait (a kernel whose zero fills launch as fill kernels).
-    start = 0 if wait > 0 and _release_block(kernel, 0) else wait + 1
-    if statements[start] == _RELEASE:
-        return None
-    assert statements[start] == _CTA_INDEX
-    condition, body, orelse, nothing = statements[start + 1].split("\n")
-    assert (body, orelse, nothing) == (f"    {_RELEASE}", "else:", "    pass")
-    return condition
 
 
 def _without_last_wave(code: str) -> str:
