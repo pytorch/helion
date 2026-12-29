@@ -5533,6 +5533,14 @@ class SubscriptIndexing(NamedTuple):
 
         if not isinstance(storage_offset, int):
             return False
+        # A symbolic layout has no storage length to compare. Asking for one
+        # would guard ``numel == 0`` at the hints: at the placeholder sizes
+        # of an Inductor lowering, a tensor of ``m - n`` elements is empty,
+        # and the guard would make the trace take ``m`` for ``n``.
+        if not all(
+            isinstance(v, int) for v in (*fake_value.shape, *fake_value.stride())
+        ):
+            return False
 
         try:
             required = compute_required_storage_length(

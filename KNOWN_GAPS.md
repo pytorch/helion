@@ -10519,6 +10519,185 @@ inputs with two seeds, six element layouts and three loop layouts.
   on NVIDIA, where it has to be measured.
 - Pinned by: none.
 
+## torch-compile-keeps-the-first-outcome-of-a-host-decision
+
+- Area: Dynamo's capture of a kernel call with dynamic inputs, on every
+  backend that captures the Helion higher-order operator and with every
+  graph backend. The kernel's host code runs in the bind of the capture
+  (`Kernel._bind_isolated`), where a comparison of sizes is taken at the
+  hints and recorded in Helion's ShapeEnv alone; `infer_output_spec` in
+  `helion/_compiler/_dynamo/variables.py` gives the caller no guard for
+  it. One form is narrower. A call with a tensor-bearing container
+  fixes the sizes that its compound results read
+  (`_guard_unfaithful_results`): a capture whose result reads the decided
+  size compiles once per size, with the right sizes and numbers in its
+  results, and a capture on a constant arm leaves no guard (third case
+  below). And one form is outside this gap: a comparison of host code
+  on a size that a capture rebuilt for another kernel's result (its
+  `m // 2` rows), with sizes, strides and numbers of the arguments,
+  none of them data-dependent. It is a guard of the caller, and fixes
+  the size as well where the Inductor lowering's placeholder would
+  decide otherwise (`_decided_against_placeholders`). Over
+  data-dependent rows of another kernel's result the decision keeps its
+  outcome like any other.
+- What is wrong: host code that decides on an input size (the builtin
+  `min` or `max` of a size, a comparison or an `int()` of a size in a
+  helper that the kernel calls) decides at the sizes of the captured
+  call. The caller gets the result of that outcome and no guard, so a
+  later call with the other outcome reuses the graph. Compile
+  `lambda x: call(x)` with `torch.compile(dynamic=True, fullgraph=True)`,
+  where `call` runs this kernel as `out, count = head(x)` and returns
+  `out + count`.
+
+  ```python
+  @helion.kernel(static_shapes=False, autotune_effort="none")
+  def head(x):
+      out = torch.empty_like(x)
+      for t in hl.tile(x.size()):
+          out[t] = x[t] + 1
+      return out, min(x.size(0), 5) + 1
+  ```
+
+  For a tensor of `n` zeros the first element should be `min(n, 5) + 2`.
+  On a B200 with Triton and PyTorch 2.17, each case in a process of its
+  own:
+  - The eager graph backend, lengths 3 and then 7: 5 and then 9, in one
+    compile. The second call should return 7: capture took
+    `x.size(0) + 1` for the count. Lengths 7 and then 3: 7 twice, where
+    capture took the constant 6.
+  - Inductor, lengths 7 and then 3: 7 twice. With lengths 3 and then 7
+    the first call is refused ("Helion kernel trace or compile
+    environment differed between Dynamo capture and Inductor lowering"):
+    the lowering binds the placeholder 64 for a dynamic size and decides
+    the other way there.
+  - The same kernel body over `items[0]`, called as `head_of([x])`,
+    lengths 3, 7 and then 4: 5, 7 and 7 in two compiles, with both
+    graph backends. Length 3 fixes the size that the count reads;
+    length 7 takes the constant, which no guard follows, and length 4
+    reuses that graph.
+  - Rows that the caller's ShapeEnv does not back,
+    `torch._dynamo.decorators.mark_unbacked(x, 0)` before the call or
+    `head(x[x >= 0])`: length 3 returns 7 at the first call with the
+    eager and aot_eager graph backends. The bind decides on such a size
+    at a made-up value. Inductor refuses as above.
+- Since: on `main` when the entry was added. At `161507efc` the cases
+  give the same values, with two differences. `head(x[x >= 0])` fails
+  there (`NameError: name 'u0' is not defined` with the eager graph
+  backend); the `mark_unbacked` form returns 7 for length 3 there too.
+  And a compound result was the value of the first call there, under no
+  guard, where it is rebuilt over the caller's sizes now: the eager
+  graph backend with lengths 3 and then 7 returned 5 twice. That value
+  hid this gap where the correct value of a later call happened to
+  equal it. Four such pairs of calls, right at `161507efc` and wrong
+  at the second call now, with the count the kernel returns. With both
+  graph backends: `min(x.size(0), x.size(1)) + 1` for shapes (3, 7) and
+  then (7, 3) returns 8 for 4, and `max(x.size(0) // 2, 4)` for lengths
+  9 and then 6 returns 3 for 4. With the eager graph backend, where
+  Inductor refuses the first call at both commits:
+  `min(x.size(0), 5) + 1` for lengths 5 and then 7 returns 8 for 6, and
+  that count of `x[1:]`, a size that is compound in the caller, for
+  lengths 6 and then 8 returns 8 for 6. Two forms that failed at the
+  first call at `161507efc` compile now with the eager graph backend
+  and keep an outcome in the same way; Inductor refuses their first
+  call as above. A kernel that returns `min(x.size(0), 16)`, called on
+  `x[1:]` (`Unexpected type in sourceless builder` there), returns 8,
+  24 and 10 for lengths 9, 25 and 11, the second for 16. A kernel that
+  returns `min(x.size(0), cap) + 1`, called with `cap=x.size(1)`
+  (`unsupported argument type: SymInt` there), returns 9, 25 and 9 for
+  shapes (8, 16), (24, 16) and (8, 16), the second for 17.
+- Why deferred: the decision has to become a guard of the caller, by
+  replaying the comparisons that Helion's ShapeEnv recorded on the
+  caller's sizes (the guard of an equality that held names a symbol
+  that the bind replaced, which no input size carries afterwards), and
+  the Inductor lowering, which binds a placeholder for each dynamic
+  size, has to take the same decision. Fixing each decided size instead
+  was tried: a kernel that only bounds a loop with `min(n, 64)`, which
+  compiles once today and is right below the cap, then compiles once
+  per size, and `fullgraph=True` fails at Dynamo's recompile limit on
+  the ninth.
+  Fixing the sizes that a compound result reads beside a decision was
+  tried too: the later capture that its guard brings about can decide
+  otherwise than the lowering's placeholder, and Inductor then refuses
+  a call that reused the first graph before (`max(x.size(0) // 2, 4)`
+  at 6 rows after 9). Lowering at the sizes of
+  the captured call allocates example tensors as large as the inputs,
+  and a later call on the other side of the decision then runs code
+  that was generated for the first one. A decision on a data-dependent
+  size has no guard to become: refusing each one also refuses the loop
+  bound `min(n, 4096)` over such rows, which is right today with the
+  eager and aot_eager graph backends.
+- Pinned by: none for a decision that no guard follows. The container
+  form whose result reads the decided size is in
+  `test_container_call_fixes_sizes_of_compound_results`, a decision
+  that only bounds a loop, which compiles once, in
+  `test_dynamic_shapes_host_code_on_another_kernels_rows`, and the
+  guarded decision on another kernel's rows, with the loop bound over
+  data-dependent rows that keeps its outcome, in
+  `test_dynamic_shapes_host_decision_on_rebuilt_rows_is_guarded`, all in
+  `test/test_torch_compile.py`.
+
+## torch-compile-makes-up-the-size-of-a-result-over-data-dependent-rows
+
+- Area: `infer_output_spec` in `helion/_compiler/_dynamo/variables.py`
+  (`_remap_or_resolve`), on PyTorch 2.15 and later with the eager and
+  aot_eager graph backends: the size of a result tensor that reads a
+  data-dependent size of the caller through a remainder of floats that
+  may have lost a trunc (`_float_remainder`). That is every remainder
+  of floats except one under `round`, or under a floor with a positive
+  divisor. One under `math.ceil` counts, also where the kernel wrote no
+  trunc. Inductor refuses the call ("trace or compile environment
+  differed").
+- What is wrong: SymPy drops a trunc around such a remainder without a
+  trace, so capture cannot tell whether the expression still has the
+  kernel's value. It does not rebuild the size over the caller's sizes,
+  and no guard fixes a data-dependent size. The graph gets the size at
+  a made-up value of the data-dependent size. The kernel computes the
+  right tensor when it runs, and a caller that reads the tensor's size
+  gets the made-up number.
+
+  ```python
+  def bucket_rows(rows):
+      return math.trunc(rows / 2 % 2.0) + 2
+
+  @helion.kernel(static_shapes=False, autotune_effort="none")
+  def bucket(x):
+      out = x.new_zeros([bucket_rows(x.size(0))])
+      for t in hl.tile(out.size(0)):
+          out[t] = out[t] + 1
+      return out
+
+  def sized(x):
+      y = bucket(x[x >= 0])
+      return y, y.size(0)
+
+  with torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True):
+      compiled = torch.compile(
+          sized, dynamic=True, fullgraph=True, backend="eager"
+      )
+      print([compiled(torch.arange(float(n), device="cuda"))[1] for n in (6, 7, 8)])
+  ```
+
+  On a B200 with Triton and PyTorch 2.17 this prints `[2, 2, 2]`. The
+  tensors have 3, 3 and 2 ones, which is right, so the first two sizes
+  should be 3. With `math.ceil` in place of `math.trunc` the tensors
+  have 3, 4 and 2 ones and the sizes are `[2, 2, 2]` as well. The
+  aot_eager graph backend and PyTorch 2.15.0 give the same.
+- Since: on `main` when the entry was added: `161507efc` prints the
+  same for both, also on PyTorch 2.14.1, where this code prints
+  `[3, 3, 2]`, and `[3, 4, 2]` with `math.ceil`: a trunc stays in the
+  expression there, and capture rebuilds the size.
+- Why deferred: a trunc is lost in SymPy before capture sees the
+  expression (torch's `Mod` and `PythonMod` claim an integer for float
+  operands). What is left has another value wherever the remainder is
+  not whole, and does not say whether a trunc was there:
+  `math.ceil(math.trunc(r))` and `math.ceil(r)` leave the same
+  expression. A fix outside torch needs a symbol of the caller for
+  the size that the graph defines from the result tensor, which capture
+  does not have for a kernel's result: it refuses a kernel whose own
+  result size is data-dependent for that reason. Refusing this call too
+  would refuse the programs that use only the tensor, which are right.
+- Pinned by: none.
+
 ## torch-compile-loses-the-leaves-of-container-arguments
 
 - Area: `torch.compile` under `aot_eager` or Inductor, writes to a leaf

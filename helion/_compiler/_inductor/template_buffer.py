@@ -65,6 +65,7 @@ from .._dynamo.higher_order_ops import helion_kernel_wrapper_checking
 from .._dynamo.higher_order_ops import helion_kernel_wrapper_functional
 from .._dynamo.higher_order_ops import helion_kernel_wrapper_mutation
 from .._dynamo.higher_order_ops import plain_constant_args
+from .._dynamo.variables import _CAPTURED_INPUT_LAYOUT
 from .._dynamo.variables import _CONTAINER_WRITES
 from .._dynamo.variables import _DEVICE_HOST_ALIAS_FULL_STORAGE
 from .._dynamo.variables import _HOST_SEMANTIC_FINGERPRINT
@@ -2124,10 +2125,24 @@ def lower_helion_kernel(
     def as_int(x: object, default: int) -> int:
         return int(x) if isinstance(x, (int, sympy.Integer)) else default
 
+    # What the capture bound for each tensor argument: per dimension its
+    # literal size and its literal stride, or None where it traced a symbol.
+    # The graph's sizes need not say the same any more: a guard taken later
+    # in the graph makes a size that this capture read as a symbol a
+    # constant, and a guard on a compound size (s0 // 2 == 1) fixes it
+    # without making it one.
+    captured_layout = cast(
+        "dict[str, tuple[tuple[int | None, ...], ...]]",
+        {}
+        if kernel.settings.static_shapes
+        else output_spec.get(_CAPTURED_INPUT_LAYOUT, {}),
+    )
     has_symbolic_shapes = any(
         not isinstance(s, (int, sympy.Integer))
         for r in realized.values()
         for s in (*r.get_size(), *r.get_stride())
+    ) or any(
+        None in sizes or None in strides for sizes, strides in captured_layout.values()
     )
 
     if has_symbolic_shapes and kernel.settings.static_shapes:
@@ -2153,8 +2168,43 @@ def lower_helion_kernel(
         # matches inductor's benchmark_example_value.
         device = r.get_device()
         assert device is not None
-        size = [as_int(s, 64) for s in r.get_size()]
-        stride = [as_int(s, 1) for s in r.get_stride()]
+        graph_sizes = r.get_size()
+        graph_strides = r.get_stride()
+        captured_sizes, captured_strides = captured_layout.get(n, (None, None))
+        if (
+            captured_sizes is None
+            or captured_strides is None
+            or len(captured_sizes) != len(graph_sizes)
+        ):
+            # No capture to follow: the graph's literals are the static dims.
+            static_sizes = [
+                int(s) if isinstance(s, (int, sympy.Integer)) else None
+                for s in graph_sizes
+            ]
+            example_strides = [
+                int(s) if isinstance(s, (int, sympy.Integer)) else None
+                for s in graph_strides
+            ]
+        else:
+            static_sizes = list(captured_sizes)
+            # A stride that the capture traced as a symbol stays one. Where it
+            # bound a literal, the graph's own literal stands (Inductor can
+            # realize the input in another layout), else the captured one.
+            example_strides = [
+                None
+                if captured is None
+                else int(graph)
+                if isinstance(graph, (int, sympy.Integer))
+                else captured
+                for graph, captured in zip(graph_strides, captured_strides, strict=True)
+            ]
+        size = [
+            as_int(graph, 64) if literal is None else literal
+            for graph, literal in zip(graph_sizes, static_sizes, strict=True)
+        ]
+        # The placeholder stride of 1 proves no layout fact
+        # (``CompileEnvironment.traced_strides_hold``).
+        stride = [1 if literal is None else literal for literal in example_strides]
         offset = _example_storage_offset(r)
         example = rand_strided(
             size,
@@ -2171,24 +2221,20 @@ def lower_helion_kernel(
             # them as symbols (a size-1 one guarded to 1) and its host trace
             # no longer matches the captured one.
             static_dims = frozenset(
-                i
-                for i, s in enumerate(r.get_size())
-                if isinstance(s, (int, sympy.Integer))
+                i for i, s in enumerate(static_sizes) if s is not None
             )
             if static_dims:
                 setattr(example, HELION_STATIC_DIMS_ATTR, static_dims)
                 has_static_dims = True
             static_strides = frozenset(
                 i
-                for i, s in enumerate(r.get_stride())
-                if isinstance(s, (int, sympy.Integer)) and int(s) not in (0, 1)
+                for i, literal in enumerate(example_strides)
+                if literal is not None and literal not in (0, 1)
             )
             if static_strides:
                 setattr(example, HELION_STATIC_STRIDES_ATTR, static_strides)
                 has_static_dims = True
-            # The placeholder stride of 1 proves no layout fact
-            # (``CompileEnvironment.traced_strides_hold``).
-            if not all(isinstance(s, (int, sympy.Integer)) for s in r.get_stride()):
+            if None in example_strides:
                 symbolic_stride_examples.append(example)
         all_args[n] = example
     for alias, owner in same.items():
@@ -2304,23 +2350,20 @@ def lower_helion_kernel(
                 flat_leaves[i] = flat_leaves[repeated[i]]
                 continue
             spec_shape = cast("list[int | sympy.Expr]", spec.get("shape", []))
+            spec_stride = cast("list[int | sympy.Expr]", spec.get("stride", []))
             # Nested tensors can retain Helion's private symbols even
-            # after guards made the corresponding Inductor sizes static.
+            # after guards made the corresponding Inductor sizes static, and
+            # so can the sizes of inputs that the capture traced as symbols.
+            # A leaf of literal sizes can hold them in its strides. Only a
+            # leaf and a spec of literals stand as they are.
             if (
                 not sampled_repeat
-                and not (
-                    "__container_specs" in constant_args
-                    and any(
-                        isinstance(s, torch.SymInt)
-                        for s in (*leaf.shape, *leaf.stride())
-                    )
-                )
-                and not any(not isinstance(s, int) for s in spec_shape)
+                and all(isinstance(s, int) for s in (*leaf.shape, *leaf.stride()))
+                and all(isinstance(s, int) for s in (*spec_shape, *spec_stride))
             ):
                 continue
             # build_multi_outputs aliases repeated example objects. The same
             # sample in an unproved runtime choice needs its own output path.
-            spec_stride = cast("list[int | sympy.Expr]", spec.get("stride", []))
             sym_shape = convert_shape_to_symint(spec_shape)
             sym_stride = convert_shape_to_symint(spec_stride)
             with V.fake_mode:
