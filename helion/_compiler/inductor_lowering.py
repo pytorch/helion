@@ -3244,9 +3244,8 @@ class GraphInterpreter(LoweringContext, Interpreter):
         And a kernel that updates a value in place, except for ``clone``, which
         sees no update: it may have to reach the other names, which takes their
         variable (second-holder-reads-the-rebound-value)."""
-        from ..language import _tracing_ops
         from ..language import tile_index
-        from .device_ir import statements_that_rebind
+        from .device_ir import statements_that_part
         from .generate_ast import GenerateAST
 
         codegen = self.cg
@@ -3260,32 +3259,17 @@ class GraphInterpreter(LoweringContext, Interpreter):
         if not any(is_result(self.env[arg]) for arg in node.all_input_nodes):
             return False
         others = [other for other, value in self.env.items() if is_result(value)]
-        rebinds = {
-            value: {*statements_that_rebind(value, codegen.get_graph)}
-            for value in (node, *others)
-        }
-
-        def needs(value: Node, statement: Node) -> bool:
-            # A branch reads what it takes ahead of its merge, a loop in every
-            # pass.  Two values that one statement rebinds need two variables.
-            is_loop = statement.target is not _tracing_ops._if
-            return statement in rebinds[value] or any(
-                user > statement or (is_loop and user is statement)
-                for user in value.users
-            )
-
         return (
             any(
-                statement > node and needs(kept, statement)
+                statement > node
                 for other in others
-                for start, kept in ((node, other), (other, node))
-                for statement in rebinds[start]
+                for statement in statements_that_part(node, other, codegen.get_graph)
             )
             and (
                 not HostFunction.current().compiler_state.updates_in_place
                 or HostFunction.current().compiler_state.is_kernels_clone(node)
             )
-            and all(value.target is not tile_index for value in rebinds)
+            and all(value.target is not tile_index for value in (node, *others))
         )
 
     def _record_final_codegen_result(self, node: Node, result: object) -> None:

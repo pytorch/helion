@@ -1054,10 +1054,15 @@ def _split_leaf_expr(
     flat_index: str,
 ) -> ast.AST | None:
     """Resolve a shape-chain leaf at ``flat_index`` by re-reading its load."""
+    from ..device_ir import copied_tensor
+    from .cute_reshape import _resolve_shape_chain_expr
     from .memory_ops import cute_reindexed_scalar_load_expr
 
     if node.op != "call_function":
         return None
+    if (tile := copied_tensor(node)) is not None:
+        # A loop changes the tile, or the one that it is a view of.
+        return _resolve_shape_chain_expr(ctx, tile, flat_index, _split_leaf_expr)
     if node.target in _CAST_TARGETS:
         source = node.args[0]
         value = node.meta.get("val")

@@ -28,6 +28,9 @@ if TYPE_CHECKING:
 
 BLOCK_REDUCE = "_cute_grouped_reduce_shared_two_stage("
 
+# These graphs have no loop and no branch.
+_NO_GRAPH: Any = {}.__getitem__
+
 
 def _jsd(
     beta: float, temperature: float, student: torch.Tensor, teacher: torch.Tensor
@@ -258,7 +261,7 @@ def test_cse_merges_duplicate_roots_and_their_consequences() -> None:
 
     graph, nodes = _graph_with(make)
     replaced = cse_pure_nodes(
-        graph, is_root=lambda node: node.target is torch.ops.aten.add.Tensor
+        graph, _NO_GRAPH, is_root=lambda node: node.target is torch.ops.aten.add.Tensor
     )
     assert replaced == {nodes[1]: nodes[0], nodes[3]: nodes[2]}
     outputs = next(iter(graph.find_nodes(op="output"))).args[0]
@@ -291,7 +294,7 @@ def test_cse_admits_the_survivors_consumer_whatever_the_trace_order() -> None:
     graph, nodes = _graph_with(make)
     r1, r2, c_dup, c_surv, d_surv, d_dup, lone = nodes
     replaced = cse_pure_nodes(
-        graph, is_root=lambda node: node.target is torch.ops.aten.add.Tensor
+        graph, _NO_GRAPH, is_root=lambda node: node.target is torch.ops.aten.add.Tensor
     )
     assert replaced == {r2: r1, c_surv: c_dup, d_dup: d_surv}
     outputs = next(iter(graph.find_nodes(op="output"))).args[0]
@@ -339,7 +342,7 @@ def test_cse_leaves_uninitialized_allocations_alone() -> None:
         ]
 
     graph, nodes = _graph_with(make)
-    replaced = cse_pure_nodes(graph, is_root=lambda node: True)
+    replaced = cse_pure_nodes(graph, _NO_GRAPH, is_root=lambda node: True)
     assert replaced == {nodes[1]: nodes[0]}
     assert _count_targets(graph, torch.ops.aten.empty_like.default) == 2
     assert _count_targets(graph, torch.ops.aten.new_empty.default) == 2
@@ -357,7 +360,7 @@ def test_cse_leaves_random_and_python_level_nodes_alone() -> None:
         return [rand, rand_again, item, item_again]
 
     graph, _nodes = _graph_with(make)
-    assert cse_pure_nodes(graph, is_root=lambda node: True) == {}
+    assert cse_pure_nodes(graph, _NO_GRAPH, is_root=lambda node: True) == {}
     assert _count_targets(graph, torch.ops.aten.rand.default) == 2
     assert _count_targets(graph, operator.getitem) == 2
 

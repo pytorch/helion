@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import builtins
+from collections import Counter
 import contextlib
 import copy
 import dataclasses
@@ -80,6 +81,7 @@ from .ast_extension import expr_from_string
 from .ast_extension import statement_from_string
 from .ast_read_writes import Liveness
 from .ast_read_writes import ReadWrites
+from .aten_lowering import alias_lowering
 from .aten_lowering import resolve_reduction_sizes
 from .aten_lowering import restate_reduction_extents
 from .backend import DeviceIRStage
@@ -174,6 +176,7 @@ if TYPE_CHECKING:
 
     from ..autotuner.config_spec import AccumulatorFact
     from ..autotuner.config_spec import MemoryOpFact
+    from .aten_lowering import Lowering
     from .backend import Backend
     from .compile_environment import BlockSizeInfo
     from .cute.execution_plans import CuTeGridExecutionPlan
@@ -978,6 +981,96 @@ def merged_statement(phi: torch.fx.Node) -> torch.fx.Node | None:
     statement = result.args[0]
     assert isinstance(statement, torch.fx.Node)
     return None if statement.target is _tracing_ops._if else statement
+
+
+def statements_that_part(
+    first: torch.fx.Node, second: torch.fx.Node, get_graph: Callable[[int], GraphInfo]
+) -> Iterator[torch.fx.Node]:
+    """The loops and branches for which two equal values need two variables: one of the
+    values is assigned there, and the other is read there or later."""
+    for start, kept in ((first, second), (second, first)):
+        for statement in statements_that_rebind(start, get_graph):
+            # A branch reads what it takes ahead of its merge, a loop in every
+            # pass.  Two values that one statement rebinds need two variables.
+            is_loop = statement.target is not _tracing_ops._if
+            if statement in statements_that_rebind(kept, get_graph) or any(
+                user > statement or (is_loop and user is statement)
+                for user in kept.users
+            ):
+                yield statement
+
+
+def copy_ahead_of(node: torch.fx.Node, value: torch.fx.Node) -> torch.fx.Node:
+    """A variable with what ``value`` is ahead of ``node``."""
+    copy: Callable[..., object] = _new_var
+    lowering: Lowering = APIFuncLowering(_new_var)
+    if isinstance(value.meta["val"], torch.Tensor):
+        # The code generator gives a clone a variable where a loop or a branch assigns
+        # that of ``value`` and the clone is read there or later, except for the
+        # variable of a tile's index (``GraphInterpreter._shares_a_rebound_variable``).
+        copy, lowering = torch.ops.aten.clone.default, alias_lowering
+    with node.graph.inserting_before(node):
+        kept = node.graph.call_function(copy, (value,))
+    for key in ("val", "location", "stack_trace"):
+        if key in value.meta:
+            kept.meta[key] = value.meta[key]
+    kept.meta["lowering"] = lowering
+    return kept
+
+
+def copied_tensor(node: torch.fx.Node) -> torch.fx.Node | None:
+    """The tensor that ``node`` holds, where it is a copy of ``copy_ahead_of``: its fake
+    tensor is that of the value, and a ``clone`` of the kernel has one of its own."""
+    if node.target is not torch.ops.aten.clone.default:
+        return None
+    value = cast("torch.fx.Node", node.args[0])
+    return value if node.meta.get("val") is value.meta.get("val") else None
+
+
+def _changes_a_value_with_two_names(
+    node: torch.fx.Node, get_graph: Callable[[int], GraphInfo]
+) -> bool:
+    """Whether ``node`` is a ``while`` loop that takes a value twice and changes it.  The
+    tracer leaves two names of a tensor that the body reads on one node, and both then
+    read what the loop makes of either."""
+    if node.target is not _tracing_ops._while_loop:
+        return False
+    inputs = cast("Sequence[object]", node.args[2])
+    times = Counter(value for value in inputs if isinstance(value, torch.fx.Node))
+    return any(
+        count > 1 and node in statements_that_rebind(value, get_graph)
+        for value, count in times.items()
+    )
+
+
+def merge_equal_values(
+    value: torch.fx.Node, other: torch.fx.Node, get_graph: Callable[[int], GraphInfo]
+) -> torch.fx.Node | None:
+    """Let all that reads ``other`` read the equal ``value``, which is ahead of it, or a
+    copy from where the two need two variables. Returns that copy.
+
+        p = v.sum(-1)              p = v.sum(-1)              p = v.sum(-1)
+        top = v.amax(-1)           top = v.amax(-1)           top = v.amax(-1)
+        q = v.sum(-1)                                         p_copy = p
+        for t in range(2):         for t in range(2):         for t in range(2):
+            p = p * 2                  p = p * 2                  p = p * 2
+        out = p + q                out = p + p   # wrong      out = p + p_copy
+
+    Right behind ``p`` the copy would end the sweep that has both sums.  There is none in
+    a kernel whose names share variables (``CompilerState.names_share_variables``)."""
+    copy = None
+    statement = min(statements_that_part(value, other, get_graph), default=None)
+    if (
+        statement is not None
+        and not HostFunction.current().compiler_state.names_share_variables
+    ):
+        copy = copy_ahead_of(statement, value)
+        for user in [*other.users]:
+            if not user < statement:
+                user.replace_input_with(other, copy)
+    other.replace_all_uses_with(value)
+    other.graph.erase_node(other)
+    return copy
 
 
 def _results_apart(
@@ -3069,7 +3162,7 @@ class DeviceIR:
         temp._coordinate_mask_extents = []
         graphs = self.graphs if roll_reductions else self.source_graphs
         temp.graphs = [g.copy() for g in graphs]
-        temp._rebind_control_flow_captures()
+        temp.rebind_control_flow_captures()
         if self.host_function is not None:
             from .selected_tunable_types import specialize_selected_tunable_types
 
@@ -3080,10 +3173,47 @@ class DeviceIR:
             temp._apply_rolling(config)
         temp._apply_epilogue_subtiling(config)
         temp._hoist_inband_polls(config)
-        temp._rebind_control_flow_captures()
+        temp.rebind_control_flow_captures()
         return temp.graphs
 
-    def _rebind_control_flow_captures(self) -> None:
+    def keep_rebound_values(self) -> None:
+        """Let what reads a value behind a loop or a branch that assigns its variable
+        read a copy from ahead of that.  The tracer lets nothing read it there, but a
+        rewrite may, such as one that multiplies ``a`` in place of ``wide``:
+
+            wide = a.float()           for t in range(2):       a_copy = a
+            for t in range(2):             a = a + 1            for t in range(2):
+                a = a + 1              p = a * b   # wrong          a = a + 1
+            p = (wide * b).half()                               p = a_copy * b
+
+        Not in a kernel whose names share variables
+        (``CompilerState.names_share_variables``)."""
+        assert self.host_function is not None
+        if self.host_function.compiler_state.names_share_variables:
+            return
+        pending = [node for info in self.graphs for node in info.graph.nodes]
+        while pending:
+            value = pending.pop()
+            statements = statements_that_rebind(value, self.graphs.__getitem__)
+            statement = min(statements, default=None)
+            if statement is None:
+                continue
+            late = [
+                user
+                for user in value.users
+                if user > statement
+                and not (
+                    user.target is _tracing_ops._phi and user.args[1] in statement.users
+                )
+            ]
+            if late:
+                copy = copy_ahead_of(statement, value)
+                for user in late:
+                    user.replace_input_with(value, copy)
+                # A later loop may assign the variable of the copy.
+                pending.append(copy)
+
+    def rebind_control_flow_captures(self) -> None:
         # The current call operands are authoritative. Earlier graph rewrites
         # may already have removed the nodes recorded in node_args, and copies
         # retain those old references. Helper graphs without a control-flow
@@ -3416,6 +3546,9 @@ class DeviceIR:
                 descriptor_output_nodes_by_graph.get(graph_info.graph_id, set()),
                 configured_extents,
             )
+        # The pieces of a store run what it stores directly ahead of it, where a loop may
+        # have changed what that reads.
+        self.keep_rebound_values()
 
     def __enter__(self) -> None:
         try:
@@ -6616,6 +6749,14 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
             and node.target._schema.is_mutable
             for info in device_ir.graphs
             for node in info.graph.nodes
+        )
+        func.compiler_state.names_share_variables = (
+            func.compiler_state.updates_in_place
+            or any(
+                _changes_a_value_with_two_names(node, device_ir.graphs.__getitem__)
+                for info in device_ir.graphs
+                for node in info.graph.nodes
+            )
         )
         source_root_phases = _root_phases(device_ir.phases, len(device_ir.root_ids))
         source_phase_starts = frozenset(

@@ -1056,7 +1056,16 @@ def mark_rolled_graph_nodes_pass(
 
     for graph_info in device_ir.graphs:
         mark_ftz_safe_exp2_nodes(graph_info.graph)
-        mark_narrowed_fp32_multiplies(graph_info.graph)
+        mark_narrowed_fp32_multiplies(graph_info.graph, device_ir.graphs.__getitem__)
+
+
+def keep_rebound_values_pass(
+    func: HostFunction | None, device_ir: DeviceIR, analysis: DeviceIRAnalysis | None
+) -> None:
+    """Behind the last pass that lets a node read another value, which may stand ahead
+    of a loop or a branch that assigns its variable."""
+    device_ir.keep_rebound_values()
+    device_ir.rebind_control_flow_captures()
 
 
 def key_runtime_owner_pass(
@@ -1159,7 +1168,10 @@ _STAGE_PASSES: dict[DeviceIRStage, tuple[StagePass, ...]] = {
         collapse_unit_m_shared_weight_batch_pass,
         refresh_active_blocks_pass,
     ),
-    DeviceIRStage.REDUCTION_ROLLING_BEGIN: (mark_rolled_graph_nodes_pass,),
+    DeviceIRStage.REDUCTION_ROLLING_BEGIN: (
+        mark_rolled_graph_nodes_pass,
+        keep_rebound_values_pass,
+    ),
     DeviceIRStage.REDUCTION_DIMS_COLLECTED: (
         search_surface.register_reduction_specializations,
     ),

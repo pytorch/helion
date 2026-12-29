@@ -400,6 +400,7 @@
  "test/test_cute_ragged_k_gemm.py": 25.1,
  "test/test_cute_rank3_rhs_b_tma.py": 14.0,
  "test/test_cute_readonly_packet_loads.py": 2.7,
+ "test/test_cute_rebound_values.py": 14.0,
  "test/test_cute_rectangular_pointwise.py": 6.9,
  "test/test_cute_reduction_above_sibling_axis.py": 3.1,
  "test/test_cute_reduction_lane_unroll.py": 0.6,

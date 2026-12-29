@@ -48,6 +48,7 @@ from ...language import tile_ops
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import FixedBlockSizeSource
 from ..device_ir import ForLoopGraphInfo
+from ..device_ir import merge_equal_values
 from ..fx_side_effects import is_impure_node
 from ..inductor_lowering import prepare_added_node_lowering
 from .narrow_int64_casts import _Ranges
@@ -529,17 +530,16 @@ def _rewrite(sums: _Sums, total: _Sum, parts: list[_Part]) -> dict[Node, Node]:
     for reader, member in total.readers:
         if len(segments) == 1 and _is_float_conversion(reader):
             # A float holds the same number whichever of the two it comes from.
-            if reader.args[1] == torch.float32:
-                reader.replace_all_uses_with(value)
-                reader.graph.erase_node(reader)
-                replaced[reader] = value
-            else:
-                reader.replace_input_with(member, value)
+            reader.replace_input_with(member, value)
             continue
         if running is None:
             running = _converted(value, torch.int32, end)
         reader.replace_input_with(member, running)
         replaced[member] = running
+    for reader, _ in total.readers:
+        if reader.target is _CONVERT and reader.args == (value, torch.float32):
+            merge_equal_values(value, reader, device_ir.graphs.__getitem__)
+            replaced[reader] = value
     for node in reversed(list(zero.graph.nodes)):
         if node in total.members or any(node is part.loop.call for part in parts):
             zero.graph.erase_node(node)

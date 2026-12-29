@@ -5551,6 +5551,78 @@ inputs with two seeds, six element layouts and three loop layouts.
   each guard for them proved incomplete.
 - Pinned by: none.
 
+## loop-beside-an-update-in-place
+
+- Area: kernels whose names share variables (`CompilerState.names_share_variables`):
+  something updates a value in place, or a `while` loop changes a tensor that it reads
+  by two names (second-holder-reads-the-rebound-value). There a loop or a branch that
+  changes any value: `ReductionRoller.start_new_graph` where a reduction rolls (Triton
+  and CuTe, with `reduction_loops` set or by the default config: at 64 rows CuTe from 33
+  to 256 columns and above 1,024, Triton on an H100 above 16,384), `merge_equal_values`
+  (CuTe) and `DeviceIR.keep_rebound_values` (CuTe, and Triton with `epilogue_subtile`).
+- What is wrong: What is read behind the loop or the branch can have the new value for
+  the old one. With `x` fp32 ones of 64 x 65, on a GB300:
+
+  ```python
+  for row in hl.tile(x.size(0)):
+      first = x[row, 0] + 0.0
+      first += 1
+      v = x[row, :]
+      p = v - v.amax(-1, keepdim=True)
+      q = v - v.amax(-1, keepdim=True)
+      a, b = v, v * 2
+      before = b * 4
+      for _ in range(3):
+          b = a * 0.5
+          a = a + 1
+      later = b + before
+      for _ in range(2):
+          p, q = p * 2, q + 1
+      out[0, row] = a.sum(-1) + first
+      out[1, row] = later.sum(-1)
+      rows[row, :] = p + q * 3
+  ```
+
+  - The sweep of the second sum runs the first loop again. It loses `a = a + 1` and
+    computes `before` from the new `b`: `out[1]` is 162.5 for 617.5, on both backends
+    with `block_sizes=[1], reduction_loops=[16]` and on CuTe at the default config.
+  - CuTe computes `p` and `q` once and gives them one variable: `rows` is 8 for 6 at
+    both configs. The loop may also be what updates a value: `p` and `q` two sums
+    `v.sum(-1)` over 32 ones and `for _ in range(2): p += 1` make `p + q` 68 for 66.
+
+  A rewrite can let a later node read a value from ahead of the loop. With `x` fp32 and
+  `y` fp16, ones of 64 x 64:
+
+  ```python
+  for i, j in hl.tile([x.size(0), x.size(1)]):
+      first = x[i, j] + 0.0
+      first += 1
+      a, c = y[i, j], x[i, j] * 3
+      wide, total = a.float(), x[i, j] * 2 + c
+      for _ in range(2):
+          a, c = a + 1, c + 1
+      out[0, i, j] = (wide * y[i, j].float()).half() + a
+      out[1, i, j] = total
+      out[2, i, j] = c + first
+  ```
+
+  - CuTe multiplies `a` in place of `wide`: `out[0]` is 6 for 4 at the default config.
+  - With `block_sizes=[16, 16], epilogue_subtile=2` the pieces of the second store
+    compute `total` from the new `c`: `out[1]` is 7 for 5 on both backends.
+
+  Without the updates in place all of these are right.
+- Since: on `main` when this entry was added.
+- Why deferred: In such a kernel two names of one value have one variable: an update in
+  place has to reach both, and of a `while` loop the graph does not tell which name the
+  body read. So a view of `q` reads what the loop gives `q`
+  (second-holder-reads-the-rebound-value), and with a variable of its own for `p` or
+  `q` kernels go wrong that are right today because the two errors cancel, as
+  `same = q[:, :]` ahead of `if flag > 0: q = -p` and `p - same` behind it. Nothing
+  tells yet which names an update has to reach.
+- Pinned by: none. `test_a_repeated_loop_in_a_kernel_with_an_update_in_place` and
+  `test_a_while_loop_that_reads_a_tensor_by_two_names_stays_as_it_is` hold kernels of
+  both kinds that are right.
+
 ## rolled-reduction-bound-by-a-for-loop-or-a-branch
 
 - Area: `ReductionRoller` and `control_flow_parent_entries`, Triton and
