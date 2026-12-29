@@ -265,6 +265,7 @@ from ..search_surface import loads_gather_along
 from ..search_surface import loads_take_packets
 from ..search_surface import packet_tile_storage_order
 from ..search_surface import predicated_element_loads_offered
+from .cute_nest_storage import addresses_are_traced
 
 log = logging.getLogger(__name__)
 
@@ -7682,7 +7683,8 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
     ``WHOLE_CHUNK_ROWS`` rows also gets a seed that covers it in one chunk,
     and a seed whose chunk is longer than the reduction runs it in one pass
     of a clamped chunk; a grid of too few CTAs gets a narrower tile with up
-    to 1024 threads per CTA (``_narrow_tile_shape``).  A 16-bit input whose
+    to 1024 threads per CTA (``_narrow_tile_shape``), and one of about a CTA
+    for each SM (``_wide_block_shapes``).  A 16-bit input whose
     rows start on L2 lines also gets line-per-warp twins: a warp along the
     tile at the packet that makes it read one line of a row
     (``_line_warp_shapes``).  The input is the matched load's
@@ -7693,9 +7695,11 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
     this one seeds the rolled chunks of a reduction the register tile does
     not take and leaves a reduction the register tile seeds to it (its
     persistent layout beat these seeds 1.6-3.9x on B200 column sums of 128
-    to 1024 bf16 rows).  A narrow fp32 column sum of either one also gets
-    the one-CTA-per-SM seeds of ``CuteColumnPerSmHeuristic``, appended after
-    every other seed.  A reduction whose body stores its slab transposed
+    to 1024 bf16 rows).  Past ``CHUNK_ROWS`` rows such a reduction gets some
+    shapes here too: those of a grid of too few CTAs, and on a grid of enough
+    the one of ``FULL_GRID_CHUNK``.  A narrow fp32 column sum of either one
+    also gets the one-CTA-per-SM seeds of ``CuteColumnPerSmHeuristic``,
+    appended after every other seed.  A reduction whose body stores its slab transposed
     (``copy_t[tile, :]``, which the packets of these seeds store an element
     at a time) also gets the thread-per-column seed of
     ``CuteTransposedSlabReductionHeuristic``, where a warp of columns per
@@ -7716,6 +7720,19 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
     NARROW_MIN_CTAS_PER_SM = 4
     NARROW_CTA_THREADS = 128
     NARROW_UNROLL = 8
+    # The threads of the CTAs of ``_wide_block_shapes``, and the most columns of one.
+    WIDE_BLOCK_THREADS = (1024, 512)
+    WIDE_BLOCK_COLUMNS = 128
+    # The longest chunk of the measured shapes.  A reduction that it covers gets no
+    # wide block and no shape beside the register tile's: no such one was measured
+    # ahead (an fp32 sum of 128 rows and 65536 columns: 7.4 us against 6.9).
+    CHUNK_ROWS = 128
+    # (Reduction threads, rows per chunk, lane unroll) of the one shape beside the
+    # seeds of ``CuteRegisterTileHeuristic`` on a grid that fills the device.  fp32
+    # sums of 65536 columns on a GB300 (us, a graph of 8 launches), against the best
+    # seed of the persistent layout and torch.compile: 11.5, 12.0 and 12.2 over 256
+    # rows, 20.7, 22.5 and 20.9 over 512, 39.2, 44.6 and 39.9 over 1024.
+    FULL_GRID_CHUNK = (16, CHUNK_ROWS, 8)
     # A reduction longer than the first seed's chunk and at most this many
     # rows also gets a seed that covers it in one chunk with the deepest lane
     # unroll.
@@ -7811,6 +7828,91 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
             reduction_threads * cls.NARROW_UNROLL,
             cls.NARROW_UNROLL,
         )
+
+    @classmethod
+    def _wide_block_shapes(
+        cls, num_sm: int, other_ctas: int, extent: int, vec: int, rows: int
+    ) -> list[tuple[int, int, int, int]]:
+        """Shapes, as those of ``_narrow_tile_shape``, for a grid that has about one CTA
+        for each SM: blocks of ``WIDE_BLOCK_THREADS``, each on half the columns of the
+        one before it.  ``extent`` columns, ``other_ctas`` CTAs on every tile of them.
+
+        The narrow tile's many small CTAs load a few columns each, and every CTA beside
+        them loads the same L2 lines for its own.  A CTA of 32 or 16 columns with the
+        threads of eight or four of them has as many loads in flight and a quarter or
+        half a line to itself.  Measured on a GB300 on fp32 columns (us, a graph of 8
+        launches; the best of a sweep of 33 tiles and thread counts is one of these two):
+
+            4096 x 4096        1024 threads   512 threads   narrow tile   torch.compile
+            sum                        11.8          11.8          17.7            13.0
+            amax                       12.0          11.9          17.5            12.9
+            log_softmax                32.2          36.3          81.0            43.9
+            (x - mean) / std           30.2          34.3          81.3            53.1
+        """
+        # (A fifth of the SMs may go without a CTA for a tile of a power of two.)
+        columns = min(
+            prev_power_of_2(max(vec, extent * other_ctas * 5 // (4 * num_sm))),
+            cls.WIDE_BLOCK_COLUMNS,
+        )
+        shapes = []
+        for threads in cls.WIDE_BLOCK_THREADS:
+            tile_threads = columns // vec
+            if not tile_threads:
+                break
+            reduction_threads = min(
+                threads // tile_threads, prev_power_of_2(rows // cls.NARROW_UNROLL)
+            )
+            if reduction_threads * tile_threads >= WARP_THREADS:
+                chunk = reduction_threads * cls.NARROW_UNROLL
+                shapes.append(
+                    (tile_threads, reduction_threads, chunk, cls.NARROW_UNROLL)
+                )
+            columns //= 2
+        return shapes
+
+    @classmethod
+    def _shapes_by_the_grid(
+        cls,
+        env: CompileEnvironment,
+        device_ir: DeviceIR,
+        tile_block_id: int,
+        vec: int,
+        base: tuple[int, int, int, int],
+        narrow: tuple[int, int, int, int] | None,
+        register_tile: bool,
+    ) -> list[tuple[int, int, int, int]]:
+        """More shapes for a reduction longer than the chunks of the measured ones
+        (``base``, the one of 128-row chunks): for a grid of too few CTAs, which has a
+        ``narrow`` tile, those of ``_wide_block_shapes``.  A kernel whose reduction
+        ``CuteRegisterTileHeuristic`` seeds has none of the others: it gets the narrow
+        tile too, and for a grid of enough CTAs the one of ``FULL_GRID_CHUNK``.  None
+        where the grid's size or the SM count is not known, and none where a launch may
+        have a tensor at another address than the trace (``addresses_are_traced``: one
+        that the wrapper places, an unversioned AOT bundle): codegen's proof of a packet's
+        base does not hold there, and the kernel may have no other seed with packets."""
+        spec = env.config_spec
+        rows = cast("ReductionLoopSpec", spec.reduction_loops[0]).size_hint
+        num_sm = _device_num_sm(env)
+        other_ctas = _other_block_ctas(env, device_ir, tile_block_id)
+        if not num_sm or not other_ctas or rows <= cls.CHUNK_ROWS:
+            return []
+        host_function = device_ir.host_function
+        assert host_function is not None
+        with host_function:
+            if not addresses_are_traced(env, device_ir):
+                return []
+        extent = spec.block_sizes.block_id_lookup(tile_block_id).size_hint
+        ctas = other_ctas * -(-extent // (base[0] * vec))
+        shapes: list[tuple[int, int, int, int]] = []
+        if narrow is not None:
+            shapes = cls._wide_block_shapes(num_sm, other_ctas, extent, vec, rows)
+            if register_tile:
+                shapes.insert(0, narrow)
+        elif register_tile and ctas >= cls.NARROW_MIN_CTAS_PER_SM * num_sm:
+            shapes = [(base[0], *cls.FULL_GRID_CHUNK)]
+        if shapes:
+            spec.seeds_rest_on_addresses = True
+        return shapes
 
     @staticmethod
     def _strides_multiple_of(
@@ -8164,7 +8266,7 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
         of 30522 bf16 elements are only 4-byte aligned: two elements).
         Whether codegen loads packets of a seed's width is asked of each
         seed (``get_seed_configs``, ``_loads_packets``)."""
-        match = cls._match(env, device_ir)
+        match = cls.strided_reduction(env, device_ir)
         if match is None:
             return None
         tile_block_id, _reduction_block_id, source = match
@@ -8302,14 +8404,20 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
         )
         if one_chunk is not None:
             shapes.append((base[0], *one_chunk))
+        if register_tile := CuteRegisterTileHeuristic.is_eligible(env, device_ir):
+            # Its persistent layout beats every shape above.
+            shapes = []
+        shapes += cls._shapes_by_the_grid(
+            env, device_ir, tile_block_id, vec, base, narrow, register_tile
+        )
         row_lane_choices = (
             spec.cute_vector_widths.block_id_lookup(reduction_block_id)
             ._fragment(spec)
             .choices
         )
-        packet_shapes = [
-            *((*shape, vec, 1) for shape in shapes),
-            *cls._line_warp_shapes(
+        packet_shapes = [(*shape, vec, 1) for shape in shapes]
+        if not register_tile:
+            packet_shapes += cls._line_warp_shapes(
                 env,
                 source,
                 vec,
@@ -8317,8 +8425,7 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
                 one_chunk,
                 whole,
                 row_lane_choices,
-            ),
-        ]
+            )
         # When even the narrow 1-thread-per-column seed maxes out threads per
         # CTA (MAX_THREADS_PER_BLOCK) and still underfills half the device's
         # SMs (e.g. C=116 bf16 at vec=4 -> 29 CTAs of 1024 threads on 152 SMs),
