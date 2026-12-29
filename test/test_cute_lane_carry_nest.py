@@ -3325,6 +3325,69 @@ def test_the_one_wave_seed_matches_eager(name: str) -> None:
     _check(bound.compile_config(config)(*args), _expected(name, args, 2))
 
 
+def _sums_of_each_tile(
+    x: torch.Tensor, scale: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A loop of its own walks the four rows of a tile, and the last tile's rest."""
+    rows, hidden = x.shape
+    row_sum = torch.empty([rows], dtype=torch.float32, device=x.device)
+    partial = torch.empty([(rows + 3) // 4, hidden], device=x.device)
+    for tile_s in hl.tile(rows, block_size=4):
+        acc = hl.zeros([hidden], dtype=torch.float32)
+        for tile_r in hl.tile(tile_s.begin, tile_s.end):
+            xs = x[tile_r, :]
+            row_sum[tile_r] = torch.sum(xs * scale[tile_r][:, None], dim=-1)
+            acc = acc + torch.sum(xs, dim=0)
+        partial[tile_s.id, :] = acc
+    return row_sum, partial
+
+
+def _rows_of_a_tile(bound: BoundKernel, threads: int, vec: int) -> helion.Config:
+    spec = bound.config_spec
+    (reduction,) = spec.reduction_block_ids
+    return spec.normalized_config(
+        helion.Config(
+            block_sizes=[1] * len(spec.block_sizes),
+            num_threads=_per_block(spec.num_threads, {reduction: threads}, 1),
+            cute_vector_widths=_per_block(spec.cute_vector_widths, {reduction: vec}, 1),
+            cute_unpadded_rows=True,
+        )
+    )
+
+
+def test_the_rows_of_a_tile_run_in_one_nest() -> None:
+    """Their loop ends at ``min(offset + 4, 13)``, and the 13 is an Int32 as the
+    other end is.  So the loop is known to be four rows long at most."""
+    args = (torch.empty(13, 768), torch.empty(13))
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        bound = _kernel(_sums_of_each_tile).bind(args)
+        code = bound.to_code(_rows_of_a_tile(bound, 96, 8))
+    rows = [
+        node
+        for node in ast.walk(_device_function(code))
+        if isinstance(node, ast.For) and ast.unparse(node.iter).startswith("range(")
+    ]
+    assert len(rows) == 1, code
+    assert ast.unparse(rows[0]).count("cute.arch.load(x.iterator") == 1, code
+
+
+# The last tile has four rows, three, and one.
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize("rows", [16, 15, 13])
+@pytest.mark.parametrize(("threads", "vec"), [(96, 8), (64, 4)])
+def test_the_rows_of_a_tile_match_their_sums(rows: int, threads: int, vec: int) -> None:
+    generator = torch.Generator().manual_seed(rows)
+    x = torch.randint(-8, 9, (rows, threads * vec), generator=generator).float().cuda()
+    scale = torch.randint(-3, 4, (rows,), generator=generator).float().cuda()
+    bound = _kernel(_sums_of_each_tile).bind((x, scale))
+    row_sum, partial = bound.compile_config(_rows_of_a_tile(bound, threads, vec))(
+        x, scale
+    )
+    assert torch.equal(row_sum, x.sum(-1) * scale)
+    assert torch.equal(partial, torch.stack([part.sum(0) for part in x.split(4)]))
+
+
 @pytest.mark.cuda
 @skipIfNotCUDA()
 def test_one_nest_matches_eager_at_its_edges() -> None:
