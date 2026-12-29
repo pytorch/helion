@@ -538,7 +538,19 @@ def _(state: CodegenState) -> ast.AST | list[ast.AST]:
     strategy = _dim_reduction_strategy(state, proxy_input[0], dim_int)
     mask = strategy.mask_var(strategy.block_index)
     int32 = backend.index_type_str(torch.int32)
-    position = backend.cast_expr(strategy.index_var(strategy.block_index), int32)
+    position = backend.cast_expr(strategy.argreduce_position_var(), int32)
+    if (
+        filled
+        and mask is not None
+        and not env.block_sizes[strategy.block_index].reduction
+    ):
+        # The value reduction includes the tile's explicit padding. Its
+        # position and NaN reductions must include those same lanes or a
+        # winning fill has no position and returns the index sentinel.
+        # The positions are relative to the tile, even on a later block.
+        width = state.device_function.resolved_block_size(strategy.block_index)
+        if type(width) is int:
+            mask = f"({position} < {width})"
     with env.fake_mode:
         fake_positions = torch.empty_like(proxy_input[0], dtype=torch.int32)
 
