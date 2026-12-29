@@ -190,6 +190,9 @@ class TritonBackend(Backend):
 
     _pre_inductor_squeeze = True
 
+    def gives_rolled_stores_loops(self) -> bool:
+        return True
+
     def scalar_literal_expr(self, value: float | bool) -> str:
         if isinstance(value, float) and value == 0 and math.copysign(1.0, value) < 0:
             # Older Triton scalar_constant() replaces either zero sign with

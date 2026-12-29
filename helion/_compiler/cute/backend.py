@@ -6151,6 +6151,9 @@ class CuteBackend(Backend):
     def max_reduction_threads(self) -> int | None:
         return 1024
 
+    def runs_rolled_stores_by_lane(self) -> bool:
+        return True
+
     def prefers_persistent_padded_reduction(
         self, extent: int, *, masked: bool, late_reads: int = 0, run: int = 0
     ) -> bool:
