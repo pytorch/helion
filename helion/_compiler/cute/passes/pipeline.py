@@ -550,6 +550,23 @@ def _stages_or_guards_lanes(s: _KernelDefState) -> bool:
     )
 
 
+def _fixed_point_flag(key: str) -> Callable[[_KernelDefState], bool]:
+    """Gate on ``cute_fixed_point_sums`` or ``cute_fixed_point_fold``
+    (``key``), but not in code that an unversioned AOT bundle may hold
+    (``_unversioned_aot_holds_the_code``): the integer sums and their
+    fold are calls of ``fixed_point_sums_runtime``, imports that a
+    standalone export of such a bundle does not take (as for
+    ``cute_masked_packets``, ``_vectorize_affine_tile_lanes``).  The kernel
+    keeps its fp64 statements there, whatever the config names."""
+
+    def gate(s: _KernelDefState) -> bool:
+        return bool(
+            s.ctx.config.get(key, False)
+        ) and not _unversioned_aot_holds_the_code(s)
+
+    return gate
+
+
 def _pair_lane_math_on(s: _DeviceBodyState | _KernelDefState) -> bool:
     """``cute_pair_lane_math``, which a kernel that offers it has on unless
     its config says otherwise (``PassContext.pair_lane_math_offered``); any
@@ -606,17 +623,13 @@ def _unversioned_aot_holds_the_code(s: _DeviceBodyState | _KernelDefState) -> bo
 
 
 def _fixed_point_sums_on(s: _KernelDefState) -> bool:
-    """``cute_fixed_point_sums``, but not in code that an unversioned AOT
-    bundle may hold (``_unversioned_aot_holds_the_code``: the sums are calls
-    of ``fixed_point_sums_runtime``, imports that a standalone export of
-    such a bundle does not take), nor for a kernel with a name of its own
-    for one of the helpers the pass calls (``fixed_point_sums.HELPER_IMPORTS``,
-    ``_names_no_helper``).  Such a kernel keeps its fp64 statements."""
+    """``cute_fixed_point_sums`` (``_fixed_point_flag``), but not for a kernel
+    with a name of its own for one of the helpers the pass calls
+    (``fixed_point_sums.HELPER_IMPORTS``, ``_names_no_helper``).  Such a
+    kernel keeps its fp64 statements."""
     from ..fixed_point_sums import HELPER_IMPORTS
 
-    if not s.ctx.config.get("cute_fixed_point_sums", False):
-        return False
-    if _unversioned_aot_holds_the_code(s):
+    if not _fixed_point_flag("cute_fixed_point_sums")(s):
         return False
     return _names_no_helper(s, HELPER_IMPORTS)
 
@@ -634,6 +647,18 @@ def _lane_quotients_on(s: _KernelDefState) -> bool:
     if not s.ctx.config.get("cute_lane_quotients", False):
         return False
     if _unversioned_aot_holds_the_code(s):
+        return False
+    return _names_no_helper(s, HELPER_IMPORTS)
+
+
+def _fixed_point_fold_on(s: _KernelDefState) -> bool:
+    """``cute_fixed_point_fold`` (``_fixed_point_flag``), but not for a kernel
+    with a name of its own for one of the helpers the fold calls
+    (``fixed_point_fold.HELPER_IMPORTS``, ``_names_no_helper``).  Such a
+    kernel keeps the conversion of its limb sums and its folds."""
+    from ..fixed_point_fold import HELPER_IMPORTS
+
+    if not _fixed_point_flag("cute_fixed_point_fold")(s):
         return False
     return _names_no_helper(s, HELPER_IMPORTS)
 
@@ -2630,6 +2655,12 @@ def _owner_epilogue(s: _KernelDefState) -> None:
     )
 
 
+def _fixed_point_fold(s: _KernelDefState) -> None:
+    from ..fixed_point_fold import fold_fixed_point_sums
+
+    s.definition.body = fold_fixed_point_sums(s.definition.body)
+
+
 def _fixed_point_sums(s: _KernelDefState) -> None:
     from ..fixed_point_sums import fixed_point_sums
 
@@ -3843,17 +3874,29 @@ KERNEL_DEF_PASSES: tuple[KernelDefPass, ...] = (
         "owner_epilogue",
         _config_flag("cute_owner_epilogue"),
         _owner_epilogue,
-        # After every pass that reads or rewrites the statements
-        # behind a fold where the lowering left them, in the kernel's own
-        # statement list (the fixed-point sums, the quotient pairs, the lane
-        # math), and after the barriers have left the loops behind them, so
-        # that a section holds the barrier it replaces.  The statements keep
+        # After every pass that reads or rewrites the statements behind a
+        # fold where the lowering left them, in the kernel's own statement
+        # list (the fixed-point sums, the quotient pairs, the lane math),
+        # and after the barriers have left the loops behind them, so that a
+        # section holds the barrier it replaces (``fixed_point_fold``
+        # follows, for the folds this pass has marked).  The statements keep
         # their form: the pass puts them under the fold's owner test, hands
         # over what later statements read of them and marks the folds whose
         # results only the owners read.  Ahead of ``share_sincos``: a sine
         # and a cosine of one value go under the owner test as two calls
         # and are shared there, where this pass would decline the tuple
         # assignment that ``share_sincos`` writes.
+        requires=(RENAMED,),
+    ),
+    KernelDefPass(
+        "fixed_point_fold",
+        _fixed_point_fold_on,
+        _fixed_point_fold,
+        # Behind ``owner_epilogue``, which reads the kernel's folds where
+        # the lowering left them and marks the ones only the owners read:
+        # this pass replaces a conversion of ``fixed_point_sums`` and the
+        # two folds behind it by one call that keeps their names, their
+        # place and that mark.
         requires=(RENAMED,),
     ),
     KernelDefPass(

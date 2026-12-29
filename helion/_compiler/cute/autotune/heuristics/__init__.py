@@ -33,6 +33,7 @@ from ....autotuner_heuristics.common import dedupe_configs
 from ...companion_config import PIPELINE as COMPANION
 from ...companion_config import PIPELINE_KEY
 from ...cooperative_grid_init import grid_init_carrier
+from ...fixed_point_sums import fixed_point_sums_follow_a_store
 from ...grouped_row_union import AB_STAGES_KEY as GROUPED_ROW_UNION_AB_STAGES_KEY
 from ...grouped_row_union import CONFIG_KEY as GROUPED_ROW_UNION_KEY
 from ...grouped_row_union import LEGACY_SCHEDULE
@@ -304,6 +305,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from collections.abc import Sequence
 
+    from .....autotuner.config_spec import ConfigSpec
     from ....autotuner_heuristics.registry import AutotunerHeuristicType
     from ....autotuner_heuristics.registry import CompilerHeuristicSpecializationFact
     from ....compile_environment import CompileEnvironment
@@ -1394,6 +1396,127 @@ def register_idle_blocks_coverage(env: CompileEnvironment) -> None:
 # The lanes a thread takes of an inner tile loop in the twin carriers of
 # ``cute_fixed_point_sums``: one group, unrolled.
 _FIXED_POINT_GROUP_LANES = 8
+# The lanes a thread takes of the tile loop in the packet twin: two groups.
+_FIXED_POINT_PACKET_LANES = 2 * _FIXED_POINT_GROUP_LANES
+# The lanes of a reduction that a thread unrolls a block in the sweep twin:
+# two groups.
+_FIXED_POINT_SWEEP_LANES = 2 * _FIXED_POINT_GROUP_LANES
+
+
+def _fixed_point_packet_twin(
+    spec: ConfigSpec,
+    grid: set[int],
+    widths: object,
+    scalar: dict[str, object],
+) -> dict[str, object] | None:
+    """The packet twin of a scalar carrier of ``cute_fixed_point_sums``
+    (``register_fixed_point_sums_coverage``), or None where the seed has
+    none: ``widths`` are the seed's ``cute_vector_widths``, ``scalar`` the
+    carrier's config.
+
+    The seed's threads load the innermost grid dim that has packets
+    ``width`` cells at a time; the twin's CTA is one such packet, a thread
+    a cell, and the CTA's other threads go along the one tile loop inside
+    the grid, ``_FIXED_POINT_PACKET_LANES`` lanes each a trip.  None where
+    no grid dim is loaded in packets, where the kernel has no such tile
+    loop or several, where a thread count is left to the lowering, or
+    where the packet's cells do not divide the CTA's threads."""
+    twin = deepcopy(scalar)
+    sizes = twin.get("block_sizes")
+    threads = twin.get("num_threads")
+    if not (
+        "cute_lane_unroll" in spec._flat_fields()
+        and isinstance(widths, list)
+        and isinstance(sizes, list)
+        and isinstance(threads, list)
+    ):
+        return None
+    counts = [
+        spec.num_threads.config_get(list(threads), item.block_id, 0)
+        for item in spec.block_sizes
+    ]
+    if not all(isinstance(count, int) and count >= 1 for count in counts):
+        return None
+    packets = [
+        spec.cute_vector_widths.config_get(list(widths), item.block_id, 1)
+        if item.block_id in grid
+        else 1
+        for item in spec.block_sizes
+    ]
+    cells = [
+        index
+        for index, width in enumerate(packets)
+        if isinstance(width, int) and width > 1
+    ]
+    tiles = [
+        index
+        for index, item in enumerate(spec.block_sizes)
+        if item.block_id not in grid and sizes[index] > counts[index]
+    ]
+    if not cells or len(tiles) != 1:
+        return None
+    cell, tile = cells[-1], tiles[0]
+    width = packets[cell]
+    others = math.prod(counts) // (counts[cell] * counts[tile])
+    along, rest = divmod(math.prod(counts), width * others)
+    if along < 1 or rest:
+        return None
+    sizes[cell] = width
+    threads[spec.num_threads.block_id_to_index(spec.block_sizes[cell].block_id)] = width
+    threads[spec.num_threads.block_id_to_index(spec.block_sizes[tile].block_id)] = along
+    sizes[tile] = along * _FIXED_POINT_PACKET_LANES
+    twin["cute_lane_unroll"] = _FIXED_POINT_GROUP_LANES
+    return twin
+
+
+def _fixed_point_sweep_twin(
+    spec: ConfigSpec,
+    grid: set[int],
+    widths: object,
+    scalar: dict[str, object],
+) -> dict[str, object] | None:
+    """The sweep twin of a scalar carrier of ``cute_fixed_point_sums``
+    (``register_fixed_point_sums_coverage``), or None where the seed has
+    none: ``widths`` are the seed's ``cute_vector_widths``, ``scalar`` the
+    carrier's config.
+
+    The twin is the carrier with the seed's packets back and the lanes a
+    thread walks of a reduction unrolled ``_FIXED_POINT_SWEEP_LANES`` a
+    block.  None where the seed loads no packets (the carrier is that
+    seed), where a grid dim's thread count is left to the lowering, or
+    where no reduction gives its threads several lanes a trip."""
+    twin = deepcopy(scalar)
+    threads = twin.get("num_threads")
+    trips = twin.get("reduction_loops")
+    if not (
+        "cute_lane_unroll" in spec._flat_fields()
+        and isinstance(widths, list)
+        and any(width != 1 for width in widths)
+        and isinstance(threads, list)
+        and isinstance(trips, list)
+    ):
+        return None
+
+    def count(block_id: int) -> int:
+        along = spec.num_threads.config_get(list(threads), block_id, 0)
+        # (0 where the count is left to the lowering)
+        return along if isinstance(along, int) else 0
+
+    if any(
+        count(item.block_id) < 1 for item in spec.block_sizes if item.block_id in grid
+    ):
+        return None
+    walked = False
+    for item in spec.reduction_loops:
+        along = count(item.block_id)
+        trip = spec.reduction_loops.config_get(list(trips), item.block_id, None)
+        if along >= 1 and isinstance(trip, int) and trip >= 2 * along:
+            walked = True
+    if not walked:
+        return None
+    twin["cute_vector_widths"] = list(widths)
+    twin["cute_lane_unroll"] = _FIXED_POINT_SWEEP_LANES
+    return twin
 
 
 def register_fixed_point_sums_coverage(
@@ -1436,6 +1559,39 @@ def register_fixed_point_sums_coverage(
     lane's; a search does not always walk from the seed's tile to that one
     (a GB300: 68 us for the carrier's witness, 31 us for its twin's, and of
     two cold searches of that kernel one ended at 31 us and one at 33 us).
+
+    The first carrier of a seed whose threads load a grid dim in packets,
+    around a tile loop, is followed by a packet twin
+    (``_fixed_point_packet_twin``), one a kernel.  Such a seed's thread
+    takes a packet's cells, so its carrier, a cell a thread, keeps an
+    eighth of the seed's cells a CTA (two or four columns of a split column
+    reduction's sixteen or thirty-two) on eight times the CTAs.  The twin's
+    warp is one packet's cells side by side, each on the threads the CTA has
+    left along the tile loop, with two groups of lanes a trip.  On a GB300,
+    the row partials of two split BatchNorms over [401408, 144] and
+    [524288, 256] bf16, the kernel alone at each witness: 52.9 and 104.1 us
+    at the twin's, 64.8 to 680 and 165.7 to 1219 at the other three (and
+    60.8 at the twin's layout with one group of lanes a trip, at the
+    first).  A search does not always walk there: of three cold searches of
+    the first kernel two ended on the twin's layout, at 48.8 and 51.7 us in
+    the port's bench, and one on a carrier's, at 58.5.  The twin takes the
+    place of the last of the kernel's ``MAX_COMPILER_COVERAGE_CONFIGS``
+    carriers.
+
+    In a kernel whose sums follow a sweep that stores
+    (``fixed_point_sums_follow_a_store``: a residual add ahead of a
+    normalization's moments), the first carrier whose threads walk several
+    lanes of a reduction a trip, with a thread count on every grid dim, and
+    whose seed loads packets has a sweep twin
+    (``_fixed_point_sweep_twin``), one a kernel: the seed's packets back,
+    and those lanes unrolled two groups a block.  A carrier's vector widths
+    are one because a thread's vector lanes keep an accumulator a lane,
+    which the pass leaves alone.  In such a kernel the first sweep loads
+    and keeps the elements and the sums run on the kept ones, scalar lanes
+    whatever the first sweep loaded: the carrier gives up the packets of
+    the stored sweep and of the reload for nothing, and its rolled lanes
+    keep the kept elements in local memory.  The twin takes the place of
+    the last of the kernel's carriers as well.
     """
     spec = env.config_spec
     key = "cute_fixed_point_sums"
@@ -1445,6 +1601,9 @@ def register_fixed_point_sums_coverage(
     generation = spec.create_config_generation()
     carriers: list[Config] = []
     seen: set[str] = set()
+    packet_twin = False
+    sweep_twin: Config | None = None
+    sweeps = fixed_point_sums_follow_a_store(device_ir)
     for _flat, seed in generation.seed_flat_config_pairs():
         values = deepcopy(seed.config)
         widths = values.get("cute_vector_widths")
@@ -1473,6 +1632,40 @@ def register_fixed_point_sums_coverage(
         if identity not in seen:
             seen.add(identity)
             carriers.append(scalar)
+        # The packet twin, once a kernel: one of the seed's packets as the
+        # CTA's cells, its other threads along the tile loop.
+        packet = (
+            None
+            if packet_twin
+            else _fixed_point_packet_twin(spec, grid, widths, scalar.config)
+        )
+        if packet is not None:
+            try:
+                _packet_flat, cells = generation.canonicalize_flat(
+                    generation.flatten(Config.from_dict(packet))
+                )
+            except InvalidConfig:
+                cells = None
+            if cells is not None:
+                packet_twin = True
+                identity = repr(sorted(cells.config.items()))
+                if identity not in seen:
+                    seen.add(identity)
+                    carriers.append(cells)
+        # The sweep twin, once a kernel: the seed's packets back, the lanes
+        # of its reduction unrolled.
+        sweep = (
+            _fixed_point_sweep_twin(spec, grid, widths, scalar.config)
+            if sweeps and sweep_twin is None
+            else None
+        )
+        if sweep is not None:
+            try:
+                _sweep_flat, sweep_twin = generation.canonicalize_flat(
+                    generation.flatten(Config.from_dict(sweep))
+                )
+            except InvalidConfig:
+                sweep_twin = None
         # The single twin: the reduction's threads moved onto the grid, one
         # thread a cell of as many cells a CTA as it had threads.
         single = deepcopy(scalar.config)
@@ -1552,8 +1745,34 @@ def register_fixed_point_sums_coverage(
         if identity not in seen:
             seen.add(identity)
             carriers.append(block)
+    if sweep_twin is not None:
+        identity = repr(sorted(sweep_twin.config.items()))
+        if identity not in seen:
+            # (in the place of the last carrier that takes a witness)
+            carriers.insert(
+                min(len(carriers), MAX_COMPILER_COVERAGE_CONFIGS - 1), sweep_twin
+            )
+    # The carriers set ``cute_defer_tile_reduce`` where the kernel offers it.
+    # Where that knob has a coverage group of its own, a carrier that holds
+    # another mode of it than its default is no carrier
+    # (``append_compiler_coverage``) unless this group names the mode as a
+    # dependency, which takes that group ahead of this one.
+    deferred = next(
+        (
+            group
+            for group in spec.compiler_coverage_groups
+            if group.key == "cute_defer_tile_reduce"
+        ),
+        None,
+    )
     _register_knob_witnesses(
-        env, key=key, mechanism="cute.fixed_point_sums", candidates=carriers
+        env,
+        key=key,
+        mechanism="cute.fixed_point_sums",
+        candidates=carriers,
+        dependencies=()
+        if deferred is None
+        else (CoverageDependency(deferred.mechanism, deferred.key, True),),
     )
 
 
@@ -1705,6 +1924,52 @@ def register_owner_epilogue_coverage(env: CompileEnvironment) -> None:
     )
 
 
+def register_fixed_point_fold_coverage(env: CompileEnvironment) -> None:
+    """Cover ``cute_fixed_point_fold`` on the carriers of
+    ``cute_fixed_point_sums``, with their sums in integers.
+
+    The knob is off by default, and it acts on the limb sums alone, so its
+    carriers are that group's with its knob on (a dependency: the random
+    configs of the initial population keep the fold off, and a search
+    reaches it by its steps from a config that has the sums).  The pass
+    folds the limb sums of a cell's warps in integers, so a carrier whose
+    cells are no whole warps (the twins of that group, on one thread a cell)
+    or whose sums are of 16-bit elements has nothing to fold and its witness
+    renders as its carrier; the others pay a conversion and two fp64
+    butterflies a warp without it.  A witness is an extra candidate,
+    measured like any other.
+    """
+    spec = env.config_spec
+    key = "cute_fixed_point_fold"
+    if key not in spec._flat_fields():
+        return
+    sums = next(
+        (
+            group
+            for group in spec.compiler_coverage_groups
+            if group.key == "cute_fixed_point_sums"
+        ),
+        None,
+    )
+    if sums is None:
+        return
+    _register_knob_witnesses(
+        env,
+        key=key,
+        mechanism="cute.fixed_point_fold",
+        candidates=dedupe_configs(
+            [
+                Config.from_dict(deepcopy(witness.carrier.config) | {sums.key: True})
+                for witness in sums.witnesses
+            ]
+        ),
+        dependencies=(
+            CoverageDependency(sums.mechanism, sums.key, True),
+            *sums.dependencies,
+        ),
+    )
+
+
 def register_unrolled_lane_packets_coverage(env: CompileEnvironment) -> None:
     """Cover ``cute_unrolled_lane_packets`` on the first carriers whose lanes
     the lane unroll issues first, each thread on a run of neighbours.
@@ -1770,7 +2035,10 @@ def register_unrolled_lane_packets_coverage(env: CompileEnvironment) -> None:
             key=key,
             mechanism="cute.unrolled_lane_packets",
             candidates=candidates,
-            dependencies=(CoverageDependency(sums.mechanism, sums.key, True),),
+            dependencies=(
+                CoverageDependency(sums.mechanism, sums.key, True),
+                *sums.dependencies,
+            ),
         ):
             return
     generation = spec.create_config_generation()
@@ -2159,11 +2427,23 @@ def register_coverage_groups(env: CompileEnvironment, device_ir: DeviceIR) -> No
     register_matmul_min_blocks_coverage(env, device_ir)
     register_pair_lane_math_coverage(env)
     register_idle_blocks_coverage(env)
-    register_fixed_point_sums_coverage(env, device_ir)
+    # The carriers of the fixed-point sums set ``cute_defer_tile_reduce``
+    # where the kernel carries a tile sum, and name that knob's group as
+    # their dependency: an earlier group, so theirs follows it further down
+    # then.  Elsewhere the groups keep this place, and the later groups the
+    # rows their populations had.
+    sums_follow_deferred = bool(
+        env.config_spec.cute_fixed_point_sum_sites
+        and env.config_spec.cute_carried_tile_sum_blocks
+    )
+    if not sums_follow_deferred:
+        register_fixed_point_sums_coverage(env, device_ir)
+        register_fixed_point_fold_coverage(env)
     register_compensated_sums_coverage(env)
     register_unswitch_selects_coverage(env)
     register_realign_reduction_rows_coverage(env)
-    register_unrolled_lane_packets_coverage(env)
+    if not sums_follow_deferred:
+        register_unrolled_lane_packets_coverage(env)
     register_lane_quotients_coverage(env)
     register_owner_epilogue_coverage(env)
     register_uniform_lane_compares_coverage(env)
@@ -2354,6 +2634,11 @@ def register_coverage_groups(env: CompileEnvironment, device_ir: DeviceIR) -> No
     register_bool_byte_packets_coverage(env)
     # Before the tail peel's: its witnesses of sunk nests ride on these.
     register_defer_tile_reduce_coverage(env)
+    if sums_follow_deferred:
+        # Behind the deferred combine's, which their carriers set.
+        register_fixed_point_sums_coverage(env, device_ir)
+        register_fixed_point_fold_coverage(env)
+        register_unrolled_lane_packets_coverage(env)
     register_tail_peel_coverage(env)
     register_guarded_lanes_coverage(env)
     register_indexed_packets_coverage(env)

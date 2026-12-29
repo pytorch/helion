@@ -6346,7 +6346,19 @@ def normalize_knobs(
         config,
         "cute_fixed_point_sums",
         enabled=config_spec.cute_fixed_point_sum_sites,
-        requirement="an fp64 sum in a kernel that reads a bf16 or fp16 tensor",
+        requirement="an fp64 sum in a kernel that holds a bf16, fp16 or fp32 tensor",
+        fix_invalid=fix_invalid,
+        fill=False,
+    )
+    _normalize_gated_boolean(
+        config,
+        "cute_fixed_point_fold",
+        # The fold is of the limb sums: without them it has nothing to
+        # take, and a config that names it would be another config of the
+        # same code.
+        enabled=config_spec.cute_fixed_point_fold_sites
+        and config.get("cute_fixed_point_sums") is True,
+        requirement="cute_fixed_point_sums",
         fix_invalid=fix_invalid,
         fill=False,
     )
@@ -9028,6 +9040,12 @@ def cute_flat_fields(
             # it exact, a few integer instructions an element for four
             # fp64 ones.
             fields["cute_fixed_point_sums"] = BooleanFragment()
+        if config_spec.cute_fixed_point_fold_sites:
+            # The fold of the limb sums of fp32 values over a cell's warps
+            # in integers, one conversion a cell; the cell's sum with more
+            # of it exact, a few ``redux.sync`` a warp for its conversions
+            # and the fp64 adds of its two butterflies.
+            fields["cute_fixed_point_fold"] = BooleanFragment()
         if config_spec.cute_compensated_sum_sites:
             # The fp64 sums of fp32 terms in three fp32 registers a thread:
             # thirteen fp32 instructions a term for two fp64 ones.  The

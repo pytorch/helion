@@ -79,6 +79,7 @@ from .direct_affine_plan import DIRECT_AFFINE_ORDINARY_SCHEDULE
 from .dtypes import cute_cast_text
 from .exp2_fastmath import FTZ_SAFE_EXP2_META_KEY
 from .exp2_fastmath import TEMPLATE_EXP2_META_KEY
+from .fixed_point_fold import HELPER_IMPORTS as FIXED_POINT_FOLD_IMPORTS
 from .fixed_point_sums import HELPER_IMPORTS as FIXED_POINT_SUM_IMPORTS
 from .gathered_launch import gathered_launch_compatible
 from .lane_quotients import HELPER_IMPORTS as LANE_QUOTIENT_IMPORTS
@@ -5002,6 +5003,7 @@ class CuteBackend(Backend):
             "_cute_half_packet_extremum_f32": "from helion._compiler.cute.device.half_extrema import half_packet_extremum_f32 as _cute_half_packet_extremum_f32",
             "_cute_copysign": "from helion._compiler.cute.copysign import copysign as _cute_copysign",
             **FIXED_POINT_SUM_IMPORTS,
+            **FIXED_POINT_FOLD_IMPORTS,
             **COMPENSATED_SUM_IMPORTS,
             **LANE_QUOTIENT_IMPORTS,
             "_cute_hypot": "from helion._compiler.cute.hypot import hypot as _cute_hypot",

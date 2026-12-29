@@ -1791,10 +1791,14 @@ class ConfigSpec:
         # masked off, all of them (``idle_blocks.has_idle_blocks``), so
         # ``cute_end_idle_blocks`` is tunable.
         self.cute_idle_block_sites = False
-        # Set by DeviceIR analysis: an fp64 sum in a kernel that reads a
-        # bf16 or fp16 tensor (``fixed_point_sums.has_fixed_point_sum_sites``),
+        # Set by DeviceIR analysis: an fp64 sum in a kernel that holds a bf16,
+        # fp16 or fp32 tensor (``fixed_point_sums.has_fixed_point_sum_sites``),
         # so ``cute_fixed_point_sums`` is tunable.
         self.cute_fixed_point_sum_sites = False
+        # Set by DeviceIR analysis: such a kernel with an fp32 tensor
+        # (``fixed_point_sums.has_fixed_point_fold_sites``), whose sums can
+        # be limb sums, so ``cute_fixed_point_fold`` is tunable.
+        self.cute_fixed_point_fold_sites = False
         # Set by DeviceIR analysis: an fp64 sum of widened fp32 or 16-bit
         # terms (``compensated_sums.has_compensated_sum_sites``), so
         # ``cute_compensated_sums`` is tunable.
