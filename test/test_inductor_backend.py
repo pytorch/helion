@@ -3178,7 +3178,10 @@ class TestForeachLists(InductorBackendTestCase):
             xs = torch._foreach_add([x, y, z], 1)
             return tuple(torch.rand_like(x) + x for x in xs)
 
-        xs = tuple(torch.zeros(n, device=DEVICE) for n in (1, 300, 4))
+        # Leave the draws unchanged for the bitwise comparison. Adding
+        # one to a draw can fuse with the RNG's conversion to float in
+        # one kernel and round separately in the other.
+        xs = tuple(torch.full((n,), -1.0, device=DEVICE) for n in (1, 300, 4))
         expected = self.stock_inductor(fn, *xs)
         for options in self.configs():
             with self.subTest(**options):

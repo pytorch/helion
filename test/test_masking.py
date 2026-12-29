@@ -254,7 +254,10 @@ def _sums(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
             a = x[tile_m, tile_k]
             first = first + (torch.exp(a + 100.0) * a).sum(-1)
             rest = (a + (1 + 2.0**-23)) * (1 + 2.0**-23) - (1 + 2.0**-22)
-            second = second + (rest * 2.0**46).sum(-1)
+            # At a = -2**-23 the first factor is exactly 1. Both
+            # roundings give rest == a. For padding a = 0, only a
+            # contracted multiply-add leaves the residual 2**-46.
+            second = second + ((rest - a) * 2.0**46 - a * 2.0**23).sum(-1)
         overflown[tile_m], fused[tile_m] = first, second
     return overflown, fused
 
@@ -269,9 +272,11 @@ def test_a_sum_adds_nothing_past_its_tiles() -> None:
     torch.testing.assert_close(
         overflown, (torch.exp(x + 100) * x).sum(1), rtol=1e-3, atol=0
     )
-    _, fused = _sums(torch.zeros_like(x))
-    # Each of the 40 columns adds 1, or 0 where nothing fuses, and no lane past them.
-    assert set(fused.tolist()) <= {0.0, 40.0}
+    # Different lanes can contract different operations. Each of the
+    # 40 live columns contributes exactly 1 either way. Any padding
+    # that leaked a fused residual would raise the sum above 40.
+    _, fused = _sums(torch.full_like(x, -(2.0**-23)))
+    torch.testing.assert_close(fused, torch.full_like(fused, 40.0), rtol=0, atol=0)
 
 
 @helion.kernel(static_shapes=True, config=helion.Config(block_sizes=[16, 16]))

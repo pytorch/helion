@@ -52,6 +52,25 @@ class _SubtestParameterRepr(str):
         return str(self)
 
 
+@pytest.hookimpl(tryfirst=True)
+def pytest_warning_recorded(warning_message: warnings.WarningMessage) -> None:
+    # xdist rebuilds each warning on a controller receiver thread by
+    # importing its category and message classes. Concurrent first imports
+    # of CUTLASS can deadlock in base_dsl. Keep the full diagnostic, after
+    # pytest has applied the worker's warning filters, without importing
+    # the GPU stack on the controller.
+    category = warning_message.category
+    if (
+        "PYTEST_XDIST_WORKER" in os.environ
+        and category is not None
+        and category.__module__.partition(".")[0] == "cutlass"
+    ):
+        warning_message.message = Warning(
+            f"{category.__module__}.{category.__name__}: {warning_message.message}"
+        )
+        warning_message.category = Warning
+
+
 @pytest.hookimpl(wrapper=True)
 def pytest_report_to_serializable(
     config: pytest.Config, report: pytest.TestReport

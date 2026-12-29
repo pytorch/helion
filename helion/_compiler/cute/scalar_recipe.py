@@ -48,6 +48,7 @@ _NUMERIC_TYPES = frozenset(
 )
 _MATH_CALLS = frozenset(
     {
+        "abs",
         "absf",
         "acos",
         "acosh",
