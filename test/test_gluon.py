@@ -21,6 +21,7 @@ from helion._testing import skipUnlessGluon
 from helion._testing.dot_scaled import decode_e2m1
 from helion._testing.dot_scaled import with_sign_bits
 from helion._testing.gluon_kernels import dot_mm
+from helion._testing.gluon_kernels import half_mm
 from helion._testing.gluon_kernels import nvfp4_mm
 from helion._testing.gluon_kernels import paired_attention
 from helion._testing.gluon_kernels import panel_mm
@@ -619,6 +620,14 @@ class TestGluon(TestCase):
         out = torch.full((32, 16, 1), -1.0, device=DEVICE)
         product(a, b, out)
         self.assertTrue(torch.equal(out, a @ b))
+
+    def test_an_fp16_accumulator_is_added_up_in_fp32(self) -> None:
+        # In fp16 the sum over the first K tile, 65552, is infinite.
+        x = torch.full((64, 128), 256.0, device=DEVICE, dtype=torch.float16)
+        y = torch.zeros(128, 64, device=DEVICE, dtype=torch.float16)
+        y[0], y[1], y[-1] = 256, 0.0625, -256
+        _, out = code_and_output(half_mm, (x, y), block_sizes=[64, 64, 32])
+        self.assertTrue(torch.equal(out, torch.full_like(out, 16)))
 
     def test_load_read_once(self) -> None:
         # A small tile's load stays one load: its second use does not re-read

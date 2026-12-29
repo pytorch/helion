@@ -3173,6 +3173,25 @@ class TestRefEagerMisc(TestCase):
                 matmul.allow_fp16_accumulation = saved
 
     @pytest.mark.cpu_only
+    def test_half_dot_does_not_overflow_before_adding_the_accumulator(self):
+        """``hl.dot`` adds to an fp16 accumulator in fp32, under autocast as well."""
+
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def add(a: torch.Tensor, acc: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(acc)
+            for i in hl.tile(a.size(0)):
+                out[i, :] = hl.dot(a[i, :], a[:, :], acc=acc[i, :])
+            return out
+
+        # The product is 65612.5, and 65522 with factors rounded to bf16.
+        a = torch.full((32, 32), 45.28125, dtype=torch.float16)
+        acc = torch.full_like(a, -32768.0)
+        for enabled in (False, True):
+            with torch.autocast("cpu", dtype=torch.bfloat16, enabled=enabled):
+                out = add(a, acc)
+            self.assertTrue(torch.equal(out, torch.full_like(a, 32832.0)))
+
+    @pytest.mark.cpu_only
     def test_factories_take_size_by_keyword(self):
         @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
         def read(x: torch.Tensor) -> torch.Tensor:

@@ -213,8 +213,10 @@ class TritonBackend(Backend):
     ) -> None:
         if stage is DeviceIRStage.BEFORE_GRAPH_LOWERINGS:
             from .scan_ops import simplify_combine_views
+            from .wide_accumulators import widen_accumulators
 
             simplify_combine_views(device_ir)
+            widen_accumulators(device_ir)
 
     def supports_block_ptr_indexing(self) -> bool:
         from ..._compat import supports_block_ptr

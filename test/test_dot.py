@@ -30,6 +30,7 @@ from helion._testing import get_test_dot_precision
 from helion._testing import in_ref_eager_mode
 from helion._testing import is_cuda
 from helion._testing import onlyBackends
+from helion._testing import output_only
 from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfFn
 from helion._testing import skipIfNotTriton
@@ -485,7 +486,6 @@ class TestDot(RefEagerTestBase, TestCase):
         if _get_backend() == "triton":
             self.assertIn("out_dtype=tl.float16", code)
 
-    @skipIfRefEager("float16 accumulator not supported for f32 in ref eager mode")
     def test_hl_dot_square_k_float16_accumulator(self):
         """An fp32 dot whose K is the full M (the serial-K lowering on CuTe)
         into an fp16 accumulator sums in fp32 and rounds once: rounding every
@@ -510,6 +510,66 @@ class TestDot(RefEagerTestBase, TestCase):
         _, out = code_and_output(dot_acc16, (t, k), block_sizes=[1, 16])
         expected = torch.bmm(t.double(), k.double()).half()
         torch.testing.assert_close(out, expected, rtol=2e-3, atol=0.5)
+
+    def test_an_fp16_accumulator_is_added_up_in_fp32(self):
+        def from_zeros(a, b, start, out):
+            for i, j in hl.tile([a.size(0), b.size(1)]):
+                acc = hl.zeros([i, j], dtype=torch.float16)
+                zeros = acc
+                for k in hl.tile(a.size(1)):
+                    acc = hl.dot(a[i, k], b[k, j], acc=acc)
+                out[i, j] = torch.maximum(acc, zeros)
+
+        def from_memory(a, b, start, out):
+            for i, j in hl.tile([a.size(0), b.size(1)]):
+                acc = start[i, j]
+                for k in hl.tile(a.size(1)):
+                    hl.prefetch(b, [k, j])
+                    acc = torch.addmm(acc, a[i, k], b[k, j])
+                out[i, j] = acc + torch.relu(acc)
+
+        def from_a_constant(a, b, start, out):
+            for i, j in hl.tile([a.size(0), b.size(1)]):
+                acc = hl.full([i, j], 0.1, dtype=torch.float16)
+                for k in hl.tile(a.size(1)):
+                    ahead = k.index + 32
+                    hl.prefetch(a, [i, ahead], extra_mask=(ahead < 128)[None, :])
+                    acc = hl.dot(a[i, k], b[k, j], acc=acc)
+                out[i, j] = acc
+
+        def with_transposed_factors(a, b, start, out):
+            for i, j in hl.tile([b.size(1), a.size(0)]):
+                acc = start[j, i].T
+                for k in hl.tile(a.size(1)):
+                    acc = torch.addmm(acc, b[k, i].T, a[j, k].T)
+                out[j, i] = acc.T
+
+        def of_batches(a, b, start, out):
+            lefts = a[None, :, :].expand(2, -1, -1)
+            rights = b.view(128, 2, 64).permute(1, 0, 2)
+            sums = out.view(128, 2, 64).permute(1, 0, 2)
+            for batch, i, j in hl.tile([2, 128, 64], block_size=[1, None, None]):
+                acc = hl.zeros([batch, i, j], dtype=torch.float16)
+                for k in hl.tile(128):
+                    acc = torch.baddbmm(acc, lefts[batch, i, k], rights[batch, k, j])
+                sums[batch, i, j] = acc
+
+        # 256 * 256 is infinite in fp16, and so is the sum over the first tile of K.
+        a = torch.full((128, 128), 256.0, device=DEVICE, dtype=torch.float16)
+        b, start = torch.zeros_like(a), torch.ones_like(a)
+        b[0], b[1], b[-1] = 256, 0.0625, -256
+        for kernel, result in (
+            (from_zeros, 16),
+            (from_memory, 34),
+            (from_a_constant, 16.09375),
+            (with_transposed_factors, 17),
+            (of_batches, 16),
+        ):
+            with self.subTest(kernel=kernel.__name__):
+                out = torch.full_like(a, -1)
+                bound = helion.kernel(static_shapes=True)(kernel)
+                output_only(bound, (a, b, start, out), block_sizes=[32, 32, 32])
+                self.assertTrue(torch.equal(out, torch.full_like(out, result)))
 
     def test_torch_matmul_3d(self):
         @helion.kernel(static_shapes=True)
@@ -1531,8 +1591,6 @@ class TestDot(RefEagerTestBase, TestCase):
 REF_EAGER_TEST_FAILURES = {
     "test_input_float8_e5m2_acc_None_dynamic_shape": "Matmul with float8_e5m2 dtype not supported in ref eager mode",
     "test_input_float8_e5m2_acc_None_static_shape": "Matmul with float8_e5m2 dtype not supported in ref eager mode",
-    "test_input_float8_e5m2_acc_float16_dynamic_shape": "Matmul with float8_e5m2 dtype not supported in ref eager mode",
-    "test_input_float8_e5m2_acc_float16_static_shape": "Matmul with float8_e5m2 dtype not supported in ref eager mode",
     "test_input_float8_e5m2_acc_float32_dynamic_shape": "Matmul with float8_e5m2 dtype not supported in ref eager mode",
     "test_input_float8_e5m2_acc_float32_static_shape": "Matmul with float8_e5m2 dtype not supported in ref eager mode",
     "test_input_float8_e5m2_acc_int32_dynamic_shape": "Matmul with float8_e5m2 dtype not supported in ref eager mode",
@@ -1595,15 +1653,6 @@ for input_dtype, acc_dtype, static_shapes_option in itertools.product(
                 and torch.cuda.get_device_capability(0)[0] < 9
             ),
             reason=REF_EAGER_TEST_FAILURES_FP8_E4M3FN_LOW_COMPUTE_CAP[test_name],
-        )(_test_func)
-
-    # Additional ref eager skips for unsupported accumulator/input combos
-    if acc_dtype is torch.float16 and input_dtype in (
-        torch.bfloat16,
-        torch.float32,
-    ):
-        _test_func = skipIfRefEager(
-            "float16 accumulator not supported for bf16/f32 in ref eager mode"
         )(_test_func)
 
     setattr(TestDot, test_name, _test_func)
