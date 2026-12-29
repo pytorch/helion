@@ -35,6 +35,7 @@ from ..device_ir import RootGraphInfo
 from ..device_ir import control_flow_parent_entries
 from ..inductor_lowering import ReductionLowering
 from ..matmul_utils import matmul_contraction_block_ids
+from .emitters.lane_packets import _CUTE_VECTOR_UNROLL_DTYPES
 from .indexing import is_cute_unit_stride_iota_index
 from .matmul_utils import SHAPE_QUERY_TARGETS
 
@@ -135,8 +136,7 @@ def rows_loaded_under_a_mask(graphs: Iterable[GraphInfo]) -> set[int]:
         block_id
         for info in graphs
         for node in info.graph.find_nodes(op="call_function", target=memory_ops.load)
-        if (node.args[2] if len(node.args) > 2 else node.kwargs.get("extra_mask"))
-        is not None
+        if _extra_mask(node) is not None
         for block_id in _rows_of(node)
     }
 
@@ -157,6 +157,51 @@ def loads_rows_by_index(device_ir: DeviceIR) -> bool:
     )
 
 
+def rows_that_may_load_packets(device_ir: DeviceIR) -> set[int]:
+    """The blocks of the rows, by canonical id, that ``reduction_loops`` can roll, that
+    a load reads through an index tensor or under a mask, and whose loads may all be
+    packets.  Two kinds of loads are not: those of a type that has none in a row
+    (``_CUTE_VECTOR_UNROLL_DTYPES``; bool has them under ``cute_bool_byte_packets``
+    alone), and those whose index or mask is computed, in the graph of the load, from
+    another load along the row (``table[column, labels[tile, :]]``).  One of them
+    keeps a load per lane in the row, and takes out every row of its block: tile loops
+    whose rows have one length share a block."""
+    env = CompileEnvironment.current()
+    rolled = {
+        env.canonical_block_id(block_id)
+        for block_id in env.config_spec.rollable_reduction_block_ids()
+    }
+    found: set[int] = set()
+    by_element: set[int] = set()
+    for info in device_ir.graphs:
+        for node in info.graph.find_nodes(op="call_function", target=memory_ops.load):
+            mask = _extra_mask(node)
+            placed = [*filter(_places_elements, _subscript(node))]
+            for row in _rows_of(node) & rolled:
+                if node.meta["val"].dtype not in _CUTE_VECTOR_UNROLL_DTYPES or any(
+                    _loaded_along(value, row) for value in (*placed, mask)
+                ):
+                    by_element.add(row)
+                elif mask is not None or any(row in _rows_of(at) for at in placed):
+                    found.add(row)
+    return found - by_element
+
+
+def _loaded_along(value: object, row: int) -> bool:
+    """Whether ``value`` is computed from a load that spans ``row``, in its graph."""
+    seen: set[Node] = set()
+    pending = [value]
+    while pending:
+        node = pending.pop()
+        if not isinstance(node, Node) or node in seen:
+            continue
+        seen.add(node)
+        if node.target is memory_ops.load and row in _rows_of(node):
+            return True
+        pending.extend(node.all_input_nodes)
+    return False
+
+
 def _holds_scales(node: Node) -> bool:
     """Whether the value of ``node`` is only the scales of ``hl.dot_scaled``, one for
     32 columns of an operand, which the product reads where it needs them."""
@@ -170,6 +215,10 @@ def _holds_scales(node: Node) -> bool:
 def _subscript(node: Node) -> Sequence[object]:
     index = node.args[1] if len(node.args) > 1 else None
     return index if isinstance(index, (list, tuple)) else ()
+
+
+def _extra_mask(node: Node) -> object:
+    return node.args[2] if len(node.args) > 2 else node.kwargs.get("extra_mask")
 
 
 def _places_elements(index: object) -> bool:

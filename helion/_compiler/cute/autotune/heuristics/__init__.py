@@ -203,6 +203,8 @@ from .cute_grouped_rna import CuteGroupedRnaHeuristic
 from .cute_grouped_rna import interleave_grouped_rna_seeds
 from .cute_host_paired_sum import CuteHostPairedSumHeuristic
 from .cute_host_paired_sum import add_host_sum_seeds
+from .cute_indexed_row_packets import CuteIndexedRowPacketsHeuristic
+from .cute_indexed_row_packets import indexed_row_packet_seed_configs
 from .cute_integer_loop_reduction import CuteIntegerLoopReductionHeuristic
 from .cute_integer_loop_reduction import register_integer_loop_reduction_coverage
 from .cute_l2_row_swizzle import register_l2_row_swizzle_coverage
@@ -1007,6 +1009,12 @@ def postprocess_seed_configs(
         if reload_seed is not None:
             configs.append(reload_seed)
             env.config_spec.autotuner_heuristics.append(CuteWideRowReloadHeuristic.name)
+    # The seeds that roll a row read through an index or under a mask, again with
+    # its loads as packets under a predicate, after every family that rolls one.
+    indexed_rows = indexed_row_packet_seed_configs(env, device_ir, configs)
+    if indexed_rows:
+        configs.extend(indexed_rows)
+        env.config_spec.autotuner_heuristics.append(CuteIndexedRowPacketsHeuristic.name)
     CuteTransposedStoreSeedsHeuristic.lower_staged_floors(env, device_ir, configs)
     # On dual-B, gathered-A, pointwise A-prologue, and grouped-epilogue binds
     # where at least one worklist seed survived, ``surface.py`` locks
