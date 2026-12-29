@@ -9806,29 +9806,28 @@ inputs with two seeds, six element layouts and three loop layouts.
 
 ## kernel-timer-trace-falls-one-event-short-under-load
 
-- Area: the kernel timer in `helion/autotuner/benchmarking.py`, which
-  reads the CUDA activity trace (`_traced_flush_events`,
-  `_do_bench_kernel_durations`) and backs better-benchmark's
-  `--cold-timer trace`, NVIDIA devices.
-- What is wrong: a profiling session's trace sometimes comes back one
-  event short, and the timer refuses it.
-  `test_a_trace_cold_round_reads_a_graph_from_the_kernel_trace` in the
-  GPU lane's form (`HELION_BACKEND=triton pytest -n 11 -m '(not cpu_only or
-  cuda) and not slow' test/test_better_benchmark.py`), beside a
-  CPU-heavy job on a 184-core H100 host, failed 1 of 10 runs on
-  `origin/main` and 1 of 10 with the change adding this entry. Errors
-  were "the CUDA activity trace shows 3 events for two flushed markers"
-  or "kernel timer could not split 399 trace events into 100 flushed
-  calls" (`KernelTraceUnreadable`). Serially without the extra job it
-  passed 10 of 10 on each tree. Whether CUPTI, Kineto or torch.profiler
-  drops the event is not known.
-- Since: on `main` when the entry was added; the test came with fc994c57a
-  (#4642), the window's split with 5737deda5 (#4347).
-- Why deferred: a fix must find the cause in the profiler's activity
-  collection or add a retry or warm-up session. Either changes the
-  autotuner's kernel timer, and judging it takes repeated GPU runs under
-  load.
-- Pinned by: none; the test above fails when a trace comes back short.
+- Area: NVIDIA CUDA activity traces in `helion/autotuner/benchmarking.py`,
+  outside the cold timer's repeated graph replays behind a pin release.
+- What is wrong: A profiler session can lose an activity under load
+  (3 of 4 or 399 of 400 events on H100, `main` 4c10a917f). Simulating
+  the loss with `stand_in_trace` on `main` 161507efc, dropping a marker
+  from two runs of [flush, marker, work] or [flush, work, marker] cached
+  a failed calibration for that sequence or general prelude. A missing
+  marker also made windows with sequence work, a general prelude,
+  `grad_to_none`, ordinary fixed repetitions or a single-call probe
+  unreadable. Multi-kernel calls can silently read short in both adaptive
+  and fixed windows. Drop the last B from three [flush, marker, A, B]
+  calls with A taking 1 us, a 10 ns gap and B taking 3 us, and
+  `_kernel_trace_samples` gives 1 us for the last call instead of 4.01 us.
+- Since: present on `main` when listed. The window split came with
+  5737deda5 (#4347).
+- Why deferred: Ordinary calls and preludes can legitimately vary their
+  launches. A retry can repeat side effects or exceed a fixed call budget.
+  Distinguishing lost activities from real variation needs a reliable
+  signal from the profiler or independent launch accounting. The cause of
+  the loss in the profiler remains unknown.
+- Pinned by: `test_kernel_timer_bounds_retries_of_short_windows` checks
+  that fixed calls and single-call probes are not repeated.
 
 ## inductor-var-mean-nonfinite-mean
 
