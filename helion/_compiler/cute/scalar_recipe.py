@@ -146,26 +146,30 @@ PURE_DECODE_HELPERS = frozenset(
         "_cute_fp8e4m3fn_x2_to_float32",
     }
 )
+# Those whose value has the type that their operands share: torch.fmax and
+# torch.fmin (``_cute_numeric_extremum``) among them.
+OPERAND_TYPED_HELPERS = frozenset(
+    {
+        "_cute_copysign",
+        "_cute_gelu_erf_exact_f32x2",
+        "_cute_hypot",
+        "_cute_numeric_extremum",
+        "_cute_python_mod",
+    }
+)
 # Every pure helper generated code may call: the decode helpers, Python's
 # modulo, the trace-time numeric conversion at a dynamic if-join
 # (``join_cast.py``) and the bitwise copysign (``copysign.py``).  Shared with
 # ``tile_strategy``'s relocation proofs.
-PURE_HELPERS = PURE_DECODE_HELPERS | {
-    "_cute_copysign",
-    "_cute_hypot",
-    "_cute_join_cast",
-    "_cute_python_mod",
-}
-# Pure functions of FP32 scalars as well: torch.fmax and torch.fmin, and the
-# forms of torch.erf() and others in ``epilogue_helpers.py``.
+PURE_HELPERS = PURE_DECODE_HELPERS | OPERAND_TYPED_HELPERS | {"_cute_join_cast"}
+# Pure functions of FP32 scalars as well: the forms of torch.erf() and others in
+# ``epilogue_helpers.py``.
 _RECIPE_HELPERS = PURE_HELPERS | {
     "_cute_bf16_roundtrip_f32x2",
     "_cute_erf_exact_f32x2",
     "_cute_exp_exact_f32x2",
-    "_cute_gelu_erf_exact_f32x2",
     "_cute_gelu_tanh_exact_f32x2",
     "_cute_log1p_exact_f32x2",
-    "_cute_numeric_extremum",
     "_cute_sigmoid_approx_ftz_f32",
     "_cute_silu_exact_f32x2",
     "_cute_tanh_exact_f32x2",

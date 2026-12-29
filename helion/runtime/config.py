@@ -141,6 +141,8 @@ CuteAffineScanScheduleLiteral = Literal[
     "direct_m16n16_v1",
 ]
 CuteHostPairedSumLiteral = Literal["off", "mapped", "narrow", "epilogue"]
+CuteReductionRowValuesLiteral = Literal["stage", "register"]
+CuteReductionRepeatedLoadsLiteral = Literal["row", "block"]
 CutePdlReleaseLiteral = Literal[
     "auto", "entry", "none", "exit", "last_wave", "loader_tail", "launch"
 ]
@@ -231,6 +233,8 @@ class Config(Mapping[str, object]):
         cute_privatize_atomics: bool | None = None,
         cute_packet_prefetch: int | None = None,
         cute_reduction_pipeline_depth: int | None = None,
+        cute_reduction_row_values: CuteReductionRowValuesLiteral | None = None,
+        cute_reduction_repeated_loads: CuteReductionRepeatedLoadsLiteral | None = None,
         cute_host_paired_sum: CuteHostPairedSumLiteral | None = None,
         num_warps: int | None = None,
         num_stages: int | None = None,
@@ -1227,8 +1231,23 @@ class Config(Mapping[str, object]):
                 Requires cute_proven_bounds and storage-disjointness proof.
             cute_reduction_pipeline_depth: Shared-memory ring depth (2 or 4) for
                 the proved CuTe pipelined resident-reduction schedule. Defaults
-                to 2. Depth 4 prefetches three row groups ahead and requires
-                enough shared memory for all four slots and reduction scratch.
+                to 2. Depth 4 prefetches three row groups ahead. A tensor whose
+                slots do not fit into the shared memory beside the others and
+                the reduction scratch is loaded from global memory instead, and
+                a config that stages no row is refused.
+            cute_reduction_row_values: Where the pipelined resident-reduction
+                schedule keeps a row's own values (its mean or scale, one
+                element a row) until the row runs. ``"stage"`` (the default)
+                has one thread copy them to shared memory beside the row, if
+                they fit there; ``"register"`` has every thread load them ahead
+                into registers, which the features' copies do not wait for.
+            cute_reduction_repeated_loads: How often the resident-reduction
+                schedules load what every row reads alike (a normalization's
+                weight). ``"row"`` (the default) loads it for each row,
+                ``"block"`` once for all rows of the block, into registers or
+                into the stage, as ``cute_reduction_reloads`` says. Each row
+                loads it all the same where it does not fit into the stage, and
+                in the ``"resident"`` schedule with ``"gmem"``.
             cute_host_paired_sum: Fuse a proved host FP32 sum(0)/cast pair or
                 terminal sum/cast. ``"off"`` (the default) retains Torch calls;
                 ``"mapped"`` and ``"narrow"`` change independent-column
@@ -1436,6 +1455,8 @@ class Config(Mapping[str, object]):
             "cute_privatize_atomics": cute_privatize_atomics,
             "cute_packet_prefetch": cute_packet_prefetch,
             "cute_reduction_pipeline_depth": cute_reduction_pipeline_depth,
+            "cute_reduction_row_values": cute_reduction_row_values,
+            "cute_reduction_repeated_loads": cute_reduction_repeated_loads,
             "cute_host_paired_sum": cute_host_paired_sum,
             "num_warps": num_warps,
             "num_stages": num_stages,

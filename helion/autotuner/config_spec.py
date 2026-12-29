@@ -1564,6 +1564,12 @@ class ConfigSpec:
         # Device-IR facts enable this only for plausible in-place 16-bit state
         # updates. Generated-AST matching is stricter and remains authoritative.
         self.cute_resident_reduction_blocks: set[int] = set()
+        # Whether such a row loop loads a value of the row's own, which
+        # ``cute_reduction_row_values`` keeps in the stage or in registers.
+        self.cute_resident_row_values = False
+        # Whether it loads something for each row alike, which
+        # ``cute_reduction_repeated_loads`` loads once per row or per block.
+        self.cute_resident_repeated_loads = False
         self.cute_sequence_reduction_blocks: set[int] = set()
         # Persistent reduction blocks whose device IR admits the register-tile
         # lane nesting and whose extent is static (``DeviceIR`` fills this in;
@@ -6159,20 +6165,30 @@ class CuteReductionReloadSpec(_BlockIdItem):
     reduction.
 
     The resident reduction schedules (``cute_reduction_schedule``
-    ``"resident"`` and ``"pipelined"``) hold a row's values in a register
-    fragment whatever the mode, but for ``"gmem"``: the row's second pass
-    then computes the first pass's values of each feature again, on the
-    row's loads, which come from the stage under ``"pipelined"`` and from
-    global memory otherwise.  Three rows keep their registers under
-    ``"gmem"`` as well: a row of the deferred serial row schedule, a row whose
-    second pass reads a value computed from a carry, and a row whose
-    reloading pass fails a proof that the holding pass passes (a row group
-    runs a row's own statements again for each of its rows, which it proves
-    for statements that load nothing and compute an integer or a boolean or
-    assign a floating-point literal: a group that would run an FP16 value of
-    the row again keeps its registers).  A row that the holding pass refuses
-    can compile under ``"gmem"``: that pass keeps FP32 values only, and the
-    reloading one computes a boolean of the feature again.
+    ``"resident"`` and ``"pipelined"``) sweep a row's features once more than
+    they have sums that depend on each other, and hold the floating-point
+    values that a later sweep reads in register fragments whatever the mode,
+    but for ``"gmem"`` (a mask or an integer is computed again in every mode,
+    its load included):
+    each sweep then computes the values of the earlier ones that it reads
+    again, on the row's loads, which come from the stage under
+    ``"pipelined"``, as far as the shared memory holds the row, and from global
+    memory otherwise.  Three rows keep their
+    registers under ``"gmem"`` as well: a row of the deferred serial row
+    schedule, a row whose later sweep reads a value computed from a carry,
+    and a row whose reloading sweeps fail a proof that the holding ones pass
+    (a row group runs a row's own statements again for each of its rows,
+    which it proves for statements that load nothing and compute an integer
+    or a boolean or assign a floating-point literal: a group that would run
+    an FP16 value of the row again keeps its registers).
+
+    The mode also places what every row reads alike (RMSNorm's weight) under
+    ``cute_reduction_repeated_loads`` ``"block"``; without it each row loads
+    it again.  ``"register"`` loads it once per block into a register fragment.
+    ``"pipelined"`` stages it once, for all rows of the block, under
+    ``"auto"`` and ``"gmem"``, if it fits beside the rows; else each row loads
+    it.  ``"resident"``, which stages nothing, takes
+    ``"auto"`` for ``"register"`` and loads it for each row under ``"gmem"``.
     """
 
     def __init__(self, *, block_id: int) -> None:

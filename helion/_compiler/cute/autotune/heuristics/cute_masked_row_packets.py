@@ -71,7 +71,7 @@ so there is no seed: for a concatenation of 20 and 28 channels, a part read
 from an offset of 20 or of 24 spelled as 1 and 23, a kernel of dynamic
 shapes (the bounds are symbols), 8-byte elements, a gather along the row,
 an operand of one element broadcast along it or of none, a load of what the
-kernel has just stored or behind an ``hl.device_print`` or an exact GELU.
+kernel has just stored or behind an ``hl.device_print``.
 Nor is there one for fp16, whose masked packets load from an anchor and
 select every lane, for integer rows, whose packets the seeds of this
 backend do not vouch for, for a mask of one value per row, which is not a
@@ -98,7 +98,6 @@ from torch.fx import Node
 
 from ....._utils import next_power_of_2
 from .....exc import InvalidConfig
-from .....language._gelu_tanh_approx import _gelu_erf
 from .....language.memory_ops import load
 from .....runtime.config import Config
 from ....autotuner_heuristics.registry import AutotunerHeuristic
@@ -276,19 +275,13 @@ def _loads_precede_effects(device_ir: DeviceIR) -> bool:
     order code generation lowers them (``codegen_node_order``).  Such a
     node is a store, any other call that the graph keeps for its effect
     (``is_impure_node``: an ``hl.device_print``) except the control flow
-    whose graphs the walk enters, and an exact GELU.  The lowering loads a
-    packet above the statements of its lane loop's body, which it does only
-    where every statement ahead of the load is proven not to write the
-    loaded tensor (``memory_ops._cute_tile_unroll_hoist_allowed``): a load
-    of what the kernel has just stored reads elements, and so does one
-    behind a store to a tensor that may share its buffer or behind a
-    statement whose effect the lowering does not know.  A print is one, and
-    so is the exact GELU (``_gelu_erf``), a pure op that the lowering emits
-    as a call of a helper it does not prove free of effects
-    (``_cute_gelu_erf_exact_f32x2``); the tanh form is inline arithmetic.
-    The op is named here because the graph shows the op and not the
-    statement: another that came to be emitted through such a helper would
-    have to be named too.
+    whose graphs the walk enters.  The lowering loads a packet above the
+    statements of its lane loop's body, which it does only where every
+    statement ahead of the load is proven not to write the loaded tensor
+    (``memory_ops._cute_tile_unroll_hoist_allowed``): a load of what the
+    kernel has just stored reads elements, and so does one behind a store to
+    a tensor that may share its buffer or behind a statement whose effect the
+    lowering does not know, such as a print.
 
     The reading is narrower than the lowering.  It proves no two tensors
     apart, so a store to a fresh output between two loads, which keeps
@@ -314,9 +307,7 @@ def _loads_precede_effects(device_ir: DeviceIR) -> bool:
         if node.target is load:
             if effect:
                 return False
-        elif node.target is _gelu_erf or (
-            is_impure_node(node) and not control_flow_child_graph_ids(node)
-        ):
+        elif is_impure_node(node) and not control_flow_child_graph_ids(node):
             effect = True
     return True
 

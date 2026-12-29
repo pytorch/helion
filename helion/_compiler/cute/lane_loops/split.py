@@ -26,6 +26,8 @@ from typing import NoReturn
 from typing import cast
 import weakref
 
+import torch
+
 from .... import exc
 from ...ast_extension import create
 from ...ast_extension import expr_from_string
@@ -39,6 +41,7 @@ from ...ast_read_writes import ReadWrites
 from ...compile_environment import CompileEnvironment
 from ...device_function import DeviceFunction
 from ...device_function import TensorArg
+from ...host_function import HostFunction
 from ...host_function import NoCurrentFunction
 from ...tile_strategy import _clone_lane_loop_with_body
 from ...tile_strategy import _current_uniform_comparison
@@ -132,8 +135,6 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from collections.abc import Mapping
     from collections.abc import Sequence
-
-    import torch
 
     from ...device_ir import DeviceIR
     from ..tile_bounds import SerialRangeFacts
@@ -1646,25 +1647,8 @@ def _split_one_lane_loop(
     consume_carry_indices: set[int] = set()
     if all_carry_indices and running_sum is None:
         for index in sorted(all_carry_indices):
-            indices, _written = _backward_slice(
-                body[:index], set(ReadWrites.from_ast(body[index]).reads), rename_groups
-            )
-            single_slice = {index, *indices}
-            has_invalid_carry_effect = any(
-                _contains_unduplicatable_op(body[stmt_index])
-                or (stmt_index != index and _has_side_effect(body[stmt_index]))
-                for stmt_index in single_slice
-            ) or any(
-                stmt_index > marker_index
-                and rename_groups.get(marker.input_name, marker.input_name)
-                in {
-                    rename_groups.get(name, name)
-                    for name in ReadWrites.from_ast(body[stmt_index]).writes
-                }
-                for marker_index, marker in markers
-                for stmt_index in single_slice
-            )
-            if has_invalid_carry_effect:
+            single_slice = _lane_carry_slice(body, index, markers, rename_groups)
+            if single_slice is None:
                 # Rebinding a reduction's input behind its marker, or an
                 # unduplicatable / side-effecting carry producer, cannot run in
                 # either pass: leave it unexempted so owner guards refuse it.
@@ -3415,6 +3399,92 @@ def _split_staged_matmul_lane_reductions(
     return [*prefix, *scheduled] if scheduled is not None else None
 
 
+def _appends_to_own_list(stmt: ast.AST, definitions: Mapping[str, ast.AST]) -> bool:
+    """Whether ``stmt`` appends to a Python list that the thread made empty
+    ahead of its lanes, by the names' ``definitions`` there."""
+    match stmt:
+        case ast.Expr(
+            value=ast.Call(func=ast.Attribute(value=ast.Name(id=name), attr="append"))
+        ):
+            made = definitions.get(name)
+            return isinstance(made, ast.List) and not made.elts
+    return False
+
+
+def _indexes_by_a_static_size() -> bool:
+    """Whether an index tensor of the kernel has a dim whose size is no block's::
+
+        for r in hl.tile(rows):
+            at = r.index[None, :, None] + rows * s.index[:, None, None]
+            v = flat[hl.arange(96) + 128 * at]  # [s, r, 96]
+            z = v - v.sum(-1, keepdim=True)
+            out[s, r, :] = z - z.sum(-1, keepdim=True)
+            acc = acc + z.sum(1)
+
+    A row can run on more lanes than it has elements.  An access finds the mask that
+    leaves the others out by the sizes in its index: a slice has the size of the sum's
+    block, but the 96 is a plain number here.  With 32 threads of 8 lanes::
+
+        v = (flat.iterator + v_5 * ...).load() if v_5 < 1920 else Float32(0)
+        sum_1_lane_acc = sum_1_lane_acc + v
+
+    The sum has no mask of its own, since a load gives 0 past a row, and adds what lies
+    there.  A store can write there (``KNOWN_GAPS.md``,
+    ``cute-row-at-an-index-of-static-size-without-its-mask``).
+
+    The number of lanes would not tell the rows that fill them: where no slice has the
+    row's length, ``hl.full([100], 1)`` is a row of 128 for the sum too."""
+    from ....language.atomic_ops import ATOMIC_OPS
+    from ....language.memory_ops import load
+    from ....language.memory_ops import store
+
+    try:
+        graphs = HostFunction.current().device_ir.graphs
+    except NoCurrentFunction:
+        # Statements without a kernel: nothing shows that they have none.
+        return True
+    env = CompileEnvironment.current()
+    return any(
+        env.get_block_id(size) is None and not env.known_equal(size, 1)
+        for info in graphs
+        for node in info.graph.nodes
+        if node.target in (load, store) or node.target in ATOMIC_OPS
+        for index in cast("Sequence[object]", node.args[1])
+        if isinstance(index, torch.fx.Node)
+        and isinstance(value := index.meta["val"], torch.Tensor)
+        for size in value.shape
+    )
+
+
+def _lane_carry_slice(
+    body: list[ast.AST],
+    index: int,
+    markers: list[tuple[int, _LaneReduceMarker]],
+    rename_groups: dict[str, str],
+) -> set[int] | None:
+    """The statements computing a private hand-back, if safe in a lane pass."""
+    indices, _written = _backward_slice(
+        body[:index], set(ReadWrites.from_ast(body[index]).reads), rename_groups
+    )
+    single_slice = {index, *indices}
+    if any(
+        _contains_unduplicatable_op(body[i])
+        or (i != index and _has_side_effect(body[i]))
+        for i in single_slice
+    ) or any(
+        i > marker_index
+        and rename_groups.get(marker.input_name, marker.input_name)
+        in {
+            rename_groups.get(name, name)
+            for name in ReadWrites.from_ast(body[i]).writes
+        }
+        for marker_index, marker in markers
+        for i in single_slice
+    ):
+        return None
+    return single_slice
+
+
 def _split_dependent_lane_reductions(
     loop: ast.For,
     lane_var: str,
@@ -3544,8 +3614,31 @@ def _split_dependent_lane_reductions(
         stmt for idx, stmt in enumerate(body) if idx not in marker_indices
     ]
     keep_indices = _live_phase2_indices(consume_candidates)
+    # The final pass of a dependent reduction also hands back a lane's
+    # values to the next trip of the enclosing loop. For example, after
+    # centering each row then summing its squares, the tile may collect
+    #     acc_lane_next = []
+    #     for lane in ...:
+    #         ...
+    #         acc_lane_next.append(acc)
+    # The thread has made the list, so every lane of every thread appends its
+    # own value: no store with one owning thread, which is what the generic check
+    # takes a call for. The value needs the same proof as for independent
+    # reductions. This keeps the conservative check for a rebind even though
+    # each dependent sum only sees the statements up to its own marker.
+    hand_backs = {
+        id(stmt)
+        for index, stmt in enumerate(body)
+        if _appends_to_own_list(stmt, scalar_defs_before.get(id(stmt), {}))
+        and _lane_carry_slice(body, index, markers, rename_groups) is not None
+    }
+    if hand_backs and _indexes_by_a_static_size():
+        # No thread owns these calls below then, and the config is refused.
+        hand_backs = set()
     varying_indices = {
-        idx for idx, stmt in enumerate(consume_candidates) if is_lane_varying(stmt)
+        idx
+        for idx, stmt in enumerate(consume_candidates)
+        if is_lane_varying(stmt) or id(stmt) in hand_backs
     }
     once_indices = {
         idx for idx, stmt in enumerate(consume_candidates) if id(stmt) in between
@@ -3565,12 +3658,16 @@ def _split_dependent_lane_reductions(
         lane_varying_stmt = idx in varying_indices
         if (lane_varying_stmt and idx not in keep_indices) or idx in once_indices:
             continue
-        owner_exprs = _lane_reduction_owner_exprs_for_statement(
-            stmt,
-            markers,
-            marker_dependencies,
-            thread_axes_before.get(id(stmt), thread_axis_names),
-            scalar_defs_before.get(id(stmt), {}),
+        owner_exprs = (
+            []
+            if id(stmt) in hand_backs
+            else _lane_reduction_owner_exprs_for_statement(
+                stmt,
+                markers,
+                marker_dependencies,
+                thread_axes_before.get(id(stmt), thread_axis_names),
+                scalar_defs_before.get(id(stmt), {}),
+            )
         )
         cloned = _guard_stmt_with_owner(stmt, owner_exprs)
         if lane_varying_stmt:
@@ -6572,9 +6669,11 @@ def _lane_carry_nest(
     statements other than the carried values' initializers are rerun where a
     lane needs them (``_rerun_copy``), those reading no lane value once
     before the serial loop.  The hand-backs (``next.append``) are tagged
-    ``HELION_LANE_CARRY_ATTR``: the split runs hand-backs that read no lane
-    reduction, with the producers of their values, in its accumulate pass, and
-    keeps hand-backs that read a finalized lane reduction in its consume pass.
+    ``HELION_LANE_CARRY_ATTR``. For independent reductions the split runs
+    hand-backs that read no lane reduction, with the producers of their
+    values, in its accumulate pass, and keeps hand-backs that read a
+    finalized lane reduction in its consume pass. For dependent reductions
+    all proven hand-backs run in the final consume pass.
 
     Returns ``None`` for any other shape, and the reason when the nest has
     carried values but the single nest is not proven to compute what the
@@ -6598,9 +6697,7 @@ def _lane_carry_nest(
       suffix, may read first; names one pending rename merges,
       ``rename_groups``, are one value) that each have one initializer in
       the prefix, read by no other prefix statement, and only plain
-      top-level assignments in the serial body (carried values reading no
-      reduction run in the accumulate pass ahead of reduction finalization;
-      carried values reading a finalized reduction update in the consume pass);
+      top-level assignments in the serial body;
     * reductions whose input no statement behind them binds again (the
       accumulate pass reads it behind the carried values' producers);
     * memory accesses the new order leaves alone

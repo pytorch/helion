@@ -13,6 +13,8 @@ import sympy
 import torch
 
 from ....._compat import num_compute_units
+from .....language import _tracing_ops
+from .....language.memory_ops import load as language_load
 from .....runtime.config import Config
 from ....autotuner_heuristics.registry import AutotunerHeuristic
 from ... import target_facts
@@ -20,6 +22,7 @@ from ...loop_nesting import tile_loop_paths
 from ...thread_budget import MAX_THREADS_PER_BLOCK
 from ..search_surface import host_sum_choices
 from .cute import _seq_config_list
+from .cute_nest_storage import block_dims
 from .cute_nest_storage import host_tensor_accesses
 from .cute_nest_storage import inputs
 from .cute_nest_storage import proven_apart
@@ -176,8 +179,8 @@ def _staged_rows(
 
     It shapes the seeds only (``_tiled_entries``, and the staged twins that
     ``_seed_configs`` plants).  The lowering charges the stage of each config
-    exactly and refuses the one that exceeds the shared memory
-    (``resident_reductions._plan``).
+    exactly, loads the rows that do not fit from global memory, and refuses a
+    config that stages none (``resident_reductions._plan``).
     """
     capacity = target_facts.per_cta_smem_capacity_bytes(env.device)
     limit = target_facts.static_smem_limit(env.config_spec.target_device_capability)
@@ -358,6 +361,58 @@ def _cta_rows(env: CompileEnvironment, plan: _ResidentPlan, coarse: int) -> int 
     return env.size_hint(rows) if isinstance(rows, (int, torch.SymInt)) else None
 
 
+def _block_symbol(env: CompileEnvironment, block: int) -> sympy.Expr:
+    """The size that a value's dim along ``block`` has."""
+    size = env.block_sizes[block].var
+    return cast(
+        "sympy.Expr",
+        size._sympy_() if isinstance(size, torch.SymInt) else sympy.Integer(size),
+    )
+
+
+def _row_loop_loads(
+    env: CompileEnvironment, device_ir: DeviceIR, plan: _ResidentPlan
+) -> tuple[bool, bool]:
+    """Whether the row loop loads a value of the row's own (a mean, a scale)
+    that the lowering places: one without the feature dim, at an index that
+    follows the row and that no load gives. And whether it loads
+    something for each row alike (a weight): at an index that does not follow
+    the row."""
+    from ....device_ir import ForLoopGraphInfo
+
+    features = _block_symbol(env, plan.reduction_block)
+    row = _block_symbol(env, plan.row_block)
+
+    def follows_row(value: object) -> bool:
+        if isinstance(value, torch.SymInt):
+            return value._sympy_() == row
+        return block_dims(value, row, None) > 0
+
+    own = repeated = False
+    for info in device_ir.graphs:
+        if not isinstance(info, ForLoopGraphInfo) or plan.row_block not in (
+            info.block_ids
+        ):
+            continue
+        for node in info.graph.nodes:
+            value = node.meta.get("val")
+            if (
+                node.target is not language_load
+                or not isinstance(tensor := node.args[0], torch.fx.Node)
+                or tensor.target is not _tracing_ops._host_tensor
+                or not isinstance(value, torch.Tensor)
+            ):
+                continue
+            index = inputs(node) - {node}
+            if any(entry.target is language_load for entry in index):
+                continue
+            if not any(follows_row(entry.meta.get("val")) for entry in index):
+                repeated = True
+            elif not block_dims(value, features, plan.features):
+                own = True
+    return own, repeated
+
+
 class CuteResidentReductionHeuristic(AutotunerHeuristic):
     """A structural superset; the AST matcher proves effects and carries."""
 
@@ -455,6 +510,9 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
             return frozenset()
         spec = env.config_spec
         spec.cute_resident_reduction_blocks.add(plan.reduction_block)
+        own, repeated = _row_loop_loads(env, device_ir, plan)
+        spec.cute_resident_row_values |= own
+        spec.cute_resident_repeated_loads |= repeated
         if _plan_blocks(spec, plan) and not _rows_subdivide_coarse(spec, plan):
             # One coarse index per CTA is the only coarse tile the resident
             # lowering schedules in this form (``_coarse_tile``), below the
@@ -481,26 +539,23 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
     def _admits_rows(
         env: CompileEnvironment, device_ir: DeviceIR, plan: _ResidentPlan
     ) -> bool:
-        """What the device IR shows of the stores and carries the resident
-        lowering proves whatever the config (``resident_reductions._plan``):
+        """Whether the resident families seed the kernel: a conservative
+        subset of the rows that the lowering takes
+        (``resident_reductions._plan``), told from the device IR:
 
-        * The row loop holds exactly one store.  The lowering rematerializes
-          one row output per row: a row loop that stores two tensors (an
-          fp32 and a bf16 gradient, a row's two sums) or none is declined.
-        * Every store of the kernel, the row's and those after its loop,
-          writes a slice of features: a row sum stored once per row has no
-          feature vector to rematerialize.
-        * Every stored tensor is proven apart from every loaded one and
-          from the tensor of every other store (two partials stored into
-          the halves of one workspace are not), by the storage rule the
-          lowering applies (``cute_nest_storage.proven_apart``).
+        * The row loop holds exactly one store, and every store of the
+          kernel, the row's and those after its loop, writes a slice of
+          features.  The lowering also takes rows that store two tensors, or
+          a sum once per row.
+        * Every stored tensor is proven apart from every loaded one, which
+          the lowering needs too, and from the tensor of every other store,
+          by the storage rule the lowering applies
+          (``cute_nest_storage.proven_apart``).  The lowering also takes two
+          partials stored into the halves of one workspace.
         * No value the row loop carries is computed from a reduction along
-          the row: the schedule moves the reductions against the carries.
+          the row, which the lowering also takes.
 
-        Where one of them fails every seed of the resident families ends in
-        "resident reduction could not prove rectangular independent FP32
-        carries", so none is planted.  The knobs stay searchable on the
-        plan's structure.
+        The knobs stay searchable on the plan's structure.
         """
         from ....device_ir import ForLoopGraphInfo
 
@@ -755,6 +810,19 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
                     pid_type="flat",
                 )
             )
+            if spec.cute_resident_repeated_loads and (
+                reload or values is None or not _spills(plan.features, threads, values)
+            ):
+                # Once per block: RMSNorm's backward on a B200, fp32: 1.05x to
+                # 1.28x faster than a load per row on 15 seeds of 4096 features,
+                # 0.95x to 1.02x on 8 seeds of 256, so the search has both.  Not
+                # into registers that a thread does not have.
+                seeds[-1].config["cute_reduction_repeated_loads"] = "block"
+            if schedule == "pipelined" and spec.cute_resident_row_values:
+                # Faster on most seeds than one thread's copy into the stage
+                # (LayerNorm's backward on a B200, 12800 bf16 features: 42.6 us
+                # against 48.4 us; ``resident_reductions._RowValues``).
+                seeds[-1].config["cute_reduction_row_values"] = "register"
         return seeds or None
 
     @classmethod

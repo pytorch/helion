@@ -172,19 +172,20 @@ def test_default_modes_are_omitted_and_do_not_change_generated_source():
 def test_terminal_matcher_rejects_changed_math_extra_uses_and_narrow_products():
     source = "result = left * right\ncast = cutlass.BFloat16(result)\n(out.iterator + column).store(cast)"
     types = dict.fromkeys(("left", "right", "result"), "cutlass.Float32")
-    assert _terminal_output_product(ast.parse(source).body, types, {}) == "result"
+    body = ast.parse(source).body
+    assert _terminal_output_product(body, set(), types, {}) == "result"
+    # Not a value that the rows carry, nor a cast of the product that they do.
+    for carry in ("result", "cast"):
+        assert _terminal_output_product(body, {carry}, types, {}) is None
     for wrong in (
         source.replace("left * right", "left + right"),
         source.replace("cast =", "extra = result + left\ncast ="),
         source.replace("cast = cutlass.BFloat16(result)", "cast = result + right"),
     ):
-        assert _terminal_output_product(ast.parse(wrong).body, types, {}) is None
-    assert (
-        _terminal_output_product(
-            ast.parse(source).body, types | {"left": "cutlass.BFloat16"}, {}
-        )
-        is None
-    )
+        wrong_body = ast.parse(wrong).body
+        assert _terminal_output_product(wrong_body, set(), types, {}) is None
+    narrow = types | {"left": "cutlass.BFloat16"}
+    assert _terminal_output_product(body, set(), narrow, {}) is None
 
 
 class _Term:
