@@ -6,13 +6,16 @@ from __future__ import annotations
 
 import ast
 import textwrap
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from helion import exc
 from helion._compiler.cute.fold_lane_reductions import _exposed_reads
 from helion._compiler.cute.fold_lane_reductions import fold_lane_reductions
 from helion._compiler.cute.fold_lane_reductions import fold_site_key
+from helion._compiler.cute.hoist_loop_invariant_recip import hoist_loop_invariant_recips
 
 pytestmark = pytest.mark.cpu_only
 
@@ -97,14 +100,17 @@ def test_exposed_reads_keep_what_a_block_may_not_define(
     assert _exposed_reads(_statement(source)) == exposed
 
 
-def _fold(source: str) -> list[ast.stmt]:
+def _fold(source: str, *, fast_math: bool = False) -> list[ast.stmt]:
     """``fold_lane_reductions`` on ``source``, every warp reduction a site."""
     body = ast.parse(textwrap.dedent(source)).body
+    if fast_math:
+        body = hoist_loop_invariant_recips(body, fast_math=True)
     calls = [
         node
         for node in ast.walk(body[0])
         if isinstance(node, ast.Call)
-        and ast.unparse(node.func) == "cute.arch.warp_reduction_sum"
+        and ast.unparse(node.func)
+        in ("cute.arch.warp_reduction_sum", "cute.arch.warp_reduction_max")
     ]
     names = iter(range(1, 100))
     return fold_lane_reductions(
@@ -112,6 +118,194 @@ def _fold(source: str) -> list[ast.stmt]:
         {"lane_1": {fold_site_key(call) for call in calls}},
         lambda name: f"{name}{next(names)}",
     )
+
+
+def _pair_source(
+    *, fast_math: bool = False, doubled: bool = False, rebound: bool = False
+) -> str:
+    frame = "top + top" if doubled else "cute.math.max(lowest, top, propagate_nan=True)"
+    term = (
+        "cute.math.exp2(cutlass.Float32(shift) * 1.4426950408889634)"
+        if fast_math
+        else "cute.math.exp(shift)"
+    )
+    return f"""
+for tile_offset_1 in range(1):
+    for lane_1 in cutlass.range_constexpr(2):
+        packet = x[lane_1]
+        acc = cutlass.Float32(float('-inf'))
+        for v in cutlass.range_constexpr(4):
+            acc = cute.arch.fmax(acc, packet[v], nan=True)
+        top = cute.arch.warp_reduction_max(acc)
+        frame = {frame}
+        {"packet = y[lane_1]" if rebound else ""}
+        total = cutlass.Float32(0)
+        for v in cutlass.range_constexpr(4):
+            shift = packet[v] - frame
+            total = total + {term}
+        result = cute.arch.warp_reduction_sum(total)
+"""
+
+
+def test_pair_cache_reads_preserve_expression_grouping() -> None:
+    def folds(grouped: bool) -> bool:
+        value = "(packet[j] + 1000.0)" if grouped else "packet[j] + 1000.0"
+        source = (
+            _pair_source()
+            .replace(
+                "for v in",
+                "cache = cute.make_rmem_tensor((4,), cutlass.Float32)\n"
+                "        for j in",
+                1,
+            )
+            .replace(
+                "acc = cute.arch.fmax(acc, packet[v]",
+                "cache[j] = packet[j] + 1000.0\n"
+                f"            acc = cute.arch.fmax(acc, {value} * j",
+            )
+            .replace("packet[v] - frame", "cache[v] * v - frame")
+        )
+        code = ast.unparse(ast.fix_missing_locations(ast.Module(_fold(source), [])))
+        return "_pair_root" in code
+
+    assert not folds(False)
+    assert folds(True)
+
+
+def test_pair_rejects_a_loop_variable_shadowing_an_outer_value() -> None:
+    # The maximum subtracts a lane scalar, the sum an element position.
+    source = (
+        _pair_source()
+        .replace("for v in", "v = 1000 + lane_1\n        for j in", 1)
+        .replace("packet[v]", "packet[j] - v", 1)
+        .replace("packet[v] - frame", "packet[v] - v - frame")
+    )
+    code = ast.unparse(ast.fix_missing_locations(ast.Module(_fold(source), [])))
+    assert "_pair_root" not in code
+
+
+@pytest.mark.parametrize("fast_math", [False, True])
+@pytest.mark.parametrize(
+    "doubled,rebound,observe",
+    [
+        (False, False, False),
+        (True, False, False),
+        (False, True, False),
+        (False, False, True),
+    ],
+)
+def test_online_pair_extreme_frames(
+    fast_math: bool, doubled: bool, rebound: bool, observe: bool
+) -> None:
+    """Execute two packets of a single thread. Shuffles are identities."""
+    source = _pair_source(fast_math=fast_math, doubled=doubled, rebound=rebound)
+    if observe:
+        # The final shift must still use the global frame, including its floor.
+        source += "    observed[0] = shift\n"
+    body = _fold(source, fast_math=fast_math)
+    module = ast.fix_missing_locations(ast.Module(body, []))
+    code = compile(module, "<online pair>", "exec")
+    arch = SimpleNamespace(
+        warp_reduction_max=lambda x: x,
+        warp_reduction_sum=lambda x: x,
+        fmax=lambda x, y, **kwargs: np.maximum(x, y),
+    )
+    math = SimpleNamespace(
+        max=lambda x, y, **kwargs: np.maximum(x, y),
+        exp=np.exp,
+        exp2=np.exp2,
+    )
+    for low, high, floor in (
+        (-np.inf, -np.inf, -np.inf),
+        (-np.inf, -np.inf, 0.0),
+        (-np.inf, -1e4, -np.inf),
+        (-1000, 0, 0),
+        (-100, 0, -np.inf),
+        (-1e10, 0, -np.inf),
+        (-3e38, 0, -np.inf),
+        (0, 0, 2),
+        (1, 1, np.inf),
+        (1, np.inf, 0.0),
+    ):
+        x = np.array([[low] * 4, [high] * 4], dtype=np.float32)
+        y = np.zeros_like(x)
+        observed = np.empty(1, dtype=np.float32)
+        namespace = {
+            "x": x,
+            "y": y,
+            "observed": observed,
+            "lowest": np.float32(floor),
+            "cutlass": SimpleNamespace(Float32=np.float32, range_constexpr=range),
+            "cute": SimpleNamespace(arch=arch, math=math),
+        }
+        with np.errstate(all="ignore"):
+            exec(code, namespace)
+            top = x.max()
+            center = top + top if doubled else np.maximum(np.float32(floor), top)
+            expected = np.exp((y if rebound else x) - center).sum()
+            if observe:
+                np.testing.assert_equal(observed[0], x[-1, -1] - center)
+        np.testing.assert_allclose(namespace["result"], expected, rtol=1e-6)
+    assert ("_pair_root" in ast.unparse(module)) == (
+        not (doubled or rebound or observe)
+    )
+
+
+@pytest.mark.parametrize(
+    "old,new",
+    [
+        # The same operand spelling at a different index or over a shorter range.
+        ("packet[v]", "packet[0]"),
+        ("range_constexpr(4)", "range_constexpr(2)"),
+        ("shift = packet[v]", "v = 0\n            shift = packet[v]"),
+        # A packet overwritten before the max site.
+        ("top = ", "packet = y[lane_1]\n        top = "),
+        # Arithmetic and lossy casts can lower the bound, including in
+        # the reduction statement itself.
+        ("top = ", "acc = acc + acc\n        top = "),
+        ("top = ", "top = 2.0 * "),
+        ("warp_reduction_max(acc)", "warp_reduction_max(cutlass.Float16(acc))"),
+        ("result = ", "total = total + packet[0]\n        result = "),
+    ],
+)
+def test_pair_needs_the_same_elements_and_unmodified_accumulators(
+    old: str, new: str
+) -> None:
+    source = _pair_source()
+    assert old in source
+    code = ast.unparse(ast.Module(_fold(source.replace(old, new, 1)), []))
+    assert "_pair_root" not in code
+    assert code.count("cute.arch.warp_reduction_max(") == 1
+    assert code.count("cute.arch.warp_reduction_sum(") == 1
+
+
+@pytest.mark.parametrize(
+    "max_body,sum_body",
+    [
+        # A read before assignment sees the last value from the max loop.
+        ("value = packet[v]", "shift = value - frame\nvalue = packet[v]"),
+        # Multiple definitions in each loop cannot match by name.
+        (
+            "value = packet[v]\nvalue = packet[v]",
+            "value = packet[v]\nvalue = y[lane_1][v]\nshift = value - frame",
+        ),
+    ],
+)
+def test_pair_requires_reaching_definitions_for_loop_locals(
+    max_body: str, sum_body: str
+) -> None:
+    source = (
+        _pair_source()
+        .replace(
+            "acc = cute.arch.fmax(acc, packet[v], nan=True)",
+            max_body.replace("\n", "\n            ")
+            + "\n            acc = cute.arch.fmax(acc, value, nan=True)",
+        )
+        .replace("shift = packet[v] - frame", sum_body.replace("\n", "\n            "))
+    )
+    code = ast.unparse(ast.Module(_fold(source), []))
+    assert "_pair_root" not in code
+    assert "shift = value - frame" in code
 
 
 _TWO_SITES = """

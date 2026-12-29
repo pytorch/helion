@@ -6743,6 +6743,7 @@ class CuteBackend(Backend):
                 final_kernel_text,
             )
         }
+        final_thread_axes.update(device_function.cute_state.lanes.warp_reduction_axes)
 
         def launcher_args_with_compile_options(block_arg: str) -> list[str]:
             # A body whose shared cross-warp reductions were sized for a

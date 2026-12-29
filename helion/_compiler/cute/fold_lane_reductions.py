@@ -79,36 +79,30 @@ Online pair.  When the body holds exactly a ``max`` reduction followed by a
 ``sum`` reduction whose summands are ``exp(f(x) - m)`` with ``f(x)`` the very
 value the max folded and ``m`` derived from the max's result (an online
 softmax step), the two per-lane folds are fused into ONE pass over the
-packets: each lane folds its own max, exponentiates against its own
-(``-inf``-guarded) frame and sums, so the packets die inside the lane and
-the register file holds accumulators instead of the whole slice.  The
-per-lane sums are brought to the global frame after the cross-thread max
-(``s_l * exp(m_l - m)``, the online-softmax rescale) and summed.  The frame
-chain is required to be non-decreasing in the max (``_is_monotone_in``), so
-a lane's frame is ``>=`` every element of its lane and ``<=`` the global
-frame: no summand overflows and the rescale factor of a non-empty lane is
-``<= 1``.  An empty lane (every element ``-inf``) has an exact zero sum but
-a guarded frame ``F(0)`` whose factor overflows once the row's frame is far
-below zero; its term is selected to zero instead.  A summand whose minuend
-is not the folded value, a factor beside the exponential, a frame that does
-not derive from the max or derives from it non-monotonically, or an
-invariant the sum fold needs that depends on the max (even through another
-statement) keeps the two-fold form.
+packets. Each lane sums against its own maximum, with zero in place of
+-inf for the subtraction only. The cross-thread maximum determines the
+original frame once. The rescale uses the true lane maximum, even for
+-inf: this gives a zero factor for an empty lane under a finite frame
+and NaN for an all--inf tile under a -inf frame. A +inf floor gives zero
+for every finite lane. The frame must bound the maximum, so the rescale
+cannot overflow. Other frames keep the two-fold form.
 """
 
 from __future__ import annotations
 
 import ast
 import dataclasses
+import math
 from typing import TYPE_CHECKING
 
 from ... import exc
 from ..ast_extension import iter_statements
 from ..ast_extension import statement_from_string
 from ..ast_read_writes import ReadWrites
+from ..ast_read_writes import target_names
 from ._ast_pass_utils import loop_extent
-from ._ast_pass_utils import names_read
 from ._ast_pass_utils import reparse_expr
+from .analysis.online_pair import _strip_maximum_casts
 from .reduce_call import LANE_FOLD_REDUCES
 from .reduce_call import direct_reduction_op
 from .reduce_call import extremum_identity
@@ -891,23 +885,45 @@ def _renamed(stmt: ast.stmt, mapping: Mapping[str, str]) -> ast.stmt:
 
 
 def _local_definitions(
-    loop: ast.For,
-) -> tuple[dict[str, ast.expr], dict[str, ast.expr]]:
-    """Names a V-loop body assigns once (name -> expression) and the register
-    caches it fills by subscript (cache name -> element expression)."""
-    counts: dict[str, int] = {}
+    loop: ast.For, accumulator: str
+) -> tuple[dict[str, ast.expr], dict[str, ast.expr]] | None:
+    """The single definitions of V-loop locals and cache elements.
+
+    Except for the accumulator, a local must be defined before its reads.
+    A name with several definitions can refer to different values in
+    the two loops even if both use the same spelling.
+    """
+    # The fingerprint substitutes a placeholder for the loop index, so
+    # that index must keep its original value throughout the body.
+    reads = target_names(loop.target)
     values: dict[str, ast.expr] = {}
     caches: dict[str, ast.expr] = {}
     for stmt in loop.body:
         if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
-            continue
+            return None
         target = stmt.targets[0]
+        reads.update(ReadWrites.from_ast(stmt.value).reads)
         if isinstance(target, ast.Name):
-            counts[target.id] = counts.get(target.id, 0) + 1
+            if target.id == accumulator:
+                continue
+            if target.id in reads or target.id in values:
+                return None
             values[target.id] = stmt.value
-        elif isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
+        elif (
+            isinstance(target, ast.Subscript)
+            and isinstance(target.value, ast.Name)
+            and isinstance(target.slice, ast.Name)
+            and isinstance(loop.target, ast.Name)
+            and target.slice.id == loop.target.id
+        ):
+            if target.value.id in reads or target.value.id in caches:
+                return None
             caches[target.value.id] = stmt.value
-    return {name: value for name, value in values.items() if counts[name] == 1}, caches
+        elif not (
+            isinstance(target, ast.Tuple) and accumulator in target_names(target)
+        ):
+            return None
+    return values, caches
 
 
 class _Fingerprint(ast.NodeTransformer):
@@ -935,15 +951,21 @@ class _Fingerprint(ast.NodeTransformer):
         return nested.visit(reparse_expr(expression))
 
     def visit_Name(self, node: ast.Name) -> ast.AST:
+        # A bare index also stands for the position, even if it shadows
+        # a scalar the other reduction reads under the same name.
+        if node.id == self.loop_var:
+            return ast.Name(id=_ELEMENT, ctx=ast.Load())
         if node.id in self.locals and node.id not in self.active:
             return self._inline(self.locals[node.id], node.id)
         return node
 
     def visit_Subscript(self, node: ast.Subscript) -> ast.AST:
-        if self.loop_var in names_read(node.slice):
+        if isinstance(node.slice, ast.Name) and node.slice.id == self.loop_var:
             value = node.value
             if isinstance(value, ast.Name) and value.id in self.caches:
-                return ast.Name(id=self.caches[value.id], ctx=ast.Load())
+                # A cache fill can be a compound expression. Substitute
+                # its tree so the parent operation keeps its precedence.
+                return ast.parse(self.caches[value.id], mode="eval").body
             return ast.Subscript(
                 value=self.visit(value),
                 slice=ast.Name(id=_ELEMENT, ctx=ast.Load()),
@@ -1006,7 +1028,7 @@ def _max_fold_input(loop: ast.For, accumulator: str) -> ast.expr | None:
     return None
 
 
-def _sum_fold_terms(loop: ast.For) -> list[ast.expr] | None:
+def _sum_fold_terms(loop: ast.For, accumulator: str) -> list[ast.expr] | None:
     """The summands of the V-loop's accumulations: ``t = t + T`` or the
     packed ``lo, hi = cute.arch.add_packed_f32x2((lo, hi), (T_lo, T_hi))``."""
     terms: list[ast.expr] = []
@@ -1016,6 +1038,7 @@ def _sum_fold_terms(loop: ast.For) -> list[ast.expr] | None:
         target, value = stmt.targets[0], stmt.value
         if (
             isinstance(target, ast.Name)
+            and target.id == accumulator
             and isinstance(value, ast.BinOp)
             and isinstance(value.op, ast.Add)
             and isinstance(_strip_float_casts(value.left), ast.Name)
@@ -1027,9 +1050,10 @@ def _sum_fold_terms(loop: ast.For) -> list[ast.expr] | None:
             and isinstance(value, ast.Call)
             and ast.unparse(value.func) == "cute.arch.add_packed_f32x2"
             and len(value.args) == 2
+            and isinstance(value.args[0], ast.Tuple)
             and isinstance(value.args[1], ast.Tuple)
         ):
-            names = [ast.unparse(_strip_float_casts(e)) for e in value.args[0].elts]  # type: ignore[attr-defined]
+            names = [ast.unparse(_strip_float_casts(e)) for e in value.args[0].elts]
             if names != [ast.unparse(t) for t in target.elts]:
                 return None
             terms.extend(value.args[1].elts)
@@ -1042,16 +1066,13 @@ class _ExpTerm:
 
     func: str  # the exponential call
     keywords: str  # its keyword text (``, fastmath=True`` or empty)
-    kind: str  # "fma": exp2(fma(Z, C, -S)); "sub_scaled": exp2((Z - V) * C); "sub": exp(Z - V)
-    scale: str  # C for the scaled kinds
-    frame: str  # S or V: the subtracted invariant
+    scale: str  # C for exp2((x - frame) * C), empty for exp or exp2 of the difference
+    frame: str
     minuend: ast.expr
 
     def factor(self, lane_frame: str, global_frame: str) -> str:
         """``exp(frame_l - frame)``: brings a lane's sum to the global frame."""
-        if self.kind == "fma":
-            argument = f"({lane_frame}) - ({global_frame})"
-        elif self.kind == "sub_scaled":
+        if self.scale:
             argument = f"(({lane_frame}) - ({global_frame})) * {self.scale}"
         else:
             argument = f"({lane_frame}) - ({global_frame})"
@@ -1084,27 +1105,11 @@ def _exp_term(node: ast.expr, locals_: Mapping[str, ast.expr]) -> _ExpTerm | Non
     keywords = "".join(f", {ast.unparse(keyword)}" for keyword in call.keywords)
     argument = resolve(call.args[0])
     if (
-        isinstance(argument, ast.Call)
-        and ast.unparse(argument.func) == "cute.math.fma"
-        and len(argument.args) == 3
-        and isinstance(argument.args[1], ast.Constant)
-        and isinstance(argument.args[2], ast.UnaryOp)
-        and isinstance(argument.args[2].op, ast.USub)
-        and isinstance(argument.args[2].operand, ast.Name)
-        and func != "cute.math.exp"
-    ):
-        return _ExpTerm(
-            func,
-            keywords,
-            "fma",
-            ast.unparse(argument.args[1]),
-            argument.args[2].operand.id,
-            argument.args[0],
-        )
-    if (
         isinstance(argument, ast.BinOp)
         and isinstance(argument.op, ast.Mult)
         and isinstance(argument.right, ast.Constant)
+        and type(argument.right.value) is float
+        and argument.right.value == math.log2(math.e)
         and func != "cute.math.exp"
     ):
         inner = resolve(argument.left)
@@ -1116,7 +1121,6 @@ def _exp_term(node: ast.expr, locals_: Mapping[str, ast.expr]) -> _ExpTerm | Non
             return _ExpTerm(
                 func,
                 keywords,
-                "sub_scaled",
                 ast.unparse(argument.right),
                 inner.right.id,
                 inner.left,
@@ -1127,14 +1131,13 @@ def _exp_term(node: ast.expr, locals_: Mapping[str, ast.expr]) -> _ExpTerm | Non
         and isinstance(argument.op, ast.Sub)
         and isinstance(argument.right, ast.Name)
     ):
-        return _ExpTerm(func, keywords, "sub", "", argument.right.id, argument.left)
+        return _ExpTerm(func, keywords, "", argument.right.id, argument.left)
     return None
 
 
 @dataclasses.dataclass
 class _PairPlan:
     term: _ExpTerm
-    chain: list[int]  # invariant statements from the max result to the frame
     independent: list[int]  # other invariants between the sites the sum fold needs
 
 
@@ -1447,9 +1450,10 @@ class _LaneFolder:
                 accumulators,
                 operations,
                 dependent,
-                reads,
+                check_reads,
                 rw,
-                backward_slice,
+                slices,
+                outside_reads,
             )
             if len(ordered_sites) == 2
             else None
@@ -1682,13 +1686,8 @@ class _LaneFolder:
             for index in pair.independent:
                 result.append(body[index])
             parts_m = self.new_var(_PARTS_PREFIX)
-            parts_v = self.new_var(_PARTS_PREFIX)
             parts_s = self.new_var(_PARTS_PREFIX)
             root = self.new_var("_pair_root")
-            renames = {ast.unparse(body[first].targets[0]): root}  # type: ignore[attr-defined]
-            for index in pair.chain:
-                target = ast.unparse(body[index].targets[0])  # type: ignore[attr-defined]
-                renames[target] = self.new_var(f"{target}_lane")
             ident = f"{operations[first][1]}(float('-inf'))"
             lane_body: list[ast.stmt] = [body[index] for index in slice_a]
             lane_body.append(
@@ -1696,21 +1695,13 @@ class _LaneFolder:
                     f"{root} = {operations[first][1]}(0) if {acc_a} == {ident} else {acc_a}"
                 )
             )
-            for index in pair.chain:
-                renamed = _renamed(body[index], renames)
-                renamed.targets[0] = ast.Name(  # type: ignore[attr-defined]
-                    id=renames[ast.unparse(body[index].targets[0])],  # type: ignore[attr-defined]
-                    ctx=ast.Store(),
-                )
-                lane_body.append(renamed)
             for index in slice_b:
                 if index not in slice_a:
-                    lane_body.append(_renamed(body[index], renames))
+                    lane_body.append(_renamed(body[index], {pair.term.frame: root}))
             lane_body.extend(
                 statement_from_string(text)
                 for text in (
                     f"{parts_m}.append({acc_a})",
-                    f"{parts_v}.append({renames[pair.term.frame]})",
                     f"{parts_s}.append({acc_b})",
                 )
             )
@@ -1718,7 +1709,7 @@ class _LaneFolder:
                 (
                     *(
                         statement_from_string(f"{name} = []")
-                        for name in (parts_m, parts_v, parts_s)
+                        for name in (parts_m, parts_s)
                     ),
                     lane_loop_of(lane_body),
                 )
@@ -1731,26 +1722,19 @@ class _LaneFolder:
             global_frame = self.new_var("_pair_frame")
             result.append(
                 statement_from_string(
-                    f"{global_frame} = {operations[first][1]}(0) "
-                    f"if {pair.term.frame} == {ident} else {pair.term.frame}"
+                    f"{global_frame} = cutlass.Float32({pair.term.frame})"
                 )
             )
-            # A lane whose max is -inf (every element -inf: a masked tail,
-            # -inf padding) summed exact zeros against the guarded frame
-            # F(0); its rescale factor exp(F(0) - F(m)) overflows once the
-            # row's frame is far below 0 (0 * inf = NaN), so its term is
-            # selected to zero instead.  Every other lane's frame is at
-            # most the global frame (the chain is non-decreasing in the
-            # max), so its factor is at most one.
+            # Rescale from the actual maximum, never its zero substitute
+            # or the caller's floor. In particular, exp(-inf - -inf) must
+            # poison an all--inf sum, while exp(-inf - finite) is zero.
             scaled = self.new_var(_PARTS_PREFIX)
             result.append(statement_from_string(f"{scaled} = []"))
-            zero = f"{operations[second][1]}(0)"
             for index in range(lanes):
-                factor = pair.term.factor(f"{parts_v}[{index}]", global_frame)
+                factor = pair.term.factor(f"{parts_m}[{index}]", global_frame)
                 result.append(
                     statement_from_string(
-                        f"{scaled}.append({zero} if {parts_m}[{index}] == {ident} "
-                        f"else {parts_s}[{index}] * {factor})"
+                        f"{scaled}.append({parts_s}[{index}] * {factor})"
                     )
                 )
             total = tree(scaled, "sum", operations[second][1], result)
@@ -1845,18 +1829,16 @@ def _online_pair_plan(
     dependent: list[bool],
     reads: list[set[str]],
     rw: list[ReadWrites],
-    backward_slice: Callable[[int, set[str]], list[int]],
+    slices: Mapping[int, list[int]],
+    outside_reads: set[str],
 ) -> _PairPlan | None:
     """The online-pair shape of a max site followed by a sum site, or None.
 
-    See the module docstring.  Proven here: the sum's summands are one
-    exponential of ``f(x) - frame`` (one of the lowered spellings) with
-    ``f(x)`` fingerprint-identical to the max fold's input, ``frame`` a
-    lane-invariant name whose definition chain between the two sites reads
-    the max site's result, and every statement of that chain a pure
-    assignment; the other invariants between the sites that the sum fold
-    reads do not depend on the max result (they are hoisted above the fused
-    lane loop).
+    Each summand must exponentiate the very value the max fold reads,
+    minus a lane-invariant frame. Its pure definition chain must bound
+    the cross-thread maximum (``_bounds_maximum``). Only the frame may
+    depend on that maximum in the sum fold. The other invariants it
+    needs move above the fused lane loop.
     """
     first, second = ordered_sites
     if operations[first][0] != "max" or operations[second][0] != "sum":
@@ -1867,31 +1849,78 @@ def _online_pair_plan(
     ):
         return None
     acc_a, acc_b = accumulators[first], accumulators[second]
-    slice_a = backward_slice(first, {acc_a})
-    slice_b = backward_slice(second, {acc_b})
+    slice_a, slice_b = slices[first], slices[second]
+    # The fused loop substitutes the lane maximum throughout the sum
+    # slice. Only the sum is rescaled. Keep the two folds if a reader
+    # outside the lane loop could still see a local such as x - frame.
+    if any(
+        outside_reads.intersection(rw[i].writes) for i in slice_b if i not in slice_a
+    ):
+        return None
     loops_a = [
-        body[i]
-        for i in slice_a
-        if isinstance(body[i], ast.For) and acc_a in rw[i].writes
+        i for i in slice_a if isinstance(body[i], ast.For) and acc_a in rw[i].writes
     ]
-    loops_b = [body[i] for i in slice_b if isinstance(body[i], ast.For)]
+    loops_b = [i for i in slice_b if isinstance(body[i], ast.For)]
     if len(loops_a) != 1 or not loops_b:
         return None
-    loop_a = loops_a[0]
-    loop_b = loops_b[-1]
+    index_a, index_b = loops_a[0], loops_b[-1]
+    loop_a, loop_b = body[index_a], body[index_b]
     assert isinstance(loop_a, ast.For) and isinstance(loop_b, ast.For)
     if not (
         isinstance(loop_a.target, ast.Name) and isinstance(loop_b.target, ast.Name)
     ):
         return None
-    locals_a, fills_a = _local_definitions(loop_a)
-    locals_b, fills_b = _local_definitions(loop_b)
+    if index_b <= first or ast.dump(loop_a.iter) != ast.dump(loop_b.iter):
+        return None
+    # Fingerprints inline V-loop locals, but a packet, scalar or cache
+    # coming from the lane body is identified by name. Its definition
+    # must still reach the second loop. The backward slice includes old
+    # as well as new definitions, so membership alone cannot prove this.
+    # Keep the fingerprint's position marker distinct from source names.
+    if _ELEMENT in rw[index_a].reads or _ELEMENT in rw[index_b].reads:
+        return None
+    shared = reads[index_a] & reads[index_b]
+    if any(
+        shared.intersection(rw[i].writes) or shared & _loop_targets(body[i])
+        for i in range(index_a + 1, index_b)
+    ):
+        return None
+    # Only the identity and the matched update may write each accumulator.
+    # A second write can change the lane maximum or add a non-exponential
+    # term that the rescale would multiply along with the sum.
+    for index, acc, member in ((index_a, acc_a, slice_a), (index_b, acc_b, slice_b)):
+        if (
+            rw[index].writes.get(acc) != 1
+            or rw[index].reads.get(acc) != 1
+            or sum(rw[i].writes.get(acc, 0) for i in member) != 2
+        ):
+            return None
+    definitions_a = _local_definitions(loop_a, acc_a)
+    definitions_b = _local_definitions(loop_b, acc_b)
+    if definitions_a is None or definitions_b is None:
+        return None
+    locals_a, fills_a = definitions_a
+    locals_b, fills_b = definitions_b
     max_input = _max_fold_input(loop_a, acc_a)
-    terms = _sum_fold_terms(loop_b)
+    terms = _sum_fold_terms(loop_b, acc_b)
     if max_input is None or terms is None:
         return None
     caches_a = _cache_fingerprints(loop_a, locals_a, fills_a)
     wanted = _fingerprint(max_input, loop_a.target.id, locals_a, caches_a)
+    maximum = body[first]
+    assert isinstance(maximum, ast.Assign)
+    reduced = _strip_maximum_casts(maximum.value, [wanted])
+    if not (
+        isinstance(reduced, ast.Call)
+        and _reduce_helper(reduced) is not None
+        and isinstance(
+            source := _strip_maximum_casts(reduced.args[0], [wanted]), ast.Name
+        )
+        and source.id == acc_a
+    ):
+        # Arithmetic or a lossy cast around the reduce or its input can
+        # already have lowered the frame.
+        return None
     parsed = [_exp_term(term, locals_b) for term in terms]
     if any(term is None for term in parsed):
         return None
@@ -1899,10 +1928,9 @@ def _online_pair_plan(
     head = exp_terms[0]
     caches = {**caches_a, **_cache_fingerprints(loop_b, locals_b, fills_b)}
     for term in exp_terms:
-        if (term.func, term.keywords, term.kind, term.scale, term.frame) != (
+        if (term.func, term.keywords, term.scale, term.frame) != (
             head.func,
             head.keywords,
-            head.kind,
             head.scale,
             head.frame,
         ):
@@ -1921,8 +1949,10 @@ def _online_pair_plan(
             and isinstance(stmt.targets[0], ast.Name)
         ):
             return None
+        if stmt.targets[0].id in defined_by:
+            return None
         defined_by[stmt.targets[0].id] = i
-    result_name = ast.unparse(body[first].targets[0])  # type: ignore[attr-defined]
+    result_name = ast.unparse(maximum.targets[0])
     if frame not in defined_by:
         return None
     chain: list[int] = []
@@ -1937,26 +1967,23 @@ def _online_pair_plan(
     chain.sort()
     if not any(result_name in reads[i] for i in chain):
         return None
-    # Chain statements depend on the max result only through names of the
-    # chain or names defined before the first site, and each is pure and
-    # non-decreasing in the max: a lane's frame is then at most the global
-    # frame, so no lane sum overflows its own frame and every rescale factor
-    # of a non-empty lane is at most one.
-    chain_names = {ast.unparse(body[i].targets[0]) for i in chain}  # type: ignore[attr-defined]
-    other_between = {ast.unparse(body[i].targets[0]) for i in between} - chain_names  # type: ignore[attr-defined]
-    derived = frozenset(chain_names | {result_name})
+    # Monotonicity alone is insufficient: top + top lies below a negative
+    # top. Prove that the frame is at least the maximum, through copies,
+    # fp32 casts and maxima such as max(running_max, top).
+    bounded = {result_name}
     for i in chain:
-        if reads[i] & other_between:
+        stmt = body[i]
+        assert isinstance(stmt, ast.Assign)
+        if not _is_pure(stmt) or not _bounds_maximum(stmt.value, bounded):
             return None
-        if not _is_pure(body[i]):
-            return None
-        if not _is_monotone_in(body[i].value, derived):  # type: ignore[attr-defined]
-            return None
+        bounded.add(ast.unparse(stmt.targets[0]))
+    if frame not in bounded:
+        return None
     # Invariants between the sites the sum fold reads but the chain does not
     # define move above the fused loop, with every between-statement they
     # read (transitively); none of them may depend on the max result, even
     # through another between-statement.
-    tainted = set(derived)
+    tainted = set(bounded)
     for i in between:
         if reads[i] & tainted:
             tainted.add(ast.unparse(body[i].targets[0]))  # type: ignore[attr-defined]
@@ -1974,66 +2001,23 @@ def _online_pair_plan(
             return None
         independent.add(i)
         pending.extend(n for n in reads[i] if n in defined_by)
-    # The lane-dependent statements of the sum fold may read the chain names
-    # and the independent invariants, but not the max result itself.
-    for i in slice_b:
-        if result_name in reads[i]:
-            return None
-    return _PairPlan(head, chain, sorted(independent))
+    # Only the frame is replaced in the sum fold. No other value that
+    # depends on the cross-thread max is available in the fused loop.
+    if needed & tainted != {frame}:
+        return None
+    return _PairPlan(head, sorted(independent))
 
 
-_MONOTONE_CALLS = frozenset(
-    {"max", "min", "cute.math.max", "cute.math.min", "cute.arch.fmax", "cute.arch.fmin"}
-)
-
-
-def _positive_constant(node: ast.expr) -> bool:
-    return (
-        isinstance(node, ast.Constant)
-        and isinstance(node.value, (int, float))
-        and not isinstance(node.value, bool)
-        and node.value > 0
-    )
-
-
-def _is_monotone_in(node: ast.expr, names: frozenset[str]) -> bool:
-    """Whether ``node`` is non-decreasing in each of ``names``: casts, max /
-    min, sums, differences with an independent subtrahend, products and
-    fused multiply-adds by positive constants of such expressions.  An
-    expression that reads none of ``names`` qualifies."""
-    if not names_read(node) & names:
-        return True
+def _bounds_maximum(node: ast.expr, bounded: set[str]) -> bool:
+    node = _strip_float_casts(node)
     if isinstance(node, ast.Name):
-        return True
-    if isinstance(node, ast.Call):
-        func = ast.unparse(node.func)
-        if func.startswith("cutlass.") and len(node.args) == 1 and not node.keywords:
-            return _is_monotone_in(node.args[0], names)
-        if func in _MONOTONE_CALLS and len(node.args) == 2:
-            return all(_is_monotone_in(arg, names) for arg in node.args)
-        if func == "cute.math.fma" and len(node.args) == 3:
-            a, b, c = node.args
-            if _positive_constant(b):
-                return _is_monotone_in(a, names) and _is_monotone_in(c, names)
-            if _positive_constant(a):
-                return _is_monotone_in(b, names) and _is_monotone_in(c, names)
-        return False
-    if isinstance(node, ast.BinOp):
-        if isinstance(node.op, ast.Add):
-            return _is_monotone_in(node.left, names) and _is_monotone_in(
-                node.right, names
-            )
-        if isinstance(node.op, ast.Sub):
-            return _is_monotone_in(node.left, names) and not (
-                names_read(node.right) & names
-            )
-        if isinstance(node.op, ast.Mult):
-            if _positive_constant(node.right):
-                return _is_monotone_in(node.left, names)
-            if _positive_constant(node.left):
-                return _is_monotone_in(node.right, names)
-        return False
-    return False
+        return node.id in bounded
+    return (
+        isinstance(node, ast.Call)
+        and ast.unparse(node.func) in ("cute.math.max", "cute.arch.fmax")
+        and len(node.args) == 2
+        and any(_bounds_maximum(arg, bounded) for arg in node.args)
+    )
 
 
 def lanes_with_sites(

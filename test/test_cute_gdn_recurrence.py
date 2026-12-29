@@ -2327,10 +2327,9 @@ def test_declined_configs_compute_the_schedules_exponentials() -> None:
     denormals, so the configs differ only in reduction order; a target
     without the schedule keeps the exactly reduced ``cute.math.exp``.
 
-    The FMA scale hoist would distribute the gate's product over the chunk
-    loop's invariant ``g_last``; it needs fast_math, and this pins that gate
-    end to end: the product stays whole without the setting, and the hoist
-    fires under it."""
+    Under fast_math the SIMT gate captures the unscaled ``g_last`` ahead
+    of the lane loop. It must subtract the lane value before scaling,
+    even with the invariant on the left of the subtraction."""
     template_exp2 = re.compile(
         r"cute\.math\.exp2\(cutlass\.Float32\(\w+\) \* 1\.4426950408889634\)"
     )
@@ -2357,7 +2356,14 @@ def test_declined_configs_compute_the_schedules_exponentials() -> None:
         assert template_exp2.search(code)
         assert "cute.math.exp(" not in code
         assert "_helion_scaled_" not in code
-    assert "_helion_scaled_" in hoisted
+    assert _SIMT_FALLBACK in hoisted
+    assert "_helion_scaled_" not in hoisted
+    frame = hoisted.index("_helion_frame_0 = b_g_last")
+    lanes = hoisted.index("for lane_3 in range(128)")
+    gate = hoisted.index(
+        "cute.math.exp2(cutlass.Float32(_helion_frame_0 - b_g) * 1.4426950408889634, fastmath=True)"
+    )
+    assert hoisted.index("b_g_last = (g.iterator") < frame < lanes < gate
     assert sm90.count("cute.math.exp(") == 2
     assert "cute.math.exp2(" not in sm90
 

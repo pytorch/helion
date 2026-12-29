@@ -20,7 +20,9 @@ kernel and before the cute DSL trace:
    ``HOISTED = INV * CONST`` is hoisted above the loop: one fewer
    inner-loop multiply, and FMA-friendly for ptx codegen.  Distributing
    the product rounds differently (and loses precision when ``A`` is
-   close to a large ``INV``), so it is gated on ``fast_math`` too.
+   close to a large ``INV``), so it is gated on ``fast_math`` too. For
+   centered exponentials, snapshot the unscaled invariant and keep the
+   original order of the subtraction and multiplication.
 4. **DCE for dead pure assigns** — removes the original ``v_X = A - INV``
    subs that became dead after the FMA hoist.
 5. **Block-local reciprocal sharing** — ``n >= 2`` divisions by the same
@@ -32,9 +34,8 @@ kernel and before the cute DSL trace:
 The hoist-OUT passes (2 and 3) use a **canonical-aware invariance**
 mode that maps names through Helion's rename-group map so ``v_1_0``
 (which renames to ``mi`` post-pass) is recognized as the SAME variable
-as ``mi``. Without this canonicalization the FMA hoist would lift
-``mi * 1.4427`` ABOVE the reduce loop and capture the stale initial
-``-inf`` value of ``mi``, producing wildly wrong outputs.
+as ``mi``. Without this canonicalization, a snapshot taken before the
+reduce loop would capture the initial ``-inf`` value of ``mi``.
 
 Lives in ``helion/_compiler/cute/hoist_loop_invariant_recip.py``.
 """
@@ -42,6 +43,7 @@ Lives in ``helion/_compiler/cute/hoist_loop_invariant_recip.py``.
 from __future__ import annotations
 
 import ast
+from functools import cache
 import os
 import textwrap
 from typing import Any
@@ -77,7 +79,7 @@ def _disable_online_to_3pass(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HELION_DISABLE_ONLINE_TO_3PASS", "1")
 
 
-# The scale hoist distributes ``(x - max) * log2(e)``, so it needs fast_math.
+# Fast exp lowers to exp2 of the centered difference times log2(e).
 _fast_math_reduction_kernel = helion.kernel(
     _reduction_kernel.fn, backend="cute", fast_math=True
 )
@@ -306,9 +308,8 @@ class TestCuteAliasDCE(TestCase):
 
     def test_a_scaled_difference_keeps_the_old_operand(self) -> None:
         """``d = prev - m``, ``prev = ...``, ``exp(d)`` under ``fast_math``:
-        the scale hoist turns ``exp2((prev - m) * c)`` into
-        ``exp2(prev * c - m * c)`` only where it still reads the ``prev`` of
-        the subtraction."""
+        the hoist inlines the difference into the exponent only where it
+        still reads the original ``prev``."""
         x = torch.rand(64, 6, device=DEVICE) - 0.5
         kernel = helion.kernel(
             _old_difference,
@@ -342,15 +343,27 @@ class TestCuteAliasDCE(TestCase):
         self.assertIn("v_12 = v_11 * _helion_inv_div_0", code)
 
 
+@cache
+def _fast_math_softmax_code() -> str:
+    """Run the configuration shared by the frame and DCE checks once."""
+    x = torch.randn(4096, 12672, device=DEVICE, dtype=HALF_DTYPE)
+    code, out = code_and_output(
+        _fast_math_reduction_kernel,
+        (x,),
+        block_sizes=[1, 128],
+        num_threads=[0, 32],
+        cute_vector_widths=[1, 4],
+    )
+    ref = torch.nn.functional.softmax(x, dim=1)
+    torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+    return code
+
+
+@skipIfRefEager("checks the generated frame and lane loops")
 @onlyBackends(["cute"])
 class TestCuteFMAScaleHoist(TestCase):
-    """FMA-friendly scale hoist sub-pass + DCE for dead Sub assigns.
+    """The fast-math scale hoist captures unscaled exponential frames."""
 
-    The hoist runs only under ``fast_math``: distributing the scale rounds
-    differently from ``(x - max) * C``, and only in the loops a config
-    creates."""
-
-    @skipIfRefEager("checks the generated code")
     def test_lane_loop_config_exponentiates_like_one_element_per_thread(
         self,
     ) -> None:
@@ -359,10 +372,8 @@ class TestCuteFMAScaleHoist(TestCase):
         the one-element-per-thread config bit for bit.  (The exact exp has no
         ``(x - shift) * log2(e)`` product to distribute, and ``torch.exp2((x
         - m) * C)`` binds ``C`` to its own name, which the hoist does not
-        match.  The hoist's ``fast_math`` gate is checked end to end on the
-        gdn recurrence's ``exp2((g_last - g) * log2(e))`` gate in
-        ``test_cute_gdn_recurrence.py``, and on the pass in
-        ``test_cute_scaled_sub_fusion.py``.)"""
+        match. The GDN recurrence and scaled subtraction tests cover
+        centered exponentials under ``fast_math``.)"""
         torch.manual_seed(0)
         x = torch.randn(1 << 16, device=DEVICE) * 4
         shift = torch.tensor([1.37], device=DEVICE)
@@ -376,72 +387,28 @@ class TestCuteFMAScaleHoist(TestCase):
             outputs.append(out)
         torch.testing.assert_close(outputs[0], outputs[1], rtol=0, atol=0)
 
-    def test_fma_scale_hoist_above_consume(self) -> None:
-        """The consume loop's ``exp2((v_9 - mi) * 1.4427)`` pattern with
-        ``mi`` loop-invariant MUST get a hoisted
-        ``_helion_scaled_K = mi * 1.4426950408889634`` placed BEFORE the
-        consume loop, and the inner expression must be rewritten to
-        ``v_9 * 1.4427 - _helion_scaled_K``.
-        """
-        x = torch.randn(4096, 12672, device=DEVICE, dtype=HALF_DTYPE)
-        code, out = code_and_output(
-            _fast_math_reduction_kernel,
-            (x,),
-            block_sizes=[1, 128],
-            num_threads=[0, 32],
-            cute_vector_widths=[1, 4],
+    def test_unscaled_frame_above_consume(self) -> None:
+        """Capture the final maximum and scale only the difference."""
+        code = _fast_math_softmax_code()
+        self.assertNotIn("_helion_scaled_", code)
+        self.assertIn("_helion_frame_0 = mi", code)
+        self.assertIn(
+            "cute.math.exp2(cutlass.Float32(v_9 - _helion_frame_0) * 1.4426950408889634",
+            code,
         )
-        ref = torch.nn.functional.softmax(x, dim=1)
-        torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
-        # A scaled hoist for ``mi * 1.4426950408889634`` must be emitted.
-        self.assertIn("_helion_scaled_", code)
-        self.assertIn("= mi * 1.4426950408889634", code)
-        # The inner consume body must use the FMA-friendly form.
-        self.assertIn("cute.math.exp2(v_9 * 1.4426950408889634 - _helion_scaled_", code)
 
-    def test_fma_scale_hoist_in_reduce_v_loop(self) -> None:
-        """In the reduce loop's INNER ``for vec_lane_1`` V-loop, the
-        ``(v_5 - v_1) * 1.4427`` pattern has ``v_1`` loop-invariant
-        w.r.t. the V-loop (v_1 is the new-max from the warp_reduce
-        that runs before the V-loop), so the scale hoist must also
-        fire here.
-        """
-        x = torch.randn(4096, 12672, device=DEVICE, dtype=HALF_DTYPE)
-        code, out = code_and_output(
-            _fast_math_reduction_kernel,
-            (x,),
-            block_sizes=[1, 128],
-            num_threads=[0, 32],
-            cute_vector_widths=[1, 4],
-        )
-        ref = torch.nn.functional.softmax(x, dim=1)
-        torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
-        # The reduce-loop scale hoist for ``v_1 * 1.4427``.
-        self.assertIn("= v_1 * 1.4426950408889634", code)
-        # The V-loop body preserves the explicit FP32 FMA via v_5 (which
-        # fast_math's lane pairing may rename per lane).
+    def test_unscaled_frame_in_reduce_v_loop(self) -> None:
+        """The V-loop's exponentials use the new maximum of this trip."""
+        code = _fast_math_softmax_code()
+        self.assertIn("_helion_frame_1 = v_1", code)
         self.assertRegex(
             code,
-            r"cute\.math\.exp2\(cute\.math\.fma\(\w*v_5\w*, "
-            r"1\.4426950408889634, -_helion_scaled_",
+            r"cute\.math\.exp2\(cutlass\.Float32\(\w*v_5\w* - _helion_frame_1\) \* 1\.4426950408889634",
         )
 
-    def test_dce_removes_dead_sub_after_fma_hoist(self) -> None:
-        """After the FMA hoist rewrites ``cast(v_X) * CONST`` to read
-        the underlying ``A`` directly (where ``v_X = A - INV`` was the
-        Sub statement), the ``v_X = A - INV`` becomes dead and the
-        final DCE pass must remove it.
-        """
-        x = torch.randn(4096, 12672, device=DEVICE, dtype=HALF_DTYPE)
-        code, out = code_and_output(
-            _fast_math_reduction_kernel,
-            (x,),
-            block_sizes=[1, 128],
-            num_threads=[0, 32],
-            cute_vector_widths=[1, 4],
-        )
-        ref = torch.nn.functional.softmax(x, dim=1)
-        torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+    def test_dce_removes_dead_sub_after_inlining(self) -> None:
+        """The subtraction moved into the exponent, leaving a dead copy."""
+        code = _fast_math_softmax_code()
         # The consume-loop ``v_10 = v_9 - mi`` MUST be DCE'd.
         self.assertNotIn("v_10 = v_9 - mi", code)
         # Same for the inner reduce V-loop ``v_6 = v_5 - v_1``.
@@ -456,31 +423,19 @@ class TestCuteFMAScaleHoist(TestCase):
         invariance analysis on hoist-OUT passes, so that ``mi`` in the
         REDUCE loop body is correctly classified as loop-VARIANT
         (because ``v_1_0 = v_1`` will be renamed to ``mi = v_1``).
-        Without this, the FMA hoist would lift the ``mi * 1.4427`` scale
+        Without this, the hoist would snapshot the maximum
         ABOVE the reduce loop and capture the stale initial ``-inf``
         value of ``mi`` — silently producing wildly wrong outputs.
         """
-        x = torch.randn(4096, 12672, device=DEVICE, dtype=HALF_DTYPE)
-        code, out = code_and_output(
-            _fast_math_reduction_kernel,
-            (x,),
-            block_sizes=[1, 128],
-            num_threads=[0, 32],
-            cute_vector_widths=[1, 4],
-        )
-        # Tight tolerance — this test specifically guards a silent
-        # mis-compile (the bench would still "look fast" with wrong
-        # outputs if we regressed here).
-        ref = torch.nn.functional.softmax(x, dim=1)
-        torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
-        # The ``mi`` scale hoist for the consume sweep lives BETWEEN
+        code = _fast_math_softmax_code()
+        # The ``mi`` snapshot for the consume sweep lives BETWEEN
         # the two outer for-loops (after the reduce loop finishes
         # mutating ``mi`` via the rename ``v_1_0 -> mi``), not before
         # the reduce loop.
         reduce_end = code.find("mi = v_1\n")
         self.assertGreaterEqual(reduce_end, 0)
-        scaled_consume = code.find("= mi * 1.4426950408889634")
-        self.assertGreater(scaled_consume, reduce_end)
+        frame = code.find("_helion_frame_0 = mi")
+        self.assertGreater(frame, reduce_end)
 
 
 # The per-element lane body the CuTe backend emits for ``swiglu_bwd``

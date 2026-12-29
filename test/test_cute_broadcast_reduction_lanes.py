@@ -11,6 +11,7 @@ import torch
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
+import helion
 from helion._compiler.cute.analysis import broadcast_axis
 from helion._compiler.cute.analysis.broadcast_axis import explicitly_replicated_axis
 from helion._compiler.cute.lane_loops.markers import _lane_reduce_marker_expr
@@ -20,13 +21,90 @@ from helion._compiler.cute.lane_loops.markers import set_marker_owner
 from helion._compiler.cute.reduction_emitter import CuteReductionEmitter
 from helion._compiler.tile_strategy import _live_lane_setup
 from helion._testing import cpu_render_target
+from helion._testing.cute_batched_mxfp8 import quant_rows
 from helion._testing.cute_broadcast_reduction import BROADCAST_PHYSICAL_CONFIGS
 from helion._testing.cute_broadcast_reduction import broadcast_count
+from helion._testing.cute_broadcast_reduction import broadcast_rdim
 from helion._testing.cute_broadcast_reduction import max_after_masking_first_positive
 from helion._testing.cute_broadcast_reduction import row_tile_config
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_thread_model import execute_thread_program
+import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
+
+
+@pytest.mark.parametrize(
+    "use_sum,threads,permuted",
+    [(op, width, False) for op in (False, True) for width in (None, 8, 4)]
+    + [(True, None, True), (False, 8, True)],
+)
+def test_broadcast_rdim_launches_every_shuffle_lane(
+    use_sum: bool, threads: int | None, permuted: bool
+) -> None:
+    with cpu_render_target():
+        bound = cpu_bind(
+            broadcast_rdim, (torch.empty(48, dtype=torch.float64), use_sum, permuted)
+        )
+        config = bound.config_spec.default_config()
+        if threads is not None:
+            config.config.update(num_threads=[4, threads])
+        source = bound.to_code(config)
+    width = threads or 8
+    operation = "sum" if use_sum else "max"
+    assert source.count(f"cute.arch.warp_reduction_{operation}(") == 1
+    assert f"threads_in_group={width})" in source
+    assert f"block=({width}, {32 if threads is None else 4}, 1)" in source
+
+
+def test_quant_rows_uses_the_existing_window_axis_for_the_shuffle() -> None:
+    # The 32-wide MXFP8 window is a reshape of the live column axis. The
+    # tile owns the reduction, so its columns take axis 0 directly.
+    x = torch.empty(1200, 256, dtype=torch.float32)
+    payload = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+    codes = torch.empty(1200, 8, dtype=torch.uint8)
+    with cpu_render_target():
+        bound = cpu_bind(quant_rows, (x, payload, codes, 32))
+        source = bound.to_code(helion.Config(block_sizes=[1, 32]))
+    assert source.count("cute.arch.warp_reduction_max(") == 1
+    assert "threads_in_group=32)" in source
+    assert "block=(32, 1, 1)" in source
+    assert (
+        "indices_1 = tile_offset_1 + cutlass.Int32(cute.arch.thread_idx()[0])" in source
+    )
+
+
+def test_window_reduction_writes_each_payload_element_once() -> None:
+    # Exercise the same reshape and shuffle without the FP8 inline assembly
+    # so the CPU thread model can check the values and count the writers.
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def center(x: torch.Tensor) -> torch.Tensor:
+        out = torch.empty_like(x)
+        for m, n in hl.tile(x.shape):
+            windows = n.block_size // 32
+            values = x[m, n].reshape(m.block_size * windows, 32)
+            centered = values - values.amax(-1, keepdim=True)
+            out[m, n] = centered.reshape(m.block_size, n.block_size)
+        return out
+
+    x = torch.arange(128, dtype=torch.float32).square().reshape(2, 64)
+    with cpu_render_target():
+        bound = cpu_bind(center, (x,))
+        source = bound.to_code(helion.Config(block_sizes=[1, 32]))
+    run = execute_thread_program(source, (x,))
+    assert len(run.stored) == x.numel()
+    assert all(len(writes) == 1 for writes in run.stored.values())
+    windows = x.reshape(-1, 32)
+    expected = (windows - windows.amax(-1, keepdim=True)).reshape_as(x)
+    torch.testing.assert_close(run.result, expected, rtol=0, atol=0)
+
+
+def test_permuting_equal_extents_only_moves_the_replicated_axis() -> None:
+    graph = make_fx(lambda x: x.expand(8, 8).permute(-1, 0))(torch.empty(8, 1))
+    output = next(node for node in graph.graph.nodes if node.op == "output")
+    result = output.args[0]
+    assert explicitly_replicated_axis(result, 0)
+    assert not explicitly_replicated_axis(result, 1)
 
 
 @pytest.mark.parametrize(
@@ -260,3 +338,20 @@ def test_broadcast_reduction_keeps_tile_symbol_across_renders() -> None:
         first = bound.to_code(config, output_origin_lines=False)
         bound.to_code(row_tile_config(16))
         assert bound.to_code(config, output_origin_lines=False) == first
+
+
+def test_implicit_replication_preserves_shuffle_width() -> None:
+
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def reduce(x):
+        out = torch.empty_like(x)
+        for rows in hl.tile(x.size(0)):
+            a = x[rows].reshape(rows.block_size, 1)
+            out[rows] = (a + hl.zeros([rows, 8])).sum(-1)
+        return out
+
+    with cpu_render_target():
+        bound = cpu_bind(reduce, (torch.empty(48),))
+        source = bound.to_code(bound.config_spec.default_config())
+    assert "block=(8, 32, 1)" in source
+    assert "threads_in_group=8)" in source

@@ -13,6 +13,7 @@ from torch.overrides import TorchFunctionMode
 from torch.utils._python_dispatch import TorchDispatchMode
 
 import helion
+from helion._compiler.cute.host_full_sum import _divisor_inputs
 from helion._compiler.cute.host_full_sum import prove_host_full_sum
 from helion._testing import DEVICE
 from helion._testing import skipIfRefEager
@@ -286,10 +287,8 @@ def test_knob_off_keeps_the_host_call_and_is_seeded() -> None:
 def _check_the_divisor_is_read_once(host_code: str) -> None:
     """Replay ``total = torch.sum(out) / x.size(0)`` as rendered.
 
-    The statement reads the size once. A caller's function mode, or a tensor
-    subclass, sees that read, so the site itself must not add one: the helper
-    gets the divisor as a function, which it leaves alone on a build that it
-    declines.
+    A size override that zeroes the operand must run once after the sum,
+    including on the build that normally fuses division.
     """
 
     class Sized:
@@ -298,36 +297,41 @@ def _check_the_divisor_is_read_once(host_code: str) -> None:
         def size(self, dim: int) -> int:
             assert dim == 0
             self.reads += 1
+            out.zero_()
             return 4
 
     code = compile(_helper_call_and_guard(host_code), "<host tail>", "exec")
-    fused = torch.tensor(-1.0)
-
-    def declines(tensor: torch.Tensor, **kwargs: object) -> None:
-        return None
-
-    def answers(
-        tensor: torch.Tensor, *, divisor_fn: Callable[[], object], **kwargs: object
-    ) -> torch.Tensor:
-        assert divisor_fn() == 4
-        return fused
-
-    for helper in (declines, answers):
+    for compatible in (False, True):
+        out = torch.arange(8.0)
         x = Sized()
         namespace: dict[str, object] = {
             "torch": torch,
             "_launcher": None,
-            "_cute_try_full_sum": helper,
-            "out": torch.arange(8.0),
+            "_cute_try_full_sum": try_full_sum,
+            "out": out,
             "x": x,
         }
-        exec(code, namespace)
+        with patch.object(full_sum, "_compatible_aten_sum", return_value=compatible):
+            exec(code, namespace)
         total = namespace["total"]
-        assert x.reads == 1, helper.__name__
-        if helper is declines:
-            assert isinstance(total, torch.Tensor) and total.item() == 7.0
-        else:
-            assert total is fused
+        assert x.reads == 1
+        assert isinstance(total, torch.Tensor) and total.item() == 7.0
+    fused = torch.tensor(-1.0)
+
+    def answers(
+        tensor: torch.Tensor,
+        *,
+        divisor_fn: Callable[[], object],
+        divisor_inputs: tuple[tuple[object, str | None], ...],
+        **kwargs: object,
+    ) -> torch.Tensor:
+        assert full_sum._plain_divisor_inputs(divisor_inputs)
+        assert divisor_fn() == 4
+        return fused
+
+    namespace.update(x=torch.empty(4), _cute_try_full_sum=answers)
+    exec(code, namespace)
+    assert namespace["total"] is fused
 
 
 @skipIfRefEager("generates code")
@@ -342,7 +346,8 @@ def test_sum_divided_by_a_host_scalar_passes_the_divisor() -> None:
         code = _host_code(bound, "mapped")
         assert (
             "total = _cute_try_full_sum(out, mean=False, "
-            "divisor_fn=lambda: x.size(0), _launcher=_launcher)" in code
+            "divisor_fn=lambda: x.size(0), divisor_inputs=((x, 'size'),), _launcher=_launcher)"
+            in code
         )
         assert "if total is None:\n        total = torch.sum(out) / x.size(0)" in code
         _check_the_divisor_is_read_once(code)
@@ -528,13 +533,56 @@ def test_runtime_helper_declines_unsupported_tensors(
         assert try_full_sum(tensor, mean=False, _launcher=forbidden) is None
 
 
-def test_runtime_helper_reads_the_divisor_before_its_proofs(
+def test_only_plain_divisor_inputs_can_be_read_early(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # KNOWN_GAPS.md, cute-full-sum-evaluates-its-divisor-early: on the audited
-    # build the helper reads the divisor ahead of its proofs, so a call that
-    # they decline has read it once and the statement reads it again. On any
-    # other build the helper leaves it to the statement.
+    assert _divisor_inputs("cfg.n") is None
+    assert _divisor_inputs("cfg[0] * 2") is None
+    assert _divisor_inputs("cfg.x.size(0)") is None
+    assert _divisor_inputs("x.shape[0] * 2") == "((x, 'shape'),)"
+    assert (
+        _divisor_inputs("x.size(n) * count") == "((n, None),(x, 'size'),(count, None),)"
+    )
+    x = torch.ones(4)
+    assert full_sum._plain_divisor_inputs(((x, "size"), (2, None)))
+    assert not full_sum._plain_divisor_inputs(((_Shifted(4), None),))
+    assert not full_sum._plain_divisor_inputs(((torch.nn.Parameter(x), "size"),))
+    assert not full_sum._plain_divisor_inputs(((x, None),))
+    monkeypatch.setattr(x, "size", _uncalled)
+    assert not full_sum._plain_divisor_inputs(((x, "size"),))
+    monkeypatch.setattr(torch.Tensor, "size", _uncalled)
+    assert not full_sum._plain_divisor_inputs(((torch.ones(1), "size"),))
+
+
+@pytest.mark.parametrize("on_class", [False, True])
+def test_operand_method_cannot_replace_a_checked_divisor(
+    monkeypatch: pytest.MonkeyPatch, on_class: bool
+) -> None:
+    out = torch.ones(128)
+    x = torch.empty(2)
+
+    # Like out.size on CUDA, _ordinary_tensor's is_neg runs after the
+    # divisor check, but even on CPU. The original sum calls neither.
+    def is_neg(*args: object) -> bool:
+        monkeypatch.setattr(x, "size", lambda dim: 1)
+        return False
+
+    monkeypatch.setattr(full_sum, "_compatible_aten_sum", lambda: True)
+    monkeypatch.setattr(torch.Tensor if on_class else out, "is_neg", is_neg)
+    total = try_full_sum(
+        out,
+        mean=False,
+        divisor_fn=lambda: x.size(0),
+        divisor_inputs=((x, "size"),),
+        _launcher=_uncalled,
+    )
+    assert total is None
+    assert (torch.sum(out) / x.size(0)).item() == 64
+
+
+def test_runtime_helper_leaves_the_divisor_to_the_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     reads: list[int] = []
 
     def read() -> int:
@@ -550,7 +598,17 @@ def test_runtime_helper_reads_the_divisor_before_its_proofs(
     assert reads == []
     monkeypatch.setattr(full_sum, "_compatible_aten_sum", lambda: True)
     assert try_full_sum(cpu, mean=False, divisor_fn=read, _launcher=forbidden) is None
-    assert reads == [4]
+    assert (
+        try_full_sum(
+            cpu,
+            mean=False,
+            divisor_fn=read,
+            divisor_inputs=((4, None),),
+            _launcher=forbidden,
+        )
+        is None
+    )
+    assert reads == []
 
 
 @pytest.mark.cuda
@@ -599,10 +657,38 @@ def test_runtime_helper_takes_the_divisor_as_a_function_or_a_value(
 
     monkeypatch.setattr(full_sum, "_compatible_aten_sum", lambda: True)
     tensor = torch.arange(128, device=DEVICE, dtype=torch.float32)
-    # ``divisor_fn`` is what generated code passes; ``divisor`` is the value
-    # that a file generated before that form passes.
+    # Older generated lambdas carry no proof and must never be evaluated.
+    assert try_full_sum(tensor, mean=False, _launcher=launcher, divisor_fn=read) is None
+    assert reads == [] and launches == []
+    # The sum itself qualifies for fusion. A metadata override can mutate
+    # its input and must therefore run in the fallback after torch.sum.
+    x = torch.empty(2, device=DEVICE)
+
+    def size(dim: int) -> int:
+        reads.append(dim)
+        tensor.zero_()
+        return 2
+
+    monkeypatch.setattr(x, "size", size)
+    total = try_full_sum(
+        tensor,
+        mean=False,
+        _launcher=launcher,
+        divisor_fn=lambda: x.size(0),
+        divisor_inputs=((x, "size"),),
+    )
+    assert total is None and launches == []
+    total = torch.sum(tensor) / x.size(0)
+    assert reads == [0] and total.item() == sum(range(128)) / 2
+    reads.clear()
     for divisor, expected in (
-        ({"divisor_fn": read}, 0.25),
+        (
+            {
+                "divisor_fn": lambda: tensor.size(0),
+                "divisor_inputs": ((tensor, "size"),),
+            },
+            1.0 / 128,
+        ),
         ({"divisor": 4}, 0.25),
         ({"divisor": _Doubled(2.0)}, 0.5),
         ({"divisor": _Shifted(4)}, 0.25),
@@ -611,7 +697,7 @@ def test_runtime_helper_takes_the_divisor_as_a_function_or_a_value(
         assert total is not None and total.shape == ()
         source, output, numel, width, factor, scaled = launches.pop()
         assert source is tensor and (numel, factor, scaled) == (128, expected, True)
-    assert reads == [4]
+    assert reads == []
 
 
 @pytest.mark.cuda
@@ -667,15 +753,26 @@ def test_runtime_helper_declines_under_a_mode_before_any_tensor_operation(
 
     monkeypatch.setattr(full_sum, "_compatible_aten_sum", lambda: True)
     tensor = torch.zeros(128)
-    for mode in (FunctionMode(), DispatchMode(), torch.device("meta")):
-        with mode:
-            # Nor is a divisor function called: the mode would see what it
-            # reads, and again when the statement reads it.
-            for divisor in ({"divisor": 2}, {"divisor_fn": _uncalled}):
-                assert (
-                    try_full_sum(tensor, mean=False, _launcher=forbidden, **divisor)
-                    is None
-                )
+    for divisor in (
+        {"divisor": 2},
+        {"divisor_fn": _uncalled, "divisor_inputs": ((2, None),)},
+    ):
+        with patch.object(
+            full_sum, "_ordinary_tensor", wraps=full_sum._ordinary_tensor
+        ) as inspect:
+            # Both calls must get past the divisor checks outside a mode.
+            assert (
+                try_full_sum(tensor, mean=False, _launcher=forbidden, **divisor) is None
+            )
+            inspect.assert_called_once_with(tensor)
+            inspect.reset_mock()
+            for mode in (FunctionMode(), DispatchMode(), torch.device("meta")):
+                with mode:
+                    assert (
+                        try_full_sum(tensor, mean=False, _launcher=forbidden, **divisor)
+                        is None
+                    )
+            inspect.assert_not_called()
 
 
 def test_runtime_helper_declines_an_unaudited_build_before_every_other_proof(

@@ -9,8 +9,6 @@ import numpy as np
 import pytest
 import torch
 
-from .test_cute_bounded_cache_codegen import _config
-from .test_cute_bounded_cache_codegen import _cpu_target
 import helion
 from helion._compiler.cute.fuse_fma import fuse_fma
 from helion._compiler.cute.hoist_loop_invariant_recip import hoist_loop_invariant_recips
@@ -21,8 +19,11 @@ from helion._compiler.cute.scaled_sub_fusion import (
 from helion._testing import cpu_render_target
 from helion._testing import pairwise
 from helion._testing.cute_bounded_cache import CacheCase
+from helion._testing.cute_bounded_cache import case_config
+from helion._testing.cute_bounded_cache import case_kernel
 from helion._testing.cute_bounded_cache import run_guarded_cache_case
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import tcgen05_mma_support
 import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
@@ -64,6 +65,107 @@ for lane in range(1):
     value = cutlass.Float32(input + lane)
     result = (value - offset) * 1.4426950408889634
 """
+
+
+# Exercise both softmax and softmin for each way the product reaches exp2.
+@pytest.mark.parametrize(
+    "form", ["inline", "shift", "product", "carried", "list", "alias"]
+)
+@pytest.mark.parametrize("reverse", [False, True])
+def test_centered_exponential_does_not_distribute_scale(
+    form: str, reverse: bool
+) -> None:
+    difference = "offset - value" if reverse else "value - offset"
+    operand = "shift" if form in ("shift", "carried") else difference
+    product = f"cutlass.Float32({operand}) * 1.4426950408889634"
+    result = f"result = cute.math.exp2({product})"
+    if form == "product":
+        result = f"d = {product}\n    result = cute.math.exp2(d)"
+    elif form == "carried":
+        # The exponential can read the product outside its defining loop.
+        result = f"d = {product}\nresult = cute.math.exp2(cutlass.Float32(d))"
+    elif form == "alias":
+        result = f"slots[0] = {product}\nresult = cute.math.exp2(products[0])"
+    elif form == "list":
+        result = f"products.append({product})\nresult = cute.math.exp2(products[0])"
+    source = f"""
+offset = cutlass.Float32(other)
+for lane in range(1):
+    value = cutlass.Float32(input + lane)
+    shift = {difference}
+    keep = _helion_frame_0
+    {result}
+"""
+    if form == "list":
+        source = "products = []\n" + source
+    elif form == "alias":
+        source = "products = [0.0]\nslots = products\n" + source
+    body = fuse_fma(hoist_loop_invariant_recips(ast.parse(source).body, fast_math=True))
+    assert _count_fmas(body) == 0
+    assert "_helion_scaled_" not in ast.unparse(ast.Module(body, []))
+    code = compile(
+        ast.fix_missing_locations(ast.Module(body, [])), "<centered>", "exec"
+    )
+    extreme = np.finfo(np.float32).max
+    for value, offset in (
+        (-1e10, -1e10),
+        (-extreme, -extreme),
+        (extreme, extreme),
+        (2, 1),
+    ):
+        namespace = {
+            "input": value,
+            "other": offset,
+            "_helion_frame_0": 42,
+            "cutlass": SimpleNamespace(Float32=np.float32),
+            "cute": SimpleNamespace(math=SimpleNamespace(exp2=np.exp2)),
+        }
+        exec(code, namespace)
+        if value == offset:
+            assert namespace["result"] == 1.0
+        else:
+            np.testing.assert_allclose(
+                namespace["result"], np.exp(-1 if reverse else 1), rtol=1e-6
+            )
+        assert namespace["keep"] == 42
+
+
+def test_generated_store_can_keep_the_subscript_load_context() -> None:
+    source = """
+products = [0.0]
+slots = products
+offset = cutlass.Float32(other)
+for lane in range(1):
+    value = cutlass.Float32(input + lane)
+    slots[0] = cutlass.Float32(value - offset) * 1.4426950408889634
+result = cute.math.exp2(products[0])
+"""
+    tree = ast.parse(source)
+    (target,) = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store)
+    ]
+    target.ctx = ast.Load()
+    body = hoist_loop_invariant_recips(tree.body, fast_math=True)
+    assert "_helion_scaled_" not in ast.unparse(ast.Module(body, []))
+
+
+def test_only_products_feeding_exponentials_keep_their_center() -> None:
+    source = """
+offset = cutlass.Float32(other)
+for lane in range(1):
+    value = cutlass.Float32(input + lane)
+    d_1 = (value - offset) * 1.25
+    unrelated = (value - offset) * 1.25
+    result = cute.math.exp2(d)
+"""
+    body = hoist_loop_invariant_recips(
+        ast.parse(source).body, rename_groups={"d_1": "d"}, fast_math=True
+    )
+    text = ast.unparse(ast.Module(fuse_fma(body), []))
+    assert "d_1 = (value - offset) * 1.25" in text
+    assert "unrelated = cute.math.fma(value, 1.25, -_helion_scaled_0)" in text
 
 
 def _count_fmas(body):
@@ -265,6 +367,8 @@ def _execute_explicit(body, value, offset):
     return namespace["result"], calls
 
 
+# Each input pair checks one rounding or special-value case, including
+# distinct zero signs and opposite non-finite operand positions.
 @pytest.mark.parametrize(
     "value,offset",
     [
@@ -306,6 +410,9 @@ def test_explicit_contract_preserves_fp32_fma_width_and_nonfinite_classes(
         assert result.tobytes() == expected.tobytes()
 
 
+# For each dtype the packet width and conversion differ. Check the two
+# math modes on both the aligned vector and unaligned scalar lowering,
+# since the fast-math rewrite must preserve the center in each path.
 @pytest.mark.parametrize("fast_math", [False, True])
 @pytest.mark.parametrize("aligned", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
@@ -313,24 +420,16 @@ def test_actual_masked_and_vector_sources_follow_the_same_fusion_policy(
     fast_math, aligned, dtype
 ):
     vector = 4 if dtype == torch.float32 else 8
-    with _cpu_target():
+    case = CacheCase("scaled-sub", (17, 513), dtype, False, 4096, 128, vector)
+    with cpu_render_target(
+        mma_support=tcgen05_mma_support(), reduction_smem_budget_bytes=232448
+    ):
         storage = torch.empty(17 * 513 + 1, dtype=dtype)
         x = storage.as_strided((17, 513), (513, 1), int(not aligned))
-        kernel = helion.kernel(
-            row_softmax.fn,
-            backend="cute",
-            static_shapes=False,
-            autotune_effort="none",
-            fast_math=fast_math,
-            cute_region_fission=True,
-            cute_materialize_transformed_operands=True,
-            cute_full_slice_matmul_tiling=True,
-            cute_segmented_matmul_tiling=True,
-            cute_flatten_nested_reductions=True,
-        )
-        bound = kernel._bind_isolated((x,))
-        scalar = bound.to_code(_config("scalar", vector=vector))
-        generated = bound.to_code(_config("bounded_layout", vector=vector))
+        kernel = case_kernel(case, row_softmax, fast_math=fast_math)
+        bound = cpu_bind(kernel, (x,))
+        scalar = bound.to_code(case_config(case, "scalar"))
+        generated = bound.to_code(case_config(case))
     functions = {
         node.name: node
         for node in ast.parse(generated).body
@@ -342,19 +441,17 @@ def test_actual_masked_and_vector_sources_follow_the_same_fusion_policy(
         if isinstance(node, ast.FunctionDef) and node.name == "_helion_row_softmax"
     )
     assert ast.dump(original) == ast.dump(functions["_helion_row_softmax"])
-    # The distributed scale (and so its contraction) needs fast_math.
-    scaled = sum(
-        isinstance(node, ast.Name) and node.id.startswith("_helion_scaled_")
-        for node in ast.walk(original)
+    # The fast exponential keeps its center unscaled in both versions,
+    # including the masked tails.
+    for function in (original, functions["_helion_row_softmax_bounded"]):
+        text = ast.unparse(function)
+        assert "_helion_scaled_" not in text
+        if fast_math:
+            assert " - _helion_frame_" in text
+            assert "cute.math.exp2(cute.math.fma(" not in text
+    assert _count_fmas(original.body) == _count_fmas(
+        functions["_helion_row_softmax_bounded"].body
     )
-    assert bool(scaled) is fast_math
-    if fast_math:
-        assert _count_fmas(original.body) >= 2
-        assert _count_fmas(functions["_helion_row_softmax_bounded"].body) >= 2
-    else:
-        assert _count_fmas(original.body) == _count_fmas(
-            functions["_helion_row_softmax_bounded"].body
-        )
     assert ("cute.arch.load(" in scalar) is aligned
     assert ("cute.arch.load(" in generated) is aligned
 

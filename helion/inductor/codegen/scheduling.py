@@ -1781,8 +1781,8 @@ class HelionScheduling(SIMDScheduling):
           r = hl.arange(32) and a cat t of two parts of 16,
               torch.where(r < 16, x, torch.where(r >= 16, x + 1, t))
           is x[tile_x] in one segment and x[tile_x] + 1 in the other, whose
-          reduction over a broadcast rdim is KNOWN_GAPS.md's
-          reduction-over-a-broadcast-rdim.
+          reduction now needs the backend to prove the broadcast.
+          Keep the whole rdim when the segments lose their live loads.
         - An input names the segments (HelionKernel.note_rdim()) where a factory's
           dim does not do. The parts of
               torch.cat((a.flip(-1), b.flip(-1)), -1).sum(-1)

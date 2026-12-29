@@ -105,7 +105,8 @@ def fuse_rolled_cluster_online_pair(
                 "pre=1, group_span=32)"
             ),
         ).value
-        pair._pair_site_b(site_b, maximum, scale, False, 0)
+        gmax = pair._unique_name(working, variables.of, "_pair_gmax_0")
+        pair._pair_site_b(site_b, maximum, scale, False, gmax)
         new_call = cast("ast.Assign", site_b.for_node.body[site_b.stmt_idx]).value
         assert isinstance(new_call, ast.Call)
         new_call.func = ast.Name(id=_WARP_PAIR, ctx=ast.Load())

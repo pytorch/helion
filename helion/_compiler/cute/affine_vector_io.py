@@ -283,7 +283,7 @@ _PYTHON_MOD = "_cute_python_mod"
 # The names of _ast_pass_utils.COMPARISON_CALLS, for the set unions below.
 _COMPARISON_CALLS = frozenset(COMPARISON_CALLS)
 # Elementwise ``cute.math`` calls, including the fast-math forms the setting
-# rewrites exp/division into (``exp2(fma(x, log2e, -m), fastmath=True)``,
+# rewrites exp/division into (``exp2((x - m) * log2e, fastmath=True)``,
 # ``div(a, b, approx=True, ftz=True)``): all pure, so a body using them still
 # vectorizes its loads and stores.
 _PURE = frozenset(

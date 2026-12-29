@@ -871,6 +871,9 @@ class CuteLaneState:
     grid_thread_extents: dict[str, tuple[int, int]] = dataclasses.field(
         default_factory=dict
     )
+    # A warp shuffle uses its reduction axis even if no operand reads the
+    # corresponding thread index (for example after a singleton expansion).
+    warp_reduction_axes: set[int] = dataclasses.field(default_factory=set)
     # The same ``(axis, thread extent)`` from every grid index producer,
     # registered without the search-fact gates ``grid_thread_extents``
     # carries; read only by the structural ``LaunchShape`` fact

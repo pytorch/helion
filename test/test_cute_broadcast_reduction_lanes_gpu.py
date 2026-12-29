@@ -7,11 +7,33 @@ import torch
 
 from helion._testing import DEVICE
 from helion._testing import skipIfNotCUDA
+from helion._testing import skipIfRefEager
 from helion._testing import skipUnlessCuteAvailable
 from helion._testing.cute_broadcast_reduction import BROADCAST_PHYSICAL_CONFIGS
 from helion._testing.cute_broadcast_reduction import broadcast_count
+from helion._testing.cute_broadcast_reduction import broadcast_rdim
 from helion._testing.cute_broadcast_reduction import max_after_masking_first_positive
 from helion._testing.cute_broadcast_reduction import row_tile_config
+
+
+@skipIfNotCUDA()
+@skipIfRefEager("requires a compiled shuffle reduction")
+@skipUnlessCuteAvailable("requires CuTe DSL")
+@pytest.mark.parametrize(
+    "use_sum,threads,permuted",
+    [(op, width, False) for op in (False, True) for width in (None, 8)]
+    + [(True, None, True), (False, 8, True)],
+)
+def test_broadcast_rdim_keeps_rows_separate(
+    use_sum: bool, threads: int | None, permuted: bool
+) -> None:
+    x = torch.arange(48, device=DEVICE, dtype=torch.float64)
+    bound = broadcast_rdim.bind((x, use_sum, permuted))
+    config = bound.config_spec.default_config()
+    if threads is not None:
+        config.config.update(num_threads=[4, threads])
+    result = bound.compile_config(config)(x, use_sum, permuted)
+    torch.testing.assert_close(result, x * 8 if use_sum else x, rtol=0, atol=0)
 
 
 @skipIfNotCUDA()
