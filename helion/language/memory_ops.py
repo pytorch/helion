@@ -216,16 +216,12 @@ def _ref_broadcast_indices(
     from ..runtime.ref_mode import slice_indices
     from .ref_tile import RefTile
 
-    block = {
-        i: idx
-        for i, idx in enumerate(index)
-        if isinstance(idx, torch.Tensor) and not isinstance(idx, RefTile)
-    }
+    block = {i: idx for i, idx in enumerate(index) if isinstance(idx, torch.Tensor)}
     if (
         # An entry of another kind does not index the dim at its position.
         not all(isinstance(idx, (torch.Tensor, slice, int)) for idx in index)
         # An index tensor beside integers alone needs no layout.
-        or sum(not isinstance(idx, int) for idx in index) < 2
+        or sum(isinstance(idx, (torch.Tensor, slice, RefTile)) for idx in index) < 2
         or not any(idx.ndim > 1 for idx in block.values())
         or list(block) != list(range(min(block), max(block) + 1))
     ):
@@ -285,7 +281,9 @@ def _(
 ) -> None:
     from ..runtime.ref_mode import DEVICE_LOAD_NAME
     from ..runtime.ref_mode import enclosed_slice_indices
+    from ..runtime.ref_mode import independent_coordinates
     from ..runtime.ref_mode import is_device_load
+    from ..runtime.ref_mode import live_operand
     from ..runtime.ref_mode import positional_index
     from ..runtime.ref_mode import refuse_none_beside_zero_dim_index_tensor
     from ..runtime.ref_mode import slice_indices
@@ -297,7 +295,13 @@ def _(
     if is_device_load(tensor):
         raise exc.DeviceTensorSubscriptAssignmentNotAllowed(DEVICE_LOAD_NAME)
 
+    if isinstance(value, RefTile):
+        raise exc.IncorrectTileUsage("the value of a store (use tile.index)")
     refuse_none_beside_zero_dim_index_tensor(tensor, list(index))
+    if isinstance(value, torch.Tensor):
+        value = live_operand(value, tensor, index)
+    if extra_mask is not None:
+        extra_mask = live_operand(extra_mask, tensor, index, mask=True)
     index = list(index)
     # A 0-d index tensor beside tiles, slices and integers is the integer it
     # holds, ahead of the layout of the index tensors: it takes no dim.
@@ -311,7 +315,7 @@ def _(
         index, masked_out = zero_dim_indices_under_a_mask(tensor, index)
     # What follows matches an entry with the dim at its position: a None
     # leaves the index, and its dim the value and the mask.
-    index, new_axes, rank = positional_index(tensor, index)
+    index, new_axes, rank, separate = positional_index(tensor, index)
     if isinstance(value, torch.Tensor):
         value = without_new_axes(value, new_axes, rank, refuse=True)
     if extra_mask is not None:
@@ -325,14 +329,15 @@ def _(
         if masked_out:
             extra_mask = torch.zeros_like(extra_mask)
 
-    # Normalize indices and identify tensor indices
-    indices = [idx.index if isinstance(idx, RefTile) else idx for idx in index]
-    if extra_mask is not None:
-        indices = slice_indices(tensor, indices)
+    if separate:
+        indices = independent_coordinates(tensor, index)
     else:
-        indices = enclosed_slice_indices(tensor, indices)
-    # Handle broadcasting for multiple tensor indices
-    indices = _ref_layout_indices(tensor, index, indices)
+        indices = [idx.index if isinstance(idx, RefTile) else idx for idx in index]
+        if extra_mask is not None:
+            indices = slice_indices(tensor, indices)
+        else:
+            indices = enclosed_slice_indices(tensor, indices)
+        indices = _ref_layout_indices(tensor, index, indices)
 
     if extra_mask is not None:
         mask = extra_mask.to(torch.bool)
@@ -360,7 +365,7 @@ def _(
         valid_indices = []
         for idx in indices:
             if isinstance(idx, torch.Tensor):
-                valid_indices.append(idx[mask].long())
+                valid_indices.append(idx.expand(mask.shape)[mask].long())
             else:
                 idx_val = int(idx) if isinstance(idx, torch.SymInt) else idx
                 valid_indices.append(
@@ -604,49 +609,6 @@ def _ref_gather_source(
     return tensor.new_zeros(shape), index, integer_out
 
 
-def _ref_live_load_mask(
-    mask: torch.Tensor,
-    tensor: torch.Tensor,
-    index: list[object],
-    broadcast: list[object] | None,
-) -> torch.Tensor:
-    """Clip a block-sized mask to the lanes the tiles actually load.
-
-    Align the mask from the right, skipping implicit trailing slices. As
-    in _ref_broadcast_indices, a group of broadcast indices contributes
-    its common rank once. Otherwise each non-integer takes one axis.
-    """
-    from .ref_tile import RefTile
-
-    axis = mask.ndim - (tensor.ndim - len(index))
-    group_rank = 0
-    if broadcast is not None:
-        group_rank = max(
-            idx.ndim
-            for idx in index
-            if isinstance(idx, torch.Tensor) and not isinstance(idx, RefTile)
-        )
-    for idx in reversed(index):
-        if axis <= 0:
-            break
-        if isinstance(idx, int):
-            continue
-        if (
-            broadcast is not None
-            and isinstance(idx, torch.Tensor)
-            and not isinstance(idx, RefTile)
-        ):
-            axis -= group_rank
-            group_rank = 0
-            continue
-        axis -= 1
-        if isinstance(idx, RefTile) and mask.size(axis) == idx._block_size:
-            live = idx._slice.stop - idx._slice.start
-            if live < idx._block_size:
-                mask = mask.narrow(axis, 0, live)
-    return mask
-
-
 # TODO(joydddd): Add support for stack tensor in ref mode.
 @_decorators.ref(load)
 def _(
@@ -658,6 +620,8 @@ def _(
     from ..runtime.ref_mode import broadcast_singleton_tile_load
     from ..runtime.ref_mode import device_load
     from ..runtime.ref_mode import enclosed_slice_indices
+    from ..runtime.ref_mode import independent_coordinates
+    from ..runtime.ref_mode import live_operand
     from ..runtime.ref_mode import positional_index
     from ..runtime.ref_mode import record_tile_load
     from ..runtime.ref_mode import slice_indices
@@ -668,6 +632,8 @@ def _(
     from .ref_tile import RefTile
 
     original_index = index
+    if extra_mask is not None:
+        extra_mask = live_operand(extra_mask, tensor, index, mask=True)
     index = list(index)
     # A 0-d index tensor beside tiles, slices and integers is the integer it
     # holds, ahead of the layout of the index tensors: it takes no dim.
@@ -683,23 +649,25 @@ def _(
         index, masked_out = zero_dim_indices_under_a_mask(tensor, index)
     # What follows matches an entry with the dim at its position: a None
     # leaves the index and the mask, and the result gets its dim back.
-    index, new_axes, rank = positional_index(tensor, index)
+    index, new_axes, rank, separate = positional_index(tensor, index)
 
     tensor, index = broadcast_singleton_tile_load(tensor, index)
 
     if extra_mask is None:
-        # Tiles, and slices that lie between index tensors, become index tensors
-        indices = enclosed_slice_indices(
-            tensor, [idx.index if isinstance(idx, RefTile) else idx for idx in index]
-        )
-        # Several index tensors broadcast or form a Cartesian product
-        indices = _ref_layout_indices(tensor, index, indices)
+        if separate:
+            indices = independent_coordinates(tensor, index)
+        else:
+            indices = enclosed_slice_indices(
+                tensor,
+                [idx.index if isinstance(idx, RefTile) else idx for idx in index],
+            )
+            indices = _ref_layout_indices(tensor, index, indices)
         # Integer and slice indices give a view.
         value = device_load(
             # pyrefly: ignore [bad-argument-type, bad-index]
             with_new_axes(tensor[tuple(indices)], new_axes)
         )
-        return record_tile_load(value, original_index)
+        return record_tile_load(value, original_index, tensor)
 
     if (
         new_axes
@@ -715,7 +683,9 @@ def _(
         while extra_mask.ndim > rank and extra_mask.size(0) == 1:
             extra_mask = extra_mask.squeeze(0)
         view = with_new_axes(tensor, new_axes)
-        return record_tile_load(torch.where(extra_mask, view, 0), original_index)
+        return record_tile_load(
+            torch.where(extra_mask, view, 0), original_index, tensor
+        )
 
     extra_mask = without_new_axes(extra_mask, new_axes, rank)
     # A mask with dims of one element ahead of the loaded elements' is taken
@@ -724,8 +694,11 @@ def _(
     region_rank = rank - len(new_axes)
     while extra_mask.dim() > region_rank and extra_mask.size(0) == 1:
         extra_mask = extra_mask.squeeze(0)
-    broadcast = _ref_broadcast_indices(tensor, index)
-    extra_mask = _ref_live_load_mask(extra_mask, tensor, index, broadcast)
+    broadcast = (
+        independent_coordinates(tensor, index)
+        if separate
+        else _ref_broadcast_indices(tensor, index)
+    )
     if masked_out:
         extra_mask = torch.zeros_like(extra_mask)
     # Create zero result matching mask shape
@@ -743,11 +716,12 @@ def _(
             if isinstance(idx, torch.Tensor):
                 valid_mask = valid_mask & (idx >= 0) & (idx < tensor.shape[dim])
                 broadcast[dim] = idx.clamp(0, source.shape[dim] - 1)
-        return with_new_axes(
+        value = with_new_axes(
             # pyrefly: ignore [bad-index]
             torch.where(valid_mask, source[tuple(broadcast)], result),
             new_axes,
         )
+        return record_tile_load(value, original_index, tensor)
 
     index = slice_indices(
         tensor, [idx.index if isinstance(idx, RefTile) else idx for idx in index]
@@ -815,7 +789,7 @@ def _(
             valid_mask = valid_mask & in_bounds
 
     value = with_new_axes(torch.where(valid_mask, values, result), new_axes)
-    return record_tile_load(value, original_index)
+    return record_tile_load(value, original_index, tensor)
 
 
 @has_side_effect

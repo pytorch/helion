@@ -16,7 +16,11 @@ from helion._compiler.compile_environment import CompileEnvironment
 from helion._testing import DEVICE
 from helion._testing import TestCase
 from helion._testing import assert_ref_eager_mode
+from helion._testing import cpu_render_target
+from helion._testing import matchesBackends
 from helion._testing import onlyBackends
+from helion._testing import skipUnlessBackends
+from helion._testing.triton_codegen import interpret_triton_kernel
 import helion.language as hl
 from helion.runtime.ref_mode import RefModeContext
 from helion.runtime.ref_mode import RefModeTorchFunctionMode
@@ -1035,8 +1039,952 @@ def _atomic_xchg_through_a_gathered_row(
     return out
 
 
+def _combine_extremes(
+    a: torch.Tensor, b: torch.Tensor, c: torch.Tensor, d: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.maximum(a, c), torch.minimum(b, d)
+
+
+def _independent_factory_lanes(x: torch.Tensor) -> torch.Tensor:
+    out = x.new_zeros(33, 8)
+    for t in hl.tile(x.numel(), block_size=4):
+        pos = t.begin + hl.arange(4)
+        lane = hl.arange(t.block_size).float()
+        out[0, pos] = torch.ones([t]) * 3 + lane
+        out[1, pos] = (
+            hl.full([t], 2.0) + hl.arange(t.begin, t.begin + t.block_size).float()
+        )
+        out[2, pos] = torch.full([t], 2.0)
+        out[3, pos] = lane / torch.full([t], 2.0)
+        out[4, pos] = torch.ones_like(x[t]) + lane
+        out[5, pos] = x.new_full([t], 5.0).to(torch.float16).float() + lane
+        out[6, pos] = (x[t] + torch.ones([t])) + hl.arange(4)
+        out[7, pos] = lane / torch.full_like(input=x[t], fill_value=2.0)
+        out[8, pos] = torch.ones([t, 2]).sum(1)
+        out[9, pos] = torch.ones([1]).expand(t)
+        v = torch.full([t, 2], 3.0)
+        out[10, pos] = v.amax(1)
+        out[11, pos] = v.amin(1)
+        out[12, pos] = v.prod(1)
+        out[13, pos] = v.mean(1)
+        out[14, pos] = torch.ones(x[t].shape)
+        out[15, pos] = hl.full(v.sum(1).shape, 3.0)
+        out[16, pos] = torch.ones([1]).expand(x[t].size(0))
+        out[17, pos] = torch.ones([1]).expand_as(x[t])
+        out[18, pos] = torch.ones([t.block_size, 2]).sum(1)
+        out[19, pos] = (v + lane[:, None]).sum(1)
+        out[20, pos] = torch.ones([t, 1]).sum(1)
+        out[21, pos] = torch.broadcast_to(torch.ones([1]), (t,))
+        out[22, pos] = torch.ones([t, 2]).sum(1) + lane
+        out[23, pos] = (x[t] + lane) + hl.arange(4)
+        extrema = torch.aminmax(v, dim=1)
+        out[24, pos] = extrema.min
+        out[25, pos] = extrema.max
+        dims = torch.Size([t])
+        out[26, pos] = torch.ones(dims)
+        out[27, pos] = torch.full(size=dims, fill_value=3.0)
+        out[28, pos] = x.new_full(dims, 7.0)
+        out[29, pos] = torch.ones(torch.Size([t])).clone() * 2 + lane
+        out[30, pos] = hl.full(torch.Size([t]), 3.0)
+        out[31, pos] = hl.zeros(dims) + 5.0
+        out[32, pos] = hl.full(dims, 2.0).sum()
+    return out
+
+
+def _interpret_on_cpu(monkeypatch, fn, *args):
+    with monkeypatch.context() as patcher, cpu_render_target():
+        patcher.delenv("HELION_INTERPRET", raising=False)
+        kernel = helion.kernel(fn, static_shapes=True, autotune_effort="none")
+        compiled = kernel.bind(args).compile_config()
+        return compiled(*args, _launcher=interpret_triton_kernel)
+
+
+@pytest.mark.cpu_only
+@skipUnlessBackends(["triton", "cute"])
+def test_torch_tile_operands_use_block_size(monkeypatch):
+    def read(x):
+        out = x.new_empty(19, x.numel())
+        for t in hl.tile(x.numel(), block_size=4):
+            s = x[0]
+            dims = torch.Size([t])
+            v = torch.ones(dims, dtype=x.dtype)
+            out[0, t] = torch.add(input=s, other=t)
+            out[1, t] = torch.sub(input=3, other=t)
+            out[2, t] = torch.add(input=t, other=1)
+            out[3, t] = torch.sub(t, other=2)
+            out[4, t] = s.add(t, alpha=2)
+            out[5, t] = s.sub(other=t, alpha=2)
+            out[6, t] = torch.add(v, t, alpha=2)
+            out[7, t] = torch.sub(t, v)
+            out[8, t] = v.add(other=t)
+            out[9, t] = v.sub(dims[0])
+            out[10, t] = t + s
+            out[11, t] = s + t
+            out[12, t] = t - v
+            out[13, t] = v - t
+            v.add_(other=t, alpha=2)
+            out[14, t] = v
+            v.sub_(other=t)
+            out[15, t] = v
+            out[16, t] = torch.add(t, v.size(0))
+            out[17, t] = v.sub(other=t, alpha=v.shape[0])
+            out[18, t] = t // 2
+        return out
+
+    x = torch.zeros(6, dtype=torch.int32)
+    # Even on the two-lane tail, a tile in a torch call has width four.
+    values = x.new_tensor(
+        [4, -1, 5, 2, 8, -8, 9, 3, 5, -3, 4, 4, 3, -3, 9, 5, 8, -11, 2]
+    )
+    expected = values[:, None].expand(-1, x.numel())
+    if matchesBackends(["triton"]):
+        torch.testing.assert_close(_interpret_on_cpu(monkeypatch, read, x), expected)
+    reference = helion.kernel(read, static_shapes=True, ref_mode=helion.RefMode.EAGER)
+    torch.testing.assert_close(reference(x), expected)
+
+
+@pytest.mark.cpu_only
+@skipUnlessBackends(["triton", "cute"])
+def test_pointwise_tile_operands_use_block_size(monkeypatch):
+    def read(x):
+        out = x.new_empty(21, x.numel())
+        for t in hl.tile(x.numel(), block_size=4):
+            v = x[t]
+            n = v.size(0)
+            out[0, t] = torch.floor_divide(v, t)
+            out[1, t] = torch.mul(v, t)
+            out[2, t] = v * t
+            out[3, t] = torch.multiply(input=v, other=n)
+            out[4, t] = t // n
+            out[5, t] = t.block_size // t
+            out[6, t] = (v - 5) < t
+            out[7, t] = torch.less(v - 5, other=t)
+            out[8, t] = torch.where(v > 0, t, 0)
+            out[9, t] = v.clamp(max=t)
+            out[10, t] = torch.add(x[0], 1, alpha=n)
+            out[11, t] = torch.full_like(input=v, fill_value=n)
+            out[12, t] = v.masked_fill(v > 0, t)
+            # Only the fill value becomes a scalar width. The shape must
+            # still carry the tile mask through the reduction.
+            out[13, t] = torch.full(size=(t,), fill_value=t, dtype=x.dtype).sum()
+            out[14, t] = x.new_full(v.shape, n).sum()
+            out[15, t] = hl.full([t], t, dtype=x.dtype).sum()
+            out[16, t] = torch.ops.aten.floor_divide.Scalar(v, n)
+            out[17, t] = torch.where(v < 0, v, other=t)
+            out[18, t] = torch.isclose(v, v - 3, atol=n)
+            v.fill_(t)
+            out[19, t] = v
+            out[20, t] = v * v.shape[0]
+        return out
+
+    x = torch.full((6,), 8, dtype=torch.int32)
+    values = x.new_tensor(
+        [2, 32, 32, 32, 1, 1, 1, 1, 4, 4, 12, 4, 4, 16, 16, 16, 2, 4, 1, 4, 16]
+    )
+    expected = values[:, None].expand(-1, x.numel()).clone()
+    expected[13:16, 4:] = 8
+    if matchesBackends(["triton"]):
+        torch.testing.assert_close(_interpret_on_cpu(monkeypatch, read, x), expected)
+    reference = helion.kernel(read, static_shapes=True, ref_mode=helion.RefMode.EAGER)
+    torch.testing.assert_close(reference(x), expected)
+
+
+@pytest.mark.cpu_only
+@skipUnlessBackends(["triton", "cute"])
+def test_reflected_bitwise_tile_operands_use_block_size(monkeypatch):
+    def read(x):
+        out = x.new_empty(3, x.numel())
+        for t in hl.tile(x.numel(), block_size=4):
+            out[0, t] = t & x[t]
+            out[1, t] = t | x[t]
+            out[2, t] = t ^ x[t]
+        return out
+
+    x = torch.arange(6, dtype=torch.int32)
+    expected = torch.stack((4 & x, 4 | x, 4 ^ x))
+    if matchesBackends(["triton"]):
+        torch.testing.assert_close(_interpret_on_cpu(monkeypatch, read, x), expected)
+    reference = helion.kernel(read, static_shapes=True, ref_mode=helion.RefMode.EAGER)
+    torch.testing.assert_close(reference(x), expected)
+
+
+@pytest.mark.cpu_only
+@skipUnlessBackends(["triton", "cute"])
+def test_folded_sizes_as_tile_operands(monkeypatch):
+    def read(x):
+        out = x.new_empty(7, x.size(1))
+        for t in hl.tile(x.size(1), block_size=4):
+            v = x[:, t]
+            k = v.view(v.numel()).size(0)
+            out[0, t] = x[0, t] * k
+            out[1, t] = t // k
+            out[2, t] = v.flatten().size(0) // t
+            out[3, t] = t + k
+            out[4, t] = torch.add(x[0, t], 1, alpha=k)
+            out[5, t] = t.block_size // v.size(1)
+            out[6, t] = k // t.block_size
+        return out
+
+    x = torch.ones((2, 6), dtype=torch.int32)
+    expected = x.new_tensor([8, 0, 2, 8, 9, 1, 2])[:, None].expand(-1, 6).clone()
+    expected[3] += torch.arange(6)
+    if matchesBackends(["triton"]):
+        torch.testing.assert_close(_interpret_on_cpu(monkeypatch, read, x), expected)
+    reference = helion.kernel(read, static_shapes=True, ref_mode=helion.RefMode.EAGER)
+    torch.testing.assert_close(reference(x), expected)
+
+
+@pytest.mark.cpu_only
+@skipUnlessBackends(["triton"])
+def test_independent_factory_lanes_match_triton(monkeypatch):
+    x = torch.arange(1.0, 7.0)
+    reference = helion.kernel(
+        _independent_factory_lanes, static_shapes=True, ref_mode=helion.RefMode.EAGER
+    )
+    expected = _interpret_on_cpu(monkeypatch, _independent_factory_lanes, x)
+    torch.testing.assert_close(expected[8], torch.tensor([2.0] * 6 + [0.0] * 2))
+    torch.testing.assert_close(expected[9], torch.ones(8))
+    torch.testing.assert_close(reference(x), expected)
+
+
+@pytest.mark.cpu_only
+@skipUnlessBackends(["triton"])
+def test_folded_custom_reductions_match_triton(monkeypatch):
+    def read(x):
+        out = x.new_empty(10)
+        for i, j in hl.tile(x.shape, block_size=[4, 4]):
+            v = x[i, j]
+            a = v.flatten()
+            out[0] = hl.reduce(torch.add, a, other=3.0)
+            out[1] = hl.reduce(torch.add, a + 1, other=0.0)
+            out[2] = (a + 1).sum()
+            out[3] = hl.reduce(torch.maximum, -a, other=-math.inf)
+            out[4] = (-a).amax()
+            out[5] = hl.reduce(torch.add, v, other=3.0)
+            out[6], out[7] = hl.reduce(
+                _combine_extremes, (-a, a), dim=0, other=(7.0, -3.0)
+            )
+            lane = hl.arange(j.block_size) + 1
+            out[8] = (37 % ((v.int() + 1) * lane).view(-1)).sum()
+            out[9] = hl.reduce(torch.add, (v * lane).flatten(), other=3.0)
+        return out
+
+    x = torch.arange(1.0, 7.0).reshape(2, 3)
+    expected = _interpret_on_cpu(monkeypatch, read, x)
+    padded = x.new_zeros(4, 4)
+    padded[:2, :3] = x
+    lane = torch.arange(1, 5)
+    rem = (37 % ((padded.int() + 1) * lane)).sum()
+    assert expected.tolist() == [21, 37, 37, 0, 0, 51, 0, 0, rem.item(), 46]
+    reference = helion.kernel(read, static_shapes=True, ref_mode=helion.RefMode.EAGER)
+    torch.testing.assert_close(reference(x), expected)
+
+
+@pytest.mark.cpu_only
+@skipUnlessBackends(["triton"])
+def test_folded_load_aliases_use_one_block(monkeypatch):
+    def read(x):
+        out = x.new_empty(6)
+        for t in hl.tile(x.size(1), block_size=4):
+            base = x[:, t]
+            previous = base.view(2, t)
+            a = base.flatten()
+            b = previous.flatten()
+            a.add_(1)
+            out[0] = a.sum()
+            out[1] = b.sum()
+            base.mul_(2)
+            out[2] = a.sum()
+            out[3] = b.sum()
+            local = hl.zeros([2, t])
+            flat = local.flatten()
+            flat.add_(1)
+            local.mul_(2)
+            out[4] = flat.sum()
+            out[5] = (x[:, t] + 1).flatten().sum()
+        return out
+
+    # The compiler still treats a second name as a copy
+    # (in-place-update-of-a-tensor-with-two-names). Compare against
+    # the same physical operations through a single name.
+    def single_name(x):
+        out = x.new_empty(2)
+        for t in hl.tile(x.size(1), block_size=4):
+            a = (x[:, t] + 1).flatten()
+            out[0] = a.sum()
+            a.mul_(2)
+            out[1] = a.sum()
+        return out
+
+    x = torch.zeros(2, 2)
+    expected = _interpret_on_cpu(monkeypatch, single_name, x)
+    torch.testing.assert_close(expected, x.new_tensor([8, 16]))
+    reference = helion.kernel(read, static_shapes=True, ref_mode=helion.RefMode.EAGER)
+    torch.testing.assert_close(reference(x), expected[[0, 0, 1, 1, 1, 0]])
+
+
+@pytest.mark.cpu_only
+@skipUnlessBackends(["triton"])
+def test_folded_shape_reuse_matches_triton(monkeypatch):
+    def read(x):
+        out = x.new_empty(10, x.size(1))
+        for t in hl.tile(x.size(1), block_size=4):
+            a = x[:, t].flatten()
+            shape = a.shape
+            y = torch.ones(shape)
+            z = hl.full([a.size(0)], 1.0)
+            out[0, t] = y.reshape(2, -1).sum(-1).sum()
+            out[1, t] = y.reshape(2, t).sum(-1).sum()
+            out[2, t] = y.reshape(2, t.block_size).sum(-1).sum()
+            out[3, t] = y.reshape(2, 4).sum(-1).sum()
+            out[4, t] = (x[:, t] + 1).flatten().sum()
+            out[5, t] = z.reshape(2, t).sum(-1).sum()
+            out[6, t] = (a + 1).reshape(2, -1).sum(-1).sum()
+            out[7, t] = (a + 1).reshape(2, t).sum(-1).sum()
+            out[8, t] = (a + 1).reshape(2, t.block_size).sum(-1).sum()
+            out[9, t] = (a + 1).reshape(2, 4).sum(-1).sum()
+        return out
+
+    x = torch.zeros(2, 6)
+    expected = _interpret_on_cpu(monkeypatch, read, x)
+    assert expected[:, -1].tolist() == [4, 4, 4, 8, 8, 4, 4, 4, 4, 8]
+    reference = helion.kernel(read, static_shapes=True, ref_mode=helion.RefMode.EAGER)
+    torch.testing.assert_close(reference(x), expected)
+
+
+@pytest.mark.cpu_only
+@skipUnlessBackends(["triton"])
+def test_repeated_live_size_matches_triton(monkeypatch):
+    def write(x, rows):
+        out = x.new_empty(14, 8, 2)
+        for t in hl.tile(x.numel(), block_size=4):
+            pos = t.begin + hl.arange(4)
+            dims = torch.Size([t, 2])
+            out[0, pos, :] = torch.ones(dims)
+            out[1, pos, :] = torch.full(dims, 2.0)
+            out[2, pos, :] = x.new_full(torch.Size([2, t]), 3.0).T
+            hl.store(out, [3, pos, slice(None)], hl.full(dims, 4.0))
+            a = hl.zeros(dims)
+            out[4, pos, :] = a.clone() + 5
+            out[5, pos, :] = x.new_full(a.shape, 6.0)
+            out[6, pos, :] = torch.ones(dims) + hl.arange(t.block_size)[:, None]
+            out[7, pos, :] = torch.ones(1).expand(dims)
+            loaded = x[t, None] + hl.arange(2)[None, :]
+            out[8, pos, :] = loaded.view(dims)
+            out[9, pos, :] = loaded.flatten().reshape(dims)
+            v = torch.ones(dims)
+            v.add_(hl.arange(t.block_size)[:, None])
+            out[10, pos, :] = v
+            acc = torch.zeros(dims)
+            acc += rows[t, :]
+            out[11, pos, :] = acc
+            total = hl.reduce(torch.add, torch.ones(dims), dim=0, other=3.0)
+            out[12, pos, :] = total[None, :]
+            out[13, pos, :] = torch.ones(dims).flatten().sum()
+        return out
+
+    x = torch.arange(6.0)
+    rows = torch.arange(12.0).view(6, 2)
+    expected = _interpret_on_cpu(monkeypatch, write, x, rows)
+    torch.testing.assert_close(
+        expected[:6], torch.arange(1.0, 7.0)[:, None, None].expand(6, 8, 2)
+    )
+    torch.testing.assert_close(
+        expected[10], torch.arange(1.0, 5.0)[:, None].repeat(2, 2)
+    )
+    torch.testing.assert_close(expected[11], torch.cat((rows, torch.zeros(2, 2))))
+    torch.testing.assert_close(expected[12, 4:], torch.full((4, 2), 8.0))
+    torch.testing.assert_close(expected[13], torch.full((8, 2), 8.0))
+    reference = helion.kernel(write, static_shapes=True, ref_mode=helion.RefMode.EAGER)
+    torch.testing.assert_close(reference(x, rows), expected)
+
+
+@pytest.mark.cpu_only
+@skipUnlessBackends(["triton"])
+def test_equal_live_tiles_in_size_match_triton(monkeypatch):
+    def read(x):
+        out = x.new_empty(6)
+        for i, j in hl.tile(x.shape, block_size=[4, 8]):
+            # Every live length is two. Only the outer axes need padding,
+            # and they have different numbers of masked lanes.
+            dims = torch.Size([i, 2, j])
+            v = torch.ones(size=dims)
+            out[0] = hl.reduce(torch.add, v, dim=0, other=3.0).sum(-1).sum()
+            out[1] = hl.reduce(torch.add, v, dim=1, other=3.0).sum(-1).sum()
+            out[2] = hl.reduce(torch.add, v, dim=2, other=3.0).sum(-1).sum()
+            out[3] = hl.full(dims, 1.0).flatten().sum()
+            out[4] = x.new_ones(v.shape).flatten().sum()
+            out[5] = torch.ones(torch.Size([2, 2])).flatten().sum()
+        return out
+
+    x = torch.empty(2, 2)
+    expected = _interpret_on_cpu(monkeypatch, read, x)
+    torch.testing.assert_close(expected, x.new_tensor([32, 8, 80, 64, 64, 4]))
+    reference = helion.kernel(read, static_shapes=True, ref_mode=helion.RefMode.EAGER)
+    torch.testing.assert_close(reference(x), expected)
+
+
+@pytest.mark.cpu_only
+@skipUnlessBackends(["triton"])
+def test_folded_outer_tile_matches_triton(monkeypatch):
+    def read(x, y):
+        out = x.new_empty(4)
+        for i, j in hl.tile(x.shape, block_size=[4, 4]):
+            a = (x[i, j] * (hl.arange(i.block_size)[:, None] + 1)).flatten()
+            b = y[i, j].flatten()
+            out[0] = (a + b).sum()
+            out[1] = (b + a).sum()
+            a.add_(b)
+            out[2] = a.sum()
+            b.add_(a)
+            out[3] = b.sum()
+        return out
+
+    x = torch.arange(1.0, 7.0).reshape(2, 3)
+    y = x.flip(1)
+    expected = _interpret_on_cpu(monkeypatch, read, x, y)
+    reference = helion.kernel(read, ref_mode=helion.RefMode.EAGER)
+    torch.testing.assert_close(reference(x, y), expected)
+    for part in (x[:1], x[:, :1], x.T):
+        y = part.flip(1)
+        total = (part * torch.arange(1, part.size(0) + 1)[:, None] + y).sum()
+        torch.testing.assert_close(
+            reference(part, y), torch.stack((total, total, total, total + y.sum()))
+        )
+
+
+def _folded_factory_and_load(
+    x: torch.Tensor, y: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    out = x.new_empty(5, x.size(1))
+    block = x.new_empty(8)
+    for t in hl.tile(x.size(1), block_size=4):
+        acc = hl.zeros([2, t])
+        acc += x[:, t]
+        a = acc.reshape(-1)
+        b = y[:, t].reshape(-1)
+        out[0, t] = (a + b).sum()
+        out[1, t] = (b + a).sum()
+        out[2, t] = (a / b).sum()
+        out[4, t] = (a / b.int()).sum()
+        block[:] = a + b
+        b.add_(a)
+        out[3, t] = b.sum()
+    return out, block
+
+
+@pytest.mark.cpu_only
+@skipUnlessBackends(["triton"])
+def test_folded_division_matches_triton(monkeypatch):
+    x = torch.arange(1.0, 13.0).reshape(2, 6)
+    y = x.flip(1)
+    expected, _ = _interpret_on_cpu(monkeypatch, _folded_factory_and_load, x, y)
+    assert expected[[2, 4], 4:].isnan().all()
+    reference = helion.kernel(_folded_factory_and_load, ref_mode=helion.RefMode.EAGER)
+    actual, _ = reference(x, y)
+    torch.testing.assert_close(actual, expected, equal_nan=True)
+
+
+@pytest.mark.cpu_only
+@skipUnlessBackends(["triton"])
+def test_folded_arithmetic_and_aliases_match_triton(monkeypatch):
+    def read(x, y):
+        out = x.new_empty(10, x.size(1))
+        for t in hl.tile(x.size(1), block_size=4):
+            a = x[:, t].flatten()
+            b = y[:, t].flatten()
+            out[0, t] = ((a + b) + 1).sum()
+            out[1, t] = ((a + 1) + b).sum()
+            local = hl.full([2, t], 1.0).flatten()
+            alias = local.view(-1)
+            local.add_(torch.zeros_like(local))
+            out[2, t] = local.sum()
+            out[3, t] = alias.sum()
+            shape = a.shape
+            out[4, t] = (a + torch.ones(shape)).sum()
+            out[5, t] = (a + hl.full(shape, 1.0)).sum()
+            out[6, t] = x.new_ones(shape).reshape(2, t).sum(-1).sum()
+            out[7, t] = (a + 1).view(2, t).sum(-1).sum()
+            a.add_(1)
+            out[8, t] = a.sum()
+            out[9, t] = torch.ones_like(a).sum()
+        return out
+
+    x = torch.zeros(2, 6)
+    y = torch.zeros_like(x)
+    expected = _interpret_on_cpu(monkeypatch, read, x, y)
+    assert (expected[:, -1] == torch.tensor([8] * 6 + [4, 4, 8, 8])).all()
+    reference = helion.kernel(read, ref_mode=helion.RefMode.EAGER)
+    torch.testing.assert_close(reference(x, y), expected)
+
+
+@pytest.mark.cpu_only
+@skipUnlessBackends(["triton"])
+def test_folded_pointwise_over_two_tiles_matches_triton(monkeypatch):
+    def read(x, y):
+        out = x.new_empty(6)
+        for i, j in hl.tile(x.shape, block_size=[4, 4]):
+            a = x[i, j].flatten()
+            b = y[i, j].flatten()
+            out[0] = (1.0 / a).sum()
+            out[1] = a.reciprocal().sum()
+            out[2] = (a + b + 1).sum()
+            out[3] = (a + 1).sum()
+            out[4] = a.mean()
+            out[5] = (a + b).mean()
+        return out
+
+    x = torch.arange(1.0, 7.0).reshape(2, 3)
+    y = torch.zeros_like(x)
+    expected = _interpret_on_cpu(monkeypatch, read, x, y)
+    assert expected[:2].isposinf().all()
+    assert (expected[2:4] == x.sum() + 16).all()
+    reference = helion.kernel(read, ref_mode=helion.RefMode.EAGER)
+    actual = reference(x, y)
+    torch.testing.assert_close(actual[:4], expected[:4])
+    # Reference statistics still use the live elements of a merged
+    # dimension, including after pointwise operations (KNOWN_GAPS.md).
+    torch.testing.assert_close(actual[4:], x.mean().expand(2))
+
+
+@pytest.mark.cpu_only
+@skipUnlessBackends(["triton", "cute"])
+def test_numel_matches_live_vector_size(monkeypatch):
+    def read(x):
+        out = x.new_empty(5, x.numel())
+        for t in hl.tile(x.numel(), block_size=4):
+            v = x[t]
+            out[0, t] = v * v.numel()
+            out[1, t] = v * v.size(0)
+            out[2, t] = torch.ones(v.numel()).sum()
+            out[3, t] = v * torch.stack((v, v)).numel()
+            out[4, t] = v * (v[:, None] * v[None, :]).numel()
+        return out
+
+    x = torch.ones(6)
+    expected = torch.full((5, 6), 4.0)
+    expected[2, 4:] = 2
+    expected[3] = 8
+    expected[4] = 16
+    if matchesBackends(["triton"]):
+        torch.testing.assert_close(_interpret_on_cpu(monkeypatch, read, x), expected)
+    reference = helion.kernel(read, static_shapes=True, ref_mode=helion.RefMode.EAGER)
+    torch.testing.assert_close(reference(x), expected)
+
+
+@pytest.mark.cpu_only
+@skipUnlessBackends(["triton", "cute"])
+def test_numel_after_join_matches_the_full_shape(monkeypatch):
+    def read(x):
+        out = torch.empty_like(x)
+        for t in hl.tile(x.size(1), block_size=4):
+            v = x[:, t]
+            a = v.view(v.numel())
+            z = a.expand(t, -1)
+            stacked = torch.stack((z, z))
+            out[:, t] = v * stacked.numel()
+        return out
+
+    x = torch.ones(2, 2)
+    expected = torch.full_like(x, 64.0)
+    if matchesBackends(["triton"]):
+        torch.testing.assert_close(_interpret_on_cpu(monkeypatch, read, x), expected)
+    reference = helion.kernel(read, static_shapes=True, ref_mode=helion.RefMode.EAGER)
+    torch.testing.assert_close(reference(x), expected)
+
+
+@pytest.mark.cpu_only
+@skipUnlessBackends(["triton"])
+def test_numel_factory_matches_folded_shape_on_partial_tiles(monkeypatch):
+    def read(x):
+        out = x.new_empty(5, *x.shape)
+        for i, j in hl.tile(x.shape, block_size=[2, 4]):
+            v = x[i, j]
+            a = v.view(v.numel())
+            by_count = torch.ones(v.numel())
+            by_shape = torch.ones(a.shape)
+            out[0, i, j] = by_count.sum()
+            out[1, i, j] = by_shape.sum()
+            out[2, i, j] = torch.stack((a, by_count)).sum(1).sum()
+            out[3, i, j] = torch.stack((a, by_shape)).sum(1).sum()
+            out[4, i, j] = torch.ones(a.numel()).sum()
+        return out
+
+    x = torch.zeros(3, 5)
+    expected = _interpret_on_cpu(monkeypatch, read, x)
+    # The merged dimension has no tile mask, even at the 1x1 corner.
+    torch.testing.assert_close(expected, x.new_full((5, 3, 5), 8))
+    reference = helion.kernel(read, static_shapes=True, ref_mode=helion.RefMode.EAGER)
+    torch.testing.assert_close(reference(x), expected)
+
+
+@pytest.mark.cpu_only
+@skipUnlessBackends(["triton"])
+def test_reshaped_live_sizes_match_triton(monkeypatch):
+    def read(x):
+        out = x.new_empty(4, x.size(0))
+        for t in hl.tile(x.size(0), block_size=4):
+            v = x[t, :]
+            grouped = v.reshape(v.size(0) * 4, v.size(1) // 4)
+            flat = v.view(v.numel())
+            out[0, t] = grouped.sum(-1).reshape(v.size(0), 4).sum(-1)
+            out[1, t] = flat.view(v.shape).sum(-1)
+            out[2, t] = (flat + 1).sum()
+            out[3, t] = torch.ones(grouped.shape).sum(-1).sum()
+        return out
+
+    x = torch.arange(48.0).reshape(6, 8)
+    expected = _interpret_on_cpu(monkeypatch, read, x)
+    torch.testing.assert_close(expected[:2], x.sum(-1).expand(2, 6))
+    torch.testing.assert_close(expected[2, -1], x[4:].sum() + 32)
+    torch.testing.assert_close(expected[3], x.new_full((6,), 32))
+    reference = helion.kernel(read, static_shapes=True, ref_mode=helion.RefMode.EAGER)
+    torch.testing.assert_close(reference(x), expected)
+
+
+@pytest.mark.cpu_only
+@skipUnlessBackends(["triton"])
+def test_inplace_product_padding_matches_triton(monkeypatch):
+    def read(x):
+        out = x.new_empty(2, 8)
+        for t in hl.tile(x.numel(), block_size=4):
+            pos = t.begin + hl.arange(4)
+            product = x[t] * (hl.arange(t.block_size) + 1)
+            out[0, pos] = product + 1
+            product.add_(1)
+            out[1, pos] = product
+        return out
+
+    x = torch.arange(1.0, 6.0)
+    expected = _interpret_on_cpu(monkeypatch, read, x)
+    torch.testing.assert_close(expected[0], expected[1])
+    torch.testing.assert_close(expected[1, 5:], torch.ones(3))
+    reference = helion.kernel(read, static_shapes=True, ref_mode=helion.RefMode.EAGER)
+    torch.testing.assert_close(reference(x), expected)
+
+
 @onlyBackends(["triton", "cute"])
 class TestRefEagerMisc(TestCase):
+    @pytest.mark.cpu_only
+    def test_folded_alias_keeps_an_unmerged_tile(self):
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            for i, j in hl.tile(x.shape[:2], block_size=[4, 4]):
+                base = hl.load(x, [i, j, slice(None)])
+                previous = base.view(i, j, 2)
+                flat = base.flatten(1)
+                alias = previous.reshape(i, -1)
+                flat.add_(1)
+                previous.mul_(2)
+                result = (
+                    hl.reduce(torch.add, alias, dim=1, other=3.0),
+                    hl.reduce(torch.add, flat, other=3.0),
+                    base.flatten().sum(),
+                    alias.view(i, j, 2).sum(),
+                )
+            return result
+
+        x = torch.arange(12.0).reshape(2, 3, 2)
+        block = torch.zeros(4, 4, 2)
+        block[:2, :3] = x
+        block = (block + 1) * 2
+        rows = block[:2].flatten(1).sum(1)
+        torch.testing.assert_close(
+            read(x),
+            (rows, rows.sum() + 2 * 8 * 3, block.sum(), block[:2, :3].sum()),
+        )
+
+    @pytest.mark.cpu_only
+    def test_folded_load_writes_and_reused_shape(self):
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            for t in hl.tile(x.size(1), block_size=4):
+                base = x[:, t]
+                previous = base.view(2, t)
+                flat = base.flatten()
+                alias = flat.view(-1)
+                other = base.reshape(-1)
+                flat.add_(torch.ones_like(flat))
+                previous.mul_(2)
+                # The tile has different strides in these two vectors.
+                # Only their physical width is common to both.
+                combined = flat + previous.T.flatten()
+                # The two literal rows re-expose the tile in a new
+                # factory, even if only size(0) is used.
+                factory = hl.full([flat.size(0)], 1.0)
+                result = (
+                    base.sum(-1),
+                    flat.sum(),
+                    alias.sum(),
+                    other.sum(),
+                    alias.view(2, t).flatten().sum(),
+                    factory.sum(),
+                    factory.reshape(2, -1).sum(-1),
+                    combined.mean(),
+                )
+            return result
+
+        for inference in (False, True):
+            with torch.inference_mode(inference):
+                for n in (1, 2, 3):
+                    x = torch.arange(2.0 * n).reshape(2, n)
+                    rows = ((x + 1) * 2).sum(-1)
+                    total = rows.sum() + 2 * (8 - x.numel())
+                    torch.testing.assert_close(
+                        read(x),
+                        (
+                            rows,
+                            total,
+                            total,
+                            total,
+                            total,
+                            x.new_tensor(8),
+                            x.new_full((2,), n),
+                            total / 4,
+                        ),
+                    )
+
+    @pytest.mark.cpu_only
+    def test_reused_size_keeps_literal_singletons(self):
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            out = x.new_empty(4, *x.shape)
+            for t in hl.tile(x.size(0), block_size=4):
+                shape = torch.Size([t, 1])
+                out[0, t, :] = x[t, :] + torch.zeros(shape)
+                out[1, t, :] = x[t, :] + hl.full(shape, 1.0)
+                out[2, t, :] = x[t, :] + hl.zeros(shape)
+                out[3, t, :] = x[t, :] + x.new_ones(torch.Size([1, t])).T
+            return out
+
+        x = torch.arange(40.0).reshape(5, 8)
+        torch.testing.assert_close(read(x), torch.stack((x, x + 1, x, x + 1)))
+
+    @pytest.mark.cpu_only
+    def test_repeated_size_writes_keep_live_aliases(self):
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            out = x.new_empty(2, *x.shape)
+            blocks = x.new_empty(2, 8, 2)
+            for t in hl.tile(x.size(0), block_size=4):
+                pos = t.begin + hl.arange(4)
+                dims = torch.Size([t, 2])
+                v = torch.ones(dims)
+                alias = v.T
+                v.add_(x[t, :])
+                out[0, t, :] = alias.T
+                blocks[0, pos, :] = alias.T
+                torch.add(x[t, :], 2, out=v)
+                out[1, t, :] = alias.T
+                blocks[1, pos, :] = alias.T
+            return out, blocks
+
+        x = torch.arange(12.0).reshape(6, 2)
+        padded = torch.cat((x, torch.zeros(2, 2)))
+        torch.testing.assert_close(
+            read(x),
+            (torch.stack((x + 1, x + 2)), torch.stack((padded + 1, padded + 2))),
+        )
+
+    @pytest.mark.cpu_only
+    def test_tile_offsets_keep_index_semantics(self):
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            out = x.new_empty(12, x.numel())
+            for t in hl.tile(x.numel(), block_size=4):
+                out[0, t] = t + 1
+                out[1, t] = 2 + t
+                out[2, t] = t - 3
+                out[3, t] = 4 - t
+                out[4, t] = t.block_size + t
+                out[5, t] = t.block_size - t
+                out[6, t] = torch.add(input=t.index, other=1)
+                out[7, t] = torch.sub(t.index, other=2)
+                out[8, t] = torch.sub(input=3, other=t.index)
+                out[9, t] = t + x[t].size(0)
+                out[10, t] = x[t].size(0) + t
+                out[11, t] = x[t].size(0) - t
+            return out
+
+        x = torch.arange(6.0)
+        torch.testing.assert_close(
+            read(x),
+            torch.stack(
+                (
+                    x + 1,
+                    2 + x,
+                    x - 3,
+                    4 - x,
+                    4 + x,
+                    4 - x,
+                    x + 1,
+                    x - 2,
+                    3 - x,
+                    x + 4,
+                    x + 4,
+                    4 - x,
+                )
+            ),
+        )
+
+    @pytest.mark.cpu_only
+    def test_folded_size_offsets_keep_index_semantics(self):
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            out = x.new_empty(3, x.size(1))
+            for t in hl.tile(x.size(1), block_size=4):
+                v = x[:, t]
+                k = v.flatten().size(0)
+                out[0, t] = k + t
+                out[1, t] = k - t
+                out[2, t] = v.view(v.numel()).shape[0] + t
+            return out
+
+        x = torch.ones(2, 6)
+        i = torch.arange(6.0)
+        torch.testing.assert_close(read(x), torch.stack((8 + i, 8 - i, 8 + i)))
+
+    @pytest.mark.cpu_only
+    def test_repeat_and_roll_tile_operands_use_block_size(self):
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def read(x, y):
+            sums = x.new_empty(3, x.numel())
+            rolled = y.new_empty(3, *y.shape)
+            for t in hl.tile(x.numel(), block_size=4):
+                sums[0, t] = x[t].repeat(t).sum()
+                sums[1, t] = x[t].repeat((t,)).sum()
+                sums[2, t] = x[t].repeat(x[t].size(0)).sum()
+                rolled[0, t, :] = torch.roll(y[t, :], t, 1)
+                rolled[1, t, :] = torch.roll(y[t, :], (t,), (1,))
+                rolled[2, t, :] = y[t, :].roll(shifts=(t,), dims=(1,))
+            return sums, rolled
+
+        x = torch.arange(1.0, 7.0)
+        y = torch.arange(48.0).reshape(6, 8)
+        sums, rolled = read(x, y)
+        # The tail repeats just the two live values four times.
+        torch.testing.assert_close(
+            sums, x.new_tensor([40, 40, 40, 40, 44, 44]).expand(3, -1)
+        )
+        torch.testing.assert_close(rolled, torch.roll(y, 4, 1).expand(3, -1, -1))
+
+    @pytest.mark.cpu_only
+    def test_tile_width_for_data_only(self):
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            for t in hl.tile(x.size(0), block_size=4):
+                v = x[t, :]
+                n = v.size(0)
+                # The same size used as a dimension or length stays live.
+                result = (
+                    v * t,
+                    torch.full_like(v, t),
+                    torch.full(v.shape, n),
+                    v.max(dim=n).values,
+                    v.narrow(0, 0, n),
+                )
+            return result
+
+        x = torch.arange(3.0).reshape(1, 3)
+        torch.testing.assert_close(
+            read(x),
+            (x * 4, torch.full_like(x, 4), torch.full(x.shape, 4), x.amax(1), x),
+        )
+
+    @pytest.mark.cpu_only
+    def test_unsupported_tile_operands(self):
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def read(x, use_alpha: hl.constexpr):
+            for t in hl.tile(x.numel(), block_size=4):
+                if use_alpha:
+                    torch.add(x[t], 1, alpha=t)
+                else:
+                    torch.ops.aten.sub.Tensor(x[t], other=t)
+
+        for use_alpha in (False, True):
+            with self.assertRaises(helion.exc.IncorrectTileUsage):
+                read(torch.zeros(2), use_alpha)
+
+    @pytest.mark.cpu_only
+    def test_tile_is_not_a_value_to_store(self):
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def write(x, explicit: hl.constexpr):
+            for t in hl.tile(x.numel(), block_size=4):
+                if explicit:
+                    hl.store(x, [t], t)
+                else:
+                    x[t] = t
+
+        x = torch.zeros(6)
+        for explicit in (False, True):
+            with self.assertRaises(helion.exc.IncorrectTileUsage):
+                write(x, explicit)
+            torch.testing.assert_close(x, torch.zeros_like(x))
+
+    @pytest.mark.cpu_only
+    def test_inplace_product_padding_through_views(self):
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            out = x.new_empty(3, 4, 2)
+            for t in hl.tile(x.size(0), block_size=4):
+                lane = hl.arange(t.block_size) + 1
+                product = x[t, :] * lane[:, None]
+                alias = product.T
+                alias.select(0, 0).add_(1)
+                out[0, :, :] = product
+                product.add_(2)
+                out[1, :, :] = alias.T
+                torch.add(alias, 3, out=alias)
+                out[2, :, :] = product
+            return out
+
+        for inference in (False, True):
+            with torch.inference_mode(inference):
+                x = torch.tensor([[5.0, 7.0]])
+                first = x.new_zeros(4, 2)
+                first[0] = x[0]
+                first[:, 0] += 1
+                torch.testing.assert_close(
+                    read(x), torch.stack((first, first + 2, first + 5))
+                )
+
+    @pytest.mark.cpu_only
+    def test_reuse_converted_tile_size_in_helion_factories(self):
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            out = x.new_empty(5, 4)
+            for t in hl.tile(x.size(0), block_size=4):
+                p = hl.arange(4)
+                lane = hl.arange(t.block_size)
+                dims = torch.Size([t])
+                local = hl.zeros(dims)
+                local.add_(lane)
+                out[0, p] = local
+                # A later conversion of the same length in a different
+                # block must not change the meaning of the saved size.
+                for u in hl.tile(x.size(0), block_size=8):
+                    torch.Size([u])
+                    out[1, p] = hl.full(dims, 2.0)
+                out[2, p] = hl.full(local.shape, 3.0)
+                out[3, p] = local.sum()
+                # The second dimension is literal even when t has two lanes.
+                shape = hl.zeros([t, 2]).shape
+                out[4, p] = hl.full(shape, 1.0).flatten().numel()
+            return out
+
+        for n in (1, 2, 3, 4):
+            lane = torch.arange(4.0)
+            expected = torch.stack(
+                (
+                    lane,
+                    torch.full_like(lane, 2),
+                    torch.full_like(lane, 3),
+                    lane[:n].sum().expand(4),
+                    torch.full_like(lane, 8),
+                )
+            )
+            torch.testing.assert_close(read(torch.empty(n)), expected)
+
     @pytest.mark.cpu_only
     def test_narrow_integer_indices_are_offsets(self) -> None:
         @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
@@ -1135,7 +2083,7 @@ class TestRefEagerMisc(TestCase):
         torch.testing.assert_close(read(x, row), x[1])
 
     @pytest.mark.cpu_only
-    def test_narrow_indices_do_not_enable_ambiguous_stores(self) -> None:
+    def test_narrow_indices_broadcast_only_when_adjacent(self) -> None:
         @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
         def store(out, rows, cols, scalar: hl.constexpr):
             for tile in hl.tile(4, block_size=4):
@@ -1146,11 +2094,12 @@ class TestRefEagerMisc(TestCase):
                     out[c[:, None], :, c[:, None]] = 5.0
 
         cols = torch.arange(4, dtype=torch.int16)
-        for scalar in (True, False):
-            out = torch.zeros(4, 4, 4)
-            with self.assertRaises(IndexError):
-                store(out, cols, cols, scalar)
-            self.assertEqual(out.count_nonzero().item(), 0)
+        out = torch.zeros(4, 4, 4)
+        with self.assertRaises(IndexError):
+            store(out, cols, cols, True)
+        self.assertEqual(out.count_nonzero().item(), 0)
+        store(out, cols, cols, False)
+        torch.testing.assert_close(out, torch.full_like(out, 5))
 
     @pytest.mark.cpu_only
     def test_adjacent_narrow_broadcast_indices(self) -> None:
@@ -1239,7 +2188,7 @@ class TestRefEagerMisc(TestCase):
         )
 
     @pytest.mark.cpu_only
-    def test_unsigned_fallback_keeps_partial_accumulator_errors(self) -> None:
+    def test_partial_accumulator_keeps_earlier_lanes(self) -> None:
         @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
         def total(x, keyword: hl.constexpr):
             out = torch.empty(2)
@@ -1255,13 +2204,309 @@ class TestRefEagerMisc(TestCase):
             return out
 
         # Clipping the accumulator would silently lose two elements.
-        with self.assertRaises(RuntimeError):
-            total(torch.ones(2, 6), True)
-        try:
-            result = total(torch.ones(2, 6, dtype=torch.uint32), False)
-        except RuntimeError:
-            return
-        torch.testing.assert_close(result, torch.full((2,), 6.0))
+        for keyword in (True, False):
+            x = torch.arange(12.0).reshape(2, 6)
+            torch.testing.assert_close(total(x, keyword), x.sum(-1))
+            torch.testing.assert_close(total(x.to(torch.uint32), keyword), x.sum(-1))
+
+    @pytest.mark.cpu_only
+    def test_masked_rows_and_partial_accumulator(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def total(x, lengths, rows: hl.constexpr, width: hl.constexpr):
+            out = x.new_empty((3, x.size(0)))
+            block = hl.register_block_size(width)
+            for m in hl.tile(x.size(0), block_size=rows):
+                n = lengths[m]
+                a = hl.zeros([m, block], dtype=x.dtype)
+                b = torch.zeros((m, block), dtype=x.dtype)
+                c = torch.zeros((block,), dtype=x.dtype)
+                for k in hl.tile(0, n.amax(), block_size=block):
+                    keep = k.index[None, :] < n[:, None]
+                    v = hl.load(x, [m, k], extra_mask=keep)
+                    a = a + v
+                    b += v.clone()
+                    c = v.sum(0) + c
+                out[0, m] = a.sum(-1)
+                out[1, m] = b.sum(-1)
+                out[2, m] = c.sum()
+            return out
+
+        lengths = torch.tensor([1, 0, 16, 9, 5, 2, 1])
+        x = torch.arange(1.0, 113.0).reshape(7, 16)
+        expected = (x * (torch.arange(16) < lengths[:, None])).sum(-1)
+        for rows, width in ((1, 16), (1, 4), (2, 4), (4, 16)):
+            groups = torch.cat(
+                [part.sum().expand_as(part) for part in expected.split(rows)]
+            )
+            torch.testing.assert_close(
+                total(x, lengths, rows, width),
+                torch.stack((expected, expected, groups)),
+            )
+
+    @pytest.mark.cpu_only
+    def test_tail_range_and_independent_block(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x, weights):
+            out = x.new_empty((9, x.size(0)))
+            for t in hl.tile(x.size(0), block_size=4):
+                lane = hl.arange(t.block_size)
+                w = weights[(lane == 0).int()]
+                v = x[t]
+                out[0, t] = (v + w).sum()
+                out[1, t] = (v * w + lane).sum()
+                out[2, t] = (v * w).view(-1).sum()
+                # A literal range doesn't share the tile mask.
+                other = weights[(hl.arange(4) == 0).int()]
+                out[3, t] = (v + other).sum()
+                out[4, t] = (weights[:1] + other).sum()
+                product = v * (hl.arange(4) + 1)
+                out[5, t] = product.amin()
+                out[6, t] = product.amax()
+                out[7, t] = product.mean()
+                out[8, t] = product.prod()
+            return out
+
+        weights = torch.tensor([2.0, 5.0, 1.0, 1.0])
+        w = torch.tensor([5.0, 2.0, 2.0, 2.0])
+        for n in (1, 5, 6, 7):
+            x = torch.arange(1.0, n + 1)
+            actual = read(x, weights)
+            for start in range(0, n, 4):
+                v = x[start : start + 4]
+                width = v.numel()
+                product = v * w[:width]
+                scaled = v * (torch.arange(width) + 1)
+                expected = torch.stack(
+                    (
+                        (v + w[:width]).sum(),
+                        (product + torch.arange(width)).sum(),
+                        product.sum(),
+                        v.sum() + w.sum(),
+                        (weights[0] + w).sum(),
+                        scaled.amin(),
+                        scaled.amax(),
+                        scaled.mean(),
+                        scaled.prod(),
+                    )
+                )
+                torch.testing.assert_close(
+                    actual[:, start : start + 4], expected[:, None].expand(-1, width)
+                )
+
+    @pytest.mark.cpu_only
+    def test_tail_reductions_and_softmax_use_only_live_lanes(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            out = x.new_empty(14, x.numel())
+            for t in hl.tile(x.numel(), block_size=4):
+                lane = hl.arange(t.block_size)
+                v = x[t] + lane
+                high = torch.max(input=v, axis=0)
+                low = (-v).min(0)
+                out[0, t] = high.values
+                out[1, t] = high.indices
+                out[2, t] = low.values
+                out[3, t] = low.indices
+                out[4, t] = v.argmax()
+                out[5, t] = torch.argmin(-v, dim=-1)
+                out[6, t] = torch.softmax(v, dim=0)
+                out[7, t] = torch.nn.functional.log_softmax(v, dim=-1)
+                out[8, t] = v.logsumexp(0)
+                out[9, t] = torch.var(v, unbiased=False)
+                out[10, t] = v.std(0, False)
+                out[11, t] = (v >= 0).any()
+                out[12, t] = torch.all(v < 0)
+                # The binary overload still compares corresponding lanes.
+                out[13, t] = torch.max(v, v - 1)
+            return out
+
+        for n in (5, 6, 7):
+            x = torch.full((n,), -10.0)
+            expected = torch.empty(14, n)
+            for start in (0, 4):
+                v = x[start : start + 4] + torch.arange(min(n - start, 4))
+                expected[:, start : start + 4] = torch.stack(
+                    torch.broadcast_tensors(
+                        v.max(),
+                        v.argmax(),
+                        (-v).min(),
+                        (-v).argmin(),
+                        v.argmax(),
+                        (-v).argmin(),
+                        v.softmax(0),
+                        v.log_softmax(0),
+                        v.logsumexp(0),
+                        v.var(unbiased=False),
+                        v.std(unbiased=False),
+                        (v >= 0).any(),
+                        (v < 0).all(),
+                        v,
+                    )
+                )
+            torch.testing.assert_close(read(x), expected)
+
+    @pytest.mark.cpu_only
+    def test_reduction_results_keep_other_partial_axes(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            out = x.new_empty(7)
+            for i, j in hl.tile(x.shape, block_size=[4, 4]):
+                row = hl.arange(i.block_size)[:, None] + 1
+                col = hl.arange(j.block_size)[None, :] + 1
+                v = x[i, j] * (row * col)
+                maximum = v.max(0)
+                var, mean = torch.var_mean(v, -1, False, True)
+                out[0] = maximum.values.sum()
+                out[1] = (maximum.indices + 1).sum()
+                out[2] = var.sum()
+                out[3] = mean.sum()
+                out[4] = v.softmax(-1).sum()
+                out[5] = v.argmax(0).sum()
+                out[6] = torch.quantile(v, torch.tensor([0.25, 0.75]), dim=0).sum()
+            return out
+
+        x = torch.tensor([[-4.0, -2.0, -3.0], [-1.0, -3.0, -2.0]])
+        v = x * torch.arange(1, 3)[:, None] * torch.arange(1, 4)
+        maximum = v.max(0)
+        expected = torch.stack(
+            (
+                maximum.values.sum(),
+                (maximum.indices + 1).sum(),
+                v.var(-1, unbiased=False).sum(),
+                v.mean(-1).sum(),
+                v.softmax(-1).sum(),
+                v.argmax(0).sum(),
+                torch.quantile(v, torch.tensor([0.25, 0.75]), dim=0).sum(),
+            )
+        )
+        torch.testing.assert_close(read(x), expected)
+
+    @pytest.mark.cpu_only
+    def test_tail_divisors_exclude_padding(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            out = x.new_empty(9, x.numel())
+            for t in hl.tile(x.numel(), block_size=4):
+                lane = hl.arange(t.block_size, dtype=x.dtype) + 5
+                divisor = x[t]
+                out[0, t] = torch.remainder(lane, divisor)
+                out[1, t] = lane // divisor
+                out[2, t] = torch.div(lane, divisor, rounding_mode="trunc")
+                out[3, t] = torch.remainder(other=divisor, input=lane)
+                inplace = lane.clone()
+                buf = torch.empty_like(lane)
+                inplace.remainder_(divisor)
+                torch.remainder(lane, divisor, out=buf)
+                out[4, t] = inplace
+                out[5, t] = buf
+                # A physically full product can itself be a divisor.
+                product = divisor * lane
+                out[6, t] = 41 % product
+                out[7, t] = 41 // product
+                out[8, t] = torch.fmod(lane, divisor)
+            return out
+
+        for n in (5, 6, 7):
+            x = torch.arange(n, dtype=torch.int32) % 3 + 1
+            lane = torch.arange(n, dtype=torch.int32) % 4 + 5
+            r, q = lane % x, lane // x
+            product = x * lane
+            torch.testing.assert_close(
+                read(x), torch.stack((r, q, q, r, r, r, 41 % product, 41 // product, r))
+            )
+        with self.assertRaisesRegex(RuntimeError, "ZeroDivisionError"):
+            read(torch.tensor([1, 0], dtype=torch.int32))
+
+    @pytest.mark.cpu_only
+    def test_partial_tile_width_as_unsigned_divisor(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            quot = torch.empty_like(x)
+            rem = torch.empty_like(x)
+            for t in hl.tile(x.numel(), block_size=4):
+                quot[t] = x[t] // t.block_size
+                rem[t] = x[t] % t.block_size
+            return quot, rem
+
+        for dtype in (torch.uint16, torch.uint32, torch.uint64):
+            values = [9, 13, 0, 7, torch.iinfo(dtype).max, 30]
+            torch.testing.assert_close(
+                read(torch.tensor(values, dtype=dtype)),
+                (
+                    torch.tensor([v // 4 for v in values], dtype=dtype),
+                    torch.tensor([v % 4 for v in values], dtype=dtype),
+                ),
+            )
+
+    @pytest.mark.cpu_only
+    def test_partial_axes_move_on_square_blocks(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            out = x.new_empty(6, x.size(0))
+            for i, j in hl.tile(x.shape, block_size=[4, 4]):
+                v = x[i, j] * (hl.arange(i.block_size)[:, None] + 1)
+                out[0, i] = v.t().sum(0)
+                out[1, i] = v.movedim(-1, 0).sum(0)
+                out[2, i] = torch.moveaxis(v, (0, 1), (1, 0)).sum(0)
+                out[3, i] = torch.transpose(input=v, dim0=0, dim1=1).sum(0)
+                out[4, i] = v.T.sum(0).mean()
+                out[5, i] = v[None, :, :].mT.sum(1).mean()
+            return out
+
+        for n in (5, 6, 7):
+            x = torch.arange(1.0, 4 * n + 1).reshape(n, 4)
+            expected = x.sum(-1) * (torch.arange(n) % 4 + 1)
+            means = torch.cat(
+                [part.mean().expand_as(part) for part in expected.split(4)]
+            )
+            torch.testing.assert_close(
+                read(x), torch.stack([expected] * 4 + [means] * 2)
+            )
+
+    @pytest.mark.cpu_only
+    def test_two_partial_axes_survive_views_and_reductions(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            out = torch.empty_like(x)
+            other = torch.empty_like(x)
+            for i, j in hl.tile(x.shape, block_size=[4, 4]):
+                row = hl.arange(i.block_size)[:, None] + 1
+                col = hl.arange(j.block_size)[None, :] + 1
+                product = x[i, j] * (row * col)
+                out[i, j] = product.permute(1, 0).sum(dim=0).sum()
+                other[i, j] = product.transpose(0, 1).sum(dim=1, keepdim=True).sum()
+            return out, other
+
+        for shape in ((5, 6), (7, 5)):
+            x = torch.arange(1.0, math.prod(shape) + 1).reshape(shape)
+            expected = torch.empty_like(x)
+            for i in range(0, shape[0], 4):
+                for j in range(0, shape[1], 4):
+                    v = x[i : i + 4, j : j + 4]
+                    row = torch.arange(1, v.size(0) + 1)[:, None]
+                    col = torch.arange(1, v.size(1) + 1)[None, :]
+                    expected[i : i + 4, j : j + 4] = (v * row * col).sum()
+            torch.testing.assert_close(read(x), (expected, expected))
+
+    @pytest.mark.cpu_only
+    def test_stack_and_cat_partial_load_with_lanes(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            out = x.new_empty((2, x.size(0)))
+            other = torch.empty_like(out)
+            for t in hl.tile(x.size(0), block_size=4):
+                lane = hl.arange(t.block_size)
+                keep = t.begin + lane < x.size(0)
+                v = hl.load(x, [t], extra_mask=keep)
+                out[:, t] = torch.stack((v, lane.float()))
+                other[:, t] = torch.cat((x[t][None, :], lane[None, :].float()), dim=0)
+            return out, other
+
+        for n in (1, 5, 6, 7):
+            x = torch.arange(1.0, n + 1)
+            expected = torch.stack((x, torch.arange(n) % 4))
+            for result in read(x):
+                torch.testing.assert_close(result, expected)
 
     @pytest.mark.cpu_only
     def test_unsigned_floor_division_and_remainder(self) -> None:
@@ -1358,10 +2603,7 @@ class TestRefEagerMisc(TestCase):
             return out
 
         for cast_first in (True, False):
-            try:
-                result = total(torch.ones(5), cast_first)
-            except NotImplementedError:
-                continue
+            result = total(torch.ones(5), cast_first)
             self.assertEqual(result[-1].item(), 1)
 
     @pytest.mark.cpu_only
@@ -1379,10 +2621,7 @@ class TestRefEagerMisc(TestCase):
             return out
 
         for outer in (True, False):
-            try:
-                result = total(torch.ones(2, 5), outer)
-            except NotImplementedError:
-                continue
+            result = total(torch.ones(2, 5), outer)
             torch.testing.assert_close(result[:, -1], torch.ones(2))
 
     @pytest.mark.cpu_only
@@ -1505,14 +2744,14 @@ class TestRefEagerMisc(TestCase):
             with torch.inference_mode(inference):
                 actual = read(torch.ones(10)[::2])
                 torch.testing.assert_close(
-                    actual, torch.tensor([1.0, 1.0, 1.0, 1.0, 4.0, 8.0, 10.0])
+                    actual, torch.tensor([1.0, 1.0, 1.0, 1.0, 4.0, 2.0, 10.0])
                 )
 
     @pytest.mark.cpu_only
     def test_product_tail_keywords_and_mutations(self) -> None:
         @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
         def read(x):
-            out = torch.empty(8, dtype=torch.long)
+            out = torch.empty(10, dtype=torch.long)
             for t in hl.tile(5, block_size=4):
                 lane = hl.arange(t.block_size).long() + 1
                 product = x[t] * lane
@@ -1530,18 +2769,23 @@ class TestRefEagerMisc(TestCase):
                 torch.sort(lane, out=[values, torch.empty_like(lane)])
                 out[6] = values.sum()
                 out[7] = torch.mul(x[t], lane, out=values).sum()
+                # A separate, literal-width result replaces the old layout.
+                whole = hl.arange(4).long() + 1
+                torch.sort(whole, out=[values, torch.empty_like(whole)])
+                out[8] = values.sum()
+                out[9] = product.clamp_(min=3).sum()
             return out
 
         for inference in (False, True):
             with torch.inference_mode(inference):
                 actual = read(torch.ones(5, dtype=torch.long))
-                self.assertEqual(actual.tolist(), [1, 1, 4, 4, 8, 12, 10, 1])
+                self.assertEqual(actual.tolist(), [1, 1, 1, 1, 2, 1, 1, 1, 10, 3])
 
     @pytest.mark.cpu_only
     def test_product_tail_can_overwrite_its_input(self) -> None:
         @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
         def read(x):
-            out = torch.empty(5, dtype=x.dtype)
+            out = torch.empty(6, dtype=x.dtype)
             for t in hl.tile(5, block_size=4):
                 lane = hl.arange(t.block_size).long() + 1
                 product = x[t] * lane
@@ -1555,12 +2799,115 @@ class TestRefEagerMisc(TestCase):
                 out[3] = product.sum()
                 torch.mul(lane, lane, out=product)
                 out[4] = product.sum()
+                whole = hl.arange(4).long() + 1
+                torch.mul(whole, whole, out=product)
+                out[5] = product.sum()
             return out
 
         for inference in (False, True):
             with torch.inference_mode(inference):
                 actual = read(torch.ones(5, dtype=torch.long))
-                self.assertEqual(actual.tolist(), [1, 1, 1, 1, 30])
+                self.assertEqual(actual.tolist(), [1, 1, 1, 1, 1, 30])
+
+    @pytest.mark.cpu_only
+    def test_custom_reduce_fills_clipped_lanes(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            out = x.new_empty(6, x.numel())
+            for t in hl.tile(x.numel(), block_size=4):
+                v = x[t]
+                product = v * (hl.arange(t.block_size) * 0 + 1)
+                out[0, t] = hl.reduce(torch.add, v, dim=0, other=3.0)
+                out[1, t] = hl.reduce(torch.add, product, dim=0, other=3.0)
+                out[2, t], out[3, t] = hl.reduce(
+                    _combine_extremes, (v, v), dim=-1, other=(7.0, -2.0)
+                )
+                out[4, t] = v.sum()
+                out[5, t] = hl.reduce(torch.mul, v, other=-0.0)
+            return out
+
+        for n in (5, 6, 7):
+            x = torch.ones(n)
+            total = (n - 4) + 3 * (8 - n)
+            zero = -0.0 if (8 - n) % 2 else 0.0
+            expected = torch.tensor(
+                [[4, total], [4, total], [1, 7], [1, -2], [4, n - 4], [1, zero]],
+                dtype=x.dtype,
+            )[:, torch.arange(n) // 4]
+            actual = read(x)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            torch.testing.assert_close(actual.signbit(), expected.signbit())
+
+    @pytest.mark.cpu_only
+    def test_custom_reduce_fills_clipped_axes_in_views(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            for i, j in hl.tile(x.shape, block_size=[4, 4]):
+                v = x[i, j]
+                cols = v * (hl.arange(j.block_size) + 1)
+                rows = v * (hl.arange(i.block_size)[:, None] + 1)
+                result = (
+                    hl.reduce(torch.add, v, dim=-1, other=3.0, keep_dims=True),
+                    hl.reduce(torch.add, v, other=3.0),
+                    hl.reduce(torch.add, v.flatten(), other=3.0),
+                    hl.reduce(torch.add, cols.flatten(), other=3.0),
+                    hl.reduce(torch.add, rows.flatten(), other=3.0),
+                )
+            return result
+
+        x = torch.arange(1.0, 7.0).reshape(2, 3)
+        padding = (4 * 4 - x.numel()) * 3
+        expected = (
+            x.sum(-1, keepdim=True) + 3,
+            x.sum() + padding,
+            x.sum(),
+            (x * torch.arange(1, 4)).sum(),
+            (x * torch.arange(1, 3)[:, None]).sum(),
+        )
+        torch.testing.assert_close(read(x), expected)
+
+    @pytest.mark.cpu_only
+    def test_custom_reduce_masks_products_and_keeps_the_other_axis(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            out = x.new_empty(4, x.numel())
+            for t in hl.tile(x.numel(), block_size=4):
+                product = x[t] * (hl.arange(t.block_size) + 1)
+                out[0, t] = hl.reduce(torch.maximum, product, dim=0, other=-math.inf)
+                out[1, t] = hl.reduce(torch.add, product, other=3.0)
+                # Same logical tile, but only the product has full storage.
+                # Non-neutral fills make both halves of the mask observable.
+                out[2, t], out[3, t] = hl.reduce(
+                    _combine_extremes,
+                    (product, -x[t]),
+                    dim=-1,
+                    other=(-2.0, 0.0),
+                )
+            return out
+
+        x = -torch.arange(1.0, 7.0)
+        expected = torch.tensor([[-1, -5], [-30, -11], [-1, -2], [1, 0]], dtype=x.dtype)
+        torch.testing.assert_close(read(x), expected[:, [0, 0, 0, 0, 1, 1]])
+
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def matrix(x):
+            out = x.new_empty(5)
+            for i, j in hl.tile(x.shape, block_size=[4, 4]):
+                row = hl.arange(i.block_size)[:, None] + 1
+                col = hl.arange(j.block_size)[None, :] + 1
+                v = x[i, j] * (row * col)
+                out[0] = hl.reduce(torch.maximum, v, dim=1, other=-math.inf).sum()
+                out[1] = hl.reduce(
+                    torch.maximum, v, dim=0, keep_dims=True, other=-math.inf
+                ).sum()
+                out[2] = hl.reduce(torch.maximum, v.flatten(), other=-math.inf)
+                out[3] = hl.reduce(torch.add, v, other=2.0)
+                out[4] = v.sum()
+            return out
+
+        torch.testing.assert_close(
+            matrix(x.view(2, 3)), torch.tensor([-9.0, -14.0, 0.0, -58.0, -78.0])
+        )
 
     @pytest.mark.cpu_only
     def test_nested_product_tails(self) -> None:
@@ -2003,9 +3350,8 @@ class TestRefEagerMisc(TestCase):
 
     @pytest.mark.cpu_only
     def test_atomics_take_a_value_that_a_tile_sizes(self):
-        """A value that a tile sizes (``torch.full([tile], 3)``) is as long
-        as the block also in the last, shorter tile; an atomic at that tile
-        drops its lanes past the tile's, as compiled code masks them.  The
+        """A value that a tile sizes (``torch.full([tile], 3)``) has the
+        tile's live lanes, including in a partial last block. The
         value may have fewer dims than the result: it lines up with the
         result's last dims."""
         kernel = helion.kernel(_atomic_tile_sized_value, ref_mode=helion.RefMode.EAGER)
@@ -2103,12 +3449,159 @@ class TestRefEagerMisc(TestCase):
                 self.assertEqual(out.tolist(), want)
 
     @pytest.mark.cpu_only
-    def test_a_load_through_none_between_index_tensors_of_two_dims_raises(self):
-        """A ``None`` between two index tensors that are not both
-        one-dimensional has no layout in reference mode.  Compiled code keeps
-        each index tensor's dims and the ``None``'s at their places; the load
-        took PyTorch's layout, the tensors broadcast together with their
-        dims first, and returned other elements without an error."""
+    def test_separated_columns_keep_their_axes(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def access(x):
+            loaded = torch.zeros_like(x)
+            stored = torch.zeros_like(x)
+            counts = torch.zeros_like(x)
+            masked = torch.zeros_like(x)
+            masked_store = torch.zeros_like(x)
+            plain_store = torch.zeros_like(x)
+            plain_load = torch.zeros_like(x)
+            for i, j, k in hl.tile(x.shape, block_size=[2, 4, 4]):
+                r = (x.size(0) - 1 - i.index)[:, None]
+                c = (x.size(2) - 1 - k.index)[:, None]
+                loaded[i, j, k] = x[r, j, c]
+                stored[r, j, c] = x[i, j, k]
+                hl.atomic_add(counts, [r, j, c], 1)
+                keep = (j.begin + hl.arange(j.block_size))[None, :, None] != 1
+                masked[i, j, k] = hl.load(x, [r, j, c], extra_mask=keep)
+                hl.store(masked_store, [r, j, c], x[i, j, k], extra_mask=keep)
+                hl.store(plain_store, [r, j, c], x[i, j, k])
+                plain_load[i, j, k] = hl.load(x, [r, j, c])
+            return loaded, stored, counts, masked, masked_store, plain_store, plain_load
+
+        for shape in ((2, 3, 2), (3, 5, 5), (1, 1, 1)):
+            x = torch.arange(1, math.prod(shape) + 1, dtype=torch.int32).reshape(shape)
+            expected = x.flip(0, 2)
+            masked = expected.clone()
+            masked[:, 1:2] = 0
+            torch.testing.assert_close(
+                access(x),
+                (
+                    expected,
+                    expected,
+                    torch.ones_like(x),
+                    masked,
+                    masked,
+                    expected,
+                    expected,
+                ),
+            )
+
+    @pytest.mark.cpu_only
+    def test_separated_index_slice_ellipsis_and_integer(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def access(x):
+            sliced = torch.zeros_like(x)
+            ellipsis = torch.zeros_like(x)
+            row = torch.zeros_like(x)
+            updated = torch.zeros_like(x)
+            for i, k in hl.tile([x.size(0), x.size(2)], block_size=[2, 2]):
+                r = i.index[:, None]
+                c = k.index[:, None]
+                sliced[i, :, k] = x[r, :, c]
+                ellipsis[r, ..., c] = x[i, :, k]
+                row[r, 1, c] = x[r, 1, c]
+                hl.atomic_add(updated, [r, slice(None), c], x[i, :, k])
+                hl.atomic_add(updated, [r, 1, c], 1)
+            return sliced, ellipsis, row, updated
+
+        x = torch.arange(27, dtype=torch.int32).reshape(3, 3, 3)
+        row = torch.zeros_like(x)
+        row[:, 1] = x[:, 1]
+        updated = x.clone()
+        updated[:, 1] += 1
+        torch.testing.assert_close(access(x), (x, x, row, updated))
+
+    @pytest.mark.cpu_only
+    def test_separated_matrix_indices_follow_backend_layout(self):
+        """Triton's paired lanes versus independent axes in CuTe."""
+
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def write(out, rows, r):
+            paired = out.new_zeros(6, 3, 6, 2)
+            added = torch.zeros_like(paired)
+            tiled = torch.zeros_like(out)
+            for t in hl.tile(r.numel(), block_size=8):
+                a = hl.arange(6)
+                x = hl.arange(4)[:, None] * 0 + a[None, :]
+                out[x, 1, x] = 1.0
+                paired[x, 1, a, rows[0]] = 1.0
+                hl.atomic_add(added, [x, 1, a, rows[0]], 1.0)
+                tiled[x, t, r[t]] = 1.0
+            return out, paired, added, tiled
+
+        rows = torch.tensor([1, 0], dtype=torch.int32)
+        r = torch.tensor([3, 0, 5, 1, 4, 2], dtype=torch.int32)
+        expected = torch.zeros(6, 6, 6)
+        diagonal = torch.arange(6)
+        paired = torch.zeros(6, 3, 6, 2)
+        tiled = torch.zeros_like(expected)
+        if matchesBackends(["triton"]):
+            # The three interpreter cases in test_index_tensor_broadcast.
+            expected[diagonal, 1, diagonal] = 1
+            paired[diagonal, 1, diagonal, 1] = 1
+            tiled[diagonal, :, r] = 1
+        else:
+            expected[:, 1, :] = 1
+            paired[:, 1, :, 1] = 1
+            tiled.fill_(1)
+        torch.testing.assert_close(
+            write(torch.zeros_like(expected), rows, r),
+            (expected, paired, 4 * paired, tiled),
+        )
+
+    @pytest.mark.cpu_only
+    @skipUnlessBackends(["triton"])
+    def test_separated_matrix_indices_masked_access(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def access(x, rows, cols):
+            gathered = x.new_empty(rows.shape)
+            masked = torch.empty_like(gathered)
+            stored = torch.zeros_like(x)
+            added = torch.zeros_like(x)
+            for i, j in hl.tile(rows.shape, block_size=[4, 4]):
+                r, c = rows[i, j], cols[i, j]
+                keep = hl.arange(j.block_size) != 1
+                gathered[i, j] = x[r, 1, c]
+                v = hl.load(x, [r, 1, c], extra_mask=keep)
+                masked[i, j] = v
+                hl.store(stored, [r, 1, c], v + 1, extra_mask=keep)
+                hl.atomic_add(added, [r, 1, c], v + 1, extra_mask=keep)
+            return gathered, masked, stored, added
+
+        x = torch.arange(60.0).reshape(5, 2, 6)
+        order = torch.arange(30).view(5, 6).flip(0, 1)
+        rows, cols = order // 6, order % 6
+        gathered = x[rows, 1, cols]
+        keep = torch.arange(6) % 4 != 1
+        masked = torch.where(keep, gathered, 0)
+        stored = torch.zeros_like(x)
+        stored[rows, 1, cols] = torch.where(keep, gathered + 1, 0)
+        torch.testing.assert_close(
+            access(x, rows.short(), cols.int()), (gathered, masked, stored, stored)
+        )
+
+    @pytest.mark.cpu_only
+    def test_independent_matrix_index_keeps_a_clipped_axis(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def access(x, rows):
+            out = torch.zeros((3, 2, 1, 3), dtype=x.dtype)
+            for i, j, k in hl.tile([3, 2, 3], block_size=[2, 2, 2]):
+                matrix = rows[i, j]
+                c = k.index[:, None]
+                out[i, j, :, k] = x[matrix, None, c]
+            return out
+
+        x = torch.arange(18, dtype=torch.int32).reshape(6, 3)
+        rows = torch.tensor([[1, 5], [4, 0], [2, 3]], dtype=torch.int16)
+        torch.testing.assert_close(access(x, rows), x[rows.long()][:, :, None, :])
+
+    @pytest.mark.cpu_only
+    def test_a_load_through_none_between_index_tensors_of_two_dims(self):
+        """The new axis separates index tensors even when both are columns."""
         kernel = helion.kernel(
             _load_through_none_between_index_tensors, ref_mode=helion.RefMode.EAGER
         )
@@ -2127,29 +3620,23 @@ class TestRefEagerMisc(TestCase):
             count = shape[-3] * shape[-1]
             x = torch.arange(1, count + 1, dtype=torch.int32)
             x = x.reshape(shape[-3], shape[-1])
-            with (
-                self.subTest(form=form),
-                self.assertRaisesRegex(IndexError, "None between index tensors"),
-            ):
-                kernel(torch.zeros(shape, dtype=torch.int32), x, rows, cols, form)
+            with self.subTest(form=form):
+                actual = kernel(
+                    torch.zeros(shape, dtype=torch.int32), x, rows, cols, form
+                )
+                expected = x[rows][:, cols] if form == "gathered" else x
+                torch.testing.assert_close(actual, expected.reshape(shape))
 
     @pytest.mark.cpu_only
-    def test_a_store_through_none_between_index_tensors_of_two_dims_raises(self):
-        """The store has no layout either.  Through two index tensors that
-        broadcast together, matched with their dims alone, it would write a
-        number to the diagonal alone, where compiled code writes every
-        element; a value's shape does not catch a number.  Two tensors that
-        form a product raise as well: no shape tells them from the others in
-        a tile of one element."""
+    def test_a_store_through_none_between_index_tensors_of_two_dims(self):
+        """A number reaches the full product, including off-diagonal elements."""
         kernel = helion.kernel(
             _store_through_none_between_index_tensors, ref_mode=helion.RefMode.EAGER
         )
         for form in ("two columns", "two rows", "a product"):
-            with (
-                self.subTest(form=form),
-                self.assertRaisesRegex(IndexError, "None between index tensors"),
-            ):
-                kernel(torch.zeros((2, 2), dtype=torch.int32), form)
+            with self.subTest(form=form):
+                actual = kernel(torch.zeros((2, 2), dtype=torch.int32), form)
+                torch.testing.assert_close(actual, torch.ones_like(actual))
 
     @pytest.mark.cpu_only
     def test_an_index_tensor_past_the_last_dim_without_a_layout_raises(self):
@@ -2217,40 +3704,24 @@ class TestRefEagerMisc(TestCase):
         self.assertEqual(last.tolist(), [[1], [5]])
 
     @pytest.mark.cpu_only
-    def test_none_behind_a_zero_dim_index_tensor_and_two_more_raises(self):
-        """Behind a zero-dimensional index tensor and a ``None``, compiled
-        code gives each of two more index tensors its own dim: the product
-        of their elements.  The subscripts would take PyTorch's layout, which
-        broadcasts the two together, also where both are one-dimensional
-        (the zero-dimensional tensor keeps ``positional_index`` from laying
-        them out), and raise.  The atomics lay one-dimensional index tensors
-        out as a product themselves, which is the compiled result behind the
-        ``None``.  With the ``None`` in front of all three, compiled code
-        broadcasts the one-dimensional tensors next to the zero-dimensional
-        one, ``hl.store`` would write the product, and it raises as it did
-        before it took a ``None``."""
+    def test_none_behind_a_zero_dim_index_tensor_and_two_more(self):
+        """A separator anywhere in the group makes all tensors independent."""
         kernel = helion.kernel(
             _through_none_behind_a_zero_dim_index_tensor,
             ref_mode=helion.RefMode.EAGER,
         )
         x = torch.arange(8, dtype=torch.int32).reshape(2, 2, 2)
         rows = torch.tensor([1, 0])
-        between = "None between index tensors"
-        beside = "None beside a zero-dimensional index tensor"
-        forms = {
-            "load, two columns": ((1, 2, 2), between),
-            "load, one-dimensional": ((1, 2, 2), between),
-            "store, one-dimensional": ((2, 2, 2), between),
-            "hl.store, None in front": ((2, 2, 2), beside),
-        }
-        for form, (shape, message) in forms.items():
-            with (
-                self.subTest(form=form),
-                self.assertRaisesRegex(IndexError, message),
-            ):
-                kernel(torch.zeros(shape, dtype=torch.int32), x, rows, form)
-        out = kernel(torch.zeros((2, 2, 2), dtype=torch.int32), x, rows, "atomic")
-        self.assertEqual(out.tolist(), [[[0, 0], [0, 0]], [[1, 1], [1, 1]]])
+        for form in ("load, two columns", "load, one-dimensional"):
+            out = kernel(torch.zeros((1, 2, 2), dtype=torch.int32), x, rows, form)
+            torch.testing.assert_close(out, x[1:2])
+        for form in ("store, one-dimensional", "atomic"):
+            out = kernel(torch.zeros((2, 2, 2), dtype=torch.int32), x, rows, form)
+            self.assertEqual(out.tolist(), [[[0, 0], [0, 0]], [[1, 1], [1, 1]]])
+        with self.assertRaisesRegex(
+            IndexError, "None beside a zero-dimensional index tensor"
+        ):
+            kernel(torch.zeros_like(x), x, rows, "hl.store, None in front")
 
     @pytest.mark.cpu_only
     def test_atomics_through_index_tensors_of_one_element_and_none(self):
@@ -2299,18 +3770,7 @@ class TestRefEagerMisc(TestCase):
 
     @pytest.mark.cpu_only
     def test_none_with_dims_behind_the_index(self):
-        """The refusal goes by the position of the last index tensor: a
-        ``None`` in front of it raises where it puts the tensor past the
-        last dim, as the handlers did when they took an index tensor's
-        bound from the dim at its position.  With a dim left behind the
-        index, or the zero-dimensional tensor last, they took PyTorch's
-        layout, which is the compiled one in a tile of one element and for
-        a store of a number through a column and a row.  A store of a
-        tensor through two index tensors with dims masks its value by
-        their bounds, laid out behind the dims of the entries in front of
-        them: a value of no dim fits PyTorch's layout and is stored, and
-        one with the compiled layout's shape does not fit where a ``None``
-        has moved the index tensors' dims, and raises."""
+        """Keep any unindexed trailing dimensions behind the product."""
         kernel = helion.kernel(
             _through_none_with_dims_behind_the_index, ref_mode=helion.RefMode.EAGER
         )
@@ -2336,20 +3796,19 @@ class TestRefEagerMisc(TestCase):
             "store of a tensor of no dim",
         )
         self.assertEqual(out.tolist(), torch.full((2, 2, 2), 5).tolist())
-        with self.assertRaisesRegex(RuntimeError, "shape mismatch"):
-            kernel(
-                torch.zeros((2, 2, 2, 2), dtype=torch.int32),
-                x.reshape(1, 2, 2, 2),
-                rows,
-                "store of a tensor",
-            )
+        out = kernel(
+            torch.zeros((2, 2, 2, 2), dtype=torch.int32),
+            x.reshape(1, 2, 2, 2),
+            rows,
+            "store of a tensor",
+        )
+        torch.testing.assert_close(out[1], x)
+        self.assertEqual(out[0].count_nonzero().item(), 0)
 
     @pytest.mark.cpu_only
     def test_store_of_a_tile_sized_value_through_none_in_tiles_of_one(self):
-        """A value that a tile sizes is as long as the tile's block; the
-        store through that tile cuts it to the tile, also behind a ``None``
-        between two index tensors, which are one lane each in tiles of one
-        element."""
+        """A tile-sized value also fits behind a ``None`` between two
+        index tensors of one lane each."""
         kernel = helion.kernel(
             _store_of_a_tile_sized_value_through_none, ref_mode=helion.RefMode.EAGER
         )
@@ -2358,28 +3817,25 @@ class TestRefEagerMisc(TestCase):
 
     @pytest.mark.cpu_only
     def test_store_through_none_with_a_gathered_index_out_of_range(self):
-        """Whether a store of a tensor through a ``None`` between two
-        columns raises does not depend on the bounds: the value is masked
-        and assigned also where an element of a gathered index is out of
-        range, and raises as it does with every index in range.  Where the
-        value fits, the pair out of range is not stored, and does not
-        disturb the store of the pair in range that it was clamped onto."""
+        """Each valid column reaches both rows, even beside an invalid column."""
         kernel = helion.kernel(
             _store_through_none_and_a_gathered_index, ref_mode=helion.RefMode.EAGER
         )
         rows = torch.tensor([1, 0])
         # Every column in range, one past the dim, one below it.
         for cols in ([0, 2], [0, 5], [0, -1]):
-            with (
-                self.subTest(cols=cols),
-                self.assertRaisesRegex(RuntimeError, "shape mismatch"),
-            ):
-                kernel(
+            with self.subTest(cols=cols):
+                out = kernel(
                     torch.zeros((2, 2, 3, 2), dtype=torch.int64),
                     rows,
                     torch.tensor(cols),
                     "a slice in front",
                 )
+                want = torch.zeros_like(out)
+                want[:, :, 0] = 5
+                if cols[1] == 2:
+                    want[:, :, 2] = 5
+                torch.testing.assert_close(out, want)
         # Rows 1 and 2 with columns 0 and -1: the pair (1, 0) is in range,
         # and (2, -1), clamped, names the same elements.
         out = kernel(
@@ -2393,18 +3849,8 @@ class TestRefEagerMisc(TestCase):
         self.assertEqual(out.tolist(), expected.tolist())
 
     @pytest.mark.cpu_only
-    def test_store_through_a_tile_beside_a_column_as_before(self):
-        """A tensor stored through a tile between a column and a
-        zero-dimensional index tensor takes the handler's masked store where
-        that store runs: the value is broadcast against the indexed elements
-        and the tile cuts the result, which is right for a constant.
-
-        A value that varies along the column is stored by its FIRST ROW, as
-        it was: PyTorch's layout for the indexed elements, the gap of
-        KNOWN_GAPS.md, reference-mode-index-tensors-apart-broadcast-together.
-        CuTe's generated code stores each row, and Triton's code generation
-        does not compile the store (the entry says how both were measured).
-        The second half of this test pins the gap and changes with its fix."""
+    def test_store_through_a_tile_beside_a_column(self):
+        """A tile separates a column from a scalar. Store each row's own values."""
         kernel = helion.kernel(
             _store_through_a_tile_beside_a_column, ref_mode=helion.RefMode.EAGER
         )
@@ -2415,27 +3861,12 @@ class TestRefEagerMisc(TestCase):
         want[:, :, 1] = 5
         self.assertEqual(out.tolist(), want.tolist())
         out = kernel(torch.zeros((2, 3, 4), dtype=torch.int64), rows, x, "varying")
-        want[:, :, 1] = x[0]
+        want[:, :, 1] = x
         self.assertEqual(out.tolist(), want.tolist())
 
     @pytest.mark.cpu_only
-    def test_store_of_a_number_through_none_keeps_the_clamped_store(self):
-        """A number stored through an index that keeps a ``None``, with an
-        element of a gathered index out of range, is stored at the clamped
-        indices, each index tensor clamped to the dim at its position in the
-        index, as it was (KNOWN_GAPS.md,
-        reference-mode-index-tensors-apart-broadcast-together, which has a
-        store of each kind and names the other choice).
-
-        With columns 0 and -1 the pair out of range, clamped onto column 0,
-        names an element that the layout with each index tensor's dims at
-        its own place writes: right through the clamped store, and wrong if
-        the pair is dropped.  With columns 0 and 5 it is clamped to column
-        1, the last of the dim at the index tensor's POSITION, an element
-        that no layout writes: wrong through the clamped store, and wrong
-        if the pair is dropped as well, which leaves the second row
-        unwritten.  Both halves change if a number takes the padded copy
-        here."""
+    def test_store_of_a_number_through_none_drops_out_of_bounds(self):
+        """Use the actual indexed dimension, dropping invalid columns."""
         kernel = helion.kernel(
             _store_of_a_number_through_none_and_a_gathered_index,
             ref_mode=helion.RefMode.EAGER,
@@ -2447,16 +3878,10 @@ class TestRefEagerMisc(TestCase):
         want[:, :, 0] = 7
         self.assertEqual(out.tolist(), want.tolist())
         out = kernel(torch.zeros((2, 2, 3, 2), dtype=torch.int64), torch.tensor([0, 5]))
-        want = torch.zeros((2, 2, 3, 2), dtype=torch.int64)
-        want[:, 0, 0] = 7
-        want[:, 1, 1] = 7
         self.assertEqual(out.tolist(), want.tolist())
-        # The clamped store is taken only where it ran.  Clamped to the last
-        # of five (the dim at its position), column 3 stays outside its own
-        # dim of two, where the assignment raised: the pair is dropped.
         out = kernel(torch.zeros((2, 2, 2, 5), dtype=torch.int64), torch.tensor([0, 3]))
-        want = torch.zeros((2, 2, 2, 5), dtype=torch.int64)
-        want[:, 0, 0] = 7
+        want = torch.zeros_like(out)
+        want[:, :, 0] = 7
         self.assertEqual(out.tolist(), want.tolist())
 
     @pytest.mark.cpu_only
@@ -2480,7 +3905,7 @@ class TestRefEagerMisc(TestCase):
         self.assertEqual(out.tolist(), x.tolist())
 
     @pytest.mark.cpu_only
-    def test_atomics_without_a_layout_combine_repeated_elements(self):
+    def test_atomics_with_separated_indices_combine_repeated_elements(self):
         """Where the atomics index as a subscript does, they still update
         lane by lane: the lanes that name one element all apply, and each
         returns the value it replaced.  Three rows that are all row 0 flip
@@ -2488,7 +3913,7 @@ class TestRefEagerMisc(TestCase):
         kernel = helion.kernel(
             _atomic_xor_of_repeated_rows_through_none, ref_mode=helion.RefMode.EAGER
         )
-        old = torch.full((3, 2, 1), -1, dtype=torch.int32)
+        old = torch.full((3, 1, 2), -1, dtype=torch.int32)
         out = kernel(
             torch.zeros((1, 2, 2), dtype=torch.int32),
             old,
@@ -2496,7 +3921,7 @@ class TestRefEagerMisc(TestCase):
             torch.tensor([[0, 1]]),
         )
         self.assertEqual(out.tolist(), [[[1, 0], [1, 0]]])
-        self.assertEqual(old.tolist(), [[[0], [0]], [[1], [1]], [[0], [0]]])
+        self.assertEqual(old.tolist(), [[[0, 0]], [[1, 1]], [[0, 0]]])
 
     @pytest.mark.cpu_only
     def test_index_tensors_beside_a_mask_pair_as_in_eager_indexing(self):
@@ -2535,7 +3960,7 @@ class TestRefEagerMisc(TestCase):
         self.assertEqual(got.tolist(), [5, 0])
 
     @pytest.mark.cpu_only
-    def test_atomics_without_a_layout_skip_a_lane_out_of_range(self):
+    def test_atomics_with_separated_indices_skip_a_lane_out_of_range(self):
         """Where the atomics index as a subscript does, a lane with an
         element of a gathered index out of range stores nothing and returns
         the edge element that a load reads for it, and the lanes in range
@@ -2549,7 +3974,7 @@ class TestRefEagerMisc(TestCase):
         want[:, 0, 0] = 5
         for cols, edge in (([[0, 5]], [4, 10]), ([[0, -1]], [0, 6])):
             with self.subTest(cols=cols):
-                old = torch.full((2, 2, 1), -1, dtype=torch.int32)
+                old = torch.full((2, 1, 2), -1, dtype=torch.int32)
                 out = kernel(
                     torch.arange(12, dtype=torch.int32).reshape(2, 3, 2),
                     old,
@@ -2557,16 +3982,16 @@ class TestRefEagerMisc(TestCase):
                     torch.tensor(cols),
                 )
                 self.assertEqual(out.tolist(), want.tolist())
-                self.assertEqual(old.tolist(), [[[0], [edge[0]]], [[6], [edge[1]]]])
+                self.assertEqual(old.tolist(), [[[0, edge[0]]], [[6, edge[1]]]])
 
     @pytest.mark.cpu_only
-    def test_atomics_without_a_layout_skip_a_lane_out_of_range_before_none(self):
+    def test_atomics_with_separated_indices_skip_a_lane_out_of_range_before_none(self):
         """As above with the element out of range in the index tensor in
         front of the ``None``."""
         kernel = helion.kernel(
             _atomic_xchg_through_a_gathered_row, ref_mode=helion.RefMode.EAGER
         )
-        old = torch.full((2, 2, 1), -1, dtype=torch.int32)
+        old = torch.full((2, 1, 2), -1, dtype=torch.int32)
         out = kernel(
             torch.arange(12, dtype=torch.int32).reshape(2, 3, 2),
             old,
@@ -2576,7 +4001,7 @@ class TestRefEagerMisc(TestCase):
         want = torch.arange(12, dtype=torch.int32).reshape(2, 3, 2)
         want[0, :2, 0] = 5
         self.assertEqual(out.tolist(), want.tolist())
-        self.assertEqual(old.tolist(), [[[0], [2]], [[6], [8]]])
+        self.assertEqual(old.tolist(), [[[0, 2]], [[6, 8]]])
 
     @pytest.mark.cpu_only
     def test_atomics_where_lanes_share_an_element(self):
@@ -3086,7 +4511,7 @@ class TestRefEagerMisc(TestCase):
             read(x, True)
 
     @pytest.mark.cpu_only
-    def test_keyword_reshape_refuses_a_partial_tile(self):
+    def test_keyword_reshape_keeps_partial_rows(self):
         @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
         def read(x: torch.Tensor) -> torch.Tensor:
             out = torch.zeros(3)
@@ -3094,8 +4519,8 @@ class TestRefEagerMisc(TestCase):
                 out[t] = torch.reshape(input=x[t, :], shape=(t, -1)).sum(-1)
             return out
 
-        with self.assertRaisesRegex(NotImplementedError, "partial tile"):
-            read(torch.arange(24.0).reshape(3, 8))
+        x = torch.arange(24.0).reshape(3, 8)
+        torch.testing.assert_close(read(x), x.sum(-1))
 
     @pytest.mark.cpu_only
     def test_mm_with_bias_keywords_and_output(self):
@@ -3201,8 +4626,1594 @@ class TestRefEagerMisc(TestCase):
             return out
 
         torch.testing.assert_close(read(torch.zeros(8)), torch.full((8,), 3.0))
-        with self.assertRaisesRegex(NotImplementedError, "partial tile"):
-            read(torch.zeros(7))
+        torch.testing.assert_close(read(torch.zeros(7)), torch.full((7,), 3.0))
+
+    @pytest.mark.cpu_only
+    def test_live_sizes_in_views_and_factories(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            out = x.new_empty((10, x.size(0)))
+            for i, j in hl.tile([x.size(0), 3], block_size=[4, 4]):
+                v = x[i, :].reshape([i, 1, 8]).expand(i, j, 8)
+                out[0, i] = v.sum(-1).sum(-1)
+                out[1, i] = x[i, :].view(i, -1).sum(-1)
+                out[2, i] = x[i, 0].reshape([i, 1]).expand(i, 8).sum(-1)
+                out[3, i] = torch.ones(size=torch.Size([i])).sum()
+                out[4, i] = torch.full([i], 2.0).sum()
+                out[5, i] = x.new_ones(size=[i]).sum()
+                out[6, i] = torch.ones(i, j).sum()
+                out[7, i] = torch.ones([i.block_size]).sum()
+                out[8, i] = torch.ones([i]).view(i.block_size, 1).sum()
+                out[9, i] = torch.reshape(input=x[i, :], shape=(i.block_size, -1)).sum(
+                    -1
+                )
+            return out
+
+        for size in (1, 3, 5, 6, 7, 8):
+            x = torch.arange(size * 8, dtype=torch.float32).reshape(size, 8)
+            live = torch.full((size,), 4.0)
+            live[size // 4 * 4 :] = size % 4
+            expected = torch.stack(
+                (
+                    x.sum(-1) * 3,
+                    x.sum(-1),
+                    x[:, 0] * 8,
+                    live,
+                    live * 2,
+                    live,
+                    live * 3,
+                    live,
+                    live,
+                    x.sum(-1),
+                )
+            )
+            torch.testing.assert_close(read(x), expected)
+
+    @pytest.mark.cpu_only
+    def test_single_live_lane_survives_view(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            out = x.new_empty(6, x.numel())
+            for t in hl.tile(x.numel(), block_size=4):
+                lane = hl.arange(t.block_size) + 1
+                v = x[t]
+                out[0, t] = (v.view(1, -1) * lane).sum()
+                out[1, t] = (v.reshape(-1, 1) * lane[:, None]).sum()
+                row = torch.reshape(input=v, shape=(1, -1))
+                out[2, t] = (row.squeeze(0) + lane).sum()
+                out[3, t] = (v.view(-1, 1).expand(-1, 2) * lane[:, None]).sum()
+                # A real singleton broadcasts over either range. Only the
+                # tile's range carries its mask through the reduction.
+                out[4, t] = (x[:1].view(1, -1) * lane).sum()
+                out[5, t] = (x[:1].view(1, -1) * (hl.arange(4) + 1)).sum()
+            return out
+
+        for n in (1, 5, 6, 7):
+            x = torch.arange(1.0, n + 1)
+            expected = torch.empty(6, n)
+            for start in range(0, n, 4):
+                v = x[start : start + 4]
+                lane = torch.arange(1, v.numel() + 1)
+                total = (v * lane).sum()
+                expected[:, start : start + 4] = torch.stack(
+                    (
+                        total,
+                        total,
+                        (v + lane).sum(),
+                        2 * total,
+                        lane.sum() * x[0],
+                        10 * x[0],
+                    )
+                )[:, None]
+            torch.testing.assert_close(read(x), expected)
+
+    @pytest.mark.cpu_only
+    def test_views_with_derived_block_sizes(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            out = x.new_empty(3, *x.shape)
+            for t in hl.tile(x.size(0), block_size=4):
+                v = torch.ones([t, 2]).reshape(t.block_size * 2).reshape(t, 2)
+                out[0, t, :] = v
+                flat = x[t, :].view(2 * t.block_size)
+                out[1, t, :] = flat.reshape(t, -1)
+                out[2, t, :] = flat.reshape(-1, 2)
+            return out
+
+        for n in (1, 5, 6, 7):
+            x = torch.arange(1.0, n * 2 + 1).reshape(n, 2)
+            torch.testing.assert_close(read(x), torch.stack((torch.ones_like(x), x, x)))
+
+    @pytest.mark.cpu_only
+    def test_explicit_block_widths_keep_storage_and_mask_reductions(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x, idx):
+            out = x.new_empty(8, x.numel())
+            for t in hl.tile(x.numel(), block_size=4):
+                v = x[t]
+                out[0, idx[t]] = v + torch.zeros([t.block_size])
+                out[1, idx[t]] = hl.zeros([t.block_size]) + v
+                out[2, idx[t]] = x.new_full([t.block_size], 2.0)
+                r = hl.arange(t.begin, t.begin + t.block_size)
+                out[3, t] = (v + r).sum()
+                out[4, t] = (v + torch.ones(size=[t.block_size])).sum()
+                out[5, t] = hl.full([t.block_size], 2.0).sum()
+                out[6, t] = torch.full([4], 2.0).sum()
+                out[7, t] = r.sum()
+            return out
+
+        for n in (5, 6, 7):
+            x = torch.arange(1.0, n + 1)
+            idx = torch.arange(n).flip(0)
+            expected = torch.empty(8, n)
+            expected[:2] = x[idx]
+            expected[2] = 2
+            for start in (0, 4):
+                v = x[start : start + 4]
+                r = torch.arange(start, start + v.numel())
+                expected[3:, start : start + 4] = torch.tensor(
+                    [(v + r).sum(), (v + 1).sum(), 2 * v.numel(), 8, r.sum()]
+                )[:, None]
+            torch.testing.assert_close(read(x, idx), expected)
+
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def widths(x):
+            for i, j in hl.tile(x.shape, block_size=[4, 4]):
+                rows = hl.arange(i.begin, i.begin + i.block_size)
+                cols = hl.arange(j.begin, j.block_size + j.begin)
+                ones = hl.full([j.block_size], 1.0)
+                scan = hl.associative_scan(torch.add, ones, dim=0, reverse=True)
+                literal = hl.arange(i.block_size, i.block_size + 4)
+                sums = (
+                    rows.sum(),
+                    cols.sum(),
+                    ones.sum(),
+                    literal.sum(),
+                    torch.stack((ones, ones)).sum(1).sum(0),
+                    torch.ones([2 * i.block_size // 2]).sum(),
+                    torch.ones([i.block_size // 2 * 2]).sum(),
+                )
+            return sums, scan
+
+        # Equal physical widths, distinct masks. An explicit block scan
+        # still runs over all four lanes.
+        sums, scan = widths(torch.ones(2, 3))
+        self.assertEqual([v.item() for v in sums], [1, 3, 3, 22, 6, 2, 4])
+        torch.testing.assert_close(scan, torch.arange(4.0, 0.0, -1))
+
+    @pytest.mark.cpu_only
+    def test_partial_pointwise_results_at_independent_block_indices(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            out = x.new_empty(10, 8)
+            for t in hl.tile(x.numel(), block_size=4):
+                # The literal range stores even the lanes past the tile.
+                pos = t.begin + hl.arange(4)
+                lane = hl.arange(t.block_size).float()
+                w = torch.ones([t.block_size])
+                out[0, pos] = x[t] + w
+                out[1, pos] = x[t] + hl.arange(t.begin, t.begin + t.block_size)
+                out[2, pos] = torch.addcmul(torch.ones([t]), lane, lane)
+                out[3, pos] = torch.addcdiv(x.new_full([t], 2.0), lane, w)
+                v = torch.ones([t])
+                copied = v.clone()
+                v.fill_(2)
+                out[4, pos] = torch.addcmul(copied, lane, lane)
+                out[5, pos] = torch.addcmul(v, lane, lane)
+                out[6, pos] = (x[t] + lane) + hl.arange(4)
+                product = x[t] * (lane + 1)
+                out[7, pos] = product + hl.arange(4)
+                out[8, pos] = product
+                out[9, pos] = (product + 1) + hl.arange(4)
+            return out
+
+        for n in (5, 6, 7):
+            x = torch.arange(1.0, n + 1)
+            padded = torch.cat((x, x.new_zeros(8 - n)))
+            pos = torch.arange(8)
+            lane = pos % 4
+            expected = torch.stack(
+                (
+                    padded + 1,
+                    padded + pos,
+                    1 + lane * lane,
+                    2 + lane,
+                    1 + lane * lane,
+                    2 + lane * lane,
+                    padded + 2 * lane,
+                    padded * (lane + 1) + lane,
+                    padded * (lane + 1),
+                    padded * (lane + 1) + 1 + lane,
+                )
+            )
+            torch.testing.assert_close(read(x), expected)
+
+    @pytest.mark.cpu_only
+    def test_partial_factory_folded_with_a_short_load(self):
+        read = helion.kernel(_folded_factory_and_load, ref_mode=helion.RefMode.EAGER)
+        for n in (5, 6, 7):
+            x = torch.arange(1.0, 2 * n + 1).reshape(2, n)
+            y = x.flip(1)
+            expected = x.new_empty(5, n)
+            for start in (0, 4):
+                a, b = x[:, start : start + 4], y[:, start : start + 4]
+                expected[:, start : start + 4] = (a + b).sum()
+                # Flattening merges the tile dimension into a physical
+                # width. The last quotient includes zero divided by zero.
+                expected[[2, 4], start : start + 4] = (
+                    (a / b).sum() if a.size(1) == 4 else torch.nan
+                )
+            padded = x.new_zeros(2, 4)
+            padded[:, : n - 4] = (x + y)[:, 4:]
+            torch.testing.assert_close(
+                read(x, y), (expected, padded.flatten()), equal_nan=True
+            )
+
+    @pytest.mark.cpu_only
+    def test_partial_factory_integer_subscript(self):
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            out = x.new_empty(8)
+            for t in hl.tile(x.numel(), block_size=4):
+                pos = t.begin + hl.arange(4)
+                v = torch.ones([t, 2])
+                out[pos] = v[:, 0]
+            return out
+
+        torch.testing.assert_close(read(torch.empty(6)), torch.ones(8))
+
+    @pytest.mark.cpu_only
+    def test_partial_factory_narrow_keeps_other_axes(self):
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            for t in hl.tile(x.numel(), block_size=4):
+                total = torch.ones([t, 2]).narrow(1, 0, 1).sum()
+            return total
+
+        torch.testing.assert_close(read(torch.empty(6)), torch.tensor(2.0))
+
+    @pytest.mark.cpu_only
+    def test_partial_factory_reductions_keep_live_views(self):
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            out = x.new_zeros(5, 4)
+            for i, j in hl.tile(x.shape, block_size=[4, 4]):
+                p = hl.arange(4)
+                v = hl.full([i, j], 2.0)
+                v.add_(10 * hl.arange(i.block_size)[:, None] + hl.arange(j.block_size))
+                total = torch.sum(input=v, dim=-1, keepdim=True)
+                maximum = v.max(0)
+                out[0, p] = total.squeeze(-1)
+                out[1, p] = maximum.values
+                out[2, p] = maximum.indices.float()
+                out[3, p] = total.mean()
+                out[4, p] = maximum.values.sum()
+            return out, total, maximum.values, v
+
+        for m, n in ((1, 3), (2, 2), (3, 1), (4, 4)):
+            v = 2.0 + 10 * torch.arange(m)[:, None] + torch.arange(n)
+            total = v.sum(-1, keepdim=True)
+            maximum = v.max(0)
+            expected = torch.zeros(5, 4)
+            expected[0, :m] = total[:, 0]
+            expected[1] = -torch.inf
+            expected[1, :n] = maximum.values
+            expected[2, :n] = maximum.indices
+            expected[3] = total.mean()
+            expected[4] = maximum.values.sum()
+            torch.testing.assert_close(
+                read(torch.empty(m, n)), (expected, total, maximum.values, v)
+            )
+
+    @pytest.mark.cpu_only
+    def test_partial_factory_reduction_out_and_views(self):
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            out = x.new_empty(4, 4)
+            for t in hl.tile(x.numel(), block_size=4):
+                p = hl.arange(4)
+                v = torch.full([t, 2], 3.0)
+                buf = torch.ones([t])
+                alias = buf.view(-1)
+                total = torch.sum(v, dim=1, out=buf)
+                out[0, p] = total
+                alias.add_(1)
+                out[1, p] = buf
+                out[2, p] = total
+                out[3, p] = total.sum()
+                # An ordinary buffer of the live shape must not resize.
+                live = torch.empty_like(x)
+                torch.sum(v, dim=1, out=live)
+                full = torch.empty([t.block_size])
+                torch.sum(v, dim=1, out=full)
+            return out, live, total, full
+
+        for n in (1, 2, 3):
+            total = torch.zeros(4)
+            total[:n] = 6
+            expected = torch.stack(
+                (total, total + 1, total + 1, torch.full((4,), 7.0 * n))
+            )
+            torch.testing.assert_close(
+                read(torch.empty(n)),
+                (expected, total[:n], total[:n] + 1, total),
+            )
+
+    @pytest.mark.cpu_only
+    def test_partial_factory_reuses_live_sizes(self):
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            out = x.new_empty(6, 4, 4)
+            for i, j in hl.tile(x.shape, block_size=[4, 4]):
+                p = hl.arange(4)
+                tile = x[i, j]
+                row = torch.full([1], 2.0).expand(tile.size(-1))
+                expanded = row.expand(i, -1)
+                out[0, p, p] = expanded
+                out[1, p, p] = hl.full([i, row.size(0)], 3.0)
+                out[2, p, p] = x.new_ones(size=expanded.T.shape)
+                out[3, p, p] = torch.ones(1).expand_as(tile)
+                out[4, p, p] = torch.ones(1).broadcast_to(tile.size())
+                out[5, p, p] = torch.broadcast_to(input=torch.ones(1), size=tile.shape)
+                # A size that came from the literal dimension in the
+                # factory must stay a literal even when it equals i or j.
+                shape = torch.ones([i, 2]).size()
+                literal = torch.ones(1).expand(size=shape)
+                loaded = tile.expand(i, j)
+                matching = expanded.expand_as(x)
+            return out, expanded, literal, loaded, matching
+
+        for m, n in ((1, 2), (2, 3), (2, 2), (3, 1)):
+            x = torch.arange(m * n, dtype=torch.float32).reshape(m, n)
+            expected = torch.tensor([2.0, 3.0, 1.0, 1.0, 1.0, 1.0])
+            torch.testing.assert_close(
+                read(x),
+                (
+                    expected[:, None, None].expand(-1, 4, 4),
+                    torch.full_like(x, 2.0),
+                    torch.ones(m, 2),
+                    x,
+                    torch.full_like(x, 2.0),
+                ),
+            )
+
+    @pytest.mark.cpu_only
+    def test_partial_factory_mutations_keep_physical_lanes(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            out = x.new_full((12, 8), -1)
+            for t in hl.tile(x.numel(), block_size=4):
+                pos = t.begin + hl.arange(4)
+                lane = hl.arange(t.block_size).float()
+                v = torch.ones([t])
+                alias = v.view(-1)
+                v *= 3
+                out[0, pos] = alias + lane
+                saved = alias.clone()
+                alias.add_(lane)
+                out[1, pos] = v
+                out[2, pos] = saved
+                torch.mul(lane, v, out=alias)
+                out[3, pos] = v + hl.arange(4)
+                torch.fill_(input=alias, value=2.0)
+                out[4, pos] = lane / v
+                alias.zero_()
+                out[5, pos] = v + lane
+                alias.copy_(x[t])
+                out[6, pos] = v
+                out[7, t] = v.sum()
+                torch.add(x[t], 1.0, out=v)
+                out[8, pos] = alias + lane
+                out[9, pos] = v
+                alias.fill_(2)
+                out[10, pos] = lane / alias
+                out[11, pos] = v[None, :].clone().squeeze(0) + lane
+            return out
+
+        for inference in (True, False):
+            with torch.inference_mode(inference):
+                x = torch.arange(1.0, 7.0)
+                lane = torch.arange(8) % 4
+                padded = torch.cat((x, torch.zeros(2)))
+                torch.testing.assert_close(
+                    read(x),
+                    torch.stack(
+                        (
+                            lane + 3,
+                            lane + 3,
+                            torch.full_like(lane, 3),
+                            lane * (lane + 3) + lane,
+                            lane / 2,
+                            lane,
+                            padded,
+                            torch.tensor([10.0] * 4 + [11.0] * 2 + [-1.0] * 2),
+                            padded + 1 + lane,
+                            padded + 1,
+                            lane / 2,
+                            2 + lane,
+                        )
+                    ),
+                )
+
+    @pytest.mark.cpu_only
+    def test_partial_factory_divisor_after_copy(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            out = torch.full((4, 4), -1, dtype=torch.int64)
+            for t in hl.tile(x.numel(), block_size=4):
+                lane = hl.arange(t.block_size, dtype=x.dtype) + 7
+                divisor = x.new_ones([t])
+                alias = divisor.view(-1)
+                alias.copy_(x[t])
+                out[0, t] = (lane // divisor).long()
+                out[1, :] = alias.long()
+                divisor.fill_(3)
+                out[2, :] = (lane // alias).long()
+                out[3, :] = (lane % alias).long()
+            return out
+
+        for dtype in (torch.int32, torch.uint32):
+            torch.testing.assert_close(
+                read(torch.tensor([2, 4], dtype=dtype)),
+                torch.tensor(
+                    [[3, 2, -1, -1], [2, 4, 0, 0], [2, 2, 3, 3], [1, 2, 0, 1]]
+                ),
+            )
+        with self.assertRaisesRegex(RuntimeError, "ZeroDivisionError"):
+            read(torch.tensor([2, 0], dtype=torch.int32))
+
+    @pytest.mark.cpu_only
+    def test_partial_factory_stores_restore_only_independently_indexed_axes(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def write(x):
+            out = x.new_full((4, 4, 4), -1)
+            for i, j in hl.tile(x.shape, block_size=[4, 4]):
+                p = hl.arange(4)
+                row = hl.arange(i.block_size)[:, None]
+                col = hl.arange(j.block_size)[None, :]
+                v = hl.full([i, j], 2.0)
+                v.add_(10 * row + col)
+                out[0, p, p] = v
+                out[1, i, p] = v
+                hl.store(out, [2, p, j], v)
+                out[3, i, j] = v.sum()
+            return out
+
+        x = torch.empty(2, 3)
+        expected = torch.full((4, 4, 4), -1.0)
+        block = 2 + torch.arange(4)[:, None] * 10 + torch.arange(4)
+        expected[0] = block
+        expected[1, :2] = block[:2]
+        expected[2, :, :3] = block[:, :3]
+        expected[3, :2, :3] = block[:2, :3].sum()
+        torch.testing.assert_close(write(x), expected)
+
+    @pytest.mark.cpu_only
+    def test_partial_factory_live_consumers(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x, w):
+            for t in hl.tile(x.size(0), block_size=4):
+                rows = x[t, :]
+                v = hl.full([t, 2], 2.0)
+                scan = hl.associative_scan(torch.add, v, dim=0, reverse=True)
+                # A plain slice has the right live shape but supplies
+                # no values for the rest of the block.
+                local = v.clone()
+                local.copy_(x[:, :])
+                result = (
+                    scan,
+                    torch.addmm(v, rows, w),
+                    rows.T @ v,
+                    hl.dot(rows, w, acc=v),
+                    torch.cat((v, rows), dim=0),
+                    local,
+                    torch.addcmul(v, x[:, :], x[:, :]),
+                )
+            return result
+
+        w = torch.tensor([[1.0, -2.0], [3.0, 4.0]])
+        for n in (1, 2, 3):
+            x = torch.arange(n * 2.0).reshape(n, 2)
+            v = torch.full_like(x, 2.0)
+            # CPU lacks the out_dtype overload used by hl.dot. Keep its
+            # input and accumulator checks and use the same fp32 matmul.
+            with patch.object(
+                torch, "mm", lambda a, b, out_dtype: a.to(out_dtype) @ b.to(out_dtype)
+            ):
+                actual = read(x, w)
+            torch.testing.assert_close(
+                actual,
+                (
+                    v.flip(0).cumsum(0).flip(0),
+                    v + x @ w,
+                    x.T @ v,
+                    v + x @ w,
+                    torch.cat((v, x)),
+                    x,
+                    v + x.square(),
+                ),
+            )
+
+    @pytest.mark.cpu_only
+    def test_partial_factory_views_and_divisors(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x, scalar):
+            out = x.new_empty(9, 2, 4)
+            for t in hl.tile(x.size(0), block_size=4):
+                lane = hl.arange(t.block_size).float()
+                v = torch.zeros([t, 2])
+                alias = v.transpose(0, 1)
+                alias.copy_(lane + 2)
+                alias.select(0, 1).mul_(2)
+                out[0, :, :] = v.T + lane
+                out[1, :, :] = lane / alias
+                out[2, :, :] = (8 / alias.flatten()).reshape(2, -1)
+                out[3, :, :] = alias / scalar
+                out[4, :, :] = torch.full_like(x[t, :].T.flatten(), 7.0).reshape(2, -1)
+                out[5, :, :] = alias.to(scalar).sum(-1, keepdim=True)
+                out[6, :, :] = v.reshape(t, 2).T + lane
+                out[7, :, :] = torch.ones([t, 1]).expand(t, 2).T + lane
+                v.view(int(t.block_size), -1).add_(1)
+                out[8, :, :] = alias
+            return out
+
+        lane = torch.arange(4.0)
+        v = torch.stack((lane + 2, 2 * (lane + 2)))
+        for n in (1, 2, 3):
+            x = torch.arange(n * 2.0).reshape(n, 2)
+            want = torch.stack(
+                (
+                    v + lane,
+                    lane / v,
+                    8 / v,
+                    v / 3,
+                    torch.full_like(v, 7),
+                    v[:, :n].sum(-1, keepdim=True).expand_as(v),
+                    v + lane,
+                    torch.ones_like(v) + lane,
+                    v + 1,
+                )
+            )
+            torch.testing.assert_close(read(x, torch.tensor(3)), want)
+
+    @pytest.mark.cpu_only
+    def test_padded_pointwise_indices_only_access_live_lanes(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def write(x, offsets):
+            out = x.new_zeros(4, 8)
+            for t in hl.tile(x.numel(), block_size=4):
+                lane = hl.arange(t.block_size)
+                index = offsets[t] + lane
+                out[0, index] = x[t]
+                out[1, index] = x[t] + lane
+                hl.store(out, [2, index], x[t] + lane, extra_mask=lane >= 0)
+                hl.atomic_add(out, [3, index], x[t] + lane)
+            return out
+
+        for n in (5, 6, 7):
+            x = torch.arange(1.0, n + 1)
+            offsets = torch.arange(n, dtype=torch.int32) // 4 * 4
+            expected = torch.zeros(4, 8)
+            expected[0, :n] = x
+            expected[1:, :n] = x + torch.arange(n) % 4
+            torch.testing.assert_close(write(x, offsets), expected)
+
+    @pytest.mark.cpu_only
+    def test_compound_pointwise_over_a_partial_tile(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            out = x.new_empty(8, x.numel())
+            for t in hl.tile(x.numel(), block_size=4):
+                lane = hl.arange(t.block_size).float()
+                v = torch.ones([t])
+                out[0, t] = torch.addcmul(v, lane, lane)
+                out[1, t] = torch.addcdiv(v, lane, v)
+                out[2, t] = v.addcmul(lane, lane).sum()
+                out[3, t] = torch.addcdiv(input=lane, tensor1=lane, tensor2=v).sum()
+                out[4, t] = torch.lerp(v, lane, 0.5)
+                out[5, t] = lane.clone().addcdiv_(lane, v).sum()
+                out[6, t] = v.clone().addcmul_(lane, lane)
+                out[7, t] = torch.addcmul(v, lane, lane, out=torch.empty_like(v))
+            return out
+
+        for n in (5, 6, 7):
+            expected = torch.empty(8, n)
+            for start in range(0, n, 4):
+                size = min(4, n - start)
+                lane = torch.arange(size).float()
+                expected[0, start : start + 4] = 1 + lane * lane
+                expected[1, start : start + 4] = 1 + lane
+                expected[2, start : start + 4] = (1 + lane * lane).sum()
+                expected[3, start : start + 4] = 2 * lane.sum()
+                expected[4, start : start + 4] = (1 + lane) / 2
+            expected[5] = expected[3]
+            expected[6:] = expected[0]
+            torch.testing.assert_close(read(torch.ones(n)), expected)
+
+    @pytest.mark.cpu_only
+    def test_derived_width_with_an_inferred_dimension(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            out = x.new_empty(4, x.numel())
+            for t in hl.tile(x.numel(), block_size=4):
+                v = torch.ones([t, 4])
+                out[0, t] = v.reshape(t.block_size * 2 // 2, -1).sum(-1)
+                out[1, t] = v.reshape(+t.block_size, -1).sum(-1)
+                out[2, t] = v.reshape(int(t.block_size), -1).sum(-1)
+                w = x.new_full((4, t), 2.0).T
+                out[3, t] = (w + 1).view(int(t.block_size), -1).sum(-1)
+            return out
+
+        for n in range(5, 8):
+            expected = torch.full((4, n), 4.0)
+            expected[3] = 12
+            torch.testing.assert_close(read(torch.ones(n)), expected)
+
+    @pytest.mark.cpu_only
+    def test_plain_width_follows_the_source_of_the_axis(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            for t in hl.tile(x.size(0), block_size=4):
+                width = int(t.block_size)
+                rows = x[t, :]
+                # A factory uses its size argument even if its receiver
+                # happens to have the same live shape.
+                factory = rows.new_ones(size=(t, 4))
+                local = hl.full([t, 4], 2.0)
+                views = (
+                    factory.view(width, -1),
+                    rows.view(width, -1),
+                    local.view(4, -1),
+                )
+            return views
+
+        x = torch.arange(8.0).reshape(2, 4)
+        torch.testing.assert_close(
+            read(x), (torch.ones_like(x), x.view(4, 2), torch.full((4, 2), 2.0))
+        )
+
+    @pytest.mark.cpu_only
+    def test_integer_width_operations_on_loaded_rows(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            for t in hl.tile(x.size(0), block_size=4):
+                v = x[t, :]
+                b = t.block_size
+                views = (
+                    v.view(+b, -1),
+                    v.reshape(8 + (-b), -1),
+                    v.view(abs(b), -1),
+                    v.view(b % 5, -1),
+                    v.reshape(20 % (b + 4), -1),
+                    v.view(divmod(b, 5)[1], -1),
+                    v.view((b | 1) & 6, -1),
+                    v.view(1 << (b // 2), -1),
+                    v.reshape(b**1, -1),
+                    v.view(1 << (b - 1).bit_length(), -1),
+                )
+            return views
+
+        x = torch.arange(8.0).reshape(2, 4)
+        torch.testing.assert_close(read(x), (x,) * 10)
+
+    @pytest.mark.cpu_only
+    def test_squeeze_keeps_a_clipped_axis(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            out = x.new_empty(3, x.numel())
+            for t in hl.tile(x.numel(), block_size=4):
+                lane = hl.arange(t.block_size) + 1
+                v = x[t].view(1, -1)
+                out[0, t] = (v.squeeze() * lane).sum()
+                out[1, t] = (torch.squeeze(v, (0, 1)) * lane).sum()
+                out[2, t] = (x[t].squeeze(-1) * lane).sum()
+            return out
+
+        x = torch.ones(5)
+        expected = torch.tensor([10.0, 10.0, 10.0, 10.0, 1.0])
+        torch.testing.assert_close(read(x), expected.expand(3, 5))
+
+    @pytest.mark.cpu_only
+    def test_subscript_keeps_folded_axis(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            out = x.new_empty(3)
+            for t in hl.tile(x.size(0), block_size=4):
+                v = (x[t, :] * torch.ones([t.block_size, 2])).flatten()
+                out[0] = v[:].mean()
+                out[1] = v[None, ..., None].mean()
+                out[2] = (41 // v.int()[:]).sum()
+            return out
+
+        torch.testing.assert_close(
+            read(torch.ones(6, 2)), torch.tensor([1.0, 1.0, 164.0])
+        )
+
+    @pytest.mark.cpu_only
+    def test_boolean_index_keeps_partial_axes(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x, flag, mask):
+            for t in hl.tile(x.numel(), block_size=4):
+                v = x[t] * (hl.arange(t.block_size) + 1)
+                flat = (v[:, None] * torch.ones(2)).flatten()
+                grid = v[None, None, :].expand(2, 3, -1)
+                values = (
+                    x[True, :],
+                    x[False, :],
+                    v[True, :].mean(-1),
+                    v[flag, ...].mean(-1),
+                    flat[True, :].mean(-1),
+                    flat[flag, :, None].mean(1),
+                    grid[mask, :].mean(-1),
+                    grid[t.index, True, :, :].mean(-1),
+                    grid.movedim(-1, 0)[:, True, :, flag, :].mean(1),
+                )
+            return values
+
+        x = torch.tensor([3.0, 7.0])
+        mean = (x * torch.arange(1, 3)).mean().view(1)
+        mask = torch.tensor([[True, False, False], [False, True, True]])
+        torch.testing.assert_close(
+            read(x, torch.tensor(True), mask),
+            (
+                x[True, :],
+                x[False, :],
+                mean,
+                mean,
+                mean,
+                mean[:, None],
+                mean.expand(3),
+                mean.expand(2, 3),
+                mean.expand(1, 2, 3),
+            ),
+        )
+
+    @pytest.mark.cpu_only
+    def test_reshape_partial_load_by_live_size(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            for t in hl.tile(x.size(0), block_size=4):
+                v = x[t, :]
+                flat = v.view(v.numel())
+                grouped = v.reshape(v.size(0) * 3, 2)
+                regrouped = flat.reshape(grouped.shape)
+                grouped.add_(1)
+                total = regrouped.sum(-1).sum()
+            return flat, grouped, regrouped, total
+
+        x = torch.arange(36.0).reshape(6, 6)
+        tail = x[4:]
+        torch.testing.assert_close(
+            read(x),
+            (
+                (tail + 1).flatten(),
+                (tail + 1).reshape(6, 2),
+                (tail + 1).reshape(6, 2),
+                tail.sum() + 24,
+            ),
+        )
+
+    @pytest.mark.cpu_only
+    def test_live_reshape_reuses_its_shape_and_storage(self):
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            out = x.new_empty(x.numel())
+            for t in hl.tile(x.size(1), block_size=4):
+                base = x[:, t]
+                alias = torch.reshape(input=base, shape=(base.numel(),))
+                saved = alias.size()
+                physical = base.flatten()
+                alias.add_(2)
+                out[:] = alias
+                stats = alias.mean(), alias.sum(), physical.sum()
+                other = torch.ones(saved)
+                other.add_(1)
+                unmerged = other.reshape(base.shape)
+                duplicate = physical.view(saved)
+                restored = alias.reshape(base.size())
+                totals = torch.stack(
+                    (other.sum(), hl.reduce(torch.add, alias, other=3.0))
+                )
+            return stats, base, alias, duplicate, restored, unmerged, other, totals, out
+
+        for n in (1, 2, 3):
+            x = torch.arange(2.0 * n).reshape(2, n)
+            stats, base, alias, duplicate, restored, unmerged, other, totals, out = (
+                read(x)
+            )
+            torch.testing.assert_close(out, x.flatten() + 2)
+            torch.testing.assert_close(
+                stats, (x.mean() + 2, x.sum() + 16, x.sum() + 16)
+            )
+            torch.testing.assert_close(unmerged, torch.full_like(x, 2))
+            torch.testing.assert_close(other, torch.full_like(x.flatten(), 2))
+            torch.testing.assert_close(
+                totals, torch.stack((x.new_tensor(16), x.sum() + 16))
+            )
+            for v in (alias, duplicate, restored):
+                self.assertIs(v.untyped_storage(), base.untyped_storage())
+            alias.add_(1)
+            torch.testing.assert_close(restored, x + 3)
+
+    @pytest.mark.cpu_only
+    def test_copy_of_live_reshape_keeps_folded_shape(self):
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            for t in hl.tile(x.size(1), block_size=4):
+                v = x[:, t]
+                a = v.view(v.numel())
+                stacked = torch.stack((a, a.clone()))
+                # Give the padding a value that a live-only copy would lose.
+                a.add_(1)
+                copied = a.clone().double()
+                copied.add_(1)
+                other = torch.ones(copied.shape)
+                regrouped = copied.view(-1, a.size(0))
+                stats = copied.sum(), copied.mean(), other.sum(), a.sum()
+            return stacked, copied, other, regrouped, stats
+
+        for n in (1, 2, 3):
+            x = torch.arange(2.0 * n).reshape(2, n)
+            copied = x.double().flatten() + 2
+            torch.testing.assert_close(
+                read(x),
+                (
+                    x.flatten().expand(2, -1),
+                    copied,
+                    torch.ones(x.numel()),
+                    copied.view(1, -1),
+                    (
+                        x.double().sum() + 16,
+                        copied.mean(),
+                        x.new_tensor(8),
+                        x.sum() + 8,
+                    ),
+                ),
+            )
+
+    @pytest.mark.cpu_only
+    def test_expand_as_a_folded_view(self):
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            for t in hl.tile(x.size(1), block_size=4):
+                v = x[:, t]
+                a = v.view(v.numel())
+                same = a.expand_as(a)
+                same.add_(1)
+                rows = a.expand(2, -1)
+                repeated = a.expand(2, a.size(0))
+                scalar = x.new_ones(1).expand_as(a)
+                both = scalar.expand(t, a.size(0))
+                sums = same.sum(), rows.sum(-1), repeated.sum(-1), scalar.sum()
+            return v, same, rows, repeated, scalar, sums, both
+
+        for n in (1, 2, 3):
+            x = torch.arange(2.0 * n).reshape(2, n)
+            flat = x.flatten() + 1
+            rows = flat.expand(2, -1)
+            total = x.sum() + 8
+            torch.testing.assert_close(
+                read(x),
+                (
+                    x + 1,
+                    flat,
+                    rows,
+                    rows,
+                    torch.ones_like(flat),
+                    (total, total.expand(2), total.expand(2), x.new_tensor(8)),
+                    torch.ones(n, 2 * n),
+                ),
+            )
+
+    @pytest.mark.cpu_only
+    def test_joins_keep_folded_lanes(self):
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            for t in hl.tile(x.size(1), block_size=4):
+                v = x[:, t]
+                a = v.view(v.numel())
+                a.add_(1)
+                copied = torch.stack((a, a.clone()))
+                b = a + 1
+                stacked = torch.stack((a, b), dim=-1)
+                joined = torch.cat((a, b))
+                rows = torch.concat(tensors=(a[None, :], b[None, :]), dim=0)
+                totals = (
+                    copied.sum(-1),
+                    stacked.sum(0),
+                    joined.sum(),
+                    joined.mean(),
+                    torch.ones(joined.shape).sum(),
+                    torch.ones(stacked.shape).sum(0),
+                    rows.sum(1),
+                )
+            return b, stacked, joined, rows, totals
+
+        for n in (1, 2, 3):
+            x = torch.arange(2.0 * n).view(2, n)
+            a = x.flatten() + 1
+            rows = torch.stack((a, a + 1))
+            # Each row has eight physical lanes, including the padding
+            # between the two live runs of n elements.
+            sums = x.sum() + x.new_tensor([8, 16])
+            torch.testing.assert_close(
+                read(x),
+                (
+                    a + 1,
+                    rows.T,
+                    rows.flatten(),
+                    rows,
+                    (
+                        sums[0].expand(2),
+                        sums,
+                        sums.sum(),
+                        rows.mean(),
+                        x.new_tensor(16),
+                        x.new_full((2,), 8),
+                        sums,
+                    ),
+                ),
+            )
+
+    @pytest.mark.cpu_only
+    def test_folded_join_with_plain_live_lanes(self):
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            for t in hl.tile(x.size(1), block_size=4):
+                v = x[:, t]
+                a = v.view(v.numel())
+                a.add_(1)
+                ones = torch.ones(4)
+                mixed = torch.stack((a, ones))
+                dst = torch.empty(4, 2)
+                stacked = torch.stack((ones, a), dim=-1, out=dst)
+                flat = torch.empty(8)
+                joined = torch.cat((a, a + ones), out=flat)
+                sums = mixed.sum(1), stacked.sum(0), joined.sum()
+            return mixed, dst, stacked, flat, joined, sums
+
+        x = torch.arange(4.0).view(2, 2)
+        mixed, dst, stacked, flat, joined, sums = read(x)
+        self.assertIs(stacked, dst)
+        self.assertIs(joined, flat)
+        a = x.flatten() + 1
+        torch.testing.assert_close(mixed, torch.stack((a, torch.ones(4))))
+        torch.testing.assert_close(dst, mixed.flip(0).T)
+        torch.testing.assert_close(flat, torch.cat((a, a + 1)))
+        # Only the folded input has nonzero padding.
+        expected = x.new_tensor([14, 4])
+        torch.testing.assert_close(sums, (expected, expected.flip(0), x.new_tensor(32)))
+
+    @pytest.mark.cpu_only
+    def test_folded_join_boundaries(self):
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def mixed(x):
+            for t in hl.tile(x.size(1), block_size=4):
+                v = x[:, t]
+                a = v.view(v.numel()) + 1
+                b = torch.ones(2 * t.block_size)
+                total = torch.cat((a, b)).sum()
+            return total
+
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def singleton(x):
+            for i, j in hl.tile(x.shape, block_size=[2, 4]):
+                v = x[i, j]
+                a = v.view(v.numel())
+                stacked = torch.stack((a, torch.ones(v.numel()), torch.ones(1)))
+                totals = stacked.sum(1)
+            return stacked, totals
+
+        torch.testing.assert_close(mixed(torch.zeros(2, 2)), torch.tensor(16.0))
+        torch.testing.assert_close(
+            singleton(torch.full((1, 1), 2.0)),
+            (torch.tensor([[2.0], [1.0], [1.0]]), torch.tensor([2.0, 8.0, 1.0])),
+        )
+
+    @pytest.mark.cpu_only
+    def test_cat_into_a_compact_output_with_different_folds(self):
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            for t in hl.tile(x.size(1), block_size=4):
+                u, v = x[:, t], x[t, :]
+                a, b = u.view(u.numel()), v.view(v.numel())
+                dst = torch.empty(8)
+                alias = dst.view(2, 4)
+                written = torch.cat((a, b), out=dst)
+                physical = torch.cat((a, b))
+                rows = torch.empty(2, 8)
+                torch.cat(
+                    (a.expand(t, -1), b.expand(t.block_size, -1)), dim=1, out=rows
+                )
+                wider = torch.empty(8, 8)
+                torch.cat((a.expand(a.size(0), -1), b.expand(8, -1)), dim=1, out=wider)
+            return dst, written, alias, physical, rows, wider
+
+        x = torch.arange(4.0).view(2, 2)
+        dst, written, alias, physical, rows, wider = read(x)
+        torch.testing.assert_close(wider, x.flatten().repeat(8, 2))
+        torch.testing.assert_close(rows, x.flatten().repeat(2, 2))
+        self.assertIs(dst, written)
+        torch.testing.assert_close(dst, x.flatten().repeat(2))
+        torch.testing.assert_close(alias, x.flatten().expand(2, -1))
+        z = torch.zeros_like(x)
+        expected = torch.cat(
+            (torch.cat((x, z), dim=1).flatten(), torch.cat((x, z)).flatten())
+        )
+        torch.testing.assert_close(physical, expected)
+
+    @pytest.mark.cpu_only
+    def test_cat_writes_through_a_folded_destination(self):
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            for t in hl.tile(x.size(1), block_size=4):
+                u, v = x[:, t], x[t, :]
+                a, b = u.view(u.numel()), v.view(v.numel())
+                dst = torch.full_like(torch.cat((a, a)), float("nan"))
+                alias = dst.view(2, 4)
+                torch.cat((a, b), out=dst)
+                initial = dst.sum()
+                written = torch.cat((a, b + 1), out=dst)
+                left = a.expand(a.size(0), -1)
+                right = (b + 1).expand(a.size(0), -1)
+                matrix = torch.cat((left, left), dim=1)
+                torch.cat((left, right), dim=1, out=matrix)
+                total = matrix.sum()
+                torch.cat((left, right + 1), dim=1, out=matrix)
+                again = matrix.sum()
+                mixed = torch.cat((left, left), dim=1)
+                torch.cat((left, (b + 1).expand(8, -1)), dim=1, out=mixed)
+                columns = torch.cat((left, left), dim=1)
+                other = b.unsqueeze(1).expand(-1, b.size(0))
+                torch.cat((left, other), dim=1, out=columns)
+                pad = torch.zeros(8, 1)
+                torch.cat((left, other + pad), dim=1, out=columns)
+                p = a.unsqueeze(0)
+                rows = torch.empty(t, a.size(0))
+                torch.cat((p, p + 1), out=rows)
+            return (
+                dst,
+                written,
+                alias,
+                matrix,
+                rows,
+                (initial, total, again),
+                columns,
+                mixed,
+            )
+
+        x = torch.arange(4.0).view(2, 2)
+        dst, written, alias, matrix, rows, total, columns, mixed = read(x)
+        torch.testing.assert_close(
+            total, (x.new_tensor(12), x.new_tensor(64), x.new_tensor(80))
+        )
+        left = x.flatten().expand(4, -1)
+        torch.testing.assert_close(columns, torch.cat((left, left.T), dim=1))
+        self.assertIs(dst, written)
+        expected = torch.stack((x.flatten(), x.flatten() + 1))
+        torch.testing.assert_close(dst, expected.flatten())
+        torch.testing.assert_close(alias, expected)
+        torch.testing.assert_close(mixed, expected.flatten().expand(4, -1))
+        torch.testing.assert_close(matrix, torch.cat((left, left + 2), dim=1))
+        torch.testing.assert_close(rows, expected)
+
+    @pytest.mark.cpu_only
+    def test_compact_cat_into_a_view_respects_existing_aliases(self):
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def write(x):
+            for t in hl.tile(x.size(1), block_size=4):
+                u, v = x[:, t], x[t, :]
+                a, b = u.view(u.numel()), v.view(v.numel())
+                left = a.expand(a.size(0), -1)
+                right = b.expand(a.size(0), -1)
+                dst = torch.cat((left, left), dim=1).unsqueeze(0)
+                torch.cat((left.unsqueeze(0), right.unsqueeze(0)), dim=2, out=dst)
+                torch.cat((left.unsqueeze(0), (right + 1).unsqueeze(0)), dim=2, out=dst)
+                w = torch.full((4, t), 9.0)
+                physical = w.flatten()
+                compact = w.view(w.numel())
+                torch.cat((a, b), out=compact)
+                total = compact.sum()
+                torch.cat((a, b + 1), out=compact)
+                torch.cat((a, a + 2), out=compact)
+            return dst, physical, w, compact, total
+
+        x = torch.arange(4.0).view(2, 2)
+        expected = torch.cat((x.flatten(), x.flatten() + 1))
+        for inference in (False, True):
+            with torch.inference_mode(inference):
+                dst, physical, w, compact, total = write(x)
+                torch.testing.assert_close(dst, expected.expand(1, 4, -1))
+                torch.testing.assert_close(total, x.new_tensor(12))
+                final = torch.cat((x.flatten(), x.flatten() + 2))
+                torch.testing.assert_close(compact, final)
+                torch.testing.assert_close(w, final.view(4, 2))
+                wanted = torch.cat((w, torch.full_like(w, 9.0)), dim=1)
+                torch.testing.assert_close(physical, wanted.flatten())
+
+    @pytest.mark.cpu_only
+    def test_cat_into_physical_view_keeps_tile_mask(self):
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def write(x):
+            for t in hl.tile(x.size(1), block_size=4):
+                w = torch.full((4, t), 9.0)
+                physical = w.flatten()
+                r = torch.full((2, t), 1.0).flatten()
+                torch.cat((r, r), out=physical)
+                # An inferred split recovers the tile, a literal
+                # split deliberately exposes all four columns.
+                sums = physical.view(4, -1).sum(1), physical.view(4, 4).sum(1)
+            return sums, w
+
+        x = torch.ones(4, 2)
+        sums, visible = write(x)
+        torch.testing.assert_close(sums, (x.sum(1), x.new_full((4,), 4)))
+        torch.testing.assert_close(visible, x)
+
+    @pytest.mark.cpu_only
+    def test_cat_into_an_expanded_fold_keeps_live_rows(self):
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def write(x):
+            for t in hl.tile(1, block_size=4):
+                u, v = x[:, t], x[t, :]
+                a, b = u.view(u.numel()), v.view(v.numel())
+                w = torch.zeros((t, 4))
+                height = torch.empty((t, t)).numel()
+                dst = w.view(w.numel()).expand(height, -1)
+                torch.cat((a.unsqueeze(0), b.unsqueeze(0)), dim=1, out=dst)
+            return dst, w
+
+        for inference in (False, True):
+            with torch.inference_mode(inference):
+                expected = torch.ones(1, 4)
+                torch.testing.assert_close(
+                    write(torch.ones(2, 2)), (expected, expected)
+                )
+
+    @pytest.mark.cpu_only
+    def test_cat_skips_one_dimensional_empty_input(self):
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            for t in hl.tile(x.size(1), block_size=4):
+                v = x[:, t]
+                a = v.view(v.numel()).unsqueeze(1)
+                empty = torch.empty(0, dtype=torch.float64)
+                first = torch.cat((a, empty), dim=1)
+                second = torch.cat((empty, a), dim=-1)
+            return first, second
+
+        x = torch.arange(4.0).view(2, 2)
+        col = x.double().reshape(-1, 1)
+        torch.testing.assert_close(read(x), (col, col))
+
+    @pytest.mark.cpu_only
+    def test_temporary_join_outputs_are_released(self):
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def write(x):
+            counts = []
+            for t in hl.tile(x.size(1), block_size=4):
+                v = x[:, t]
+                a = v.view(v.numel())
+                for _ in range(8):
+                    dst = torch.empty(2, 4)
+                    torch.stack((a, a), out=dst)
+                    counts.append(len(RefModeContext.current().func_mode._packed))
+            return counts
+
+        counts = write(torch.zeros(2, 2))
+        self.assertEqual(counts, [counts[0]] * 8)
+
+    @pytest.mark.cpu_only
+    def test_folded_join_out_keeps_aliases(self):
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def write(x):
+            for t in hl.tile(x.size(1), block_size=4):
+                v = x[:, t]
+                a = v.view(v.numel())
+                b = torch.empty_like(a)
+                torch.add(a, 1, out=b)
+                dst = torch.empty((2, a.size(0)))
+                block = dst.view(2, 2, 4)
+                stacked = torch.stack((a, b), out=dst)
+                sums = stacked.sum(-1)
+                flat = dst.view(dst.numel())
+                joined = torch.cat((b, a), out=flat)
+                total = flat.sum()
+            return dst, stacked, flat, joined, block, sums, total
+
+        x = torch.arange(4.0).view(2, 2)
+        padded = torch.cat((x, torch.zeros_like(x)), dim=1)
+        for inference in (False, True):
+            with torch.inference_mode(inference):
+                dst, stacked, flat, joined, block, sums, total = write(x)
+                self.assertIs(stacked, dst)
+                self.assertIs(joined, flat)
+                rows = torch.stack((x + 1, x))
+                torch.testing.assert_close(dst, rows.flatten(1))
+                torch.testing.assert_close(flat, rows.flatten())
+                torch.testing.assert_close(block, torch.stack((padded + 1, padded)))
+                torch.testing.assert_close(sums, x.sum() + x.new_tensor([0, 8]))
+                torch.testing.assert_close(total, 2 * x.sum() + 8)
+
+    @pytest.mark.cpu_only
+    def test_literal_view_of_transposed_partial_load(self):
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            for t in hl.tile(x.size(1), block_size=4):
+                base = x[:, t]
+                copied = base.reshape(-1, 4)
+                regrouped = base.reshape(base.numel())
+                alias = base.T.view(base.numel())
+                copied.add_(10)
+                regrouped.add_(5)
+                alias.add_(1)
+            return base, copied, alias, regrouped
+
+        x = torch.arange(4.0).view(2, 2).T
+        base, copied, alias, regrouped = read(x)
+        torch.testing.assert_close(base, x + 1, check_stride=True)
+        torch.testing.assert_close(copied, x.reshape(1, 4) + 10)
+        torch.testing.assert_close(regrouped, x.flatten() + 5)
+        self.assertIs(base.untyped_storage(), alias.untyped_storage())
+        self.assertIsNot(base.untyped_storage(), copied.untyped_storage())
+
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def singleton(x):
+            for t in hl.tile(x.size(1), block_size=4):
+                base = x[:, t]
+                alias = base.T.view(base.numel())
+                alias.mul_(2)
+            return base, alias
+
+        y = torch.arange(4.0).view(4, 1)
+        base, alias = singleton(y)
+        self.assertIs(base.untyped_storage(), alias.untyped_storage())
+        torch.testing.assert_close(base, y * 2)
+
+    @pytest.mark.cpu_only
+    def test_literal_reshape_dimension_is_not_a_tile(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            out = x.new_empty(2, 4)
+            for t in hl.tile(x.size(0), block_size=4):
+                out[0, :] = x[t, :].view(4, -1).sum(-1)
+                out[1, :] = x[t, :].view(4, -1, t.block_size // 2).sum(-1).sum(-1)
+            return out
+
+        x = torch.arange(8.0).reshape(2, 4)
+        torch.testing.assert_close(read(x), x.view(4, 2).sum(-1).expand(2, 4))
+
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def inner(x):
+            for t in hl.tile(x.size(1), block_size=4):
+                v = x[:, t]
+                result = v.view(-1, 4), v.reshape(-1, 4), v.view(2, t)
+            return result
+
+        x = torch.arange(4.0).view(2, 2)
+        torch.testing.assert_close(inner(x), (x.view(-1, 4), x.view(-1, 4), x))
+
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def mutate(x, add):
+            for t in hl.tile(x.size(1), block_size=4):
+                base = x[:, t]
+                if add:
+                    base = base + 1
+                previous = base.view(2, t)
+                flat = base.flatten()
+                alias = base.view(-1, 4)
+                regrouped = flat.view(-1, 4)
+                alias.add_(1)
+                total = base.sum()
+                flat.mul_(2)
+                torch.add(alias, 1, out=regrouped)
+                previous.T.add_(3)
+            return total, base, alias, previous, flat
+
+        for inference in (False, True):
+            with torch.inference_mode(inference):
+                for add in (False, True):
+                    x = torch.zeros(2, 2)
+                    total, base, alias, previous, flat = mutate(x, add)
+                    self.assertEqual(total.item(), 4 * (1 + add))
+                    self.assertIs(base.untyped_storage(), alias.untyped_storage())
+                    self.assertIs(base.untyped_storage(), previous.untyped_storage())
+                    torch.testing.assert_close(x, torch.zeros_like(x))
+                    torch.testing.assert_close(
+                        base, torch.full_like(x, 6 + 2 * add), check_stride=True
+                    )
+                    torch.testing.assert_close(
+                        flat.view(2, 4), torch.cat((base, x + 3 + 2 * add), dim=1)
+                    )
+
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def merged(x):
+            for t in hl.tile(x.size(2), block_size=4):
+                base = x[:, :, t]
+                flat = base.flatten()
+                alias = flat.view(-1, 4)
+                alias.add_(1)
+                total = base.sum()
+            return total, base, alias, flat
+
+        total, base, alias, flat = merged(torch.zeros(2, 2, 2))
+        self.assertEqual(total.item(), 8)
+        self.assertIs(base.untyped_storage(), alias.untyped_storage())
+        torch.testing.assert_close(
+            flat.view(4, 4), torch.tensor([1.0, 1.0, 0.0, 0.0]).expand(4, 4)
+        )
+
+    @pytest.mark.cpu_only
+    def test_folded_alias_out_writes(self):
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def write(x):
+            for t in hl.tile(x.size(1), block_size=4):
+                base = x[:, t]
+                flat = base.flatten()
+                alias = base.view(-1, 4)
+                torch.ones((1, 4), out=alias)
+                factory = base.sum(), flat.sum()
+                torch.stack((torch.full((4,), 2.0),), out=alias)
+                stacked = flat.sum()
+                torch.cat((torch.ones(4), torch.full((4,), 3.0)), out=flat)
+                joined = base.sum()
+                v = x[:, t]
+                copy = v.view(v.numel()).clone()
+                block = copy.view(2, 4)
+                returned = torch.ones(copy.shape, out=copy)
+            return (factory, stacked, joined, base), copy, returned, block
+
+        x = torch.zeros(2, 2)
+        for inference in (False, True):
+            with torch.inference_mode(inference):
+                writes, copy, returned, block = write(x)
+                self.assertIs(copy, returned)
+                torch.testing.assert_close(copy, torch.ones(4))
+                torch.testing.assert_close(block, torch.ones(2, 4))
+                torch.testing.assert_close(
+                    writes,
+                    (
+                        (x.new_tensor(4), x.new_tensor(4)),
+                        x.new_tensor(8),
+                        x.new_tensor(8),
+                        torch.tensor([[1.0, 1.0], [3.0, 3.0]]),
+                    ),
+                )
+
+    @pytest.mark.cpu_only
+    def test_factory_out_keeps_a_live_tile_view(self):
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def write(x):
+            for t in hl.tile(x.size(1), block_size=4):
+                v = torch.zeros((2, t))
+                flat = v.flatten()
+                first = torch.ones(v.shape, out=v)
+                total = flat.sum()
+                again = torch.full(size=(2, t), fill_value=3.0, out=v)
+                updated = flat.sum()
+                base = x[:, t]
+                physical = base.flatten()
+                returned = torch.ones(2, t, out=base)
+            return v, first, again, total, updated, base, returned, physical
+
+        x = torch.zeros(2, 2)
+        for inference in (False, True):
+            with torch.inference_mode(inference):
+                v, first, again, total, updated, base, returned, physical = write(x)
+                self.assertIs(first, v)
+                self.assertIs(again, v)
+                self.assertIs(returned, base)
+                torch.testing.assert_close(v, torch.full_like(x, 3.0))
+                torch.testing.assert_close(total, x.new_tensor(8))
+                torch.testing.assert_close(updated, x.new_tensor(24))
+                torch.testing.assert_close(base, torch.ones_like(x))
+                torch.testing.assert_close(physical, torch.ones(8))
+
+    @pytest.mark.cpu_only
+    def test_factory_out_on_folded_shape(self):
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def write(x):
+            for t in hl.tile(x.size(1), block_size=4):
+                v = x[:, t]
+                a = v.view(v.numel())
+                dst = torch.empty(4)
+                returned = torch.ones(a.shape, out=dst)
+                dst.add_(torch.arange(8.0))
+            return dst, returned
+
+        dst, returned = write(torch.zeros(2, 2))
+        self.assertIs(dst, returned)
+        torch.testing.assert_close(dst, torch.tensor([1.0, 2.0, 5.0, 6.0]))
+
+    @pytest.mark.cpu_only
+    def test_factory_out_on_vector_load(self):
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def write(x):
+            out = x.new_empty(8)
+            for t in hl.tile(x.numel(), block_size=4):
+                v = x[t]
+                result = torch.ones(v.shape, out=v)
+                out[t.begin + hl.arange(4)] = v
+                total = v.sum()
+            return v, result, out, total
+
+        for inference in (False, True):
+            with torch.inference_mode(inference):
+                v, result, out, total = write(torch.zeros(6))
+                self.assertIs(v, result)
+                torch.testing.assert_close(v, torch.ones(2))
+                torch.testing.assert_close(out, torch.ones(8))
+                torch.testing.assert_close(total, torch.tensor(2.0))
+
+    @pytest.mark.cpu_only
+    def test_literal_and_tile_widths_on_two_partial_axes(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            for i, j in hl.tile([2, 2], block_size=[4, 4]):
+                v = x[i, 0, None, :] + torch.ones([1, j, 4])
+                mixed = v.flatten()[:].view(4, int(j.block_size), -1)
+                loaded = x[i, j, :].reshape(+i.block_size, 4, -1)
+            return mixed, loaded
+
+        x = torch.arange(16.0).reshape(2, 2, 4)
+        expected = x[:, :1, :] + torch.ones(1, 2, 4)
+        torch.testing.assert_close(read(x), (expected.view(4, 2, 2), x.view(2, 4, 2)))
+
+    @pytest.mark.cpu_only
+    def test_view_adjusts_a_shared_tile_axis_once(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            out = x.new_empty(4)
+            for i, j in hl.tile([3, 3], block_size=[4, 4]):
+                v = (x[i] + x[j]).view(1, -1)
+                w = v * (hl.arange(i.block_size) + 1)
+                out[0] = w.sum()
+                out[1] = w.expand(2, -1).reshape(-1).mean()
+                matrix = x[i, None] + x[j, None]
+                out[2] = matrix.mean(0)
+                out[3] = matrix.expand(-1, 2).flatten().mean()
+            return out
+
+        x = torch.tensor([1.0, 4.0, 9.0])
+        expected = 2 * x * torch.arange(1, 4)
+        torch.testing.assert_close(
+            read(x),
+            torch.stack((expected.sum(), expected.mean(), 2 * x.mean(), 2 * x.mean())),
+        )
+
+    @pytest.mark.cpu_only
+    def test_reshape_folds_two_partial_axes(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            out = torch.empty_like(x)
+            other = torch.empty_like(x)
+            totals = x.new_empty(4)
+            for i, j in hl.tile(x.shape, block_size=[4, 4]):
+                flat = x[i, j].reshape(i.block_size * j.block_size)
+                v = flat.reshape(i, -1)
+                lane = hl.arange(j.block_size)
+                out[i, j] = (v + lane).sum(1, keepdim=True)
+                other[i, j] = (flat + 1).reshape(i.block_size, j.block_size)
+                padded = x[i, j] * (lane + 1)
+                both = padded * (hl.arange(i.block_size)[:, None] + 1)
+                totals[0] = padded.view(-1).mean()
+                totals[1] = (both.reshape(1, -1) + 1).sum()
+                totals[2] = both.flatten().mean()
+                totals[3] = (37 % ((x[i, j].int() + 1) * (lane + 1)).view(-1)).sum()
+            return out, other, totals
+
+        for shape in ((1, 3), (2, 2), (3, 1)):
+            x = torch.arange(math.prod(shape), dtype=torch.float32).reshape(shape)
+            expected = (x + torch.arange(shape[1])).sum(1, keepdim=True)
+            padded = x * torch.arange(1, shape[1] + 1)
+            both = padded * torch.arange(1, shape[0] + 1)[:, None]
+            # The addition before flattening turns even the masked
+            # zeros into nonzero divisors, as in Triton's interpreter.
+            block = x.new_zeros(4, 4)
+            block[: x.size(0), : x.size(1)] = x
+            rem = 37 % ((block.int() + 1) * torch.arange(1, 5))
+            totals = torch.stack(
+                (padded.mean(), (both + 1).sum(), both.mean(), rem.sum())
+            )
+            torch.testing.assert_close(read(x), (expected.expand_as(x), x + 1, totals))
+
+    @pytest.mark.cpu_only
+    def test_partial_views_of_whole_blocks_and_masked_stores(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            out = x.new_empty(5, x.numel())
+            for t in hl.tile(x.numel(), block_size=4):
+                whole = hl.arange(t.block_size * 3)
+                v = whole.view(t, -1).float()
+                out[0, t] = v.sum(-1)
+                lane = hl.arange(t.block_size)
+                out[1, t] = lane[:, None].expand(t, 2).sum(-1).float()
+                product = x[t] * lane
+                out[2, t] = product.reshape(t, 1).sum()
+                out[3, t] = (product.view(1, -1) + 1).sum()
+                hl.store(out, [4, t], product, extra_mask=t.begin + lane < x.numel())
+            return out
+
+        for n in (1, 5, 6, 7):
+            x = torch.arange(1.0, n + 1)
+            actual = read(x)
+            for start in range(0, n, 4):
+                v = x[start : start + 4]
+                lane = torch.arange(v.numel())
+                product = v * lane
+                expected = torch.stack(
+                    (
+                        lane * 9 + 3,
+                        lane * 2,
+                        product.sum().expand_as(v),
+                        (product + 1).sum().expand_as(v),
+                        product,
+                    )
+                )
+                torch.testing.assert_close(actual[:, start : start + 4], expected)
+
+    @pytest.mark.cpu_only
+    def test_masked_product_at_a_partial_indirect_index(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def write(x, idx):
+            out = torch.zeros(5, idx.size(0))
+            for t in hl.tile(idx.size(0), block_size=4):
+                lane = hl.arange(t.block_size)
+                keep = lane != 1
+                values = x[t] * (lane + 1)
+                out[0, idx[t]] = values
+                hl.store(out, [1, idx[t]], values, extra_mask=keep)
+                old = hl.atomic_add(out, [2, idx[t]], values.long())
+                out[3, t] = hl.load(x, [t.index], extra_mask=keep).sum()
+                out[4, t] = (old + lane).sum()
+            return out
+
+        for n in (1, 5, 6, 7):
+            idx = torch.arange(n).flip(0)
+            x = torch.arange(1.0, n + 1)
+            lane = torch.arange(n) % 4
+            unmasked = x * (lane + 1)
+            masked = unmasked * (lane != 1)
+            sums = torch.cat(
+                [part.sum().expand_as(part) for part in (x * (lane != 1)).split(4)]
+            )
+            lanes = torch.cat([part.sum().expand_as(part) for part in lane.split(4)])
+            expected = torch.stack(
+                (unmasked[idx], masked[idx], unmasked[idx], sums, lanes)
+            )
+            torch.testing.assert_close(write(x, idx), expected)
+
+    @pytest.mark.cpu_only
+    @skipUnlessBackends(["triton"])
+    def test_masked_atomic_at_a_partial_indirect_index(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def write(x):
+            out = torch.zeros_like(x)
+            for t in hl.tile(x.size(0), block_size=4):
+                lane = hl.arange(t.block_size)
+                hl.atomic_add(out, [t.index], x[t] * (lane + 1), extra_mask=lane != 1)
+            return out
+
+        x = torch.arange(1.0, 8.0)
+        lane = torch.arange(7) % 4
+        torch.testing.assert_close(write(x), x * (lane + 1) * (lane != 1))
+
+    @pytest.mark.cpu_only
+    def test_live_factory_sizes_at_indirect_indices(self):
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def write(idx):
+            out = torch.zeros(4, idx.size(0))
+            for t in hl.tile(idx.size(0), block_size=4):
+                out[0, idx[t]] = torch.full([t], 3.0)
+                hl.store(out, [1, idx[t]], out.new_full([t], 2.0))
+                hl.atomic_add(out, [2, t.index], torch.ones([t]))
+                hl.atomic_add(out, [3, idx[t]], torch.ones(size=[t]))
+            return out
+
+        for n in (1, 5, 6, 7):
+            idx = torch.arange(n).flip(0)
+            expected = torch.tensor([3.0, 2.0, 1.0, 1.0])[:, None].expand(-1, n)
+            torch.testing.assert_close(write(idx), expected)
 
     @pytest.mark.cpu_only
     def test_masked_load_from_empty_dim_reads_zeros(self):

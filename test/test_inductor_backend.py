@@ -7536,10 +7536,6 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
         )
         self.assertFalse(any("tile_q" in source for source in sources))
 
-    @skipIfRefEager(
-        "ref mode sizes the broadcast over tile_q's partial tile by its block "
-        "(KNOWN_GAPS.md, ref-eager-partial-tile-size-sums-padding)"
-    )
     def test_reduction_runs_count_a_broadcast_value(self):
         # A value that does not vary by run (x[0] broadcast over N, which
         # shares no read with x's own sum and gets a kernel of its own) counts

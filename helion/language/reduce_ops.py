@@ -113,6 +113,8 @@ def _(
 ) -> torch.Tensor | tuple[torch.Tensor, ...]:
     """Reference implementation of reduce."""
     from .._compiler.helper_function import create_combine_function_wrapper
+    from ..runtime.ref_mode import RefModeContext
+    from ..runtime.ref_mode import _ReductionLayout
 
     is_tuple = isinstance(input_tensor, tuple)
     combine_fn = create_combine_function_wrapper(
@@ -146,17 +148,32 @@ def _(
                 "other tuple must match input tensor tuple length"
             )
 
-    # Get metadata from first tensor
-    first_tensor = input_data[0]
-    shape, ndim = first_tensor.shape, first_tensor.ndim
-
     # Prepare reduction parameters
+    ndim = input_data[0].ndim
     if dim is None:
         dims_to_reduce = list(range(ndim))
     else:
         if dim < 0:
             dim = ndim + dim
         dims_to_reduce = [dim]
+
+    # This loop reads individual elements inside a Helion reference
+    # implementation, outside torch's reduction dispatch. Apply the tile
+    # masks before indexing, sharing the iteration space across the tuple.
+    layouts = []
+    if RefModeContext.has_current() and RefModeContext.current().func_mode.tile_tails:
+        align = {
+            axis
+            for axis in range(ndim)
+            if any(t.size(axis) != input_data[0].size(axis) for t in input_data[1:])
+        }
+        reduced = set(dims_to_reduce)
+        layouts = [_ReductionLayout(t, reduced) for t in input_data]
+        input_data = [
+            layout.with_other(t, fill, align)
+            for layout, t, fill in zip(layouts, input_data, other, strict=True)
+        ]
+    shape = input_data[0].shape
 
     # Calculate output shape
     output_shape = []
@@ -219,6 +236,9 @@ def _(
         # Store results
         for i, out in enumerate(outputs):
             out[output_idx] = result[i]
+
+    for i, layout in enumerate(layouts):
+        layout.record(outputs[i])
 
     # Convert back to single tensor if needed
     if not is_tuple:

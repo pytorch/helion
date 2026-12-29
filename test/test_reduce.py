@@ -307,7 +307,6 @@ def jit_add_combine_fn(x, y):
 
 
 @onlyBackends(["triton", "cute"])
-@skipIfRefEager("ref mode has no inactive product lanes")
 def test_strict_product_keeps_the_explicit_padding_zero_sign():
     @helion.kernel(static_shapes=True, autotune_effort="none", fast_math=False)
     def products(x, out):
@@ -537,7 +536,6 @@ class TestReduce(RefEagerTestBase, TestCase):
         "Triton's tree reduction does not keep hl.reduce's left-fold order, "
         "which decides where a NaN ends up",
     )
-    @skipIfRefEager("reference folds do not include the masked rows yet")
     def test_reduce_arg_reduction_nan_rows_match_left_fold(self):
         """A comparison with a NaN is false, so each ``torch.where`` form
         keeps or drops NaNs as the left fold in ref eager mode does: a value
@@ -580,7 +578,6 @@ class TestReduce(RefEagerTestBase, TestCase):
                         )
 
     @onlyBackends(["cute"])
-    @skipIfRefEager("reference folds do not include the masked rows yet")
     def test_arg_reduce_tile_padding_can_supply_the_winning_index(self):
         @helion.kernel(autotune_effort="none")
         def arg_reduce(x, indices):
