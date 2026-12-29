@@ -1207,6 +1207,30 @@ def register_pair_lane_math_coverage(env: CompileEnvironment) -> None:
     )
 
 
+def register_idle_blocks_coverage(env: CompileEnvironment) -> None:
+    """Cover ``cute_end_idle_blocks``, on by default, on the first compiler
+    seeds whose launches take it, with the knob off.
+
+    How many blocks are idle is a matter of the data.  Ending them pays where
+    lists are shorter than the tiles allow for: on a GB300 SGLang's prefill
+    router, which has tiles over the queries of all eight requests for each of
+    them, went from 21.0 to 9.3 us, and FlashLib's scan of 4,096 lists from
+    116.4 to 66.3.  A block that has work waits for its list's length first;
+    four launches whose lists fill their blocks kept their time within 0.5%.
+    The witnesses are for a launch where that wait costs more.
+    """
+    if env.config_spec.cute_idle_block_sites:
+        from ...idle_blocks import may_end_idle_blocks
+
+        _register_knob_witnesses(
+            env,
+            key="cute_end_idle_blocks",
+            mechanism="cute.end_idle_blocks",
+            carries=lambda seed: may_end_idle_blocks(seed.config),
+            witness=False,
+        )
+
+
 def register_uniform_lane_compares_coverage(env: CompileEnvironment) -> None:
     """Cover ``cute_uniform_lane_compares`` on the first compiler seeds that
     have vector lanes.
@@ -1521,6 +1545,7 @@ def register_coverage_groups(env: CompileEnvironment, device_ir: DeviceIR) -> No
         )
     register_matmul_min_blocks_coverage(env, device_ir)
     register_pair_lane_math_coverage(env)
+    register_idle_blocks_coverage(env)
     register_uniform_lane_compares_coverage(env)
     if env.config_spec.cute_share_invariant_operand_fires is None:
         # Automatic seeds are off: the shape's layout, its bytes and the

@@ -1406,6 +1406,10 @@ class TileStrategy:
         """
         return self.offset_var(block_idx)
 
+    def has_grid_origin(self, block_idx: int) -> bool:
+        """Whether the CTA's tile is a rectangle, with one first index along the axis."""
+        return True
+
     def grid_origin_var(self, block_idx: int) -> str:
         """Return the CTA's logical tile origin, without a thread/lane offset."""
         return self.offset_var(block_idx)
@@ -2826,6 +2830,9 @@ class FlattenedTileStrategy(BlockSizeTileStrategy):
                 "flattened loop does not have; leave flatten_loops off for it"
             )
         raise NotImplementedError("offset_var not used in FlattenedTileStrategy")
+
+    def has_grid_origin(self, block_idx: int) -> bool:
+        return block_idx in self._grid_origin_vars
 
     def grid_origin_var(self, block_idx: int) -> str:
         if block_idx not in self._grid_origin_vars:

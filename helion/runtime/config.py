@@ -198,6 +198,7 @@ class Config(Mapping[str, object]):
         cute_scratch_forwarding: bool | None = None,
         cute_share_invariant_operands: bool | None = None,
         cute_pair_lane_math: bool | None = None,
+        cute_end_idle_blocks: bool | None = None,
         cute_lane_unroll: int | None = None,
         cute_unpadded_rows: bool | None = None,
         cute_bool_byte_packets: bool | None = None,
@@ -470,6 +471,19 @@ class Config(Mapping[str, object]):
                 selection's) has it off unless the config sets it. It does
                 not apply under ``cute_guarded_lanes``, whose pass leaves
                 packed pairs where they are.
+            cute_end_idle_blocks: End a block at once whose stores would all
+                be masked off, one past the end of its list in a kernel over
+                lists of unequal length, say. It applies to a loop whose only
+                effects are stores, each under an ``extra_mask`` that a block
+                can tell to be false for its whole tile: comparisons of a
+                tile's index with integers that the block shares (arguments,
+                elements of integer tensors, sums of those), under ``&`` and
+                ``|``. The blocks are launched one by one (``pid_type`` is
+                ``"flat"`` or ``"xyz"``) and share no work in a cluster. The
+                results do not change. Every other block waits for those integers
+                before it loads anything else, so the option can cost a little
+                where no block is idle. On by default where it is part of the
+                kernel's autotune search space.
             cute_lane_unroll: Unroll factor (1, 2, 4, 8, 16) for per-thread
                 lane loops: every unrolled lane's loads, the scalar loads of
                 its vector loop included, issue before the first of them
@@ -1359,6 +1373,7 @@ class Config(Mapping[str, object]):
             "cute_scratch_forwarding": cute_scratch_forwarding,
             "cute_share_invariant_operands": cute_share_invariant_operands,
             "cute_pair_lane_math": cute_pair_lane_math,
+            "cute_end_idle_blocks": cute_end_idle_blocks,
             "cute_lane_unroll": cute_lane_unroll,
             "cute_unpadded_rows": cute_unpadded_rows,
             "cute_bool_byte_packets": cute_bool_byte_packets,

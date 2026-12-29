@@ -1718,6 +1718,10 @@ class ConfigSpec:
         # ``cute_exact_div_form`` is tunable.
         self.cute_exact_division_sites = False
         self.cute_pair_lane_math_sites = False
+        # Set by DeviceIR analysis: a loop whose stores a block can tell to be
+        # masked off, all of them (``idle_blocks.has_idle_blocks``), so
+        # ``cute_end_idle_blocks`` is tunable.
+        self.cute_idle_block_sites = False
         # Set by DeviceIR analysis: a load through a computed or gathered
         # coordinate or with an ``extra_mask``
         # (``guarded_lanes.has_guarded_lane_sites``), so

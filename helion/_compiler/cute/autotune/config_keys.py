@@ -274,6 +274,7 @@ CUTE_MISC_SCHEDULE_KEYS: tuple[str, ...] = (
     "cute_scratch_forwarding",
     "cute_share_invariant_operands",
     "cute_pair_lane_math",
+    "cute_end_idle_blocks",
     PIPELINE_ROW_PACKETS_KEY,
     ROW_LOOKAHEAD_KEY,
     "cute_lane_unroll",

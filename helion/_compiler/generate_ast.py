@@ -1295,7 +1295,8 @@ class GenerateAST(NodeVisitor, CodegenInterface):
                     # order; none owning the root leaves it to the ordinary
                     # lowering below.
                     root_emitters = CompileEnvironment.current().backend.root_emitters()
-                    if not any(emitter.try_emit(self) for emitter in root_emitters):
+                    owner = next((e for e in root_emitters if e.try_emit(self)), None)
+                    if owner is None:
                         grid_state = self.current_grid_state
                         if isinstance(grid_state, DeviceGridState):
                             # Codegen the body first so synthetic free-``hl.arange``
@@ -1346,6 +1347,7 @@ class GenerateAST(NodeVisitor, CodegenInterface):
                                 )
                         else:
                             codegen_call_with_graph(self, root, [])
+                    self.backend.end_root_loop(self, root_graph_info, owner)
                 finally:
                     self.current_root_graph_info = previous_root_graph_info
 

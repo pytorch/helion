@@ -3556,6 +3556,7 @@ class CuteBackend(Backend):
         # while ``compile_environment`` is still initializing.
         from ..compile_environment import CompileEnvironment
         from .cooperative_grid_init import initialize_grid_counter
+        from .idle_blocks import insert_idle_tests
         from .passes import pdl
         from .passes.pipeline import run_device_body_passes
 
@@ -3564,6 +3565,7 @@ class CuteBackend(Backend):
         body, extra_args = run_device_body_passes(body, ctx)
         if late is not None:
             body = pdl.place_late_wait(body, late)
+        insert_idle_tests(fn, body)
         initialize_grid_counter(body, fn, CompileEnvironment.current().config_spec)
         return body, extra_args
 
@@ -4485,6 +4487,7 @@ class CuteBackend(Backend):
             "_cute_constant_bits": "from helion._compiler.cute.dtypes import constant_bits as _cute_constant_bits",
             "_next_power_of_2": "from helion._utils import next_power_of_2 as _next_power_of_2",
             "_cute_argreduce_index": "from helion._compiler.cute.reduce_helpers import _cute_argreduce_index",
+            "_cute_end_block": "from helion._compiler.cute.device.ptx import end_thread as _cute_end_block",
             "_cute_nan_max": "from helion._compiler.cute.reduce_helpers import _cute_nan_max",
             "_cute_nan_min": "from helion._compiler.cute.reduce_helpers import _cute_nan_min",
             "_cute_warp_reduce_max_redux": (
@@ -7428,6 +7431,15 @@ class CuteBackend(Backend):
             # see the first original item owned by this paired grid index.
             return f"({result} * {item_group})"
         return result
+
+    def end_root_loop(
+        self, codegen: GenerateAST, root: GraphInfo, owner: RootEmitter | None
+    ) -> None:
+        from .emitters import MMA_DAG_ROOT
+        from .idle_blocks import plan_idle_test
+
+        if owner is None or owner is MMA_DAG_ROOT:
+            plan_idle_test(codegen, root)
 
     def rewrite_lowered_root(
         self, codegen: GenerateAST, grid_state: DeviceGridState, body: list[ast.AST]

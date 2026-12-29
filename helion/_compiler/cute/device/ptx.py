@@ -359,6 +359,18 @@ ldmatrix_x2_trans = ptx_op(
     ),
 )
 
+end_thread = ptx_op(
+    "end_thread",
+    "exit;",
+    (),
+    side_effects=True,
+    memory=False,
+    doc=(
+        "End the calling thread.  No barrier waits for a thread that has ended, "
+        "so a block may end some of its threads or all of them."
+    ),
+)
+
 ldmatrix_x4 = ptx_op(
     "ldmatrix_x4",
     "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {$0, $1, $2, $3}, [$4];",

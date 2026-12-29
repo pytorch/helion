@@ -482,6 +482,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     from .half_extremum_folds import has_half_extremum_reduction
     from .handler_ops import has_fp32_extrema
     from .hoist_loop_invariant_recip import has_hoistable_fp32_divisions
+    from .idle_blocks import has_idle_blocks
     from .materialized_fission_codegen import is_single_consumer_row_stats_fission
     from .pair_lane_math import has_fp32_arithmetic
     from .pair_lane_math import has_pairable_calls
@@ -573,6 +574,10 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
             or has_half_extremum_reduction(device_ir)
         )
     )
+
+    # A loop over lists of unequal length whose blocks can tell that they lie
+    # past the end of theirs: ending them at once is tunable.
+    config_spec.cute_idle_block_sites = has_idle_blocks(device_ir)
 
     # A reduction over a strided full slice beside a contiguous grid tile:
     # sinking its V-loop and unrolling its lanes are tunable at every extent,
