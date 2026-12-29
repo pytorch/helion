@@ -64,6 +64,7 @@ from ..support import indexes_with_int32
 from ..support import names_rdim
 from ..support import split_k_reduction
 from ..support import storage_range
+from .bucketize import search_lookahead
 from .overrides import HelionOverrides
 from .overrides import HelionPrinter
 from .overrides import number_constant
@@ -4530,6 +4531,56 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         # "Unsupported: check_bounds" (HelionScheduling). Raising here, inside
         # the node's codegen, would log "Error in codegen" before the error.
         self.needs_bounds_check |= lower or upper
+
+    def bucketize(
+        self,
+        values: CSEVariable,
+        boundaries: tuple[str, sympy.Expr, sympy.Expr, sympy.Expr],
+        boundary_indices: CSEVariable | int,
+        indexing_dtype: torch.dtype,
+        right: bool,
+        sorter: tuple[str, sympy.Expr] | None = None,
+        sorter_indices: CSEVariable | None = None,
+    ) -> CSEVariable:
+        """Inline the search at the point where Inductor wants its result.
+
+        For searchsorted(b[:, 1::2], x) with b of shape [Y, 10]:
+            tmp0 = in0[tile_y, tile_x]
+            tmp1 = (1 + 10*tile_y.index).to(torch.int64)
+            tmp2 = tmp1.reshape([tile_y, 1])
+            tmp3 = binary_search(tmp0, in1, 5, 2, tmp2, False, torch.int64)
+        The base includes the slice offset; each probe adds twice its index
+        into the flat storage, not into the already strided slice.
+        """
+        assert sorter is None and sorter_indices is None
+        # Use the view's storage span, including its offset. If b is a
+        # one-element slice of [1, 2, 3], b.as_strided((3,), (1,)) needs
+        # three elements. Passing b itself makes hl.load(b, [mid]) broadcast
+        # b[0] for every probe and places 1.5 at 3 instead of 1.
+        name, length, size, stride = boundaries
+        buffer = V.graph.get_buffer(name)
+        arg = self.tensor_arg(self.view(buffer, [size], [sympy.S.One], sympy.S.Zero))
+        values = self.as_tensor(values)
+        shape = values.shape
+        if isinstance(boundary_indices, CSEVariable) and length != 0:
+            values, boundary_indices = self.align_args((values, boundary_indices))
+            shape = self.value_shape(
+                [*tile_axes(values.shape), *tile_axes(boundary_indices.shape)]
+            )
+        self.extra_imports.add(
+            "from helion.inductor.codegen.bucketize import binary_search"
+        )
+        queries = math.prod(int(self.extents[axis]) for axis in tile_axes(shape))
+        ahead = search_lookahead(buffer.get_layout().device, queries)
+        option = ", lookahead=True" if ahead else ""
+        return self.cse.generate(
+            self.compute,
+            f"binary_search({values}, {arg.ref}, {length}, {stride}, "
+            f"{boundary_indices}, {right}, {indexing_dtype}{option})",
+            bounds=ValueRanges(0, length),
+            dtype=indexing_dtype,
+            shape=shape,
+        )
 
     def rand(self, seed: CSEVariable, offset: CSEVariable) -> str:
         """Inductor's ops.rand: Triton's tl.rand(seed, offset.to(tl.uint32)), a

@@ -138,6 +138,11 @@ class CuteSearchFacts:
 class CuteEnvState:
     """``CompileEnvironment.backend_state`` of the CuTe backend."""
 
+    # None until asked; (None,) if no seed rendered for this binding.
+    unsearched_seed: tuple[Config | None] | None = None
+    # For an untuned gather, whether two of its threads may meet at one element
+    # (``CutePointwiseMinBlocksHeuristic``). None for any other kernel.
+    gather_lanes_may_meet: bool | None = None
     # An unsigned pointer-table word is consumed numerically in this bind.
     uses_unsigned_member_values: bool = False
     # A member or virtual integer stack can change previously live indices.

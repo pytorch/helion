@@ -17,6 +17,9 @@ from torch._inductor import lowering as inductor_lowering
 from ..fx_passes.explicit_casts import FOREACH_MAP
 from ..fx_passes.explicit_casts import lowering_of_explicit_cast
 from ..fx_passes.explicit_casts import lowering_of_foreach_map
+from .bucketize import BUCKETIZE
+from .bucketize import SEARCH
+from .bucketize import lowering_of_bucketize
 from .complex_outputs import CONVERT
 from .complex_outputs import lowering_of_complex_conversion
 from .division_modes import DIV_MODES
@@ -44,7 +47,8 @@ def register_lowerings() -> None:
     """Replace the user_lowerings entry of aten.scatter_add, of each
     reduction of REDUCTIONS, of aten.constant_pad_nd, of
     prims.convert_element_type, of foreach_map, of prepare_softmax_online, of
-    as_strided and as_strided_copy and of aten.div (Tensor, Tensor_mode,
+    as_strided and as_strided_copy, of bucketize and searchsorted and of
+    aten.div (Tensor, Tensor_mode,
     Scalar_mode) once. Registering again
     (helion.inductor._register() runs again in tests) keeps the one wrapper,
     where wrapping it would apply it twice (reduce_in_memory_order() would
@@ -56,6 +60,10 @@ def register_lowerings() -> None:
     reciprocal. Float floor division takes out the remainder first and
     truncating tensor division rounds the quotient before truncation."""
     for op, wrap in [
+        *(
+            (op, functools.partial(lowering_of_bucketize, op))
+            for op in (BUCKETIZE, SEARCH)
+        ),
         (SCATTER_ADD, lowering_of_max_pool_gradient),
         *((op, functools.partial(reduce_in_memory_order, op)) for op in REDUCTIONS),
         (PAD, lambda replaced: lowering_of_padded_softmax(lowering_of_pads(replaced))),

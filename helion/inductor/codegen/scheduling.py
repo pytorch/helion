@@ -289,9 +289,11 @@ class HelionScheduling(SIMDScheduling):
     def get_backend_features(cls, device: torch.device) -> OrderedSet[BackendFeature]:
         # Only what HelionKernel emits: in-place buffers, where an output takes
         # over the storage of an input of the kernel (kernel_params()). Without
-        # the others, Inductor lowers scan, sort, bucketize and the like to
-        # aten kernels rather than to ops Helion lacks. And, where Inductor
-        # gates its mix-order check on a feature (PyTorch 2.17:
+        # the others, Inductor lowers scan and sort to aten kernels rather than
+        # to ops Helion lacks. BUCKETIZE gives both bucketize and searchsorted
+        # to HelionKernel.bucketize(), which emits the search inside the fused
+        # kernel on CUDA. Where Inductor gates its mix-order check on a
+        # feature (PyTorch 2.17:
         # https://github.com/pytorch/pytorch/pull/207497; before that it
         # asked for the Triton backend by name, which
         # HelionChoices.mix_order_reductions() answers), the mix-order pairs
@@ -303,6 +305,8 @@ class HelionScheduling(SIMDScheduling):
         # whose online_softmax_reduce HelionKernel emits (HelionPostGradPass
         # applies a copy of the rewrite before 2.17).
         features = OrderedSet([BackendFeature.INPLACE_BUFFERS])
+        if device.type == "cuda":
+            features.add(BackendFeature.BUCKETIZE)
         for feature in (
             MIX_ORDER_REDUCTION,
             DTYPE_SHAPE_PROPAGATION,

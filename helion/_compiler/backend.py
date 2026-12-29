@@ -822,6 +822,16 @@ class Backend(abc.ABC):
         """
         return False
 
+    def unsearched_default_config(self, bound: BoundKernel[Any]) -> Config:
+        """What to run instead of searching, before the user's overrides.
+
+        For example ``out[t] = table[ids[t]]`` can run with a packet per
+        thread instead of an element. Promoting that packet to the spec's
+        default instead would also change the search's accuracy baseline,
+        seed order and cache key. Leave those to ``ConfigSpec.default_config``.
+        """
+        return bound.config_spec.default_config()
+
     @property
     def falls_back_from_refused_default(self) -> bool:
         """Whether a kernel that does not autotune runs the autotuning

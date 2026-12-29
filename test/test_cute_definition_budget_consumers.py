@@ -9,6 +9,9 @@ from test.test_cute_interchanged_store_dce import _PAIRS
 from test.test_cute_interchanged_store_dce import _interchanged
 from test.test_cute_interchanged_store_dce import _program
 
+from helion._compiler.cute._ast_pass_utils import names_read
+from helion._compiler.cute.fuse_two_pass_loads import _canonical_load_text
+from helion._compiler.cute.fuse_two_pass_loads import _CuteFuseTwoPassLoads
 from helion._compiler.cute.fuse_two_pass_loads import fuse_two_pass_loads
 from helion._compiler.cute.interchanged_store_dce import eliminate_interchanged_stores
 from helion._compiler.cute.lane_loops.markers import _is_lane_reduce_marker_assign
@@ -17,6 +20,21 @@ from helion._compiler.cute.persistent_branch_vec import _definition_snapshots
 from helion._compiler.cute.persistent_branch_vec import _freeze_definition
 
 pytestmark = pytest.mark.cpu_only
+
+
+def test_the_key_of_a_nested_gather_does_not_quote_the_index():
+    # Each idx = table[idx + idx] names the load before it twice.
+    fuser = _CuteFuseTwoPassLoads()
+    load = ast.parse("(table.iterator + (idx + idx)).load()", mode="eval").body
+    keys = ["(indices.iterator + lane).load()"]
+    for _ in range(12):
+        definitions = {"idx": fuser._load_token(keys[-1])}
+        key = _canonical_load_text(load, {}, definitions, tensor_dtypes={})
+        assert key is not None and len(key) < 200
+        assert set(fuser._token_keys(key)) == {keys[-1]}
+        assert "lane" in names_read(ast.parse(key, mode="eval"))
+        keys.append(key)
+    assert len(set(keys)) == len(keys)
 
 
 def _doubling_assignments(depth):
