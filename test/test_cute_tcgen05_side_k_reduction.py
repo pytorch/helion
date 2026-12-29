@@ -18,6 +18,7 @@ from helion._testing import DEVICE
 from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfNotCUDA
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import mock_cuda_unavailable
 from helion._testing.cute_dense_tcgen05 import gb300_target
 from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
@@ -229,6 +230,22 @@ def _qkv_preceding_with_rstd_store_mm(
             acc = torch.addmm(acc, x[tm, tk2], wt[tk2, tn])
         out[tm, tn] = (acc * rstd[:, None]).to(x.dtype)
     return out, rstd_out
+
+
+def test_side_reduction_keeps_staging_before_planning() -> None:
+    # The tile xk feeds both a sum of squares and the product. The
+    # RMS reduction needs the padded stride before choosing a tile.
+    x = torch.empty((1024, 1025), dtype=torch.bfloat16)
+    wt = torch.empty((1025, 1024), dtype=x.dtype)
+    with gb300_target(), mock_cuda_unavailable():
+        bound = cpu_bind(_rms_fold_mm, (x, wt))
+        assert not bound.config_spec.tcgen05.precopies
+        host = bound.host_function
+        assert host is not None
+        assert (
+            ast.unparse(host.body[0])
+            == "x = torch.constant_pad_nd(x, [0, 63])[:, :1025]"
+        )
 
 
 def test_side_k_reduction_same_loop_fold_and_reordered() -> None:

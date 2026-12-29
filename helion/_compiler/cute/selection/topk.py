@@ -347,6 +347,30 @@ def topk_tensors_are_proven_disjoint(
     return True
 
 
+def register_topk_owns_root(
+    env: CompileEnvironment,
+    graphs: Sequence[GraphInfo],
+    *,
+    noncanonical_block_ids: set[int],
+) -> bool:
+    """Whether the register top-k keeps a root from the computed fragments.
+
+    A structural match keeps a selection from a plain load whose values and indices
+    alone are read, whatever the later storage and layout proofs say: the ordinary
+    lowering sorts such a row.  It has neither a ranking that is computed nor a gather
+    at the selected indices.  Where the storage proof fails for one of those, the
+    register plan declines and a computed fragment takes the root.
+    """
+    plan = match_topk_root(graphs, noncanonical_block_ids=noncanonical_block_ids)
+    if plan is None:
+        return False
+    graph = plan.fragment_graph
+    if graph is None or (graph.source.target is load and not graph.gathers):
+        return True
+    # (Discovery asks before the facts are bound: the live ones say the same.)
+    return topk_tensors_are_proven_disjoint(plan, env, allow_unbound=True)
+
+
 def plan_topk_root(
     graphs: Sequence[GraphInfo], tile_strategy: TileStrategyDispatch
 ) -> CuteTopKPlan | None:

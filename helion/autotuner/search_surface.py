@@ -121,6 +121,10 @@ class BackendSearchSurface:
         """The complete ordered flat-field table, or None for the generic table."""
         return None
 
+    def multi_shape_optional_fields(self, config_spec: ConfigSpec) -> frozenset[str]:
+        """Fields used to propose configs, but not needed to consume named configs."""
+        return frozenset()
+
     def normalize_entry(
         self, config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
     ) -> None:
@@ -181,7 +185,9 @@ class BackendSearchSurface:
         persistent (``ReductionLoopSpec.override_persistent``), and
         ``wide_persistent_rows`` that of one the backend holds in registers
         on fewer threads than its elements
-        (``keeps_wide_persistent_reduction``)."""
+        (``keeps_wide_persistent_reduction``). With the latter False on a
+        rolled retry, the backend can also account for fixed tile threads
+        that the initial budget did not count."""
         return
 
     def normalize_after_defaults(

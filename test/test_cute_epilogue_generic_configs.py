@@ -77,7 +77,8 @@ PLANNED = {
     ),
 }
 # Kernels in the later forms without it.  ``dist_value`` keeps the tile's
-# shape and compiles through the generic lowering.  Pairs of one element
+# shape: the generic lowering compiles it, and by default the planner of
+# tensor-core programs (``cute_mma_dag``).  Pairs of one element
 # turn a dimension into three of which one is static and larger than one;
 # where the columns are two, the generic lowering can own such a pair
 # dimension by its size, so the planner leaves the form alone.
@@ -187,7 +188,7 @@ def test_kernel_without_the_split_keeps_its_lowering(name: str) -> None:
             bound.to_code(default)
         return
     code = bound.to_code(default)
-    assert "tcgen05" not in code
+    assert cute_epilogue.FRAGMENT_LOOP not in code
     assert code == before.to_code(default)
     for old in OLD_CONFIGS.values():
         config = helion.Config(**old)

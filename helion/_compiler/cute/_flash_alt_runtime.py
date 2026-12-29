@@ -19,6 +19,7 @@ from typing import cast
 
 import cutlass
 import cutlass.cute as cute
+from cutlass.cute.typing import Boolean
 from cutlass.cute.typing import Float32
 
 from . import _flash_runtime as _rt
@@ -137,7 +138,7 @@ def fa4_alt_exp_pass_held(
     io_dtype: object,
     p_empty_addr: object,
     p_empty_phase: object,
-    handoff_enabled: object,
+    handoff_enabled: Boolean,
     scale_t: cute.Tensor,
     wg: int,
     tidx: object,

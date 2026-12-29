@@ -48,6 +48,7 @@ from torch._inductor.codecache import compiled_fx_graph_hash
 from torch._subclasses import FakeTensor
 from torch._subclasses.fake_tensor import unset_fake_temporarily
 import torch.distributed as dist
+from torch.utils._pytree import tree_flatten
 from torch.utils.weak import WeakIdKeyDictionary
 
 from .. import exc
@@ -93,6 +94,10 @@ from .._compiler.host_function import ReproValues
 from .._compiler.host_function import repro_symbol_value
 from .._compiler.inductor_lowering_extra import patch_inductor_lowerings
 from .._compiler.kernel_compiler import KernelCompiler
+from .._compiler.loop_dependency_checker import _storage_id
+from .._compiler.loop_dependency_checker import written_storage_ids
+from .._compiler.output_code_utils import needs_kernel_scope
+from .._compiler.output_code_utils import scope_kernel_globals
 from .._compiler.output_header import assert_no_conflicts
 from .._compiler.runtime_tensor_guards import _CanonicalLayoutClassifier
 from .._compiler.tensor_utils import _holds_none_of_its_own
@@ -120,6 +125,8 @@ from ..autotuner.benchmark_provider import _baseline_failure_is_unrecoverable
 from ..autotuner.config_fragment import _BUILTIN_TUNABLE_FRAGMENTS
 from ..autotuner.config_fragment import _immutable_fragment_key
 from ..autotuner.config_fragment import _plain_builtin_fragment_key
+from ..autotuner.kernel_args import _input_tree_leaves
+from ..autotuner.kernel_args import _leaf_paths
 from ..autotuner.render_pool import in_render_worker
 from ..language._decorators import is_api_func_itself
 from ..language.constexpr import ConstExpr
@@ -2969,7 +2976,11 @@ class Kernel(Generic[_R]):
         # Fresh traces cannot share bounds, but compatible frontend programs can
         # keep an explicitly selected configuration. No inputs or launchers live
         # here, and the fixed bound avoids growth from arbitrary Python branches.
+        # They have a lock of their own: a lowering of Inductor asks for one with
+        # Dynamo's compile lock held, for which an eager bind may wait that holds
+        # ``_bind_lock``.
         self._fresh_selections: OrderedDict[Hashable, Config] = OrderedDict()
+        self._fresh_selections_lock = threading.Lock()
         self._warned_fresh_selection = False
         self._warned_uncovered_specializations: set[str] = set()
         # Fast dispatch cache: maps a cheap, fine-grained argument key (exact
@@ -5903,12 +5914,19 @@ class Kernel(Generic[_R]):
         def effective_fingerprint(
             bound_kernel: BoundKernel[_R],
         ) -> tuple[tuple[str | int, ...], ...]:
+            # Only the anchor samples flat coordinates. Each child receives
+            # a named Config and normalizes it against its own binding.
+            spec = bound_kernel.config_spec
+            ignored = (
+                scalar_overridden_config_keys
+                | spec.search_surface.multi_shape_optional_fields(spec)
+            )
             return tuple(
                 field
-                for field in bound_kernel.config_spec.structural_fingerprint(
+                for field in spec.structural_fingerprint(
                     advanced_controls_files=advanced_controls_files
                 )
-                if field[0] not in scalar_overridden_config_keys
+                if field[0] not in ignored
             )
 
         anchor_fingerprint = effective_fingerprint(anchor)
@@ -6326,7 +6344,6 @@ class Kernel(Generic[_R]):
         with self._bind_lock:
             self._bound_kernels.clear()
             self._opaque_bindings.clear()
-            self._fresh_selections.clear()
             self._dispatch_cache.clear()
             self._prepared_call = None
             # The bindings of a since-changed backend are gone; key by the
@@ -6352,7 +6369,10 @@ class Kernel(Generic[_R]):
                 self._late_descriptor_extractors = {}
                 self._has_specialization_extras = False
                 self._specialization_generation += 1
-                self._reset_generation += 1
+                with self._fresh_selections_lock:
+                    # Together: a binding from before stores none behind this.
+                    self._reset_generation += 1
+                    self._fresh_selections.clear()
                 self._fast_dispatch_schemas = {}
 
     @property
@@ -6490,10 +6510,9 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         # a backend whose renders register specializations: those are
         # missing on this kernel until the parent renders the config itself.
         self._render_only_configs: ConfigCache[None] = ConfigCache()
-        # Normalized configs whose persistent reductions (an override's None,
-        # a row the backend holds wide in registers) the backend refused to
-        # render, mapped to the configs that roll them as without that
-        # persistence, which render instead (``render_rolled_fallback``).
+        # Map a refused persistent config to its successful rolled retry
+        # (``render_rolled_fallback``), including a row whose thread budget
+        # shrinks when the retry counts the fixed tile beside it.
         self._rolled_fallbacks: ConfigCache[Config] = ConfigCache()
         # Shape guards recorded past this index come from code generation.
         self._bind_guard_count = 0
@@ -6775,14 +6794,36 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         """Rank this binding's compiler seeds, the user's autotune seeds after
         them (``compiler_seed_configs``)."""
         seeds = self.env.config_spec.seeds
-        seeds.compiler_seed_configs = compiler_seed_configs(self.env, device_ir)
+        # Fixed blocks derived from registered widths and host arguments
+        # need the same symbol origins as code generation. This also runs
+        # on a deferred first read, outside the original binding context.
+        assert self.host_function is not None
+        with self.host_function:
+            seeds.compiler_seed_configs = compiler_seed_configs(self.env, device_ir)
         if not self.env.settings.disable_autotuner_heuristics:
             for seed_config in self.env.config_spec.autotune_seed_configs():
                 if seed_config not in seeds.compiler_seed_configs:
                     seeds.compiler_seed_configs.append(seed_config)
 
+    def _rank_compiler_seeds_again(self, args: Sequence[object]) -> None:
+        """Rank the seeds of this binding once more, on ``args``, and declare the
+        coverage, whose witnesses are copies of seeds, again: what some of the
+        seeds rest on no longer holds (``ConfigSpec.seeds_rest_on_addresses``)."""
+        self.env.config_spec.seeds_rest_on_addresses = False
+        args = self.kernel.normalize_args(*args) if args else ()
+        values = dict(zip(self.kernel.signature.parameters, args, strict=False))
+        assert self.host_function is not None
+        with self.env.use_runtime_arg_values(values):
+            self._rank_deferred_compiler_seeds(
+                self.host_function.device_ir, values, again=True
+            )
+
     def _rank_deferred_compiler_seeds(
-        self, device_ir: DeviceIR, other_args: dict[str, object]
+        self,
+        device_ir: DeviceIR,
+        other_args: dict[str, object],
+        *,
+        again: bool = False,
     ) -> None:
         """The seeds a binding deferred (``ConfigSpec.defer_compiler_seeds``),
         ranked on the arguments it was bound with: ``other_args``, those
@@ -6790,7 +6831,8 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         own while they live (as code generation reads them,
         ``_runtime_arg_values_for_codegen``).  It runs in this binding's
         environment, wherever the first read is, and keys the input-size
-        guards it records, if any, as code generation does."""
+        guards it records, if any, as code generation does.  ``again``: the seeds
+        were ranked before, and the coverage declared."""
         with contextlib.ExitStack() as stack:
             active = (
                 CompileEnvironment.current()
@@ -6810,7 +6852,11 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                 len(shape_env.replacements),
                 len(self.env.keyed_size_equalities),
             )
+            if again:
+                self.env.config_spec.forget_compiler_coverage_groups()
             self._rank_compiler_seeds(device_ir)
+            if again:
+                register_compiler_coverage_groups(self.env, device_ir)
             if guards != (
                 len(shape_env.guards),
                 len(shape_env.replacements),
@@ -6900,25 +6946,18 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
     def render_rolled_fallback(
         self, config: Config, render: Callable[[Config], ast.Module]
     ) -> tuple[Config, ast.Module]:
-        """``config`` and ``render(config)``, or, where the backend refuses
-        that render (BackendUnsupported, InvalidConfig) and the normalized
-        ``config`` keeps a reduction persistent that rolls into chunks
-        without what keeps it so, the rolled config and its render, with a
-        warning.  Two things keep a reduction persistent past the threads
-        that would roll it: an ``autotune_config_overrides`` entry of None
-        (``ReductionLoopSpec.override_persistent``; warned of by
-        ``ConfigSpec.warn_override_persistence_refused``) and a layout the
-        backend holds in registers on fewer threads than the row's elements
-        (``BackendSearchSurface.keeps_wide_persistent_reduction``: CuTe's
-        unrolled masked row and wide vector row;
-        ``ConfigSpec.warn_wide_persistent_rows_refused``).
-        The rolled config normalizes without either
-        (``_override_persistence`` and ``_wide_persistent_rows`` False), as
-        the config normalized before them, so a config that rendered rolled
-        then renders so still.  A rolled config that does not render raises
-        its own error, the one the kernel raised without them; the refusal
-        of a config that rolls nothing, and any other error of the render,
-        propagates."""
+        """Return the config and its render, retrying a refused persistent
+        reduction in chunks when the backend can roll it.
+
+        On BackendUnsupported or InvalidConfig, normalize again without an
+        override's request for persistence (``_override_persistence``) or
+        a layout that holds a wide row in registers (``_wide_persistent_rows``).
+        With the latter flag off, CuTe can also count fixed tile threads
+        that leave too few threads for a single otherwise persistent row.
+        Retry only if a persistent slot becomes a chunk. Cache a successful
+        retry and warn; otherwise propagate the original refusal if nothing
+        rolled, or the retry's own error if it failed.
+        """
         config = self._rolled_fallbacks.get(config, config)
         try:
             return config, render(config)
@@ -7099,6 +7138,7 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                 body_start = len(root.body)
             body_root = ast.Module(body=root.body[body_start:], type_ignores=[])
             ast.fix_missing_locations(body_root)
+            private_globals = needs_kernel_scope(root, self.kernel.name)
         if guarded_facts is not None:
             self.kernel._publish_guard_facts(self, guarded_facts)
         # Export after codegen and outside the fake-tensor environment: backends
@@ -7120,9 +7160,19 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             body_root = build_dependency_free_code(
                 self, options, import_lines, body_root
             )
-        with measure("BoundKernel.unparse"):
-            body = unparse(body_root, output_origin_lines=output_origin_lines)
         imports = "\n".join(import_lines)
+        with measure("BoundKernel.unparse"):
+            # Exports can add dependencies in either part of the module.
+            # In particular the JAX launcher puts its imports in the header.
+            if private_globals or (
+                (dependency_free or jax_fn)
+                and (
+                    needs_kernel_scope(body_root, self.kernel.name)
+                    or needs_kernel_scope(ast.parse(imports), self.kernel.name)
+                )
+            ):
+                body_root = scope_kernel_globals(body_root, self.kernel.name)
+            body = unparse(body_root, output_origin_lines=output_origin_lines)
         if imports:
             return f"from __future__ import annotations\n\n{imports}\n\n{body}"
         return f"from __future__ import annotations\n\n{body}"
@@ -7395,6 +7445,57 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
     def is_cacheable(self) -> bool:
         return not self.env.requires_fresh_binding
 
+    def written_arg_indices(self, args: Sequence[object]) -> frozenset[int]:
+        """The positions among the flattened ``args`` of those that hold a tensor
+        that the device code may write: with a store or an atomic, through a view or
+        a name that the host code gives it, or in an opaque op that is given the
+        tensor (``hl.inline_triton``, ``hl.triton_kernel``, a distributed op). Not
+        one that the code reaches through a device pointer only. Empty in reference
+        mode, which builds no device code."""
+        host = self.host_function
+        if host is None:
+            return frozenset()
+        with self.env, host:
+            written = written_storage_ids(host.device_ir)
+            # By their paths: this binding also serves a call whose dicts have their
+            # entries in another order.
+            stored = {
+                path
+                for path, arg in zip(
+                    _leaf_paths(self.fake_args),
+                    tree_flatten(self.fake_args)[0],
+                    strict=True,
+                )
+                if any(
+                    isinstance(leaf, torch.Tensor) and _storage_id(leaf) in written
+                    for leaf in _input_tree_leaves(arg)
+                )
+            }
+        return frozenset(
+            index for index, path in enumerate(_leaf_paths(args)) if path in stored
+        )
+
+    @property
+    def takes_other_tensor_objects(self) -> bool:
+        return self.host_function is not None
+
+    def possibly_written_arg_indices(self, args: Sequence[object]) -> frozenset[int]:
+        """``written_arg_indices``, or every position if the host code may write an
+        argument too: with ``x[...] = y`` or ``Tensor.add_``, say, or in a function that
+        it calls and that the trace cannot see into, which can find a tensor anywhere."""
+        from .._compiler._dynamo.variables import _host_mutates_caller
+        from .._compiler._dynamo.variables import _tensor_inputs
+
+        host = self.host_function
+        if host is None or _host_mutates_caller(
+            self,
+            _tensor_inputs(dict(host.params.arguments)),
+            stores=self.env.host_subscript_stores,
+            callbacks=True,
+        ):
+            return super().possibly_written_arg_indices(args)
+        return self.written_arg_indices(args)
+
     def get_cached_path(self, config: ConfigLike | None = None) -> str | None:
         """
         Get the file path of the generated code for a specific configuration.
@@ -7649,17 +7750,18 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         )
 
     def _warn_fresh_selection(self) -> None:
-        with self.kernel._bind_lock:
-            if not self.kernel._warned_fresh_selection:
-                self.kernel._warned_fresh_selection = True
-                log.warning(
-                    "Kernel %s selected configs cannot be retained for fresh or evicted "
-                    "bindings with unproved input layouts or custom or opaque "
-                    "config domains. Calls may repeat autotuning. "
-                    "Explicit BoundKernel.set_config "
-                    "remains available.",
-                    self.kernel.name,
-                )
+        with self.kernel._fresh_selections_lock:
+            if self.kernel._warned_fresh_selection:
+                return
+            self.kernel._warned_fresh_selection = True
+        log.warning(
+            "Kernel %s selected configs cannot be retained for fresh or evicted "
+            "bindings with unproved input layouts or custom or opaque "
+            "config domains. Calls may repeat autotuning. "
+            "Explicit BoundKernel.set_config "
+            "remains available.",
+            self.kernel.name,
+        )
 
     def _remember_fresh_selection(self, key: Hashable | None) -> None:
         from ..autotuner.base_cache import should_skip_cache
@@ -7673,7 +7775,7 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         if _immutable_fragment_key(self._config.config) is None:
             self._warn_fresh_selection()
             return
-        with self.kernel._bind_lock:
+        with self.kernel._fresh_selections_lock:
             if self._reset_generation != self.kernel._reset_generation:
                 return
             selections = self.kernel._fresh_selections
@@ -7690,7 +7792,7 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         key = self._fresh_selection_key
         if key is None:
             return None
-        with self.kernel._bind_lock:
+        with self.kernel._fresh_selections_lock:
             if self._reset_generation != self.kernel._reset_generation:
                 return None
             selections = self.kernel._fresh_selections
@@ -8611,10 +8713,10 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         )
 
     def _unsearched_default_config(self, *, report: bool = False) -> Config:
-        """The spec's default config as a kernel that does not autotune runs
-        it: no search applies the overrides to it. ``report`` says on stderr
-        what the kernel runs where the overrides change the default."""
-        return self._unsearched_config(self.config_spec.default_config(), report=report)
+        """The backend's execution default, with the overrides a search would
+        apply. ``report`` says on stderr where they change the default."""
+        config = self.env.backend.unsearched_default_config(self)
+        return self._unsearched_config(config, report=report)
 
     def _user_provided_config(self) -> Config | None:
         """Return a config if the user explicitly provided one, else None.
@@ -8670,21 +8772,22 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                 self.autotune(args, force=False)
 
     def _set_implicit_config(self, config: Config) -> None:
-        """``set_config(config)``, except that a promoted default the backend
-        refuses to compile falls back to the autotuning reference config where
-        the backend allows it (``Backend.falls_back_from_refused_default``)."""
+        """If the backend declines its execution-only choice, keep the spec's
+        default. A backend that allows falling back even from that default
+        uses the autotuning reference instead. Never retry an explicit config."""
         try:
             self.set_config(config)
         except (exc.InvalidConfig, exc.BackendUnsupported) as error:
             if not (
-                self.env.backend.falls_back_from_refused_default
-                and self.kernel._fixed_config_kind() == "default"
+                self.kernel._fixed_config_kind() == "default"
                 # Ranks would have to agree on the fallback.
                 and self.env.process_group_name is None
             ):
                 raise
             reference = self._unsearched_config(
                 self.config_spec.autotune_reference_config()
+                if self.env.backend.falls_back_from_refused_default
+                else self.config_spec.default_config()
             )
             if reference == config:
                 raise

@@ -6,6 +6,8 @@ called) and torch for the FP8 GEMMs."""
 
 from __future__ import annotations
 
+import os
+
 from pretuned_kernels.megakernels._qwen3_5_tp4 import fp8_linear
 from pretuned_kernels.megakernels._qwen3_5_tp4 import fp8_weight
 from pretuned_kernels.megakernels._qwen3_5_tp4 import randn
@@ -13,6 +15,9 @@ from pretuned_kernels.megakernels._qwen3_5_tp4 import sglang_quant
 import torch
 
 T = 7  # verify window (speculative-num-draft-tokens)
+# requests (request b's token t at row b T + t)
+B = int(os.environ.get("Q35_GDN_B", "1"))
+ROWS = B * T
 H, HV, K, V = 4, 16, 128, 128  # per rank (16 / 64 heads over TP4)
 L = 16  # ReplaySSM ring length
 HIDDEN = 4096
@@ -20,7 +25,8 @@ KEY_DIM, VALUE_DIM = H * K, HV * V
 CONV_DIM = 2 * KEY_DIM + VALUE_DIM  # 3072
 QKVZ = CONV_DIM + VALUE_DIM  # 5120
 WIDTH = 4
-SLOTS, RSLOTS, WSLOTS = 3, 3, 4  # mamba slots, ring slots, window rows (slots + 1)
+# mamba slots, ring slots, window rows (slots + 1)
+SLOTS, RSLOTS, WSLOTS = B + 2, B + 2, B + 3
 
 
 def make_layer(seed: int, device="cuda") -> dict:
@@ -62,10 +68,19 @@ def make_layer(seed: int, device="cuda") -> dict:
 
 
 def make_state(seed: int, wp: int = 2, base: int = 5, device="cuda") -> dict:
-    """The request's conv state, conv window scratch (garbage before the run),
-    ReplaySSM checkpoint, rings and cursors."""
+    """The requests' conv state, conv window scratch (garbage before the run),
+    ReplaySSM checkpoint, rings and cursors: request b's mamba slot B - b, window
+    row 2 + b, ring slot 2 + (b + 1) % B with cursors (wp + 3 b) % 12, (base + 5 b)
+    % 16 (one request: slot 1, row 2, ring slot 2 at (wp, base))."""
     g = torch.Generator(device=device)
     g.manual_seed(seed)
+    write_pos = [0] * RSLOTS
+    cache_base = [0] * RSLOTS
+    replay = [2 + (b + 1) % B for b in range(B)]
+    for b, r in enumerate(replay):
+        write_pos[r] = (wp + 3 * b) % 12
+        cache_base[r] = (base + 5 * b) % 16
+    i32 = dict(dtype=torch.int32, device=device)
     return dict(
         conv_state=randn(g, SLOTS, CONV_DIM, WIDTH - 1, device=device),
         conv_window=randn(g, WSLOTS, CONV_DIM, T + WIDTH - 2, device=device),
@@ -75,11 +90,11 @@ def make_state(seed: int, wp: int = 2, base: int = 5, device="cuda") -> dict:
         g_cache=-torch.rand(RSLOTS, HV, L, generator=g, device=device) * 0.3,
         dlow_cache=randn(g, RSLOTS, HV, L, V, scale=1e-4, device=device),
         klow_cache=randn(g, RSLOTS, H, L, K, scale=1e-4, device=device),
-        state_index=torch.tensor([1], dtype=torch.int32, device=device),
-        window_index=torch.tensor([2], dtype=torch.int32, device=device),
-        replay_index=torch.tensor([2], dtype=torch.int32, device=device),
-        write_pos=torch.tensor([0, 0, wp], dtype=torch.int32, device=device),
-        cache_base=torch.tensor([0, 0, base], dtype=torch.int32, device=device),
+        state_index=torch.tensor([B - b for b in range(B)], **i32),
+        window_index=torch.tensor([2 + b for b in range(B)], **i32),
+        replay_index=torch.tensor(replay, **i32),
+        write_pos=torch.tensor(write_pos, **i32),
+        cache_base=torch.tensor(cache_base, **i32),
     )
 
 
@@ -87,9 +102,9 @@ def make_inputs(seed: int, device="cuda") -> dict:
     g = torch.Generator(device=device)
     g.manual_seed(seed)
     return dict(
-        residual=randn(g, T, HIDDEN, device=device),
+        residual=randn(g, ROWS, HIDDEN, device=device),
         # The layer's input RMSNorm output (the in_proj input).
-        hidden=randn(g, T, HIDDEN, device=device),
+        hidden=randn(g, ROWS, HIDDEN, device=device),
     )
 
 
@@ -138,11 +153,11 @@ def window_view(phys: torch.Tensor) -> torch.Tensor:
 
 def sglang_conv(qkvz, layer, state):
     """causal_conv1d_update as GDNAttnBackend.forward_extend calls it in target verify
-    (mutates state's conv_state / conv_window). Returns mixed q|k|v [T, 3072]."""
+    (mutates state's conv_state / conv_window). Returns mixed q|k|v [B T, 3072]."""
     from sglang.kernels.ops.mamba.causal_conv1d_triton import causal_conv1d_update
 
     mixed_in = qkvz[:, :CONV_DIM].contiguous()
-    x = mixed_in.view(1, T, -1).transpose(1, 2)
+    x = mixed_in.view(B, T, -1).transpose(1, 2)
     out = causal_conv1d_update(
         x,
         state["conv_state"],
@@ -153,20 +168,20 @@ def sglang_conv(qkvz, layer, state):
         intermediate_conv_window=window_view(state["conv_window"]),
         intermediate_state_indices=state["window_index"],
     )
-    return out.transpose(1, 2).reshape(T, CONV_DIM)
+    return out.transpose(1, 2).reshape(ROWS, CONV_DIM)
 
 
 def sglang_core(mixed, ba, layer, state):
     """gdn_replayssm_spec_decode(launch_mode="verify") as _replayssm_target_verify
-    calls it (mutates the rings). Returns [T, 2048] bf16."""
+    calls it (mutates the rings). Returns [B T, 2048] bf16."""
     from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
         gdn_replayssm_spec_decode,
     )
 
-    q = mixed[:, :KEY_DIM].contiguous().view(T, H, K)
-    k = mixed[:, KEY_DIM : 2 * KEY_DIM].contiguous().view(T, H, K)
-    v = mixed[:, 2 * KEY_DIM :].contiguous().view(T, HV, V)
-    out = torch.empty(T, HV, V, dtype=torch.bfloat16, device=mixed.device)
+    q = mixed[:, :KEY_DIM].contiguous().view(ROWS, H, K)
+    k = mixed[:, KEY_DIM : 2 * KEY_DIM].contiguous().view(ROWS, H, K)
+    v = mixed[:, 2 * KEY_DIM :].contiguous().view(ROWS, HV, V)
+    out = torch.empty(ROWS, HV, V, dtype=torch.bfloat16, device=mixed.device)
     gdn_replayssm_spec_decode(
         q=q,
         k=k,
@@ -183,7 +198,7 @@ def sglang_core(mixed, ba, layer, state):
         rawk_cache=state["klow_cache"],
         beta_cache=None,
         out=out,
-        query_start_loc=torch.tensor([0, T], dtype=torch.int32, device=mixed.device),
+        query_start_loc=query_start_loc(mixed.device),
         ssm_state_indices=state["state_index"],
         replay_indices=state["replay_index"],
         write_pos=state["write_pos"],
@@ -196,14 +211,32 @@ def sglang_core(mixed, ba, layer, state):
         null_block_id=-1,
         launch_mode="verify",
     )
-    return out.view(T, VALUE_DIM)
+    return out.view(ROWS, VALUE_DIM)
 
 
-def sglang_gated_norm(core, qkvz, layer):
-    """rms_norm_gated (RMSNormGated's Triton path) of the core output with z."""
+def query_start_loc(device) -> torch.Tensor:
+    """The requests' first rows and the end: [0, T, .., B T]."""
+    return torch.arange(0, ROWS + 1, T, dtype=torch.int32, device=device)
+
+
+def unpad_rows(x: torch.Tensor) -> torch.Tensor:
+    """A per-request buffer of 8 lanes a request ([8 B, n]) as the requests' rows."""
+    return x if B == 1 else x.view(B, 8, -1)[:, :T].reshape(ROWS, -1)
+
+
+def pad_rows_from(rows: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
+    """``rows`` (the leading rows of a step) completed by ``ref``'s rows after them."""
+    return (
+        torch.cat((rows, ref[rows.size(0) :])) if rows.size(0) < ref.size(0) else rows
+    )
+
+
+def sglang_gated_norm(core, qkvz, layer, rows: int = ROWS):
+    """rms_norm_gated (RMSNormGated's Triton path) of the core output with z (the
+    first ``rows`` rows)."""
     from sglang.kernels.ops.attention.fla.layernorm_gated import rms_norm_gated
 
-    z = qkvz[:, CONV_DIM:].contiguous().view(-1, V)
+    z = qkvz[:rows, CONV_DIM:].contiguous().view(-1, V)
     y = rms_norm_gated(
         x=core.reshape(-1, V),
         weight=layer["gate_norm_weight"],
@@ -215,7 +248,7 @@ def sglang_gated_norm(core, qkvz, layer):
         is_rms_norm=True,
         activation="swish",
     )
-    return y.view(T, VALUE_DIM)
+    return y.view(rows, VALUE_DIM)
 
 
 def torch_in_proj(hidden, layer):

@@ -452,6 +452,20 @@ def _empty_graph(graph_id: int) -> RootGraphInfo:
     return RootGraphInfo(graph_id, graph)
 
 
+def _stage_graphs(
+    graphs: list[GraphInfo], graph_ids: frozenset[int], root_id: int
+) -> list[GraphInfo]:
+    """``graphs`` with only those of ``graph_ids`` left, their root in phase 0."""
+    result = [
+        graph if graph.graph_id in graph_ids else _empty_graph(graph.graph_id)
+        for graph in graphs
+    ]
+    root = result[root_id]
+    assert isinstance(root, RootGraphInfo)
+    result[root_id] = dataclasses.replace(root, phase_index=0)
+    return result
+
+
 def _stage_host(
     host: HostFunction,
     root: ast.For,
@@ -487,13 +501,16 @@ def _stage_host(
     ir.phases = [KernelPhase([0], [cast("ast.For", copied_root)])]
     ir.implicit_dependency_starts = frozenset()
     ir.tile_dependency_graph = None
-    ir.graphs = [
-        graph if graph.graph_id in graph_ids else _empty_graph(graph.graph_id)
-        for graph in graphs
-    ]
-    root_info = ir.graphs[ir.root_ids[0]]
-    assert isinstance(root_info, RootGraphInfo)
-    ir.graphs[ir.root_ids[0]] = dataclasses.replace(root_info, phase_index=0)
+    root_id = ir.root_ids[0]
+    ir.graphs = _stage_graphs(graphs, graph_ids, root_id)
+    # A computed fragment reduces whole axes: it starts from the graphs of the
+    # kernel, not from the chunks that ``graphs`` may have rolled them into.
+    unrolled = host.device_ir.graphs
+    ir.unrolled_graphs = _stage_graphs(
+        unrolled,
+        _region_graph_ids(unrolled, root_id, allow_conditionals=True),
+        root_id,
+    )
     with stage:
         ir.codegen_active_block_ids = active_block_ids(
             ir.graphs,

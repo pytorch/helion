@@ -34,7 +34,7 @@ QUACK_BENCHMARK_LABEL = (
     f"quack-main@{QUACK_COMMIT[:8]} (post-{QUACK_BASE_RELEASE_TAG}, non-release)"
 )
 QUACK_DEPENDENCY_VERSIONS = {
-    "nvidia-cutlass-dsl": "4.8.1",
+    "nvidia-cutlass-dsl": "4.9.0",
     "apache-tvm-ffi": "0.1.16",
     "numpy": "2.5.5",
     "einops": "0.8.2",

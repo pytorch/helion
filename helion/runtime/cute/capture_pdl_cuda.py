@@ -33,6 +33,9 @@ from .capture_pdl import LaunchEffects
 from .capture_pdl import WaitMode
 from .capture_pdl import wait_mode_argument
 
+# The driver's status for an argument out of range.
+_CUDA_ERROR_INVALID_VALUE = 1
+
 
 @dataclass(frozen=True)
 class CaptureSnapshot:
@@ -343,12 +346,46 @@ class CudaCaptureDriver:
             return None
         return function, params.grid_x * params.grid_y * params.grid_z
 
+    def _kept_parameter_sizes(
+        self, function: ctypes.c_void_p, declared: tuple[int, ...]
+    ) -> tuple[int, ...] | None:
+        """The sizes of the parameters ``function`` takes, when they are the
+        ``declared`` ones less some that the kernel never reads.
+
+        CuTe DSL 4.9.0 compiles a kernel without the arguments its body does
+        not read (a tensor that only its TensorMap addresses, for one) and
+        keeps the others in their order; 4.8.1 keeps them all. The last
+        parameter is the wait mode when it is the 4-byte one behind a
+        TensorMap: no other argument follows a map. A parameter past the
+        declared ones, or one out of their order, leaves no proof.
+
+        ``cuKernelGetParamCount`` is newer than the drivers this runs on, so
+        the end of the list is the first index that the driver calls invalid.
+        Any other failure, such as one of earlier work that surfaces here, ends
+        nothing and proves nothing. The query reads the function's own metadata
+        and submits nothing: a capture that is underway stays valid.
+        """
+        kept: list[int] = []
+        remaining = iter(declared)
+        while len(kept) <= len(declared):
+            offset, size = ctypes.c_size_t(), ctypes.c_size_t()
+            status = self.library.cuFuncGetParamInfo(
+                function, len(kept), ctypes.byref(offset), ctypes.byref(size)
+            )
+            if status == _CUDA_ERROR_INVALID_VALUE:
+                break
+            if status or size.value not in remaining:
+                return None
+            kept.append(size.value)
+        if len(kept) < 2 or kept[-2:] != list(declared[-2:]):
+            return None
+        return tuple(kept)
+
     def set_wait_mode(
         self, node: int, mode: int, parameter_sizes: tuple[int, ...]
     ) -> bool:
         # The warmed wrapper schema and compiler's final argument contract
-        # supply the exact ABI. Do not discover its length by intentionally
-        # issuing failing driver queries while capture is active.
+        # supply the declared ABI.
         if not parameter_sizes or parameter_sizes[-1] != 4:
             return False
         params = _KernelParams()
@@ -360,18 +397,12 @@ class CudaCaptureDriver:
                 ctypes.byref(function), params.kernel
             ):
                 return False
-        offsets: list[tuple[int, int]] = []
-        for index, expected in enumerate(parameter_sizes):
-            offset, size = ctypes.c_size_t(), ctypes.c_size_t()
-            result = self.library.cuFuncGetParamInfo(
-                function, index, ctypes.byref(offset), ctypes.byref(size)
-            )
-            if result or size.value != expected:
-                return False
-            offsets.append((offset.value, size.value))
+        sizes = self._kept_parameter_sizes(function, parameter_sizes)
+        if sizes is None:
+            return False
         mode_value = ctypes.c_int32(mode)
         if params.parameters:
-            pointers = tuple(params.parameters[: len(offsets)])
+            pointers = tuple(params.parameters[: len(sizes)])
             if any(pointer is None for pointer in pointers) or params.extra:
                 return False
             if ctypes.c_int32.from_address(pointers[-1]).value != 0:
@@ -380,7 +411,7 @@ class CudaCaptureDriver:
             # when SetParams modifies it. Copy both levels before that call.
             values = [
                 ctypes.create_string_buffer(ctypes.string_at(pointer, size), size)
-                for pointer, (_offset, size) in zip(pointers, offsets, strict=True)
+                for pointer, size in zip(pointers, sizes, strict=True)
             ]
             ctypes.memmove(values[-1], ctypes.byref(mode_value), 4)
             copied = (ctypes.c_void_p * len(values))(

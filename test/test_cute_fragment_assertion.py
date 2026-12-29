@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import inspect
 from pathlib import Path
 import re
@@ -13,12 +14,15 @@ import numpy as np
 import pytest
 import torch
 from torch._decomp import decompositions
+from torch._inductor.utils import fresh_cache
 
 import helion
 from helion import exc
+from helion._compat import supports_torch_compile_template_lowering
 from helion._compiler import per_thread_planning
 from helion._compiler.cute.autotune.config_keys import COMPACT_ROWS_KEY
 from helion._compiler.cute.pdl_ops import config_conflicts_with_required_owner
+from helion._compiler.cute.scalar_fragment_assertion import _coordinate_bounds
 from helion._compiler.cute.split_k_cluster import ClusterKFacts
 from helion._testing import DEVICE
 from helion._testing import import_example
@@ -29,6 +33,7 @@ from helion._testing.cute_codegen import kernel_body
 from helion._testing.cute_codegen import mock_cuda_unavailable
 from helion._testing.cute_fragment_simulator import simulate_independent_fragment
 from helion._testing.cute_output_addresses import generated_output_address_coverage
+from helion.autotuner.base_cache import AutotuneCacheBase
 from helion.autotuner.config_fragment import EnumFragment
 import helion.language as hl
 from helion.runtime.ref_mode import RefMode
@@ -37,6 +42,10 @@ pytestmark = pytest.mark.cpu_only
 
 _MESSAGE = "bad group total: {limit} at 100% ±1"
 _NEGATIVE_TOTAL = "negative group total"
+_NEEDS_TEMPLATE_LOWERING = pytest.mark.skipif(
+    not supports_torch_compile_template_lowering(),
+    reason="torch.compile takes a CuTe kernel through the template lowering",
+)
 
 
 @helion.kernel(backend="cute", static_shapes=True, config=helion.Config(block_sizes=[]))
@@ -511,6 +520,80 @@ def test_checked_scalar_grid_stride_is_not_a_tile_width() -> None:
         )
     assert predicates == [True] * blocks
     assert sorted(writes) == [(i, x[i].item()) for i in range(2, 16, 4)]
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@_NEEDS_TEMPLATE_LOWERING
+def test_a_compiled_function_takes_the_first_given_config_that_renders() -> None:
+    # Without a search, which would launch the kernel on zeros, which are not above 0.
+    configs = [
+        helion.Config(block_sizes=[16], cute_tiles_per_block=tiles) for tiles in (2, 1)
+    ]
+    kernel = helion.kernel(
+        _one_row_tiles.fn, backend="cute", static_shapes=True, configs=configs
+    )
+    x = torch.ones(8, 32, dtype=torch.int32, device=DEVICE)
+    with pytest.raises(exc.InvalidConfig):
+        kernel.bind((x, x, True)).to_code(configs[0])
+
+    def fn(x: torch.Tensor) -> torch.Tensor:
+        return kernel(x, torch.empty_like(x), True) * 2
+
+    with fresh_cache():
+        compiled = torch.compile(fn, backend="inductor", fullgraph=True)
+        assert torch.equal(compiled(x), x * 4)
+    torch.cuda.synchronize()
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@_NEEDS_TEMPLATE_LOWERING
+@pytest.mark.parametrize("renders", [True, False])
+def test_a_compiled_function_takes_what_the_cache_has_for_an_eager_call(
+    renders: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # A render's own key has other facts, and no search writes a config by it.  Where
+    # the render refuses the config, the default runs, whose factor is 1.
+    monkeypatch.setenv("HELION_CACHE_DIR", str(tmp_path))
+    monkeypatch.delenv("HELION_SKIP_CACHE", raising=False)
+    monkeypatch.delenv("HELION_FORCE_AUTOTUNE", raising=False)
+
+    @helion.kernel(
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="quick",
+        autotune_cache="LocalAutotuneCache",
+    )
+    def checked(x: torch.Tensor) -> torch.Tensor:
+        factor = hl.register_tunable("factor", EnumFragment((1, 2)))
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0), block_size=1):
+            torch._assert_async(x[tile.begin] > 0)
+            out[tile] = x[tile] * factor
+        return out
+
+    x = torch.ones(32, device=DEVICE)
+    bound = checked.bind((x,))
+    autotuner = bound.settings.autotuner_fn(bound, (x,))
+    assert isinstance(autotuner, AutotuneCacheBase)
+    config = bound.config_spec.default_config()
+    config.config["factor"] = 2
+    autotuner.put(config)
+
+    def fn(x: torch.Tensor) -> torch.Tensor:
+        return checked(x) * 3
+
+    buffer = "helion._compiler._inductor.template_buffer.HelionTemplateBuffer"
+    refusal = patch(f"{buffer}._renders", return_value=False)
+    with fresh_cache(), contextlib.nullcontext() if renders else refusal:
+        compiled = torch.compile(fn, backend="inductor", fullgraph=True)
+        assert torch.equal(compiled(x), x * (6 if renders else 3))
+    torch.cuda.synchronize()
+    assert ("it runs the default config" in caplog.text) == (not renders)
 
 
 def test_packed_grid_tiles_cannot_skip_checked_rows() -> None:
@@ -1189,6 +1272,69 @@ def test_checked_iota_widens_before_computing_its_value():
         assert "call __assertfail" in source
         # An Int64 cast around the completed sum cannot undo Int32 wrap.
         assert re.search(r"cutlass\.Int64\(fragment_coordinate\w*\) \*", source)
+
+
+@helion.kernel(backend="cute", static_shapes=True, config=helion.Config(block_sizes=[]))
+def _checked_flat_rows(x: torch.Tensor, first: hl.constexpr) -> torch.Tensor:
+    # Rows of eight in rows of nine, as of ``y[:, 1:]``. The last tile has two of its
+    # four elements in the loop, and its other lanes read nothing.
+    out = torch.empty([1], dtype=torch.bool, device=x.device)
+    for one in hl.tile(1, block_size=1):
+        ok = hl.full([one], True, dtype=torch.bool)
+        for tile in hl.tile(18, block_size=4):
+            column = tile.index
+            values = x[first + 9 * (column // 8) + column % 8]
+            ok = ok & torch.all(values[None, :].expand(one, tile) >= 0, dim=-1)
+        torch._assert_async(torch.all(ok), "negative")
+        out[one] = ok
+    return out
+
+
+@pytest.mark.parametrize(("size", "first"), [(27, 1), (26, 1), (26, 0), (25, 0)])
+def test_checked_flat_index_of_a_tile_is_bounded_by_its_loop(size: int, first: int):
+    # A bound for the row and one for the column: 9 * 2 + 7 is the largest sum.
+    if first + 25 < size:
+        source = _source(_checked_flat_rows, torch.arange(size), first)
+        assert source.count("call __assertfail") == 1
+    else:
+        with pytest.raises(exc.BackendUnsupported, match="unmasked tensor index"):
+            _source(_checked_flat_rows, torch.arange(size), first)
+
+
+def test_the_bounds_of_an_index_visit_a_shared_value_once():
+    # Each round reads the one before it twice: 2**64 paths to the range.
+    graph = torch.fx.Graph()
+    iota = torch.ops.prims.iota.default
+    start = index = graph.call_function(iota, (8,), {"start": 0, "step": 1})
+    for _ in range(64):
+        left = graph.call_function(torch.ops.aten.neg.default, (index,))
+        right = graph.call_function(torch.ops.aten.abs.default, (index,))
+        index = graph.call_function(torch.ops.aten.add.Tensor, (left, right))
+    context = SimpleNamespace(static_extent=lambda size: size)
+    assert _coordinate_bounds(context, index) == {start: (0, 7)}
+
+
+@helion.kernel(backend="cute", static_shapes=True, config=helion.Config(block_sizes=[]))
+def _checked_flat_row(
+    x: torch.Tensor, first: hl.constexpr, count: hl.constexpr
+) -> None:
+    # The same with one reduction over ``count``, as helion.inductor writes it.
+    for one in hl.tile(1, block_size=1):
+        rdim = hl.zeros([one, count]).size(1)
+        column = hl.arange(rdim)
+        values = x[first + 8 * (column // 3) + column % 3]
+        torch._assert_async(torch.logical_not(torch.any(values < 0, -1)), "negative")
+
+
+@pytest.mark.parametrize(("size", "first"), [(92, 1), (91, 1), (91, 0), (90, 0)])
+def test_checked_flat_index_of_a_range_is_bounded_by_its_length(size: int, first: int):
+    # 8 * 11 + 2 is the largest sum for 36 elements.
+    if first + 90 < size:
+        source = _source(_checked_flat_row, torch.arange(size), first, 36)
+        assert source.count("call __assertfail") == 1
+    else:
+        with pytest.raises(exc.BackendUnsupported, match="unmasked tensor index"):
+            _source(_checked_flat_row, torch.arange(size), first, 36)
 
 
 def test_checked_unmasked_tile_must_fit_the_physical_slice():

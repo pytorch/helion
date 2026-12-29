@@ -978,6 +978,44 @@ def _center_other_rows_and_sum_columns(
     return x, sums
 
 
+def _center_large_rows(x: torch.Tensor) -> torch.Tensor:
+    """``v3`` written out in terms of ``v0``, its load and address included,
+    is an expression of more than 4,096 nodes."""
+    out = torch.empty_like(x)
+    for tile_i in hl.tile(x.size(0)):
+        for tile_k in hl.tile(x.size(1)):
+            v0 = x[tile_i, tile_k, :]
+            v1 = v0 * v0 + v0
+            v2 = v1 * v1 + v1
+            v3 = v2 * v2 + v2
+            v4 = v3 * v3 + v3
+            out[tile_i, tile_k, :] = v4 - v4.sum(-1, keepdim=True)
+    return out
+
+
+def _scale_and_sum_rows_in_place(
+    x: torch.Tensor, w: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``_center_rows_and_sum_columns`` with a factor computed ahead of the
+    row loop, ``w5``, that is as large as ``_center_large_rows``' values."""
+    m_block = hl.register_block_size(x.size(0))
+    sums = x.new_empty([(x.size(0) + m_block - 1) // m_block, x.size(1)])
+    for mb_cta in hl.tile(x.size(0), block_size=m_block):
+        acc = x.new_zeros([x.size(1)])
+        w0 = w[:]
+        w1 = w0 * w0 + w0
+        w2 = w1 * w1 + w1
+        w3 = w2 * w2 + w2
+        w4 = w3 * w3 + w3
+        w5 = w4 * w4 + w4
+        for mb in hl.tile(mb_cta.begin, mb_cta.end):
+            row = x[mb, :]
+            acc += row.sum(0)
+            x[mb, :] = row * w5 - row.mean(-1, keepdim=True)
+        sums[mb_cta.id, :] = acc
+    return x, sums
+
+
 def _default_code(
     fn: object,
     args: tuple[object, ...],
@@ -1048,6 +1086,51 @@ def test_an_in_place_row_update_matches_eager() -> None:
     code, out = code_and_output(kernel, (y,))
     assert code.count("for synthetic_lane_2 in range(128):") == 2
     torch.testing.assert_close(out, expected, rtol=1e-4, atol=1e-4)
+
+
+def test_rows_of_large_values_keep_no_first_pass_store() -> None:
+    """The proof that the final nest stores again where the first one did
+    reads the store's address and mask, not the values."""
+    code = _default_code(_center_large_rows, (torch.randn(64, 32, 128),))
+    (final,) = _top_loops(code)
+    assert _accesses(final, "out") == (0, 1), code
+
+
+def test_a_large_value_ahead_of_the_row_loop_keeps_no_first_pass_store() -> None:
+    """The bounds of the row loop, which prove that the first nest's load of
+    ``x`` is of the rows it updates, do not read ``w5``."""
+    args = (torch.randn(256, 1024), torch.randn(1024))
+    code = _default_code(_scale_and_sum_rows_in_place, args)
+    first, final = _top_loops(code)
+    assert _accesses(first, "x") == (1, 0), code
+    assert _accesses(final, "x") == (2, 1), code
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_rows_of_large_values_match_eager() -> None:
+    x = torch.rand(64, 32, 128, device=DEVICE) - 0.5
+    v = x
+    for _ in range(4):
+        v = v * v + v
+    kernel = helion.kernel(_center_large_rows, backend="cute", autotune_effort="none")
+    _, out = code_and_output(kernel, (x,))
+    torch.testing.assert_close(out, v - v.sum(-1, keepdim=True), rtol=1e-4, atol=1e-4)
+
+    x = torch.randn(256, 1024, device=DEVICE)
+    w = torch.rand(1024, device=DEVICE) - 0.5
+    scale = w
+    for _ in range(5):
+        scale = scale * scale + scale
+    expected = x * scale - x.mean(-1, keepdim=True)
+    kernel = helion.kernel(
+        _scale_and_sum_rows_in_place, backend="cute", autotune_effort="none"
+    )
+    _, (out, sums) = code_and_output(kernel, (x.clone(), w))
+    torch.testing.assert_close(out, expected, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(
+        sums, x.reshape(sums.size(0), -1, x.size(1)).sum(1), rtol=1e-4, atol=1e-4
+    )
 
 
 def test_an_in_place_softmax_keeps_no_first_pass_store() -> None:

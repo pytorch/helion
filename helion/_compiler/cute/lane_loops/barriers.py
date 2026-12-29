@@ -64,11 +64,12 @@ statement's own stores meet each other, across the lanes' passes as across
 the device loop's iterations, when the map from the instance to the element
 folds (the lane or thread and the iteration summed into one index); the
 terms show the fold when they know every value in them, and a map through a
-value loaded per thread or per lane (a jagged tile's rows begin at an offset
-loaded per row) is not modelled.  A packet (a vector load hoisted above a
-V-loop, the flush of its stores) is every one of its elements: its term
-along the vectorized dimension is the per-thread base's plus the V-loop's
-variable, so the packet's later elements are compared as much as its first.
+value that they do not know, such as a loaded one, counts as folding where
+the program orders the loop's stores (``own_pairs``).  A packet (a vector
+load hoisted above a V-loop, the flush of its stores) is every one of its
+elements: its term along the vectorized dimension is the per-thread base's
+plus the V-loop's variable, so the packet's later elements are compared as
+much as its first.
 
 Design note: the ownership model and its proofs
 -----------------------------------------------
@@ -108,9 +109,7 @@ threads), a rejection (between lanes) or a barrier closing the loop's body
   equations force equal say what the two instances share: a thread
   coordinate (one thread's, in program order), the lane variable (one
   lane's), the iteration (one iteration's).  A packet is every element of
-  its V-loop; a store-only statement is paired with itself only through
-  terms that know every value.  Whatever is not forced equal counts as
-  another instance's.
+  its V-loop.  Whatever is not forced equal counts as another instance's.
 * Regions, from the tile program (``cute/access_regions.py``).  The
   memory-op codegen records the interval each access covers per dimension
   (``HELION_ACCESS_REGIONS_ATTR``: the slices ``out[t, :n1]`` and
@@ -153,14 +152,8 @@ chunks of a looped reduction tell which of two accesses meeting in two
 chunks runs first only through terms affine in variables of known ranges
 (``AddressMaps.apart_in_later_iterations``), so a load meeting only a
 later chunk's store through other terms is rejected.
-Known gaps (programs accepted whose nest is not the program): a store
-through a value loaded per thread or per lane (``x[base[t0] +
-tk.begin]``, a jagged tile's rows beginning at
-an offset loaded per row) is not paired with itself, since the terms do
-not model it and rejecting it would reject every jagged store (a base
-every thread and lane loads alike, a segment's start by the block's
-index, is modelled: ``AddressMaps.uniform_load``); a negative literal
-index, which the CuTe codegen emits as the element before the row, is
+Known gap (a program accepted whose nest is not the program): a negative
+literal index, which the CuTe codegen emits as the element before the row, is
 modelled as emitted (a frontend issue outside this pass).
 """
 
@@ -169,13 +162,10 @@ from __future__ import annotations
 import ast
 import collections
 import dataclasses
-from itertools import starmap
 import logging
 import operator
 from typing import TYPE_CHECKING
 from typing import cast
-
-import sympy
 
 from .... import exc
 from ...ast_extension import expr_from_string
@@ -183,6 +173,7 @@ from ...ast_extension import statement_from_string
 from ...ast_read_writes import HELION_BLOCK_UNIFORM_ATTR
 from ...ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
 from ...ast_read_writes import HELION_RAW_BARRIER_TENSORS_ATTR
+from ...ast_read_writes import HELION_UNORDERED_STORES_ATTR
 from ...ast_read_writes import ReadWrites
 from ..address_maps import AddressMaps
 from ..address_maps import Load
@@ -209,6 +200,7 @@ from .statements import _disjoint
 from .statements import _guarded_statements
 from .statements import _is_device_loop
 from .statements import _names_mentioned
+from .statements import _nested_statements
 from .statements import _packets
 from .statements import _propagate_dependence
 from .statements import _propagate_thread_axes
@@ -221,10 +213,14 @@ from .statements import _thread_axis_reads
 from .statements import runs_once_outside_lane
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
     from collections.abc import Iterable
     from collections.abc import Iterator
     from collections.abc import Mapping
     from collections.abc import Sequence
+    from collections.abc import Set as AbstractSet
+
+    import sympy
 
     from ..address_maps import Bound
 
@@ -620,7 +616,9 @@ def add_thread_barriers(
     packets_before: Sequence[ast.AST] = (),
     packets_after: Sequence[ast.AST] = (),
     packet_calls: Mapping[int, tuple[str, str]] | None = None,
+    scalar_loads: Collection[int] = (),
     chunk_shifts: _Shifts | None = None,
+    carries: Sequence[ast.AST] = (),
 ) -> None:
     """Separate with block-wide barriers the tensor accesses threads could race on.
 
@@ -640,8 +638,10 @@ def add_thread_barriers(
     whose targets are ``lane_variables``), whose bounds model their
     variables across iterations, and of the loops around them (the
     enclosing device loops and lane loops: their variables are one value
-    each throughout the body, nonnegative and below their bounds,
-    ``AddressMaps``).  Two statements accessing one tensor, at least one
+    each throughout the body, within the bounds of their headers,
+    ``AddressMaps``). ``scalar_loads`` gives the call ids of hinted loads
+    known to access one element in a scalar register tile.
+    Two statements accessing one tensor, at least one
     writing it, whose threads may differ along an axis shared by several
     threads (the address mappings of the two accesses do not force the
     coordinate equal, ``AddressMaps.same_thread``, the indices the tile
@@ -685,9 +685,10 @@ def add_thread_barriers(
     it both reads and writes (a device loop nested in the body holds a
     uniform read and a per-thread store of its own; its unknown effects,
     the tensors inside calls the pass cannot see through, are not ordered
-    against its own next instance) or only stores to through a map the
-    terms know whole (which folds between the iterations when the thread
-    and the iteration sum into one index), racing as one iteration's and a
+    against its own next instance) or only stores to through a map that
+    folds between the iterations (the thread and the iteration sum into one
+    index, or the map reads a value that the terms do not know, in a loop
+    that orders its stores: ``own_pairs``), racing as one iteration's and a
     later one's, need a barrier after the first within its iteration or
     before the second within its own; when none of the placed ones does,
     one is added at the end of the body (or right after the first
@@ -732,8 +733,8 @@ def add_thread_barriers(
     equal terms forcing the loop's own variable equal, is rejected with
     ``BackendUnsupported`` instead; so is a device loop among the items,
     which each lane runs whole, whose body accesses one tensor twice (one
-    statement's own load and store included, and its stores alone through
-    a map the terms know whole) with a write, unless the pair is confined
+    statement's own load and store included, and its stores alone as
+    between iterations) with a write, unless the pair is confined
     to a lane by its terms, never meets (regions count by their literal
     bounds only there), is two stores whose addresses ignore the lane, or
     is one statement's stores confined to an iteration.  A packet (a vector
@@ -788,6 +789,10 @@ def add_thread_barriers(
             if id(piece) not in seen:
                 seen.add(id(piece))
                 everything.append(_analyze(-1, piece, rename_groups))
+    # What the loops around the body carry depends on what the output does.
+    carry_links = [_analyze(-1, node, rename_groups) for node in carries]
+    everything.extend(carry_links)
+    carried_values = frozenset().union(*(link.writes for link in carry_links))
     _propagate_thread_axes(everything, masks)
     for statement, analyzed in parts:
         statement.thread_axes = set().union(*(piece.thread_axes for piece in analyzed))
@@ -841,6 +846,29 @@ def add_thread_barriers(
             for statement in everything
         )
     )
+    # The accesses of each statement and packet map (``_access_addresses``),
+    # which the guards, the outside accesses, the terms and the packets ask
+    # for again: nothing changes the statements until the barriers go in at
+    # the end.  An entry holds its node and its packet map, so their ids
+    # stay theirs.
+    addresses: dict[
+        tuple[int, int],
+        tuple[ast.AST, Mapping[int, tuple[str, str]], dict[str, list[_Access]]],
+    ] = {}
+
+    def access_addresses(
+        node: ast.AST, packets: Mapping[int, tuple[str, str]] | None = None
+    ) -> dict[str, list[_Access]]:
+        packets = packets or {}
+        key = (id(node), id(packets) if packets else 0)
+        if key not in addresses:
+            addresses[key] = (
+                node,
+                packets,
+                _access_addresses(node, packets, scalar_loads=scalar_loads),
+            )
+        return addresses[key][2]
+
     # Per statement and tensor, the names read by each term of each address,
     # and the terms themselves over the thread coordinates, the loop
     # variables and the uniform values (``AddressMaps``).
@@ -857,6 +885,7 @@ def add_thread_barriers(
         constants=constants or {},
         outer_loops=loop_headers,
         loads=loads,
+        carried=carried_values,
         written=written_tensors,
     )
 
@@ -913,7 +942,7 @@ def add_thread_barriers(
             return None if values[index] is None else values
 
         result: dict[str, list[list[sympy.Expr | None]] | None] = {}
-        for tensor, accesses in _access_addresses(node, packets).items():
+        for tensor, accesses in access_addresses(node, packets).items():
             values = [terms_of(tensor, access) for access in accesses]
             result[canonical(tensor)] = (
                 None
@@ -942,10 +971,10 @@ def add_thread_barriers(
         packets = packets_inside[id(statement)]
         counted: collections.Counter[str] = collections.Counter()
         for inner, _guards in _guarded_statements(statement.node):
-            for tensor, accesses in _access_addresses(inner, packets).items():
+            for tensor, accesses in access_addresses(inner, packets).items():
                 counted[canonical(tensor)] += len(accesses)
         total: collections.Counter[str] = collections.Counter()
-        for tensor, accesses in _access_addresses(statement.node, packets).items():
+        for tensor, accesses in access_addresses(statement.node, packets).items():
             total[canonical(tensor)] += len(accesses)
         return {name for name, count in total.items() if count != counted[name]}
 
@@ -964,12 +993,12 @@ def add_thread_barriers(
         common: dict[str, frozenset[str]] = {}
         counted: collections.Counter[str] = collections.Counter()
         for inner, guards in _guarded_statements(statement.node):
-            for tensor, accesses in _access_addresses(inner, packets).items():
+            for tensor, accesses in access_addresses(inner, packets).items():
                 name = canonical(tensor)
                 counted[name] += len(accesses)
                 common[name] = common[name] & guards if name in common else guards
         total: collections.Counter[str] = collections.Counter()
-        for tensor, accesses in _access_addresses(statement.node, packets).items():
+        for tensor, accesses in access_addresses(statement.node, packets).items():
             total[canonical(tensor)] += len(accesses)
         return {
             name: common[name] if counted[name] == count else frozenset()
@@ -994,7 +1023,7 @@ def add_thread_barriers(
     for leaf in leaves:
         statement = leaf.statement
         per_tensor = address_terms[id(statement)] = {}
-        for tensor, accesses in _access_addresses(statement.node).items():
+        for tensor, accesses in access_addresses(statement.node).items():
             name = canonical(tensor)
             per_tensor[name] = [
                 [
@@ -1061,14 +1090,19 @@ def add_thread_barriers(
             varying,
         )
 
+    def iterations_of(variables: set[str]) -> set[sympy.Symbol]:
+        """The iterations of ``variables``, all of them modelled, or none."""
+        iterations = {
+            iteration_symbol(name)
+            for name in variables
+            if uniform_symbol(name) in maps.iteration_values
+        }
+        return iterations if len(iterations) == len(variables) else set()
+
     # The iterations of the device loop's variables, when their headers model
     # them: two accesses whose equal terms force them equal meet within one
     # iteration only.
-    iterations = {
-        iteration_symbol(name)
-        for name in loop_variables
-        if uniform_symbol(name) in maps.iteration_values
-    }
+    iterations = iterations_of(set(loop_variables))
 
     def apart(
         first: _Statement, second: _Statement, tensor: str, shifts: _Shifts | None
@@ -1089,11 +1123,14 @@ def add_thread_barriers(
         *,
         shifts: _Shifts | None,
         varying: Iterable[str] = (),
+        ordering: AbstractSet[sympy.Symbol] = frozenset(),
     ) -> bool:
         """Whether ``first``, run before ``second`` (in a later iteration under ``shifts``), may race with it on ``tensor``.
 
         ``varying`` names the values differing between the two statements'
-        instances (the device loop's variables, across iterations).
+        instances (the device loop's variables, across iterations), and
+        ``ordering`` the iterations in which the program orders the two, if
+        not in all (``own_pairs``).
         """
         if not _races(first, second, shared, [tensor]):
             # No write, or an order the program allows whatever the threads.
@@ -1101,9 +1138,11 @@ def add_thread_barriers(
         if apart(first, second, tensor, shifts):
             return False
         equal = same_thread(first, second, tensor, varying)
-        if varying and iterations and iterations <= equal:
+        if varying and any(
+            loops and loops <= equal for loops in (iterations, ordering)
+        ):
             # The accesses meet within one iteration only, whose pairs the
-            # thread level orders.
+            # thread level orders, or where the program does not order them.
             return False
         differing = {axis for axis in shared if thread_symbol(axis) not in equal}
         if (
@@ -1161,7 +1200,7 @@ def add_thread_barriers(
                 term = access[position] if position < len(access) else None
                 if term is None:
                     return False
-                access[position] = sympy.Add(term, symbol)
+                access[position] = maps.moved(term, symbol)
         equal = forced_equal(
             mine,
             theirs,
@@ -1306,34 +1345,84 @@ def add_thread_barriers(
             and not statement.atomic
         )
 
+    lanes = {canonical(name) for name in lane_variables}
+    chunks = {canonical(name) for name in loop_variables - lane_variables}
+
+    def orders(variable: str, loop: ast.For | None, tensor: str) -> bool:
+        """Whether the program orders the stores of ``tensor`` in two iterations of ``loop`` (``cute/store_order.py``)."""
+        if variable in lanes:
+            # The lanes of a looped reduction are one tile statement's.
+            return False
+        if loop is None:
+            return True
+        count = maps.trip_count(loop)
+        if count is not None and count <= 1:
+            return False
+        unordered = getattr(loop, HELION_UNORDERED_STORES_ATTR, None)
+        return unordered is None or tensor not in map(canonical, unordered())
+
     def own_pairs(
         statement: _Statement,
         model: Mapping[str, list[list[sympy.Expr | None]] | None],
-    ) -> frozenset[str]:
-        """The tensors ``statement`` is paired with itself on: those it both reads and writes, and those it only stores to through addresses the terms model whole.
+        around: Mapping[str, ast.For | None],
+    ) -> dict[str, AbstractSet[str]]:
+        """The tensors ``statement`` is paired with itself on in two iterations of the loops ``around`` it, each with the loops that order the two.
 
         A read on one side of the statement's own write is what the order
         of two instances decides; two of its stores land in program order
         within one instance and meet across instances (two lanes' passes,
         two threads' iterations) only when the map from the instance to the
-        element folds, which the terms show when they know every value in
-        them.  A store through a value the pass does not know (a jagged
-        tile's rows begin at an offset loaded per row) is not modelled.
+        element folds.
+
+        The terms show that when they know every value in them.  A value that
+        they do not know, such as a loaded one, can be any integer in each
+        instance: ``x[rows[j], 32 * i + j] = v[i, j]`` stores one element in
+        two iterations where two of the rows are equal.  That counts for the
+        loops that order the two (``orders``), around the statement and around
+        its stores.  So a jagged tile, ``x[starts[r] + j]``, keeps its lanes.
+        A tensor that the kernel makes, such as the shared memory of an MMA, is
+        filled by the lowering, which orders its own stores.
+
+        ``around`` gives the loops by their variables, None for one whose
+        header is not known.
         """
-        return frozenset(
-            tensor
-            for tensor in statement.tensors & statement.visible
+        pairs: dict[str, AbstractSet[str]] = {}
+        for tensor in statement.tensors & statement.visible:
             if (
                 tensor in statement.tensors_read | statement.opaque
                 and tensor in statement.tensors_written | statement.opaque
-            )
-            or (stores_only(statement, tensor) and invariant(model.get(tensor), set()))
-        )
+            ) or (
+                stores_only(statement, tensor) and invariant(model.get(tensor), set())
+            ):
+                pairs[tensor] = around.keys()
+            elif stores_only(statement, tensor) and tensor not in maps.nest:
+                loops = dict(around)
+                for node, _guards, inside in _nested_statements(statement.node):
+                    if tensor in map(canonical, access_addresses(node)):
+                        loops |= by_variable(inside)
+                ordering = {
+                    variable
+                    for variable, loop in loops.items()
+                    if orders(variable, loop, tensor)
+                }
+                if ordering:
+                    pairs[tensor] = ordering
+        return pairs
+
+    def by_variable(nodes: Iterable[ast.AST]) -> dict[str, ast.For | None]:
+        """The device loops among ``nodes`` by their variables."""
+        return {
+            canonical(node.target.id): node
+            for node in nodes
+            if isinstance(node, ast.For)
+            and _is_device_loop(node)
+            and isinstance(node.target, ast.Name)
+        }
 
     def shared_pairs(
         statements: Sequence[_Statement],
         models: Sequence[Mapping[str, list[list[sympy.Expr | None]] | None]],
-        own: Sequence[frozenset[str]],
+        own: Sequence[Collection[str]],
         symbols: set[sympy.Symbol],
         *,
         lane_level: bool = False,
@@ -1355,7 +1444,7 @@ def add_thread_barriers(
                 if lane_level:
                     tensors -= first.lane_ordered & second.lane_ordered
                 if later == earlier:
-                    tensors &= own[earlier]
+                    tensors = tensors.intersection(own[earlier])
                 for tensor in sorted(tensors):
                     if not (
                         stores_only(first, tensor)
@@ -1437,16 +1526,12 @@ def add_thread_barriers(
             )
             for statement, bounded in zip(inner, inner_bounds, strict=True)
         ]
-        # The iterations of the device loops the leaf runs, as the proof
-        # knows them (their variables, bound by their headers).
-        iteration_symbols = {
-            loop_symbol(canonical(loop.target.id))
-            for loop in ast.walk(leaf.statement.node)
-            if isinstance(loop, ast.For)
-            and _is_device_loop(loop)
-            and isinstance(loop.target, ast.Name)
-        } & set(maps.ranges)
-        own = list(starmap(own_pairs, zip(inner, models, strict=True)))
+        own = [
+            own_pairs(statement, model, by_variable(around))
+            for statement, model, (_node, _guards, around) in zip(
+                inner, models, _nested_statements(leaf.statement.node), strict=True
+            )
+        ]
         for position, later, tensor in shared_pairs(inner, models, own, level_symbols):
             first, second = inner[position], inner[later]
             if not conflicting(first, second, tensor, None):
@@ -1461,13 +1546,10 @@ def add_thread_barriers(
                 )
             if level_symbols and level_symbols <= equal:
                 continue
-            if (
-                second is first
-                and stores_only(first, tensor)
-                and iteration_symbols
-                and iteration_symbols <= equal
-            ):
-                continue
+            if second is first and stores_only(first, tensor):
+                iterations = {loop_symbol(name) for name in own[position][tensor]}
+                if iterations and iterations <= equal:
+                    continue
             raise exc.BackendUnsupported(
                 "cute",
                 f"a loop repeated whole once per {', '.join(sorted(variables))} "
@@ -1514,7 +1596,7 @@ def add_thread_barriers(
         )
         bounds[id(statement)] = {
             canonical(tensor): maps.bounds(statement.node, ())
-            for tensor in _access_addresses(statement.node, packet_calls or {})
+            for tensor in access_addresses(statement.node, packet_calls)
         }
 
     def candidates(
@@ -1544,15 +1626,6 @@ def add_thread_barriers(
             lane_level=True,
         ):
             yield sequence[later], sequence[earlier], tensor, varying
-
-    def iterations_of(variables: set[str]) -> set[sympy.Symbol]:
-        """The iterations of ``variables``, all of them modelled, or none."""
-        iterations = {
-            iteration_symbol(name)
-            for name in variables
-            if uniform_symbol(name) in maps.iteration_values
-        }
-        return iterations if len(iterations) == len(variables) else set()
 
     def out_of_order(tensor: str, where: str) -> exc.BackendUnsupported:
         return exc.BackendUnsupported(
@@ -1584,8 +1657,6 @@ def add_thread_barriers(
             for other in theirs
         )
 
-    lanes = {canonical(name) for name in lane_variables}
-    chunks = {canonical(name) for name in loop_variables - lane_variables}
     if lanes:
         lane_iterations = iterations_of(lanes)
         for first, second, tensor, varying in candidates(lanes):
@@ -1639,8 +1710,8 @@ def add_thread_barriers(
     # each thread and meet across threads only when the thread-to-element
     # map moves between iterations (a persistent loop's tile-granular
     # offsets do not; a row index summed with the iteration does), which
-    # the terms show when they know every value in them (``own_pairs``).
-    # A tensor the
+    # the terms show when they know every value in them, and which a value
+    # that they do not know can do (``own_pairs``).  A tensor the
     # statement touches only inside calls the pass cannot see through is
     # that call's own business against its next instance (a TMA copy or an
     # MMA issue loop of an emitter runs every iteration and synchronizes its
@@ -1681,10 +1752,15 @@ def add_thread_barriers(
                 shared_tensors = (
                     first.statement.tensors & second.statement.tensors
                 ) - private
+                own: dict[str, AbstractSet[str]] = {}
                 if second is first:
-                    shared_tensors &= own_pairs(
-                        first.statement, address_maps[id(first.statement)]
+                    headers = by_variable(loop_headers)
+                    own = own_pairs(
+                        first.statement,
+                        address_maps[id(first.statement)],
+                        {name: headers.get(name) for name in lanes | chunks},
                     )
+                    shared_tensors &= own.keys()
                 if sequential:
                     tensors = {
                         tensor
@@ -1695,6 +1771,12 @@ def add_thread_barriers(
                             tensor,
                             shifts=loop_shifts,
                             varying=varying,
+                            ordering={
+                                iteration_symbol(name)
+                                if name in lanes | chunks
+                                else loop_symbol(name)
+                                for name in own.get(tensor, ())
+                            },
                         )
                     }
                 else:

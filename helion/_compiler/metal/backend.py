@@ -1023,6 +1023,9 @@ class MetalBackend(Backend):
         self.mpp_lines_off = False
         #: Retry without the local handoff if its lane schedule or scratch fails.
         self.materialized_dots_off = False
+        #: Whether this pass disables MPP in-register accumulator carries across
+        #: sibling K loops (``MetalRetry``, set after ``MppCarryUnavailable``).
+        self.mpp_carry_off = False
         self._tid_axes: set[int] = set()
         # Set by ``pre_codegen`` (see ``allows_elided_tile_mask``), and
         # cleared by ``create_loop_strategy`` because strategies of the next
@@ -2265,6 +2268,7 @@ class MetalBackend(Backend):
                     and metal_mpp_stage_nibbles(config) in (1, 3)
                 ),
                 allow_materialized_dots=not self.materialized_dots_off,
+                allow_mpp_carry=not self.mpp_carry_off,
             )
             self.mpp_plan_refused = False
             self.mpp_plan_views = self.mpp_plan_narrow and reads_narrowed_views(

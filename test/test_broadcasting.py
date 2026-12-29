@@ -16,7 +16,6 @@ from helion._testing import onlyBackends
 from helion._testing import skipIfPallas
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfTileIR
-from helion._testing import skipIfXPU
 from helion._testing import skipUnlessBlockPtr
 import helion.language as hl
 from helion.runtime.settings import _get_backend
@@ -183,7 +182,6 @@ class TestBroadcasting(RefEagerTestBase, TestCase):
         torch.testing.assert_close(out, torch.stack([i >> j[:, 0:1], i << j[0:1, :]]))
 
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
-    @skipIfXPU("Type promotion issue on XPU backend")
     def test_python_float_promotion(self):
         # Repro for https://github.com/pytorch/helion/issues/493
         # Python floats should follow PyTorch type promotion (no unintended fp64 upcast)

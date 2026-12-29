@@ -2708,16 +2708,17 @@ def while_pre_cvt(
 
 
 @helion.kernel(**S)
-def maxdim_pre(x: torch.Tensor, y: torch.Tensor, d2: torch.Tensor) -> torch.Tensor:
-    """A row maximum by ``torch.max`` over a dim, a node with two outputs."""
+def topk_pre(x: torch.Tensor, y: torch.Tensor, d2: torch.Tensor) -> torch.Tensor:
+    """A row maximum by ``torch.topk``, a node with two outputs (``torch.max``
+    over a dim is traced as two nodes, ``argmax`` and ``amax``)."""
     m, k = x.shape
     _, n = y.shape
     out = torch.empty([m, n], dtype=torch.float32, device=x.device)
     for tm, tn in hl.tile([m, n]):
-        mx, _idx = torch.max(d2[tm, :], -1)
+        mx, _idx = torch.topk(d2[tm, :], 1, dim=-1)
         acc = hl.zeros([tm, tn], dtype=torch.float32)
         for tk in hl.tile(k):
-            a = (mx[:, None] + hl.zeros([tm, tk], dtype=torch.float32)).to(x.dtype)
+            a = (mx + hl.zeros([tm, tk], dtype=torch.float32)).to(x.dtype)
             acc = torch.addmm(acc, a, y[tk, tn])
         out[tm, tn] = acc
     return out
@@ -5858,7 +5859,7 @@ class TestMppFloatStagingRejects(_FloatStagingCase):
         ):
             self._rejects_at(kernel, args, (None,), f"from {source}, {_NOT_FOLLOWED}")
         self._rejects_at(
-            maxdim_pre,
+            topk_pre,
             (x, y, torch.randn(48, 16, device=DEVICE)),
             (None,),
             _NOT_FOLLOWED,
@@ -8781,7 +8782,7 @@ class TestMppLaneJamRejects(_MppCase):
                 None,
                 "lane reduction beside a statement the split cannot schedule",
             )
-        if coop_layout.gpu_family() == "M5":
+        if coop_layout.gpu_family() in ("M5", "M6"):
             out, _, _ = _run(row_sum, (self.x, y), None)
             _close(out, (_d(self.x) @ _d(y)).sum(-1))
 
@@ -11228,13 +11229,18 @@ class TestMppInt8(_MppCase):
         self._exact(out, x.cpu().double() @ nibbles.double())
 
     def test_fragment_config(self) -> None:
-        """Fragments refuse int8 operands, so under a fragment config the
-        kernel's hl.dot calls keep the scalar contraction."""
+        """8x8 fragments refuse int8 operands, so under a fragment config the
+        kernel's hl.dot calls keep the scalar contraction; a GPU with neural
+        accelerators runs them on the 16x16 atom.  Both are exact."""
         x, y = self.x, self.y
         config = helion.Config(block_sizes=[32, 16, 32], metal_matmul="fragment")
-        out, code, _ = _run(i8_int_acc, (x, y), config)
-        self.assertIn("dot_product", code)
-        self.assertNotIn("_helion_mpp_run(", code)
+        out, code, msl = _run(i8_int_acc, (x, y), config)
+        if fast_half_inputs():
+            self.assertNotIn("dot_product", code)
+            self.assertIn("_nax_op.run(", msl)
+        else:
+            self.assertIn("dot_product", code)
+            self.assertNotIn("_helion_mpp_run(", code)
         self._exact(out, _mm(x, y))
 
 

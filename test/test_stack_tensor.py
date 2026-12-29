@@ -810,6 +810,10 @@ class TestStackTensor(RefEagerTestDisabled, TestCase):
                     mask = active[:, None, None].expand(-1, disabled.size(1), -1)
                 elif mode == "numeric":
                     mask = (codes[0, :, None] * 3 % 5) < 3
+                elif mode == "folded":
+                    signed = codes[0, :, None].long() - 2
+                    signed = ((signed + 2**31) & 0xFFFFFFFF) - 2**31
+                    mask = torch.where(signed < 0, -signed - 1, signed) < 1
                 elif mode == "fp8":
                     mask = codes[0, :, None].float() < 0.0
                 elif mode == "indexed":
@@ -844,7 +848,7 @@ class TestStackTensor(RefEagerTestDisabled, TestCase):
         active = torch.tensor([True, False], device=DEVICE)
         codes = torch.tensor([[4, 1], [7, 1]], dtype=torch.int32, device=DEVICE)
         values = torch.stack(members).view(2, 2, 4)[:, :, 2]
-        for mode in ("row", "numeric", "snapshot", "indexed", "ramp", "fp8"):
+        for mode in ("row", "numeric", "folded", "snapshot", "indexed", "ramp", "fp8"):
             disabled = torch.tensor([[False, True], [True, False]], device=DEVICE)
             backing = torch.full((2, 2, 34), -73, dtype=torch.int32, device=DEVICE)
             input_codes = codes
@@ -857,6 +861,9 @@ class TestStackTensor(RefEagerTestDisabled, TestCase):
                 mask = active[:, None]
             elif mode == "numeric":
                 mask = (codes[:1] * 3 % 5) < 3
+            elif mode == "folded":
+                signed = codes[:1] - 2
+                mask = torch.where(signed < 0, -signed - 1, signed) < 1
             elif mode == "indexed":
                 indices = torch.where(~disabled[0], codes[1], 0).long() % 2
                 mask = ~disabled[:1].index_select(1, indices)
@@ -1711,9 +1718,9 @@ class TestStackTensorOwnershipCPU(TestCase):
 
         from test.cute_population_contracts import _target
 
-        from helion._compiler.cute.local_atomic import _reachable_graphs
         from helion._compiler.cute.register_loads import host_load_is_readonly
         from helion._compiler.cute.register_loads import lane_private_load
+        from helion._compiler.device_ir import reachable_graphs
         from helion._testing.cute_codegen import cpu_bind
         from helion._testing.cute_codegen import forbid_native_compile
         from helion._testing.cute_codegen import mock_cuda_unavailable
@@ -1736,7 +1743,7 @@ class TestStackTensorOwnershipCPU(TestCase):
                         code = bound.to_code(bound.config_spec.default_config())
                         self.assertTrue(code)
                         host = bound.host_function
-                        graphs = _reachable_graphs(host.device_ir.graphs)
+                        graphs = reachable_graphs(host.device_ir.graphs)
                         loads = [
                             node
                             for graph in graphs

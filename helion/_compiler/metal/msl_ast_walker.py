@@ -1092,7 +1092,25 @@ def _emit_coop_acc(
             state.split,
         )
         state.coop_bits[name] = (bits, acc_dtype)
-    if seed is None:
+    carry = next(
+        (ast.literal_eval(k.value) for k in call.keywords if k.arg == "carry"), None
+    )
+    if carry is not None:
+        carry_src = state.coop.get(carry, carry)
+        assert (
+            atom is None
+            and name in state.coop_ops
+            and carry_src in state.coop_ops
+            and state.coop_ops[name] == state.coop_ops[carry_src]
+        ), (name, carry_src)
+        parts += [
+            f"{pad}#pragma clang loop unroll(full)",
+            (
+                f"{pad}for (ushort _e = 0; _e < {name}.get_capacity(); _e++) "
+                f"{name}[_e] = {carry_src}[_e];"
+            ),
+        ]
+    elif seed is None:
         value = f"{float(fill)!r}f" if acc_dtype == "float" else repr(int(fill))
         if bits is not None:
             value = f"as_type<{acc_dtype}>({float(fill)!r}f)"

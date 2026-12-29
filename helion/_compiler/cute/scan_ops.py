@@ -186,7 +186,7 @@ def _(state: CodegenState) -> ast.AST | list[ast.AST]:
     env = CompileEnvironment.current()
 
     dtype_str = env.backend.dtype_str(input_tensor.dtype)
-    index_dtype = env.backend.dtype_str(env.index_dtype)
+    index_dtype = env.index_type()
     out_pos = state.device_function.new_var("scan_out_pos")
     scan_i = state.device_function.new_var("scan_i")
     acc = state.device_function.new_var("scan_acc")
@@ -765,7 +765,7 @@ def _cute_codegen_serial_scan(
         assert isinstance(load, CuteSortableLoad)
         loads.append(load)
 
-    index_dtype = env.backend.dtype_str(env.index_dtype)
+    index_dtype = env.index_type()
     out_pos = state.device_function.new_var("scan_out_pos")
     scan_i = state.device_function.new_var("scan_i")
     include = state.device_function.new_var("scan_include")
@@ -1000,7 +1000,7 @@ def cute_rank_sort_lines(
 
     env = CompileEnvironment.current()
     dtype_str = env.backend.dtype_str(load.dtype)
-    index_dtype = env.backend.dtype_str(env.index_dtype)
+    index_dtype = env.index_type()
     new_var = state.device_function.new_var
     sorted_value = new_var("sorted_vals")
     sorted_index = new_var("sorted_indices")

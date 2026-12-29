@@ -12,9 +12,11 @@ import ast
 import inspect
 import operator
 from typing import TYPE_CHECKING
+from typing import Literal
 from typing import cast
 
 import torch
+from torch._prims_common import is_integer_dtype
 
 from ...language import _decorators
 from ...language.scan_ops import _associative_scan
@@ -28,7 +30,204 @@ from .tracing_ops import _tile_mask_expr
 from .tracing_ops import _typed_mask_literal
 
 if TYPE_CHECKING:
+    from ..device_ir import DeviceIR
     from ..inductor_lowering import CodegenState
+
+
+def simplify_combine_views(device_ir: DeviceIR) -> None:
+    """Triton passes scalar slots to a scan or reduction callback.
+
+    Keep just the elements needed for the result of one combine. Views
+    of uniform values share a single element, while different selections
+    from a range may need different scalar expressions.
+    """
+    from ..device_ir import HelperFunctionGraphInfo
+
+    for info in device_ir.graphs:
+        if isinstance(info, HelperFunctionGraphInfo):
+            _simplify_combine_views(info.graph)
+
+
+_ATEN = torch.ops.aten
+_UNIFORM_VIEWS = frozenset(
+    {
+        _ATEN.unsqueeze.default,
+        _ATEN.squeeze.default,
+        _ATEN.squeeze.dim,
+        _ATEN.squeeze.dims,
+        _ATEN.view.default,
+        _ATEN.reshape.default,
+        _ATEN._unsafe_view.default,
+        _ATEN.permute.default,
+        _ATEN.transpose.int,
+        _ATEN.t.default,
+        _ATEN.expand.default,
+        _ATEN.repeat.default,
+        _ATEN.select.int,
+        _ATEN.slice.Tensor,
+        _ATEN.alias.default,
+        _ATEN.detach.default,
+    }
+)
+
+
+def _source_lane(node: torch.fx.Node, source: torch.fx.Node, lane: int) -> int:
+    """Map a flat result position back to the corresponding input element."""
+    from ..tensor_utils import exact_tensor_factories
+
+    shape = node.meta["val"].shape
+    sizes = source.meta["val"].shape
+    if node.target in _UNIFORM_VIEWS and node.target is not _ATEN.repeat.default:
+        # Replay the view on contiguous metadata. Each storage offset then
+        # names a logical input position, even for a slice of a transpose.
+        op = node.target
+        assert isinstance(op, torch._ops.OpOverload)
+        with exact_tensor_factories():
+            base = torch.empty(sizes, device="meta")
+            view = op(base, *node.args[1:], **node.kwargs)
+        offset = view.storage_offset()
+        for size, stride in zip(reversed(shape), reversed(view.stride()), strict=True):
+            lane, index = divmod(lane, size)
+            offset += index * stride
+        return offset
+
+    # Pointwise broadcasting and repeat both align from the right.
+    offset, stride = 0, 1
+    for size, extent in zip(reversed(sizes), reversed(shape), strict=False):
+        lane, index = divmod(lane, extent)
+        offset += (index % size) * stride
+        stride *= size
+    return offset
+
+
+def _select_combine_lanes(graph: torch.fx.Graph, varying: set[torch.fx.Node]) -> None:
+    """Specialize only the demanded lanes, without materializing a range."""
+    selected: dict[tuple[torch.fx.Node, int], torch.fx.Node] = {}
+
+    def select(node: torch.fx.Node, lane: int = 0) -> torch.fx.Node:
+        if node not in varying:
+            return node
+        if (node, lane) not in selected:
+            copy = graph.node_copy(
+                node, lambda arg: select(arg, _source_lane(node, arg, lane))
+            )
+            if node.target is torch.ops.prims.iota.default:
+                start, step = node.kwargs["start"], node.kwargs["step"]
+                assert isinstance(start, int) and isinstance(step, int)
+                copy.kwargs = {**copy.kwargs, "start": start + lane * step}
+            selected[node, lane] = copy
+        return selected[node, lane]
+
+    output = graph.output_node()
+    with graph.inserting_before(output):
+        output.args = torch.fx.map_arg(output.args, select)
+    graph.eliminate_dead_code()
+
+
+def _simplify_combine_views(graph: torch.fx.Graph) -> None:
+    if not any(
+        n.target in _UNIFORM_VIEWS or n.target is _ATEN.where.self for n in graph.nodes
+    ):
+        return
+    slice_input = any(n.meta["val"].ndim for n in graph.find_nodes(op="placeholder"))
+    varying: set[torch.fx.Node] = set()
+    for node in graph.nodes:
+        if node.op == "output":
+            continue
+        value = node.meta.get("val")
+        if not isinstance(value, torch.Tensor) or any(
+            type(d) is not int or d <= 0 for d in value.shape
+        ):
+            return
+        if value.numel() != 1 and (
+            node.op == "placeholder" or any(user.op == "output" for user in node.users)
+        ):
+            return
+        # A [1] placeholder stands for a whole scan slice. Only fold its
+        # singleton views when every operand stays dimensioned. A squeeze
+        # to rank zero in the trace may leave the real slice dimensioned,
+        # which changes type promotion (notably for torch.where).
+        if slice_input and (not value.ndim or value.numel() != 1):
+            return
+        if node.op == "placeholder":
+            continue
+        op = node.target
+        if op is torch.ops.prims.iota.default:
+            if value.numel() != 1:
+                if not all(isinstance(node.kwargs[k], int) for k in ("start", "step")):
+                    return
+                varying.add(node)
+            continue
+        if (
+            not isinstance(op, torch._ops.OpOverload)
+            or op._schema.is_mutable
+            or torch.Tag.nondeterministic_seeded in op.tags
+            or (
+                op not in _UNIFORM_VIEWS
+                and torch.Tag.pointwise not in op.tags
+                and op
+                not in (
+                    torch.ops.prims.convert_element_type.default,
+                    _ATEN.full.default,
+                    _ATEN.scalar_tensor.default,
+                )
+            )
+        ):
+            return
+        if varying.intersection(node.all_input_nodes):
+            varying.add(node)
+    if varying:
+        _select_combine_lanes(graph, varying)
+    for node in list(graph.nodes):
+        if node.target in _UNIFORM_VIEWS:
+            source = node.args[0]
+            assert isinstance(source, torch.fx.Node)
+            # Preserve the distinction between scalar and dimensioned
+            # operands for dtype promotion, even though both are passed
+            # as scalars by Triton. Do not emit a reshape for that edge.
+            if bool(node.meta["val"].ndim) == bool(source.meta["val"].ndim):
+                node.replace_all_uses_with(source)
+                graph.erase_node(node)
+                continue
+            node.meta["singleton_combine_view"] = True
+        elif node.target is torch.ops.prims.iota.default:
+            from ..inductor_lowering_extra import _wrapped_integer
+
+            start = node.kwargs["start"]
+            dtype = node.meta["val"].dtype
+            # arange wraps an out-of-range start in its integer dtype.
+            # Some interpreter constant builders require it in range.
+            if isinstance(start, int) and is_integer_dtype(dtype):
+                start = _wrapped_integer(start, dtype)
+            node.target = _ATEN.full.default
+            node.args = ([], start)
+            node.kwargs = {k: node.kwargs[k] for k in ("dtype", "device")}
+        elif node.target is _ATEN.full.default:
+            # Generate a scalar constant while retaining the logical
+            # rank for consumers' dtype promotion.
+            node.update_arg(0, [])
+        elif node.target is _ATEN.where.self:
+            _promote_combine_where(graph, node)
+        if node.op == "call_function" and node.meta["val"].shape not in ((), (1,)):
+            node.meta["val"] = node.meta["val"].new_empty((1,))
+            node.meta.pop("tensor_meta", None)
+
+
+def _promote_combine_where(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
+    # tl.where sees two scalar slots, so it cannot reconstruct PyTorch's
+    # promotion of a dimensioned operand with a zero-dimensional one.
+    dtype = node.meta["val"].dtype
+    for i in (1, 2):
+        arm = node.args[i]
+        if not isinstance(arm, torch.fx.Node) or arm.meta["val"].dtype == dtype:
+            continue
+        with graph.inserting_before(node):
+            promoted = graph.call_function(
+                torch.ops.prims.convert_element_type.default, (arm, dtype)
+            )
+        promoted.meta["val"] = arm.meta["val"].to(dtype)
+        promoted.meta["location"] = node.meta["location"]
+        node.update_arg(i, promoted)
 
 
 @_decorators.codegen(_associative_scan, "triton")
@@ -74,11 +273,15 @@ def _(state: CodegenState) -> ast.AST | list[ast.AST]:
             bool(is_tuple_input) or valid is not None,
             preserve_suffix=True,
         )
+    shape = [*state.proxy_tensor_arg(1).size()]
+    axis = state.tile_strategy.physical_dim(shape, cast("int", dim))
+    if axis < 0:
+        # The interpreter compares the axis with a nonnegative coordinate
+        # when looking up the previous element of a custom scan.
+        axis += len(state.tile_strategy.physical_dims(shape))
     scan_expr = _create_scan_expression(
         input_tensor,
-        state.tile_strategy.physical_dim(
-            [*state.proxy_tensor_arg(1).size()], cast("int", dim)
-        ),
+        axis,
         helper_func_name,
         bool(reverse),
     )
@@ -94,9 +297,9 @@ def _(state: CodegenState) -> ast.AST | list[ast.AST]:
 
 
 def _literal_scan_mask(
-    state: CodegenState, tensor: torch.Tensor, dim: int
+    state: CodegenState, tensor: torch.Tensor, dim: int, *, extent: int | None = None
 ) -> str | None:
-    size = tensor.size(dim)
+    size = tensor.size(dim) if extent is None else extent
     # Materialized literal axes such as a three-input stack have no tile
     # mask. Only its own physical axis can be compared to the literal.
     if not isinstance(size, int) or size <= 0 or size.bit_count() == 1:
@@ -191,6 +394,89 @@ def _with_validity(
     return operands, name
 
 
+def _scan_extent(
+    node: object, dim: int
+) -> int | torch.SymInt | Literal["block"] | None:
+    """Recover a declared literal width or a tile's live axis.
+
+    An operand's tile symbol alone is ambiguous. A factory declared
+    with tile.block_size uses the same symbol as a load of the live tile.
+    Only use that symbol when the axis comes from actual tile positions.
+    """
+    from ...language.creation_ops import full
+    from ...language.memory_ops import load
+    from ...language.tile_ops import tile_index
+    from ..indexing_strategy import LANE_PRESERVING_OPS
+    from ..indexing_strategy import _captured_value
+    from ..indexing_strategy import is_tile_subscript
+    from ..indexing_strategy import value_dim_positions
+
+    if not isinstance(node, torch.fx.Node):
+        return None
+    env = CompileEnvironment.current()
+    block = env.get_block_id(node.meta["val"].size(dim))
+    pending = [(node, dim)]
+    seen: set[tuple[torch.fx.Node, int]] = set()
+    lengths: set[int] = set()
+    block_factory = False
+    while pending:
+        current, axis = pending.pop()
+        if (current, axis) in seen:
+            continue
+        seen.add((current, axis))
+        value = current.meta.get("val")
+        if not isinstance(value, torch.Tensor) or axis < 0:
+            continue
+        if current.target in (load, tile_index):
+            size = value.size(axis)
+            if block is None or env.get_block_id(size) != block:
+                continue
+            if current.target is tile_index:
+                return size
+            index = current.args[1]
+            assert isinstance(index, (tuple, list))
+            positions = value_dim_positions(index)
+            if len(positions) == value.ndim and is_tile_subscript(
+                index[positions[axis]]
+            ):
+                return size
+        elif current.target in (full, _ATEN.full.default):
+            shape = current.args[0]
+            if isinstance(shape, (list, tuple)) and axis < len(shape):
+                size = shape[axis]
+                if isinstance(size, int) and size > 1:
+                    lengths.add(size)
+                elif (
+                    block is not None
+                    and env.get_block_id(value.size(axis)) == block
+                    and "full_block_axes" in current.meta
+                ):
+                    if axis not in current.meta["full_block_axes"]:
+                        return value.size(axis)
+                    block_factory = True
+        elif (capture := _captured_value(current)) is not None:
+            if capture[1] is None:
+                pending.append((capture[0], axis))
+        elif current.target in LANE_PRESERVING_OPS:
+            source = current.args[0]
+            assert isinstance(source, torch.fx.Node)
+            original = source.meta["val"]
+            if value.ndim == original.ndim and env.known_equal(
+                value.size(axis), original.size(axis)
+            ):
+                pending.append((source, axis))
+        elif (
+            isinstance(current.target, torch._ops.OpOverload)
+            and torch.Tag.pointwise in current.target.tags
+        ):
+            for arg in current.all_input_nodes:
+                if isinstance(source := arg.meta.get("val"), torch.Tensor):
+                    pending.append((arg, axis + source.ndim - value.ndim))
+    if lengths:
+        return lengths.pop() if len(lengths) == 1 else None
+    return "block" if block_factory else None
+
+
 def _scan_valid_lanes(
     state: CodegenState, dim: int, reverse: bool
 ) -> tuple[str | None, str | None]:
@@ -227,24 +513,54 @@ def _scan_valid_lanes(
             if env.resolve_block_id(tensor.size(dim)) is not None
             else None
         )
-        masks.append(registered_scan)
         # One operand can have just the padded physical width, while another
         # still identifies the literal scan extent. A tuple has one shared
         # validity flag, so only a unique proven predicate can be applied.
         operands = value if isinstance(value, (tuple, list)) else (tensor,)
         physical_axes = state.tile_strategy.physical_dims(list(tensor.shape))
-        compatible = [
-            operand
-            for operand in operands
+        compatible = {
+            i: operand
+            for i, operand in enumerate(operands)
             if isinstance(operand, torch.Tensor)
             and operand.ndim == tensor.ndim
             and state.tile_strategy.physical_dims(list(operand.shape)) == physical_axes
-        ]
+        }
         literals = {
             predicate
-            for operand in compatible
+            for operand in compatible.values()
             if (predicate := _literal_scan_mask(state, operand, dim)) is not None
         }
+        if any(
+            env.get_block_id(operand.size(dim)) is not None
+            for operand in compatible.values()
+        ):
+            assert state.fx_node is not None
+            inputs = state.fx_node.args[1]
+            if not isinstance(inputs, (list, tuple)):
+                inputs = (inputs,)
+            extents = {i: _scan_extent(inputs[i], dim) for i in compatible}
+            # A block-sized factory never proves a live tile mask.
+            # A different slot may still contribute one below.
+            if isinstance(extents[0], str):
+                registered_scan = None
+            tile_masks: dict[str, None] = {}
+            for i, operand in compatible.items():
+                extent = extents[i]
+                if isinstance(extent, torch.SymInt):
+                    if (mask := _scanned_lanes_valid(state, operand, dim)) is not None:
+                        tile_masks[mask] = None
+                elif (
+                    isinstance(extent, int)
+                    and (mask := _literal_scan_mask(state, operand, dim, extent=extent))
+                    is not None
+                ):
+                    literals.add(mask)
+            # Separately generated tiles can describe the same live lanes
+            # with different mask variables. All tuple slots participate
+            # together. Prefer a single static comparison when available.
+            if not literals and registered_scan is None and tile_masks:
+                suffix = " & ".join(f"({mask})" for mask in tile_masks)
+        masks.append(registered_scan)
         if len(literals) == 1:
             candidate = literals.pop()
             if (
@@ -335,7 +651,9 @@ def _scan_module_name(
     )
 
 
-def _bfloat16_scan_operator(state: CodegenState, *, multiply: bool) -> str:
+def _bfloat16_scan_operator(
+    state: CodegenState, op: type[ast.Add | ast.Mult | ast.Sub]
+) -> str:
     # A custom combine may mix integer slots, physical fp32 registers and
     # encoded bf16. Inspect both operands before choosing the interpreter path.
     word = _scan_module_name(state, "interpreted_bf16_combine_word")
@@ -354,15 +672,26 @@ def _bfloat16_scan_operator(state: CodegenState, *, multiply: bool) -> str:
         f"        dest[...] = {word}(a.item(), b.item(), multiply)\n",
         generated_helpers=True,
     )
-    base = "interpreted_bf16_mul" if multiply else "interpreted_bf16_add"
+    multiply = op is ast.Mult
+    base, symbol = {
+        ast.Add: ("interpreted_bf16_add", "+"),
+        ast.Mult: ("interpreted_bf16_mul", "*"),
+        ast.Sub: ("interpreted_bf16_sub", "-"),
+    }[op]
     name = _scan_module_name(state, base)
     check = interpreter_hasattr(state.device_function)
-    symbol = "*" if multiply else "+"
+    # A - B is A + (-B), including for signed zeros and infinities.
+    negate = (
+        "        right = (right.to(tl.uint16, bitcast=True) ^ 0x8000).to(tl.uint16).to(tl.bfloat16, bitcast=True)\n"
+        if op is ast.Sub
+        else ""
+    )
     state.codegen.ensure_module_statements(
         f"@triton.jit\ndef {name}(left, right):\n"
         f"    if tl.constexpr({check}(left, 'handle') and {check}(left.handle, 'data')"
         f" and {check}(right, 'handle') and {check}(right.handle, 'data')"
         " and left.dtype == tl.bfloat16 and right.dtype == tl.bfloat16):\n"
+        f"{negate}"
         "        if tl.constexpr(not left.type.is_block() and not right.type.is_block()):\n"
         f"            result = {word}(left.handle.data.item(), right.handle.data.item(), {multiply})\n"
         "            return tl.full([], result, tl.uint16).to(tl.bfloat16, bitcast=True)\n"
@@ -378,6 +707,69 @@ def _bfloat16_scan_operator(state: CodegenState, *, multiply: bool) -> str:
     return name
 
 
+def _bfloat16_unary(state: CodegenState, *, negate: bool) -> str:
+    """Negate bf16 words or round a numeric value to bf16 in the interpreter."""
+    base = "interpreted_bf16_neg" if negate else "interpreted_bf16_round"
+    name = _scan_module_name(state, base)
+    check = interpreter_hasattr(state.device_function)
+    if negate:
+        condition = "value.dtype == tl.bfloat16"
+        body = "        word = value.to(tl.uint16, bitcast=True) ^ 0x8000\n"
+        native = "-value"
+    else:
+        condition = "value.dtype != tl.bfloat16"
+        # A direct integer cast in the interpreter constructs the storage
+        # word instead of converting the number. Convert to fp32 first.
+        # The discarded low half rounds the bf16 significand to nearest
+        # even. Handle NaN separately so a payload cannot round to infinity.
+        body = (
+            "        single = value.to(tl.float32)\n"
+            "        bits = single.to(tl.uint32, bitcast=True)\n"
+            # Only an fp32 value exactly at a bf16 midpoint can round
+            # twice. Move one bit toward the original magnitude there.
+            "        if tl.constexpr(value.dtype == tl.float64 or value.dtype == tl.int32 or value.dtype == tl.uint32 or value.dtype == tl.int64 or value.dtype == tl.uint64):\n"
+            "            tie = (bits & 65535) == 32768\n"
+            # The midpoint itself fits back into the input type. A rounded
+            # integer endpoint (e.g. 2**63) might not, so clear non-ties.
+            "            exact = tl.where(tie, single, 0.0).to(value.dtype)\n"
+            "            down = tl.where(value < 0, value > exact, value < exact)\n"
+            "            up = tl.where(value < 0, value < exact, value > exact)\n"
+            "            bits = bits - (tie & down).to(tl.uint32) + (tie & up).to(tl.uint32)\n"
+            "        high = bits >> 16\n"
+            "        rounded = high + (((bits & 65535) + 32767 + (high & 1)) >> 16)\n"
+            "        word = tl.where((bits & 0x7fffffff) > 0x7f800000, 0x7fc0, rounded)\n"
+        )
+        native = "tl.cast(value, tl.bfloat16)"
+    state.codegen.ensure_module_statements(
+        f"@triton.jit\ndef {name}(value):\n"
+        f"    if tl.constexpr({check}(value, 'handle') and {check}(value.handle, 'data')"
+        f" and {condition}):\n"
+        f"{body}"
+        "        return word.to(tl.uint16).to(tl.bfloat16, bitcast=True)\n"
+        "    else:\n"
+        f"        return {native}",
+        generated_helpers=True,
+    )
+    return name
+
+
+def _bfloat16_widen(state: CodegenState) -> str:
+    """Keep subnormals even with an unpatched interpreter builder."""
+    name = _scan_module_name(state, "interpreted_bf16_widen")
+    check = interpreter_hasattr(state.device_function)
+    state.codegen.ensure_module_statements(
+        f"@triton.jit\ndef {name}(value):\n"
+        f"    if tl.constexpr({check}(value, 'handle') and {check}(value.handle, 'data')"
+        " and value.dtype == tl.bfloat16):\n"
+        "        word = value.to(tl.uint16, bitcast=True)\n"
+        "        return (word.to(tl.uint32) << 16).to(tl.float32, bitcast=True)\n"
+        "    else:\n"
+        "        return tl.cast(value, tl.float32)",
+        generated_helpers=True,
+    )
+    return name
+
+
 def _register_interpreted_arithmetic(
     state: CodegenState, graph_id: int, name: str
 ) -> str:
@@ -387,7 +779,7 @@ def _register_interpreted_arithmetic(
     if variant := manager.scan_word_operators.get(name):
         return variant[0]
     helper = state.get_graph(graph_id)
-    operations: dict[type[ast.operator], str] = {}
+    operations: dict[type[ast.AST] | str, str] = {}
     for node in helper.graph.nodes:
         value = node.meta.get("val")
         if (
@@ -397,6 +789,29 @@ def _register_interpreted_arithmetic(
         ):
             continue
         if node.target in (
+            operator.neg,
+            torch.neg,
+            torch.ops.aten.neg.default,
+            torch.ops.prims.neg.default,
+        ):
+            if ast.USub not in operations:
+                operations[ast.USub] = _bfloat16_unary(state, negate=True)
+            continue
+        if node.target in (
+            torch.ops.prims.convert_element_type.default,
+            torch.ops.aten._to_copy.default,
+        ):
+            if "tl.bfloat16" not in operations:
+                operations["tl.bfloat16"] = _bfloat16_unary(state, negate=False)
+            continue
+        if node.target in (
+            operator.sub,
+            torch.sub,
+            torch.ops.aten.sub.Tensor,
+            torch.ops.prims.sub.default,
+        ):
+            op = ast.Sub
+        elif node.target in (
             operator.add,
             torch.add,
             torch.ops.aten.add.Tensor,
@@ -413,7 +828,20 @@ def _register_interpreted_arithmetic(
         else:
             continue
         if op not in operations:
-            operations[op] = _bfloat16_scan_operator(state, multiply=op is ast.Mult)
+            operations[op] = _bfloat16_scan_operator(state, op)
+    if any(
+        isinstance(node.meta.get("val"), torch.Tensor)
+        and node.meta["val"].dtype == torch.bfloat16
+        for node in helper.graph.nodes
+    ) and any(
+        isinstance(node.meta.get("val"), torch.Tensor)
+        and node.meta["val"].dtype == torch.float32
+        for node in helper.graph.nodes
+    ):
+        operations["tl.float32"] = _bfloat16_widen(state)
+        # Promotion can also introduce a cast which has no FX node.
+        if "tl.bfloat16" not in operations:
+            operations["tl.bfloat16"] = _bfloat16_unary(state, negate=False)
     if not operations:
         return name
     scan_name = _scan_module_name(state, f"{name}_bf16_scan")
@@ -424,13 +852,39 @@ def _register_interpreted_arithmetic(
 class InterpretedScanArithmetic(ast.NodeTransformer):
     """Use numerical words for physical bf16 ops inside the scan callback."""
 
-    def __init__(self, operations: dict[type[ast.operator], str]) -> None:
+    def __init__(self, operations: dict[type[ast.AST] | str, str]) -> None:
         self.operations = operations
+
+    def visit_UnaryOp(self, node: ast.UnaryOp) -> ast.AST:
+        self.generic_visit(node)
+        if isinstance(node.op, ast.USub) and (name := self.operations.get(ast.USub)):
+            return expr_from_string(
+                "{op}({value})",
+                op=ast.Name(id=name, ctx=ast.Load()),
+                value=node.operand,
+            )
+        return node
+
+    def visit_Call(self, node: ast.Call) -> ast.AST:
+        self.generic_visit(node)
+        if (
+            len(node.args) == 2
+            and not node.keywords
+            and ast.unparse(node.func) == "tl.cast"
+        ):
+            dtype = ast.unparse(node.args[1])
+            if name := self.operations.get(dtype):
+                return expr_from_string(
+                    "{op}({value})",
+                    op=ast.Name(id=name, ctx=ast.Load()),
+                    value=node.args[0],
+                )
+        return node
 
     def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
         self.generic_visit(node)
         for op, name in self.operations.items():
-            if isinstance(node.op, op):
+            if isinstance(op, type) and isinstance(node.op, op):
                 return expr_from_string(
                     "{op}({left}, {right})",
                     op=ast.Name(id=name, ctx=ast.Load()),

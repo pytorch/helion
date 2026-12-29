@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
+from ..compile_environment import CompileEnvironment
 from .common import dedupe_configs
 
 if TYPE_CHECKING:
@@ -10,7 +11,6 @@ if TYPE_CHECKING:
 
     from ...runtime.config import Config
     from ..backend import Backend
-    from ..compile_environment import CompileEnvironment
     from ..device_ir import DeviceIR
     from .registry import AutotunerHeuristicType
     from .registry import CompilerHeuristicSpecializationFact
@@ -160,6 +160,25 @@ def compiler_seed_specialization_facts(
 
 
 def compiler_seed_configs(
+    env: CompileEnvironment,
+    device_ir: DeviceIR,
+) -> list[Config]:
+    """The compiler's seed configs for a bound kernel, after every heuristic
+    and the backend have registered their facts.
+
+    The bind and a backend's child compile call this inside ``env``. The
+    heuristics' fact hooks and seed functions and the backend's
+    post-processing read the current environment, so a call made while no
+    environment is active enters ``env`` around all of them. A stand-in for
+    an environment (a test's) is used as it is.
+    """
+    if CompileEnvironment.has_current() or not isinstance(env, CompileEnvironment):
+        return _compiler_seed_configs(env, device_ir)
+    with env:
+        return _compiler_seed_configs(env, device_ir)
+
+
+def _compiler_seed_configs(
     env: CompileEnvironment,
     device_ir: DeviceIR,
 ) -> list[Config]:

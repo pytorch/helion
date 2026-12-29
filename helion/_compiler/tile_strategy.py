@@ -1215,6 +1215,7 @@ class DeviceGridState(DeviceLoopOrGridState):
                 return self.wrap_body(body)
             for relocation in self.pending_relocations:
                 relocation.apply(body)
+                relocation.restore(body, self.strategy.fn)
             placement = self._full_nest(body, setup_by_lane, extents)
         elif backend.demote_grid_tile_vec_stores(self, body, placement):
             return self.wrap_body(body)
@@ -1404,6 +1405,10 @@ class TileStrategy:
         CuTe per-thread flattened tile) override it with the tile base.
         """
         return self.offset_var(block_idx)
+
+    def has_grid_origin(self, block_idx: int) -> bool:
+        """Whether the CTA's tile is a rectangle, with one first index along the axis."""
+        return True
 
     def grid_origin_var(self, block_idx: int) -> str:
         """Return the CTA's logical tile origin, without a thread/lane offset."""
@@ -2556,8 +2561,9 @@ class BlockSizeTileStrategy(TileStrategy):
                 ),
                 int,
             )
-            # If our block size is larger than the parent, then their will be gaps in the iteration space
-            and block_size <= parent_block_size
+            # If our block size is larger than the parent, then their will be gaps in the iteration space.
+            # A grid that steps down (a negative size) ends below the parent's end.
+            and 0 < block_size <= parent_block_size
         ):
             # Replace our end bound (a SymInt) will the parent loop's end bound
             return loop_info.end_expr
@@ -2824,6 +2830,9 @@ class FlattenedTileStrategy(BlockSizeTileStrategy):
                 "flattened loop does not have; leave flatten_loops off for it"
             )
         raise NotImplementedError("offset_var not used in FlattenedTileStrategy")
+
+    def has_grid_origin(self, block_idx: int) -> bool:
+        return block_idx in self._grid_origin_vars
 
     def grid_origin_var(self, block_idx: int) -> str:
         if block_idx not in self._grid_origin_vars:

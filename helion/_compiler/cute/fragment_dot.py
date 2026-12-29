@@ -17,6 +17,7 @@ from typing import cast
 import torch
 from torch.fx import Node
 
+from ... import exc
 from ...language import _tracing_ops
 from ...language import atomic_ops
 from ...language import memory_ops
@@ -24,7 +25,6 @@ from ..ast_extension import statement_from_string
 from ..inductor_lowering import PointwiseLowering
 from ..inductor_lowering import ReductionLowering
 from ..matmul_utils import _compute_out_dtype
-from ..matmul_utils import _needs_f32_accumulator
 from ..runtime_tensor_guards import tensors_have_proven_disjoint_storage
 from .fragment_context import DirectStoreSink
 from .fragment_context import Fragment
@@ -36,6 +36,8 @@ from .fragment_domain import rewrite_ownership
 from .fragment_dot_support import fragment_half_dot_supported
 from .fragment_dot_support import fragment_tf32_dot_supported
 from .fragment_memory import FragmentMemoryEmitter
+from .matmul_utils import cute_narrowed_product_dtype
+from .matmul_utils import cute_scalar_reduction_dtype
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -132,6 +134,19 @@ def _dot_output_domain(
     return domain
 
 
+class WholeTileProductsTooLarge(exc.Base):
+    """The padded operand copies of the products over whole tiles push the root
+    ``root_id`` past the shared memory of a CTA.
+
+    ``generate_ast`` generates the kernel again with these products of the root in
+    the scalar loop (``CuteEnvState.scalar_whole_tile_roots``).
+    """
+
+    def __init__(self, root_id: int) -> None:
+        super().__init__(root_id)
+        self.root_id = root_id
+
+
 class FragmentDotEmitter(FragmentMemoryEmitter):
     """``hl.dot`` over staged fragments, including native mma.sync paths."""
 
@@ -145,7 +160,13 @@ class FragmentDotEmitter(FragmentMemoryEmitter):
         self.held.append(value)
         padded = self.allocate(Fragment(padded_shape, value.dtype, lambda _: "0"))
         view = Fragment(
-            shape, value.dtype, padded.read, True, (padded,), padded.storage
+            shape,
+            value.dtype,
+            padded.read,
+            True,
+            (padded,),
+            padded.storage,
+            tile_reads=padded.tile_reads,
         )
         self.copy(value, view)
         self.held.pop()
@@ -165,17 +186,18 @@ class FragmentDotEmitter(FragmentMemoryEmitter):
             tuple(self.df.new_var("fragment_dot_axis") for _ in shape),
             self.df.new_var("fragment_dot_contracted"),
         )
-        out_dtype = cast("torch.dtype | None", node.args[3]) or _compute_out_dtype(
-            lhs.dtype, rhs.dtype, acc.dtype if acc is not None else None
+        requested = cast("torch.dtype | None", node.args[3])
+        acc_dtype = acc.dtype if acc is not None else None
+        # The dtype the product takes ahead of the accumulation, if the sum has
+        # another; the result has the accumulator's.
+        narrowed = cute_narrowed_product_dtype(
+            lhs.dtype, rhs.dtype, acc_dtype, requested
         )
+        out_dtype = acc_dtype or requested or _compute_out_dtype(lhs.dtype, rhs.dtype)
         # A narrow float accumulator still sums in fp32 and rounds once, as
         # the other hl.dot lowerings do.
-        compute_dtype = (
-            torch.float32
-            if _needs_f32_accumulator(lhs.dtype, rhs.dtype)
-            or (out_dtype.is_floating_point and out_dtype.itemsize < 4)
-            else out_dtype
-        )
+        compute_dtype = cute_scalar_reduction_dtype(lhs.dtype, rhs.dtype, out_dtype)
+        assert compute_dtype is not None
         left_fake = cast("torch.Tensor", cast("Node", node.args[0]).meta["val"])
         mma_contraction = self.mma_contraction(
             node, lhs, rhs, acc, shape, left_fake, compute_dtype
@@ -260,7 +282,9 @@ class FragmentDotEmitter(FragmentMemoryEmitter):
         def contract(coords: tuple[str, ...]) -> None:
             total = self.df.new_var("fragment_dot")
             k = self.df.new_var("fragment_k")
-            initial = acc.broadcast(coords) if acc is not None else "0"
+            initial = (
+                acc.broadcast(coords) if acc is not None and narrowed is None else "0"
+            )
             self.emit(f"{total} = {self.cast(initial, compute_dtype)}")
             # All operands are in shared memory, so this serial per-output
             # contraction has ordinary IEEE FP32 multiplication and addition.
@@ -276,7 +300,17 @@ class FragmentDotEmitter(FragmentMemoryEmitter):
                 self.emit(
                     f"{total} = {total} + {self.cast(left, compute_dtype)} * {self.cast(right, compute_dtype)}"
                 )
-            self.emit(f"{result.read(coords)} = {self.cast(total, out_dtype)}")
+            sum_dtype = compute_dtype
+            if acc is not None and narrowed is not None:
+                product = self.cast(total, narrowed, sum_dtype)
+                # A 16-bit float accumulator is rounded once, after the addition.
+                sum_dtype = cute_scalar_reduction_dtype(None, None, acc.dtype)
+                assert sum_dtype is not None
+                start = self.cast(acc.broadcast(coords), sum_dtype)
+                total = f"{start} + {self.cast(product, sum_dtype, narrowed)}"
+            self.emit(
+                f"{result.read(coords)} = {self.cast(total, out_dtype, sum_dtype)}"
+            )
 
         self.elements(shape, contract)
         self.held.pop()
@@ -330,14 +364,16 @@ class FragmentDotEmitter(FragmentMemoryEmitter):
         """The contraction length when it is a compile-time constant.
 
         ``logical_axis_extent`` intersects the staged capacity with the live
-        bound of a tiled axis: a per-CTA boundary (``offsets``) is dynamic and
-        declines, a static reduction extent clips the capacity.
+        bound of a tiled axis: that of a tile that can be partial (``offsets``) is
+        dynamic and declines, a static reduction extent clips the capacity.  A
+        whole tile declines too where ``whole_tile_products`` is off.
         """
         bid = self.env.resolve_block_id(fake.shape[-1])
         if bid is None:
             return capacity
         if bid in self.offsets:
-            return None
+            whole = self.whole_tile_products and self.whole_tile_width(bid) == capacity
+            return capacity if whole else None
         if self.env.block_sizes[bid].reduction:
             extent = self.static_extent(self.env.block_sizes[bid].numel)
             return None if extent is None else min(capacity, extent)
@@ -374,6 +410,8 @@ class FragmentDotEmitter(FragmentMemoryEmitter):
         contraction = self.static_contraction(left_fake, lhs.shape[-1])
         if contraction is None or contraction <= 0:
             return None
+        if self.env.resolve_block_id(left_fake.shape[-1]) in self.offsets:
+            self.used_whole_tile_products = True
         return contraction
 
     def host_storages_disjoint(self, left: torch.Tensor, right: torch.Tensor) -> bool:
@@ -491,47 +529,46 @@ class FragmentDotEmitter(FragmentMemoryEmitter):
     ) -> None:
         """Write one lane's four ``mma.sync`` results through the sink's
         window: the two adjacent columns of a row leave as one aligned vector
-        store when the window is a proved packet walk, else as two scalar
-        stores.  Each value takes the dot's result dtype and then the
-        tensor's, exactly as the staged tile and its store did."""
-        assert sink.address is not None and sink.dtype is not None
-        itemsize = sink.dtype.itemsize
-        scalar = self.dtype(sink.dtype)
+        store when the window is a proved packet walk and the launched output
+        has the required alignment, else as two scalar stores. Each value takes
+        the dot's result dtype and then the tensor's, as the staged tile did."""
+        assert sink.address is not None and sink.tensor is not None
+        address = sink.address
+        dtype = sink.tensor.value.dtype
+        scalar = self.dtype(dtype)
         paired = sink.lanes is not None and sink.lanes % 2 == 0 and cols % 2 == 0
 
         def value(name: str) -> str:
-            return self.cast(self.cast(name, out_dtype), sink.dtype)
+            return self.cast(self.cast(name, out_dtype), dtype)
+
+        def guarded_address(coords: tuple[str, ...]) -> tuple[str, str]:
+            pointer, mask = address(coords)
+            r, col = coords[-2:]
+            return pointer, self.predicate(
+                [mask, *self.in_bounds(r, rows, 16), *self.in_bounds(col, cols)]
+            )
 
         for first in (0, 2):
             (r, c0), (_, c1) = slots[first], slots[first + 1]
             if not paired:
                 for name, c in zip(accs[first : first + 2], (c0, c1), strict=True):
-                    pointer, mask = sink.address((*batch, r, c))
-                    guard = self.predicate(
-                        [mask, *self.in_bounds(r, rows, 16), *self.in_bounds(c, cols)]
-                    )
+                    pointer, guard = guarded_address((*batch, r, c))
                     self.emit(f"if {guard}:\n    {pointer}.store({value(name)})")
                 continue
-            # ``c0`` is even and the packet proof makes every even column of
-            # the window ``2 * itemsize``-aligned; ``cols`` is even, so the
-            # pair is in bounds together.
-            pointer, mask = sink.address((*batch, r, c0))
-            guard = self.predicate(
-                [mask, *self.in_bounds(r, rows, 16), *self.in_bounds(c0, cols)]
-            )
             packet = self.df.new_var("fragment_mma_packet")
             self.emit(
                 f"{packet} = cute.make_rmem_tensor(cute.make_layout((2,)), {scalar})"
             )
             self.emit(f"{packet}[0] = {value(accs[first])}")
             self.emit(f"{packet}[1] = {value(accs[first + 1])}")
-            atom = (
-                "cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), "
-                f"{scalar}, num_bits_per_copy={16 * itemsize})"
-            )
-            self.emit(
-                f"if {guard}:\n"
-                f"    cute.copy({atom}, {packet}, cute.make_tensor({pointer}.align({2 * itemsize}), cute.make_layout((2,))))"
+            self.copy_host_packet(
+                sink.tensor,
+                guarded_address,
+                (*batch, r, c0),
+                packet,
+                dtype,
+                2,
+                store=True,
             )
 
     def emit_mma(

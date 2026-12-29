@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import enum
 import functools
@@ -716,7 +717,7 @@ class MemoryOpFact(NamedTuple):
     # ``table[ids[tile], :]``, k for k ids per token. Such an op is addressed once per index
     # element, however long the gathered axis is, so its footprint is this, not
     # ``subscript_extents`` or ``accessed_numel``. A scalar subscript selects one element, a
-    # grid index included (``subscript_extents`` charges other ops a grid index's whole axis).
+    # grid index included.
     # ``None`` for any other op, and for a region without such a numel: one that is not linear
     # in a tunable block size (a size of ``tile // 2``, or two index tensors over one tile), or
     # one that depends on a registered tunable.
@@ -772,6 +773,9 @@ class MemoryOpFact(NamedTuple):
     #   store-value-of-a-tiles-block-over-a-whole-dim). An operand's dim of
     #   one element broadcasts, and is no such dim.
     relied_block_ids: tuple[int, ...] = ()
+    # For a region sized by registered tunables, the initial width for
+    # warp selection. Other widths must still fit the register budget.
+    default_gather_numel: int | None = None
 
 
 class AccumulatorFact(NamedTuple):
@@ -1430,6 +1434,12 @@ class ConfigSpec:
         # row holds several packets per thread only where they fit
         # (``fits_row_packets``).
         self.cute_row_itemsizes: dict[int, int] = {}
+        # The full slices that threads can move in packets (``slices_in_packets``), in
+        # a kernel of one root loop that loads, computes elementwise and stores: no
+        # reduction combines the threads of a slice, and no view reads it through
+        # another dim, so any number of threads can take it, on an axis of its own or
+        # on that of another one of them (``plan_axis_partner``).
+        self.cute_packed_slices: frozenset[int] = frozenset()
         # Non-reduction tiles that execute simultaneously. Sibling loops and
         # separate roots reuse physical axes during CuTe launch planning.
         # Their paths (``cute_tile_loop_paths``), each with the reduction
@@ -1708,6 +1718,10 @@ class ConfigSpec:
         # ``cute_exact_div_form`` is tunable.
         self.cute_exact_division_sites = False
         self.cute_pair_lane_math_sites = False
+        # Set by DeviceIR analysis: a loop whose stores a block can tell to be
+        # masked off, all of them (``idle_blocks.has_idle_blocks``), so
+        # ``cute_end_idle_blocks`` is tunable.
+        self.cute_idle_block_sites = False
         # Set by DeviceIR analysis: a load through a computed or gathered
         # coordinate or with an ``extra_mask``
         # (``guarded_lanes.has_guarded_lane_sites``), so
@@ -1921,9 +1935,17 @@ class ConfigSpec:
         # (``Cache[Search]``, a direct construction).  Searches that exist
         # have laid the fields out, so nothing that decides which fields are
         # offered may read this flag (``unversioned_aot_bundle`` is theirs):
-        # it acts on the code that is generated and on what a config
-        # normalizes to.
+        # it acts on the code that is generated, on what a config
+        # normalizes to and on the seeds of the next flag.
         self.unversioned_aot_owner: bool = False
+        # Whether a heuristic planted seeds that it keeps out of an unversioned
+        # bundle, because they are only right with the inputs at the addresses,
+        # modulo a packet, that the binding has them at.  An AOT cache that takes
+        # the binding later has the seeds ranked again
+        # (``_rank_compiler_seeds_again``).  Other seeds with packets of an input
+        # do not set it and stay in a bundle (KNOWN_GAPS.md,
+        # aot-export-serves-other-input-classes).
+        self.seeds_rest_on_addresses: bool = False
         # A private initialization may replace only a local cooperative join.
         self.cute_local_grid_init_available: bool = False
         # Set only for a single native paired-attention root. The selected
@@ -2226,6 +2248,9 @@ class ConfigSpec:
         self.cute_fragment_threads_search_enabled = False
         self.cute_fragment_producer_cache_root_ids: frozenset[int] = frozenset()
         self.cute_fragment_producer_cache_search_enabled = False
+        self.cute_fragment_register_lanes_root_ids: frozenset[int] = frozenset()
+        self.cute_fragment_register_lanes_search_enabled = False
+        self.cute_fragment_register_warp_sums_search_enabled = False
         self.cute_fragment_register_load_root_ids: frozenset[int] = frozenset()
         self.cute_fragment_warp_scan_root_ids: frozenset[int] = frozenset()
         self.cute_fragment_warp_scan_requirements: tuple[
@@ -2504,6 +2529,14 @@ class ConfigSpec:
             if spec.persistent_reason is None
         }
 
+    def reduced_block_ids(self) -> frozenset[int]:
+        """The blocks that some reduction of the kernel reduces, as
+        ``TileStrategyDispatch.reduced_block_ids`` finds them for the code.  A
+        full slice that is only copied is in ``reduction_block_ids`` and not
+        here."""
+        fact = self.reduction_kernel_fact
+        return frozenset(r.block_id for r in fact.reductions) if fact else frozenset()
+
     @property
     def cute_tile_loop_paths(self) -> tuple[TileLoopPath, ...]:
         """The CuTe tile loop paths: the keys of
@@ -2514,6 +2547,11 @@ class ConfigSpec:
     @property
     def compiler_coverage_groups(self) -> tuple[CompilerCoverageGroup, ...]:
         return self._compiler_coverage_groups
+
+    def forget_compiler_coverage_groups(self) -> None:
+        """Take back the coverage of seeds that are about to be ranked again."""
+        self._compiler_coverage_groups = ()
+        self._compiler_coverage_fields = ()
 
     def register_compiler_coverage_group(self, group: CompilerCoverageGroup) -> None:
         """Register ranked coverage after ordinary facts/defaults/seeds are built.
@@ -2576,6 +2614,11 @@ class ConfigSpec:
             return
         indexing = config.get("indexing")
         if isinstance(indexing, list):
+            if len(indexing) <= max(self.store_indices, default=-1):
+                raise InvalidConfig(
+                    f"indexing={indexing!r} has no entry for some of the "
+                    "kernel's loads and stores"
+                )
             for i in self.store_indices:
                 indexing[i] = "tensor_descriptor"
 
@@ -3257,8 +3300,10 @@ class ConfigSpec:
                 (``BackendSearchSurface.keeps_wide_persistent_reduction``:
                 CuTe's unrolled masked row and wide vector row) normalizes as
                 without that layout: the thread budget rolls its None into
-                chunks.  ``BoundKernel.render_rolled_fallback`` renders a
-                config so when the backend refuses its persistent form.
+                chunks. On this retry CuTe also counts fixed tile threads
+                for a single rollable row that would otherwise stay
+                persistent. ``BoundKernel.render_rolled_fallback`` requests
+                this normalization after the backend refuses a render.
         """
         if isinstance(config, helion.Config):
             self.normalize(
@@ -3303,21 +3348,11 @@ class ConfigSpec:
             )
             self.warn_override_persistence_refused(refusal)
 
-    def _normalize_values(
-        self,
-        config: dict[str, object],
-        *,
-        _fix_invalid: bool,
-        _cute_register_tiles: bool,
-        _override_persistence: bool,
-        _wide_persistent_rows: bool,
+    def _use_own_names(
+        self, config: dict[str, object], *, fix_invalid: bool = False
     ) -> None:
-        """``normalize`` of a config's values, keeping the reductions the
-        override marks persistent where ``_override_persistence``, and those
-        the backend holds wide in registers where ``_wide_persistent_rows``."""
-        surface = self.search_surface
-        surface.normalize_entry(self, config, fix_invalid=_fix_invalid)
-
+        """Rename in ``config`` what it gives by another name of an option:
+        ``l2_grouping=4`` is ``l2_groupings=[4]``."""
         # ``cross_loop_schedule`` was the former public name. Accept old configs
         # only at this boundary, then keep ``cross_loop_pipeline`` as the sole
         # internal key.
@@ -3332,14 +3367,14 @@ class ConfigSpec:
                 else None
             )
             if legacy_pipeline is None:
-                if not _fix_invalid:
+                if not fix_invalid:
                     raise InvalidConfig(
                         "cross_loop_schedule must be one of "
                         "('barrier', 'static_pipeline')"
                     )
             elif "cross_loop_pipeline" not in config:
                 config["cross_loop_pipeline"] = legacy_pipeline
-            elif config["cross_loop_pipeline"] != legacy_pipeline and not _fix_invalid:
+            elif config["cross_loop_pipeline"] != legacy_pipeline and not fix_invalid:
                 raise InvalidConfig(
                     "cross_loop_schedule and cross_loop_pipeline select "
                     "conflicting execution policies"
@@ -3370,6 +3405,23 @@ class ConfigSpec:
                     config[names] = [value for _ in range(len(self.reduction_loops))]
                 else:
                     config[names] = [value]
+
+    def _normalize_values(
+        self,
+        config: dict[str, object],
+        *,
+        _fix_invalid: bool,
+        _cute_register_tiles: bool,
+        _override_persistence: bool,
+        _wide_persistent_rows: bool,
+    ) -> None:
+        """``normalize`` of a config's values, keeping the reductions the
+        override marks persistent where ``_override_persistence``, and those
+        the backend holds wide in registers where ``_wide_persistent_rows``."""
+        surface = self.search_surface
+        surface.normalize_entry(self, config, fix_invalid=_fix_invalid)
+
+        self._use_own_names(config, fix_invalid=_fix_invalid)
 
         # A config saved before the kernel lost its cross-loop dependencies:
         # its cross_loop_pipeline goes, and cross_loop_tmem_prefetch, whose
@@ -4535,7 +4587,8 @@ class ConfigSpec:
         """``overrides`` (Settings.autotune_config_overrides) as they apply to
         this kernel.  The scalar ``reduction_loop`` becomes the
         ``reduction_loops`` list that normalize() spreads it to, which a
-        generated config, holding that list, takes in its place.  Entries of
+        generated config, holding that list, takes in its place, and so does
+        every other name that normalize() reads as an option's.  Entries of
         None past the kernel's reduction_loops slots go: they ask reductions
         without a loop to roll to stay persistent, which they are.  An entry
         of None that no persistent reduction of the backend can hold
@@ -4543,9 +4596,12 @@ class ConfigSpec:
         the autotuning reference config, a chunk for a row that wide, so the
         generated configs roll it too."""
         result = dict(overrides)
+        # (every config refuses overrides that give an option by both names)
+        with contextlib.suppress(InvalidConfig):
+            named = dict(overrides)
+            self._use_own_names(named)
+            result = named
         slots = len(self.reduction_loops)
-        if "reduction_loop" in result and "reduction_loops" not in result:
-            result["reduction_loops"] = [result.pop("reduction_loop")] * max(slots, 1)
         loops = result.get("reduction_loops")
         if not isinstance(loops, (list, tuple)):
             return result
@@ -4701,12 +4757,10 @@ class ConfigSpec:
     def warn_wide_persistent_rows_refused(
         self, refusal: Exception, slots: Sequence[int]
     ) -> None:
-        """Warn, once for this binding, that the backend refused a config
-        that keeps the reductions of ``slots`` persistent on fewer threads
-        than their elements, in the layout it holds in registers
-        (``BackendSearchSurface.keeps_wide_persistent_reduction``;
-        ``refusal``), and that such a config rolls them into chunks, as
-        normalization rolled them before that layout."""
+        """Warn once per binding that the refused persistent rows in ``slots``
+        rendered in chunks instead. The retry may have dropped a wide
+        register layout or counted fixed tile threads beside the row.
+        """
         if self._wide_row_refusal_warned:
             return
         self._wide_row_refusal_warned = True
@@ -4748,7 +4802,9 @@ class ConfigSpec:
         return self._base_default_config()
 
     def default_config(self) -> helion.Config:
-        """Return the config used for execution when autotuning is disabled."""
+        """Return the spec default. For execution without tuning a backend
+        may select another config in ``Backend.unsearched_default_config``.
+        """
         if self.compiler_default_config is None:
             return self.autotune_reference_config()
         # A promoted seed only specifies the knobs it cares about (e.g. block_sizes); layer it over
@@ -5524,6 +5580,9 @@ class BlockSizeSpec(_PowerOfTwoBlockIdItem):
         # raised this block's, ``None`` where it did not
         # (``drop_occupancy_floor``).
         self.occupancy_floor: tuple[int, int] | None = None
+        # The longest tile of any config, a provided one included (``cap``);
+        # ``None`` where only the search has a ceiling.
+        self.cap_size: int | None = None
         self.data_dependent: bool = data_dependent
         # Set by a lowering whose tile overshoots an extent of one (the
         # tcgen05 GEMM's zero-filled MMA tile over a single row): the
@@ -5572,6 +5631,8 @@ class BlockSizeSpec(_PowerOfTwoBlockIdItem):
             return pin
         if result < self.min_size:
             result = self.min_size
+        if self.cap_size is not None:
+            result = min(result, self.cap_size)
         return result
 
     def drop_occupancy_floor(self) -> None:
@@ -5642,6 +5703,18 @@ class BlockSizeSpec(_PowerOfTwoBlockIdItem):
             if self.declared_max_size is None
             else min(self.declared_max_size, clamped)
         )
+
+    def cap(self, value: int) -> None:
+        """Hold the block size of every config to *value*, a power of two.
+
+        ``update_max`` bounds the search alone, and a provided config may name a
+        longer tile.  This is for a block whose loop the compiler ran in ranges of
+        *value*: a longer tile would reach into the next range, so it is lowered to
+        the range.
+        """
+        self.update_max(value)
+        value = assert_integer_power_of_two(value)
+        self.cap_size = value if self.cap_size is None else min(self.cap_size, value)
 
     def allow_overshoot(self, ceiling: int) -> None:
         """Raise the autotuner search ceiling above the dimension size.

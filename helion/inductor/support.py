@@ -5,10 +5,14 @@ from __future__ import annotations
 
 import functools
 from typing import TYPE_CHECKING
+import weakref
 
+import sympy
 import torch
 from torch._inductor import config
 from torch._inductor.codegen.common import BackendFeature
+from torch._inductor.codegen.simd import SIMDKernel
+from torch._inductor.codegen.simd import SIMDScheduling
 from torch._inductor.ir import ComputedBuffer
 from torch._inductor.loop_body import MemoryUsageType
 from torch._inductor.runtime.hints import DeviceProperties
@@ -26,10 +30,24 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
     from collections.abc import Sequence
 
-    import sympy
+    from torch._inductor.ir import IRNode
     from torch._inductor.scheduler import BaseSchedulerNode
 
 MATMUL_DTYPES = OrderedSet([torch.float16, torch.bfloat16, torch.float32])
+
+# The storage_range() of each graph input that a view leaves, by its name.
+VIEWED_RANGES: weakref.WeakKeyDictionary[
+    object, dict[str, tuple[sympy.Expr, sympy.Expr]]
+] = weakref.WeakKeyDictionary()
+
+
+def storage_range(buffer: IRNode) -> tuple[sympy.Expr, sympy.Expr]:
+    """The first element of `buffer`'s storage that a kernel may read, counted
+    from `buffer`'s own first, and the one after the last: 0 and storage_size()
+    unless an as_strided of this graph input leaves it, or may leave it if the
+    sizes are dynamic (lowering.strided_inputs)."""
+    viewed = VIEWED_RANGES.get(V.graph, {}).get(buffer.get_name())
+    return viewed or (sympy.S.Zero, buffer.get_layout().storage_size())
 
 
 def python_wrapper() -> bool:
@@ -150,6 +168,13 @@ def factory_names_rdim(size: int) -> bool:
 MIX_ORDER_REDUCTION: BackendFeature | None = getattr(
     BackendFeature, "MIX_ORDER_REDUCTION", None
 )
+# Whether Inductor asks the kernel for the reductions of a mix-order pair's
+# partials (HelionKernel.mix_order_partial_finishes()), from PyTorch 2.17 on.
+MIX_ORDER_FINISHES = hasattr(SIMDKernel, "mix_order_partial_finishes")
+# Whether Inductor itself then puts them into the order of their buffers
+# (https://github.com/pytorch/pytorch/pull/206417), which
+# kernel.in_buffer_order() does for the versions before.
+MIX_ORDER_LAYOUTS = hasattr(SIMDScheduling, "_mix_order_partial_layout")
 # The features with which CSEProxy propagates the dtypes and shapes of op
 # results, and upcast_compute_type() computes fp16 and bf16 in fp32, for a
 # backend not called "triton" (https://github.com/pytorch/pytorch/pull/207499);

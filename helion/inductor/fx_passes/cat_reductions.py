@@ -39,6 +39,9 @@ from typing import cast
 import torch
 from torch.utils import _pytree as pytree
 
+from .explicit_casts import CONVERT
+from .explicit_casts import TO_COPY
+
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Container
@@ -164,7 +167,7 @@ def pointwise(node: torch.fx.Node) -> bool:
     is a view of the cat that the rewrite would make a part's own tensor."""
     target = node.target
     return node.op == "call_function" and (
-        target is torch.ops.prims.convert_element_type.default
+        target in (CONVERT, TO_COPY)
         or (
             isinstance(target, torch._ops.OpOverload)
             and torch.Tag.pointwise in target.tags

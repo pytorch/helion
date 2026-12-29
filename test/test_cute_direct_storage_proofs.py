@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import replace
 from functools import cache
+from itertools import combinations
+import operator
 from types import SimpleNamespace
+from unittest.mock import Mock
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -12,20 +17,71 @@ import torch
 import helion
 from helion._compiler import runtime_tensor_guards as guards
 from helion._compiler.cute.fragment_dot import FragmentDotEmitter
+from helion._compiler.cute.register_loads import has_opaque_inline_asm
 from helion._compiler.cute.register_loads import host_load_is_readonly
+from helion._compiler.cute.register_snapshots import snapshot_chains
 from helion._compiler.cute.selection.topk import CuteTopKPlan
 from helion._compiler.cute.selection.topk import topk_tensors_are_proven_disjoint
+from helion._compiler.device_ir import GraphInfo
 from helion._compiler.device_ir import RootGraphInfo
 from helion._testing import cpu_render_target
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.tunable_fragments import load_host_function
 import helion.language as hl
+from helion.language import _tracing_ops
 from helion.language._tracing_ops import _host_tensor
 from helion.language.memory_ops import load
 from helion.language.memory_ops import store
 
 pytestmark = pytest.mark.cpu_only
+
+
+def _sum_inputs(a, b, c, d, out):
+    for x in hl.tile(out.size(0)):
+        out[x] = a[x] + b[x] + c[x] + d[x]
+
+
+@forbid_cuda_work()
+def test_storage_matrix_checked_once_per_pair_set():
+    kernel = helion.kernel(_sum_inputs, backend="cute", static_shapes=True)
+    backing = torch.empty(12)
+    args = (torch.empty(8), backing[:8], torch.empty(8), backing[4:], torch.empty(8))
+    values = dict(zip(("a", "b", "c", "d", "out"), args, strict=True))
+    with cpu_render_target(fake_device_sm_count=148):
+        bound = cpu_bind(kernel, args)
+    env, host = bound.env, bound.host_function
+    with env, host, env.use_runtime_arg_values(values):
+        guards.register_tensor_alias_specializations(env)
+        key = guards._TENSOR_DISJOINT_MATRIX_SPECIALIZATION_KEY
+        descriptor = env.runtime_input_specializations[key]
+        env.bound_runtime_input_specialization_results[key] = descriptor.classifier(
+            args
+        )
+        classify = Mock(wraps=descriptor.classifier)
+        env.runtime_input_specializations[key] = replace(
+            descriptor, classifier=classify
+        )
+        tensors = {name: host.local_types[name].fake_value for name in reversed(values)}
+        expected = {frozenset(pair) for pair in combinations(values, 2)}
+        expected.remove(frozenset(("b", "d")))
+        assert (
+            guards.tensor_pairs_with_proven_disjoint_storage(env, tensors) == expected
+        )
+        assert classify.call_count == 1
+        # The next query must notice a new overlap even for an unrelated pair.
+        with env.use_runtime_arg_values({**values, "a": values["c"]}):
+            assert not guards.tensor_pairs_with_proven_disjoint_storage(env, tensors)
+        assert classify.call_count == 2
+
+        # Checking each rank-one load against out[x] is one read-only query.
+        classify.reset_mock()
+        graphs = host.device_ir.graphs
+        assert len(snapshot_chains(graphs, env)) == 4
+        assert classify.call_count == 1
+        with env.use_runtime_arg_values({**values, "out": values["c"]}):
+            assert not snapshot_chains(graphs, env)
+        assert classify.call_count == 2
 
 
 def _opaque_replace(left, right):
@@ -260,6 +316,35 @@ def test_readonly_host_load_proof_checks_every_join_origin(target, expected):
         graph.call_function(store, (output, [slice(None)], value, None))
         graph.output(None)
         assert host_load_is_readonly(value, env, [RootGraphInfo(0, graph)]) is expected
+
+
+@pytest.mark.parametrize("target, expected", [("second", True), ("selected", False)])
+@forbid_cuda_work()
+def test_readonly_host_load_proof_reads_the_graph_index(target, expected):
+    """A large kernel asks the read-only proof once per load, so it finds
+    the stores from each graph's index by target, without a walk of the
+    graphs' other nodes: here one in a loop's graph that became a store
+    after it was made."""
+    with _guarded_case("join") as (bound, _args, _descriptor):
+        env, host = bound.env, bound.host_function
+        root, body = torch.fx.Graph(), torch.fx.Graph()
+        source = root.call_function(_host_tensor, ("first",))
+        source.meta["val"] = host.local_types["first"].fake_value
+        loaded = root.call_function(load, (source, [slice(None)], None, None))
+        root.call_function(_tracing_ops._for_loop, (1, [0], [4], []))
+        root.output(None)
+        output = body.call_function(_host_tensor, (target,))
+        output.meta["val"] = host.local_types[target].fake_value
+        effect = body.call_function(operator.add, (output, 1.0))
+        effect.target = store
+        effect.args = (output, [slice(None)], 1.0, None)
+        body.output(None)
+        graphs = [RootGraphInfo(0, root), GraphInfo(1, body)]
+        with patch.object(
+            torch.fx.graph._node_list, "__iter__", side_effect=AssertionError
+        ):
+            assert host_load_is_readonly(loaded, env, graphs) is expected
+            assert not has_opaque_inline_asm(graphs)
 
 
 @forbid_cuda_work()

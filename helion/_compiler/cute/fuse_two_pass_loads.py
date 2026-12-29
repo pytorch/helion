@@ -83,6 +83,7 @@ from .cache_policy_loads import _CUTE_CACHE_LOAD_HELPER_NAMES
 from .packet_access import call_write_roots
 from .packet_access import is_store_call as _is_store_call  # noqa: F401
 from .packet_access import match_packet_access
+from .persistent_branch_vec import _freeze_definition
 from .persistent_branch_vec import _lane_scale_value
 from .sweep_values import MIN_SAVED_COST
 from .sweep_values import Cut
@@ -780,36 +781,6 @@ def _unmasked_load_tensor_dtype(
 _LOAD_TOKEN = "__fused_load__"
 
 
-def _load_token(key: str) -> ast.expr:
-    """The value of a tracked load in another load's key: a gather
-    ``in2[4 * tmp9 + h]`` through ``tmp9 = in1[...]`` keys alike in every
-    sweep that loads the same index element, whatever name each sweep binds
-    the index to.  The token reads the names the load's key reads, so that
-    what a key's names decide (which lanes read one element, which names
-    the sweeps keep stable) holds for the gather as for its index."""
-    names = ", ".join(sorted(_key_names(key)))
-    return ast.parse(
-        f"{_LOAD_TOKEN}({key!r}{', ' if names else ''}{names})", mode="eval"
-    ).body
-
-
-def _token_keys(key: str) -> list[str]:
-    """The keys of the tracked loads whose tokens (``_load_token``: the key,
-    then the names it reads) the load key ``key`` reads.  A token's own key
-    reads the tokens of the loads it gathers through, whose roots its
-    tracked roots already include."""
-    return [
-        node.args[0].value
-        for node in ast.walk(ast.parse(key, mode="eval"))
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == _LOAD_TOKEN
-        and node.args
-        and isinstance(node.args[0], ast.Constant)
-        and isinstance(node.args[0].value, str)
-    ]
-
-
 def _bound_once(
     statements: list[ast.stmt], canonical: Callable[[str], str]
 ) -> set[str]:
@@ -1200,43 +1171,30 @@ def _apart_across_threads(
 
 
 def _canonical_load_text(
-    node: ast.AST,
+    node: ast.expr,
     lane_var_alias: dict[str, str],
     definitions: dict[str, ast.expr] | None = None,
     *,
     tensor_dtypes: dict[str, str],
-) -> str:
+) -> str | None:
     """Stringify a load node with ``definitions`` inlined and the later
     sweep's lane variable spelled as the first sweep's (``lane_var_alias``).
 
     Each sweep binds names of its own (``reduction_lane_base_1`` in the
     reduce sweep, ``reduction_lane_base_2`` in the consume sweep), which the
     inlined definitions spell out, so loads of the same element compare
-    equal; only the ``vec_lane_<N>`` loop variable is renamed.
+    equal; only the ``vec_lane_<N>`` loop variable is renamed. Return None
+    if the address is too large to compare.
     """
     if definitions:
-
-        class _InlineDefinitions(ast.NodeTransformer):
-            def __init__(self) -> None:
-                super().__init__()
-                self.expanding: set[str] = set()
-
-            def visit_Name(self, node: ast.Name) -> ast.AST:
-                if not isinstance(node.ctx, ast.Load):
-                    return node
-                value = definitions.get(node.id)
-                if value is None or node.id in self.expanding:
-                    return node
-                self.expanding.add(node.id)
-                replacement = self.visit(
-                    ast.parse(ast.unparse(value), mode="eval").body
-                )
-                self.expanding.remove(node.id)
-                return ast.copy_location(replacement, node)
-
-        node = _InlineDefinitions().visit(
-            ast.parse(ast.unparse(node), mode="eval").body
-        )
+        # In table[bucketize(x, edges), r], both lo and hi use the same
+        # mid = (lo + hi) >> 1 at every step. Spelling the index as a tree
+        # grows exponentially. Reload instead of matching on a partial key:
+        # an omitted definition could hide a lane or a changing address.
+        expanded = _freeze_definition(node, definitions)
+        if expanded is None:
+            return None
+        node = expanded
 
     # Per-load-site eviction hints differ between sweeps and must not
     # defeat matching (see _normalized_load_text).
@@ -1439,6 +1397,9 @@ class _CuteFuseTwoPassLoads:
         # Whether a later sweep's gather through a cached index reads the
         # first sweep's gather from the cache (``cute_cached_gathers``).
         self._cache_gathers = cache_gathers
+        # The keys of the loads that such a gather can be behind, and their numbers.
+        self._token_numbers: dict[str, int] = {}
+        self._numbered_keys: list[str] = []
         self._constexpr_values = constexpr_values or {}
         # Names the final rename merges: the checks and liveness compare
         # canonical names.
@@ -1919,7 +1880,7 @@ class _CuteFuseTwoPassLoads:
             definitions,
             tensor_dtypes=self._tensor_dtypes,
         )
-        return not _key_names(text).isdisjoint(first_lanes)
+        return text is None or not _key_names(text).isdisjoint(first_lanes)
 
     def _packet_lane_matches(
         self,
@@ -2047,7 +2008,8 @@ class _CuteFuseTwoPassLoads:
                     definitions,
                     tensor_dtypes=self._tensor_dtypes,
                 )
-                result.append((cast("ast.Assign", inner), key, lane, width))
+                if key is not None:
+                    result.append((cast("ast.Assign", inner), key, lane, width))
         return result
 
     def _new_cache_name(self) -> str:
@@ -2077,6 +2039,37 @@ class _CuteFuseTwoPassLoads:
     def _bound(self, *nodes: ast.AST) -> set[str]:
         """The canonical names ``nodes`` may bind."""
         return {self._canonical(name) for node in nodes for name in bound_names(node)}
+
+    def _load_token(self, key: str) -> ast.expr:
+        """The value of a tracked load in another load's key: a gather
+        ``in2[4 * tmp9 + h]`` through ``tmp9 = in1[...]`` keys alike in every
+        sweep that loads the same index element, whatever name each sweep binds
+        the index to.  The token reads the names the load's key reads, so that
+        what a key's names decide (which lanes read one element, which names
+        the sweeps keep stable) holds for the gather as for its index.
+
+        It has a number for the key.  With the key itself, the one of a search
+        for ``table[bucketize(x, edges)]`` would grow at every probe: over 15
+        edges to 147 million characters."""
+        number = self._token_numbers.setdefault(key, len(self._numbered_keys))
+        if number == len(self._numbered_keys):
+            self._numbered_keys.append(key)
+        names = "".join(f", {name}" for name in sorted(_key_names(key)))
+        return ast.parse(f"{_LOAD_TOKEN}({number}{names})", mode="eval").body
+
+    def _token_keys(self, key: str) -> list[str]:
+        """The keys of the tracked loads whose tokens (``_load_token``) the load
+        key ``key`` reads.  Their tracked roots already include those of the loads
+        that they gather through."""
+        return [
+            self._numbered_keys[node.args[0].value]
+            for node in ast.walk(ast.parse(key, mode="eval"))
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == _LOAD_TOKEN
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, int)
+        ]
 
     def _key_reads(self, key: str) -> set[str]:
         """The canonical names a load key (``_canonical_load_text``) reads."""
@@ -3030,7 +3023,7 @@ class _CuteFuseTwoPassLoads:
                         tensor_dtypes=self._tensor_dtypes,
                     )
                     # As for a scalar store, and for each of its lanes.
-                    if not self._stores_distinct_elements(
+                    if key is None or not self._stores_distinct_elements(
                         key,
                         first_loop,
                         step,
@@ -3066,7 +3059,7 @@ class _CuteFuseTwoPassLoads:
                         first_definitions,
                         tensor_dtypes=self._tensor_dtypes,
                     )
-                    if not self._stores_distinct_elements(
+                    if key is None or not self._stores_distinct_elements(
                         key, first_loop, step, trip, cache_size
                     ):
                         continue
@@ -3108,12 +3101,14 @@ class _CuteFuseTwoPassLoads:
                         {
                             **first_definitions,
                             **{
-                                name: _load_token(token_key)
+                                name: self._load_token(token_key)
                                 for name, token_key in first_token_keys.items()
                             },
                         },
                         tensor_dtypes=self._tensor_dtypes,
                     )
+                    if key is None:
+                        continue
                     tracked[key] = (
                         j,
                         s.targets[0].id,
@@ -3125,7 +3120,7 @@ class _CuteFuseTwoPassLoads:
                     first_keys[id(s)] = key
                     roots = _tensor_arg_roots(s.value, set(self._tensor_dtypes))
                     # A gather also reads the tensors its index loads read.
-                    for token_key in _token_keys(key):
+                    for token_key in self._token_keys(key):
                         token_roots = tracked_tensor_roots.get(token_key)
                         roots = (
                             None
@@ -3280,7 +3275,7 @@ class _CuteFuseTwoPassLoads:
                             {**definitions_at_load, **later_tokens},
                             tensor_dtypes=self._tensor_dtypes,
                         )
-                        if self._key_reads(key) & unstable:
+                        if key is None or self._key_reads(key) & unstable:
                             continue
                         if stores_elements and _subscript_reads(
                             ast.parse(key, mode="eval")
@@ -3339,7 +3334,7 @@ class _CuteFuseTwoPassLoads:
                                 kind != "vec"
                                 and self._canonical(s.targets[0].id) in later_bound_once
                             ):
-                                later_tokens[s.targets[0].id] = _load_token(key)
+                                later_tokens[s.targets[0].id] = self._load_token(key)
                 per_sweep_matches.append(matches)
                 # The per-lane loads of a forwarded packet's elements, under
                 # the conditions a forwarded scalar store's loads meet.
@@ -3441,7 +3436,7 @@ class _CuteFuseTwoPassLoads:
                         ),
                         tensor_dtypes=self._tensor_dtypes,
                     )
-                    if key not in invariant_keys:
+                    if key is None or key not in invariant_keys:
                         continue
                     # The same element, and unchanged: the names the key
                     # reads keep their values, no store into an element in

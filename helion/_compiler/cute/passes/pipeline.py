@@ -88,6 +88,7 @@ from ...device_function import TensorDescriptorArg
 from ...device_function import TensorPropertyArg
 from ...host_function import HostFunction
 from ..autotune.config_keys import PIPELINE_ROW_PACKETS_KEY
+from ..autotune.config_keys import ROW_LOOKAHEAD_KEY
 from ..autotune.search_surface import cute_fragment_mma_fact
 from ..fragment_mma_dot import FRAGMENT_MMA_KEY
 from ..ring_mma_dot import RING_MMA_KEY
@@ -826,9 +827,40 @@ def _peel_vector_tails(s: _DeviceBodyState) -> None:
     )
 
 
+def _copied_rows(s: _DeviceBodyState) -> frozenset[str]:
+    """The lanes of the full slices that nothing reduces, scans or contracts.
+
+    None in a binding whose code an unversioned AOT bundle may hold
+    (``ConfigSpec.unversioned_aot_code``): the bundle launches the code for
+    inputs at any base residue, and its export has no import of the packet
+    stores."""
+    from ...matmul_utils import matmul_contraction_block_ids
+    from ..reduction_coordinates import reduced_block_ids
+
+    env = s.ctx.env
+    spec = env.config_spec
+    if spec.unversioned_aot_code:
+        return frozenset()
+    combined = {
+        env.canonical_block_id(block_id)
+        for block_id in (
+            *reduced_block_ids(s.fn.codegen),
+            *spec.cute_user_reduce_block_ids,
+            *spec.cute_scanned_block_ids,
+            *matmul_contraction_block_ids(),
+        )
+    }
+    return frozenset(
+        lane
+        for lane, block_id in s.fn.cute_state.lanes.full_slice_lanes.items()
+        if env.canonical_block_id(block_id) not in combined
+    )
+
+
 def _vectorize_affine_tile_lanes(s: _DeviceBodyState) -> None:
     from ..affine_vector_io import vectorize_affine_tile_lanes
 
+    copied_rows = _copied_rows(s)
     store_tiers = bool(s.ctx.config.get("cute_store_packet_tiers", False))
     # ``cute_pointer_packets`` acts in a kernel with static shapes and
     # ``index_dtype=torch.int32`` only (``register_search_surface`` offers
@@ -868,6 +900,7 @@ def _vectorize_affine_tile_lanes(s: _DeviceBodyState) -> None:
             device_pointers=device_pointers,
             inline_asm=inline_asm,
             masked_packets=masked_packets,
+            copied_rows=copied_rows,
         )
     else:
         s.kernel_body = vectorize_affine_tile_lanes(
@@ -880,6 +913,7 @@ def _vectorize_affine_tile_lanes(s: _DeviceBodyState) -> None:
             device_pointers=device_pointers,
             inline_asm=inline_asm,
             masked_packets=masked_packets,
+            copied_rows=copied_rows,
         )
 
 
@@ -1143,12 +1177,12 @@ def _fragment_mma_dot(s: _DeviceBodyState) -> None:
 def _plan_lane_unroll(s: _DeviceBodyState) -> None:
     # ``cute_lane_unroll`` without vector-loop sinking, or with a sunk
     # nest whose lane loops the sinking pass left rolled (their loads
-    # were persistent markers, now packets): unroll the lane loops (of a
-    # grid or device-loop tile axis, of a looped reduction's chunk, of a
-    # persistent reduction row) at trace time with every unrolled lane's
-    # loads (packets and scalars alike) issued before the first lane's
-    # compute.  The knob-off code is regenerated when no loop takes the
-    # unroll.
+    # were persistent markers, now packets, or none could go first): unroll
+    # the lane loops (of a grid or device-loop tile axis, of a looped
+    # reduction's chunk, of a persistent reduction row) at trace time with
+    # every unrolled lane's loads (packets and scalars alike) issued before
+    # the first lane's compute.  The knob-off code is regenerated when no
+    # loop takes the unroll.
     from ..fold_lane_reductions import lanes_with_sites
 
     fn = s.fn
@@ -1188,6 +1222,7 @@ def _unroll_lane_loads(s: _DeviceBodyState) -> None:
         s.ctx.new_var,
         forced_full=s.folded_lanes,
         constexpr_values=s.ctx.constexpr_values,
+        rename_groups=s.ctx.rename_groups,
     )
     # With sinking the knob belongs to the sunk nest's lane loops
     # (``_normalize_cute_lane_knobs``); a nest that offers none
@@ -1889,6 +1924,12 @@ def _check_mixed_tile_order(s: _KernelDefState) -> None:
     )
 
 
+def _share_sincos(s: _KernelDefState) -> None:
+    from ..share_sincos import share_sincos
+
+    share_sincos(s.definition.body)
+
+
 def _predicate_element_loads(s: _KernelDefState) -> None:
     from ..predicated_element_loads import predicate_element_loads
     from ..scalar_integer import integer_address_parameter_kinds
@@ -1986,21 +2027,54 @@ def _select_native_warp_reductions(s: _KernelDefState) -> None:
     s.definition.body = select_native_warp_reductions(s.definition.body)
 
 
+def _global_tensor_names(s: _KernelDefState) -> frozenset[str]:
+    """The renamed tensor parameters: the global store targets (shared and
+    register pointers are not)."""
+    variable_renames = s.ctx.rename_groups
+    return frozenset(
+        variable_renames.get(argument.name, argument.name)
+        for argument in s.param_args
+        if isinstance(argument, TensorArg)
+        and not isinstance(argument, TensorDescriptorArg)
+    )
+
+
 def _lower_packet_store_policy(s: _KernelDefState) -> None:
     from ..packet_store_policy import lower_packet_store_policy
 
-    variable_renames = s.ctx.rename_groups
     s.definition.body = lower_packet_store_policy(
         s.definition.body,
         policy=s.ctx.config.cute_store_policy,
-        # Shared and register pointers are not global store targets.
-        global_tensor_names=frozenset(
-            variable_renames.get(argument.name, argument.name)
-            for argument in s.param_args
-            if isinstance(argument, TensorArg)
-            and not isinstance(argument, TensorDescriptorArg)
-        ),
+        global_tensor_names=_global_tensor_names(s),
         target_device_capability=s.ctx.target_device_capability,
+        cuda_version=torch.version.cuda,
+    )
+
+
+def run_scalar_store_policy(
+    definition: ast.FunctionDef, ctx: DeviceBodyContext
+) -> None:
+    """``cute_scalar_store_policy`` over the finished kernel, in place.
+
+    ``CuteBackend.finalize_kernel_def`` calls this after
+    ``KERNEL_DEF_PASSES`` and the installers that follow them, so after
+    every step that recognizes a plain ``.store`` statement or rewrites
+    one (``pair_lane_math``, ``stage_cta_loads`` / ``stage_cta_stores``,
+    ``guard_lanes``, the element-load passes, and the cooperative row
+    normalization, early indexed input, selection hand-off and spare-row
+    prefetch installers): none of them sees a policy helper in a store's
+    place.  ``default`` changes nothing."""
+    policy = ctx.device_function.config.cute_scalar_store_policy
+    if policy == "default":
+        return
+    from ..scalar_store_policy import lower_scalar_store_policy
+
+    state = _KernelDefState(definition, [], ctx)
+    definition.body = lower_scalar_store_policy(
+        definition.body,
+        policy=policy,
+        global_tensor_names=_global_tensor_names(state),
+        target_device_capability=state.ctx.target_device_capability,
         cuda_version=torch.version.cuda,
     )
 
@@ -2120,16 +2194,22 @@ def _staged_pass_arguments(s: _KernelDefState) -> dict[str, Any]:
 
 
 def _stage_cta_loads(s: _KernelDefState) -> None:
+    from ..promote_output_axis import traced_base_test
     from ..staged_loads import stage_cta_loads
 
     renamed = s.ctx.rename_groups
+    env = s.ctx.env
+    arguments = _staged_pass_arguments(s)
     stage_cta_loads(
         s.definition.body,
+        # (An unversioned AOT bundle launches the code for inputs at any address.)
+        addresses_are_traced=not env.config_spec.unversioned_aot_code
+        and all(map(traced_base_test(env), arguments["tensors"].values())),
         packet_policies={
             renamed.get(name, name): policy
             for name, policy in s.fn.cute_state.element_packet_policies.items()
         },
-        **_staged_pass_arguments(s),
+        **arguments,
     )
 
 
@@ -2180,6 +2260,56 @@ def _share_row_invariant_operands(s: _KernelDefState) -> None:
             env.device, env.config_spec.target_device_capability
         ),
     )
+
+
+def _stage_row_lookahead(s: _KernelDefState) -> None:
+    # ``cute_row_lookahead_stages``: a top-level row loop's read-only packets
+    # copied one trip ahead into each thread's own shared-memory slots.
+    from .. import target_facts
+    from ..cute_mma_dag import MMA_DAG_HINTED_CP_ASYNC_CHECK
+    from ..cutedsl_compat import fixed_l2_evict_last_store_policy_supported
+    from ..cutedsl_compat import hinted_cp_async_available
+    from ..row_lookahead import stage_row_lookahead
+    from ..smem_footprint import kernel_smem_footprint
+    from .pdl import _smem_per_sm
+
+    ctx = s.ctx
+    env = ctx.env
+    renamed = ctx.rename_groups
+    tensors, disjoint = _renamed_tensors_and_disjoint(s)
+
+    def footprint(definition: ast.FunctionDef) -> tuple[int | None, int]:
+        bounds = kernel_smem_footprint(definition, ctx.constexpr_values, s.fn.pid)
+        return bounds.high, bounds.padding
+
+    blocks = ctx.config.get("cute_min_blocks_per_mp", 0)
+    hinted = stage_row_lookahead(
+        s.definition,
+        thread_block_dims=ctx.exact_thread_block_dims,
+        tensors=frozenset(tensors),
+        proven_disjoint_tensor_pairs=disjoint,
+        constexpr_values=ctx.constexpr_values,
+        uniform_names=frozenset(
+            renamed.get(name, name) for name in ctx.param_uniform_names
+        ),
+        footprint=footprint,
+        # The limit of the backend's final check (``check_smem_budget``).
+        smem_budget=target_facts.max_smem_per_block(
+            env.device, env.config_spec.target_device_capability
+        ),
+        smem_per_sm=_smem_per_sm(env.device),
+        declared_blocks=blocks if type(blocks) is int else 0,
+        # A copy keeps its load's L2 policy where the fixed descriptors are
+        # validated and the launcher can verify the hinted ``cp.async``
+        # encoding (``helion.runtime.cute.sass_check``).
+        hinted_copies=fixed_l2_evict_last_store_policy_supported(
+            ctx.target_device_capability, torch.version.cuda
+        )
+        and hinted_cp_async_available(),
+    )
+    lanes = s.fn.cute_state.lanes
+    if hinted and MMA_DAG_HINTED_CP_ASYNC_CHECK not in lanes.sass_checks:
+        lanes.sass_checks = (*lanes.sass_checks, MMA_DAG_HINTED_CP_ASYNC_CHECK)
 
 
 def _validate_shared_arenas(s: _KernelDefState) -> None:
@@ -2728,6 +2858,18 @@ KERNEL_DEF_PASSES: tuple[KernelDefPass, ...] = (
         requires=(RENAMED,),
     ),
     KernelDefPass(
+        "stage_row_lookahead",
+        _config_flag(ROW_LOOKAHEAD_KEY),
+        _stage_row_lookahead,
+        # After every pass that rewrites a load (the policy lowerings, the
+        # staged images, the element-load hints, the shared operand
+        # staging): its packets are the loop's final loads, and its effects
+        # proof reads every write.  Before ``insert_spread_pad`` and
+        # ``check_smem_budget``, which count its buffer, and before
+        # ``module_statements``, which emits its SASS check.
+        requires=(RENAMED,),
+    ),
+    KernelDefPass(
         "validate_parallel_row_sum",
         _config_flag("cute_parallel_row_sum"),
         _validate_parallel_row_sum,
@@ -2740,6 +2882,14 @@ KERNEL_DEF_PASSES: tuple[KernelDefPass, ...] = (
         _check_mixed_tile_order,
         # A check of the finished kernel: after every pass that could add a
         # reader of the block index.
+        requires=(RENAMED,),
+    ),
+    KernelDefPass(
+        "share_sincos",
+        _always,
+        _share_sincos,
+        # Last: every pass before it reads a sine and a cosine as two ordinary
+        # calls, and names are variables only after the renames.
         requires=(RENAMED,),
     ),
 )

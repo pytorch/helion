@@ -64,6 +64,10 @@ ROW_DOT_KEY = "cute_warp_row_dot"
 # both (78 registers, 12) and 7.95 with both under 72 registers.
 PIPELINE_ROW_PACKETS_KEY = "cute_pipeline_row_packets"
 PIPELINE_ROW_PACKET_CHOICES: tuple[bool | int, ...] = (False, True, 64, 72, 80)
+# A top-level row loop's read-only packets copied into each thread's own
+# shared-memory slots one trip ahead (``row_lookahead``): 0 or 1.  No flat
+# search field carries it; a config or ``autotune_config_overrides`` names it.
+ROW_LOOKAHEAD_KEY = "cute_row_lookahead_stages"
 
 # -- recurrence / scan / top-k families (keys owned by their emitters) --------
 CUTE_CHUNK_RECURRENCE_DV_PARTITIONS_KEY = "cute_chunk_recurrence_dv_partitions"
@@ -162,7 +166,9 @@ CUTE_FRAGMENT_KEYS: tuple[str, ...] = (
     "cute_gathered_page_stages",
     "cute_parallel_split_merge",
     "cute_fragment_threads",
+    "cute_fragment_register_lanes",
     "cute_fragment_register_loads",
+    "cute_fragment_register_warp_sums",
     "cute_fragment_row_carry",
     COMPACT_ROWS_KEY,
     "cute_fragment_producer_cache",
@@ -223,10 +229,12 @@ CUTE_COLLECTIVE_KEYS: tuple[str, ...] = (
 # lane-loop schedule, PDL, prefetch), normalized to implicit defaults.
 CUTE_MISC_SCHEDULE_KEYS: tuple[str, ...] = (
     "cute_store_policy",
+    "cute_scalar_store_policy",
     "cute_exact_div_form",
     "cute_bf16x2_recurrence",
     "cute_register_chain",
     "cute_simt_mma",
+    "cute_simt_mma_k_groups",
     "cute_simt_mma_layout",
     "cute_signed_bitfield_bf16",
     "cute_proven_bounds",
@@ -267,7 +275,9 @@ CUTE_MISC_SCHEDULE_KEYS: tuple[str, ...] = (
     "cute_scratch_forwarding",
     "cute_share_invariant_operands",
     "cute_pair_lane_math",
+    "cute_end_idle_blocks",
     PIPELINE_ROW_PACKETS_KEY,
+    ROW_LOOKAHEAD_KEY,
     "cute_lane_unroll",
     "cute_unpadded_rows",
     "cute_bool_byte_packets",

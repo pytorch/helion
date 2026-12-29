@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import ast
 from itertools import starmap
+from typing import TYPE_CHECKING
 from typing import Any
 from unittest.mock import patch
 
@@ -52,6 +53,9 @@ from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import without_wide_row_reload_seed
 from helion._testing.cute_row_seed_kernels import argmax_rows
 import helion.language as hl
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 pytestmark = [
     pytest.mark.cpu_only,
@@ -639,6 +643,59 @@ def test_a_refused_unrolled_row_renders_rolled(
     assert ("autotune_config_overrides" in warning) is override
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _sum_beside_a_slice(
+    x: torch.Tensor, y: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    sums = torch.empty(x.size(0), device=x.device, dtype=torch.float32)
+    doubled = torch.empty_like(y)
+    for t in hl.tile(x.size(0), block_size=4):
+        sums[t] = x[t, :].float().sum(-1)
+        doubled[t, :] = y[t, :] * 2
+    return sums, doubled
+
+
+def test_refused_row_counts_the_fixed_tile_on_retry() -> None:
+    x = torch.empty(3, 384)
+    bound = cpu_bind(_sum_beside_a_slice, (x, torch.empty(3, 128)))
+    config = bound.config_spec.default_config()
+    assert config.reduction_loops == [None]
+    code = bound.to_code(config)
+    assert "for roffset_" in code
+    assert bound._normalized_config_copy(config).reduction_loops == [256]
+    # On a slice that fits the row's warp the persistent layout works.
+    narrow = cpu_bind(_sum_beside_a_slice, (x, torch.empty(3, 32)))
+    assert "for roffset_" not in narrow.to_code()
+
+
+def test_retry_ignores_a_fixed_tile_on_another_root() -> None:
+    @helion.kernel(backend="cute", static_shapes=True)
+    def separate(x: torch.Tensor, y: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        sums = torch.empty(x.size(0), device=x.device, dtype=x.dtype)
+        extra = torch.empty_like(y)
+        for t in hl.tile(x.size(0), block_size=1):
+            sums[t] = x[t, :].sum(-1)
+        for s in hl.tile(y.size(0), block_size=8):
+            extra[s] = y[s] + 1
+        return sums, extra
+
+    spec = cpu_bind(separate, (torch.empty(3, 384), torch.empty(8))).config_spec
+    retry = spec.normalized_config(
+        spec.default_config(), _override_persistence=False, _wide_persistent_rows=False
+    )
+    assert retry.reduction_loops == [None]
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="runs the kernel")
+def test_refused_row_and_sibling_slice_on_a_fixed_tile() -> None:
+    x = torch.randint(-5, 6, (3, 384), device=DEVICE).float()
+    y = torch.arange(3 * 128, device=DEVICE, dtype=torch.float32).view(3, 128)
+    sums, doubled = _sum_beside_a_slice(x, y)
+    torch.testing.assert_close(sums, x.sum(-1), rtol=0, atol=0)
+    torch.testing.assert_close(doubled, y * 2, rtol=0, atol=0)
+
+
 @helion.kernel(backend="cute", static_shapes=True)
 def _reread_then_overwrite(
     x: torch.Tensor, tmp: torch.Tensor, out: torch.Tensor
@@ -824,15 +881,23 @@ _CONSUME = (
 
 
 def _vectorized(
-    tail: list[str], address: str, mask: str, renames: dict[str, str] | None = None
+    tail: list[str],
+    address: str,
+    mask: str,
+    renames: dict[str, str] | None = None,
+    lane_body: Sequence[str] = (),
 ) -> str:
     """An unrolled masked row's consume loop, two 8-element chunks per
     thread, after an earlier sweep and the ``tail``, as the branch-local
-    vectorizer leaves it."""
+    vectorizer leaves it.  Between its index and its load the loop runs
+    ``lane_body``."""
+    consume = statement_from_string(_CONSUME.format(address=address, mask=mask))
+    assert isinstance(consume, ast.For)
+    consume.body[1:1] = map(statement_from_string, lane_body)
     body = [
         statement_from_string(_SWEEP),
         *map(statement_from_string, tail),
-        statement_from_string(_CONSUME.format(address=address, mask=mask)),
+        consume,
     ]
     out = vectorize_branch_local_persistent_fragments(
         body,
@@ -861,6 +926,40 @@ def test_a_phi_write_in_the_tail_ends_the_definitions_reading_it() -> None:
     assert "k * 56 < 4096" in _vectorized(["addr = k * 56"], address, mask)
     branch = ["addr = k * 56", "if c:\n    k_1 = k + 1"]
     assert "_cute_load_v16b_if" not in _vectorized(branch, address, mask, {"k_1": "k"})
+
+
+def test_a_later_loop_takes_no_packet_whose_guard_changed() -> None:
+    # Both loops load two packets at one address under ``keep``, the second one
+    # those of the first as long as ``keep`` is the same.
+    first = _CONSUME.format(address="idx", mask="keep")
+    assert _vectorized([first], "idx", "keep").count("_cute_load_v16b_if(") == 2
+    changed = _vectorized([first, "keep = other"], "idx", "keep")
+    assert changed.count("_cute_load_v16b_if(") == 4
+    assert changed.index("keep = other") < changed.rindex("_cute_load_v16b_if(")
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        "for t in range(3):\n    at_1 = at + 3",
+        "if c:\n    at = at + 3",
+        "for t in range(3):\n    addr = addr + 3",
+        "for addr in cutlass.range_constexpr(3):\n    pass",
+    ],
+    ids=["loop", "branch", "name_it_reads", "loop_target"],
+)
+def test_a_definition_in_the_lanes_ends_where_a_statement_changes_it(
+    changed: str,
+) -> None:
+    # ``at = addr + idx`` places the packets.  Behind a loop or a branch in the
+    # lanes' body that assigns ``at`` or ``addr`` again it does not.
+    lane_body = ["addr = k * 56", "at = addr + idx"]
+    renames = {"at_1": "at"}
+    placed = _vectorized([], "at", "idx < 4096", renames, lane_body)
+    assert placed.count("_cute_load_v16b_if(x.iterator + (k * 56 + ") == 2
+    moved = _vectorized([], "at", "idx < 4096", renames, [*lane_body, changed])
+    assert "_cute_load_v16b_if" not in moved
+    assert "(x.iterator + at).load() if idx < 4096" in moved
 
 
 def _family_seeds(bound: Any) -> list[helion.Config]:
@@ -1472,3 +1571,280 @@ def test_chunk_uniform_compares(source: str, uniform: bool) -> None:
     node = _expr(source)
     assert isinstance(node, ast.Compare)
     assert chunk_uniform_compare(node, "i", 8) is uniform
+
+
+# One flat index loads and stores a row of 672 elements.  Each kernel below
+# computes it another way; the value stored at a position is a function of the
+# position, as two lanes may store at one.
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _index_moved_by_a_loop(
+    x: torch.Tensor, w: torch.Tensor, move: int, total: torch.Tensor, y: torch.Tensor
+) -> None:
+    for tile_c in hl.tile(4):
+        r = hl.arange(hl.zeros([tile_c, 672]).size(1))
+        index = 672 * tile_c.index[:, None] + r
+        for _step in range(3):
+            index = index + 8
+        total[tile_c] = torch.sum(x[index].to(torch.float32), -1)
+        y[index] = (index % 5 + 1).to(y.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _index_moved_by_a_branch(
+    x: torch.Tensor, w: torch.Tensor, move: int, total: torch.Tensor, y: torch.Tensor
+) -> None:
+    for tile_c in hl.tile(4):
+        r = hl.arange(hl.zeros([tile_c, 672]).size(1))
+        index = 672 * tile_c.index[:, None] + r
+        if move > 0:
+            index = index + 8
+        total[tile_c] = torch.sum(x[index].to(torch.float32), -1)
+        y[index] = (index % 5 + 1).to(y.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _start_moved_by_a_loop(
+    x: torch.Tensor, w: torch.Tensor, move: int, total: torch.Tensor, y: torch.Tensor
+) -> None:
+    for tile_c in hl.tile(4):
+        r = hl.arange(hl.zeros([tile_c, 672]).size(1))
+        start = 672 * tile_c.index
+        for _step in range(3):
+            start = start + 1
+        index = start[:, None] + r
+        total[tile_c] = torch.sum(x[index].to(torch.float32), -1)
+        y[index] = (index % 5 + 1).to(y.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _start_moved_by_a_branch(
+    x: torch.Tensor, w: torch.Tensor, move: int, total: torch.Tensor, y: torch.Tensor
+) -> None:
+    for tile_c in hl.tile(4):
+        r = hl.arange(hl.zeros([tile_c, 672]).size(1))
+        start = 672 * tile_c.index
+        if move > 0:
+            start = start + 1
+        index = start[:, None] + r
+        total[tile_c] = torch.sum(x[index].to(torch.float32), -1)
+        y[index] = (index % 5 + 1).to(y.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _start_moved_by_whole_packets(
+    x: torch.Tensor, w: torch.Tensor, move: int, total: torch.Tensor, y: torch.Tensor
+) -> None:
+    for tile_c in hl.tile(4):
+        r = hl.arange(hl.zeros([tile_c, 672]).size(1))
+        start = 672 * tile_c.index
+        for _step in range(3):
+            start = start + 8
+        index = start[:, None] + r
+        total[tile_c] = torch.sum(x[index].to(torch.float32), -1)
+        y[index] = (index % 5 + 1).to(y.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _index_from_two_arms(
+    x: torch.Tensor, w: torch.Tensor, move: int, total: torch.Tensor, y: torch.Tensor
+) -> None:
+    for tile_c in hl.tile(4):
+        r = hl.arange(hl.zeros([tile_c, 672]).size(1))
+        if move > 0:
+            chunk = r % 2
+        else:
+            chunk = r % 3
+        index = 672 * tile_c.index[:, None] + chunk * 8 + r
+        total[tile_c] = torch.sum(x[index].to(torch.float32), -1)
+        y[index] = (index % 5 + 1).to(y.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _index_rounded_to_fp16(
+    x: torch.Tensor, w: torch.Tensor, move: int, total: torch.Tensor, y: torch.Tensor
+) -> None:
+    for tile_c in hl.tile(4):
+        r = hl.arange(hl.zeros([tile_c, 672]).size(1))
+        index = (672 * tile_c.index[:, None] + r).to(torch.float16).to(torch.int32)
+        total[tile_c] = torch.sum(x[index].to(torch.float32), -1)
+        y[index] = (index % 5 + 1).to(y.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _start_from_a_float(
+    x: torch.Tensor, w: torch.Tensor, move: int, total: torch.Tensor, y: torch.Tensor
+) -> None:
+    for tile_c in hl.tile(4):
+        r = hl.arange(hl.zeros([tile_c, 672]).size(1))
+        index = (w[tile_c] * 672).to(torch.int64)[:, None] + r
+        total[tile_c] = torch.sum(x[index].to(torch.float32), -1)
+        y[index] = (index % 5 + 1).to(y.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _start_from_a_bool(
+    x: torch.Tensor, w: torch.Tensor, move: int, total: torch.Tensor, y: torch.Tensor
+) -> None:
+    for tile_c in hl.tile(4):
+        r = hl.arange(hl.zeros([tile_c, 672]).size(1))
+        index = (672 * tile_c.index).to(torch.bool).to(torch.int64)[:, None] + r
+        total[tile_c] = torch.sum(x[index].to(torch.float32), -1)
+        y[index] = (index % 5 + 1).to(y.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _row_number_moved_by_a_loop(
+    x: torch.Tensor, w: torch.Tensor, move: int, total: torch.Tensor, y: torch.Tensor
+) -> None:
+    for tile_c in hl.tile(4):
+        r = hl.arange(hl.zeros([tile_c, 672]).size(1))
+        row = tile_c.index + 0
+        for _step in range(3):
+            row = 3 - row
+        index = row[:, None] * 672 + r
+        total[tile_c] = torch.sum(x[index].to(torch.float32), -1)
+        y[index] = (index % 5 + 1).to(y.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _row_number_from_a_float(
+    x: torch.Tensor, w: torch.Tensor, move: int, total: torch.Tensor, y: torch.Tensor
+) -> None:
+    for tile_c in hl.tile(4):
+        r = hl.arange(hl.zeros([tile_c, 672]).size(1))
+        index = w[tile_c].to(torch.int64)[:, None] * 672 + r
+        total[tile_c] = torch.sum(x[index].to(torch.float32), -1)
+        y[index] = (index % 5 + 1).to(y.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _index_narrowed_to_int16(
+    x: torch.Tensor, w: torch.Tensor, move: int, total: torch.Tensor, y: torch.Tensor
+) -> None:
+    for tile_c in hl.tile(4):
+        r = hl.arange(hl.zeros([tile_c, 672]).size(1))
+        index = (672 * tile_c.index[:, None] + r).to(torch.int16).to(torch.int32)
+        total[tile_c] = torch.sum(x[index].to(torch.float32), -1)
+        y[index] = (index % 5 + 1).to(y.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _mask_changed_by_a_branch(
+    x: torch.Tensor, w: torch.Tensor, move: int, total: torch.Tensor, y: torch.Tensor
+) -> None:
+    for tile_c in hl.tile(4):
+        r = hl.arange(hl.zeros([tile_c, 672]).size(1))
+        index = 672 * tile_c.index[:, None] + r
+        live = tile_c.index[:, None] < 2
+        if move > 0:
+            live = tile_c.index[:, None] >= 2
+        row = hl.load(x, [index], extra_mask=live)
+        total[tile_c] = torch.sum(row.to(torch.float32), -1)
+        y[index] = (index % 5 + 1).to(y.dtype)
+
+
+# The kernels, with the packets that their stores take.  A multiple of 672 is
+# one of 8 whatever integer it is a multiple of, steps of 8 keep it one, and
+# int16 keeps the low bits of an index.
+_INDEXED_ROWS = {
+    _index_moved_by_a_loop: 0,
+    _index_moved_by_a_branch: 0,
+    _start_moved_by_a_loop: 0,
+    _start_moved_by_a_branch: 0,
+    _start_moved_by_whole_packets: 3,
+    _index_from_two_arms: 0,
+    _index_rounded_to_fp16: 0,
+    _start_from_a_float: 0,
+    _start_from_a_bool: 0,
+    _row_number_moved_by_a_loop: 3,
+    _row_number_from_a_float: 3,
+    _index_narrowed_to_int16: 3,
+    _mask_changed_by_a_branch: 3,
+}
+
+
+def _index_args(device: torch.device | str = "cpu") -> tuple[Any, ...]:
+    # ``x`` sums to another total in each row and from each start.  ``w * 672``
+    # is 3, 673, 1347 and 2017.
+    x = (torch.arange(4 * 672 + 32, device=device) % 5).to(torch.bfloat16)
+    w = torch.tensor([0.005, 1.002, 2.005, 3.002], device=device)
+    return x, w, 1, torch.zeros(4, device=device), torch.zeros_like(x)
+
+
+@pytest.mark.parametrize(
+    ("kernel", "stores"),
+    _INDEXED_ROWS.items(),
+    ids=[kernel.name.lstrip("_") for kernel in _INDEXED_ROWS],
+)
+def test_a_row_at_a_computed_index_takes_the_packets_it_proves(
+    kernel: helion.Kernel, stores: int
+) -> None:
+    code = _code(kernel, _index_args(), _config(32, 8, cute_pair_lane_math=False))
+    assert len(_lines(code, "_cute_store_u16_vec(y.iterator")) == stores, code
+    # What the index or the mask is computed from, in the lanes themselves, is
+    # not known ahead of them.
+    assert not _lines(code, "_cute_load_v16b_if(x.iterator"), code
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="runs the kernel")
+@pytest.mark.parametrize(
+    "kernel", _INDEXED_ROWS, ids=[kernel.name.lstrip("_") for kernel in _INDEXED_ROWS]
+)
+def test_a_row_at_a_computed_index_matches_eager(kernel: helion.Kernel) -> None:
+    args, expected = _index_args(DEVICE), _index_args(DEVICE)
+    helion.kernel(kernel.fn, ref_mode=helion.RefMode.EAGER)(*expected)
+    bound = kernel.bind(args)
+    config = _config(32, 8, cute_pair_lane_math=False)
+    bound.compile_config(_normalized(bound, config))(*args)
+    for got, want in zip(args[3:], expected[3:], strict=True):
+        assert torch.equal(got, want)
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _sum_of_the_row_from_two_arms(
+    x: torch.Tensor, ids: torch.Tensor, total: torch.Tensor
+) -> None:
+    for i in hl.grid(ids.size(0)):
+        if ids[i] > 3:
+            row = ids[i] - 3
+        else:
+            row = ids[i] + 1
+        total[i] = x[row, :].to(torch.float32).sum(-1)
+
+
+def test_a_row_from_two_arms_takes_no_packets_ahead_of_them() -> None:
+    # The arms' variable starts as ``v_6 = cutlass.Int32(0)``: a packet ahead of
+    # the branch would load row 0 for every ``i``.
+    x = torch.zeros((8, 1024), dtype=torch.bfloat16)
+    args = (x, torch.zeros(8, dtype=torch.int32), torch.zeros(8))
+    config = {"num_threads": [32], "cute_vector_widths": [8, 1]}
+    code = _code(_sum_of_the_row_from_two_arms, args, config)
+    assert not _lines(code, "cute.arch.load(x.iterator"), code
+    (load,) = _lines(code, "x.iterator")
+    assert code.index("else:") < code.index(load), code
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _sum_of_the_rows_that_a_loop_visits(
+    x: torch.Tensor, ids: torch.Tensor, total: torch.Tensor
+) -> None:
+    for i in hl.grid(ids.size(0)):
+        row = ids[i] + 0
+        value = hl.zeros([x.size(1)])
+        for _step in range(3):
+            value = value + x[row, :]
+            row = 7 - row
+        total[i] = value.sum(-1)
+
+
+def test_a_loop_that_changes_the_row_takes_no_packets_ahead_of_it() -> None:
+    # Only the first ``row`` is known there: the second step loads ``7 - row``.
+    x = torch.zeros((8, 1024), dtype=torch.bfloat16)
+    args = (x, torch.zeros(8, dtype=torch.int32), torch.zeros(8))
+    config = {"num_threads": [32], "cute_vector_widths": [8, 1]}
+    code = _code(_sum_of_the_rows_that_a_loop_visits, args, config)
+    assert not _lines(code, "cute.arch.load(x.iterator"), code
+    assert code.index("for tile_offset_1 in") < code.index("(x.iterator +"), code

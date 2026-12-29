@@ -34,8 +34,13 @@ while its command runs and releases it afterwards.
                                         drop this session's claims (--id: a
                                         claim of any session of this account)
     gpu_board.py say TEXT               post a message to the board
-    gpu_board.py log [--since 24h] [-n 30] [--json]
-                                        read recent messages
+    gpu_board.py log [--since 24h | --after CURSOR] [-n 30] [--json]
+                                        read recent messages, or the oldest ones
+                                        after the cursor that log and wait print
+    gpu_board.py wait --timeout 4h [--gpus GPUS [--shared]] [--pid PID]...
+                     [--after CURSOR]   block until a message from another session
+                                        or account, a GPU that pick would take, a
+                                        PID's exit or the timeout; prints which
     gpu_board.py guide                  the instructions for other projects'
                                         agents, from this (verified) script
 
@@ -47,6 +52,17 @@ that nobody has claimed (this account's other sessions included);
 ``--shared`` lets it fall back to idle ones. A GPU with this account's
 processes on it (``mine``, or ``idle`` beside them) is never offered: another
 session of this account is working there.
+
+``status`` notes a ``busy`` GPU with no visible process of any account (a
+job in a container, or a stuck device): one that nobody claimed is the
+user's to hear about if it stays so, since forcing a job onto it is their
+decision; a claimed one is its claimant's. ``wait --gpus`` says how long it
+saw a watched GPU so, reads the GPUs again after a busy machine's failure
+and ends with exit status 1 on any other. ``log`` and ``wait`` print a
+cursor that ``--after`` takes, so that a watcher never compares formatted
+text: the time of the last message read, never later than
+MESSAGE_SETTLE_SECONDS before now, so that it does not pass a message whose
+write lands within that time (one that takes longer can be passed).
 
 A monitoring daemon is not use: a process whose name and all four uids are
 those listed in ``MONITORING_DAEMONS`` (root's dynolog holds a small idle
@@ -155,7 +171,7 @@ if TYPE_CHECKING:
 # The script's version: an ISO date, with ".N" for later changes on the same
 # day. Bump it with every change: the published copy is only replaced by a
 # strictly newer version.
-VERSION = "2026-12-06.2"
+VERSION = "2026-12-26.3"
 # The version of the file formats; see "Compatibility" above.
 PROTOCOL = 1
 DEFAULT_BOARD = Path("/tmp/gpu-board")
@@ -171,6 +187,15 @@ FREE_MEMORY_MIB = 1024
 FULL_MEMORY_FRACTION = 0.9
 # Accounts with a process on a GPU or a claim within this window share the GPUs.
 ACTIVE_WINDOW_SECONDS = 3600.0
+# ``wait`` reads messages and /proc this often, and GPUs. A GPU reading is
+# not cut short, so an event or the timeout can be reported that much late.
+WAIT_POLL_SECONDS = 10.0
+WAIT_GPU_POLL_SECONDS = 60.0
+# A message is dated before its write lands, so a cursor stays this far
+# behind now: a message whose write lands within it does not fall behind a
+# cursor that a later-dated message, written first, has moved. A writer
+# that stalls for longer can still be passed.
+MESSAGE_SETTLE_SECONDS = 5.0
 # Monitoring daemons that keep a small context on every GPU without using it,
 # by process name (``Name:`` in /proc/<pid>/status, which the kernel cuts to
 # 15 bytes) and the uid they run as (dynolog: Meta's telemetry daemon, run by
@@ -564,7 +589,8 @@ def _nvidia_smi(*args: str) -> str | None:
     )
     raise NvidiaSmiError(
         f"nvidia-smi {', then '.join(dict.fromkeys(failures))} in "
-        f"{NVIDIA_SMI_ATTEMPTS} attempts: the GPUs' state is unknown ({advice})"
+        f"{NVIDIA_SMI_ATTEMPTS} attempts: the GPUs' state is unknown ({advice})",
+        busy,
     )
 
 
@@ -844,7 +870,12 @@ class GpuDiscoveryError(BoardError):
 
 class NvidiaSmiError(GpuDiscoveryError):
     """nvidia-smi is installed but did not answer, so what runs on the GPUs
-    is unknown."""
+    is unknown. ``busy``: it failed only the way load makes it fail (a busy
+    machine, to ask again later), not with a fault."""
+
+    def __init__(self, message: str, busy: bool = False) -> None:
+        super().__init__(message)
+        self.busy = busy
 
 
 class NoSuchGpu(BoardError):
@@ -1149,10 +1180,11 @@ class BoardDir:
         where: str,
         limit: int,
         tail: bool = False,
+        retries: int = 2,
     ) -> tuple[bytes, os.stat_result] | None:
         """A file's bytes (at most ``limit``; the last ``limit`` bytes from a
         line start with ``tail``) and its fstat, or None when it is missing,
-        not a regular file, or too large."""
+        not a regular file, too large, or replaced on every attempt."""
         mine = self.mine(name)
         label = f"{where}/{safe_name(name)}" if where else safe_name(name)
         try:
@@ -1169,6 +1201,13 @@ class BoardDir:
             return None
         try:
             info = os.fstat(fd)
+            if info.st_nlink == 0:
+                # Replaced (a renewal's rename) or removed since the open:
+                # read what the name holds now.
+                if retries > 0:
+                    return self.read(dir_fd, name, where, limit, tail, retries - 1)
+                self.notices.append(f"skipped {label}: it kept changing")
+                return None
             if not stat.S_ISREG(info.st_mode):
                 self.finding(mine, f"{label} is not a regular file")
                 return None
@@ -1454,8 +1493,16 @@ again when it changes.
     python3 $B run -n 2 --purpose "sweep" -- ./run.sh
     python3 $B run -n 1 --purpose "autotune" -- python bench.py   # claim around one command
     python3 $B say "need 2 GPUs for about 1h; can give up GPU 3 if asked"
-    python3 $B log                     # recent messages
+    python3 $B log                     # recent messages, then a cursor
+    python3 $B log --after CURSOR      # only the messages after that cursor
+    python3 $B wait --timeout 4h --pid 4321 --gpus 3 --after CURSOR   # in the background
     python3 $B release 3               # or --all
+
+`wait` returns at the first of: a message from another session or account,
+a `--gpus` GPU that `pick` would take, a `--pid`'s exit or the `--timeout`,
+and prints which, then a cursor. A GPU reading that fails other than as a
+busy machine ends it with exit status 1. Leave one in the background when
+you end a turn with jobs running.
 
 `pick` and `claim` print the GPU indices on stdout (everything else goes to
 stderr). On NVIDIA feed the indices to `CUDA_VISIBLE_DEVICES` and set
@@ -1489,6 +1536,9 @@ new restriction. Lease expiry is not proof that cleanup completed.
    daemons listed under Files (root's `dynolog` holds a small idle context
    on every GPU of some hosts) are not use: the script ignores them, so a
    GPU with nothing else on it is `free`, and `status` lists what it ignored.
+   A `busy` GPU with no visible process (a job in a container, or a stuck
+   device) is busy too. When one that nobody claimed stays so, tell your
+   user: forcing a job onto it is their decision.
 4. One parallel test run per GPU. Autotuning and benchmarks need an idle GPU.
 5. Ask rather than squeeze: `say` what you need and for how long, then wait or
    do other work. During work longer than an hour, read `log` at least hourly
@@ -1516,7 +1566,9 @@ their owner.
   was written.
 - `chat/<account>.jsonl`: one JSON object per line, appended (O_APPEND, one
   write per line) to your own file: `{{"v": 1, "ts": <epoch seconds>, "user": "<account>",
-  "msg": "..."}}` (`user` must name the owner).
+  "msg": "..."}}` (`user` must name the owner; `ts` is the time of the
+  write: readers skip a message dated more than 5 minutes after its file
+  was last written).
 - `.lock`: held with flock around a read-choose-write sequence (pick, claim).
 - `claims/` and `chat/` belong to the board directory's owner, who creates
   them (an administrator who makes the board directory creates them too).
@@ -1693,16 +1745,15 @@ def load_json(data: bytes) -> object:
 
 def load_claims(board: BoardDir) -> list[Claim]:
     claims = []
-    for name, listed in board.entries(board.claims_fd, "claims"):
+    for name, _ in board.entries(board.claims_fd, "claims"):
         if not name.endswith(".json"):
             continue
         found = board.read(board.claims_fd, name, "claims", MAX_CLAIM_BYTES)
         if found is None:
             continue
+        # Identity and authenticity come from the file actually read, which
+        # a renewal may have renamed into place since the listing.
         data, info = found
-        if (info.st_dev, info.st_ino) != (listed.st_dev, listed.st_ino):
-            continue  # replaced since the listing; the next read sees it
-        # Identity and authenticity come from the file actually read.
         owner = owner_of(info)
         if not name.startswith(f"{owner}."):
             board.finding(
@@ -1880,14 +1931,19 @@ def chat_files(board: BoardDir) -> list[tuple[str, os.stat_result]]:
     return files
 
 
-def read_messages(board: BoardDir, since: float) -> list[dict[str, object]]:
-    """Messages from ``since`` until now, oldest first, as {"ts", "user",
+def read_messages(
+    board: BoardDir, since: float, until: float | None = None
+) -> list[dict[str, object]]:
+    """Messages dated after ``since`` and until ``until`` (default: now,
+    and up to FUTURE_SLACK_SECONDS ahead), oldest first, as {"ts", "user",
     "msg"} with the account taken from the file's owner and the text
-    cleaned."""
+    cleaned. A message dated more than FUTURE_SLACK_SECONDS after its file
+    was last written is skipped, so a file written that long before
+    ``since`` holds no message after it and is not read."""
     messages: list[dict[str, object]] = []
-    latest = time.time() + FUTURE_SLACK_SECONDS
+    latest = time.time() + FUTURE_SLACK_SECONDS if until is None else until
     for name, listed in chat_files(board):
-        if listed.st_mtime < since:
+        if listed.st_mtime + FUTURE_SLACK_SECONDS <= since:
             continue
         found = board.read(board.chat_fd, name, "chat", MAX_CHAT_TAIL_BYTES, tail=True)
         if found is None:
@@ -1901,6 +1957,7 @@ def read_messages(board: BoardDir, since: float) -> list[dict[str, object]]:
             or not board.authentic(info, "chat", name)
         ):
             continue
+        last = min(latest, info.st_mtime + FUTURE_SLACK_SECONDS)
         flagged = False
         for line in data.splitlines():
             record = load_json(line)
@@ -1917,7 +1974,7 @@ def read_messages(board: BoardDir, since: float) -> list[dict[str, object]]:
                 continue
             data_ts, msg = record.get("ts"), record.get("msg")
             ts = data_ts
-            if _timestamp(ts) and since <= ts <= latest and isinstance(msg, str):
+            if _timestamp(ts) and since < ts <= last and isinstance(msg, str):
                 session = record.get("session")
                 messages.append(
                     {
@@ -2126,6 +2183,41 @@ def cleanup_warning(claim: Claim, me: str) -> str:
     )
 
 
+def unexplained(views: Sequence[GpuView]) -> list[GpuView]:
+    """The GPUs busy with no visible process of any account; none on a
+    machine with one GPU, whose processes can be unknown (sample_gpus)."""
+    if len(views) < 2:
+        return []
+    return [v for v in views if v.state == "busy" and not v.gpu.processes]
+
+
+def busy_notes(
+    views: Iterable[GpuView], seen: dict[int, float] | None = None
+) -> list[str]:
+    """What status and wait say about GPUs that ``unexplained`` returned;
+    ``seen``: for how long wait read each so at every reading."""
+    lines = []
+    for v in views:
+        text = f"GPU {v.gpu.index} is busy with no visible process"
+        if seen and seen.get(v.gpu.index):
+            text += (
+                f" at every reading of the last {format_duration(seen[v.gpu.index])}"
+            )
+        holders = v.claimed_by + (["you"] if v.my_claim else [])
+        if holders:
+            text += (
+                f" and claimed by {', '.join(holders)} (perhaps a job in a container)"
+            )
+        else:
+            text += (
+                " and claimed by nobody: a job in a container, or a stuck device. "
+                "If it stays so, tell the user (a person); forcing a job onto it "
+                "is their decision"
+            )
+        lines.append(text)
+    return lines
+
+
 def render_status(
     views: Sequence[GpuView],
     claims: Sequence[Claim],
@@ -2179,6 +2271,7 @@ def render_status(
     for c in live:
         if c.cleanup_unconfirmed:
             lines.append(f"WARNING: this claim {cleanup_warning(c, me)}")
+    lines.extend(busy_notes(unexplained(views)))
     daemons: dict[str, list[int]] = {}
     for v in views:
         for label in v.gpu.daemons:
@@ -2375,7 +2468,7 @@ def gpu_problems(
         if view.gpu.index not in gpus:
             continue
         retained = unconfirmed_cleanup_claim(board, view.gpu.index)
-        owners = ", ".join(sorted(view.gpu.processes)) or "an invisible process"
+        owners = ", ".join(sorted(view.gpu.processes)) or "no visible process"
         if retained is not None:
             problems[view.gpu.index] = cleanup_warning(retained, board.me)
         elif view.claimed_by:
@@ -2687,28 +2780,181 @@ def cmd_say(args: argparse.Namespace) -> int:
         raise SystemExit(
             f"gpu_board: keep messages under {MAX_MESSAGE_CHARS} characters"
         )
-    post_message(board.dir, message, board.now)
+    # Dated at the write, not at the board's reading: a cursor stays only
+    # MESSAGE_SETTLE_SECONDS behind now.
+    post_message(board.dir, message, time.time())
     print("gpu_board: posted", file=sys.stderr)
     return 0
+
+
+def parse_cursor(text: str) -> float:
+    """A cursor that ``log`` or ``wait`` printed: an epoch time, not after now."""
+    try:
+        value = float(text)
+    except ValueError:
+        value = math.nan
+    if not 0 <= value <= time.time():
+        raise argparse.ArgumentTypeError(f"{text!r} is not a cursor that log printed")
+    return value
+
+
+def next_cursor(
+    cursor: float, messages: Iterable[dict[str, object]], now: float
+) -> float:
+    """The cursor past ``messages``: the latest of ``cursor`` and their
+    times, but never later than MESSAGE_SETTLE_SECONDS before ``now`` (a
+    message dated before that may still be written) nor before the epoch."""
+    latest = max([cursor, *(float(m["ts"]) for m in messages)])
+    return max(0.0, min(latest, now - MESSAGE_SETTLE_SECONDS))
+
+
+def print_messages(
+    messages: Sequence[dict[str, object]], cursor: float, now: float, more: int = 0
+) -> None:
+    """The messages, how many ``more`` follow them, then the cursor past
+    them (next_cursor)."""
+    if messages:
+        print(UNTRUSTED_HEADER)
+        for m in messages:
+            print(f"{_format_time(float(m['ts']), now)} {speaker(m)}: {m['msg']}")
+    if more:
+        print(f"{more} more message{'s' if more > 1 else ''} after the cursor")
+    cursor = next_cursor(cursor, messages, now)
+    print(f"cursor: {cursor!r} (--after {cursor!r} reads only later messages)")
 
 
 def cmd_log(args: argparse.Namespace) -> int:
     board = BoardDir(board_dir())
     now = time.time()
-    messages = read_messages(board, now - parse_duration(args.since))
-    messages = messages[-args.count :] if args.count > 0 else []
+    more = 0
+    if args.after is None:
+        cursor = now - parse_duration(args.since)
+        messages = read_messages(board, cursor)
+        messages = messages[-args.count :] if args.count > 0 else []
+    else:
+        # The oldest first, up to the cursor's limit (next_cursor): the
+        # cursor continues where they end.
+        cursor = args.after
+        found = read_messages(board, cursor, now - MESSAGE_SETTLE_SECONDS)
+        messages = found[: max(args.count, 0)]
+        # Never between messages of one time: the cursor passes them all.
+        messages += [
+            m
+            for m in found[len(messages) :]
+            if messages and m["ts"] == messages[-1]["ts"]
+        ]
+        more = len(found) - len(messages)
     board.close()
     board.raise_alerts()
     if args.json:
         json.dump(messages, sys.stdout, indent=1)
         print()
-    elif messages:
-        print(UNTRUSTED_HEADER)
-        for m in messages:
-            print(f"{_format_time(float(m['ts']), now)} {speaker(m)}: {m['msg']}")
-    else:
-        print(f"no messages in the last {args.since}")
+        return 0
+    if not messages and not more:
+        print(
+            "no messages after the cursor"
+            if args.after is not None
+            else f"no messages in the last {args.since}"
+        )
+    print_messages(messages, cursor, now, more)
     return 0
+
+
+def process_start(pid: int) -> str | None:
+    """When a running process started (field 22 of /proc/<pid>/stat, after
+    the name the process chose), or None once it has exited (a zombie too):
+    a reused pid does not pass for the process ``wait`` watches. Any other
+    error (no memory, no descriptors) raises OSError: the process may run."""
+    try:
+        data = (PROC / str(pid) / "stat").read_bytes()
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    fields = data.rpartition(b")")[2].split()
+    if len(fields) < 20 or fields[0] in (b"Z", b"X"):
+        return None
+    return fields[19].decode("ascii", "replace")
+
+
+def cmd_wait(args: argparse.Namespace) -> int:
+    """Poll until the first event; see the module docstring."""
+    me, session = current_user(), current_session()
+    cursor = time.time() if args.after is None else args.after
+    pids = {pid: process_start(pid) for pid in args.pid or []}
+    directory = BoardDir(board_dir())
+    deadline = time.monotonic() + args.timeout
+    next_gpu_poll = time.monotonic()
+    # The watched GPUs that every reading since a first one in a row found
+    # busy with no visible process: the latest view and that first reading's
+    # time (read_at: the latest reading's). A failed reading ends them all.
+    streaks: dict[int, tuple[GpuView, float]] = {}
+    read_at = 0.0
+    failure: GpuDiscoveryError | None = None
+    fault = False
+    while True:
+        now = time.time()
+        directory.notices.clear()
+        messages = read_messages(directory, cursor, now - MESSAGE_SETTLE_SECONDS)
+        directory.raise_alerts()
+        news = [m for m in messages if (m["user"], m["session"]) != (me, session)]
+        events = [f"{len(news)} new message{'s' * (len(news) > 1)}"] if news else []
+        for pid, started in pids.items():
+            if started is None:
+                events.append(f"process {pid} is not running")
+                continue
+            with contextlib.suppress(OSError):  # unknown: read it again
+                if process_start(pid) != started:
+                    events.append(f"process {pid} exited")
+        clock = time.monotonic()
+        if args.gpus and not events and next_gpu_poll <= clock < deadline:
+            next_gpu_poll = clock + WAIT_GPU_POLL_SECONDS
+            try:
+                gpus = sample_gpus(PICK_SAMPLES)
+                rocm = bool(gpus) and gpus[0].backend == "rocm"
+                # The GPUs pick could take (pick_and_claim).
+                allowed = (
+                    set(visible_rocm_indices(gpus, hip_mask=True))
+                    if rocm
+                    else {g.index for g in gpus or []}
+                )
+            except GpuDiscoveryError as e:
+                failure, streaks = e, {}  # unknown is neither free nor busy
+                # Only a busy machine is asked again (NvidiaSmiError.busy).
+                fault = not (isinstance(e, NvidiaSmiError) and e.busy)
+            else:
+                failure = None
+                missing = sorted(set(args.gpus) - allowed)
+                if missing:
+                    where = " in the visible ROCr allocation" if rocm else ""
+                    raise NoSuchGpu(
+                        f"no such GPU{where}: {', '.join(map(str, missing))}"
+                    )
+                board = Board(directory, gpus)
+                streaks = {
+                    v.gpu.index: (v, streaks.get(v.gpu.index, (v, board.now))[1])
+                    for v in unexplained(board.views)
+                    if v.gpu.index in args.gpus
+                }
+                read_at = board.now
+                events += [
+                    f"GPU {v.gpu.index} is {v.state} and unclaimed"
+                    for v in board.views
+                    if v.gpu.index in args.gpus
+                    and (v.available("free") or (args.shared and v.available("idle")))
+                ]
+        remaining = deadline - time.monotonic()
+        if not events and not fault and remaining <= 0:
+            events.append(f"timeout after {format_duration(args.timeout)}")
+        if events or fault:
+            if failure is not None:
+                events.append(f"the last GPU reading failed: {failure}")
+            print("wait: " + "; ".join(events))
+            seen = {i: read_at - first for i, (_, first) in streaks.items()}
+            for line in busy_notes([v for v, _ in streaks.values()], seen):
+                print(line)
+            # The cursor passes this session's own messages too.
+            print_messages(news, next_cursor(cursor, messages, now), now)
+            return 1 if fault else 0
+        time.sleep(min(WAIT_POLL_SECONDS, remaining))
 
 
 def rocr_visible_devices(board: Board, claim: Claim) -> str:
@@ -2742,7 +2988,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             hint = (
                 "Stop and inspect remaining processes before reusing these GPUs."
                 if e.has_unconfirmed_cleanup
-                else "pick other GPUs (-n), ask on the board, or pass --force"
+                else "pick other GPUs (-n), ask on the board, or pass --force "
+                "for GPUs you know are yours"
             )
             raise SystemExit(f"gpu_board: {e}; {hint}") from None
         for gpu, why in sorted(problems.items()):
@@ -2905,10 +3152,35 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_say)
 
     p = sub.add_parser("log", help="read recent messages")
-    p.add_argument("--since", type=parse_duration_text, default="24h")
-    p.add_argument("-n", "--count", type=int, default=30)
-    p.add_argument("--json", action="store_true")
+    when = p.add_mutually_exclusive_group()
+    when.add_argument("--since", type=parse_duration_text, default="24h")
+    when.add_argument("--after", type=parse_cursor, help="the oldest after a cursor")
+    p.add_argument(
+        "-n",
+        "--count",
+        type=int,
+        default=30,
+        help="how many messages (default 30): the newest, or with --after the oldest",
+    )
+    p.add_argument(
+        "--json",
+        action="store_true",
+        help="a list of the messages only: no cursor line, and no count of "
+        "what -n left out",
+    )
     p.set_defaults(func=cmd_log)
+
+    p = sub.add_parser("wait", help="wait for a message, GPU, process exit or timeout")
+    p.add_argument("--timeout", type=parse_duration, required=True, help="30m, 4h")
+    p.add_argument("--gpus", type=parse_gpu_list, help="end when pick would take one")
+    p.add_argument("--shared", action="store_true", help="with --gpus: idle ones too")
+    p.add_argument(
+        "--pid", type=int, action="append", help="end when it exits (repeatable)"
+    )
+    p.add_argument(
+        "--after", type=parse_cursor, help="newer messages count (default: now)"
+    )
+    p.set_defaults(func=cmd_wait)
     return parser
 
 

@@ -159,6 +159,7 @@ from ..tcgen05_constants import TCGEN05_MEMBER_MAJOR_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_MERGE_ROOTS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MAX_BLOCK_M
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MIN_BLOCK_M
+from ..tcgen05_constants import TCGEN05_PROLOGUE_PRECOPY_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_PROLOGUE_XFORM_WARPS_CHOICES
 from ..tcgen05_constants import TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_CHOICES
@@ -1841,6 +1842,22 @@ def _tma_shifted_prologue(state: CuteTcgen05Config) -> bool:
     return state.prologue_active and state.prologue_raw_mode == "tma_shifted"
 
 
+def plain_gemm_precopy_supported(state: CuteTcgen05Config) -> bool:
+    return (
+        state.search_enabled
+        and not state.prologue_active
+        and not state.multi_root_kernel
+    )
+
+
+def prologue_precopy_enabled(state: CuteTcgen05Config) -> bool:
+    return (
+        bool(state.precopies)
+        and not state.config_spec.has_explicit_pdl
+        and (_tma_shifted_prologue(state) or plain_gemm_precopy_supported(state))
+    )
+
+
 def optional_fragments(
     state: CuteTcgen05Config, *, for_search: bool = False
 ) -> dict[str, ConfigSpecFragment]:
@@ -2065,6 +2082,8 @@ def optional_fragments(
         # reduced through DSMEM, instead of the flat grid's
         # (``tcgen05_cluster_split_k_one_cta``).
         fragments[TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY] = BooleanFragment()
+    if not for_search or prologue_precopy_enabled(state):
+        fragments[TCGEN05_PROLOGUE_PRECOPY_CONFIG_KEY] = BooleanFragment()
     if not for_search or state.prologue_active:
         xw_search_choices = (
             (4,)
@@ -3250,15 +3269,16 @@ def flat_fields(
     fields.update(consumer_regs_autotune_fragments(state))
     fields.update(persistence_model_autotune_fragments(state))
     if state.config_spec.supports_config_key("pid_type"):
+        pid_types = _compiler_seed_values(
+            seeds, "pid_type", str, lambda _value: True, exact_type=False
+        )
+        if _tma_shifted_prologue(state):
+            # The seed that copies A runs a flat grid. Have the same choices
+            # where A cannot be copied, as autotune_multi requires.
+            pid_types = (*pid_types, "flat")
         fields["pid_type"] = _enum_fragment_with_seed_values(
             state.allowed_pid_types,
-            _compiler_seed_values(
-                seeds,
-                "pid_type",
-                str,
-                lambda _value: True,
-                exact_type=False,
-            ),
+            pid_types,
             search_choices=state.allowed_pid_types,
             search_only_if_widened=True,
         )

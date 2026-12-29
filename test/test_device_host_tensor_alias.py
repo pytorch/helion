@@ -586,14 +586,16 @@ def test_host_mutations_are_not_lost(monkeypatch) -> None:
     torch.testing.assert_close(x, torch.ones_like(x))
 
 
-def test_container_return_and_joined_offset_do_not_acquire_a_synthetic_identity_or_layout() -> (
-    None
-):
+def test_container_return_keeps_identity_and_joined_offset_is_refused() -> None:
     x = torch.ones(4)
     with cpu_render_target():
-        for kernel, args in ((_container_owner, ((x,),)), (_fresh_offset_join, (x, 1))):
-            with pytest.raises(RuntimeError, match="output layout|output dimension"):
-                infer_output_spec(kernel, args)
+        # A direct return now has a real caller identity, while a
+        # run-time choice of two offsets still has no single layout.
+        spec = infer_output_spec(_container_owner, ((x,),))
+        assert spec["direct_aliases"] == {1: "peers.0"}
+        assert spec["mutated_inputs"] == []
+        with pytest.raises(RuntimeError, match="output layout|output dimension"):
+            infer_output_spec(_fresh_offset_join, (x, 1))
 
 
 @skipUnlessBackends(["triton"])

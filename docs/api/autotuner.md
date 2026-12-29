@@ -162,7 +162,9 @@ before anything is compiled. So a kernel on which nothing compiles reports that 
 (below), which is 40 configs per generation. When no config runs, the search ends
 with a compile error of the first batch of configs that kept one (a batch of which
 nothing compiled keeps one of its compile errors), and with `NoConfigFound` where no
-batch kept one, as when every config gives a wrong result. Under a process group the
+batch kept one, as when every config gives a wrong result. A search that times its
+configs behind another kernel call ends with `NoConfigFound` too where that call took
+the reading of a config, which may run without it. Under a process group the
 search times the untuned config and one batch of random configs, and no further batch;
 where a batch kept a compile error by then and no config ran, it ends with that error
 there, before any seeds that still wait.

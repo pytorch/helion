@@ -66,12 +66,13 @@ def _rotate(x: cute.Tensor) -> None:
 
 
 def test_the_preference_stops_the_dsl_carveout_and_sets_none() -> None:
-    """What the launch's preference does in the pinned DSL.  With
+    """What the launch's preference does in the DSL.  With
     min_blocks_per_mp 4 and no preference the compiled module sets the
     carveout the DSL computes from the launch's dynamic shared memory (here
-    256 bytes); with the preference the module sets no carveout, and the
-    value only lands in the compiled function's kernel_info, which the
-    loader does not read."""
+    256 bytes); with the preference the DSL computes none.  From 4.9.0 the
+    module passes the preference on to the driver, whose own default it is;
+    4.8.1 only keeps the value in the compiled function's kernel_info, which
+    the loader does not read."""
 
     def compiled(preference: int | None) -> tuple[str, dict[object, object]]:
         @cute.jit
@@ -93,18 +94,28 @@ def test_the_preference_stops_the_dsl_carveout_and_sets_none() -> None:
     preference = preferred_smem_carveout(_kernel(min_blocks_per_mp=4))
     # The DSL reads its arch (``CUTE_DSL_ARCH``) when it is imported and
     # otherwise probes the device, which a CPU-only process cannot; its
-    # calculation reads the SM's shared memory from the device too.
+    # calculation reads the SM's shared memory from the device too, which
+    # 4.9.0 first asks whether it is of that arch.
     with (
         patch.object(cutlass_dsl.CuTeDSL._get_dsl().envar, "_arch", "sm_100a"),
         patch.object(
             cutlass_dsl.cuda_helpers, "get_device_attribute", return_value=233472
         ),
+        patch.object(
+            cutlass_dsl.cuda_helpers,
+            "get_compute_capability_major_minor",
+            return_value=(10, 0),
+            create=True,
+        ),
     ):
         dsl_module, dsl_info = compiled(None)
         module, info = compiled(preference)
-    assert "preferred_shared_memory_carveout" in dsl_module
+    carveout = re.compile(r"preferred_shared_memory_carveout[^=,}]*= (-?\d+)")
+    (computed,) = carveout.findall(dsl_module)
+    assert int(computed) >= 0
     assert dsl_info == {}
-    assert "preferred_shared_memory_carveout" not in module
+    passed_on = [str(DRIVER_DEFAULT_SMEM_CARVEOUT)]
+    assert carveout.findall(module) in ([], passed_on)
     assert list(info.values()) == [DRIVER_DEFAULT_SMEM_CARVEOUT]
 
 

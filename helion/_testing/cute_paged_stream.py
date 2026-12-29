@@ -10,6 +10,7 @@ with the knob against the config without it.
 from __future__ import annotations
 
 import ast
+import copy
 import functools
 import importlib.abc
 import importlib.util
@@ -50,6 +51,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     import helion
+    from helion.autotuner.config_generation import ConfigGeneration
+    from helion.autotuner.config_generation import FlatConfig
     from helion.autotuner.config_spec import ConfigSpec
     from helion.runtime.kernel import BoundKernel
     from helion.runtime.kernel import Kernel
@@ -402,7 +405,17 @@ def transferred_seeds(
     failures: list[str] = []
     generation = spec.create_config_generation(overrides=overrides)
     pairs = generation.seed_flat_config_pairs(failures.append)
-    return [config for _flat, config in pairs], failures
+    return [_timed_config(generation, pair) for pair in pairs], failures
+
+
+def _timed_config(
+    generation: ConfigGeneration, pair: tuple[FlatConfig, helion.Config]
+) -> helion.Config:
+    """The config of a transferred seed, which has to be the one that a search
+    times: what the seed's row decodes to."""
+    flat, config = pair
+    assert generation.unflatten(copy.deepcopy(flat)) == config
+    return config
 
 
 def seed_transfers(
@@ -416,7 +429,7 @@ def seed_transfers(
     moves: list[tuple[helion.Config, helion.Config | None]] = []
     for seed in spec.compiler_seed_configs:
         pair = generation.transfer_seed(seed)
-        moves.append((seed, None if pair is None else pair[1]))
+        moves.append((seed, None if pair is None else _timed_config(generation, pair)))
     return moves
 
 

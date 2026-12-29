@@ -25,6 +25,7 @@ from ...compile_environment import _symint_expr
 from ...host_function import HostFunction
 from ...indexing_strategy import TileWithOffsetInfo
 from ...indexing_strategy import _get_tile_with_offset_info
+from ...indexing_strategy import _loop_starts_below_zero
 from ...indexing_strategy import _scalar_tensor_index_ast
 from ...indexing_strategy import is_block_size_index
 from ...indexing_strategy import scalar_index_from_the_end
@@ -46,6 +47,8 @@ from ..state import cute_codegen_state
 from ..tile_ops import cute_masked_block_end
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from ...host_function import SymbolOrigin
     from ...inductor_lowering import CodegenState
     from ...tile_strategy import DeviceLoopOrGridState
@@ -198,6 +201,19 @@ def _cute_active_index_var(state: CodegenState, block_id: int) -> str | None:
     if (replica := _cute_rolled_replica(state, block_id)) is not None:
         return replica
     return None
+
+
+def _cute_tile_position_blocks(
+    env: CompileEnvironment, subscript: Sequence[object]
+) -> set[int]:
+    """The blocks that the tile positions of ``subscript`` take: never a slice's
+    (``_cute_resolve_active_slice_block_id``)."""
+    return {
+        block_id
+        for idx in subscript
+        if isinstance(idx, torch.SymInt)
+        if (block_id := env.get_block_id(idx)) is not None
+    }
 
 
 def _cute_resolve_active_slice_block_id(
@@ -606,7 +622,8 @@ class CuteSubscriptResolution:
     block that is not yet seen and has a mask variable" in the mask builder
     and to no block at all in the region builder, and
     ``_cute_resolved_load_mask`` bridges the first two by handing the mask
-    builder a different subscript.  Lift order: the resolver runs the
+    builder a different subscript.  A partial slice is bound by the same
+    function here and in the mask builder.  Lift order: the resolver runs the
     positions in subscript order and lifts ``tile_begin_N`` / ``index_N``
     names as it reaches them; the mask builder of the same access runs
     after it (``AccessSite``), so the numbering in a render is fixed.
@@ -856,15 +873,8 @@ def _cute_resolve_subscript(
         offset_expr = state.device_function.literal_expr(tile_info.offset)
         return f"({begin_var}) + cutlass.Int32({offset_expr}) + ({local_coord})"
 
-    used_block_ids = {
-        block_id
-        for idx in subscript
-        if isinstance(idx, torch.SymInt)
-        if (block_id := env.get_block_id(idx)) is not None
-    }
-    # The blocks the tile positions take: never a slice's (see
-    # ``_cute_resolve_active_slice_block_id``).
-    tile_block_ids = set(used_block_ids)
+    tile_block_ids = _cute_tile_position_blocks(env, subscript)
+    used_block_ids = set(tile_block_ids)
     dims: list[CuteDimResolution] = []
     tensor_dim = 0
 
@@ -919,13 +929,14 @@ def _cute_resolve_subscript(
                 # a literal does below (``_cute_wrap_negative_index``).  Its
                 # select takes operands of one type: a loop's coordinate is
                 # an ``Int32`` beside the ``Int64`` of a size that is not
-                # static.
+                # static.  That type is the coordinate type, which is at
+                # least 32 bits wide (``CuteBackend.tile_index_dtype``).
                 index_expr = scalar_index_from_the_end(
                     state,
                     idx,
                     index_expr,
                     tensor.shape[tensor_dim],
-                    operand_type=env.backend.dtype_str(env.index_dtype),
+                    operand_type=env.index_type(),
                 )
             resolved("symint", env.get_block_id(idx), index_expr)
             tensor_dim += 1
@@ -952,10 +963,12 @@ def _cute_resolve_subscript(
                 )
             ast_idx = numeric_tensor_index(state, idx, ast_idx)
             lifted = state.codegen.lift(ast_idx, dce=True, prefix="index")
+            # The element's value as a coordinate: never narrower than 32 bits
+            # under an 8- or 16-bit index type, which would wrap it.
             index_dtype = (
                 "cutlass.Int64"
                 if state.device_function.cute_state.split_store_owners
-                else env.backend.dtype_str(env.index_dtype)
+                else env.index_type()
             )
             resolved("tensor", None, f"{index_dtype}({lifted.id})")
             tensor_dim += 1
@@ -1093,8 +1106,9 @@ def _cute_access_regions(
     dimension, over every thread and lane: a tile's ``[begin, begin + block)``
     (its begin one symbol per block id, which a ``tile.begin`` index reads
     too), a slice's ``[start, start + size)``, a scalar's ``[k, k + 1)``; None
-    for a dimension indexed by a tensor or by a tile bound computed at run
-    time (``tile.end``).  The lane-loop distribution's barrier analysis
+    for a dimension indexed by a tensor, by a tile bound computed at run
+    time (``tile.end``) or by a scalar that may be negative, which then counts
+    from the dim's end.  The lane-loop distribution's barrier analysis
     (``cute/lane_loops/barriers.py``) needs no barrier between accesses
     whose regions are apart along some dimension.  None when the subscript
     does not resolve against the tensor's dimensions.
@@ -1140,6 +1154,64 @@ def _cute_access_regions(
         if expr is None:
             return None
         return substitute(expr)
+
+    def lowest(part: sympy.Expr, factor: int) -> int | None:
+        """The least value of ``factor * part``, a term of a scalar index; None where
+        no bound of it is known."""
+        if part == 1:
+            return factor
+        origin_info = HostFunction.current().expr_to_origin.get(part)
+        origin = None if origin_info is None else origin_info.origin
+        if isinstance(origin, BlockSizeOrigin) and factor > 0:
+            return factor
+        if type(origin) not in (GridOrigin, TileBeginOrigin, TileEndOrigin):
+            return None
+        assert isinstance(origin, GridOrigin)
+        # 1 where the loops over the block go up, and -1 where they go down.
+        directions = {
+            (step > 0) - (step < 0) if isinstance(step, int) else 0
+            for _begin, step in env.loop_starts.get(origin.block_id, ())
+        }
+        if directions not in ({1}, {-1}):
+            return None
+        (direction,) = directions
+        block_id = _cute_remap_block_id(state, origin.block_id)
+        values: list[int] = []
+        for loop in state.codegen.active_device_loops.get(block_id, ()):
+            bounds = loop.block_id_to_info[block_id]
+            bound, behind = bounds.begin_expr, 0
+            if factor * direction < 0:
+                # The loop's last index is short of its end.
+                bound, behind = bounds.end_expr, direction
+            if bound is not None and bound.is_Integer:
+                index = int(bound) - behind
+            elif factor > 0 and not _loop_starts_below_zero(
+                origin.block_id, frozenset()
+            ):
+                index = 0
+            else:
+                return None
+            # A tile begins at an index of the loop, and ends past one.
+            values.append(factor * (index + isinstance(origin, TileEndOrigin)))
+        return min(values, default=None)
+
+    def counts_from_the_end(index: torch.SymInt) -> bool:
+        """Whether a scalar index may be negative, by the literal bounds of the loops too.
+
+        The device code has its select wherever the signs of the loops' begins
+        alone do not rule that out (``scalar_index_may_be_negative``), so for
+        ``tile.begin - 1`` in a loop from 1 on as well.
+        """
+        expr = _symint_expr(index)
+        if expr is None or not scalar_index_may_be_negative(index):
+            return False
+        total = 0
+        for part, factor in expr.as_coefficients_dict().items():
+            least = lowest(part, int(factor)) if factor == int(factor) else None
+            if least is None:
+                return True
+            total += least
+        return total < 0
 
     def tile_end_interval(expr: sympy.Expr) -> tuple[sympy.Expr, sympy.Expr] | None:
         """The bounds of a scalar index ``tile.end + k``.
@@ -1202,7 +1274,9 @@ def _cute_access_regions(
                 if expr is None
                 else HostFunction.current().expr_to_origin.get(expr)
             )
-            if expr is not None and (interval := tile_end_interval(expr)) is not None:
+            if counts_from_the_end(idx):
+                regions.append(None)
+            elif expr is not None and (interval := tile_end_interval(expr)) is not None:
                 regions.append(interval)
             elif (
                 origin_info is not None
@@ -1389,6 +1463,7 @@ def _cute_combined_mask(
     include_tensor_index_masks: bool = True,
     for_store: bool = False,
     proven_index_bounds: frozenset[int] = frozenset(),
+    resolved_slices: frozenset[int] = frozenset(),
 ) -> str | None:
     # Destination stores may need an element-owner mask for arbitration.
     # A source/reloaded tile scalar must remain uniform across those lanes.
@@ -1396,6 +1471,8 @@ def _cute_combined_mask(
     # coordinates the caller proved inside their dim on every lane the tile
     # masks admit (``gathered_bounds.proven_gather_positions``): their
     # ``index < size`` term repeats those masks and is left out.
+    # ``resolved_slices`` are those where the caller put the block that
+    # addresses a full slice in its place (``_cute_resolved_store_mask``).
     env = CompileEnvironment.current()
     protected_coordinates = protect_numeric_coordinates(state)
     terms: list[str] = []
@@ -1488,7 +1565,7 @@ def _cute_combined_mask(
             dce=True,
             prefix="index_mask",
         ).id
-        index_dtype = env.backend.dtype_str(env.index_dtype)
+        index_dtype = env.index_type()
         dim_size = _cute_tensor_dim_size_expr(state, tensor, tensor_dim)
         return f"{index_dtype}({index_var}) < {dim_size}"
 
@@ -1496,6 +1573,13 @@ def _cute_combined_mask(
         terms.append(state.codegen.lift(extra_mask, dce=True, prefix="mask").id)
 
     seen: set[int] = set()
+    # The blocks of the extent of a slice, partial or in ``resolved_slices``.
+    # The mask of another of them than the slice's own does not stand in for
+    # the bound of an index tensor behind the slice (KNOWN_GAPS.md,
+    # ``index-tensor-out-of-bounds``, has the cases where a tile's mask does).
+    of_slice_extent: set[int] = set()
+    tile_block_ids = _cute_tile_position_blocks(env, subscript)
+    used_block_ids = set(tile_block_ids)
     tensor_dim = 0
     for pos, idx in enumerate(subscript):
         block_id: int | None = None
@@ -1520,6 +1604,8 @@ def _cute_combined_mask(
         )
         if tile_info is not None and tile_info.block_size is not None:
             seen.add(tile_info.block_id)
+            tile_block_ids.add(tile_info.block_id)
+            used_block_ids.add(tile_info.block_id)
             for term in tile_with_offset_mask_terms(
                 tile_info, tensor_dim, check_tensor_bound=not folded_singleton
             ):
@@ -1527,12 +1613,12 @@ def _cute_combined_mask(
                     terms.append(term)
             tensor_dim += 1
             continue
-        if isinstance(idx, CuteDimResolution):
-            # A selected member's source mask uses its resolved address
-            # block even when another tile has the same logical width.
-            block_id = idx.block_id
-        elif isinstance(idx, torch.SymInt):
+        if isinstance(idx, torch.SymInt):
             block_id = env.get_block_id(idx)
+            if pos in resolved_slices and tensor is not None:
+                of_slice_extent.update(
+                    _matching_block_ids(env, tensor.shape[tensor_dim])
+                )
             origin = _maybe_get_symbol_origin(idx)
             if (
                 for_store
@@ -1608,13 +1694,18 @@ def _cute_combined_mask(
             for bid in _matching_block_ids(env, tensor.shape[tensor_dim]):
                 if bid not in seen and mask_var_for_block_id(bid) is not None:
                     block_id = bid
+                    used_block_ids.add(bid)
                     break
         elif isinstance(idx, slice) and idx != slice(None) and tensor is not None:
+            # The axis that supplies the slice's address.  A tile can have the
+            # same extent, and its mask lets the lanes past the slice through.
             slice_size = compute_slice_size(idx, tensor.shape[tensor_dim])
-            for bid in _matching_block_ids(env, slice_size):
-                if bid not in seen and mask_var_for_block_id(bid) is not None:
-                    block_id = bid
-                    break
+            block_id = _cute_resolve_active_slice_block_id(
+                state, slice_size, used_block_ids, tile_block_ids=tile_block_ids
+            )
+            of_slice_extent.update(_matching_block_ids(env, slice_size))
+            if block_id is not None:
+                used_block_ids.add(block_id)
         elif isinstance(idx, torch.Tensor):
             added_tensor_index_mask = False
             # A range lowered onto the reduction axis allocated for its length
@@ -1661,9 +1752,7 @@ def _cute_combined_mask(
                         "an access over a padded hl.arange outside the lanes "
                         "of its reduction dim",
                     )
-                term = (
-                    f"{env.backend.dtype_str(env.index_dtype)}({index_var}) < {length}"
-                )
+                term = f"{env.index_type()}({index_var}) < {length}"
                 if term not in terms:
                     terms.append(term)
             # A free ``hl.arange`` mapped onto a synthetic thread axis carries no
@@ -1675,16 +1764,24 @@ def _cute_combined_mask(
             )
             if arange_bound is not None and arange_bound not in terms:
                 terms.append(arange_bound)
-            # A reduction/grid dim mapped onto a thread axis can be *widened*
-            # beyond its own extent by a mutually-exclusive sibling branch that
-            # reuses the same axis (the launch block is sized to the widest
-            # user). When this access addresses such a dim per-lane, bound the
-            # lane to its own dim size so the surplus lanes a wider sibling adds
-            # do not load/store out of bounds. ``active_local_coord`` is the
-            # per-lane in-axis coordinate; ``< dim_size`` is a no-op when the
-            # axis already matches this dim.
+            # A 32-wide index in a sibling's 64-thread launch still needs
+            # `thread_idx()[0] < 32`. Only bound lanes of the index itself:
+            # beside x[:] of length 128, x[r - 128] for r in 128..255 needs
+            # `r - 128 < 128`, but `thread_idx()[0] < 128` from x[:] would
+            # zero every load. An index with a dim of the accessed extent keeps
+            # every block of that extent as a candidate, in the usual order:
+            # with a 128-wide tile and a 128-wide reduction, choosing only the
+            # reduction bounds its threads in place of the tile's elements and
+            # breaks the direct affine replay.
             if tensor is not None and tensor_dim < tensor.ndim:
-                for bid in _matching_block_ids(env, tensor.shape[tensor_dim]):
+                extent = tensor.shape[tensor_dim]
+                candidates = _matching_block_ids(env, extent)
+                own_blocks = {env.get_block_id(dim) for dim in idx.shape}
+                if not own_blocks.issuperset(candidates) and not any(
+                    env.known_equal(dim, extent) for dim in idx.shape
+                ):
+                    candidates = [bid for bid in candidates if bid in own_blocks]
+                for bid in candidates:
                     local_coord = active_local_coord(bid)
                     if local_coord is not None:
                         lane_bound = (
@@ -1708,7 +1805,7 @@ def _cute_combined_mask(
                             continue
                         mask_var = mask_var_for_block_id(bid)
                         if mask_var is not None:
-                            added_tensor_index_mask = True
+                            added_tensor_index_mask |= bid not in of_slice_extent
                             seen.add(bid)
                             if mask_var not in terms:
                                 terms.append(mask_var)
@@ -1728,7 +1825,7 @@ def _cute_combined_mask(
                         continue
                     mask_var = mask_var_for_block_id(bid)
                     if mask_var is not None:
-                        added_tensor_index_mask = True
+                        added_tensor_index_mask |= bid not in of_slice_extent
                         seen.add(bid)
                         if mask_var not in terms:
                             terms.append(mask_var)

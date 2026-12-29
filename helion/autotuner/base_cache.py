@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import abc
+import contextlib
+import contextvars
 import dataclasses
 import functools
 import gc
@@ -24,6 +26,8 @@ from ..runtime.structural_policy import StructuralConfig
 from .base_search import BaseAutotuner
 from .base_search import BaseSearch
 from .base_search import _worker_replays_stand_in_for_the_trace
+from .benchmark_prelude import replaced_prelude
+from .benchmark_prelude import timed_behind
 from .benchmark_provider import LocalBenchmarkProvider
 from .benchmark_provider import _FaultedKernels
 from .benchmark_provider import _format_selected_multi_shape_measurement
@@ -33,6 +37,7 @@ from .benchmark_provider import _MultiShapeAutotuneArgs
 from .benchmarking import l2_flush_sweep
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from collections.abc import Sequence
 
     from ..runtime.config import Config
@@ -48,6 +53,22 @@ def should_skip_cache() -> bool:
         "0",
         "false",
     }
+
+
+is_search_off: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "helion_autotune_search_off", default=False
+)
+
+
+@contextlib.contextmanager
+def without_a_search() -> Iterator[None]:
+    """A kernel that is tuned inside takes a config of its autotune cache, or raises
+    ``NoConfigFound``: nothing is launched (``Backend.autotune``)."""
+    token = is_search_off.set(True)
+    try:
+        yield
+    finally:
+        is_search_off.reset(token)
 
 
 def _requires_uncached_tuning(kernel: object, args: object = None) -> bool:
@@ -213,7 +234,8 @@ class LooseAutotuneCacheKey(BoundKernelInMemoryCacheKey):
         hashes stay byte-identical to entries written before this field existed.
     search_policy_hash: Hash of the input-cloning, accuracy, search and timing
         policy. Current searches include the clone version on every backend,
-        including ordinary one-bank searches, and enabled AccuracyCheck policy.
+        including ordinary one-bank searches, explicit accuracy tolerances,
+        enabled AccuracyCheck policy and the presence of unkeyed callbacks.
         The empty default remains readable for historical keys, but those keys
         do not match newly constructed searches.
     """
@@ -460,6 +482,7 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
                     self.autotuner.log(
                         f"Found cached config for {self.kernel.kernel.name}, skipping autotuning.\n{cache_info}"
                     )
+                self._save_for_replaced_search(config)
                 return selected
 
         counters["autotune"]["cache_miss"] += 1
@@ -502,6 +525,8 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
             print("=" * 80 + "\n", file=sys.stderr)
             raise exc.CacheAssertionError(self.kernel.kernel.name)
 
+        if is_search_off.get():
+            raise exc.NoConfigFound(": the autotune cache holds none")
         self.autotuner.log("Starting autotuning process, this may take a while...")
 
         config = self._run_autotune_trials(skip_cache=skip_read)
@@ -523,8 +548,33 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
             self.put(config)
             counters["autotune"]["cache_put"] += 1
             log.debug("cache put: %s", str(config))
+        self._save_for_replaced_search(config)
 
         return config
+
+    def _save_for_replaced_search(self, config: Config) -> None:
+        """Save ``config``, which this cache's search found alone, also under
+        the key of the search behind a prelude that it stands in for
+        (``alone_in_place_of``), if any. That search found nothing, and a
+        later process looks for its config first: without the entry it would
+        repeat the failing search, or stop there under
+        ``HELION_ASSERT_CACHE_HIT=1``, with this config in the cache. (An
+        entry holds a config and no reading, so none is taken for one behind
+        the prelude.)"""
+        prelude = replaced_prelude()
+        if prelude is None or should_skip_cache():
+            return
+        assert self._autotuner_factory is not None
+        with timed_behind(prelude):
+            behind = type(self)(
+                self._autotuner_factory(), autotuner_factory=self._autotuner_factory
+            )
+        if (
+            behind._search_policy_allows_cache_write()
+            # (an AOT artifact's key does not name the prelude)
+            and behind._get_cache_key() != self._get_cache_key()
+        ):
+            behind.put(config)
 
     def _release_trial_state(self) -> None:
         """Reclaim CUDA allocator state between best-of-K trials.
@@ -632,6 +682,14 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
         # Only a sticky worker error outlives a trial. A new best-of-K
         # invocation starts clean, even if it uses this cache again.
         self._trial_faults = _FaultedKernels()
+        try:
+            return self._run_best_of_k(k, skip_cache=skip_cache)
+        finally:
+            self._trial_faults.release_opaque_functions()
+
+    def _run_best_of_k(self, k: int, *, skip_cache: bool) -> Config:
+        assert self._trial_faults is not None
+        settings = self.autotuner.settings
         base_seed = settings.autotune_random_seed
         # Each trial starts from the compile timeout trial 1 saw.
         # BaseSearch.autotune puts back the timeout set_adaptive_compile_timeout

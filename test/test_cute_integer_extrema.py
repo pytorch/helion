@@ -596,6 +596,12 @@ def _extremum_beside_computed_keys(
             wide = (row.index[:, None] * 7 + lane * 5).to(torch.int64)
             scaled = torch.sub(-wide, 1, alpha=2)
             keys = torch.where(wide < 0, scaled, wide).to(torch.int32)
+        elif form == "fold_of_a_sign":
+            wide = (row.index[:, None] * 7 + lane * 5).to(torch.int64)
+            keys = torch.where(wide < 0, -wide - 1, wide).to(torch.int32)
+        elif form == "fold_of_a_sign_by_a_float":
+            wide = (row.index[:, None] * 7 + lane * 5).to(torch.int64)
+            keys = torch.where(wide < 0.0, -wide - 1, wide).to(torch.int32)
         elif form == "of_inline_assembly":
             keys = hl.inline_asm_elementwise(
                 "add.s32 $0, $1, $2;",
@@ -667,6 +673,16 @@ def test_computed_keys_add_no_sort_to_a_kernel_with_an_integer_extremum(
         with patch(_GATE, return_value=False):
             ungated = cpu_bind(_extremum_beside_computed_keys, arguments)
             source = ungated.to_code(ungated.config_spec.default_config())
+    assert "fragment_topk_previous_rank" in source
+
+
+@pytest.mark.parametrize("form", ["fold_of_a_sign", "fold_of_a_sign_by_a_float"])
+def test_the_select_that_folds_a_sign_is_no_extremum(form: str) -> None:
+    x = torch.zeros((7, 8), dtype=torch.int32)
+    arguments = (x, x.clone(), x.clone(), x.clone(), 2, form)
+    with cpu_render_target():
+        bound = cpu_bind(_extremum_beside_computed_keys, arguments)
+        source = bound.to_code(bound.config_spec.default_config())
     assert "fragment_topk_previous_rank" in source
 
 

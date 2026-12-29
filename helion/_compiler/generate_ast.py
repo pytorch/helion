@@ -38,7 +38,9 @@ from .helper_function import CodegenInterface
 from .inductor_lowering import CodegenState
 from .inductor_lowering import codegen_call_with_graph
 from .loop_dependency_checker import mark_intra_loop_raw_barriers
+from .output_header import HOST_SOURCE_CALL_ATTR
 from .output_header import get_needed_import_lines
+from .output_header import protect_kernel_names
 from .program_id import ForEachProgramID
 from .scratch_tensors import drop_unused_scratch_arguments
 from .scratch_tensors import is_allocation_call
@@ -52,6 +54,7 @@ from .variable_origin import TensorSizeOrigin
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Collection
+    from collections.abc import Iterable
     from collections.abc import Iterator
     from collections.abc import Mapping
 
@@ -291,6 +294,9 @@ class GenerateAST(NodeVisitor, CodegenInterface):
         # codegen is done (``Backend.after_device_codegen``).
         self.suppressed_lane_names: set[str] = set()
         self.divergent_control_flow_depth = 0
+        # For each loop around the statements being generated, innermost last:
+        # the names that the values it carries have ahead of it (``carrying``).
+        self.carried_initials: list[frozenset[str]] = []
         self.current_root_graph_info: GraphInfo | None = None
         self.max_thread_block_dims = [1, 1, 1]
         self.root_thread_block_dims = [1, 1, 1]
@@ -885,6 +891,15 @@ class GenerateAST(NodeVisitor, CodegenInterface):
         self._record_thread_axis_sizes(self._current_active_thread_axis_sizes())
 
     @contextlib.contextmanager
+    def carrying(self, initials: Iterable[str]) -> Iterator[None]:
+        """Generate the body of a loop that carries the values with the names ``initials`` ahead of it (``carried_initials``)."""
+        self.carried_initials.append(frozenset(initials))
+        try:
+            yield
+        finally:
+            self.carried_initials.pop()
+
+    @contextlib.contextmanager
     def divergent_control_flow(self) -> Iterator[None]:
         """Generate statements of a branch or while loop whose condition a
         CuTe SIMT thread may evaluate differently from its neighbours; a
@@ -1280,7 +1295,8 @@ class GenerateAST(NodeVisitor, CodegenInterface):
                     # order; none owning the root leaves it to the ordinary
                     # lowering below.
                     root_emitters = CompileEnvironment.current().backend.root_emitters()
-                    if not any(emitter.try_emit(self) for emitter in root_emitters):
+                    owner = next((e for e in root_emitters if e.try_emit(self)), None)
+                    if owner is None:
                         grid_state = self.current_grid_state
                         if isinstance(grid_state, DeviceGridState):
                             # Codegen the body first so synthetic free-``hl.arange``
@@ -1331,6 +1347,7 @@ class GenerateAST(NodeVisitor, CodegenInterface):
                                 )
                         else:
                             codegen_call_with_graph(self, root, [])
+                    self.backend.end_root_loop(self, root_graph_info, owner)
                 finally:
                     self.current_root_graph_info = previous_root_graph_info
 
@@ -1508,7 +1525,12 @@ class GenerateAST(NodeVisitor, CodegenInterface):
             )
         if not self.on_device and self._needs_device_kwarg(node):
             node = self._inject_device_kwarg(node)
-        return self.generic_visit(node)
+        call = self.generic_visit(node)
+        if not self.on_device and isinstance(func_node, ast.Name):
+            # Keep a user's call distinct from a generated builtin call even
+            # in a branch type propagation skipped.
+            setattr(call, HOST_SOURCE_CALL_ATTR, True)
+        return call
 
     def _needs_device_kwarg(self, node: ast.Call) -> bool:
         """Check if a host-level torch factory call is missing device=."""
@@ -1670,6 +1692,7 @@ def generate_ast(
                 with func:
                     refuse_replaced_power_scalars(func.device_ir)
                 CompileEnvironment.current().report_descriptor_refusals()
+                protect_kernel_names(module, func.name)
                 return module
             except policy.signals as signal:
                 # ``NO_RETRY`` has no signals: ``except ()`` catches nothing
@@ -1950,7 +1973,8 @@ def _generate_ast(
                 # Ahead of the host function, which a repro caller calls; the
                 # host function itself holds the tensors.
                 module_body.extend(_unloaded_host_tensor_record(codegen, module_body))
-            for stmt in (host_def, *call_def, *main_def):
+            host_attributes = env.backend.host_attribute_statements(func, host_def)
+            for stmt in (host_def, *host_attributes, *call_def, *main_def):
                 assert isinstance(stmt, ast.stmt)
                 module_body.append(stmt)
             result = ast.Module(module_body, [])

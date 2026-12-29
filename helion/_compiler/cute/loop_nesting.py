@@ -17,12 +17,13 @@ from ..loop_nesting import graph_tile_loop_paths as graph_tile_loop_paths
 from ..loop_nesting import tile_loop_paths as tile_loop_paths
 
 if TYPE_CHECKING:
+    from collections.abc import Container
     from collections.abc import Sequence
 
     import sympy
 
+    from ...runtime.config import Config
     from ..compile_environment import CompileEnvironment
-    from ..device_function import DeviceFunction
     from ..device_ir import DeviceIR
     from ..device_ir import GraphInfo
 
@@ -104,12 +105,12 @@ def boundary_only_grid_blocks(
 def constexpr_live_graph_ids(
     device_ir: DeviceIR,
     graphs: Sequence[GraphInfo],
-    fn: DeviceFunction,
+    config: Config,
 ) -> frozenset[int] | None:
     """The graphs reachable from the roots without entering the untaken side
-    of a branch whose test is a constant for this config
-    (``DeviceFunction.evaluate_constexpr_condition``), or ``None`` when no
-    branch test is such a constant.
+    of a branch whose test is a constant for ``config``
+    (``device_function.constexpr_condition``), or ``None`` when no branch test
+    is such a constant.
 
     CuTe emits only the taken side of such a branch, so the graphs left out
     need no tile strategies and must not claim thread axes.  That includes
@@ -117,12 +118,13 @@ def constexpr_live_graph_ids(
     is applied.
     """
     from ...language import _tracing_ops
+    from ..device_function import constexpr_taken_graph_id
     from ..device_ir import control_flow_child_graph_ids
 
     taken_sides: dict[torch.fx.Node, int] = {}
     for info in graphs:
         for node in info.graph.find_nodes(op="call_function", target=_tracing_ops._if):
-            taken = fn.constexpr_taken_graph_id(node)
+            taken = constexpr_taken_graph_id(node, config)
             if taken is not None:
                 taken_sides[node] = taken
     if not taken_sides:
@@ -254,15 +256,17 @@ def tile_loop_facts(
 
 
 def innermost_loop_reduction_blocks(
-    device_ir: DeviceIR, graphs: Sequence[GraphInfo]
+    device_ir: DeviceIR,
+    graphs: Sequence[GraphInfo],
+    live: Container[int] | None = None,
 ) -> frozenset[int]:
     """The blocks reduced inside the innermost loop of a tile loop path: the
     block of every reduction (``ReductionLowering``) in a graph whose stack
     of tiles is one of :func:`tile_loop_paths` and holds a tile loop, which
     is that loop's own graph or a branch's under it.  A reduction in a
     root's graph, or in the graph of a loop around another tile loop, runs
-    behind or around the innermost loop and does not count.  Structure
-    only: no extent is read."""
+    behind or around the innermost loop and does not count.  With ``live``
+    only the graphs in it count.  Structure only: no extent is read."""
     from ..inductor_lowering import ReductionLowering
 
     graph_paths = _root_graph_tile_loop_paths(device_ir, graphs)
@@ -274,7 +278,7 @@ def innermost_loop_reduction_blocks(
     return frozenset(
         lowering.block_index
         for _, info, path in graph_paths
-        if path in innermost
+        if path in innermost and (live is None or info.graph_id in live)
         for node in info.graph.nodes
         if isinstance(lowering := node.meta.get("lowering"), ReductionLowering)
     )

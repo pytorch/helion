@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
+from concurrent.futures import wait
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
 from unittest.mock import patch
@@ -174,9 +175,10 @@ def test_green_or_sm_limited_stream_cannot_reuse_an_ordinary_context_proof():
         assert probe.call_count == 1
 
 
-def test_racing_first_compiles_each_probe_the_callable_that_runs():
-    rendezvous = Barrier(2)
+def test_racing_first_calls_probe_the_callable_that_runs():
     proven = set()
+    racing = []
+    calls = Event()
     args = (11, 1, 1, 3)
 
     def compile_image(*_args):
@@ -184,9 +186,15 @@ def test_racing_first_compiles_each_probe_the_callable_that_runs():
             assert launch in proven and launch_args == args
             return launch
 
-        # Both threads reach compilation before either caches its host image.
-        rendezvous.wait(timeout=5)
+        # Another thread makes its first call before this one has its host image,
+        # and waits for it.
+        racing.append(pool.submit(call))
+        assert calls.wait(30) and not wait(racing, timeout=0.1).done
         return launch
+
+    def call():
+        calls.set()
+        return wrapper(*args)
 
     def check(compiled, args, sms):
         proven.add(compiled)
@@ -196,9 +204,8 @@ def test_racing_first_compiles_each_probe_the_callable_that_runs():
         patch.object(compile_cache, "compile_with_options", side_effect=compile_image),
         patch.object(residency, "stream_resources", return_value=(19, 8)),
         patch.object(residency, "check_cooperative_residency", side_effect=check),
-        ThreadPoolExecutor(max_workers=2) as pool,
+        ThreadPoolExecutor(max_workers=1) as pool,
     ):
-        left = pool.submit(wrapper, *args)
-        right = pool.submit(wrapper, *args)
-        assert {left.result(), right.result()} == proven
-    assert len(proven) == 2
+        first = wrapper(*args)
+        assert {first, racing[0].result()} == proven
+    assert len(proven) == len(racing) == 1

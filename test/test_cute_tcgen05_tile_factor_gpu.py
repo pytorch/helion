@@ -604,6 +604,54 @@ def _ln_bwd_2axis_gpu(
     return y
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _head_major_normalized_mm_gpu(
+    x: torch.Tensor, w: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    m, k = x.shape
+    h, d, _ = w.shape
+    for tile_h, tile_m in hl.tile([h, m], block_size=[1, None]):
+        acc = hl.zeros([tile_m, d], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], w[tile_h.begin, :, tile_k].T)
+        y = acc.to(x.dtype).float()
+        scale = torch.rsqrt((y * y).sum(-1, keepdim=True) / d + 1e-6)
+        out[tile_m, tile_h.begin, :] = (y * scale).to(x.dtype)
+    return out
+
+
+@pytest.mark.cuda
+def test_head_pair_clc_odd_m_tiles_gpu() -> None:
+    _requires_sm100()
+    torch.manual_seed(19)
+    # The loop decodes 80 head pairs by 3 row tiles. Rounding the second
+    # extent up to 4 skips the middle row tile for half the head pairs.
+    m, h, d, k = 768, 160, 128, 2048
+    x = torch.randint(-1, 2, (m, k), dtype=torch.bfloat16, device=DEVICE)
+    w = torch.randint(-1, 2, (h, d, k), dtype=x.dtype, device=DEVICE)
+    out = torch.empty((m, h, d), dtype=x.dtype, device=DEVICE)
+    config = helion.Config(
+        block_sizes=[256, 64],
+        l2_groupings=[2],
+        tcgen05_tile_factor=2,
+        pid_type="persistent_interleaved",
+        tcgen05_persistence_model="clc_persistent",
+        tcgen05_strategy="role_local_with_scheduler",
+        tcgen05_warp_spec_scheduler_warps=1,
+        tcgen05_cluster_m=2,
+        tcgen05_cluster_n=2,
+        tcgen05_fallback_cluster=True,
+        tcgen05_ab_stages=6,
+        tcgen05_c_stages=2,
+    )
+    kernel = _head_major_normalized_mm_gpu.bind((x, w, out)).compile_config(config)
+    out.fill_(float("nan"))
+    kernel(x, w, out)
+    y = F.linear(x, w.flatten(0, 1)).view(m, h, d)
+    expected = F.rms_norm(y.float(), (d,), eps=1e-6).to(x.dtype)
+    torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-2)
+
+
 @pytest.mark.cuda
 def test_head_pair_qknorm_rope_and_2axis_ln_bwd_gpu() -> None:
     """Verify SM100 numerical parity of outer-axis head_pair widening (F=2 ->

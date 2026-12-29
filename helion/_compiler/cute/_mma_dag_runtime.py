@@ -19,12 +19,14 @@ from cutlass.cutlass_dsl import T
 from cutlass.cutlass_dsl import dsl_user_op
 
 from ._flash_row_mma_runtime import lane_group_max  # noqa: F401
+from ._flash_row_mma_runtime import lane_group_min  # noqa: F401
 from ._flash_row_mma_runtime import lane_group_sum  # noqa: F401
 from ._flash_row_mma_runtime import mma_bf16  # noqa: F401
 from ._flash_row_mma_runtime import mma_f16  # noqa: F401
 
 # The generic sum/max interface propagates NaNs; flash's octet_max uses fmax.
 from ._flash_row_mma_runtime import octet_max_nan as octet_max  # noqa: F401
+from ._flash_row_mma_runtime import octet_min  # noqa: F401
 from ._flash_row_mma_runtime import octet_sum  # noqa: F401
 from ._flash_row_mma_runtime import pack_bf16x2  # noqa: F401
 from ._flash_row_mma_runtime import pack_f16x2  # noqa: F401
@@ -72,14 +74,18 @@ from .device.ptx import lds_v4_f32  # noqa: F401
 from .device.ptx import mma_s8  # noqa: F401
 from .device.ptx import mma_tf32  # noqa: F401
 from .device.ptx import movmatrix_trans  # noqa: F401
+from .device.ptx import pack_e4m3x2  # noqa: F401
+from .device.ptx import pack_e4m3x4  # noqa: F401
 from .device.ptx import pack_s8x4  # noqa: F401
 from .device.ptx import round_bf16_f32  # noqa: F401
 from .device.ptx import shfl_down_add_f32  # noqa: F401
 from .device.ptx import shfl_up_add_f32  # noqa: F401
 from .device.ptx import stg_b32  # noqa: F401
 from .device.ptx import stg_bf16  # noqa: F401
+from .device.ptx import stg_e4m3  # noqa: F401
 from .device.ptx import stg_f16  # noqa: F401
 from .device.ptx import stg_f32  # noqa: F401
+from .device.ptx import stg_lo_b16  # noqa: F401
 from .device.ptx import stg_v2_f32  # noqa: F401
 from .device.ptx import stg_v4_b32  # noqa: F401
 from .device.ptx import sts_b16  # noqa: F401

@@ -62,6 +62,8 @@ from ..variable_origin import TileBeginOrigin
 from .flat_index_partition import is_flat_column_partition
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from ...autotuner.block_id_sequence import BlockIdSequence
     from ..device_ir import DeviceIR
     from ..device_ir import GraphInfo
@@ -319,29 +321,22 @@ def _pure_scalar_call(call: ast.Call, callee: CallableType) -> bool:
     )
 
 
-def _fresh_tensors(
+def read_only_host(
     host: HostFunction,
     *,
     integer_metadata_calls: bool = False,
     allow_barrier: bool = False,
-) -> set[torch.Tensor]:
-    """Prove that factory storage survives all host-side operations.
+) -> list[list[ast.AST]] | None:
+    """The expressions of each host-side statement, if every one of them leaves
+    all tensors as they are: their elements, their layouts and their storages.
+    None where a call or a write may not.
 
-    Fresh storage comes from the ``torch.*`` factories, ``torch.empty_strided``,
-    ``torch.constant_pad_nd`` (the operand staging copy) and the
-    ``Tensor.new_*`` methods.  Host tracing can mutate the same
-    FakeTensor retained by an allocation's type metadata. After
-    ``out.set_(input)``, even that allocation node then names input storage.
-    Unknown calls or host writes therefore invalidate the entire proof; a
-    factory's current storage alone cannot establish freshness.
     Check statements between and after grids too: the retained metadata is
     shared with those later operations, and packet lowering uses this proof
     for every device graph. Only verified GRID bodies execute on the device;
-    their iterator arguments still run on the host. Known non-mutating views
-    retain the existing storage/partition checks.
+    their iterator arguments still run on the host.
     """
-    result: set[torch.Tensor] = set()
-    storages: set[int] = set()
+    statements: list[list[ast.AST]] = []
     for statement in host.body:
         if isinstance(statement, ast.For):
             if (
@@ -349,7 +344,7 @@ def _fresh_tensors(
                 or statement._loop_type is not LoopType.GRID
                 or not isinstance(statement.iter, ast.Call)
             ):
-                return set()
+                return None
             # Type propagation proves this outer call is a device-loop API.
             # Its children may still contain arbitrary host calls.
             expressions = list(ast.walk(statement.iter))[1:]
@@ -358,21 +353,21 @@ def _fresh_tensors(
         ):
             expressions = list(ast.walk(statement))
         else:
-            return set()
+            return None
         if any(
             isinstance(node, (ast.Attribute, ast.Subscript))
             and isinstance(node.ctx, (ast.Store, ast.Del))
             or isinstance(node, (ast.NamedExpr, ast.Lambda))
             for node in expressions
         ):
-            return set()
+            return None
         for call in expressions:
             if not isinstance(call, ast.Call):
                 continue
             if not isinstance(call.func, ExtendedAST) or any(
                 keyword.arg in (None, "out") for keyword in call.keywords
             ):
-                return set()
+                return None
             callee = call.func._type_info
             if not (
                 isinstance(callee, CallableType)
@@ -390,7 +385,62 @@ def _fresh_tensors(
                 or isinstance(callee, TensorAttributeType)
                 and callee.attr() in _READ_ONLY_TENSOR_METHODS
             ):
-                return set()
+                return None
+        statements.append(expressions)
+    return statements
+
+
+def traced_base_test(env: CompileEnvironment) -> Callable[[torch.Tensor], bool]:
+    """A test of whether every launch has a tensor at the residue that the trace has it
+    at: an argument of the wrapper or an allocation of its own, in a wrapper that does
+    no more than read tensors.  Any other wrapper may place its tensors by numbers that
+    a trace with static shapes takes from its stand-ins."""
+    from ..host_function import HostFunction
+
+    only_reads = read_only_host(
+        HostFunction.current(), integer_metadata_calls=True, allow_barrier=True
+    )
+    return lambda tensor: (
+        only_reads is not None
+        and (
+            env.tensor_input_source(tensor) is not None
+            or env.allocation_is_non_overlapping(tensor)
+        )
+    )
+
+
+def _fresh_tensors(
+    host: HostFunction,
+    *,
+    integer_metadata_calls: bool = False,
+    allow_barrier: bool = False,
+) -> set[torch.Tensor]:
+    """Prove that factory storage survives all host-side operations.
+
+    Fresh storage comes from the ``torch.*`` factories, ``torch.empty_strided``,
+    ``torch.constant_pad_nd`` (the operand staging copy) and the
+    ``Tensor.new_*`` methods.  Host tracing can mutate the same
+    FakeTensor retained by an allocation's type metadata. After
+    ``out.set_(input)``, even that allocation node then names input storage.
+    Unknown calls or host writes therefore invalidate the entire proof
+    (``read_only_host``); a factory's current storage alone cannot establish
+    freshness. Known non-mutating views retain the existing storage/partition
+    checks.
+    """
+    result: set[torch.Tensor] = set()
+    storages: set[int] = set()
+    for expressions in (
+        read_only_host(
+            host,
+            integer_metadata_calls=integer_metadata_calls,
+            allow_barrier=allow_barrier,
+        )
+        or ()
+    ):
+        for call in expressions:
+            if not isinstance(call, ast.Call) or not isinstance(call.func, ExtendedAST):
+                continue
+            callee = call.func._type_info
             if (
                 isinstance(call, ExtendedAST)
                 and (

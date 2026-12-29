@@ -619,10 +619,10 @@ class LFBOPatternSearch(PatternSearch):
         Compute pairwise similarity matrix using leaf node co-occurrence.
 
         For RandomForest, two samples are similar if they land in the same leaf nodes
-        across trees. This is the Jaccard similarity of their leaf assignments.
+        across trees.
 
         Args:
-            model: Fitted RandomForestClassifier
+            surrogate: Fitted RandomForestClassifier
             X_test: Test samples (n_samples, n_features)
 
         Returns:
@@ -637,14 +637,12 @@ class LFBOPatternSearch(PatternSearch):
         n_trees = leaf_indices.shape[1]
 
         # Compute similarity: fraction of trees where samples land in same leaf
-        # This is equivalent to Jaccard similarity on the leaf assignments
         similarity_matrix = np.zeros((n_samples, n_samples))
 
         for i in range(n_samples):
             # Vectorized comparison: how many trees have same leaf as sample i
-            same_leaf: np.ndarray = (
-                leaf_indices == leaf_indices[i : i + 1, :]
-            )  # (n_samples, n_trees)
+            # (n_samples, n_trees)
+            same_leaf = np.equal(leaf_indices, leaf_indices[i : i + 1, :])
             similarity_matrix[i, :] = same_leaf.sum(axis=1) / n_trees
 
         return similarity_matrix
@@ -731,8 +729,8 @@ class LFBOPatternSearch(PatternSearch):
                 if len(selected_indices) == n_selected:
                     break
 
-                same_leaf: np.ndarray = (
-                    leaf_indices == leaf_indices[best_global_idx : best_global_idx + 1]
+                same_leaf = np.equal(
+                    leaf_indices, leaf_indices[best_global_idx : best_global_idx + 1]
                 )
                 similarity_sums += same_leaf.sum(axis=1) / n_trees
 

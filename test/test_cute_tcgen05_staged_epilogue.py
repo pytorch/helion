@@ -28,6 +28,7 @@ from helion._testing.cute_dense_tcgen05 import gb300_target
 from helion._testing.cute_row_reduction import full_width_store
 from helion._testing.cute_row_reduction import staged_pair_config
 from helion._testing.cute_row_reduction import staged_rounded_row_sum
+from helion._testing.cute_row_reduction import staged_row_sum_into
 from helion.autotuner.config_spec import L2GroupingSpec
 import helion.language as hl
 
@@ -241,6 +242,24 @@ def test_staged_scalar_store_dtype(n: int, dtype: torch.dtype, cast: str) -> Non
         # The subgroup and full-row paths share the rounded sum with FP32 math.
         assert f"tcgen05_st_s1b = cutlass.Float32(cutlass.{cast}(" in code
         assert f"] = cutlass.{cast}(tcgen05_st_s1b)" in code
+
+
+@pytest.mark.parametrize("strides", [(128, 1), (101, 1), (1, 1024)])
+def test_staged_store_view(strides: tuple[int, int]) -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((1000, 64), dtype=torch.bfloat16)
+        w = torch.empty((97, 64), dtype=x.dtype)
+        out = torch.empty_strided((1000, 97), strides, dtype=x.dtype)
+        bk = staged_row_sum_into._bind_isolated((x, w, out))
+        code = bk.to_code(bk.config_spec.default_config())
+        assert "out[tcgen05_st_sub_c[" in code
+        if strides == (128, 1):
+            assert "'d_extents': [1000, 97]" in code
+            assert "'d_tma_extents': [1000, 96]" in code
+            assert ">= cutlass.Int32(96)" in code
+        else:
+            assert "'kind': 'tcgen05_d_tma'" not in code
+            assert "_helion_cute_compiled_dtypes = {2: 'cutlass.BFloat16'}" in code
 
 
 def test_staged_warp_pair_uses_same_tile_for_tmem_and_tma() -> None:

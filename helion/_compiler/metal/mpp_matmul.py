@@ -72,6 +72,7 @@ its operands' dims by block (``positional_rebind``).
 from __future__ import annotations
 
 import ast
+from bisect import bisect_left
 import collections
 import contextvars
 import copy
@@ -142,6 +143,7 @@ from .lane_fold import load_mask_other
 from .lane_fold import pointer_base
 from .lane_fold import tl_load
 from .lane_fold import tl_store
+from .mask_elision import MppCarryUnavailable
 from .mask_elision import MppLinesUnavailable
 from .matmul_ops import scalar_contraction
 from .msl_expr import DEVICE_BARRIER
@@ -2000,6 +2002,7 @@ def plan_mpp_matmuls(
     centered_nibbles: bool = False,
     *,
     allow_materialized_dots: bool = True,
+    allow_mpp_carry: bool = True,
 ) -> MppPlan:
     """Admit each aten matmul (``addmm``, ``mm``, ``bmm``, ``baddbmm``), each
     ``hl.dot`` over a K held as per-thread parts, and the other ``hl.dot`` calls
@@ -2098,6 +2101,7 @@ def plan_mpp_matmuls(
             once_k,
             centered_nibbles,
             materialized=materialized_dots,
+            allow_mpp_carry=allow_mpp_carry,
         )
     finally:
         _RUNTIME_STRIDE_OPERANDS.reset(token)
@@ -2160,6 +2164,7 @@ def _plan_matmuls(
     centered_nibbles: bool = False,
     *,
     materialized: bool = False,
+    allow_mpp_carry: bool = True,
 ) -> MppPlan:
     from ..device_ir import ForLoopGraphInfo
 
@@ -2329,8 +2334,9 @@ def _plan_matmuls(
             taken |= fold.old | fold.cur
             assert fold.seed is not None
             plan.by_seed[fold.seed] = fold
-    if fragment is not None:
+    if fragment is not None or allow_mpp_carry:
         _carry_seeds(plan)
+    if fragment is not None:
         if fragment.share:
             # Before any planning reads a group's orientation
             # (``fragment_mma.transposed``).
@@ -2400,30 +2406,56 @@ def _plan_matmuls(
 
 
 def _carry_seeds(plan: MppPlan) -> None:
-    """Start a fragment group's K loop from another fragment group's result
-    in registers: a seed (``_mpp_coop``) of a value in which the other
-    group's storage is current (``MppGroup.cur``: its op's result, a
-    level's exit or its merge), as an earlier K loop gives it back (an
-    attention over two key ranges in turn, as the DFlash drafter's over its
-    context's keys and then its block's), each lane copies from the
-    source's elements (``fragment_mma.emit_fragment_acc``) instead of
-    staging it from the Scalar layout, which a fragment group can't
-    (``fragment_mma.check_fragment_group``).  Both accumulators lie over
-    the same M and N blocks and batch block and hold one dtype; the walker
-    checks that their fragment grids are one."""
+    """Start a group's K loop from another group's result in registers: a
+    seed (``_mpp_coop``) of a value in which the other group's storage is
+    current (``MppGroup.cur``: its op's result, a level's exit or its merge),
+    as an earlier K loop gives it back (an attention over two key ranges in
+    turn, such as full and partial BlockMask walks), each lane copies from
+    the source's elements instead of staging through ``_mpp_seed``.
+
+    For MPP plans, only K-loop accumulators with matching descriptor keys
+    qualify; codegen also verifies the two ops' final ``DestinationOp``
+    objects are identical before emitting the register copy."""
     groups = list(plan.by_matmul.values())
+
+    def mpp_key(g: MppGroup) -> tuple[object, ...]:
+        return (
+            g.m_block,
+            g.n_block,
+            g.k_block,
+            g.batch_block,
+            g.acc_dtype,
+            g.k_factor,
+            g.lhs.dtype,
+            g.rhs.dtype,
+            g.lhs.staged,
+            g.rhs.staged,
+            _transposed(g.lhs),
+            _transposed(g.rhs),
+        )
+
     for group in groups:
         seed = group.seed
         if seed is None or seed.target is not _mpp_coop:
             continue
         arg = _node(seed.args[0])
         source = next((g for g in groups if g is not group and arg in g.cur), None)
-        if source is not None and (
-            source.m_block,
-            source.n_block,
-            source.batch_block,
-            source.acc_dtype,
-        ) == (group.m_block, group.n_block, group.batch_block, group.acc_dtype):
+        if source is None:
+            continue
+        if plan.fragment is not None:
+            same = (
+                source.m_block,
+                source.n_block,
+                source.batch_block,
+                source.acc_dtype,
+            ) == (group.m_block, group.n_block, group.batch_block, group.acc_dtype)
+        else:
+            same = (
+                bool(source.levels)
+                and bool(group.levels)
+                and mpp_key(source) == mpp_key(group)
+            )
+        if same:
             plan.carried[seed] = source
 
 
@@ -2490,6 +2522,7 @@ def _check_line_inputs(plan: MppPlan) -> None:
             if (
                 user in plan.lines
                 or user in plan.line_stores
+                or user in plan.line_seeds
                 or user.op == "output"
                 or user.target is torch.ops.aten.sym_size.int
                 or in_registers(user)
@@ -3917,9 +3950,10 @@ def _round_conversions(matmul: Node, node: Node, plan: MppPlan, graphs: Graphs) 
     The walk back from ``node`` stops at loads and at another op's float
     value (:func:`_op_value`), and must see every producer of the value: a
     placeholder leads to the value its for loop or if passes in, a carry to
-    its seed and its update, and an input that is neither a tensor nor a
-    scalar (a loop's, an if's or a multi-output node's result), or a while
-    loop's placeholder, raises.  Of the bfloat values it reaches, only a
+    its seed and its update, a non-bfloat register line from an earlier
+    for loop (``n in plan.lines``) to that loop's exit expression, and any
+    other input that is neither a tensor nor a scalar (a loop's, an if's or
+    a multi-output node's result), or a while loop's placeholder, raises.  Of the bfloat values it reaches, only a
     conversion in ``matmul``'s graph and not through a carry is rounded;
     data moves pass, and every other bfloat value raises.  A float value is
     computed in float, from its bfloat inputs promoted exactly.
@@ -3984,6 +4018,21 @@ def _round_conversions(matmul: Node, node: Node, plan: MppPlan, graphs: Graphs) 
             v = a.meta.get("val")
             if isinstance(v, torch.Tensor):
                 work.append((a, via_carry))
+            elif (
+                n.target is operator.getitem
+                and n in plan.lines
+                and _tracing_ops.is_for_loop_target(a.target)
+                and isinstance(val, torch.Tensor)
+                and val.dtype != torch.bfloat16
+            ):
+                # Follow a non-bfloat register line carried out of an earlier
+                # for-loop (e.g. float32 running max m_i from a sibling walk)
+                # through its exit expression inside the loop graph so pure-
+                # float line carries do not fail BF16 staging.
+                info = graphs.info(a.args[0])
+                slot = cast("int", n.args[1])
+                (out_node,) = info.graph.find_nodes(op="output")
+                work.append((_node(_seq(out_node.args[0])[slot]), True))
             elif not isinstance(v, _SCALARS):
                 raise _not_followed(f"the output of {_op_name(a)}")
     if not converts:
@@ -5496,12 +5545,22 @@ def _(state: CodegenState) -> ast.AST:
 def _(state: CodegenState) -> ast.AST:
     node = state.fx_node
     assert node is not None
-    group = current_plan().by_seed[node]
+    plan = current_plan()
+    group = plan.by_seed[node]
     cg = state.codegen
-    if node in current_plan().carried:
+    if (source_group := plan.carried.get(node)) is not None:
         source = state.ast_arg(0)
         assert isinstance(source, ast.Name)
-        return _acc_expr(cg, group, "0.0", None, carry=source.id)
+        expr = _acc_expr(cg, group, "0.0", None, carry=source.id)
+        if plan.fragment is None:
+            src_op = plan.dest_ops.get(source_group.gid)
+            dst_op = plan.dest_ops.get(group.gid)
+            if src_op is None or dst_op is None or src_op != dst_op:
+                raise MppCarryUnavailable(
+                    "a carried MPP accumulator whose source and destination ops "
+                    "have different final cooperative tensor layouts"
+                )
+        return expr
     blocks = (group.m_block, group.n_block)
     rows, cols = static_tile(cg, blocks)
     dtype = group.acc_dtype
@@ -7077,11 +7136,20 @@ def names_read(node: ast.AST) -> set[str]:
         for s in (*node.body, *node.orelse):
             out |= names_read(s)
         return out
-    return {
+    reads = {
         sub.id
         for sub in ast.walk(node)
         if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load)
     }
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call) and call_name(sub) == ACC:
+            carry = next(
+                (ast.literal_eval(k.value) for k in sub.keywords if k.arg == "carry"),
+                None,
+            )
+            if isinstance(carry, str):
+                reads.add(carry)
+    return reads
 
 
 def assign_target(stmt: ast.stmt) -> str | None:
@@ -7428,8 +7496,8 @@ def elementize(
             ), (ast.unparse(call), ast.unparse(other))
     # Each group's tensor to those of its layout class, itself included: the
     # same op type, so the same element at each index
-    # (``_classify_partner_uses``).  Only the gid, the fill and the seed may
-    # differ.
+    # (``_classify_partner_uses``).  Only the gid, the fill, the seed and the
+    # carry source may differ.
     classes: dict[str, frozenset[str]] = {}
     keyed: dict[str, list[str]] = {}
     for root, call in groups.items():
@@ -7443,7 +7511,7 @@ def elementize(
                     for i, a in enumerate(call.args)
                     if i not in (0, ACC_FILL, ACC_SEED)
                 ],
-                [k for k in call.keywords if k.arg != "rows"],
+                [k for k in call.keywords if k.arg not in ("rows", "carry")],
             )
         )
         keyed.setdefault(key, []).append(root)
@@ -7795,7 +7863,27 @@ def elementize(
                 out.append(element_loop(root, s, seen))
                 continue
             if isinstance(s, ast.For):
-                s.body = process(s.body, seen)
+                loop_writes = _defines_all(s.body)
+                # Mark names written anywhere in the loop body as redefined for
+                # outer definitions so a pre-loop assignment is never replayed
+                # past a loop-carried back-edge.
+                s.body = process(
+                    s.body,
+                    [
+                        *seen,
+                        ast.For(
+                            ast.Name("_", ast.Store()),
+                            ast.Constant(0),
+                            [
+                                ast.Assign([ast.Name(w, ast.Store())], ast.Constant(0))
+                                for w in sorted(loop_writes)
+                            ],
+                            [],
+                        ),
+                    ]
+                    if loop_writes
+                    else seen,
+                )
             elif isinstance(s, ast.If):
                 s.body = process(s.body, seen)
                 s.orelse = process(s.orelse, seen)
@@ -7813,10 +7901,29 @@ def elementize(
         in body order, the recomputed statements of ``seen`` that the names
         ``reads`` depend on, and those statements.  None of them, nor any
         node of ``checked``, may exchange data between threads."""
-        defs = {t: s for s in seen if (t := assign_target(s)) is not None}
+        # Per-name timeline of (seen_pos, stmt_or_None): stmt when uniquely
+        # defined at that position, None when reassigned on this path or
+        # defined inside a compound block (linear in recorded def events).
+        history: dict[str, list[tuple[int, ast.stmt | None]]] = {}
+        seen_top: set[str] = set()
+        order = {id(s): i for i, s in enumerate(seen)}
+        for i, s in enumerate(seen):
+            if (t := assign_target(s)) is not None:
+                entries = history.setdefault(t, [])
+                if t in seen_top:
+                    entries.append((i, None))
+                elif not entries or t not in names_read(s):
+                    # First definition, or a fresh unconditional overwrite
+                    # after a finished sibling block / loop-body sentinel.
+                    entries.append((i, s))
+                seen_top.add(t)
+            else:
+                for name in _defines(s):
+                    history.setdefault(name, []).append((i, None))
         chosen: dict[int, ast.stmt] = {}
+        reassigned_uniform = copies.reassigned - copies.recomputed
 
-        def need(name: str) -> None:
+        def need(name: str, at_pos: int) -> None:
             if name in per_thread:
                 raise metal_unsupported(
                     f"an element loop over a cooperative MPP result reads {name}, "
@@ -7833,8 +7940,22 @@ def elementize(
                 or name not in copies.recomputed
             ):
                 return
-            s = defs.get(name)
-            if s is None or name in copies.reassigned:
+            entries = history.get(name)
+            s: ast.stmt | None = None
+            if entries:
+                idx = bisect_left(entries, at_pos, key=operator.itemgetter(0)) - 1
+                if idx >= 0:
+                    s = entries[idx][1]
+            if (
+                s is None
+                # ``_Copies.take`` skips snapshots for globally reassigned
+                # targets, so only replay a globally reassigned sibling-local
+                # definition when it reads no reassigned uniform name.
+                or (
+                    name in copies.reassigned
+                    and bool(names_read(s) & reassigned_uniform)
+                )
+            ):
                 # One definition of a reassigned name is not the value the
                 # store read, and a definition outside the store's blocks
                 # can't be re-run here.
@@ -7845,18 +7966,19 @@ def elementize(
                 )
             if id(s) not in chosen:
                 chosen[id(s)] = s
+                stmt_pos = order[id(s)]
                 for r in names_read(s):
-                    need(r)
+                    need(r, stmt_pos)
 
+        end_pos = len(seen)
         for r in reads:
-            need(r)
+            need(r, end_pos)
         for s in [*chosen.values(), *checked]:
             if _cross_thread(s, tg_buffers):
                 raise metal_unsupported(
                     "a statement re-run per cooperative MPP element holds a "
                     f"cross-thread operation: {ast.unparse(s)[:120]}"
                 )
-        order = {id(s): i for i, s in enumerate(seen)}
         head: list[ast.stmt] = [
             ast.Expr(
                 ast.Call(

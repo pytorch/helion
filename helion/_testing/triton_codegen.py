@@ -17,6 +17,7 @@ from unittest.mock import patch
 
 import pytest
 
+from ..runtime.triton.launcher import _interpret_bfloat16
 from .cute_codegen import cuda_metadata_trace
 from .cute_codegen import load_generated_module
 
@@ -218,7 +219,7 @@ def interpret_triton_kernel(
         finally:
             scope.restore()
 
-    with ExitStack() as stack:
+    with _interpret_bfloat16(), ExitStack() as stack:
         stack.enter_context(patch.object(JITFunction, "__call__", device_call))
         if physical_pid is not None:
             from triton.runtime.interpreter import interpreter_builder
@@ -400,8 +401,7 @@ def interpret_triton_selection(
     host wrapper, runs on ``inputs``. The names of the ``sort`` and ``topk``
     helpers the kernel calls are added to ``selected_ops``.  A libdevice
     call evaluates to nothing in the interpreter; ``libdevice`` runs those
-    of ``_INTERPRETED_LIBDEVICE`` with numpy.  The interpreter truncates
-    where a cast to bfloat16 rounds.
+    of ``_INTERPRETED_LIBDEVICE`` with numpy.
     """
     from triton.runtime import interpreter
 
@@ -443,6 +443,31 @@ def _host_wrapper(source: str, path: Path) -> Callable[..., object]:
             if isinstance(node, ast.FunctionDef)
         )
     ]
+
+
+@functools.cache
+def compiles_for_nvidia(capability: tuple[int, int] = (10, 0)) -> bool:
+    """Whether this Triton holds the NVIDIA compiler and the ptxas that it
+    runs for ``capability``, the target of :func:`compile_ttgir`: an XPU
+    build has no NVIDIA backend, and a tool's knob raises in a build that
+    ships no such ptxas.  From sm_90 on, Triton runs ``ptxas-blackwell``
+    (``get_ptxas``); a Triton without it runs one ``ptxas`` for every
+    target."""
+    from triton import backends
+    from triton import knobs
+
+    if "nvidia" not in backends.backends:
+        return False
+    try:
+        from triton.backends.nvidia.compiler import get_ptxas
+    except ImportError:
+        get_ptxas = None
+    try:
+        if get_ptxas is None:
+            return bool(knobs.nvidia.ptxas.path)
+        return bool(get_ptxas(capability[0] * 10 + capability[1]).path)
+    except RuntimeError:
+        return False
 
 
 def compile_ttgir(

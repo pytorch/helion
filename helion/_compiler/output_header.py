@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+import ast
+import builtins
 from typing import TYPE_CHECKING
 
 from .. import exc
+from .ast_read_writes import HELION_PRIVATE_GLOBALS_ATTR
 from .ast_read_writes import ReadWrites
 
 if TYPE_CHECKING:
-    import ast
     from types import FunctionType
 
 SOURCE_MODULE: str = "_source_module"
+HOST_SOURCE_CALL_ATTR = "_helion_host_source_call"
 
 # Default library imports (Triton backend).
 # When a CompileEnvironment is active, get_needed_imports() and reserved_names()
@@ -129,3 +132,114 @@ def reserved_names() -> list[str]:
         A list of reserved names used in the library imports.
     """
     return [*_active_library_imports()]
+
+
+def _names(root: ast.AST, *, bindings_only: bool = False) -> set[str]:
+    """Names used anywhere under root, including bindings stored as strings."""
+    names: set[str] = set()
+    for node in ast.walk(root):
+        if isinstance(node, ast.Name):
+            if not bindings_only or isinstance(node.ctx, (ast.Store, ast.Del)):
+                names.add(node.id)
+        elif isinstance(node, ast.arg):
+            names.add(node.arg)
+        elif isinstance(node, ast.alias):
+            names.add(node.asname or node.name.partition(".")[0])
+        elif isinstance(node, (ast.FunctionDef, ast.ClassDef, ast.ExceptHandler)):
+            if node is not root and node.name is not None:
+                names.add(node.name)
+    return names
+
+
+def _unused_name(module: ast.Module, name: str) -> str:
+    taken = _names(module)
+    while name in taken:
+        name += "_"
+    return name
+
+
+def protect_kernel_names(module: ast.Module, name: str) -> None:
+    """Resolve collisions after lowering, including backend-specific imports.
+
+    Keep the device name that launchers and workers look up. A native helper
+    is called or read through an attribute, whereas the device function is
+    passed to a launcher and can have metadata assigned to it.
+    """
+    device = f"_helion_{name}"
+    conflicts = [
+        alias
+        for stmt in module.body
+        if isinstance(stmt, (ast.Import, ast.ImportFrom))
+        for alias in stmt.names
+        if (alias.asname or alias.name) == device
+    ]
+    if conflicts:
+        helper = _unused_name(module, f"{device}_helper")
+        for alias in conflicts:
+            alias.asname = helper
+        for stmt in module.body:
+            if getattr(stmt, HELION_PRIVATE_GLOBALS_ATTR, False):
+                continue
+            for node in ast.walk(stmt):
+                if isinstance(node, ast.Call):
+                    ref = node.func
+                elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
+                    ref = node.value
+                else:
+                    continue
+                if isinstance(ref, ast.Name) and ref.id == device:
+                    ref.id = helper
+
+    for host in module.body:
+        if not isinstance(host, ast.FunctionDef) or host.name != name:
+            continue
+        _protect_host_builtins(module, host)
+        break
+
+
+def _protect_host_builtins(module: ast.Module, host: ast.FunctionDef) -> None:
+    shadowed = _names(host, bindings_only=True) & vars(builtins).keys()
+    if not shadowed:
+        return
+    # Leave source expressions (including calls of callable arguments)
+    # alone. Only the compiler's calls have to bypass a local binding.
+    alias_name = None
+
+    def qualify(ref: ast.expr) -> ast.expr:
+        nonlocal alias_name
+        if not isinstance(ref, ast.Name) or ref.id not in shadowed:
+            return ref
+        if alias_name is None:
+            alias_name = _unused_name(module, "_host_builtins")
+        return ast.Attribute(
+            value=ast.Name(id=alias_name, ctx=ast.Load()),
+            attr=ref.id,
+            ctx=ast.Load(),
+        )
+
+    for stmt in host.body:
+        for node in ast.walk(stmt):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and not getattr(node, HOST_SOURCE_CALL_ATTR, False)
+            ):
+                # A generated scalar box reads the builtin type as
+                # well, e.g. isinstance(float, float) for an argument
+                # named float. The value argument keeps its spelling.
+                if node.func.id == "isinstance" and len(node.args) == 2:
+                    node.args[1] = qualify(node.args[1])
+                node.func = qualify(node.func)
+    if alias_name is not None:
+        position = next(
+            (
+                i
+                for i, stmt in enumerate(module.body)
+                if not isinstance(stmt, ast.ImportFrom) or stmt.module != "__future__"
+            ),
+            len(module.body),
+        )
+        module.body.insert(
+            position,
+            ast.Import(names=[ast.alias(name="builtins", asname=alias_name)]),
+        )

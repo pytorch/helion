@@ -94,6 +94,7 @@ _DTYPES = {
     "Uint8": torch.uint8,
     "Uint32": torch.uint32,
     "Uint64": torch.uint64,
+    "Int16": torch.int16,
     "Int32": torch.int32,
     "Int64": torch.int64,
     "Float32": torch.float32,
@@ -355,7 +356,8 @@ def test_reads_of_an_unsigned_shared_memory_buffer_are_cast_to_its_type(
 
 
 def test_element_reads_of_a_signed_tensor_stay_as_they_are() -> None:
-    assert re.search(r"sort_candidate\w* = x\[", _code("sort", "Int32"))
+    # (Rows of int32 are selected in registers: ``test_cute_topk_integer_keys.py``.)
+    assert re.search(r"sort_candidate\w* = x\[", _code("sort", "Int16"))
     assert re.search(r"gather\w* = x\[", _code("gather", "Int32"))
     assert re.search(r"scan_value\w* = cutlass\.Int32\(x\[", _code("rescan", "Int32"))
     for kernel_name in ("lookup", "lookup_one", "lookup_masked"):

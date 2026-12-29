@@ -41,8 +41,8 @@ class VmemScalarLoad:
         counts_from_the_end: Whether the runtime index of each scalar dim is
             a symbolic integer that can be below zero when the kernel runs
             (``indexing_strategy.scalar_index_may_be_negative``): it then
-            counts from the end of its dim.  The element of a 0-d index
-            tensor does not.
+            counts from the end of its dim. Scalar tensors are handled
+            separately in ``indexed_load``.
     """
 
     scalar_dims: list[int]
@@ -99,17 +99,14 @@ def _resident_extent(state: CodegenState, tensor: torch.Tensor, dim: int) -> int
 def _static_index(index: str, extent: int) -> int | None:
     """Normalize an integer literal, or return ``None`` for a runtime index."""
     try:
-        return int(index) % extent
+        return int(index) % max(1, extent)
     except ValueError:
         return None
 
 
 def _runtime_index_counts_from_the_end(entry: object) -> bool:
     """Whether a runtime scalar index counts from the end of its dim where it
-    is below zero: a symbolic integer that can be negative when the kernel
-    runs, by the sign analysis of the device subscripts.  The element of a
-    0-d index tensor is an index tensor's element, not an integer of the
-    program: it is not counted from the end and keeps the roll alone."""
+    is below zero, by the sign analysis of symbolic integers."""
     from helion._compiler.indexing_strategy import scalar_index_may_be_negative
 
     if isinstance(entry, torch.fx.Node):
@@ -192,6 +189,9 @@ def _sublane_load_expr(
     """Emit the ref load with the runtime sublane index in the subscript."""
     lane = tensor.ndim - 1
     parts = [*index_parts]
+    row = lane - 1
+    if load.counts_from_the_end[row]:
+        parts[row] = f"({parts[row]}) % {load.extents[row]}"
     lane_index = load.static_indices.get(lane)
     if lane_index is not None:
         parts[lane] = ":"
@@ -221,6 +221,14 @@ def _roll_load_expr(
         for d in range(tensor.ndim)
         if d in load.scalar_dims or not _is_scalar_index_pattern(load.patterns[d])
     ]
+    # A tiled access elsewhere may have padded the reference. Truncate
+    # the loaded value to its logical extents before adding roll padding.
+    # Keep the VMEM load itself full-width for Mosaic.
+    slices = [
+        f":{max(1, load.extents[d])}" if d in load.scalar_dims else ":"
+        for d in window_dims
+    ]
+    value = f"{value}[{', '.join(slices)}]"
     expand_leading = len(window_dims) == 1
     axis_offset = int(expand_leading)
     if expand_leading:
@@ -244,14 +252,14 @@ def _roll_load_expr(
     for dim in load.scalar_dims:
         axis = window_dims.index(dim) + axis_offset
         static = load.static_indices[dim]
-        if static is not None or load.extents[dim] == 1:
+        if static is not None or load.extents[dim] <= 1:
             selectors[axis] = str(static if static is not None else 0)
             continue
         alignment = 128 if dim == tensor.ndim - 1 else sublane_tiling
         padded_extent = load.extents[dim] + (-load.extents[dim]) % alignment
         pads[axis] = (0, padded_extent - load.extents[dim])
         index = index_parts[dim]
-        if load.counts_from_the_end[dim]:
+        if load.counts_from_the_end[dim] and padded_extent != load.extents[dim]:
             # A negative integer counts from the end of the dim, as a Python
             # int in that place does: not from the end of the padded window,
             # where the roll alone would take it.

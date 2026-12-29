@@ -94,6 +94,7 @@ if TYPE_CHECKING:
     from .gdn_recurrence import CuteGdnRecurrencePlan
     from .host_partial_sums import PartialSumStatement
     from .host_remainder_fills import RemainderFill
+    from .idle_blocks import IdleTest
     from .iota_utils import FreeArangeLanes
     from .materialized_fission import MaterializedFissionPlan
     from .nvfp4_attention_sm120 import Nvfp4AttentionMatch
@@ -137,6 +138,11 @@ class CuteSearchFacts:
 class CuteEnvState:
     """``CompileEnvironment.backend_state`` of the CuTe backend."""
 
+    # None until asked; (None,) if no seed rendered for this binding.
+    unsearched_seed: tuple[Config | None] | None = None
+    # For an untuned gather, whether two of its threads may meet at one element
+    # (``CutePointwiseMinBlocksHeuristic``). None for any other kernel.
+    gather_lanes_may_meet: bool | None = None
     # An unsigned pointer-table word is consumed numerically in this bind.
     uses_unsigned_member_values: bool = False
     # A member or virtual integer stack can change previously live indices.
@@ -146,10 +152,19 @@ class CuteEnvState:
     nvfp4_attention_match: Nvfp4AttentionMatch | None = None
     # The proved BF16-KV pool attention (``bf16_kv_attention``), set by the expose pass.
     bf16_kv_attention_match: Bf16KvAttentionMatch | None = None
+    # The unaligned matmul operands that PyTorch copies to aligned rows, and not
+    # the staging copy kernel (``stage_aligned_operands``).
+    torch_copied_operands: frozenset[str] = frozenset()
+    # Whether the number of SMs decided which operands the host copies
+    # (``stage_aligned_operands``). The key of the bound kernel holds it then.
+    stages_by_num_sm: bool = False
     # The whole kernel is an MMA dataflow program over a runtime extent that
     # only its owner lowers (``ir_passes.key_runtime_owner_pass``), decided
     # before the binding's key is read.
     runtime_owner_only: bool = False
+    # The first seed of ``CuteCollectiveMatmulHeuristic``, which becomes the
+    # default if its tiles reach every SM (``should_promote``).
+    collective_seed: Config | None = None
 
     resolved_wrapper_plans: list[dict[str, object]] = dataclasses.field(
         default_factory=list
@@ -229,8 +244,9 @@ class CuteEnvState:
     # set is recomputed after graph CSE (``cute/ir_passes.py``).
     dot_scaled_scales_exposed: bool = False
     # Internal stage compilers may inherit a proved TensorMap-aligned view
-    # of an owning kernel input. Only the stage builder populates this set;
-    # ordinary input tensors still require their runtime cache-key proof.
+    # of an owning kernel input. A GEMM over an optional padded copy
+    # borrows this proof only until its wrapper emits the copy.
+    # Ordinary input tensors still require their runtime cache-key proof.
     proven_tma_inputs: set[torch.Tensor] = dataclasses.field(default_factory=set)
     # Set by ``generate_ast`` while it regenerates a kernel whose
     # register-tile lane nesting the split-time lowering rejected
@@ -244,6 +260,10 @@ class CuteEnvState:
     # ``vloop_sink_reduction_layout_disabled`` meanwhile.
     vloop_sink_reduction_layout_planned: bool = False
     vloop_sink_reduction_layout_disabled: bool = False
+    # Roots whose products over whole tiles stay in the scalar loop: set by
+    # ``generate_ast`` while it regenerates a kernel in which the operand copies
+    # of the tensor cores did not fit (``WholeTileProductsTooLarge``).
+    scalar_whole_tile_roots: frozenset[int] = frozenset()
     # ``resident_while_plan``'s memo for the traced graphs, which live as
     # long as the environment (``cute/resident_while.py``).
     resident_while_plans: ResidentWhileMemo = dataclasses.field(default_factory=dict)
@@ -679,9 +699,11 @@ class CuteTcgen05State:
     # preferred body's (the A/B TMA atoms built without the multicast across
     # the cluster's N lanes): preferred name -> fallback name.
     fallback_cluster_twin_args: dict[str, str] = dataclasses.field(default_factory=dict)
-    # Device tensor name -> Cutlass dtype string for direct-store kernels that
-    # omit ``tcgen05_d_tma`` (emitted as ``_helion_cute_compiled_dtypes`` so
-    # ``launcher._validate_compiled_dtypes`` still validates their output dtype).
+    # Device tensor name -> Cutlass dtype string for the tensors whose element
+    # type a kernel states itself (emitted as ``_helion_cute_compiled_dtypes``
+    # and compared by ``launcher._validate_compiled_dtypes``): among them the
+    # output of a direct-store kernel that omits ``tcgen05_d_tma``, the SIMT
+    # GEMV tensors and the blocked int32 prefix's source and destination.
     compiled_dtypes: dict[str, str] = dataclasses.field(default_factory=dict)
     # Dual-accumulator stacked-B (``tcgen05/dual_b.py``): secondary -> primary
     # addmm FX node map and matched dual-B epilogue plans keyed by primary dot.
@@ -832,6 +854,13 @@ class CuteLaneState:
     # the bytes of the in-bounds anchor.  The exact division reads them as
     # it reads a masked select (``hoist_loop_invariant_recip``).
     unselected_packets: set[str] = dataclasses.field(default_factory=set)
+    # The lane loops of full slices, by lane variable: the slice's block.  The
+    # number in a variable's name is no block: a second loop over block 1 is
+    # ``reduction_vec_lane_2``.
+    full_slice_lanes: dict[str, int] = dataclasses.field(default_factory=dict)
+    # The variables that tell whether a chunk of a rolled full slice lies inside
+    # it (``LaneLoopContext.chunk_full_var``).
+    whole_chunk_flags: set[str] = dataclasses.field(default_factory=set)
     # Persistent-reduction lane loops walking several V-wide chunks per
     # thread, by lane variable: V.  The branch-local persistent vectorizer
     # places one packet per chunk in them.
@@ -1006,6 +1035,13 @@ class CuteLaneState:
     shared_reduce_launch_block: tuple[int, int, int] | None = None
     # A warp-local fragment consumes, but does not set, the final CTA dimensions.
     shared_fragment_uses_warps: bool = False
+    # A computed matrix gather uses the x coordinate as the hardware lane.
+    register_gather_x_warp: bool = False
+    # Whether the root's writes leave each element to one thread
+    # (``warp_gather._owned_matrix_writes``), by (lane block, row block).
+    warp_gather_writes: dict[tuple[int, int], bool] = dataclasses.field(
+        default_factory=dict
+    )
     # Minimum x threads required by the warp-partitioned row sums in this
     # kernel. Zero means that no row-sum partition was emitted.
     warp_row_threads: int = 0
@@ -1070,6 +1106,9 @@ class CuteLaneState:
     # miscompiled (the mma_dag emitter's hinted ``cp.async`` packets);
     # emitted as the kernel's ``_helion_cute_sass_checks`` attribute.
     sass_checks: tuple[str, ...] = ()
+    # The tests that end the blocks without work of each root loop, for the
+    # finished program (``idle_blocks.insert_idle_tests``).
+    idle_tests: list[IdleTest] = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass

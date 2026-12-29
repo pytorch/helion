@@ -475,46 +475,39 @@ def test_one_capture_query_serves_the_snapshot_and_a_graph_lease():
     assert driver.stream_capture(10) is None and driver.snapshot(10) is None
 
 
-@pytest.mark.parametrize(
-    "maps,expected_maps,fail_update",
-    [
-        (4, 4, False),
-        (5, 5, False),
-        (4, 4, True),
-        (5, 5, True),
-        (4, 5, False),
-        (5, 4, False),
-    ],
-)
-def test_native_mode_patch_copies_argument_values_and_changes_only_the_mode(
-    maps,
-    expected_maps,
-    fail_update,
-):
-    sizes = (8,) * 9 + (128,) * maps + (4,)
-    expected_sizes = (8,) * 9 + (128,) * expected_maps + (4,)
-    original = (
-        *(
-            bytes((index + byte) % 256 for byte in range(size))
-            for index, size in enumerate(sizes[:-1])
-        ),
-        bytes(4),
-    )
-    values = [ctypes.create_string_buffer(value, len(value)) for value in original]
+def _node_driver(
+    kept: tuple[int, ...], *, end: int = 1, fail_update: bool = False
+) -> tuple[
+    CudaCaptureDriver, list[ctypes.Array[ctypes.c_char]], list[tuple[bytes, ...]]
+]:
+    """A driver whose node launches a kernel that takes the parameters
+    ``kept``, the node's argument values, and the updates it is given.
+
+    ``end`` is the status for an index past them, 1 (CUDA_ERROR_INVALID_VALUE)
+    from CUDA itself.
+    """
+    values = [
+        ctypes.create_string_buffer(
+            bytes((index + byte) % 256 for byte in range(size)), size
+        )
+        for index, size in enumerate(kept[:-1])
+    ] + [ctypes.create_string_buffer(size) for size in kept[-1:]]
     pointers = (ctypes.c_void_p * len(values))(
         *(ctypes.addressof(value) for value in values)
     )
     captured = _KernelParams(func=55, parameters=pointers)
-    updated = []
+    updated: list[tuple[bytes, ...]] = []
 
     def get_params(node, output):
         ctypes.memmove(output, ctypes.byref(captured), ctypes.sizeof(captured))
         return 0
 
     def parameter(function, index, offset, size):
-        assert index < len(sizes), "never query an intentionally out-of-range parameter"
+        assert index <= len(kept), "one query past the end tells where the end is"
+        if index == len(kept):
+            return end
         ctypes.cast(offset, ctypes.POINTER(ctypes.c_size_t))[0] = index * 128
-        ctypes.cast(size, ctypes.POINTER(ctypes.c_size_t))[0] = sizes[index]
+        ctypes.cast(size, ctypes.POINTER(ctypes.c_size_t))[0] = kept[index]
         return 0
 
     def set_params(node, address):
@@ -525,7 +518,7 @@ def test_native_mode_patch_copies_argument_values_and_changes_only_the_mode(
         updated.append(
             tuple(
                 ctypes.string_at(params.parameters[i], size)
-                for i, size in enumerate(sizes)
+                for i, size in enumerate(kept)
             )
         )
         return 1 if fail_update else 0
@@ -536,17 +529,76 @@ def test_native_mode_patch_copies_argument_values_and_changes_only_the_mode(
         cuFuncGetParamInfo=parameter,
         cuGraphKernelNodeSetParams_v2=set_params,
     )
-    if expected_maps != maps:
-        assert not driver.set_wait_mode(7, WaitMode.BEFORE_WRITES, expected_sizes)
+    return driver, values, updated
+
+
+# Nine tensors or integers, one float, five TensorMaps and the wait mode.
+_DECLARED = (8,) * 9 + (4,) + (128,) * 5 + (4,)
+_FOUR_MAPS = (8,) * 9 + (4,) + (128,) * 4 + (4,)
+
+
+@pytest.mark.parametrize(
+    ("kept", "declared"),
+    [
+        # CuTe DSL 4.8.1: every declared parameter, with the fifth TensorMap
+        # and in a kernel that has four.
+        (_DECLARED, _DECLARED),
+        (_FOUR_MAPS, _FOUR_MAPS),
+        # 4.9.0: a kernel without the arguments that it does not read, which
+        # may be tensors, a float scalar or a TensorMap.
+        ((8,) * 9 + (128,) * 5 + (4,), _DECLARED),
+        ((8,) * 4 + (4,) + (128,) * 5 + (4,), _DECLARED),
+        ((8,) * 4 + (128,) * 5 + (4,), _DECLARED),
+        (_FOUR_MAPS, _DECLARED),
+    ],
+)
+def test_native_mode_patch_copies_argument_values_and_changes_only_the_mode(
+    kept, declared
+):
+    driver, values, updated = _node_driver(kept)
+    original = tuple(value.raw for value in values)
+    assert driver.set_wait_mode(7, WaitMode.BEFORE_WRITES, declared)
+    assert updated == [(*original[:-1], b"\1\0\0\0")]
+
+
+@pytest.mark.parametrize(
+    "kept",
+    [
+        # A parameter that was not declared, last, in the middle or by size.
+        (8,) * 9 + (4,) + (128,) * 5 + (4, 4),
+        (8,) * 9 + (4,) + (128,) * 6 + (4,),
+        (8,) * 8 + (1,) + (128,) * 5 + (4,),
+        # No wait mode: the last 4-byte parameter is the float scalar.
+        (8,) * 9 + (4,),
+        (8,) * 9 + (4,) + (128,) * 5,
+        (4,),
+        (),
+    ],
+)
+def test_native_mode_patch_leaves_a_node_of_another_kernel(kept):
+    driver, values, updated = _node_driver(kept)
+    original = tuple(value.raw for value in values)
+    assert not driver.set_wait_mode(7, WaitMode.BEFORE_WRITES, _DECLARED)
+    assert updated == []
+    assert tuple(value.raw for value in values) == original
+
+
+def test_native_mode_patch_needs_the_end_of_the_parameters():
+    """A query that fails for another reason does not tell where the list ends."""
+    for end in (999, 700):  # CUDA_ERROR_UNKNOWN, CUDA_ERROR_ILLEGAL_ADDRESS
+        driver, values, updated = _node_driver(_DECLARED, end=end)
+        original = tuple(value.raw for value in values)
+        assert not driver.set_wait_mode(7, WaitMode.BEFORE_WRITES, _DECLARED)
         assert updated == []
         assert tuple(value.raw for value in values) == original
-    else:
-        if fail_update:
-            with pytest.raises(RuntimeError, match="wait-mode update failed"):
-                driver.set_wait_mode(7, WaitMode.BEFORE_WRITES, expected_sizes)
-        else:
-            assert driver.set_wait_mode(7, WaitMode.BEFORE_WRITES, expected_sizes)
-        assert updated == [(*original[:-1], b"\1\0\0\0")]
+
+
+def test_native_mode_patch_reports_a_failed_update():
+    driver, values, updated = _node_driver(_DECLARED, fail_update=True)
+    original = tuple(value.raw for value in values)
+    with pytest.raises(RuntimeError, match="wait-mode update failed"):
+        driver.set_wait_mode(7, WaitMode.BEFORE_WRITES, _DECLARED)
+    assert updated == [(*original[:-1], b"\1\0\0\0")]
 
 
 class _CudaTensor(torch.Tensor):

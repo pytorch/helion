@@ -12,6 +12,7 @@ import sys
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 import unittest
+from unittest.mock import Mock
 from unittest.mock import patch
 
 import pytest
@@ -19,13 +20,13 @@ import sympy
 import torch
 from torch._dynamo.backends.registry import lookup_backend
 from torch._dynamo.source import ConstantSource
+from torch._higher_order_ops.foreach_map import foreach_map
 from torch._inductor import config
 from torch._inductor import ir
 from torch._inductor import lowering as inductor_lowering
 from torch._inductor.codecache import PyCodeCache
 from torch._inductor.codegen import common
 from torch._inductor.codegen.mps import MetalScheduling
-from torch._inductor.codegen.simd import SIMDKernel
 from torch._inductor.compile_fx import compile_fx
 from torch._inductor.custom_graph_pass import CustomGraphModulePass
 from torch._inductor.custom_graph_pass import CustomGraphPass
@@ -110,6 +111,8 @@ from helion.inductor.lowering.reduction_order import memory_order_permutation
 from helion.inductor.lowering.softmax_division import DIV
 from helion.inductor.lowering.transposed_pads import PAD
 from helion.inductor.lowering.transposed_pads import lowering_of_pads
+from helion.inductor.support import MIX_ORDER_FINISHES
+from helion.inductor.support import MIX_ORDER_LAYOUTS
 from helion.inductor.support import split_k_reduction
 from helion.runtime.cute.structural_config import select_structural_policy
 from helion.runtime.ref_mode import RefMode
@@ -386,6 +389,68 @@ class TestTunerProcess(TestCase):
         restored = tuner._Failed.capture(Unpicklable("lost")).restore()
         self.assertIs(type(restored), RuntimeError)
         self.assertRegex(str(restored), r"Unpicklable: lost$")
+
+    def test_lost_context(self):
+        # A launch of the search ended the process's CUDA context, which the next use
+        # of the context reports: the parent gets the error, an earlier one if there is
+        # one, and starts another process for the next search.
+        lost = RuntimeError("CUDA error: device-side assert triggered")
+        search = tuner._Search(
+            *("key", "path", "kernel", "job"),
+            0,
+            0,
+            "pci",
+            {},
+            {},
+            "",
+            None,
+            False,
+            False,
+            {},
+        )
+        for reply, message in (
+            (tuner._Found(helion.Config()), "device-side assert"),
+            (tuner._Failed.capture(ValueError("no config")), "no config"),
+        ):
+            replies: list[object] = []
+            connection = SimpleNamespace(
+                # It takes one search.
+                poll=Mock(side_effect=[True]),
+                recv=lambda: search,
+                send=replies.append,
+            )
+            with (
+                patch.object(tuner, "Connection", return_value=connection),
+                patch.object(tuner, "_set_pdeathsig"),
+                patch.object(tuner, "_in_tuner", False),
+                patch.object(tuner, "_reply", return_value=reply),
+                patch.object(torch.cuda, "synchronize", side_effect=lost),
+            ):
+                tuner.serve(0)
+            (failed,) = replies
+            self.assertIsInstance(failed, tuner._Failed)
+            self.assertIn(message, str(failed.restore()))
+
+    def test_out_of_memory(self):
+        # Behind another call, copies of that call's arguments may be what does
+        # not fit, as they load or as the baseline runs beside them: a refused
+        # prelude, on which kernel_sequence tunes the kernel alone. Alone, the
+        # error is the search's own.
+        loading = torch.OutOfMemoryError("CUDA out of memory.")
+        baseline = helion.exc.InvalidConfig("the reference config failed")
+        baseline.__cause__ = loading
+        for error in (loading, baseline):
+            for behind in (1, 0):
+                search = SimpleNamespace(behind=behind, environ=dict(os.environ))
+                with patch.object(tuner, "_search", side_effect=error):
+                    restored = tuner._reply(search).restore()
+                self.assertIs(type(restored), PreludeRefused if behind else type(error))
+                self.assertIn("CUDA out of memory.", str(restored.__cause__))
+        # Any other failure behind a call is the kernel's own.
+        search = SimpleNamespace(behind=1, environ=dict(os.environ))
+        with patch.object(tuner, "_search", side_effect=helion.exc.InvalidConfig("x")):
+            restored = tuner._reply(search).restore()
+        self.assertIs(type(restored), helion.exc.InvalidConfig)
 
 
 class TestPostGradPass(TestCase):
@@ -829,26 +894,9 @@ class TestComplexOutputs(TestCase):
         (source,) = helion_sources(fnet, *args)
         self.assertIn("out1[tile_x, :, 0] = tmp20", source)
         self.assertIn("out1[tile_x, :, 1] = torch.zeros_like(tmp20)", source)
+        self.assertNotIn("cute_ptxas_opt_level", source)
         self.assertIn("torch.view_as_real(buf", code)
         self.assertNotIn(".copy_(", code)
-
-    def test_a_kernel_that_stores_complex_parts_asks_ptxas_for_o2(self):
-        # ptxas -O3 miscompiles some configs of GoogleFnet's LayerNorm with
-        # the complex stores (KNOWN_GAPS.md, cute-ptxas-o3-tile-loop-
-        # miscompile): under the CuTe backend that kernel, and no other, sets
-        # cute_ptxas_opt_level=2.
-        def fnet(x, res, w, b):
-            y = F.layer_norm(x + res, (768,), w, b, 1e-12)
-            return y, y.to(torch.complex64)
-
-        args = [cuda_tensor(64, 768), cuda_tensor(64, 768)]
-        args += [cuda_tensor(768), cuda_tensor(768)]
-        (source,) = helion_sources(fnet, *args, backend="cute")
-        (plain,) = helion_sources(lambda *a: fnet(*a)[0], *args, backend="cute")
-        self.assertIn("cute_ptxas_opt_level=2", source)
-        self.assertNotIn("cute_ptxas_opt_level", plain)
-        (source,) = helion_sources(fnet, *args, backend="triton")
-        self.assertNotIn("cute_ptxas_opt_level", source)
 
     def test_other_conversions_keep_the_copy(self):
         # Declines: an integer value, and a complex one (a copy of complex
@@ -870,6 +918,138 @@ class TestComplexOutputs(TestCase):
             code = helion_output_code(one, cuda_tensor(64))
             self.assertNotIn("view_as_real", code)
             self.assertNotIn("[(), ", code)
+
+
+class TestExplicitCasts(TestCase):
+    @staticmethod
+    def sources(fn, x, **options):
+        # Through Dynamo, whose source for the conversion that softmax makes of
+        # its input is the softmax. The make_fx of helion_sources() alone has it
+        # as a cast.
+        gm = torch._dynamo.export(fn)(torch.empty(x.shape, dtype=x.dtype)).graph_module
+        with torch.fx.traceback.preserve_node_meta():
+            return helion_sources(torch.fx.Interpreter(gm).run, x, **options)
+
+    def test_every_spelling_rounds(self):
+        dtype = torch.bfloat16
+        explicit = {
+            "to": lambda x: x.to(dtype),
+            "type": lambda x: x.type(dtype),
+            "as_tensor": lambda x: torch.as_tensor(x, dtype=dtype),
+            "asarray": lambda x: torch.asarray(x, dtype=dtype),
+            "tensor": lambda x: torch.tensor(x, dtype=dtype),
+            "overload": lambda x: torch.ops.aten.to.dtype(x, dtype),
+            "packet": lambda x: torch.ops.prims.convert_element_type(x, dtype),
+        }
+        implicit = {
+            "softmax": lambda x: torch.softmax(x, -1, dtype=dtype),
+            "sum": lambda x: torch.sum(x, -1, dtype=dtype),
+        }
+        for name, fn in {**explicit, **implicit}.items():
+            with self.subTest(name):
+                (code,) = self.sources(
+                    lambda x, fn=fn: fn(x).float() * 256.0, cuda_tensor(32, 128)
+                )
+                self.assertEqual(".to(torch.bfloat16)" in code, name in explicit, code)
+
+    def test_the_body_of_a_foreach_map_rounds(self):
+        # The cast in the body, not the conversion that ends its silu.
+        for fn in (lambda t: t.half() * 2, lambda t: F.silu(t.half()) * 2):
+            (code,) = self.sources(
+                lambda x, fn=fn: torch.isinf(foreach_map(fn, [x])[0]), cuda_tensor(32)
+            )
+            self.assertEqual(code.count(".to(torch.float16)"), 1, code)
+
+    def test_a_power_of_two_scale_rounds_to_fp16(self):
+        # (on Triton: CuTe refuses the bit cast that decodes it)
+        (code,) = self.sources(
+            lambda x: x.view(torch.float8_e8m0fnu).half().float(),
+            cuda_tensor(32, dtype=torch.uint8),
+            backend="triton",
+        )
+        self.assertEqual(code.count(".to(torch.float16)"), 1, code)
+
+    def test_a_graph_without_dynamo_rounds(self):
+        # The cast of a make_fx graph, not the conversion that ends silu.
+        def doubled(x):
+            return torch.isinf(x.half() * 2)
+
+        def prim(x):
+            y = torch.ops.prims.convert_element_type.default(x, torch.float16)
+            return torch.isinf(y * 2)
+
+        def silu(x):
+            return torch.isinf(F.silu(x.half()) * 2)
+
+        def mapped(x):
+            return torch.isinf(foreach_map(lambda t: F.silu(t.half()) * 2, [x])[0])
+
+        # (make_fx does not trace a foreach_map of a Python function)
+        gm = torch._dynamo.export(mapped)(torch.empty(32)).graph_module
+        for fn in (doubled, prim, silu, torch.fx.Interpreter(gm).run):
+            (code,) = helion_sources(fn, cuda_tensor(32))
+            self.assertEqual(code.count(".to(torch.float16)"), 1, code)
+
+    def test_a_store_rounds_the_cast(self):
+        def direct(x):
+            return x.bfloat16()
+
+        def select(x):
+            return torch.where(x > 0, x.bfloat16(), -1.0)
+
+        def pad(x):
+            return F.pad(x.bfloat16().T, (0, 3))
+
+        def summed(x):
+            y = x.bfloat16()
+            return y, y.float().sum(0)
+
+        def returned(x):
+            y = x.bfloat16()
+            return y, y.float()
+
+        # HelionKernel.store_rounds(): the store rounds, unless another node
+        # of the kernel reads what it stores.
+        x = cuda_tensor(32, 128)
+        for fn, casts in (direct, 0), (select, 0), (pad, 0), (summed, 1), (returned, 1):
+            with self.subTest(fn=fn.__name__):
+                (code,) = self.sources(fn, x)
+                cast = r"tmp\d+ = tmp\d+\.to\(torch\.bfloat16\)\n"
+                self.assertEqual(len(re.findall(cast, code)), casts, code)
+                self.assertRegex(code, r"out0\[.+\] = tmp\d+\.to\(torch\.bfloat16\)")
+
+    def test_a_cast_to_an_integer_stays(self):
+        # Under emulation Inductor lowers x.to(torch.int32) for a bf16 x as it
+        # does a downcast. Left to the store, torch.where(m, x, y) would round
+        # an int32 y of 16777217 to fp32.
+        (code,) = helion_sources(
+            lambda x, m, y: torch.where(m, x.to(torch.int32), y),
+            cuda_tensor(32, dtype=torch.bfloat16),
+            cuda_tensor(32, dtype=torch.bool),
+            cuda_tensor(32, dtype=torch.int32),
+            emulate_precision_casts=True,
+        )
+        self.assertRegex(code, r"tmp\d+ = tmp\d+\.to\(torch\.int32\)")
+
+    def test_a_pad_fuses_into_the_cast(self):
+        # restore_conversions(): the sum and the padded sum, no kernel for the
+        # pad's zeros.
+        sources = self.sources(
+            lambda x: F.pad(x.sum(0), (0, 3)).bfloat16(), cuda_tensor(32, 128)
+        )
+        self.assertEqual(len(sources), 2)
+
+    def test_another_copy_calls_aten(self):
+        # lower_to_copy() is in Inductor's table for the compiles of every
+        # backend. No decomposition replaces this copy.
+        def copy(x):
+            channels_last = torch.channels_last
+            return torch.ops.aten._to_copy.default(x, memory_format=channels_last)
+
+        x = torch.randn(2, 3, 4, 5)
+        result = compile_fx(make_fx(copy)(x), [x], decompositions={})(x)
+        self.assertTrue(torch.equal(result, x))
+        self.assertTrue(result.is_contiguous(memory_format=torch.channels_last))
 
 
 class TestPaddedSoftmax(TestCase):
@@ -914,6 +1094,17 @@ class TestPaddedSoftmax(TestCase):
     def shared(x):
         p = torch.softmax(x, -1)
         return F.pad(p, [0, 2]), p * 2
+
+    def test_a_complex_conversion_has_the_strides_of_the_pad(self):
+        # With those of the unpadded probabilities, (24, 8, 1), the two padded
+        # elements of a row would be the first two of the next one.
+        def fn(x):
+            p = torch.softmax(x, -1).to(torch.complex64).to(torch.float32)
+            return F.pad(p, [0, 2])
+
+        code = helion_output_code(fn, cuda_tensor(2, 3, 8))
+        buffer = "empty_strided_cuda((2, 3, 10), (30, 10, 1), torch.complex64)"
+        self.assertIn(buffer, code)
 
     def test_declines(self):
         # A crop (negative pad), a softmax over another dim than the last,
@@ -1168,6 +1359,381 @@ class TestSoftmaxDivision(TestCase):
         block = self.sources(softmax, (16383, 131072), dtype=torch.bfloat16)
         self.assertNormalized(block)
         self.assertNotIn('float("nan")', block)
+
+
+class TestRdimParts(TestCase):
+    def test_weight_before_parts(self):
+        def fn(a, b, w):
+            return (w * torch.cat((a, b), -1).float()).sum(-1)
+
+        # Each half of w is a parameter of its own, whose rdim is a part's: w[:],
+        # read first, would name an rdim of 2304 elements. CuTe loads w[0:1152]
+        # an element at a time where Helion rolls the rdim, and in0[:] in packets.
+        (source,) = helion_sources(
+            fn,
+            cuda_tensor(37, 1152, dtype=torch.bfloat16),
+            cuda_tensor(37, 1152, dtype=torch.bfloat16),
+            cuda_tensor(2304),
+            backend="cute",
+        )
+        self.assertIn(" = in0[:]\n", source)
+        self.assertIn(" = in2[:]\n", source)
+        self.assertIn("rdim = in0[:].size(0)", source)
+
+    def test_reduce_flattened_cat(self):
+        def fn(a, b, wa, wb):
+            t = torch.cat((a.float() + wa.float(), b.float() + wb.float()), -2)
+            t = t.flatten(-2)
+            m = t.abs().amax(-1, keepdim=True)
+            return t * m, m + 1
+
+        # r // 16 < 72 cuts the rdim at 1152. Not a literal power of two,
+        # so hl.arange(1152) would not share the dim of in0[tile_x, :].
+        for backend in ("cute", "triton"):
+            args = [
+                cuda_tensor(*shape, dtype=torch.float16)
+                for shape in ((37, 72, 16), (37, 72, 16), (16,), (16,))
+            ]
+            (source,) = helion_sources(fn, *args, backend=backend)
+            self.assertNotIn("extra_mask=", source)
+            self.assertNotIn("torch.where", source)
+            self.assertIn("rdim = in0[tile_x, :].size(1)", source)
+            self.assertEqual(source.count("torch.maximum("), 1)
+            self.assertEqual(source.count("torch.amax("), 1)
+            self.assertEqual(source.count("out0[tile_x, :] ="), 1)
+            self.assertEqual(source.count("out1[tile_x, :] ="), 1)
+            self.assertEqual(source.count("out2[tile_x] ="), 1)
+
+    def test_shared_statistics(self):
+        def fn(a, b):
+            t = torch.cat((a, b), -1).float()
+            v, m = torch.var_mean(t, -1, correction=0, keepdim=True)
+            return (t - m) * torch.rsqrt(v + 1e-5)
+
+        def parts(k):
+            return cuda_tensor(37, k, dtype=torch.bfloat16)
+
+        (source,) = helion_sources(fn, parts(96), parts(96))
+        self.assertNotIn("extra_mask=", source)
+        # Both Welford nodes use the same two statistics, each one sum of
+        # a + b: a sum per part would cross the threads twice as often. There
+        # is one denominator for the whole rdim, never a mean of the two
+        # variances.
+        self.assertEqual(source.count("torch.sum("), 2)
+        self.assertIn(" = 192.0", source)
+        self.assertNotIn(" = 96.0", source)
+        self.assertEqual(source.count("torch.rsqrt("), 1)
+        (unequal,) = helion_sources(fn, parts(64), parts(96))
+        self.assertEqual(unequal.count("extra_mask="), 2)
+
+    def test_multiple_parts(self):
+        def fn(*parts):
+            return torch.cat(parts, -1).amax(-1)
+
+        parts = [cuda_tensor(37, 96, dtype=torch.float16) for _ in range(5)]
+        (three,) = helion_sources(fn, *parts[:3])
+        self.assertNotIn("extra_mask=", three)
+        self.assertEqual(three.count("torch.maximum("), 2)
+        self.assertEqual(three.count("torch.amax("), 1)
+        # Inductor reads a buffer of four inputs from memory, once written: a
+        # cat of five is computed first, for the reductions to read whole.
+        (five,) = helion_sources(fn, *parts)
+        self.assertEqual(five.count("extra_mask="), 5)
+        self.assertEqual(five.count("torch.amax("), 1)
+
+    def test_every_reduction_takes_its_parts_together(self):
+        def reduced(reduce, a, b):
+            return reduce(torch.cat((a, b), -1), -1)
+
+        def softmax(a, b):
+            return torch.cat((a, b), -1).softmax(-1)
+
+        for reduce, combine, dtype in (
+            (torch.sum, r"tmp\d+ \+ tmp", torch.int32),
+            (torch.prod, r"tmp\d+ \* tmp", torch.float32),
+            (torch.any, r"torch\.logical_or\(", torch.bool),
+        ):
+            pair = [cuda_tensor(37, 96, dtype=dtype) for _ in range(2)]
+            (source,) = helion_sources(functools.partial(reduced, reduce), *pair)
+            self.assertNotIn("extra_mask=", source)
+            self.assertEqual(len(re.findall(combine, source)), 1)
+            self.assertEqual(source.count(f"torch.{reduce.__name__}("), 1)
+        # One max of both parts, and one sum of the exps under it.
+        (source,) = helion_sources(softmax, *[cuda_tensor(37, 96) for _ in range(2)])
+        self.assertNotIn("extra_mask=", source)
+        self.assertEqual(source.count("torch.amax("), 1)
+        self.assertEqual(source.count("torch.sum("), 1)
+
+    def test_a_cat_of_a_cat(self):
+        # The outer cat masks r < 128, the inner one r < 64 too.
+        def fn(a, b, c):
+            t = torch.cat((torch.cat((a, b), -1), c), -1)
+            return t - t.mean(-1, keepdim=True)
+
+        (source,) = helion_sources(fn, *[cuda_tensor(37, 64) for _ in range(3)])
+        self.assertNotIn("extra_mask=", source)
+        self.assertEqual(source.count("torch.sum("), 1)
+
+    def test_short_parts(self):
+        # No factory's dim names twelve elements: rdim is the dim of a part.
+        def fn(a, b):
+            t = torch.cat((a, b), -1)
+            return t - t.mean(-1, keepdim=True)
+
+        (source,) = helion_sources(fn, *[cuda_tensor(37, 12) for _ in range(2)])
+        self.assertNotIn("extra_mask=", source)
+        self.assertIn("rdim = in0[tile_x, :].size(1)", source)
+
+    def test_a_result_takes_over_the_buffer_of_another(self):
+        # The square root takes over the buffer of the sum.
+        def fn(a, b):
+            return torch.cat((a, b), -1).square().sum(-1).sqrt()
+
+        (source,) = helion_sources(fn, *[cuda_tensor(37, 64) for _ in range(2)])
+        self.assertNotIn("extra_mask=", source)
+        self.assertEqual(source.count("torch.sum("), 1)
+
+    def test_long_parts_stay_one_block(self):
+        # No input has the rdim of 4096, but its parts name theirs.
+        def fn(a, b):
+            return torch.cat((a, b), -1).amax(-1), torch.cat((a, b), -1).amin(-1)
+
+        args = [cuda_tensor(37, 2048, dtype=torch.bfloat16) for _ in range(2)]
+        (source,) = helion_sources(fn, *args, backend="cute")
+        self.assertNotIn("tile_r", source)
+        self.assertNotIn("extra_mask=", source)
+        self.assertIn("rdim = in0[tile_x, :].size(1)", source)
+
+    def test_part_broadcast_over_x(self):
+        def fn(a, b):
+            return torch.cat((a.expand_as(b), b), -1).sum(-1)
+
+        # a[:] does not span the tile: the reduction of the selected values
+        # keeps its form.
+        (source,) = helion_sources(
+            fn,
+            cuda_tensor(1, 31, dtype=torch.float64),
+            cuda_tensor(101, 31, dtype=torch.float64),
+        )
+        self.assertEqual(source.count("extra_mask="), 2)
+        self.assertEqual(source.count("torch.sum("), 1)
+
+    def test_parts_read_through_an_index(self):
+        def gather(a, b, ids):
+            return torch.cat((a[ids].float(), b.float()), -1).sum(-1)
+
+        (source,) = helion_sources(
+            gather,
+            *(cuda_tensor(37, 96, dtype=torch.float16) for _ in range(2)),
+            cuda_tensor(37, dtype=torch.int64),
+            assert_indirect_indexing=False,
+        )
+        self.assertNotIn("extra_mask=", source)
+        self.assertEqual(source.count("torch.sum("), 1)
+
+    def test_decline_other_masks(self):
+        def stats(a, b):
+            t = torch.cat((a, b), -1)
+            return t.amax(-1), t.argmax(-1)
+
+        a, b = (cuda_tensor(37, 96, dtype=torch.float16) for _ in range(2))
+        (indices,) = helion_sources(stats, a, b)
+        self.assertIn("extra_mask=", indices)
+        # r < 96 partitions this pad, but its other half has no load.
+        (pad,) = helion_sources(
+            lambda a: torch.nn.functional.pad(a, (0, 96)).float().sum(-1), a
+        )
+        self.assertIn("extra_mask=", pad)
+
+    def test_parts_without_a_live_load(self):
+        # Each where drops t on its half of r. The segments would reduce
+        # x[tile_x] and x[tile_x] + 1 expanded over the rdim, which CuTe
+        # launches without threads for it (KNOWN_GAPS.md,
+        # reduction-over-a-broadcast-rdim); with an x of one rdim, x[:] would
+        # span r, but not tile_x.
+        def fn(x, a, b):
+            r = torch.arange(32, device=x.device)
+            t = torch.cat((a, b), -1)
+            return torch.where(r < 16, x, torch.where(r >= 16, x + 1, t)).amax(-1)
+
+        parts = [cuda_tensor(48, 16) for _ in range(2)]
+        for x in (cuda_tensor(48, 1), cuda_tensor(32)):
+            for backend in ("cute", "triton"):
+                (source,) = helion_sources(fn, x, *parts, backend=backend)
+                self.assertNotIn(".expand(", source)
+                self.assertIn("torch.where(", source)
+
+        # With t on one half the kernel reads its part there directly.
+        def one_half(x, a, b):
+            r = torch.arange(32, device=x.device)
+            return torch.where(r < 16, x, torch.cat((a, b), -1)).amax(-1)
+
+        for backend in ("cute", "triton"):
+            (source,) = helion_sources(
+                one_half, cuda_tensor(48, 1), *parts, backend=backend
+            )
+            self.assertNotIn("extra_mask=", source)
+            self.assertIn("in1[tile_x, :]", source)
+
+    def test_an_input_names_the_rdim_of_the_parts(self):
+        # The view of a half of w or of a is a dim that Helion rolls, and one that
+        # hl.arange() shares: hl.zeros([tile_x, 12]).size(1) is the number 12.
+        def weighted(w, *parts):
+            return (w * torch.cat([part.flip(-1) for part in parts], -1)).sum(-1)
+
+        def swapped(a, part):
+            r = torch.arange(2 * part, device=a.device)
+            return (torch.cat((a[:, part:], a[:, :part]), -1) * r).sum(-1)
+
+        for backend in ("cute", "triton"):
+            for part in (12, 2**21):
+                halves = [cuda_tensor(2, part) for _ in range(2)]
+                for name, fn, args in (
+                    ("in0[:].size(0)", weighted, (cuda_tensor(2 * part), *halves)),
+                    (
+                        "in0[tile_x, :].size(1)",
+                        swapped,
+                        (cuda_tensor(2, 2 * part), part),
+                    ),
+                ):
+                    with self.subTest(backend, name=name, part=part):
+                        (source,) = helion_sources(
+                            fn, *args, backend=backend, split_reductions=False
+                        )
+                        self.assertIn(f"rdim = {name}\n", source)
+                        self.assertNotIn("extra_mask=", source)
+
+    def test_a_result_over_a_buffer_that_is_read(self):
+        # The reductions read y, or the buffer of the convolution that the result
+        # takes over, along the rdim: the whole rdim, at the elements that the kernel
+        # stores.
+        def updated(y, a, b):
+            t = torch.cat((a, b), -1) + y
+            return y.copy_(t - t.mean(-1, keepdim=True))
+
+        def taken_over(x, w, a, b):
+            y = torch.nn.functional.conv2d(x, w, padding=1).view(32, 192)
+            t = torch.cat((a, b), -1) + y
+            return t - t.mean(-1, keepdim=True)
+
+        # Here only what follows the reduction reads y.
+        def added(y, a, b):
+            t = torch.cat((a, b), -1)
+            return y.add_(t - t.mean(-1, keepdim=True))
+
+        halves = [cuda_tensor(32, 96) for _ in range(2)]
+        image, weight = cuda_tensor(1, 1, 32, 192), cuda_tensor(1, 1, 3, 3)
+        for fn, args, masked in (
+            (updated, (cuda_tensor(32, 192), *halves), True),
+            (taken_over, (image, weight, *halves), True),
+            (added, (cuda_tensor(32, 192), *halves), False),
+        ):
+            (source,) = helion_sources(fn, *args)
+            self.assertEqual("extra_mask=" in source, masked, fn.__name__)
+
+    def test_parts_without_a_name_for_the_rdim(self):
+        # Flipped parts are flat loads. A factory's dim is a block of the part's
+        # size, which Helion cannot roll, or of 12 elements a number.
+        def fn(a, b):
+            return torch.cat((a.flip(-1), b.flip(-1)), -1).amax(-1)
+
+        for part, masked in ((12, True), (16, False), (1024, True), (2**21, True)):
+            args = [cuda_tensor(2, part) for _ in range(2)]
+            for backend in ("cute", "triton"):
+                (source,) = helion_sources(
+                    fn, *args, backend=backend, split_reductions=False
+                )
+                self.assertEqual("extra_mask=" in source, masked, (backend, part))
+
+    def test_a_split_softmax_keeps_its_weights(self):
+        # Its first kernel reduces (x, 1), chunks of 8192 with two parts each.
+        def fn(a, b):
+            return torch.cat((a, b), -1).flatten(1).softmax(-1)
+
+        args = [cuda_tensor(2, 8, 4096) for _ in range(2)]
+        options = {"online_softmax": True, "split_reductions": True}
+        for backend in ("cute", "triton"):
+            first, *_ = helion_sources(
+                fn, *args, backend=backend, **options, **{"triton.multi_kernel": 1}
+            )
+            self.assertIn("extra_mask=", first)
+
+    def test_a_variance_keeps_its_loop(self):
+        # No input names the rdim of 2048. Its loop scales each term and merges the
+        # blocks with their rounding, where the parts would be one block. The bf16
+        # values of a binade sum exactly: on CuTe the whole rdim is one block, and so
+        # are the parts. A mean takes them for any dtype.
+        def var(a, b):
+            return torch.var_mean(torch.cat((a, b), -1).float(), -1, correction=0)
+
+        def mean(a, b):
+            return torch.cat((a, b), -1).float().mean(-1)
+
+        options = {"split_reductions": False, "triton.multi_kernel": 1}
+        for backend, fn, dtype, loops in (
+            ("cute", var, torch.float32, True),
+            ("cute", var, torch.bfloat16, False),
+            ("cute", mean, torch.float32, False),
+            ("triton", var, torch.float32, True),
+            ("triton", mean, torch.float32, False),
+        ):
+            with self.subTest(backend, fn=fn.__name__, dtype=dtype):
+                args = [cuda_tensor(37, 1024, dtype=dtype) for _ in range(2)]
+                (source,) = helion_sources(fn, *args, backend=backend, **options)
+                self.assertEqual("for tile_r in hl.tile(2048):" in source, loops)
+                self.assertEqual("extra_mask=" in source, loops)
+
+    @skipUnlessBackends(["cute"])
+    def test_a_very_long_variance_is_corrected_over_its_parts(self):
+        # w names the rdim of 24576, which stock would loop over: CuTe keeps it one
+        # block with four sums, of the scaled values, their squares, the deviations
+        # and the squared ones, each over both parts.
+        def norm(a, b, w):
+            return torch.nn.functional.layer_norm(torch.cat((a, b), -1), w.shape, w)
+
+        args = [cuda_tensor(16, 12288) for _ in range(2)]
+        options = {"backend": "cute", "split_reductions": False}
+        (source,) = helion_sources(norm, *args, cuda_tensor(24576), **options)
+        self.assertNotIn("extra_mask=", source)
+        self.assertNotIn("tile_r", source)
+        self.assertEqual(source.count("torch.sum("), 4)
+
+    @skipUnlessBackends(["cute"])
+    def test_long_parts_keep_a_dim_that_helion_rolls(self):
+        # No input names the rdim. Helion pads a dim of 3072 and can roll it,
+        # but the dim of a part is one block of 1024 lanes, which CuTe runs as
+        # well for the amax of a bf16 value.
+        def largest(*parts):
+            return torch.cat([part.flip(-1) for part in parts], -1).amax(-1)
+
+        args = [cuda_tensor(2, 1024, dtype=torch.bfloat16) for _ in range(3)]
+        (source,) = helion_sources(
+            largest, *args, backend="cute", split_reductions=False
+        )
+        self.assertIn("hl.zeros([tile_x, 3072])", source)
+
+    def test_a_part_names_the_rdim_that_helion_rolls(self):
+        # Helion can roll the rdim of 1536, and so it can its parts of 768,
+        # whose index r has the dim of a load, not of hl.zeros([tile_x, 768]).
+        def fn(a, b, w):
+            r = torch.arange(1536, device=a.device)
+            return (torch.cat((a, b), -1) * torch.sin(r * w)).sum(-1)
+
+        args = [cuda_tensor(16384, 768), cuda_tensor(16384, 768), cuda_tensor(1)]
+        (source,) = helion_sources(fn, *args, backend="cute")
+        self.assertIn("rdim = in0[tile_x, :].size(1)", source)
+
+    def test_parts_fit_the_metal_buffer_slots(self):
+        # 3 inputs and 15 outputs. With a view of each half of w and of each output
+        # but the sum the kernel would bind 33 buffers, and Metal has 31 slots.
+        def fn(a, b, w, count):
+            s = (w * torch.cat((a, b), -1)).sum(-1, True)
+            return s, *(w * i + s for i in range(1, count))
+
+        args = [cuda_tensor(256, n) for n in (32, 32, 64)]
+        for count, buffers in ((14, 31), (15, 18)):
+            (source,) = helion_sources(fn, *args, count, backend="metal")
+            self.assertEqual(source.count(": torch.Tensor"), buffers)
 
 
 class TestCatReductions(TestCase):
@@ -2617,23 +3183,18 @@ class TestMatmulFusion(TestCase):
             any(n.meta.get("inductor_realize_to_strides") for n in gm.graph.nodes)
         )
 
-    def test_product_rounding_before_epilogue(self):
-        def fn(base, wide, a, b, c):
-            y = torch.mm(a, b, out_dtype=torch.float32) if wide else a @ b
-            return (y.float() - base).to(a.dtype) @ c
+    def test_product_feeds_its_epilogue_as_computed(self):
+        # As TestFusedReads, also before a second dot: a bf16 product of 257
+        # less 256 is 1 here, 0 where eager and stock Inductor store it first.
+        def fn(a, b, c):
+            return ((a @ b).float() - 256).to(a.dtype) @ c
 
-        for dtype, base in ((torch.bfloat16, 256), (torch.float16, 2048)):
-            a = cuda_tensor(64, 128, dtype=dtype)
-            b = cuda_tensor(128, 64, dtype=dtype)
-            c = cuda_tensor(64, 64, dtype=dtype)
-            for wide in (False, True):
-                with self.subTest(dtype=dtype, wide=wide):
-                    first, second = helion_sources(
-                        functools.partial(fn, base, wide), a, b, c
-                    )
-                    epilogue = first[first.index("torch.addmm(") : first.index(" - ")]
-                    self.assertEqual(f"acc.to({dtype})" in epilogue, not wide)
-                    self.assertIn("torch.addmm(", second)
+        a = cuda_tensor(64, 128, dtype=torch.bfloat16)
+        b = cuda_tensor(128, 64, dtype=torch.bfloat16)
+        c = cuda_tensor(64, 64, dtype=torch.bfloat16)
+        first, second = helion_sources(fn, a, b, c)
+        self.assertRegex(first, r"= acc - tmp\d+")
+        self.assertIn("torch.addmm(", second)
 
     def test_pointwise_between_products(self):
         a = cuda_tensor(128, 256, dtype=torch.bfloat16)
@@ -2755,6 +3316,28 @@ class TestMatmulFusion(TestCase):
         self.assertIn("torch.relu(", operand)
         self.assertIn("torch.addmm(", dot)
         self.assertNotIn("torch.relu(", dot)
+
+    @unittest.skipUnless(
+        hasattr(config, "avoid_modular_indexing"),
+        "Inductor has no option avoid_modular_indexing",
+    )
+    def test_an_operand_whose_reindex_is_refused_is_stored(self):
+        # The loops of the matmul read s at y % 16 and r % 32. Under the option Inductor
+        # refuses them.
+        def fn(x, s, w):
+            return (x * s).reshape(128, 256) @ w
+
+        args = [
+            cuda_tensor(*shape, dtype=torch.bfloat16)
+            for shape in ((8, 16, 8, 32), (1, 16, 1, 32), (256, 128))
+        ]
+        (dot,) = helion_sources(fn, *args, avoid_modular_indexing=False)
+        self.assertIn("% 16", dot)
+        self.assertIn("torch.addmm(", dot)
+        operand, dot = helion_sources(fn, *args, avoid_modular_indexing=True)
+        self.assertIn(" * ", operand)
+        self.assertIn("torch.addmm(", dot)
+        self.assertNotIn(" * ", dot)
 
 
 class TestMatmulPlan(TestCase):
@@ -2911,6 +3494,93 @@ class TestWelfordMerges(TestCase):
 
 
 class TestLayoutSplit(TestCase):
+    @skipUnlessBackends(["cute"])
+    def test_matmul_welford_columns(self):
+        def columns(a, b):
+            y = a @ b
+            return y, *torch.var_mean(y.float(), dim=0, correction=0)
+
+        def permuted(a, b):
+            y = a @ b
+            v = y.view(8, -1, y.size(1)).transpose(1, 2)
+            return y, *torch.var_mean(v.float(), dim=(0, 2), correction=1)
+
+        a = cuda_tensor(65536, 64, dtype=torch.bfloat16)
+        b = cuda_tensor(64, 256, dtype=torch.bfloat16)
+        for fn in (columns, permuted):
+            with self.subTest(fn=fn):
+                _, parts, fold = helion_sources(fn, a, b, backend="cute")
+                self.assertIn("hl.tile([256, 256])", parts)
+                self.assertIn("torch.isinf(", parts)
+                self.assertNotIn("for tile_r", parts + fold)
+
+        # An unrelated var_mean on the same layout keeps its loop, as
+        # does the matmul when persistent reductions are disabled.
+        def stats(y):
+            return torch.var_mean(y.float(), dim=0, correction=0)
+
+        y = cuda_tensor(65536, 256, dtype=torch.bfloat16)
+        plain = helion_sources(stats, y, backend="cute")
+        self.assertIn("for tile_r", plain[0])
+        sources = helion_sources(
+            columns, a, b, backend="cute", **{"triton.persistent_reductions": False}
+        )
+        self.assertIn("for tile_r", sources[1])
+
+    @skipUnlessBackends(["cute"])
+    def test_widened_matmul_welford(self):
+        def columns(a, b):
+            h = (a @ b).float()
+            return h, *torch.var_mean(h, dim=0, correction=0)
+
+        # Storing acc directly can leave more than 8 significand bits.
+        # A column of (1.9921875 * 2**50)**2 gives variance inf on
+        # summing 1024 such values serially without correcting its mean.
+        a = cuda_tensor(262144, 64, dtype=torch.bfloat16)
+        b = cuda_tensor(64, 128, dtype=torch.bfloat16)
+        product, parts, _ = helion_sources(columns, a, b, backend="cute")
+        self.assertIn("out0[tile_y, tile_x] = acc\n", product)
+        self.assertNotIn("for tile_r", parts)
+        # Correct the mean by the average residual, sum(h - mean) / n.
+        residual = re.search(r"(tmp\d+) = tmp\d+ - tmp\d+", parts)
+        assert residual is not None
+        self.assertIn(f"torch.sum({residual.group(1)}, -2)", parts)
+
+    @skipUnlessBackends(["cute"])
+    def test_matmul_welford_keeps_fp32_loops(self):
+        def columns(a, b):
+            y = a @ b
+            return y, *torch.var_mean(y, dim=0, correction=0)
+
+        # A constant fp32 column can acquire a nonzero variance if its
+        # group mean rounds. Keep the loop for fp32 matmul outputs.
+        a, b = cuda_tensor(65536, 64), cuda_tensor(64, 256)
+        sources = helion_sources(columns, a, b, backend="cute")
+        self.assertIn("for tile_r", sources[1])
+
+        # A dtype view can also produce arbitrary fp32 significands.
+        def bitcast(a, b):
+            y = a @ b
+            return y, *torch.var_mean(y.view(torch.float32), dim=0, correction=0)
+
+        a = cuda_tensor(65536, 64, dtype=torch.bfloat16)
+        b = cuda_tensor(64, 512, dtype=torch.bfloat16)
+        sources = helion_sources(bitcast, a, b, backend="cute")
+        self.assertIn("for tile_r", sources[1])
+
+        def twice(a, b, z):
+            y = a @ b
+            var, mean = torch.var_mean(y.float(), dim=0, correction=0)
+            return y, mean, *torch.var_mean(z * var[:, None], dim=0, correction=0)
+
+        # The last reduction inlines the variance and has exactly the
+        # shape of the first stage, but reduces an unrelated fp32 tensor.
+        b = cuda_tensor(64, 256, dtype=torch.bfloat16)
+        z = cuda_tensor(256, 65536)
+        _, parts, fold, last = helion_sources(twice, a, b, z, backend="cute")
+        self.assertNotIn("for tile_r", parts + fold)
+        self.assertIn("for tile_r", last)
+
     def test_split_runs(self):
         # The chunks of a layout split of runs contiguous runs where
         # Inductor's split asks for split chunks (HelionChoices.split_runs()).
@@ -3668,7 +4338,7 @@ class TestMixOrderPartialsSum(TestCase):
         ]
 
     @unittest.skipUnless(
-        hasattr(SIMDKernel, "mix_order_partial_finishes"),
+        MIX_ORDER_FINISHES,
         "this PyTorch's mix-order codegen asks no kernel for its finishes",
     )
     def test_partials_are_summed_by_a_helion_kernel(self):
@@ -3689,6 +4359,103 @@ class TestMixOrderPartialsSum(TestCase):
         self.assertIn("for tile_r in hl.tile(128):", searched)
         self.assertIn("for tile_x in hl.tile(512):", searched)
         self.assertIn("dtype=torch.float64", searched)
+
+    # A sum over x beside one over the rest of t. The kernel runs over the rest
+    # as t is stored, and so do its partials.
+    @staticmethod
+    def two_sums(read, transposed=True):
+        def fn(x, w, b):
+            t = x * w + b
+            s = (t.transpose(1, 2) if transposed else t).sum(0)
+            return read(s, w), t.sum((1, 2))
+
+        return fn
+
+    @staticmethod
+    def finished(code, total):
+        """The sum over x that the wrapper makes of partials that add up to
+        `total`, by running its statements on the CPU."""
+        body = code[code.index("def call(") : code.index("del workspace_0")]
+        partials = torch.stack([total.flatten() - 1, torch.ones(total.numel())])
+        (splits,) = set(re.findall(r"\.view\((\d+), \d+\)", body))
+        partials = torch.nn.functional.pad(partials, (0, 0, 0, int(splits) - 2))
+        scope = {
+            "torch": torch,
+            "workspace_0": partials.flatten(),
+            "empty_strided_cuda": lambda size, stride, dtype: torch.empty_strided(
+                size, stride, dtype=dtype
+            ),
+            "reinterpret_tensor": torch.as_strided,
+            "helion_partials_sum_1": lambda partials: partials.sum(0),
+        }
+        for line in map(str.strip, body.splitlines()):
+            if re.match(r"buf\d+(\.copy_| = )|reinterpret_tensor\(buf", line):
+                exec(line, scope)
+                last = re.search(r"buf\d+", line)
+        return scope[last.group()]
+
+    @unittest.skipUnless(MIX_ORDER_FINISHES, "such a pair is not mixed")
+    def test_a_sum_over_x_has_the_order_of_its_buffer(self):
+        # Inductor stores a sum that the caller or cat takes in the order of
+        # its dims, and one that a scan, a kernel or a matmul reads as t is
+        # stored, for the last two with rows of 1056 values.
+        def matmul(s, w):
+            return s.double() @ (w if s.shape == (1030, 12) else w.T).double()
+
+        for read, transposed, strides in (
+            (lambda s, w: s, True, (12, 1)),
+            (lambda s, w: torch.cat((s, s + 1)), True, (12, 1)),
+            (lambda s, w: s.cumsum(0), True, (1, 1030)),
+            (lambda s, w: s.relu(), True, (1, 1056)),
+            (matmul, True, (1, 1056)),
+            (matmul, False, (1056, 1)),
+            (lambda s, w: s, False, (1030, 1)),
+        ):
+            # Searched, a Helion kernel reduces the partials.
+            for effort in ("none", "quick") if strides == (12, 1) else ("none",):
+                code = helion_output_code(
+                    self.two_sums(read, transposed),
+                    cuda_tensor(4096, 12, 1030),
+                    *[cuda_tensor(12, 1030)] * 2,
+                    autotune_effort=effort,
+                    **{"triton.mix_order_reduction": True},
+                )
+                total = torch.arange(12.0 * 1030).view(12, 1030)
+                result = self.finished(code, total)
+                self.assertTrue(torch.equal(result, total.T if transposed else total))
+                self.assertEqual(result.stride(), strides)
+
+    @unittest.skipIf(MIX_ORDER_LAYOUTS, "Inductor orders the partials itself")
+    def test_a_sum_over_x_without_the_finish_hook(self):
+        # PyTorch 2.16 only gives the reduced partials the shape of the result.
+        def three_sums(x, w, b):
+            t = x * w + b
+            return x.sum(0), x.sum((1, 2)), t.transpose(1, 2).sum(0)
+
+        args = [cuda_tensor(4096, 12, 1030), *[cuda_tensor(12, 1030)] * 2]
+        options = {"triton.mix_order_reduction": True}
+        with patch("helion.inductor.choices.MIX_ORDER_FINISHES", False):
+            for transposed in (False, True):
+                fn = self.two_sums(lambda s, w: s, transposed)
+                sources = helion_sources(fn, *args, **options)
+                mixes = any("ws[" in source for source in sources)
+                self.assertEqual(mixes, not transposed)
+            # Nor does it join a pair, which this limit forms first.
+            options["max_fusion_buffer_group_pairwise_attempts"] = 1
+            pair, _ = helion_sources(three_sums, *args, **options)
+            self.assertIn("ws[0, tile_y, :]", pair)
+            self.assertNotIn("ws[1,", pair)
+
+            # A symbolic extent has no order to compare, in a pair or in a sum
+            # that would join one.
+            mode, r = symbolic_size(1536, (1280, 2048))
+            x, y = (cuda_tensor(8192, size, mode=mode) for size in (1536, r))
+            for fn in (
+                lambda x, y: (y.sum(0), y.sum(1)),
+                lambda x, y: (x.sum(0), x.sum(1), (x[:, :1] + y).sum(0)),
+            ):
+                with self.assertRaisesRegex(Exception, "Unsupported: dynamic_shape"):
+                    helion_sources(fn, x, y, split_reductions=False, **options)
 
     def test_mix_order_extension_with_prologue(self):
         # The first two sums form a pair. Adding the sum of y to the
@@ -3765,332 +4532,43 @@ class TestMixOrderPartialsSum(TestCase):
         self.assertNotIn("link_toolkit_libdevice()", cute_src)
 
 
-class TestFusedReadRounding(TestCase):
-    """HelionKernel.round_fused_reads(): a node that compares what it reads of
-    a 16-bit float buffer that an earlier node of its kernel stores compares
-    the value the buffer holds, as an unfused kernel reading it back would."""
+class TestFusedReads(TestCase):
+    """A node that reads a bf16 or fp16 value stored earlier in its kernel
+    takes it as computed, in fp32, whatever it does with it, as in Inductor's
+    own kernels (CSEProxy's store cache). Only a cast of the program
+    (TestExplicitCasts) or emulate_precision_casts rounds it."""
 
-    @staticmethod
-    def hardtanh_grad_sums(x, g):
-        # y in the buffer's dtype, masked where y <= 0 or y >= 6 (hardtanh's
-        # backward), the masked gradient summed over dim 0.
-        y = (x * 2.0 + 1.0).to(g.dtype)
-        masked = torch.where((y <= 0) | (y >= 6), 0.0, g.float())
-        return y, masked.sum(0)
+    def test_readers_take_the_computed_value(self):
+        def readers(x, y):
+            z = x + y
+            m = z.abs().amax(-1)
+            jumps = z >= 6, torch.floor(z), torch.isinf(z), torch.argmax(z, -1)
+            return z, *jumps, m, torch.floor(m)
 
-    def test_a_comparison_reads_the_stored_value_rounded(self):
-        # The kernel that stores y and sums the masked gradient rounds y
-        # before its comparisons: a split's first kernel (256 x 64), a
-        # persistent block over a size that divides no block (97 x 61), bf16
-        # and fp16, a transposed x and a 3-d graph.
-        cases = [
-            (cuda_tensor(256, 64), torch.bfloat16),
-            (cuda_tensor(97, 61), torch.bfloat16),
-            (cuda_tensor(97, 61), torch.float16),
-            (cuda_tensor(64, 256).t(), torch.bfloat16),
-            (cuda_tensor(8, 32, 61), torch.bfloat16),
-        ]
-        for x, dtype in cases:
-            g = cuda_tensor(*x.shape, dtype=dtype)
-            with self.subTest(shape=list(x.shape), dtype=dtype):
-                first, *_ = helion_sources(self.hardtanh_grad_sums, x, g)
-                found = re.search(
-                    rf"(tmp\d+) = (tmp\d+)\.to\({dtype}\)\.to\(torch\.float32\)",
-                    first,
+        for dtype in (torch.bfloat16, torch.float16):
+            args = [cuda_tensor(64, 128, dtype=dtype) for _ in range(2)]
+            rounded = rf"tmp\d+ = tmp\d+\.to\({dtype}\)"
+            with self.subTest(dtype=dtype):
+                (code,) = helion_sources(readers, *args)
+                self.assertRegex(code, rf"out0\[.+\] = tmp\d+\.to\({dtype}\)")
+                self.assertNotRegex(code, rounded)
+                code = "\n".join(
+                    helion_sources(readers, *args, emulate_precision_casts=True)
                 )
-                self.assertIsNotNone(found, first)
-                rounded, value = found.groups()
-                self.assertIn(f"= {value}.to({dtype})\n", first)
-                self.assertRegex(first, rf"= {rounded} <= tmp\d+")
-                self.assertRegex(first, rf"= {rounded} >= tmp\d+")
-                self.assertNotRegex(first, rf"= {value} [<>]= ")
+                self.assertRegex(code, rounded)
 
-    @staticmethod
-    def stored_and_read(reader, dtype):
-        """y = 2x + 1 rounded to `dtype`, returned with `reader(y)`."""
+    def test_emulation_rounds_what_a_reduction_reads(self):
+        # Inductor lowers addcmul without rounding its result.
+        def first_max(a, b, c):
+            z = torch.addcmul(a, b, c)
+            return z, torch.argmax(z, -1)
 
-        def fn(x):
-            y = (x * 2.0 + 1.0).to(dtype)
-            return y, reader(y)
-
-        return fn
-
-    def test_every_discontinuous_reader_reads_the_stored_value_rounded(self):
-        # The readers whose result jumps where the rounding moves the value
-        # across a threshold: an equality, a conversion to an integer, a
-        # floor, a sign, the key of an argmax, a comparison after arithmetic
-        # (which moves the threshold, not the jump), in bf16, and a finiteness
-        # test in fp16 (an fp32 70000 is finite, its fp16 store inf).
-        readers = {
-            "eq": (lambda y: (y == 6).float(), torch.bfloat16),
-            "to_int": (lambda y: y.to(torch.int32), torch.bfloat16),
-            "floor": (lambda y: torch.floor(y), torch.bfloat16),
-            "sign": (lambda y: torch.sign(y), torch.bfloat16),
-            "argmax": (lambda y: torch.argmax(y, -1), torch.bfloat16),
-            "shifted": (lambda y: ((y.float() - 6) >= 0).float(), torch.bfloat16),
-            "isinf": (lambda y: torch.isinf(y).float(), torch.float16),
-        }
-        x = cuda_tensor(97, 61)
-        for name, (reader, dtype) in readers.items():
-            with self.subTest(reader=name, dtype=dtype):
-                code = "\n".join(helion_sources(self.stored_and_read(reader, dtype), x))
-                self.assertIn(f".to({dtype}).to(torch.float32)", code)
-
-    def test_a_result_stored_after_its_loop_is_rounded_after_it(self):
-        # A value a loop over tile_r computes and the kernel stores after the
-        # loop is rounded after it, beside its store, not in the loop: a sum
-        # over runs (the q tiles of [3, 16, 12] summed over dims 0 and 2)
-        # compared in the same kernel, and a bf16 matmul's result read by
-        # leaky_relu's comparison, on both backends.
-        def runs_sum(x):
-            y = x.sum((0, 2))
-            return y, y >= 0
-
-        def mm_leaky(a, b):
-            return F.leaky_relu(a @ b)
-
-        cases = {
-            "runs_sum": (runs_sum, (cuda_tensor(3, 16, 12, dtype=torch.bfloat16),)),
-            "mm_leaky": (
-                mm_leaky,
-                (
-                    cuda_tensor(40, 72, dtype=torch.bfloat16),
-                    cuda_tensor(72, 136, dtype=torch.bfloat16),
-                ),
-            ),
-        }
-        for name, (fn, args) in cases.items():
-            for backend in ("triton", "cute"):
-                with self.subTest(name, backend=backend):
-                    (code,) = helion_sources(fn, *args, backend=backend)
-                    lines = code.splitlines()
-                    loop = next(
-                        i
-                        for i, line in enumerate(lines)
-                        if "in hl.tile(" in line and "tile_r" in line
-                    )
-                    rounding = next(
-                        i
-                        for i, line in enumerate(lines)
-                        if ".to(torch.bfloat16).to(torch.float32)" in line
-                    )
-                    indent = len(lines[loop]) - len(lines[loop].lstrip())
-                    self.assertGreater(rounding, loop, code)
-                    self.assertEqual(
-                        len(lines[rounding]) - len(lines[rounding].lstrip()),
-                        indent,
-                        code,
-                    )
-
-    def test_other_readers_and_buffers_keep_the_value(self):
-        # A reader that only computes with y sums the float32 value, as
-        # Inductor's fused kernels do (test_split_reduction_sums_its_producer_
-        # unrounded); a float32 y holds what the kernel computes; a kernel that
-        # only stores y has no reader.
-        def scaled_sums(x, g):
-            y = (x * 2.0 + 1.0).to(g.dtype)
-            return y, (y.float() * g.float()).sum(0)
-
-        def float32_masks(x, g):
-            y = x * 2.0 + 1.0
-            masked = torch.where((y <= 0) | (y >= 6), 0.0, g.float())
-            return y, masked.sum(0)
-
-        def stores_only(x, g):
-            return (x * 2.0 + 1.0).to(g.dtype), g.float().sum(0)
-
-        x = cuda_tensor(97, 61)
-        g = cuda_tensor(97, 61, dtype=torch.bfloat16)
-        for fn in (scaled_sums, float32_masks, stores_only):
-            with self.subTest(fn.__name__):
-                for source in helion_sources(fn, x, g):
-                    self.assertNotIn(".to(torch.bfloat16).to(torch.float32)", source)
-
-    def _assert_rounded_pair(self, code: str, dtype: torch.dtype) -> tuple[str, str]:
-        found = re.search(
-            rf"(tmp\d+) = (tmp\d+)\.to\({dtype}\)\.to\(torch\.float32\)",
-            code,
-        )
-        self.assertIsNotNone(found, code)
-        assert found is not None
-        return found.group(1), found.group(2)
-
-    def test_continuous_readers_keep_unrounded_beside_discontinuous_reader(self):
-        # Independent continuous sibling nodes keep the unrounded float32
-        # value, while discontinuous nodes and their transitive consumers (such
-        # as a guard and the expression it selects in torch.where) share the
-        # rounded value; bf16 finiteness checks skip rounding (same exponent
-        # range as float32) while fp16 finiteness checks still round.
-        with self.subTest("bf16_finiteness_and_amax_stays_unrounded"):
-
-            def finiteness_and_amax(x, y):
-                s = (x + y).to(x.dtype)
-                sf = s.float()
-                finite = torch.isfinite(sf * 0.125).all(-1)
-                return s, finite, sf.amax(-1), (sf * 0.125).amax(-1)
-
-            a = cuda_tensor(16, 64, dtype=torch.bfloat16)
-            b = cuda_tensor(16, 64, dtype=torch.bfloat16)
-            (code,) = helion_sources(finiteness_and_amax, a, b)
-            self.assertNotIn(".to(torch.bfloat16).to(torch.float32)", code)
-
-            # fp16 finiteness still rounds (exponent max 65504), while
-            # independent continuous amax siblings keep the unrounded value.
-            a16 = cuda_tensor(16, 64, dtype=torch.float16)
-            b16 = cuda_tensor(16, 64, dtype=torch.float16)
-            (code16,) = helion_sources(finiteness_and_amax, a16, b16)
-            rounded, value = self._assert_rounded_pair(code16, torch.float16)
-            self.assertIn(f"= {rounded} * ", code16)
-            self.assertIn(f"torch.amax({value}, -1)", code16)
-            self.assertNotIn(f"torch.amax({rounded}, -1)", code16)
-
-        with self.subTest("independent_threshold_and_amax"):
-
-            def threshold_and_amax(x, y):
-                s = (x + y).to(torch.bfloat16)
-                return s, (s >= 6).any(-1), s.float().amax(-1)
-
-            a = cuda_tensor(16, 64, dtype=torch.bfloat16)
-            b = cuda_tensor(16, 64, dtype=torch.bfloat16)
-            (code,) = helion_sources(threshold_and_amax, a, b)
-            rounded, value = self._assert_rounded_pair(code, torch.bfloat16)
-            self.assertRegex(code, rf"= {rounded} >= tmp\d+")
-            self.assertIn(f"torch.amax({value}, -1)", code)
-
-        with self.subTest("same_node_where_guard_and_branch_share_rounded"):
-            # Both the guard and the guarded branch in the same node read the
-            # same rounded value, so a negative float32 that rounds to fp16
-            # -0.0 cannot pass `y >= 0` and then feed `sqrt(-1e-8)`.
-            def guarded_sqrt(x):
-                y = (x * 2.0).to(torch.float16)
-                return y, torch.where(y >= 0, torch.sqrt(y.float()), 0.0)
-
-            (code,) = helion_sources(guarded_sqrt, cuda_tensor(97, 61))
-            rounded, value = self._assert_rounded_pair(code, torch.float16)
-            self.assertRegex(code, rf"= \b{rounded}\b >= tmp\d+")
-            self.assertRegex(code, rf"torch\.sqrt\(\b{rounded}\b\)")
-            self.assertNotRegex(code, rf"torch\.sqrt\(\b{value}\b\)")
-
-        with self.subTest("cross_node_where_guard_and_branch_share_rounded"):
-            # Materializing `cond` as its own output splits it into an earlier
-            # SchedulerNode; the later `where` node reads `cond` (tainted) and
-            # therefore also reads `rounded` for `y`.
-            def split_guarded_sqrt(x):
-                y = (x * 2.0).to(torch.float16)
-                cond = y >= 0
-                return y, cond, torch.where(cond, torch.sqrt(y.float()), 0.0)
-
-            (code,) = helion_sources(split_guarded_sqrt, cuda_tensor(97, 61))
-            rounded, value = self._assert_rounded_pair(code, torch.float16)
-            self.assertRegex(code, rf"= \b{rounded}\b >= tmp\d+")
-            self.assertRegex(code, rf"torch\.sqrt\(\b{rounded}\b\)")
-            self.assertNotRegex(code, rf"torch\.sqrt\(\b{value}\b\)")
-
-        with self.subTest("earlier_branch_node_fed_into_guarded_where_rounds"):
-            # Materializing `branch` BEFORE `cond` puts `branch` in an earlier
-            # SchedulerNode than `cond`; backward taint from `where(cond,
-            # branch, 0)` rounds `branch` too while leaving an independent
-            # sibling `amax` unrounded.
-            def earlier_branch_where(x):
-                y = (x * 2.0 + 1.0).to(torch.bfloat16)
-                branch = y.float() - 6.0
-                cond = y >= 6
-                return (
-                    y,
-                    branch,
-                    cond,
-                    torch.where(cond, branch, 0.0),
-                    y.float().amax(-1),
-                )
-
-            (code,) = helion_sources(earlier_branch_where, cuda_tensor(16, 64))
-            rounded, value = self._assert_rounded_pair(code, torch.bfloat16)
-            self.assertRegex(code, rf"= \b{rounded}\b - tmp\d+")
-            self.assertRegex(code, rf"= \b{rounded}\b >= tmp\d+")
-            self.assertRegex(code, rf"torch\.amax\(\b{value}\b, -1\)")
-
-        with self.subTest("bf16_finiteness_after_arithmetic_still_rounds"):
-            # Arithmetic that can move ordinary finite bf16 values across a
-            # NaN or Inf boundary (`sqrt(y - 6)`, `exp(y)`, `y * 2`) must still
-            # round before a finiteness test.
-            def isnan_of_sqrt(x):
-                y = (x * 2.0 + 1.0).to(torch.bfloat16)
-                return y, torch.isnan(torch.sqrt(y.float() - 6.0))
-
-            def isinf_of_exp(x):
-                y = (x * 2.0 + 1.0).to(torch.bfloat16)
-                return y, torch.isinf(torch.exp(y.float()))
-
-            def isinf_of_scaled_up(x):
-                y = (x * 2.0 + 1.0).to(torch.bfloat16)
-                return y, torch.isinf(y.float() * 2.0)
-
-            for fn in (isnan_of_sqrt, isinf_of_exp, isinf_of_scaled_up):
-                with self.subTest(fn=fn.__name__):
-                    (code,) = helion_sources(fn, cuda_tensor(97, 61))
-                    self._assert_rounded_pair(code, torch.bfloat16)
-
-        with self.subTest("masked_subblock_read_compared_in_parent"):
-            # A load inside an ops.masked subblock (from slice_scatter's src
-            # slice) compared in the parent graph still triggers rounding and
-            # reads the rounded value.
-            def slice_scatter_cmp(x, b, z):
-                y = (x * 2.0 + b).to(torch.bfloat16)
-                s = torch.slice_scatter(z, y[:, :8], dim=-1, start=0, end=8)
-                return y, s >= 6
-
-            (code,) = helion_sources(
-                slice_scatter_cmp,
-                cuda_tensor(16, 64),
-                cuda_tensor(64),
-                cuda_tensor(16, 64, dtype=torch.bfloat16),
-            )
-            rounded, value = self._assert_rounded_pair(code, torch.bfloat16)
-            self.assertIn("torch.where(tmp", code)
-            self.assertRegex(code.split("out0[")[0], rf"\b{rounded}\b")
-            self.assertNotRegex(code, rf"torch\.where\([^)]*\b{value}\b[^)]*\)")
-
-        # Rolled reduction stored after tile_r with both a discontinuous reader
-        # and an independent continuous reader after the loop, on both backends.
-        def runs_sum_mixed(x):
-            y = x.sum((0, 2))
-            return y, y >= 6, y.float() * 2.0
-
-        for backend in ("triton", "cute"):
-            with self.subTest("runs_sum_mixed", backend=backend):
-                (code,) = helion_sources(
-                    runs_sum_mixed,
-                    cuda_tensor(3, 16, 12, dtype=torch.bfloat16),
-                    backend=backend,
-                )
-                rounded, value = self._assert_rounded_pair(code, torch.bfloat16)
-                self.assertRegex(code, rf"= {rounded} >= tmp\d+")
-                self.assertRegex(code, rf"= {value} \* tmp\d+")
-
-        # Values already representable in the stored 16-bit dtype (direct copy
-        # of a 16-bit load, or a value already rounded under
-        # emulate_precision_casts) need no extra round-trip.
-        with self.subTest("already_rounded_values_skip_round_trip"):
-
-            def direct_copy_cmp(x):
-                y = x.clone()
-                return y, y >= 6
-
-            (code,) = helion_sources(
-                direct_copy_cmp, cuda_tensor(97, 61, dtype=torch.bfloat16)
-            )
-            self.assertNotIn(".to(torch.bfloat16).to(torch.float32)", code)
-
-            def epc_relu_cmp_and_mean(x):
-                y = torch.relu(x).to(torch.bfloat16)
-                return y <= 0, y.float().mean(-1)
-
-            (code,) = helion_sources(
-                epc_relu_cmp_and_mean,
-                cuda_tensor(16, 64, dtype=torch.bfloat16),
-                emulate_precision_casts=True,
-            )
-            self.assertNotIn(".to(torch.bfloat16).to(torch.float32)", code)
+        args = [cuda_tensor(64, 128, dtype=torch.bfloat16) for _ in range(3)]
+        (code,) = helion_sources(first_max, *args, emulate_precision_casts=True)
+        cast = r"(tmp\d+) = tmp\d+\.to\(torch\.bfloat16\)\n +(tmp\d+) = \1\.to\(torch\.float32\)"
+        rounded = re.search(cast, code)
+        self.assertIsNotNone(rounded, code)
+        self.assertIn(f"torch.amax({rounded[2]}, -1)", code)
 
 
 class TestBatchNormBackwardStaysWhole(TestCase):

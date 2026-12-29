@@ -12,6 +12,7 @@ multiple of V.  Masks that can change inside a packet keep the scalar loads.
 from __future__ import annotations
 
 import ast
+import re
 
 import pytest
 import torch
@@ -23,8 +24,10 @@ from helion._compiler.cute.memory_ops import (
 )
 from helion._compiler.cute.memory_ops import runtime_tensor_has_specialized_alignment
 from helion._compiler.cute.standalone import _input_specializations
+from helion._testing import DEVICE
 from helion._testing import cpu_render_target
 from helion._testing import import_example
+from helion._testing import skipIfNotCUDA
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import mock_cuda_unavailable
@@ -322,6 +325,222 @@ def test_device_loop_extra_mask_hoists_as_a_packet() -> None:
         pointer = packet.args[0]
         assert isinstance(pointer, ast.IfExp), ast.unparse(packet)
         assert ", 512)" in ast.unparse(pointer.test), ast.unparse(pointer.test)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _mask_from_a_loop(x: torch.Tensor, last: int) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile_r, tile_c in hl.tile([x.size(0), x.size(1)]):
+        keep = tile_c.index < 512
+        for _step in range(3):
+            keep = tile_c.index >= 512
+        out[tile_r, tile_c] = hl.load(x, [tile_r, tile_c], extra_mask=keep[None, :])
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _mask_from_a_branch(x: torch.Tensor, last: int) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile_r, tile_c in hl.tile([x.size(0), x.size(1)]):
+        keep = tile_c.index < 512
+        if last > 0:
+            keep = tile_c.index >= 512
+        out[tile_r, tile_c] = hl.load(x, [tile_r, tile_c], extra_mask=keep[None, :])
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _row_from_a_loop(x: torch.Tensor, last: int) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile_r, tile_c in hl.tile([x.size(0), x.size(1)]):
+        row = tile_r.index + 0
+        for _step in range(3):
+            row = last - row
+        out[tile_r, tile_c] = x[row, tile_c]
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _row_from_a_loop_in_the_lanes(x: torch.Tensor, last: int) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile_r in hl.tile(x.size(0)):
+        for tile_c in hl.tile(x.size(1)):
+            row = tile_r.index + 0
+            for _step in range(3):
+                row = last - row
+            out[tile_r, tile_c] = x[row, tile_c]
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _row_changed_behind_the_load(x: torch.Tensor, last: int) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile_r, tile_c in hl.tile([x.size(0), x.size(1)]):
+        row = tile_r.index + 0
+        value = x[row, tile_c]
+        for _step in range(3):
+            row = last - row
+        out[tile_r, tile_c] = value + row[:, None]
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _row_read_between_its_changes(x: torch.Tensor, last: int) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile_r, tile_c in hl.tile([x.size(0), x.size(1)]):
+        row = tile_r.index + 0
+        for _step in range(3):
+            row = last - row
+        upper = row < 4
+        if last > 0:
+            row = last - row
+        out[tile_r, tile_c] = x[row, tile_c] + upper[:, None]
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _row_computed_ahead_of_a_change(x: torch.Tensor, last: int) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile_r, tile_c in hl.tile([x.size(0), x.size(1)]):
+        row = tile_r.index + 0
+        value = x[row, tile_c]
+        mirrored = last - row
+        for _step in range(3):
+            row = (row + 1) % 8
+        out[tile_r, tile_c] = value - x[mirrored, tile_c] + row[:, None]
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _row_changed_behind_the_load_in_the_lanes(
+    x: torch.Tensor, last: int
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile_r in hl.tile(x.size(0)):
+        for tile_c in hl.tile(x.size(1)):
+            row = tile_r.index + 0
+            value = x[row, tile_c]
+            for _step in range(3):
+                row = last - row
+            out[tile_r, tile_c] = value + row[:, None]
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _rows_on_both_sides_of_a_change_in_the_lanes(
+    x: torch.Tensor, last: int
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile_r in hl.tile(x.size(0)):
+        for tile_c in hl.tile(x.size(1)):
+            row = tile_r.index + 0
+            mirrored = x[last - row, tile_c]
+            for _step in range(3):
+                row = (row + 1) % 8
+            out[tile_r, tile_c] = mirrored * 16 + x[row, tile_c]
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _row_and_its_operand_changed_in_the_lanes(
+    x: torch.Tensor, last: int
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile_r in hl.tile(x.size(0)):
+        for tile_c in hl.tile(x.size(1)):
+            seed = tile_r.index + 0
+            row = last - seed
+            for _step in range(3):
+                seed = last - seed
+            value = x[row, tile_c]
+            for _step in range(3):
+                row = last - row
+            out[tile_r, tile_c] = value + (row + seed)[:, None]
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _mask_changed_behind_the_load_in_the_lanes(
+    x: torch.Tensor, last: int
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile_r in hl.tile(x.size(0)):
+        for tile_c in hl.tile(x.size(1)):
+            value = x[tile_r, tile_c]
+            keep = (tile_r.index < 4)[:, None].expand_as(value)
+            masked = hl.load(x, [tile_r, tile_c], extra_mask=keep)
+            if last > 0:
+                keep = (tile_c.index < 512)[None, :].expand_as(value)
+            out[tile_r, tile_c] = torch.where(keep, masked, value + 1)
+    return out
+
+
+# The kernels, with their packet loads, the scalar loads of a lane and the values
+# that each lane starts from again: what a packet read and the lanes assign behind
+# it.  The mask of the first two differs from lane to lane, and nothing but the
+# lanes knows it.  ``_rows_on_both_sides_of_a_change_in_the_lanes`` has one scalar
+# load: its packet would take the later row above the lanes, where the packet of
+# ``last - row`` has taken the first one.
+_ASSIGNED_AGAIN = {
+    _mask_from_a_loop: (0, 1, 0),
+    _mask_from_a_branch: (0, 1, 0),
+    _row_from_a_loop: (1, 0, 0),
+    _row_from_a_loop_in_the_lanes: (1, 0, 0),
+    _row_read_between_its_changes: (1, 0, 0),
+    _row_computed_ahead_of_a_change: (2, 0, 1),
+    _row_changed_behind_the_load: (1, 0, 1),
+    _rows_on_both_sides_of_a_change_in_the_lanes: (1, 1, 1),
+    _row_changed_behind_the_load_in_the_lanes: (1, 0, 1),
+    _row_and_its_operand_changed_in_the_lanes: (1, 0, 2),
+    _mask_changed_behind_the_load_in_the_lanes: (2, 0, 1),
+}
+
+
+@pytest.mark.parametrize(
+    ("kernel", "packets", "scalars", "restored"),
+    [(kernel, *counts) for kernel, counts in _ASSIGNED_AGAIN.items()],
+    ids=[kernel.name.lstrip("_") for kernel in _ASSIGNED_AGAIN],
+)
+def test_a_packet_reads_the_row_and_the_mask_of_its_load(
+    kernel: helion.Kernel, packets: int, scalars: int, restored: int
+) -> None:
+    code = _generate(
+        kernel,
+        (torch.empty((8, 1024), dtype=torch.bfloat16), 7),
+        block_sizes=[1, 1024],
+        num_threads=[0, 128],
+        cute_vector_widths=[1, 8],
+    )
+    vloop = _vector_loop(code)
+    above = _lane_body(code, vloop)
+    assert len(_packet_loads(above)) == packets, code
+    assert len(_scalar_loads(vloop)) == scalars, code
+    kept = re.findall(r"(\w+_first) = (\w+)\n", code)
+    assert len(kept) == restored, code
+    in_lanes = [ast.unparse(statement) for statement in vloop.body]
+    for first, variable in kept:
+        # Or a lane would go on from what the lane before it assigned.
+        assigned = [text for text in in_lanes if text.startswith(f"{variable} = ")]
+        assert assigned[0] == f"{variable} = {first}", code
+    if packets and not restored:
+        assert code.index("for tile_offset_2 in") < code.index("cute.arch.load("), code
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize(
+    "kernel",
+    _ASSIGNED_AGAIN,
+    ids=[kernel.name.lstrip("_") for kernel in _ASSIGNED_AGAIN],
+)
+def test_rows_and_masks_that_change_match_eager(kernel: helion.Kernel) -> None:
+    x = (torch.arange(8 * 1024, device=DEVICE).view(8, 1024) % 13).to(torch.bfloat16)
+    expected = helion.kernel(kernel.fn, ref_mode=helion.RefMode.EAGER)(x, 7)
+    config = helion.Config(
+        block_sizes=[1, 1024], num_threads=[0, 128], cute_vector_widths=[1, 8]
+    )
+    out = kernel.bind((x, 7)).compile_config(config)(x, 7)
+    assert torch.equal(out, expected)
 
 
 def _listed_rows(w: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:

@@ -153,10 +153,14 @@ class GlobalScope(Scope):
 class LocalScope(Scope):
     parent: Scope
     variables: dict[str, TypeInfo] = dataclasses.field(default_factory=dict)
+    # Only a function boundary hides a name before its first assignment.
+    local_names: frozenset[str] = frozenset()
 
     def get(self, name: str) -> TypeInfo:
         if name in self.variables:
             return self.variables[name]
+        if name in self.local_names:
+            raise exc.UndefinedVariable(name)
         return self.parent.get(name)
 
     def maybe_get(self, name: str) -> TypeInfo | None:
@@ -202,7 +206,7 @@ class LocalScope(Scope):
         self.variables.update(other.variables)
 
     def clone(self) -> LocalScope:
-        return LocalScope(parent=self.parent, variables=dict(self.variables))
+        return LocalScope(self.parent, dict(self.variables), self.local_names)
 
     def extract_locals(self) -> dict[str, TypeInfo]:
         if isinstance(self.parent, LocalScope):
@@ -300,6 +304,9 @@ class TypePropagation(ast.NodeVisitor):
         super().__init__()
         self.func = func
         self.scope = scope
+        scope.local_names = func.definition.function_locals.get(
+            (func.name, func.location.lineno or 0), frozenset()
+        )
         self.device_loop_depth = 0
         # The target of the assignment of a number that is being typed.
         self._number_assignment_target: ast.Subscript | None = None
@@ -1031,10 +1038,45 @@ class TypePropagation(ast.NodeVisitor):
             f"{type(node.op).__name__} not supported on {left!s} and {right!s}"
         )
 
+    def _type_skipped_expression(self, node: ast.expr) -> None:
+        # A later static iteration might reach this expression. Keep
+        # its annotations, but let neither a walrus nor an unbound read
+        # in a skipped expression affect the current path.
+        with (
+            self.swap_scope(self.scope.clone()),
+            contextlib.suppress(exc.UndefinedVariable),
+        ):
+            self.visit(node)
+
     def visit_BoolOp(self, node: ast.BoolOp) -> TypeInfo:
         values = [self.visit(node.values[0])]
-        for value in node.values[1:]:
-            # Everything after first node is conditionally executed
+        for i, value in enumerate(node.values[1:], 1):
+            try:
+                stop = values[-1].truth_value() == isinstance(node.op, ast.Or)
+            except NotImplementedError:
+                stop = False
+            if stop:
+                # A later static iteration may reach this entire suffix.
+                # Keep the normal per-operand joins in the copy: if a
+                # mutable global changes, any operand may be the last
+                # one executed, even when two writes cancel each other.
+                skipped = self.scope.clone()
+                with (
+                    self.swap_scope(skipped),
+                    contextlib.suppress(exc.UndefinedVariable),
+                ):
+                    for tail in node.values[i:]:
+                        self.push_scope()
+                        self.visit(tail)
+                        self.pop_scope_merge()
+                # Only bindings that already existed can reach the host
+                # via this skipped path, including enclosing block locals.
+                if not self.device_loop_depth:
+                    prior = self.scope.extract_locals()
+                    for name, info in skipped.variables.items():
+                        if name in prior and self.scope.maybe_get(name) is not None:
+                            self.scope.set(name, info)
+                break
             self.push_scope()
             values.append(self.visit(value))
             self.pop_scope_merge()
@@ -1409,6 +1451,10 @@ class TypePropagation(ast.NodeVisitor):
             )
         effective_return = func.find_effective_return()
         self.push_scope()
+        assert isinstance(func_node, ExtendedAST)
+        self.scope.local_names = self.func.definition.function_locals.get(
+            (func_node.name, func_node._location.lineno or 0), frozenset()
+        )
         for param, arg_type in zip(params.args, args, strict=True):
             self.scope.set(param.arg, arg_type)
         try:
@@ -1430,16 +1476,17 @@ class TypePropagation(ast.NodeVisitor):
 
     def visit_IfExp(self, node: ast.IfExp) -> TypeInfo:
         test = self.visit(node.test)
-        body = self.visit(node.body)
-        orelse = self.visit(node.orelse)
         try:
-            truth_val = test.truth_value()
-            if truth_val:
-                return body
-            return orelse
+            truth = test.truth_value()
         except NotImplementedError:
-            pass
-        return body.merge(orelse)
+            return self.visit(node.body).merge(self.visit(node.orelse))
+        # Registration order determines the positions in saved configs.
+        if truth:
+            body = self.visit(node.body)
+            self._type_skipped_expression(node.orelse)
+            return body
+        self._type_skipped_expression(node.body)
+        return self.visit(node.orelse)
 
     def visit_Attribute(self, node: ast.Attribute) -> TypeInfo:
         value = self.visit(node.value)
@@ -2011,10 +2058,34 @@ class TypePropagation(ast.NodeVisitor):
         self.pop_scope()
         return functools.reduce(lambda x, y: x.merge(y), exit_scopes)
 
+    def _loop_without_steps(self, node: ast.For) -> TypeInfo:
+        """A loop over a sequence known to have no element
+        (``hl.static_range(0)``, ``()``) takes no step: its body is never
+        reached, and has no element to type its target with.  The body stays
+        untyped, as the branch that a constant condition skips does; the
+        unrolling of such a loop, in device code, has no element to reach it
+        with either.
+
+        The loop's scope, which holds what the sequence's expression bound,
+        closes into the enclosing one, and the ``else`` block runs there as
+        the statements after the loop do.  (A loop that takes steps leaves
+        its scope open: KNOWN_GAPS.md, host-control-flow-binds-as-if-it-ran.
+        Nothing of this loop's body needs joining with what came before.)"""
+        assert isinstance(node, ExtendedAST)
+        node._loop_type = (
+            LoopType.HOST if self.device_loop_depth == 0 else LoopType.DEVICE
+        )
+        self.pop_scope_overwrite()
+        for stmt in node.orelse:
+            self.visit(stmt)
+        return NoType(origin=self.origin())
+
     def visit_For(self, node: ast.For) -> TypeInfo:
         parent_scope = self.scope
         self.push_scope()
         iter_type = self.visit(node.iter)
+        if iter_type.iterates_nothing():
+            return self._loop_without_steps(node)
         self._assign(node.target, iter_type.propagate_iter(self.origin()))
         device_loop = (
             isinstance(call_node := node.iter, ast.Call)
@@ -2254,11 +2325,29 @@ class TypePropagation(ast.NodeVisitor):
         raise exc.StatementNotSupported(type(node).__name__)
 
     def _evaluate_comprehension(
-        self, generator: ast.comprehension, expression: ast.AST
+        self,
+        generator: ast.comprehension,
+        expression: ast.AST,
+        *,
+        generator_expression: bool = False,
     ) -> TypeInfo:
         """Helper method to evaluate comprehension type propagation."""
         # Visit the iterable to get its type
         iter_type = self.visit(generator.iter)
+        if iter_type.iterates_nothing():
+            if generator_expression:
+                # A generator is typed as the sequence of its elements, which
+                # is false without any, where a generator object is true.
+                raise exc.TypeInferenceError(
+                    f"Iteration over {iter_type!s} in a generator expression "
+                    "is not supported: it has no elements, and a generator "
+                    "without elements would be typed as an empty sequence, "
+                    "which is false where a generator is true (a list "
+                    "comprehension over it is an empty list)"
+                )
+            # No element: the filters and the element are never reached and
+            # stay untyped; the result has no element either.
+            return SequenceType(self.origin(), [], contents_exact=True)
 
         # Get element type and evaluate expression in scope
         self.push_scope()
@@ -2318,7 +2407,11 @@ class TypePropagation(ast.NodeVisitor):
             raise exc.StatementNotSupported(
                 f"{name.capitalize()}s with multiple generators are not supported"
             )
-        return self._evaluate_comprehension(node.generators[0], node.elt)
+        return self._evaluate_comprehension(
+            node.generators[0],
+            node.elt,
+            generator_expression=isinstance(node, ast.GeneratorExp),
+        )
 
     def visit_ListComp(self, node: ast.ListComp) -> TypeInfo:
         return self._visit_comprehension(node, "list comprehension")

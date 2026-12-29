@@ -14,6 +14,7 @@ from ._ast_pass_utils import substitute_names
 from .fragment_context import Fragment
 from .fragment_vector_io import PACKET_BYTES
 from .fragment_vector_io import copy_atom
+from .fragment_vector_io import launched_packet_layout
 from .row_carry_terms import carry_tile
 from .row_carry_terms import carry_tile_loop
 from .row_carry_terms import empty_if
@@ -70,8 +71,16 @@ def row_dot_or_scalar(
 
     a, b = (packet.sources[n] for n in loads)
 
+    # The windows' proof read the binding's strides, and a host wrapper can
+    # launch another layout: both operands' launched alignment and strides
+    # admit the MMA, else the guarded scalar carry runs.
     guard = empty_if(
-        f"cutlass.const_expr({a.base}.alignment >= {PACKET_BYTES} and {b.base}.alignment >= {PACKET_BYTES})"
+        c.predicate(
+            [
+                *launched_packet_layout(a.tensor, BF16_PACKET_LANES, PACKET_BYTES),
+                *launched_packet_layout(b.tensor, BF16_PACKET_LANES, PACKET_BYTES),
+            ]
+        )
     )
     guard.orelse = [scalar]
 

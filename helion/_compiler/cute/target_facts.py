@@ -9,7 +9,8 @@ the direct configuration probe ``helion.autotuner.config_spec.device_num_sm``,
 ``cute.tcgen05.search_plan._cuda_num_sms_or_zero`` (the wave-quantization
 gate's raw SM count), the per-CTA SMEM probes of this module
 (:func:`per_cta_smem_capacity_bytes` and the two budgets derived from it),
-``thread_budget.shared_memory_budget_bytes`` and
+``thread_budget.shared_memory_budget_bytes`` (the reductions' budget, which
+reads that capacity for a kernel on no CUDA device) and
 ``helion._hardware.get_hardware_info``.  :class:`TargetFacts` is the one
 record of those answers.  :meth:`TargetFacts.for_device` resolves them lazily
 through the same probe seams (so a test patching a probe sees the patched
@@ -52,7 +53,9 @@ def per_cta_smem_capacity_bytes(device: torch.device) -> int:
     """The opt-in dynamic shared memory one CTA of ``device`` may request
     (bytes); 0 off CUDA.  The tcgen05 planners' capacity, and the probe the
     device-model fixtures patch (the two budgets below read it through this
-    module, so a patched capacity reprices them as well)."""
+    module, so a patched capacity reprices them as well; a nonzero one also
+    answers the reductions' ``thread_budget.shared_memory_budget_bytes`` for
+    a kernel on no CUDA device)."""
     if device.type != "cuda" or not torch.cuda.is_available():
         return 0
     props = torch.cuda.get_device_properties(device)
@@ -95,7 +98,10 @@ class TargetFacts:
     smem_capacity_bytes: int | None = None
     smem_budget_bytes: int | None = None
     # ``thread_budget.shared_memory_budget_bytes`` (the device's
-    # opt-in SMEM, read by the strided/grouped reductions).
+    # opt-in SMEM, read by the strided/grouped reductions).  When it is not
+    # modelled, a kernel on no CUDA device takes ``smem_capacity_bytes``
+    # where that is modelled above 0 (under a capacity of 0 it is as without
+    # a model); a kernel on a CUDA device keeps that device's.
     reduction_smem_budget_bytes: int | None = None
     hardware_name: str | None = None
     runtime_version: str = "13.0"

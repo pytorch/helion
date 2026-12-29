@@ -122,6 +122,22 @@ def test_pattern_declines_changed_arithmetic(mutation):
     assert match_uniform_float_gt(comparison) is None
 
 
+@pytest.mark.parametrize("dtype", (torch.int32, torch.int16))
+def test_pattern_takes_a_magnitude_converted_through_int32(dtype):
+    graph = _trace()
+    comparison = _comparison(graph)
+    word = match_uniform_float_gt(comparison)
+    converted = comparison.args[0].args[0]
+    with graph.graph.inserting_before(converted):
+        narrowed = graph.graph.call_function(
+            converted.target, (converted.args[0], dtype)
+        )
+    narrowed.meta["val"] = torch.empty(17, dtype=torch.int32)
+    converted.args = (narrowed, torch.float32)
+    expected = word if dtype is torch.int32 else None
+    assert match_uniform_float_gt(comparison) is expected
+
+
 @pytest.mark.parametrize("probability", (0, True, torch.tensor(0.25), torch.ones(17)))
 def test_pattern_requires_scalar_fp32_threshold_contract(probability):
     graph = _trace(probability=probability)

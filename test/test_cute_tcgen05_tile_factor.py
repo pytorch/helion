@@ -878,3 +878,44 @@ def test_batched_per_strip_128_clc_seed_and_repair_codegen() -> None:
         assert "(128, 64)" in code_bn64
         assert "sf[tcgen05_st_row," in code_bn64
         assert "tcgen05_st_sf_ptr" not in code_bn64
+
+
+@pytest.mark.parametrize("m", [768, 1024])
+def test_grouped_cluster_with_n_first(m: int) -> None:
+    with gb300_target(), forbid_cuda_work():
+        h, d, k = 160, 128, 2048
+        x = torch.empty(m, k, dtype=torch.bfloat16)
+        w = torch.empty(h, d, k, dtype=x.dtype)
+        nw = torch.empty(d, dtype=x.dtype)
+        out = torch.empty(m, h, d, dtype=x.dtype)
+        bound = _q_proj_qknorm_mhd_cpu._bind_isolated((x, w, nw, out, 1e-6))
+        gen = bound.config_spec.create_config_generation()
+        seed = next(
+            c.config
+            for _, c in gen.seed_flat_config_pairs()
+            if c.config.get("tcgen05_fallback_cluster")
+            and c.config.get("tcgen05_tile_factor") == 2
+            and c.config.get("tcgen05_persistence_model") == "clc_persistent"
+            and c.config["block_sizes"] == [256, 64]
+        )
+        grouped = {**seed, "l2_groupings": [2]}
+        config = bound.config_spec.normalized_config(grouped)
+        assert config.config["l2_groupings"] == [2]
+        code = bound.to_code(config)
+        assert "group_size_m = 2" in code
+        if m == 768:
+            assert "num_pid_in_group = 2 * num_pid_n" in code
+            assert "cluster_box_pid" not in code
+        else:
+            assert "num_pid_in_group = 2 * num_cluster_box_n" in code
+
+        # 162 strips make 81 N tiles. The scheduler itself needs
+        # whole N pairs even when the grouped decode runs N first.
+        w_odd = torch.empty(h + 2, d, k, dtype=x.dtype)
+        out_odd = torch.empty(m, h + 2, d, dtype=x.dtype)
+        odd = _q_proj_qknorm_mhd_cpu._bind_isolated((x, w_odd, nw, out_odd, 1e-6))
+        with pytest.raises(exc.InvalidConfig, match="pairs N tiles"):
+            odd.config_spec.normalized_config(grouped)
+        repaired = helion.Config.from_dict(copy.deepcopy(grouped))
+        odd.config_spec.normalize(repaired, _fix_invalid=True)
+        assert repaired.config["tcgen05_cluster_n"] == 1

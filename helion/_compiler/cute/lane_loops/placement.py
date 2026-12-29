@@ -101,19 +101,29 @@ distributed): a statement of its sides whose values do not is repeated once
 per lane between the per-lane statements of the passes, and is checked like
 a statement of the loop's own list (a first-column load beside the per-lane
 update of its row re-reads what lane 0 stored).
-Such a body is rejected (``BackendUnsupported``) rather than compiled into a
-nest that computes something other than the program, and an atomic placed in
-a loop its values ignore is pinned or rejected on every path.  A placement is
-not exact by construction: the statements of an inner loop nested inside an
+The initial distribution rejects such a body (``BackendUnsupported``), and an
+atomic placed in a loop its values ignore is pinned or rejected. A placement
+is not exact by construction: the statements of an inner loop nested inside an
 outer one by its hoisted packets run inside the outer loop whether or not
 their values change with it, so a body that would be rejected as the full
 nest is rejected as a placement too.
+
+A reduction marker owned by a loop around the body defers this check. After
+the lane split, ``place_kept_lane_loops`` checks the loops it left whole. A
+loop holding its own reduction shares is rejected without an exact placement.
+An enclosing loop whose children lowered all their reductions can also split
+into two passes. Where neither schedule applies, it keeps its original body
+for compatibility (KNOWN_GAPS.md, cute-enclosing-lane-loop-repeats-accesses).
+An unrolled slice around a vector of rows bypasses grid distribution even
+without a marker. ``place_register_tile_accesses`` checks the scalar form of
+that nest after the split.
 """
 
 from __future__ import annotations
 
 import ast
 import dataclasses
+import itertools
 import logging
 import operator
 from typing import TYPE_CHECKING
@@ -122,17 +132,33 @@ from typing import cast
 from .... import exc
 from ...ast_extension import create
 from ...ast_extension import expr_from_string
+from ...ast_extension import statement_from_string
 from ...ast_read_writes import HELION_ATOMIC_UNIFORM_LANES_ATTR
 from ...ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
+from ...ast_read_writes import HELION_RAW_BARRIER_TENSORS_ATTR
+from ...ast_read_writes import HELION_VEC_LANE_OF_ATTR
 from ...ast_read_writes import ReadWrites
+from .._ast_pass_utils import _is_proven_relocatable_assignment
+from .._ast_pass_utils import assigned_name
+from .._ast_pass_utils import deep_clone
+from .._ast_pass_utils import tensor_roots_may_alias
+from .barriers import add_thread_barriers
+from .barriers import is_barrier
 from .markers import _HELION_LANE_REDUCE_MARKER
 from .markers import HELION_LANE_KEPT_ATTR
+from .markers import HELION_REDUCTION_VLOOP_ATTR
+from .markers import _ascending_lane_loop_form
+from .markers import _create_lane_loop
 from .markers import _first_lane_test
+from .markers import _is_constexpr_lane_iter
 from .owner_guards import _has_impure_inline_asm
+from .owner_guards import _is_isolated_store_statement
+from .owner_guards import _memory_write_calls
 from .statements import _METADATA_ATTRS
 from .statements import LOGGER_NAME
 from .statements import LanePlacement
 from .statements import LaneScope
+from .statements import _address_base
 from .statements import _addressed_tensors
 from .statements import _analyze
 from .statements import _assigned_before
@@ -140,12 +166,16 @@ from .statements import _carried_writes
 from .statements import _conflicts
 from .statements import _conjuncts
 from .statements import _depends
+from .statements import _disjoint
 from .statements import _exposed_reads
 from .statements import _held_pointer_tensors
+from .statements import _hinted_scalar_loads
 from .statements import _is_atomic_call
 from .statements import _is_collective_reduce
+from .statements import _is_list_append
 from .statements import _is_movable
 from .statements import _iterates_device_range
+from .statements import _plain_accesses
 from .statements import _pointer_strategy_tensor
 from .statements import _propagate_dataflow_lanes
 from .statements import _propagate_dependence
@@ -161,6 +191,7 @@ from .statements import _writes_an_unnamed_tensor
 from .statements import read_placeholders
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Collection
     from collections.abc import Iterable
     from collections.abc import Iterator
@@ -1811,9 +1842,9 @@ def place_kept_lane_loops(
     *,
     rename_groups: Mapping[str, str],
     masks: Collection[str],
+    proven_disjoint_tensor_pairs: Collection[frozenset[str]] = (),
 ) -> list[ast.AST]:
-    """Make every lane loop the lane split kept whole the tile program, or
-    reject it.
+    """Place per-tile statements outside lane loops left whole by the split.
 
     A body that reduces over its own lanes is not checked when its nest is
     built: the lane split rebuilds that nest.  Where the split keeps the
@@ -1827,8 +1858,17 @@ def place_kept_lane_loops(
     (``_inexact_nest``, ``_place``).  A lane's share changes with the lane
     whatever it is computed from (the same addend in every lane is still
     added once per lane), so the names holding the shares count as
-    coordinates of the loop.  ``masks`` names the tile masks of the device
-    function (``TileStrategy.tile_mask_names``).
+    coordinates of the loop.
+
+    A loop around reductions lowered in its children has no shares of its
+    own. The new loops the split built to accumulate and consume the
+    reduction are separate, even when they use the same lane variable.
+    Movement across another argument's stores in an enclosing loop needs
+    a storage proof (``proven_disjoint_tensor_pairs``). If one pass cannot
+    preserve the order, try two (``_split_enclosing_loop``). With neither
+    placement an enclosing loop keeps its original body, which can still
+    repeat an access. A loop with shares retains its existing refusal.
+    ``masks`` names the tile masks of the device function.
     """
     result: list[ast.AST] = []
     for node in body:
@@ -1841,7 +1881,10 @@ def place_kept_lane_loops(
                     node,
                     field,
                     place_kept_lane_loops(
-                        children, rename_groups=rename_groups, masks=masks
+                        children,
+                        rename_groups=rename_groups,
+                        masks=masks,
+                        proven_disjoint_tensor_pairs=proven_disjoint_tensor_pairs,
                     ),
                 )
         shares = getattr(node, HELION_LANE_KEPT_ATTR, None)
@@ -1850,8 +1893,336 @@ def place_kept_lane_loops(
             continue
         delattr(node, HELION_LANE_KEPT_ATTR)
         assert isinstance(node, ast.For) and isinstance(node.target, ast.Name)
-        result.extend(_place_kept_lane_loop(node, shares, rename_groups, masks))
+        result.extend(
+            _place_kept_lane_loop(
+                node, shares, rename_groups, masks, proven_disjoint_tensor_pairs
+            )
+        )
     return result
+
+
+def _order_enclosing_accesses(
+    statements: list[_Statement],
+    renames: Mapping[str, str],
+    proven_disjoint_tensor_pairs: Collection[frozenset[str]],
+) -> list[_Statement]:
+    """Order each write against all accesses that could share its storage.
+
+    In particular, two overlapping arguments can have different fake storages
+    under static shapes. Give each write every tensor it may reach, both for
+    the repetition checks and for placement.
+
+    In ``out[tile] = x[tile] + out[tile.begin]`` the barrier before the
+    second load can pass the first when the tensors are disjoint. Only a
+    still tagged barrier orders just the named tensors (see ``barriers._rely``).
+    Keep it with a per-lane load, which a store to a previously untouched
+    tensor can pass. Keep it pinned if a pointer's origin is unknown.
+    """
+    tensors = frozenset().union(*(s.tensors for s in statements))
+
+    def aliases(roots: frozenset[str]) -> frozenset[str]:
+        return frozenset(
+            name
+            for name in tensors
+            if tensor_roots_may_alias(
+                roots, frozenset({name}), proven_disjoint_tensor_pairs
+            )
+        )
+
+    for statement in statements:
+        if statement.tensors_written:
+            statement.tensors_written = aliases(statement.tensors_written)
+            statement.tensors |= statement.tensors_written
+
+    # Only placement treats the tagged barrier as a memory access.
+    ordered = [dataclasses.replace(s, lanes=set(s.lanes)) for s in statements]
+    unknown = False
+    for statement in ordered:
+        if any(
+            not _addressed_tensors(_address_base(address))
+            for _, address in _plain_accesses(statement.node)
+        ):
+            statement.tensors = tensors
+            unknown = True
+        if statement.tensors:
+            # A subscript can be memory even when every call is pure.
+            # Keep it ordered against pinned operations too.
+            statement.register_only = False
+    accessed: frozenset[str] = frozenset()
+    written: frozenset[str] = frozenset()
+    for barrier, load in itertools.pairwise(ordered):
+        accessed |= barrier.tensors
+        written |= barrier.tensors_written
+        flushed = getattr(barrier.node, HELION_RAW_BARRIER_TENSORS_ATTR, None)
+        if unknown or not flushed or not load.tensors_read:
+            continue
+        roots = frozenset(renames.get(name, name) for name in flushed)
+        if not roots & load.tensors_read:
+            continue
+        # The barrier can flush other pending writes too. Retain their
+        # order against later accesses. A barrier moved with an invariant
+        # load also stays on its side of every store.
+        barrier.pinned = False
+        barrier.lanes = set(load.lanes)
+        barrier.tensors_written = aliases(roots) | written
+        barrier.tensors = (
+            (accessed | barrier.tensors_written) if load.lanes else tensors
+        )
+    return ordered
+
+
+def _single_store(store: _Statement) -> bool:
+    """One ordinary store, possibly masked."""
+    calls = _memory_write_calls(store.node)
+    return (
+        bool(store.tensors_written)
+        and not (store.atomic or store.pinned or store.tensors_read)
+        and len(calls) == 1
+        and _is_isolated_store_statement(store.node, calls[0])
+    )
+
+
+def _split_enclosing_loop(
+    loop: ast.For,
+    statements: list[_Statement],
+    renames: Mapping[str, str],
+    masks: frozenset[str],
+    ordered: list[_Statement],
+    proven_disjoint_tensor_pairs: Collection[frozenset[str]],
+    *,
+    register_sweep: Callable[
+        [list[_Statement], list[_Statement], list[ast.AST]], list[ast.AST] | None
+    ]
+    | None = None,
+) -> list[ast.AST] | None:
+    """Place stores and readbacks between two lane passes.
+
+    A store to the first element can stand between two stores to the
+    entire tile. In ``out[tile] = x[tile] + out[tile.begin]`` after storing
+    a sum in the first element, x may overlap out. Complete the loads of
+    x before the barrier, read back the sum once, then update out.
+    For a register tile ``register_sweep`` checks and materializes each
+    visit to the rows and columns, with the definitions that precede it.
+    """
+    from ..unroll_lane_loads import _MAX_UNROLLED_LANES
+    from ..unroll_lane_loads import _MAX_UNROLLED_STATEMENTS
+    from ..unroll_lane_loads import _has_extended_scalar_load
+    from ..unroll_lane_loads import _trace_size
+    from .split import _fresh_names
+
+    assert isinstance(loop.target, ast.Name)
+    lane = loop.target.id
+    form = _ascending_lane_loop_form(loop)
+    if (
+        form is None
+        or loop.orelse
+        or getattr(loop, HELION_VEC_LANE_OF_ATTR, lane) != lane
+        or getattr(loop, HELION_REDUCTION_VLOOP_ATTR, False)
+    ):
+        return None
+    # Both passes must span all the packets of a tile. Analyze the lane
+    # base and V-loop together for a wrapper without hoists or flushes.
+    iterator, packets = form
+    width = 1
+    vector = None
+    slot = lane
+    last = loop.body[-1]
+    if (
+        isinstance(last, ast.For)
+        and getattr(last, HELION_VEC_LANE_OF_ATTR, None) == lane
+    ):
+        vector_form = _ascending_lane_loop_form(last)
+        if (
+            vector_form is None
+            or last.orelse
+            or not isinstance(last.target, ast.Name)
+            or len(loop.body) != 2
+            or not statements[0].register_only
+            or statements[0].tensors
+            or not statements[0].lanes
+        ):
+            return None
+        vector = last.target.id
+        _, width = vector_form
+        slot = f"{lane} * {width} + {vector}"
+        coords = frozenset({lane, vector})
+        statements, scopes, attached = _prepare(
+            [loop.body[0], *last.body],
+            [LaneScope(lane, coords, coordinates=coords, masks=masks)],
+            renames,
+            unnamed_writes_every_tensor=True,
+        )
+        _propagate_lanes(statements, scopes, attached)
+        ordered = _order_enclosing_accesses(
+            statements, renames, proven_disjoint_tensor_pairs
+        )
+
+    # Cut around the per-tile accesses before the final per-lane store.
+    # Earlier per-lane stores and the barriers between them stay together.
+    accesses = [s.index for s in statements if s.lanes and s.tensors]
+    if len(accesses) < 2 or not _single_store(statements[-1]):
+        return None
+    start = accesses[0]
+    previous = max(
+        (i for i in accesses[:-1] if statements[i].tensors_written), default=start
+    )
+    between = [
+        s.index
+        for s in statements[previous + 1 : accesses[-1]]
+        if (s.tensors and not s.lanes) or is_barrier(s.node)
+    ]
+    if not between:
+        return None
+    # A rolled loop's locals do not exist after it. Move invariant
+    # assignments out of the first pass with the per-tile prefix, even
+    # when they follow a lane's load and feed the middle store.
+    fixed = [s for s in statements[: between[0]] if not s.lanes]
+    setup = [s for s in statements[:start] if s.lanes]
+    first = [s for s in statements[start : between[0]] if s.lanes]
+    # A per-lane load can precede a readback in the source. Leave it in
+    # the second pass only if it can cross that readback and its barrier.
+    middle = [
+        s
+        for s in statements[between[0] : between[-1] + 1]
+        if not s.lanes or is_barrier(s.node)
+    ]
+    middle_indices = {s.index for s in middle}
+    second = [s for s in statements[between[0] :] if s.index not in middle_indices]
+    if not second[-1].dataflow_lanes or not all(
+        _is_proven_relocatable_assignment(s.node, allow_load=True) for s in second[:-1]
+    ):
+        return None
+    if _single_store(first[-1]):
+        if not all(
+            is_barrier(s.node)
+            or _is_proven_relocatable_assignment(s.node, allow_load=True)
+            or (_single_store(s) and (not s.lanes or s.dataflow_lanes))
+            for s in [*first, *middle]
+        ):
+            return None
+    elif len(middle) == 2 and is_barrier(middle[0].node):
+        if not (
+            middle[1].tensors_read & second[-1].tensors_written
+            and all(
+                _is_proven_relocatable_assignment(s.node, allow_load=True)
+                for s in [*first, middle[1]]
+            )
+        ):
+            return None
+    else:
+        return None
+
+    # Only pure index setup runs again. Every statement moved earlier
+    # must be independent of those it passes. No carry may flow between
+    # lanes, or redefinition invalidate a setup value or a saved input.
+    def crosses_dependency(early: list[_Statement], late: list[_Statement]) -> bool:
+        return any(
+            s.index < t.index and _depends(ordered[s.index], ordered[t.index])
+            for s in late
+            for t in early
+        )
+
+    setup_names = frozenset().union(*(s.reads | s.writes for s in setup))
+    if (
+        any(not s.register_only or assigned_name(s.node) is None for s in setup)
+        or any(
+            s.index >= start
+            and not _is_proven_relocatable_assignment(s.node, allow_load=True)
+            for s in fixed
+        )
+        or crosses_dependency(fixed, [*setup, *first])
+        or crosses_dependency(middle, second)
+        or any(s.writes & setup_names for s in statements[start:])
+        or any(s.writes & (t.reads | t.writes) for s in first for t in middle)
+        or _exposed_reads(
+            [s.node for s in statements], frozenset(), renames, loop_bodies=True
+        )
+        & frozenset().union(*(s.writes for s in statements))
+    ):
+        return None
+    needed = _exposed_reads([s.node for s in second], frozenset(), renames)
+    keep = [s for s in first if s.writes & needed]
+    prefix = [s.node for s in fixed]
+    if register_sweep is not None:
+        # The read is shared by every row and column of a register tile.
+        # Keep no lane values across these two-dimensional passes.
+        if keep or len(middle) != 1 or not middle[0].tensors_read:
+            return None
+        read = middle[0].node
+        before = register_sweep(setup, first, prefix)
+        if before is None:
+            return None
+        after = register_sweep(setup, second, [*prefix, read])
+        if after is None:
+            return None
+        return [
+            *prefix,
+            *before,
+            statement_from_string("cute.arch.sync_threads()"),
+            read,
+            statement_from_string("cute.arch.sync_threads()"),
+            *after,
+        ]
+    # A trace-time list names the exact SSA values of a load across the
+    # barrier. Index the writes as well as the reads so an enclosing
+    # placement sees the loop writing the list and keeps its initializer
+    # with it. With nothing to save both loops can stay rolled.
+    saves: list[tuple[str, str]] = []
+    count = packets * width
+    if keep:
+        size = _trace_size(s.node for s in [*setup, *first, *setup, *second])
+        if (
+            count > _MAX_UNROLLED_LANES
+            or size is None
+            or count * (size + 2 * len(keep)) > _MAX_UNROLLED_STATEMENTS
+            or _has_extended_scalar_load(loop)
+        ):
+            return None
+        fresh = _fresh_names(loop, renames)
+        for s in keep:
+            name = assigned_name(s.node)
+            if name is None:
+                return None
+            saves.append((name, fresh("lane_values")))
+
+    def sweep(body: list[ast.AST]) -> ast.For:
+        if vector is not None:
+            assert isinstance(last, ast.For)
+            vloop = deep_clone(last)
+            vloop.body = cast("list[ast.stmt]", body[1:])
+            body = [body[0], vloop]
+        return _create_lane_loop(
+            lane,
+            packets,
+            body,
+            constexpr=bool(saves) or iterator == "cutlass.range_constexpr",
+        )
+
+    return [
+        *prefix,
+        *(statement_from_string(f"{buf} = [None] * {count}") for _, buf in saves),
+        sweep(
+            [
+                *(s.node for s in setup),
+                *(s.node for s in first),
+                *(
+                    statement_from_string(f"{buf}[{slot}] = {name}")
+                    for name, buf in saves
+                ),
+            ]
+        ),
+        *(s.node for s in middle),
+        sweep(
+            [
+                *(deep_clone(s.node) for s in setup),
+                *(
+                    statement_from_string(f"{name} = {buf}[{slot}]")
+                    for name, buf in saves
+                ),
+                *(s.node for s in second),
+            ]
+        ),
+    ]
 
 
 def _place_kept_lane_loop(
@@ -1859,6 +2230,7 @@ def _place_kept_lane_loop(
     shares: frozenset[str],
     rename_groups: Mapping[str, str],
     masks: Collection[str],
+    proven_disjoint_tensor_pairs: Collection[frozenset[str]],
 ) -> list[ast.AST]:
     assert isinstance(loop.target, ast.Name)
     lane_var = loop.target.id
@@ -1874,22 +2246,64 @@ def _place_kept_lane_loop(
     statements, scopes, attached = _prepare(
         body, [scope], rename_groups, unnamed_writes_every_tensor=True
     )
-    _propagate_lanes(statements, scopes, attached)
+    propagation = statements
+    if not shares and sum(isinstance(s.node, ast.For) for s in statements) > 1:
+        # Two rolled reductions may each bind rindex and mask before
+        # reading them. Only names read across statements or iterations
+        # link their lane dependences. The copies share the sets of
+        # lanes that propagation fills. Keep all writes for ordering.
+        live = frozenset().union(
+            *(
+                _exposed_reads([s.node], frozenset(), rename_groups, loop_bodies=True)
+                if isinstance(s.node, ast.For)
+                else s.reads | s.writes
+                for s in statements
+            )
+        )
+        propagation = [
+            dataclasses.replace(s, writes=s.writes & live) for s in statements
+        ]
+    _propagate_lanes(propagation, scopes, attached)
     _attribute_sites(statements, scopes, attached)
+    ordered = (
+        statements
+        if shares
+        else _order_enclosing_accesses(
+            statements, rename_groups, proven_disjoint_tensor_pairs
+        )
+    )
     reason = _inexact_nest(
         statements, scopes, attached, full_nest=True, renames=rename_groups
     )
     if reason is None:
         return [loop]
-    placement = _place(statements, list(scopes), attached)
+    placement = _place(ordered, list(scopes), attached)
+    placed = [
+        dataclasses.replace(s, lanes=other.lanes)
+        for s, other in zip(statements, ordered, strict=True)
+    ]
     if (
         placement is None
-        or all(lane_var in statement.lanes for statement in statements)
+        or all(lane_var in statement.lanes for statement in placed)
         or _inexact_nest(
-            statements, scopes, attached, full_nest=False, renames=rename_groups
+            placed, scopes, attached, full_nest=False, renames=rename_groups
         )
         is not None
     ):
+        if not shares:
+            split = _split_enclosing_loop(
+                loop,
+                statements,
+                rename_groups,
+                scope.masks,
+                ordered,
+                proven_disjoint_tensor_pairs,
+            )
+            if split is not None:
+                return split
+            # KNOWN_GAPS.md, cute-enclosing-lane-loop-repeats-accesses.
+            log.debug("kept enclosing lane loop unchanged: %s", reason)
+            return [loop]
         raise unplaceable_nest_error(reason)
     log.debug("lane loop kept whole by the lane split redistributed: %s", reason)
     result: list[ast.AST] = []
@@ -1900,6 +2314,287 @@ def _place_kept_lane_loop(
         else:
             result.append(item)
     return result
+
+
+def place_register_tile_accesses(
+    body: list[ast.AST],
+    slice_lanes: Collection[str],
+    renames: Mapping[str, str],
+    disjoint: Collection[frozenset[str]],
+    axis_sizes: Mapping[int, int],
+) -> list[ast.AST]:
+    """Place a slice wrapped around a single vector of rows.
+
+    Register tiles bypass grid distribution. When the outer slice owns
+    no reduction, a column store inside the row loop can still repeat
+    for every column. Only handle a top-level nest of constexpr loops
+    without hoisted packets or flushes, reached by the entire block.
+    """
+    result: list[ast.AST] = []
+    for stmt in body:
+        if (
+            isinstance(stmt, ast.For)
+            and getattr(stmt, HELION_LANE_LOOP_VAR_ATTR, None) in slice_lanes
+            and _is_constexpr_lane_iter(stmt)
+            and len(stmt.body) == 2
+            and isinstance(stmt.body[1], ast.For)
+            and not any(
+                isinstance(n, (ast.Break, ast.Continue, ast.Return))
+                for s in body
+                for n in ast.walk(s)
+            )
+        ):
+            placed = _place_register_tile(
+                deep_clone(stmt), renames, disjoint, axis_sizes, result
+            )
+            if placed is not None:
+                result.extend(placed)
+                continue
+        result.append(stmt)
+    return result
+
+
+def _place_register_tile(
+    columns: ast.For,
+    renames: Mapping[str, str],
+    disjoint: Collection[frozenset[str]],
+    axis_sizes: Mapping[int, int],
+    prefix: list[ast.AST],
+) -> list[ast.AST] | None:
+    rows = columns.body[1]
+    assert isinstance(rows, ast.For)
+    form = _ascending_lane_loop_form(columns)
+    if (
+        form is None
+        or form[1] == 1
+        or _ascending_lane_loop_form(rows) != ("cutlass.range_constexpr", 1)
+        or columns.orelse
+        or rows.orelse
+        or len(rows.body) != 2
+        or not isinstance(columns.target, ast.Name)
+        or not isinstance(rows.target, ast.Name)
+    ):
+        return None
+    index = columns.body[0]
+    base, vector = rows.body
+    if (
+        not isinstance(vector, ast.For)
+        or not isinstance(vector.target, ast.Name)
+        or vector.orelse
+        or (vform := _ascending_lane_loop_form(vector)) is None
+        or vform[0] != "cutlass.range_constexpr"
+        or getattr(vector, HELION_VEC_LANE_OF_ATTR, None) != rows.target.id
+        or not _is_proven_relocatable_assignment(index, allow_load=False)
+        or not _is_proven_relocatable_assignment(base, allow_load=False)
+        or (base_name := assigned_name(base)) is None
+    ):
+        return None
+
+    # Check the proposed order on the scalar body. The column index and
+    # the row base must be independent and neither can be carried.
+    col, row = columns.target.id, vector.target.id
+    c, v = frozenset({col}), frozenset({row})
+    scopes = [
+        LaneScope(
+            row, v | {rows.target.id, base_name}, coordinates=v, counts={row: vform[1]}
+        ),
+        LaneScope(col, c, coordinates=c, counts={col: form[1]}),
+    ]
+    flat: list[ast.AST] = [index, *vector.body]
+    statements, scopes, attached = _prepare(flat, scopes, renames)
+    written = frozenset().union(*(s.writes for s in statements))
+    row_base = _analyze(-1, base, renames)
+    if (
+        not statements[0].register_only
+        or statements[0].dataflow_lanes != {col}
+        or not row_base.register_only
+        or (row_base.reads | row_base.writes) & (c | written)
+        or row_base.reads & row_base.writes
+        or _exposed_reads(flat, frozenset(), renames, loop_bodies=True) & written
+    ):
+        return None
+
+    # The thread barrier proof compares accesses of one argument. Use
+    # only direct accesses to disjoint arguments and no staging buffers.
+    if (
+        any(
+            s.atomic or s.subscripted or (s.pinned and not is_barrier(s.node))
+            for s in statements
+        )
+        or any(
+            isinstance(n, ast.Call) and _is_list_append(n) for n in ast.walk(columns)
+        )
+        or any(
+            not _addressed_tensors(_address_base(address))
+            for _, address in _plain_accesses(columns)
+        )
+        or any(
+            frozenset(pair) not in disjoint
+            for pair in itertools.combinations(_tensor_names(columns), 2)
+        )
+    ):
+        return None
+    if _inexact_nest(
+        statements, scopes, attached, full_nest=True, renames=renames
+    ) is None or not _propagate_lanes(statements, scopes, attached):
+        return None
+
+    scalar_loads = _hinted_scalar_loads(columns)
+
+    def ordered(
+        placement: list[ast.AST | LanePlacement],
+        checks: list[_Statement],
+        order: list[LaneScope],
+        ahead: list[ast.AST],
+    ) -> bool:
+        if (
+            _inexact_nest(checks, order, attached, full_nest=False, renames=renames)
+            is not None
+        ):
+            return False
+        try:
+            add_thread_barriers(
+                placement,
+                order,
+                rename_groups=renames,
+                axis_sizes=axis_sizes,
+                definitions=[*prefix, base, *ahead],
+                masks=frozenset(),
+                scalar_loads=scalar_loads,
+            )
+        except exc.BackendUnsupported:
+            # This is a candidate schedule. The incoming nest is still
+            # available if its accesses cannot be ordered in this one.
+            return False
+        return True
+
+    def materialize(items: list[ast.AST | LanePlacement]) -> list[ast.stmt]:
+        result: list[ast.stmt] = []
+        for item in items:
+            if not isinstance(item, LanePlacement):
+                assert isinstance(item, ast.stmt)
+                result.append(item)
+            elif item.lane_var == row:
+                tile = deep_clone(rows)
+                inner = tile.body[1]
+                assert isinstance(inner, ast.For)
+                inner.body = materialize(item.items)
+                result.append(tile)
+            else:
+                outer = deep_clone(columns)
+                outer.body = materialize(item.items)
+                result.append(outer)
+        return result
+
+    def checked_sweep(body: list[ast.AST], ahead: list[ast.AST]) -> ast.For | None:
+        # The column index precedes the vector of rows. Recheck each
+        # sweep in that order. Depending on the row coordinate alone
+        # does not prove that a load reads its own row (e.g. row ^ 1).
+        checks, order, _ = _prepare(body, scopes[::-1], renames)
+        checks[0].lanes.add(col)
+        for check in checks[1:]:
+            check.lanes.update((col, row))
+        cells = LanePlacement(row, list(body[1:]))
+        sweep: list[ast.AST | LanePlacement] = [LanePlacement(col, [body[0], cells])]
+        if not ordered(sweep, checks, order, ahead):
+            return None
+        (loop,) = materialize(sweep)
+        assert isinstance(loop, ast.For)
+        return loop
+
+    def register_sweep(
+        setup: list[_Statement], step: list[_Statement], ahead: list[ast.AST]
+    ) -> list[ast.AST] | None:
+        from ..unroll_lane_loads import _MAX_UNROLLED_LANES
+        from ..unroll_lane_loads import _MAX_UNROLLED_STATEMENTS
+        from ..unroll_lane_loads import _has_extended_scalar_load
+        from ..unroll_lane_loads import _trace_size
+        from .split import _fresh_names
+
+        def indices() -> list[ast.AST]:
+            return [deep_clone(s.node) for s in setup]
+
+        direct = checked_sweep([*indices(), *(s.node for s in step)], ahead)
+        if direct is not None:
+            return [direct]
+
+        # A leading load can read a neighbour's element before the
+        # store overwrites it. Save that one input for the whole tile,
+        # then check both parts again with the load and store separated.
+        load = step[0]
+        count = form[1] * vform[1]
+        size = _trace_size(s.node for s in [*setup, *setup, *step])
+        if (
+            count > _MAX_UNROLLED_LANES
+            or size is None
+            or count * (size + 2) > _MAX_UNROLLED_STATEMENTS
+            or not any(load.tensors_read & s.tensors_written for s in step[1:])
+            or not _is_proven_relocatable_assignment(load.node, allow_load=True)
+            or _has_extended_scalar_load(columns)
+            or (name := assigned_name(load.node)) is None
+        ):
+            return None
+        buf = _fresh_names(columns, renames)("tile_values")
+        slot = f"{col} * {vform[1]} + {row}"
+        init = statement_from_string(f"{buf} = [None] * {count}")
+        save = statement_from_string(f"{buf}[{slot}] = {name}")
+        restore = statement_from_string(f"{name} = {buf}[{slot}]")
+        reads = checked_sweep([*indices(), load.node, save], [*ahead, init])
+        writes = checked_sweep(
+            [*indices(), restore, *(s.node for s in step[1:])], [*ahead, init]
+        )
+        if reads is None or writes is None:
+            return None
+        return [init, reads, statement_from_string("cute.arch.sync_threads()"), writes]
+
+    uniform = [s for s in statements if s.tensors and not s.lanes]
+    if len(uniform) == 1:
+        (access,) = uniform
+        # A read of one element for the entire tile can separate two visits
+        # to all its elements. Retain the column / row order in both.
+        if access.tensors_read and all(
+            s.dataflow_lanes == {row, col} for s in statements if s.tensors and s.lanes
+        ):
+            split = _split_enclosing_loop(
+                columns,
+                statements,
+                renames,
+                frozenset(),
+                statements,
+                disjoint,
+                register_sweep=register_sweep,
+            )
+            if split is not None:
+                return split
+        elif _single_store(access) and len(access.tensors_written) == 1:
+            _sink_disjoint_store(statements, access)
+
+    # A per-row store belongs beside the columns of that row.
+    placement = _place(statements, scopes, attached)
+    if placement is None or not ordered(placement, statements, scopes, []):
+        return None
+    return list(materialize(placement))
+
+
+def _sink_disjoint_store(statements: list[_Statement], store: _Statement) -> None:
+    """Place a per-tile store after independent work on other columns.
+
+    In a register tile with disjoint arguments a store to out[t.begin, 1]
+    can follow the row loop even across a later store to out[t, 0].
+    """
+    (tensor,) = store.tensors_written
+    for other in statements[store.index + 1 :]:
+        if _depends(store, other) and not (
+            _single_store(other)
+            and not (store.writes or other.writes)
+            and tensor in store.regions
+            and tensor in other.regions
+            and _disjoint(store.regions[tensor], other.regions[tensor], shifts=None)
+        ):
+            return
+    statements.append(statements.pop(store.index))
+    for i, statement in enumerate(statements):
+        statement.index = i
 
 
 def check_full_nest(

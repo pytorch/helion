@@ -167,6 +167,7 @@ class _HandoffSession:
         # Retain their callables so identity survives until confirmation.
         self._unkeyed_functions: MutableMapping[Config, object] = ConfigCache()
         self._failed_functions: dict[int, object] = {}
+        self.fault_cleanup = contextlib.ExitStack()
         self.measurements: list[HandoffMeasurement] = []
         self.candidates: MutableMapping[Config, HandoffMeasurement] = ConfigCache()
         self.reason: str | None = None
@@ -496,7 +497,7 @@ def find_handoff(
     session = _HandoffSession(search, policy or HandoffPolicy())
     token = _active_handoff.set(session)
     try:
-        with search.log.autotune_tracing("find_handoff"):
+        with session.fault_cleanup, search.log.autotune_tracing("find_handoff"):
             # Best-of-K restores the original, unrun search on both
             # completion and early stop. Only consult a record created
             # by this invocation, never an older one on a cache hit.

@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from ..materialized_pdl import MaterializedOperandPdl
     from ..one_cta_pipeline import Tcgen05OneCtaPipelineFacts
     from ..pipeline_smem import Tcgen05PipelineSmemFacts
+    from ..stage_aligned_operands import _StagedCopy
     from ..tcgen05.tile_factor import Tcgen05TileFactor
     from ..tcgen05_constants import Tcgen05RowvecAuxFacts
     from ..tcgen05_schedule_facts import Tcgen05FullTileScheduleFacts
@@ -259,7 +260,8 @@ class CuteTcgen05Config:
         )
         self.matmul_input_dtype: torch.dtype | None = None
         # True when RHS is K-major and codegen admits TMA B loading
-        # (both operands 16B TMA-aligned, or col-major A cp.async with TMA B).
+        # (both operands aligned directly or by a copy, or col-major A
+        # using cp.async with TMA B).
         self.matmul_rhs_k_major_tma_b: bool = False
         self.matmul_has_leading_passthrough: bool = False
         self.matmul_rhs_is_grouped: bool = False
@@ -313,6 +315,7 @@ class CuteTcgen05Config:
         self.multi_root_kernel: bool = False
         self.prologue_side: str | None = None
         self.prologue_raw_mode: str = "inplace"
+        self.precopies: tuple[_StagedCopy, ...] = ()
         self.prologue_raw_itemsize: int = 2
         self.prologue_is_packed_int4: bool = False
         self.prologue_is_mn_major: bool = False
@@ -400,6 +403,10 @@ class CuteTcgen05Config:
         # (``host_function_matmul_output_matches_extents``): the persistent
         # one-CTA N-edge tiles were measured on exact-shape outputs only.
         self.matmul_output_matches_extents: bool = True
+        # Whether every MMA store writes its tile in place
+        # (``host_function_matmul_stores_tiles``). Computed only for a kernel
+        # with an operand prologue.
+        self.matmul_stores_tiles: bool = True
         # The element size every matmul store writes, and whether every
         # destination is a fresh rank-2 allocation with contiguous rows
         # (``host_function_matmul_output_staging``): the staged store packs

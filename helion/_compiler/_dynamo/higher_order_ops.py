@@ -17,12 +17,16 @@ from torch.fx.experimental.proxy_tensor import get_proxy_slot
 from torch.fx.experimental.proxy_tensor import track_tensor_tree
 from torch.fx.immutable_collections import immutable_dict
 from torch.fx.immutable_collections import immutable_list
+from torch.fx.node import has_side_effect
 import torch.utils._pytree as pytree
 
+from helion._compiler._dynamo.variables import _CONTAINER_WRITES
 from helion._compiler._dynamo.variables import _DEVICE_HOST_ALIAS_MUTATION
 from helion._compiler._dynamo.variables import _KEYWORD_SAME_INPUTS
 from helion._compiler._dynamo.variables import _KEYWORD_WRITE_ERROR
 from helion._compiler._dynamo.variables import _STACK_TENSOR_STORES_ALONE
+from helion._compiler._dynamo.variables import _UNRECORDED_CONTAINER_WRITE
+from helion._compiler._dynamo.variables import CHECKS_ON_THE_DEVICE
 
 if TYPE_CHECKING:
     from torch._subclasses.functional_tensor import BaseFunctionalizeAPI
@@ -90,8 +94,8 @@ hop_effects._register_effectful_op(helion_kernel_wrapper_mutation, EffectType.OR
 class HelionKernelWrapperFunctional(HigherOrderOperator):
     """Functional HOP for mutation: clones inputs, returns (outputs, cloned_tensors)."""
 
-    def __init__(self) -> None:
-        super().__init__("helion_kernel_wrapper_functional", cacheable=True)
+    def __init__(self, name: str = "helion_kernel_wrapper_functional") -> None:
+        super().__init__(name, cacheable=True)
 
     def __call__(
         self,
@@ -112,6 +116,12 @@ class HelionKernelWrapperFunctional(HigherOrderOperator):
 
 
 helion_kernel_wrapper_functional = HelionKernelWrapperFunctional()
+# The same for a kernel that checks a value on the device.  A graph keeps the call for the
+# check, also where nothing reads what the kernel returns.
+helion_kernel_wrapper_checking = HelionKernelWrapperFunctional(
+    "helion_kernel_wrapper_checking"
+)
+has_side_effect(helion_kernel_wrapper_checking)
 
 
 def get_helion_kernel(kernel_idx: int) -> Kernel:
@@ -122,9 +132,20 @@ def _clone_tensors(
     tensor_args: dict[str, torch.Tensor],
     tensors_to_clone: list[str],
     same: dict[str, str],
+    *,
+    preserve_strides: bool = False,
 ) -> dict[str, torch.Tensor]:
+    def copy_input(tensor: torch.Tensor) -> torch.Tensor:
+        if preserve_strides:
+            # clone() compacts a strided slice, changing both stride reads
+            # and whether contiguous() returns its input or takes a snapshot.
+            return torch.empty_strided(
+                tensor.size(), tensor.stride(), dtype=tensor.dtype, device=tensor.device
+            ).copy_(tensor)
+        return tensor.clone()
+
     cloned = {
-        name: tensor_args[name].clone()  # pyrefly: ignore[unsupported-operation]
+        name: copy_input(tensor_args[name])
         for name in tensors_to_clone
         if name in tensor_args and name not in same
     }
@@ -156,15 +177,9 @@ def plain_constant_args(constant_args: dict[str, object]) -> dict[str, object]:
     lowering), and the kernel's binding, which looks argument types up exactly
     (``Kernel._specialization_key``, type propagation), rejects them.
 
-    A call with a container argument (``__container_specs``) keeps them all:
-    the capture numbers a container's items where ``_rebuild_container_args``
-    unflattens its treespec's leaves, so a list among them would come back
-    nested in another, and it does not track the writes into a container's
-    tensors, which a call that binds could then lose (KNOWN_GAPS.md,
-    torch-compile-loses-the-leaves-of-container-arguments).
+    Mixed containers are packed by leaf. Rebuilding their trees also
+    works when another parameter is a constant list or dictionary.
     """
-    if "__container_specs" in constant_args:
-        return constant_args
     return {name: _plain_constant(value) for name, value in constant_args.items()}
 
 
@@ -304,9 +319,8 @@ def helion_kernel_wrapper_mutation_functionalize(
             if isinstance(keyword_error, str)
             else "the storage of the destination may overlap another tensor"
         )
-        raise RuntimeError(
-            f"Functionalizing a direct keyword tensor write is unsafe: {detail}"
-        )
+        kind = "container" if _CONTAINER_WRITES in output_spec else "direct keyword"
+        raise RuntimeError(f"Functionalizing a {kind} tensor write is unsafe: {detail}")
     if isinstance(reason, str):
         raise RuntimeError(
             f"Functionalizing a newly resolved Helion tensor alias cannot preserve its effects: {reason}"
@@ -314,6 +328,12 @@ def helion_kernel_wrapper_mutation_functionalize(
     if reason:
         raise RuntimeError(
             "Functionalizing a newly resolved Helion tensor alias cannot preserve the kernel's input mutation or output layout. Call the kernel outside torch.compile."
+        )
+    if output_spec.get(_UNRECORDED_CONTAINER_WRITE):
+        raise RuntimeError(
+            "Functionalization cannot preserve a write to a container tensor "
+            "when the kernel has no tensor result or recorded mutation. "
+            "Call the kernel outside the compiled function."
         )
     if output_spec.get(_STACK_TENSOR_STORES_ALONE):
         # The functional call below declares what the capture recorded: no
@@ -332,8 +352,13 @@ def helion_kernel_wrapper_mutation_functionalize(
         )
     unwrapped = ctx.unwrap_tensors(tensor_args)  # pyrefly: ignore[bad-argument-type]
     mutated_inputs = cast("list[str]", output_spec.get("mutated_inputs", []))
+    wrapper = (
+        helion_kernel_wrapper_checking
+        if output_spec.get(CHECKS_ON_THE_DEVICE)
+        else helion_kernel_wrapper_functional
+    )
     with ctx.redispatch_to_next():
-        kernel_outputs, cloned_tensors = helion_kernel_wrapper_functional(
+        kernel_outputs, cloned_tensors = wrapper(
             kernel_idx=kernel_idx,
             constant_args=constant_args,
             tensor_args=unwrapped,
@@ -351,6 +376,7 @@ def helion_kernel_wrapper_mutation_functionalize(
     return ctx.wrap_tensors(kernel_outputs)
 
 
+@helion_kernel_wrapper_checking.py_impl(torch._C.DispatchKey.CompositeExplicitAutograd)
 @helion_kernel_wrapper_functional.py_impl(
     torch._C.DispatchKey.CompositeExplicitAutograd
 )
@@ -363,7 +389,12 @@ def helion_kernel_wrapper_functional_dense(
     tensors_to_clone: list[str],
 ) -> tuple[tuple[torch.Tensor | object, ...], dict[str, Any]]:
     same = cast("dict[str,str]", output_spec.get(_KEYWORD_SAME_INPUTS, {}))
-    cloned = _clone_tensors(tensor_args, tensors_to_clone, same)
+    cloned = _clone_tensors(
+        tensor_args,
+        tensors_to_clone,
+        same,
+        preserve_strides=_CONTAINER_WRITES in output_spec,
+    )
     live = {k: cloned.get(same.get(k, k), v) for k, v in tensor_args.items()}
     kernel_outputs = helion_kernel_wrapper_mutation(
         kernel_idx=kernel_idx,
@@ -374,6 +405,7 @@ def helion_kernel_wrapper_functional_dense(
     return (kernel_outputs, cloned)
 
 
+@register_fake(helion_kernel_wrapper_checking)
 @register_fake(helion_kernel_wrapper_functional)
 def helion_kernel_wrapper_functional_fake(
     *,
@@ -394,10 +426,12 @@ def helion_kernel_wrapper_functional_fake(
             tensor_args,
             tensors_to_clone,
             cast("dict[str,str]", output_spec.get(_KEYWORD_SAME_INPUTS, {})),
+            preserve_strides=_CONTAINER_WRITES in output_spec,
         ),
     )
 
 
+@helion_kernel_wrapper_checking.py_impl(ProxyTorchDispatchMode)
 @helion_kernel_wrapper_functional.py_impl(ProxyTorchDispatchMode)
 def helion_kernel_wrapper_functional_proxy(
     mode: ProxyTorchDispatchMode,
@@ -409,7 +443,9 @@ def helion_kernel_wrapper_functional_proxy(
     tensors_to_clone: list[str],
 ) -> tuple[tuple[torch.Tensor | object, ...], dict[str, Any]]:
     return _trace_hop_proxy(  # pyrefly: ignore[bad-return]
-        helion_kernel_wrapper_functional,
+        helion_kernel_wrapper_checking
+        if output_spec.get(CHECKS_ON_THE_DEVICE)
+        else helion_kernel_wrapper_functional,
         mode,
         {
             "kernel_idx": kernel_idx,
@@ -434,3 +470,4 @@ _FALLTHROUGH_KEYS = [
 for key in _FALLTHROUGH_KEYS:
     helion_kernel_wrapper_mutation.fallthrough(key)
     helion_kernel_wrapper_functional.fallthrough(key)
+    helion_kernel_wrapper_checking.fallthrough(key)

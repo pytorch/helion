@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from typing import cast
 from unittest.mock import patch
 
@@ -36,6 +37,9 @@ from helion._compiler.generate_ast import GenerateAST
 from helion._testing import DEVICE
 from helion._testing import skipUnlessCuteAvailable
 import helion.language as hl
+
+if TYPE_CHECKING:
+    from collections.abc import Collection
 
 
 def _body(source: str) -> list[ast.AST]:
@@ -84,11 +88,25 @@ def _nested_body(outer_extent: int, inner_extent: int) -> list[ast.AST]:
     ]
 
 
-def _normalize(body: list[ast.AST]) -> list[ast.AST]:
+def _lane_loops(program: list[ast.AST], lane: str) -> list[ast.For]:
+    return [
+        node
+        for top in program
+        for node in ast.walk(top)
+        if isinstance(node, ast.For)
+        and isinstance(node.target, ast.Name)
+        and node.target.id == lane
+    ]
+
+
+def _normalize(
+    body: list[ast.AST],
+    disjoint: Collection[frozenset[str]] = (frozenset({"x", "out"}),),
+) -> list[ast.AST]:
     return normalize_nested_lane_reductions(
         body,
-        uniform_names={"x", "width", "end0", "end1", "initial", "out"},
-        proven_disjoint_tensor_pairs={frozenset({"x", "out"})},
+        uniform_names={"x", "width", "end0", "end1", "initial", "out", "sums"},
+        proven_disjoint_tensor_pairs={*disjoint},
         proven_tensor_stride_values={},
         rename_groups={"next_carried": "carried", "carried": "carried"},
     )
@@ -176,6 +194,53 @@ def test_complete_nested_sums_with_tails_and_carried_output(
     assert output[0] == 37 + values[:end0, :end1].sum()
 
 
+@pytest.mark.parametrize("outer_extent,inner_extent", [(2, 3), (4, 8)])
+@pytest.mark.parametrize("end0,end1", [(3, 5), (11, 13)])
+@pytest.mark.parametrize("mask", ["", "if tile_j < 8:\n    "])
+def test_a_store_of_the_outer_sum_leaves_the_inner_lane_loop_with_it(
+    outer_extent: int, inner_extent: int, end0: int, end1: int, mask: str
+) -> None:
+    values = np.random.default_rng(7).integers(-31, 32, (16, 16)).astype(np.float64)
+    program = _nested_body(outer_extent, inner_extent)
+    (inner,) = _lane_loops(program, "inner")
+    store = "(sums.iterator + tile_i * width + tile_j).store(outer_sum)"
+    inner.body.append(_body(mask + store)[0])
+    disjoint = {frozenset({"x", "out"}), frozenset({"x", "sums"})}
+    body = _normalize(program, disjoint)
+    assert not any(
+        ".store(" in ast.unparse(loop) for loop in _lane_loops(body, "inner")
+    )
+    validate_lane_reduce_owners(body)
+    body = split_lane_loop_reductions(
+        body,
+        proven_disjoint_tensor_pairs=disjoint,
+        rename_groups={"next_carried": "carried", "carried": "carried"},
+    )
+    body = restore_unprocessed_lane_reduce_markers(body)
+    module = ast.Module(body=cast("list[ast.stmt]", body), type_ignores=[])
+    ast_rename(module, {"next_carried": "carried"})
+    sums = np.full((16, 16), np.nan)
+    expected = sums.copy()
+    exec(
+        compile(ast.fix_missing_locations(module), "<nested-reduction>", "exec"),
+        {
+            "cutlass": SimpleNamespace(Float64=float, Int32=int, range=range),
+            "x": _Memory(values.reshape(-1)),
+            "out": _Memory(np.zeros(1)),
+            "sums": _Memory(sums.reshape(-1)),
+            "width": 16,
+            "end0": end0,
+            "end1": end1,
+            "initial": 37,
+        },
+    )
+    for i in range(0, end0, outer_extent):
+        for j in range(0, min(end1, 8) if mask else end1, inner_extent):
+            tile = values[i : min(i + outer_extent, end0), j : j + inner_extent]
+            expected[i, j] = tile[:, : end1 - j].sum()
+    np.testing.assert_array_equal(sums, expected)
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -185,7 +250,17 @@ def test_complete_nested_sums_with_tails_and_carried_output(
         "missing_inner",
         "suffix_load",
         "suffix_call",
-        "suffix_store",
+        "early_store",
+        "varying_store",
+        "storing_a_load",
+        "storing_an_element",
+        "storing_an_element_read_before",
+        "storing_with_a_keyword",
+        "storing_a_renamed_value",
+        "storing_a_copy_of_a_renamed_value",
+        "storing_a_copy_without_store_context",
+        "masked_by_a_call",
+        "masked_by_a_renamed_lane_value",
         "conditional_suffix",
         "repeated_binding",
         "lane_write",
@@ -206,16 +281,7 @@ def test_complete_nested_sums_with_tails_and_carried_output(
 )
 def test_unproved_nested_schedules_remain_rejected(change: str) -> None:
     program = _nested_body(4, 8)
-    loops = [
-        node
-        for top in program
-        for node in ast.walk(top)
-        if isinstance(node, ast.For)
-        and isinstance(node.target, ast.Name)
-        and node.target.id == "inner"
-    ]
-    assert len(loops) == 1
-    inner = loops[0]
+    (inner,) = _lane_loops(program, "inner")
     if change == "unknown_owner":
         inner.body[-2] = _body(f"outer_sum = {_marker('masked_inner', 'absent')}")[0]
     elif change == "varying_suffix":
@@ -228,8 +294,37 @@ def test_unproved_nested_schedules_remain_rejected(change: str) -> None:
         inner.body[-1] = _body("next_carried = x.load() + outer_sum")[0]
     elif change == "suffix_call":
         inner.body[-1] = _body("next_carried = unknown(outer_sum)")[0]
-    elif change == "suffix_store":
-        inner.body.append(_body("out.store(outer_sum)")[0])
+    elif change == "early_store":
+        inner.body.insert(-4, _body("out.store(value)")[0])
+    elif change == "varying_store":
+        inner.body.append(_body("(out.iterator + inner).store(outer_sum)")[0])
+    elif change == "storing_a_load":
+        inner.body.append(_body("out.store(outer_sum + y.load())")[0])
+    elif change == "storing_an_element":
+        inner.body.append(_body("out.store(outer_sum + x.iterator[0])")[0])
+    elif change == "storing_a_renamed_value":
+        # ``next_carried``, the reduction's value for every thread, by the name
+        # that the final rename gives it.
+        inner.body.append(_body("out.store(carried)")[0])
+    elif change == "storing_an_element_read_before":
+        inner.body.append(_body("old = out.iterator[0]")[0])
+        inner.body.append(_body("out.store(outer_sum + old)")[0])
+    elif change == "storing_with_a_keyword":
+        inner.body.append(_body("out.store(outer_sum, loc=unknown())")[0])
+    elif change.startswith("storing_a_copy_"):
+        # ``next_carried`` is set behind the copy, under the same final name.
+        inner.body.insert(-1, _body("saved = carried")[0])
+        if change.endswith("without_store_context"):
+            # As some generated targets are.
+            inner.body[-2].targets[0].ctx = ast.Load()
+        inner.body.append(_body("out.store(saved)")[0])
+    elif change == "masked_by_a_call":
+        inner.body.append(_body("if unknown():\n    out.store(outer_sum)")[0])
+    elif change == "masked_by_a_renamed_lane_value":
+        # The final rename makes ``next_carried`` and ``carried`` one variable.
+        inner.body[-1] = _body("keep = outer_sum")[0]
+        inner.body.insert(0, _body("next_carried = inner == 0")[0])
+        inner.body.append(_body("if carried:\n    out.store(outer_sum)")[0])
     elif change == "conditional_suffix":
         inner.body[-1] = _body("if flag:\n    next_carried = outer_sum")[0]
     elif change == "repeated_binding":

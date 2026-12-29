@@ -756,6 +756,20 @@ class PallasBackend(Backend):
     def is_indexed_reduction(self, reduction_type: str) -> bool:
         return reduction_type in {"argmin", "argmax"}
 
+    @property
+    def argreduce_returns_first_extremum(self) -> bool:
+        """False.  On a TPU, CI's Pallas TPU job (JAX 0.12.1) measured this
+        backend's argmax, ``jnp.argmax`` of the block, as the index of
+        ``torch.max`` over a dim: for rows that repeat their maximum it
+        returned the last of the equal maxima, where eager returns the first,
+        and for a row of 28 elements that are all -inf the index 127, outside
+        the row.  ``pallas-interpret`` returns the first.  ``jnp.argmin``
+        lowers to the same Mosaic ``tpu.reduce_index`` and was not run on a
+        TPU.  ``torch.argmax`` and ``torch.argmin`` keep this argreduce
+        (KNOWN_GAPS.md,
+        pallas-tpu-argreduce-returns-the-last-of-equal-extrema)."""
+        return False
+
     def argreduce_result_expr(
         self,
         input_name: str,
@@ -1329,6 +1343,11 @@ class PallasBackend(Backend):
                 dims_info = device_fn.pallas_pad_info.get(id(arg.fake_value))
                 if dims_info is not None:
                     for dim, blocks in dims_info.items():
+                        size = arg.fake_value.size(dim)
+                        if isinstance(size, int) and size == 0 and not blocks:
+                            # A scalar tensor offset into an empty dim:
+                            # keep a single zero lane for the masked load.
+                            result.append((i, dim, 1, 1))
                         # One entry per distinct block size.  The launcher
                         # pads entries in turn and a pad never shrinks the
                         # dim, so the result covers every loop's last tile.
@@ -2245,7 +2264,7 @@ class PallasBackend(Backend):
 
         from .plan_tiling import plan_grid_scalar_indices
 
-        plan_grid_scalar_indices(graphs, config)
+        plan_grid_scalar_indices(graphs, config, tile_strategy)
 
         from .view_ops import plan_resident_ref_views
 

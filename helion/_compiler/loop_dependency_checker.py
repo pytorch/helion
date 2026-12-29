@@ -451,6 +451,34 @@ def graph_memory_access_storage_ids(
     return reads - {_THROUGH_POINTERS}, writes - {_THROUGH_POINTERS}
 
 
+def written_storage_ids(ir: DeviceIR) -> set[int]:
+    """The storages (by ``_storage_id``) that the device code may write in any
+    config, as far as its accesses tell. A tensor that the host code picks at run
+    time stands for each one that it may pick
+    (``CompileEnvironment.tensor_storage_alternatives``). What a device pointer
+    leads to is not known: a store to a stack tensor names the pointers and the
+    tensor that they are like, and writes neither."""
+    from .compile_environment import CompileEnvironment
+
+    env = CompileEnvironment.current()
+    tensors: dict[int, torch.Tensor] = {}
+    stored = {
+        access.storage
+        for root_id in ir.root_ids
+        for access in graph_accesses(ir.graphs, root_id, tensors=tensors).accesses
+        if access.kind != "read"
+        and (
+            access.reach == "opaque"
+            or not reaches_through_pointers(access.node.args[0])
+        )
+    }
+    return {
+        env.input_storage_aliases.get(id(storage), id(storage))
+        for written in stored - {_THROUGH_POINTERS}
+        for storage in env.tensor_storage_alternatives(tensors[written])
+    }
+
+
 def implicit_index_reads(node: Node, host: HostFunction) -> Iterator[torch.Tensor]:
     """Rank-zero host tensors an indexed memory operation loads as coordinates
     (``memory_effects``' coordinate reads; ``host`` is the current one)."""

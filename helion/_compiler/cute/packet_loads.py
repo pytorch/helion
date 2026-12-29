@@ -273,9 +273,10 @@ def materialize_packet_load(
                 ]
             for statement in captured:
                 compiler.cg.add_statement(statement)
-        guard = " and ".join(
+        guard = compiler.predicate(
             [
                 *predicates,
+                f"cutlass.const_expr({tensor.name}.iterator.alignment >= {packet_bytes})",
                 f"{addresses[0]} % {lanes} == 0",
                 *(
                     f"{address} == {addresses[0]} + {lane}"

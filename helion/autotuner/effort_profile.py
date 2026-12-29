@@ -196,7 +196,8 @@ class FinalSelectionConfig:
     :meth:`estimated_seconds` back for the phase (at most a quarter of the
     budget, shared with the allowance for the search's generation in
     flight, though the smallest plan stays reserved past that generation
-    whenever a quarter of the budget covers it) and the phase is sized to
+    whenever a quarter of the budget covers it, and without a precompile pool
+    nothing is kept back where it does not) and the phase is sized to
     whatever is left when it starts
     (:meth:`fit_to_seconds`): the screen goes first, then the second
     regime's column, then the family quota, then rounds (down to two), then

@@ -6,8 +6,8 @@ materializations, the pruned-owner resolution, the lane-loop sinking into
 uniform branches, the nested-reduction normalization, the owner validation,
 the lane / serial-loop interchange, the two-pass lane split, the marker
 restore, the chunk-recurrence hoist and the grid vector-loop sink; a lane
-loop that the interchange or the split keeps whole is checked and placed
-right after either (``place_kept_lane_loops``).  The
+loop kept whole by the interchange or split, including a loop around a
+nested reduction, is checked right after it (``place_kept_lane_loops``).  The
 order is a compatibility invariant (each pass recognizes the shapes the
 previous ones leave behind); the pipeline replaces the
 ``backend.name == "cute"`` block ``GenerateAST.visit_For`` used to hold.
@@ -37,7 +37,9 @@ from .defer_tile_reductions import defer_tile_reductions
 from .markers import has_lane_reduce_markers
 from .markers import restore_unprocessed_lane_reduce_markers
 from .markers import validate_lane_reduce_owners
+from .owner_guards import _scalar_uniform_names
 from .placement import place_kept_lane_loops
+from .placement import place_register_tile_accesses
 from .split import interchange_lane_outside_serial_reductions
 from .split import sink_lane_loops_into_uniform_branches
 from .split import split_lane_loop_reductions
@@ -109,16 +111,22 @@ def run_root_lane_passes(codegen: GenerateAST) -> None:
     from ..nested_lane_reductions import normalize_nested_lane_reductions
     from ..nested_lane_reductions import resolve_pruned_lane_owners
 
-    # The kernel arguments are uniform across the CTA; the
-    # passes below copy the set before extending it.
-    lane_uniform_names = {
-        *(argument.name for argument in codegen.device_function.arguments),
-        *codegen._extra_params,
-    }
     lane_rename_groups = {
         name: aliases[0]
         for name, aliases in codegen.device_function._variable_renames.items()
     }
+    # The kernel arguments are uniform across the CTA, and so are the
+    # scalars the preamble computes from them and the block's index (the
+    # bounds of a persistent grid loop).  The passes below copy the set
+    # before extending it, and it seeds the scalar rule that alone proves
+    # a loop's iterator (``_uniform_names_within``).
+    lane_argument_names = {
+        *(argument.name for argument in codegen.device_function.arguments),
+        *codegen._extra_params,
+    }
+    lane_uniform_names = _scalar_uniform_names(
+        codegen.device_function.preamble, lane_argument_names, lane_rename_groups
+    )
     # The passes below rewrite, validate or restore
     # ``_helion_lane_reduce`` markers and leave a body without
     # any unchanged: scan for them once instead of in each.
@@ -135,6 +143,7 @@ def run_root_lane_passes(codegen: GenerateAST) -> None:
             list(codegen.device_function.body),
             uniform_names=lane_uniform_names,
             rename_groups=lane_rename_groups,
+            proven_disjoint_tensor_pairs=proven_disjoint_pairs,
         )
         codegen.device_function.body = normalize_nested_lane_reductions(
             list(codegen.device_function.body),
@@ -214,18 +223,22 @@ def run_root_lane_passes(codegen: GenerateAST) -> None:
                 ),
                 store_first=knobs.get("cute_register_tile_store_first") is True,
             ),
+            # The barrier proof does not follow the persistent grid loops
+            # (``_every_thread_scope``): it starts from the arguments alone.
+            every_thread_names=lane_argument_names,
         )
         # Reject any owned marker without a proved lowering, so an
         # incomplete per-lane input cannot stand in for a reduction.
         codegen.device_function.body = restore_unprocessed_lane_reduce_markers(
             list(codegen.device_function.body)
         )
-        # The split proves the readers of a reduction it keeps in its lane
-        # loop; what else that loop repeats is checked here.
+        # Check what else a loop kept by the split repeats, including
+        # loops around reductions the split lowered in an inner loop.
         codegen.device_function.body = place_kept_lane_loops(
             list(codegen.device_function.body),
             rename_groups=_rename_groups(codegen.device_function),
             masks=tile_masks,
+            proven_disjoint_tensor_pairs=proven_disjoint_pairs,
         )
         if knobs.get("cute_defer_tile_reduce") is True:
             # Combine a carried tile sum across the threads once, after its
@@ -236,6 +249,14 @@ def run_root_lane_passes(codegen: GenerateAST) -> None:
                 constexpr_values=static_constexpr_values(codegen),
                 new_var=codegen.device_function.new_var,
             )
+    if slices := fn.cute_state.lanes.full_slice_lanes:
+        fn.body = place_register_tile_accesses(
+            list(fn.body),
+            slices.keys(),
+            _rename_groups(fn),
+            proven_disjoint_pairs,
+            codegen.launch_thread_axis_sizes(),
+        )
     # Restructure chunked-recurrence ``for chunk: for lane:``
     # nests whose matmul ``dot_acc`` running-sum needs the
     # lane-invariant rescale / chunk-entry stores / final combine

@@ -77,6 +77,9 @@ class TestErrors(RefEagerTestDisabled, TestCase):
             def supports_subprocess_benchmark(self) -> bool:
                 return False
 
+            def written_arg_indices(self, args: object) -> frozenset[int]:
+                return frozenset()
+
             @property
             def env(self):
                 return _FakeEnv(device=DEVICE)

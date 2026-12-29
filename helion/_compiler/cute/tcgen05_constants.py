@@ -20,6 +20,22 @@ from typing import cast
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    import torch
+
+# (M, N, K) tiles offered by CuteCollectiveMatmulHeuristic.
+COLLECTIVE_SEED_TILES = (
+    (64, 32, 64),
+    (64, 64, 64),
+    (32, 32, 64),
+    (32, 32, 32),
+    (128, 32, 64),
+    (64, 32, 32),
+    (128, 64, 128),
+    (64, 64, 128),
+    (32, 64, 32),
+    (32, 64, 64),
+)
+
 # Validated CtaGroup.TWO autotune/runtime envelope for the B200 CuTe path.
 # Re-verify the K-cap runtime and guard-boundary tests before raising the
 # K-tile threshold or broadening the tile shape.
@@ -719,6 +735,28 @@ TCGEN05_L2_LINE_BYTES = 128
 TCGEN05_TMA_ROW_ALIGN_BYTES = 16
 
 
+def tcgen05_tma_store_extent(extent: int, itemsize: int) -> int:
+    """Elements in whole packets along the contiguous mode of a TMA store."""
+    return extent - extent % (TCGEN05_TMA_ROW_ALIGN_BYTES // itemsize)
+
+
+def tcgen05_tma_store_run(tensor: torch.Tensor) -> int | None:
+    """The dim along which a stored matrix is contiguous.
+
+    A dim of one element can have stride 1 as well. A contiguous [M, N, 1]
+    output runs along N and an [M, 1] output along M.
+    """
+    return next(
+        (
+            dim
+            for dim in reversed(range(tensor.ndim))
+            if tensor.stride(dim) == 1
+            and not (isinstance(size := tensor.shape[dim], int) and size == 1)
+        ),
+        None,
+    )
+
+
 def tcgen05_rows_straddle_l2_lines(row_bytes: int) -> bool:
     """Whether output rows of ``row_bytes`` bytes are rows the TMA store
     addresses (a ``TCGEN05_TMA_ROW_ALIGN_BYTES`` multiple) that are not a
@@ -908,19 +946,24 @@ def tcgen05_round_up_smem_bytes(value: int, alignment: int) -> int:
 
 
 def tcgen05_fixed_smem_overhead_bytes(
-    *, ab_stages: int, acc_stages: int, cluster_m: int
+    *,
+    ab_stages: int,
+    acc_stages: int,
+    cluster_m: int,
+    aux_ring_offset_bytes: int = 0,
 ) -> int:
     """Static SMEM the role-local GEMM allocates besides its rings and stages.
 
     The AB mbarriers as the arena lays them out (padded to the B ring's
     128 B alignment: 128 B up to eight stages, 256 B up to sixteen), the
     accumulator barriers, the TMEM holding buffer and, on a CTA pair, the
-    dealloc mbarrier. Exact for the measured kernels (164 B one-CTA / 172 B
-    two-CTA up to eight AB stages, 292 B / 300 B at nine to sixteen). It
-    leaves out the 8 B release mbarrier of the dependent-launch L2 warm-up
-    (``cute_mma._build_pdl_l2_warmup``): the rings, the row stages and the
-    opt-in capacity are whole KiB, and these allocations, that barrier and
-    its alignment padding stay under one KiB, so an arena that fits holds it.
+    dealloc mbarrier. With a staged auxiliary ring, count the alignment
+    gap after its barriers too. Without it the measured kernels use 164 B
+    one-CTA / 172 B two-CTA up to eight AB stages, 292 B / 300 B at nine
+    to sixteen. This leaves out the 8 B dependent-launch L2 warm-up barrier
+    (``cute_mma._build_pdl_l2_warmup``). After the last aligned ring the
+    remaining barriers, TMEM pointer and warm-up barrier with its padding
+    fit within one KiB. The opt-in capacity is a whole number of KiB.
     """
     assert ab_stages > 0 and acc_stages > 0
     assert cluster_m in (1, 2, 4)
@@ -928,12 +971,27 @@ def tcgen05_fixed_smem_overhead_bytes(
         2 * ab_stages * TCGEN05_SMEM_MBARRIER_BYTES,
         TCGEN05_SMEM_AB_MBARRIER_CHUNK_BYTES,
     )
+    aux_padding = 0
+    if aux_ring_offset_bytes:
+        # In reverse allocation order ptxas lays out AB barriers, A/B,
+        # auxiliary barriers, then 1 KiB aligned auxiliary rings. The
+        # caller includes the whole-KiB ring payload in the offset, which
+        # preserves the gap. At five AB stages 128 + 32 B become 1 KiB.
+        offset = ab_mbarriers + aux_ring_offset_bytes
+        aux_padding = (
+            tcgen05_round_up_smem_bytes(offset, TCGEN05_SMEM_ROW_STAGE_CHUNK_BYTES)
+            - offset
+        )
     acc_mbarriers = 2 * acc_stages * TCGEN05_SMEM_MBARRIER_BYTES
     dealloc = (
         TCGEN05_SMEM_TWO_CTA_TMEM_DEALLOC_MBARRIER_BYTES if cluster_m in (2, 4) else 0
     )
     return (
-        ab_mbarriers + acc_mbarriers + TCGEN05_SMEM_TMEM_HOLDING_BUFFER_BYTES + dealloc
+        ab_mbarriers
+        + aux_padding
+        + acc_mbarriers
+        + TCGEN05_SMEM_TMEM_HOLDING_BUFFER_BYTES
+        + dealloc
     )
 
 
@@ -1396,6 +1454,8 @@ TCGEN05_MEMBER_MAJOR_CONFIG_KEY = "tcgen05_member_major"
 # cluster is gang-scheduled, so a CTA that waits for its peers' partials
 # never waits on a CTA that has not started.
 TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY = "tcgen05_split_k_cluster"
+# Stage unaligned operands before the GEMM or read the original views directly.
+TCGEN05_PROLOGUE_PRECOPY_CONFIG_KEY = "tcgen05_prologue_precopy"
 # Dedicated transform-warp count (4 or 8) for unified operand-A / operand-B
 # pointwise and weight-dequant prologues.
 TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY = "tcgen05_prologue_xform_warps"

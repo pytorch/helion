@@ -117,6 +117,7 @@ from .metrics import KernelMetadata
 from .metrics import _run_post_autotune_hooks
 from .precompile_future import PrecompileFuture as PrecompileFuture
 from .search_space_logger import canonical_config_id
+from .speculative_questions import answer_in_waves
 from helion._dist_utils import all_gather_object
 from helion._dist_utils import is_master_rank
 from helion._dist_utils import sync_object
@@ -281,9 +282,10 @@ _FINAL_SELECTION_RESERVE_FRACTION = 0.25
 # the search found (``PopulationBasedSearch._shortlisted_pinned``).
 _FINAL_SELECTION_SEED_FLOOR = 4
 # Under a wall-clock budget the initial population spends at most this share
-# of the search phase (the budget minus the final-selection reserve) before it
-# is cut to the configs attempted so far, so the search generations that
-# refine the population's best keep at least as much time as it took (see
+# of what its first config leaves of the search phase (the budget minus the
+# final-selection reserve) before it is cut to the configs attempted so far, so
+# the search generations that refine the population's best keep at least as much
+# time as the rest of it took (see
 # ``PopulationBasedSearch._initial_population_budget``).
 _INITIAL_POPULATION_BUDGET_FRACTION = 0.5
 # Single-pass verification knobs the final selection does not read.
@@ -400,6 +402,23 @@ class _AutotunableKernel(Protocol):
     def is_cacheable(self) -> bool:
         """Whether this kernel supports the autotuning disk cache."""
         ...
+
+    def written_arg_indices(self, args: Sequence[object]) -> frozenset[int]:
+        """The positions among the flattened ``args`` that a run of any config may
+        write, as far as the kernel's code tells: an external kernel's says
+        nothing."""
+        return frozenset()
+
+    def possibly_written_arg_indices(self, args: Sequence[object]) -> frozenset[int]:
+        """All of the positions that such a run may write. Every one if the code does
+        not tell."""
+        return frozenset(range(len(tree_flatten(args)[0])))
+
+    @property
+    def takes_other_tensor_objects(self) -> bool:
+        """Whether a run may get other tensor objects on the memory of the caller's. Not
+        an external kernel, which may need those themselves."""
+        return False
 
 
 # A code object's text in a key: as Python prints it (with its address, its
@@ -931,8 +950,8 @@ class BaseSearch(BaseAutotuner):
         if self._prepared:
             if self._caller_random_state is None:
                 # Prepared before, with the caller's stream put back since
-                # (AOT ``measure`` mode prepares the search to time its
-                # stored configs, and searches when it has none): seeded
+                # (AOT ``measure`` mode prepares the search, and searches
+                # when it has no stored config to time): seeded
                 # again, so a search draws its seed's stream whatever ran
                 # on it before.
                 self._seed_random()
@@ -1068,6 +1087,9 @@ class BaseSearch(BaseAutotuner):
                 log=self.log,
                 autotune_metrics=self._autotune_metrics,
             )
+        if isinstance(self.benchmark_provider, LocalBenchmarkProvider):
+            # The tensors that a candidate of this process may write (ArgsSnapshot).
+            self.args = self.benchmark_provider.args
         if self.config_spec.compiler_seed_timeout_retry_repetitions is not None:
             seed_config_gen = self.config_spec.create_config_generation(
                 overrides=self.settings.autotune_config_overrides or None,
@@ -1313,14 +1335,7 @@ class BaseSearch(BaseAutotuner):
         filtered: list[Config | None] = []
         for config in configs:
             candidate = config_filter(config) if config_filter is not None else config
-            if candidate is not None and self._requires_unversioned_aot_export:
-                # FiniteSearch disables heuristic screening for explicit
-                # configs; a cache's deployment contract still applies to them.
-                try:
-                    self.config_spec.backend.validate_aot_bundle_config(candidate)
-                except exc.InvalidConfig:
-                    candidate = None
-            if candidate is not None and not self._backend_config_is_viable(candidate):
+            if candidate is not None and not self._backend_admits(candidate):
                 candidate = None
             if (
                 candidate is not None
@@ -1353,6 +1368,20 @@ class BaseSearch(BaseAutotuner):
             [filtered[i] for i in passing_indices],
         )
         return passing_configs, passing_indices
+
+    def _backend_admits(self, config: Config) -> bool:
+        """Whether ``config`` passes the backend's checks of
+        ``_apply_config_filter`` (after the user's filter), which read the
+        config alone: a cache's deployment contract, then the viability
+        check."""
+        if self._requires_unversioned_aot_export:
+            # FiniteSearch disables heuristic screening for explicit
+            # configs; a cache's deployment contract still applies to them.
+            try:
+                self.config_spec.backend.validate_aot_bundle_config(config)
+            except exc.InvalidConfig:
+                return False
+        return self._backend_config_is_viable(config)
 
     def _backend_config_is_viable(self, config: Config) -> bool:
         """Return whether the backend can cheaply rule out an autotune config."""
@@ -1515,6 +1544,8 @@ class BaseSearch(BaseAutotuner):
             try:
                 return self._autotune_and_log(skip_cache=skip_cache)
             finally:
+                if self._faulted is not None:
+                    self._faulted.release_opaque_functions()
                 self._restore_caller_random_state()
 
     @property
@@ -2861,6 +2892,17 @@ class PopulationBasedSearch(BaseSearch):
         budget = self.settings.autotune_budget_seconds
         if budget is None or not self._final_selection_enabled():
             return 0.0
+        most = _FINAL_SELECTION_RESERVE_FRACTION * budget
+        provider = self.benchmark_provider
+        if (
+            most < self._minimum_final_selection_seconds()
+            and isinstance(provider, LocalBenchmarkProvider)
+            and not provider.compiles_ahead
+        ):
+            # Not enough for any selection, which would then be skipped: 8 of 30
+            # seconds in which nothing ran.  (A precompile pool's batch, once
+            # started, finishes in them.)
+            return 0.0
         policy = self._final_selection_sizing_policy()
         return min(
             policy.estimated_seconds(
@@ -2869,7 +2911,7 @@ class PopulationBasedSearch(BaseSearch):
                 twins=self._twin_survivors(),
                 tiebreak_window_s=self._final_selection_tiebreak_window_s(policy),
             ),
-            _FINAL_SELECTION_RESERVE_FRACTION * budget,
+            most,
         )
 
     def _minimum_final_selection_seconds(self) -> float:
@@ -3172,10 +3214,40 @@ class PopulationBasedSearch(BaseSearch):
         Such a search times a kernel under the first config that produced
         its source, so the selection can carry settings that leave no trace
         in the code.  The backend proposes simpler configs and each is
-        rendered here in process; one is taken only when its generated
-        source hash is that of the kernel the search measured for its
-        selection (the compiled function of the member it holds for
-        ``best``), so the returned config is the measured kernel.
+        rendered; one is taken only when its generated source hash is that
+        of the kernel the search measured for its selection (the compiled
+        function of the member it holds for ``best``), so the returned
+        config is the measured kernel.
+
+        Where candidates render in forked workers (fork mode on a backend
+        that renders in workers, which rendered candidates of this search;
+        their number is ``LocalBenchmarkProvider.comparison_render_jobs``)
+        and no ``autotune_config_filter`` is set (a worker would render a
+        proposal before the filter, which may keep state, is asked about it
+        in its turn), the proposals are rendered in waves: each wave renders
+        the backend's next proposal here while the workers render the
+        proposals it asks next if the answers go as guessed, and a proposal
+        takes a worker's answer only where the backend asks it in turn
+        (``speculative_questions.answer_in_waves``).  The backend sees the
+        answers it would see one proposal at a time, so the config returned
+        is the one it returns then, and the filters see the same proposals
+        in the same order.  A worker's answer compares the hash of its
+        source (``Backend.rendered_source_hash``); without one, or where
+        the worker's render failed, was not taken, or the kernel's shape
+        state has moved since the worker's fork, the proposal is rendered
+        here in its turn.  A config returned on a worker's answer is
+        rendered here once more and returned only when that render has the
+        selected code too, so the returned config runs from this process's
+        own render, as it does without workers.  A proposal the backend's
+        checks rule out by its config alone gets no worker, and the rest
+        of a wave is not waited for where the backend's procedure ends
+        before it or the budget is used up.  Workers that
+        fail are logged at debug level, and after a few waves in a row in
+        which workers failed and none rendered they are given up
+        (``LocalBenchmarkProvider.render_for_comparison``): the remaining
+        proposals are rendered here.  A render here counts toward the
+        longest render, which sets the workers' deadline.  Without workers
+        every proposal is rendered here.
 
         A proposal is a candidate config like any other, and the rules for
         one are applied in one place each, to every proposal:
@@ -3187,8 +3259,12 @@ class PopulationBasedSearch(BaseSearch):
           argument, in place or into another config, has asked for other
           code than the one that was proposed.
         - Every render is compile work, which ``autotune_budget_seconds``
-          covers: none starts once the budget is used up, and the proposals
-          accepted until then stand.
+          covers: none starts once the budget is used up, nor a wait for a
+          worker, and the answer of a worker's render is used only where
+          its wait ended before the budget ran out; the proposals accepted
+          until then stand.  (A config accepted on a worker's answer stands
+          once it is rendered here too, above: where the budget is used up
+          first, the selection is kept.)
         - A render that fails is no kernel: that proposal is not taken.  The
           failure is never raised and is handled as the search handles a
           candidate that fails to compile: the compiler's output is
@@ -3224,14 +3300,23 @@ class PopulationBasedSearch(BaseSearch):
         if selected is None:
             return best
         accepted: set[Hashable] = set()
+        provider = self.benchmark_provider
+
+        def note_render(started: float) -> None:
+            # A render here counts toward the longest render, which sets the
+            # render workers' deadline (an open wave's too).
+            if isinstance(provider, LocalBenchmarkProvider):
+                provider.note_render(time.perf_counter() - started)
 
         def renders_selected_source(candidate: Config) -> bool:
             if self._autotune_budget_exceeded():
                 return False
+            started = time.perf_counter()
             try:
                 with capture_output():
                     compiled = self.kernel.compile_config(candidate, allow_print=False)
             except Exception as error:
+                note_render(started)
                 # As for a search candidate that fails to compile: no kernel.
                 log_candidate_compile_failure(
                     self.log,
@@ -3242,29 +3327,131 @@ class PopulationBasedSearch(BaseSearch):
                     "rendering it to compare the generated sources failed",
                 )
                 return False
+            note_render(started)
             return backend.generated_source_hash(compiled) == selected
 
-        def same_source(candidate: Config) -> bool:
-            # The filters get a copy, so what they return is compared with
-            # the proposal as the backend made it.
-            key = _config_key(candidate)
+        def passes_filters(candidate: Config) -> bool:
+            # The filters get a copy, and what they return is compared with
+            # the proposal as the backend made it: its key is taken first,
+            # since an opaque value of the copy (a list subclass, say) is
+            # the proposal's own, which a filter could edit in place.
             # (a proposal is no candidate of the search: one the filters
             # drop takes no "filtered" trial row)
+            key = _config_key(candidate)
             passing, _indices = self._apply_config_filter(
                 [_stored_config(candidate.config)], record_trace=False
             )
-            if (
-                not passing
-                or _config_key(passing[0]) != key
-                or not renders_selected_source(candidate)
-            ):
+            return bool(passing) and _config_key(passing[0]) == key
+
+        def same_source(candidate: Config) -> bool:
+            if not passes_filters(candidate) or not renders_selected_source(candidate):
                 return False
-            accepted.add(key)
+            accepted.add(_config_key(candidate))
             return True
 
-        simplified = backend.simplified_selected_config(
-            self.config_spec, best, same_source
+        # The user's filter is asked about each proposal in its turn and may
+        # keep state, so it cannot be asked ahead: with one, no worker
+        # renders a proposal before the filter has seen it.
+        jobs = (
+            provider.comparison_render_jobs()
+            if isinstance(provider, LocalBenchmarkProvider)
+            and self.settings.autotune_config_filter is None
+            else 0
         )
+        # Proposals whose answer came from a worker's render.
+        by_workers: set[Hashable] = set()
+        if jobs < 1:
+            simplified = backend.simplified_selected_config(
+                self.config_spec, best, same_source
+            )
+        else:
+            assert isinstance(provider, LocalBenchmarkProvider)
+            # The kernel's shape state at each worker's fork.
+            forked: dict[Hashable, object] = {}
+            counts = {"waves": 0, "worker renders": 0}
+
+            def answer(candidate: Config, rendered: bool | None) -> bool:
+                # A worker's render answers as this process's would where
+                # the state that renders read is still the one it forked
+                # with; else the proposal is rendered here.
+                key = _config_key(candidate)
+                if rendered is None or forked[key] != provider.render_state():
+                    return same_source(candidate)
+                if not passes_filters(candidate):
+                    return False
+                if rendered:
+                    accepted.add(key)
+                    by_workers.add(key)
+                return rendered
+
+            def render(
+                wave: list[Config], meanwhile: Callable[[], bool]
+            ) -> list[bool | None]:
+                counts["waves"] += 1
+                said: list[bool | None] = [None] * len(wave)
+                # A proposal the backend's checks rule out by its config
+                # alone gets no worker: in its turn the filters drop it
+                # without a render, as without workers.  None gets one once
+                # the budget is used up (``rendering`` was asked before the
+                # procedure ran on to this wave).
+                admitted = (
+                    []
+                    if self._autotune_budget_exceeded()
+                    else [
+                        index
+                        for index, candidate in enumerate(wave)
+                        if self._backend_admits(candidate)
+                    ]
+                )
+                with provider.render_for_comparison(
+                    [wave[index] for index in admitted]
+                ) as renders:
+                    if not meanwhile():
+                        # The procedure ended on the answer here: closing
+                        # the pool stops the workers, whose renders it would
+                        # not read.
+                        return said
+                    for taken, index in enumerate(admitted):
+                        # Once the budget is used up no wait for a worker
+                        # starts and no worker's answer is used, as no
+                        # render starts here: closing the pool stops the
+                        # rest, and their proposals are answered in their
+                        # turn as one at a time, with no render.  (A wait
+                        # the budget runs out in ends as it would, its
+                        # answer unused.)
+                        if self._autotune_budget_exceeded():
+                            break
+                        future = renders.take(taken)
+                        if self._autotune_budget_exceeded():
+                            break
+                        candidate = wave[index]
+                        forked[_config_key(candidate)] = future.forked_shape_state
+                        if future.status == "ok" and future.code is not None:
+                            counts["worker renders"] += 1
+                            source_hash = backend.rendered_source_hash(future.code)
+                            future.code = None
+                            if source_hash is not None:
+                                said[index] = source_hash == selected
+                return said
+
+            simplified = answer_in_waves(
+                functools.partial(
+                    backend.simplified_selected_config, self.config_spec, best
+                ),
+                best,
+                width=jobs,
+                answer=answer,
+                render=render,
+                rendering=lambda: (
+                    not self._autotune_budget_exceeded()
+                    and provider.comparison_render_jobs() >= 1
+                ),
+            )
+            self.log.debug(
+                f"Simplifying the selected config took {counts['waves']} waves "
+                f"of renders of up to {jobs} workers each and "
+                f"{counts['worker renders']} worker renders in all"
+            )
         if _config_key(simplified) == _config_key(best):
             return best
         if _config_key(simplified) not in accepted:
@@ -3272,6 +3459,17 @@ class PopulationBasedSearch(BaseSearch):
                 "Keeping the selected config as it is: the backend proposed "
                 f"{simplified} in its place without asking whether it "
                 "renders to the selected code"
+            )
+            return best
+        if _config_key(simplified) in by_workers and not renders_selected_source(
+            simplified
+        ):
+            # Returned, a config runs from this process's own render, as one
+            # the procedure rendered here does.
+            self.log(
+                f"Keeping the selected config as it is: {simplified}, which a "
+                "render worker rendered to the selected code, did not render "
+                "to it here (or the autotune budget was used up first)"
             )
             return best
         self.log(
@@ -3831,6 +4029,15 @@ class PopulationBasedSearch(BaseSearch):
             total, self.config_gen.extension.structural_qualification_prefix_count()
         )
 
+    def _untuned_configs(self) -> list[Config]:
+        """The search's default config and the one the kernel runs with untuned (a
+        promoted seed's, say), as the search's members hold them."""
+        pairs = (
+            self.config_gen.default_flat_config_pair(),
+            self.config_gen.transfer_seed(self.config_spec.default_config()),
+        )
+        return [pair[1] for pair in pairs if pair is not None]
+
     @contextlib.contextmanager
     def _initial_population_budget(
         self, members: Sequence[PopulationMember]
@@ -3838,22 +4045,33 @@ class PopulationBasedSearch(BaseSearch):
         """Cut the initial population to what its share of the budget affords.
 
         Only under ``autotune_budget_seconds``, and only without a precompile
-        pool: there configs compile and run one at a time, so the cost per
-        config is known after the first few and a cut wastes nothing compiled
-        ahead (with a pool the whole batch is precompiled first and keeps the
+        pool: there the configs are loaded and timed one at a time, so the cost per
+        config is known after the first few and a cut wastes no more than what
+        render workers have compiled ahead (with a pool the whole batch is
+        precompiled first and keeps the
         global budget check with its first-measurement exemption). The
         provider asks the installed budget hook before each config; this hook
         adds the population's own limit to the global one. Once two configs
         (and the surface's floor, ``_initial_population_floor``) have been
         attempted and one config has been measured successfully, the average
-        wall time per config so far predicts whether the next one would push
-        the batch past ``_INITIAL_POPULATION_BUDGET_FRACTION`` of the search
-        phase (the budget minus the final-selection reserve, counted from the
-        batch's start, so a random fallback batch gets its own share); if so
-        the population stops there, logged once with the measured cost. The
-        configs never attempted come back ``skipped`` and the caller drops
-        them. A population that fits its share is untouched, so cheap kernels
-        keep their full population and search trajectory.
+        wall time per config after the first measured one predicts whether the
+        next one would push the batch past its share; if so the population stops
+        there, logged once with the measured cost. The share is
+        ``_INITIAL_POPULATION_BUDGET_FRACTION`` of what is left of the search
+        phase (the budget minus the final-selection reserve) when the first config
+        has been measured: that one also waits for the benchmark worker, which
+        takes five to ten seconds to start, and none behind it does. (A random
+        fallback batch has its own share by the same rule; where a config was
+        measured before it, its first attempt starts the count.) The configs never
+        attempted come back ``skipped`` and the caller drops them. A population that
+        fits its share is untouched, so cheap kernels keep their full population
+        and search trajectory.
+
+        Where the configs are timed in the order in which their workers finish,
+        those that compile sooner can overtake the ones an untuned kernel would run
+        (``_untuned_configs``), and a search that skips them can end on a slower one.
+        So the provider makes one attempt at each of those that still wait when the
+        share or the whole budget is spent, and at no other (``last_attempts``).
         """
         budget = self.settings.autotune_budget_seconds
         start = self._autotune_budget_start
@@ -3866,40 +4084,44 @@ class PopulationBasedSearch(BaseSearch):
         ):
             yield
             return
-        share = _INITIAL_POPULATION_BUDGET_FRACTION * (
-            budget - self._budget_reserve_seconds()
-        )
+        search_end = start + budget - self._budget_reserve_seconds()
         total = len(members)
         floor = self._initial_population_floor(total)
-        # Each batch of the phase (the seeds, then a random fallback) gets
-        # the share from its own start.
         phase_start = time.perf_counter()
-        deadline = phase_start + share
         metrics = self._autotune_metrics
         cut = False
+        # When the first config had been measured, and the attempts until then.
+        warm: tuple[float, int] | None = None
 
         def exceeded() -> bool:
-            nonlocal cut
+            nonlocal cut, warm
             if self._autotune_budget_exceeded() or cut:
                 return True
             attempted = provider.batch_configs_started
             # The cut only ever follows a measured config: with nothing
             # measured the provider would attempt a few more anyway, and
             # the message below is only logged when it stops the batch.
-            if (
-                attempted < max(2, floor)
-                or metrics.num_successful_candidate_measurements == 0
-            ):
+            if metrics.num_successful_candidate_measurements == 0 or attempted == 0:
                 return False
             now = time.perf_counter()
-            per_config = (now - phase_start) / attempted
+            if warm is None:
+                warm = now, attempted
+            if attempted < 2 or provider.batch_leading_configs_started < floor:
+                return False
+            since, before = warm
+            if attempted == before:
+                return False
+            deadline = since + _INITIAL_POPULATION_BUDGET_FRACTION * (
+                search_end - since
+            )
+            per_config = (now - since) / (attempted - before)
             if now + per_config <= deadline:
                 return False
             cut = True
             self.log(
                 f"Initial population cut to {attempted} of {total} configs: "
                 f"{per_config:.1f}s per config (compile and benchmark) against "
-                f"the {share:.0f}s the initial population may take of the "
+                f"the {deadline - phase_start:.0f}s the initial population may take of the "
                 f"{budget}s budget; the search goes on from the configs measured "
                 "so far."
             )
@@ -3907,10 +4129,12 @@ class PopulationBasedSearch(BaseSearch):
 
         previous = provider.budget_exceeded_fn
         provider.set_budget_exceeded_fn(exceeded)
+        provider.last_attempts = self._untuned_configs()
         try:
             yield
         finally:
             provider.set_budget_exceeded_fn(previous)
+            provider.last_attempts = ()
 
     def _benchmark_initial_batch(
         self,
@@ -4052,6 +4276,9 @@ class PopulationBasedSearch(BaseSearch):
             # Nothing to fall back to: surface the real compile error rather
             # than letting the search end in a generic NoConfigFound.
             if compile_error is not None:
+                if self.benchmark_provider.prelude_failure_cascade() is not None:
+                    # (Alone, a config may run.)
+                    raise exc.NoConfigFound from compile_error
                 raise compile_error
             return members
         if ran:

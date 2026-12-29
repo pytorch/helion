@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import gc
 import importlib.util
 import math
 import subprocess
@@ -8,6 +9,7 @@ import sys
 import textwrap
 from typing import TYPE_CHECKING
 from typing import NamedTuple
+import weakref
 
 import pytest
 import torch
@@ -21,7 +23,6 @@ from helion._testing import import_example
 from helion._testing.cuda_context import clear_current_context
 from helion._testing.cuda_context import current_context
 from helion._testing.cuda_context import on_new_thread
-from helion._testing.cute_sass import hinted_packets_render  # noqa: F401
 import helion.language as hl
 
 attention = import_example("attention")
@@ -93,8 +94,10 @@ def test_pointwise(tmp_path: Path, layout: str) -> None:
     path = tmp_path / "native_pointwise.py"
     path.write_text(code)
     exported = _load(path)
-    torch.testing.assert_close(exported._pointwise(x, 2.0), x * 2.0 + 1.0)
-    torch.testing.assert_close(exported._pointwise(x, 3.0), x * 3.0 + 1.0)
+    # The first call compiles the launch, whose symbols must not hold the scalar:
+    # 1e+16 is not valid in one.
+    for scale in (1e16, 2.0, 3.0):
+        torch.testing.assert_close(exported._pointwise(x, scale), x * scale + 1.0)
     with pytest.raises(ValueError, match="tensor layout"):
         exported._pointwise(x[:1], 2.0)
     with pytest.raises(ValueError, match="scalar type"):
@@ -105,6 +108,12 @@ def test_pointwise(tmp_path: Path, layout: str) -> None:
         with pytest.raises(ValueError, match="tensor layout"):
             exported._pointwise(torch.randn(129, device=DEVICE)[1:], 2.0)
         _check_new_thread_relaunch(exported, x)
+        # Neither the DSL nor the name mangler on its class keeps the module, and
+        # with it the compiled code.
+        launcher = weakref.ref(exported._default_cute_launcher)
+        del sys.modules[path.stem], exported
+        gc.collect()
+        assert launcher() is None
 
 
 @helion.kernel(backend="cute", autotune_effort="none", static_shapes=True)
@@ -328,39 +337,6 @@ def test_repro_caller_of_a_hard_coded_parameter_named_float(
         )
     )
     _load(path).call()
-
-
-@pytest.mark.usefixtures("hinted_packets_render")
-def test_sass_checked_kernels_are_not_exported() -> None:
-    # The exported launcher has no SASS verification step
-    # (``helion.runtime.cute.sass_check``), so a config whose render needs
-    # one -- hinted mma_dag packets, ``_helion_cute_sass_checks`` -- is
-    # refused at export; the plain config of the same kernel exports.
-    # ``hinted_packets_render``: a host whose nvdisasm cannot run (GB300)
-    # normalizes the hinted slots to plain packets, so the hinted config
-    # would render without the check and export.
-    probes = importlib.import_module("test.test_cute_mma_dag")
-    kernel = helion.kernel(
-        probes._head_sum_logits_batched,
-        backend="cute",
-        autotune_effort="none",
-        static_shapes=True,
-    )
-    args = tuple(t.to(DEVICE) for t in probes._head_sum_inputs(h=32))
-    bound = kernel.bind(args)
-    hinted = probes._config(
-        1, 64, warps=4, stages=4, load_eviction_policies=["l2_last"] * 2 + [""] * 5
-    )
-    with bound.env:
-        hinted = bound.config_spec.normalized_config(hinted)
-        plain = bound.config_spec.normalized_config(
-            probes._config(1, 64, warps=4, stages=4)
-        )
-    options = helion.OutputCodeOptions(allow_helion_deps=False)
-    assert "_helion_cute_sass_checks" in bound.to_code(hinted)
-    with pytest.raises(NotImplementedError, match="SASS"):
-        bound.to_code(hinted, options=options)
-    assert "_helion_cute_sass_checks" not in bound.to_code(plain, options=options)
 
 
 def test_reduction_helpers_bring_their_optional_import(tmp_path: Path) -> None:

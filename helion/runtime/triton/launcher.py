@@ -445,12 +445,19 @@ def default_launcher(
                 compiled_kernel.packed_metadata = metadata  # type: ignore[union-attr]
     # Dynamo traces run itself: a launch it captures takes no cached kernel.
     # A warmup compiles and launches nothing: a cached kernel would launch.
+    compiling = torch.compiler.is_compiling()
     launches = (
-        None
-        if run_kwargs["warmup"] or torch.compiler.is_compiling()
-        else _cached_launches(triton_kernel)
+        None if run_kwargs["warmup"] or compiling else _cached_launches(triton_kernel)
     )
     if launches is None:
+        # InterpretedFunction never takes the cached launch path. Avoid
+        # importing Triton's interpreter on a native launch.
+        if (
+            not compiling
+            and type(triton_kernel).__module__ == "triton.runtime.interpreter"
+        ):
+            with _interpret_bfloat16():
+                return triton_kernel.run(*args, **run_kwargs)  # type: ignore[union-attr]
         return triton_kernel.run(  # type: ignore[union-attr]
             *args,
             **run_kwargs,
@@ -462,6 +469,156 @@ def default_launcher(
         run_kwargs,
         (num_warps, num_stages, launch_cooperative_grid, ptx_options, *kwargs.items()),
     )
+
+
+@contextlib.contextmanager
+def _interpret_bfloat16() -> Iterator[None]:
+    """Run a grid with numerical arithmetic and casts of Triton's bf16
+    storage words. Leave promotion and broadcasting to Triton's frontend."""
+    from unittest.mock import patch
+
+    import numpy as np
+    import triton.language as tl
+    from triton.runtime import interpreter
+    from triton.runtime.interpreter import TensorHandle
+    from triton.runtime.interpreter import interpreter_builder as builder
+
+    def narrow(values: np.ndarray) -> TensorHandle:
+        # The array carries integer signedness and can be bool even when
+        # Triton tags a comparison result with the operand's dtype.
+        with np.errstate(over="ignore", invalid="ignore"):
+            single = np.asarray(values, dtype=np.float32)
+        bits = single.view(np.uint32)
+        # Round to nearest even and keep a NaN even if its payload is all
+        # in the low half.
+        high = bits >> 16
+        rounded = (bits + 0x7FFF + (high & 1)) >> 16
+        if values.dtype in (np.int32, np.uint32, np.int64, np.uint64, np.float64):
+            # Only a midpoint could round twice. Compare it in the original
+            # dtype, including for uint64 above 2**63. Mask other lanes first
+            # since the nearest fp32 to an integer limit can be out of range.
+            tie = (bits & 0xFFFF) == 0x8000
+            exact = np.where(tie, single, 0).astype(values.dtype)
+            away = (values > exact) ^ (exact < 0)
+            rounded = np.where(tie & (values != exact), high + away, rounded)
+        if values.dtype == np.float64:
+            # A host flushing fp32 subnormals can lose the entire value.
+            tiny = np.abs(values) < 2.0**-126
+            units = np.rint(np.where(tiny, np.abs(values), 0) * 2.0**133)
+            rounded = np.where(tiny, (high & 0x8000) | units.astype(np.uint32), rounded)
+        nan = (bits & 0x7FFFFFFF) > 0x7F800000
+        words = np.where(nan, high | 0x40, rounded).astype(np.uint16)
+        return TensorHandle(words, tl.bfloat16)
+
+    def widen(words: np.ndarray) -> np.ndarray:
+        # The formats have the same exponent. Triton's generic conversion
+        # normalizes subnormals and loses their leading significand bit.
+        return (words.astype(np.uint32) << np.uint32(16)).view(np.float32)
+
+    def numeric(words: np.ndarray) -> np.ndarray:
+        # Compute in fp64, where even the least bf16 subnormal and its
+        # square are normal. Decode subnormals without fp32 arithmetic.
+        magnitude = words & 0x7FFF
+        tiny = np.where(words >> 15, -(2.0**-133), 2.0**-133) * magnitude
+        with np.errstate(invalid="ignore"):
+            return np.where(magnitude < 0x80, tiny, widen(words))
+
+    def cast_impl(
+        src: TensorHandle, dst_type: tl.dtype, rounding_mode: object | None = None
+    ) -> TensorHandle:
+        # Newer builders route create_fp_to_fp through cast_impl. Leave
+        # explicit round-toward-zero and encoded fp8 values to Triton.
+        if src.dtype.scalar == tl.bfloat16 and not dst_type.scalar.is_fp8():
+            if dst_type.scalar == tl.bfloat16:
+                return src
+            if dst_type.scalar == tl.float32:
+                return TensorHandle(widen(src.data), tl.float32)
+            src = TensorHandle(numeric(src.data), tl.float64)
+        elif (
+            dst_type.scalar == tl.bfloat16
+            and not src.dtype.scalar.is_fp8()
+            and rounding_mode in (None, interpreter._ir.ROUNDING_MODE.RTNE)
+        ):
+            return narrow(src.data)
+        if rounding_mode is not None:
+            return original_cast(src, dst_type, rounding_mode)
+        return original_cast(src, dst_type)
+
+    def get_bf16(value: float) -> TensorHandle:
+        # Triton 3.8 and triton-xpu 3.7.2 lack this builder. 3.9 converts
+        # through fp32, which can flush a subnormal on the host. Construct
+        # its fp32 word in units of the least subnormal in that range.
+        if 0 < abs(value) < 2.0**-126:
+            bits = round(abs(value) * 2.0**149) | ((value < 0) << 31)
+            return narrow(np.array([bits], dtype=np.uint32).view(np.float32))
+        return cast_impl(builder.get_fp32(value), tl.bfloat16)
+
+    def unary_op(src: TensorHandle, op: np.ufunc) -> TensorHandle:
+        if src.dtype.scalar == tl.bfloat16 and op is np.negative:
+            return TensorHandle(src.data ^ 0x8000, tl.bfloat16)
+        return original_unary(src, op)
+
+    def binary_op(
+        lhs: TensorHandle,
+        rhs: TensorHandle,
+        op: np.ufunc,
+        ret_type: tl.dtype | None = None,
+    ) -> TensorHandle:
+        if lhs.dtype.scalar == tl.bfloat16 and rhs.dtype.scalar == tl.bfloat16:
+            with np.errstate(invalid="ignore"):
+                result = op(numeric(lhs.data), numeric(rhs.data))
+            if result.dtype == np.bool_:
+                return TensorHandle(result, tl.int1)
+            return narrow(result)
+        # Newer builders pass tl.int1 for comparisons. Older builders,
+        # including triton-xpu, accept only the three original arguments.
+        if ret_type is not None:
+            return original_binary(lhs, rhs, op, ret_type)
+        return original_binary(lhs, rhs, op)
+
+    # Triton implements both products directly on the arrays, bypassing binary_op.
+    def create_fma(x: TensorHandle, y: TensorHandle, z: TensorHandle) -> TensorHandle:
+        if not (x.dtype.scalar == y.dtype.scalar == z.dtype.scalar == tl.bfloat16):
+            return original_fma(x, y, z)
+        with np.errstate(invalid="ignore"):
+            product = numeric(x.data) * numeric(y.data)
+            addend = numeric(z.data)
+            result = np.asarray(product + addend)
+            # The product is exact in fp64. If the sum loses the addend,
+            # keep its direction to break a tie at a bf16 midpoint.
+            np.nextafter(
+                result,
+                np.copysign(np.inf, addend),
+                out=result,
+                where=(result == product) & (addend != 0),
+            )
+        return narrow(result)
+
+    def create_dot(
+        a: TensorHandle, b: TensorHandle, *args: object, **kwargs: object
+    ) -> TensorHandle:
+        if a.dtype.scalar == b.dtype.scalar == tl.bfloat16:
+            # Widen exactly and let Triton accumulate in the frontend's dtype.
+            a = cast_impl(a, tl.float32)
+            b = cast_impl(b, tl.float32)
+        return original_dot(a, b, *args, **kwargs)
+
+    # Standalone exports embed separate copies of this launcher, but all
+    # patch the same interpreter. Serialize them through its module.
+    lock = vars(interpreter).setdefault("_helion_interpreter_lock", threading.RLock())
+    with lock, contextlib.ExitStack() as stack:
+        original_cast: Callable[..., TensorHandle] = builder.cast_impl
+        original_binary: Callable[..., TensorHandle] = builder.binary_op
+        original_unary = builder.unary_op
+        original_fma = builder.create_fma
+        original_dot = builder.create_dot
+        stack.enter_context(patch.object(builder, "cast_impl", cast_impl))
+        stack.enter_context(patch.object(builder, "binary_op", binary_op))
+        stack.enter_context(patch.object(builder, "unary_op", unary_op))
+        stack.enter_context(patch.object(builder, "create_fma", create_fma))
+        stack.enter_context(patch.object(builder, "create_dot", create_dot))
+        stack.enter_context(patch.object(builder, "get_bf16", get_bf16, create=True))
+        yield
 
 
 # Cached plain launches.  ``JITFunction.run`` binds and specializes every

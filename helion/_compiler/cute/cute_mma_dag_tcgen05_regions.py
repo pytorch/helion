@@ -112,9 +112,9 @@ from .cute_mma_dag import _is_call
 from .cute_mma_dag import async_tile_reason
 from .cute_mma_dag import cluster_split_axis
 from .cute_mma_dag import padded_folded_rows
-from .cute_mma_dag import staged_store_reason
 from .cute_mma_dag import streamed_loop_subject
 from .cute_mma_dag_emitter_base import _RUNTIME
+from .cute_mma_dag_emitter_base import SCALAR_STORES
 from .cute_mma_dag_emitter_base import _broadcast
 from .cute_mma_dag_emitter_base import _reduce_combine
 from .cute_mma_dag_emitter_base import _shape
@@ -155,11 +155,12 @@ from .cute_mma_dag_tcgen05 import _PassEvaluator
 from .cute_mma_dag_tcgen05 import _tma_dims
 from .cute_mma_dag_tcgen05 import derived_frag_axes
 from .cute_mma_dag_tcgen05 import derived_items
-from .cute_mma_dag_tcgen05 import epilogue_staged_reason
 from .cute_mma_dag_tcgen05 import produced_nodes
 from .cute_mma_dag_tcgen05 import resident_slots
 from .cute_mma_dag_tcgen05 import tcgen05_atom_bytes
+from .cute_mma_dag_tcgen05 import tcgen05_thread_cols
 from .cute_mma_dag_tcgen05 import tcgen05_tmem_cols
+from .cute_mma_dag_tcgen05 import tensor_memory_staged_reason
 from .cute_warp_mma_gemm import _swizzled_chunk
 from .math_templates import float_literal
 
@@ -2964,6 +2965,9 @@ def plan_tcgen05_regions(
                 # ``region_program_reason``.)
                 assert load.row_map is None
                 route = ROUTE_SYNC
+            if load.gather is not None:
+                # (``emit_packet_pass``)
+                route = ROUTE_SYNC
             if load.windows and route not in (ROUTE_INPLACE, ROUTE_CONVERT):
                 # A windowed tile's box lands the window's whole rows; only
                 # a pass over the landed tile masks the rows at and past the
@@ -3196,10 +3200,9 @@ def plan_tcgen05_regions(
             continue
         store = cast("Store", payload)
         slot = slots[program.frag_slots[store.frag]]
-        if store.region == "loop" and store.source == "carry_in":
-            reason = staged_store_reason(env, store, slot.cols)
-        else:
-            reason = epilogue_staged_reason(env, store, slot.cols)
+        reason = tensor_memory_staged_reason(
+            env, store, slot.cols, tcgen05_thread_cols(slot.rows, slot.cols, split)
+        )
         if reason is not None:
             continue
         staged.append(store)
@@ -5439,6 +5442,17 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             self.emit(
                 f"{self.vreg(carry.slot)} = cutlass.Float32({float_literal(carry.init_fill)})"
             )
+            if carry.init_value is None:
+                continue
+            # A vector from memory: each thread that holds an element loads it.
+            self.hoist_scalars(carry.init_value)
+            guard = self.vec_extent_predicate(carry.slot)
+            with self.block(f"if {guard}:" if guard else None):
+                self.evaluator.vec_reg = (0, 0)
+                coords = self.vector_coords(carry.init_value, carry.slot)
+                value = self.evaluator.evaluate(carry.init_value, coords)
+                self.evaluator.vec_reg = None
+                self.emit(f"{self.vreg(carry.slot)} = {value}")
 
     def emit_reduce(self, step: Reduce, loaded: set[int]) -> None:
         """Reductions of a pointwise value over a fragment along its columns (the
@@ -5549,7 +5563,9 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         assert family is not None
         width = 16 if self.half_rows(family) else 32
         guard = self.vec_extent_predicate(source)
-        identity = float_literal(0.0 if step.kind == "sum" else float("-inf"))
+        identity = float_literal(
+            {"sum": 0.0, "max": float("-inf"), "min": float("inf")}[step.kind]
+        )
         value = self.bind("md_s", f"cutlass.Float32({identity})") if guard else None
         with self.block(f"if {guard}:" if guard else None):
             self.evaluator.vec_reg = (0, 0)
@@ -5609,8 +5625,9 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             coords = self.vector_coords(step.value, slot)
             value = self.evaluator.evaluate(step.value, coords)
             self.evaluator.vec_reg = None
+            store = SCALAR_STORES[access.dtype]
             self.emit(
-                f"{_RUNTIME}.stg_f32({self.address(access, tuple(element))}, {value})"
+                f"{_RUNTIME}.{store}({self.address(access, tuple(element))}, {value})"
             )
 
     def frag_vec(self, leaf: Node, coords: Coords) -> str:

@@ -15,6 +15,7 @@ stand-in for the driver; the GPU cases are in
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import dataclasses
 import gc
@@ -159,6 +160,53 @@ def events(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
             gc.enable()
 
 
+def test_two_threads_patch_the_finalizer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A patch around the other one would call it while it holds the gate against
+    captures itself, and every library would stay loaded."""
+    unloaded: list[object] = []
+    this_thread = threading.get_ident()
+    asked: list[str] = []
+    patch_ = compile_cache.patch_cutlass_jit_shutdown_unload
+
+    class Asked(type):
+        def __getattr__(cls, name: str) -> object:
+            # Just after this thread asked whether there is a patch.
+            if threading.get_ident() == this_thread and not asked:
+                asked.append(name)
+                pool.submit(patch_).result(STEP_TIMEOUT_S)
+            raise AttributeError(name)
+
+    class Module(metaclass=Asked):
+        def unload(self) -> None:
+            unloaded.append(type(self))
+
+        def __del__(self) -> None:
+            self.unload()
+
+    monkeypatch.setattr(cuda_jit_executor, "CudaDialectJitModule", Module)
+    with ThreadPoolExecutor(1) as pool:
+        monkeypatch.setattr(compile_cache, "_CUTLASS_SHUTDOWN_PATCHED", False)
+        patch_()
+        # The other thread, as if it had asked before this one was done.
+        monkeypatch.setattr(compile_cache, "_CUTLASS_SHUTDOWN_PATCHED", False)
+        pool.submit(patch_).result(STEP_TIMEOUT_S)
+    Module()
+    assert unloaded == [Module]
+
+
+def test_an_unload_does_not_wait_for_a_compile(events: list[str]) -> None:
+    """The DSL's own takes the lock of its compiles (CuTe DSL 4.8.1 has none). But the
+    collector can have interrupted a thread that holds what the compile waits for, and a
+    capture waits for the owner that unloads."""
+    dsl_lock = pytest.importorskip("cutlass.base_dsl.dsl_lock").dsl_lock
+    _drop(_launched(events, "dropped"))
+    fn, _modules = _candidate(events)
+    with ThreadPoolExecutor(1) as thread, dsl_lock:
+        thread.submit(gc.collect).result(STEP_TIMEOUT_S)
+        thread.submit(_unload_compiled_fn, fn).result(STEP_TIMEOUT_S)
+    assert events == ["unload dropped", "unload reloaded", "unload twin"]
+
+
 class _Compiled(SimpleNamespace):
     """A compiled function; a call launches nothing, and raises ``fault``
     when the test gave it one."""
@@ -176,17 +224,18 @@ def _launched(
     during_unload: Callable[[], None] | None = None,
 ) -> _Compiled:
     """A compiled function as its first launch leaves it: the DSL's module
-    holding a loaded library, and its executor, which refers to itself, so
-    that only the collector frees the two."""
+    holding a loaded library, and its executor. The executor refers to itself,
+    as CuTe DSL 4.8.1 makes it (4.9.0 does not), so that only the collector
+    frees the two."""
     module = cuda_jit_executor.CudaDialectJitModule(
         None,
         SimpleNamespace(restype=None),
         None,
         [_Library(library, events, during_unload)],
     )
-    return _Compiled(
-        jit_module=module, _default_executor=JitExecutor(module, None, False)
-    )
+    executor = JitExecutor(module, None, False)
+    executor.__dict__["_itself"] = executor
+    return _Compiled(jit_module=module, _default_executor=executor)
 
 
 def _drop(compiled: SimpleNamespace) -> weakref.ReferenceType[object]:

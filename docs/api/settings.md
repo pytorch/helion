@@ -179,10 +179,6 @@ def my_kernel(x: torch.Tensor) -> torch.Tensor:
    ``3`` (its ``-O`` option, passed as ``--ptxas-options='-O2'`` in the
    launcher's compile options); ``None`` (the default) keeps ptxas's own
    ``-O3``. ``HELION_CUTE_PTXAS_OPT_LEVEL`` applies one to every kernel.
-   helion.inductor sets ``2`` on the kernels that store the parts of a complex
-   output: ptxas ``-O3`` of CUDA 13.0 miscompiles some configs of such kernels,
-   which fault or write wrong values in some processes and not in others
-   (``KNOWN_GAPS.md``, ``cute-ptxas-o3-tile-loop-miscompile``).
 
 .. autoattribute:: Settings.cute_exact_division
 
@@ -426,7 +422,8 @@ def my_kernel(x: torch.Tensor) -> torch.Tensor:
 .. autoattribute:: Settings.autotune_compile_timeout
 
    Timeout in seconds for one precompile subprocess during autotuning (and how long after a render worker's start the
-   autotuner waits for it before generating that config's code itself), and the benchmark worker's deadline for a
+   autotuner waits for it before generating that config's code itself, or twice the longest render of the kernel it
+   has seen where that is longer; a CuTe worker still compiling by then has left the code, which is used), and the benchmark worker's deadline for a
    candidate's compile and first call (never below ``autotune_benchmark_timeout``; a candidate past it is recorded as
    failed to compile and the search goes on). The worker's deadline is armed once the worker is ready, so a fresh
    worker's start is not the candidate's, and ``autotune_adaptive_timeout`` lowers it along with the setting. With a
@@ -452,7 +449,12 @@ def my_kernel(x: torch.Tensor) -> torch.Tensor:
    disables precompile checks altogether. Controlled by
    ``HELION_AUTOTUNE_PRECOMPILE``. In ``"fork"`` mode the CuTe and Triton
    backends also generate candidate code in forked render workers (Triton
-   for kernels on NVIDIA GPUs), ahead of the compiles.
+   for kernels on NVIDIA GPUs), ahead of the compiles, the CuTe workers compile
+   it too, and where they rendered
+   candidates of a search without an ``autotune_config_filter``, the workers
+   render the simpler configs the search tries in place of its selection after
+   it (CuTe: without the load-eviction policies the selected code does not
+   depend on), several at a time.
 
 .. autoattribute:: Settings.autotune_random_seed
 
@@ -511,23 +513,27 @@ def my_kernel(x: torch.Tensor) -> torch.Tensor:
 
    Validate each candidate configuration against a baseline output before accepting it. A NaN that matches a NaN at the same position counts as accurate; a NaN on one side only does not. Default is ``True``. Controlled by ``HELION_AUTOTUNE_ACCURACY_CHECK``.
 
+   With the default baseline and tolerances, an fp16 or bf16 tensor leaf of the output or a written argument that fails the elementwise comparison gets a second check. Each error may exceed its local tolerance by up to one unit in the last place (ULP) at the largest finite magnitude in the baseline tensor. This extra allowance is capped at eight times the RMS-scaled absolute tolerance. The whole tensor's relative L2 error must be at most one unit roundoff (``eps/2``). This can admit small isolated errors. NaNs and infinities must still match. Tensors inside opaque dataclasses and callback captures keep the elementwise comparison.
+
+   A second local run of the baseline on fresh copies of the inputs measures variation from unordered updates. If twice its relative L2 error is below 1 (the error of an all-zero result against a nonzero baseline), each limit is the larger of its original value and twice the corresponding measurement (maximum excess or relative L2 error). Calibration is skipped for distributed kernels, kernels that draw fresh random seeds, kernels whose output shapes depend on a tuned block size and out-of-memory failures. Setting either baseline tolerance, a custom baseline or a custom check disables both the extra run and the roundoff allowance. Handoff evaluation keeps the elementwise comparison.
+
    Before the runs the check judges, the free blocks of PyTorch's caching CUDA allocator are filled with a poison byte, so that a config that reads an output before writing it does not pass on values an earlier run left in the memory it recycles. This covers the baseline runs (the execution default's, where it differs, and the autotuning reference config's) and each candidate where the allocator is PyTorch's own in its default configuration; under a configured allocator (``PYTORCH_ALLOC_CONF`` settings, a memory pool of the caller, expandable segments) the poison is partial, and a baseline computed by ``autotune_baseline_fn`` is not preceded by it. Under an allocator backend that is not PyTorch's own (``backend:cudaMallocAsync``, a pluggable allocator) freed-memory poisoning before the accuracy-checked runs of that process is skipped, because its allocator lists no blocks: those runs are judged without it, and the first search of the process logs a warning that names the backend. A backend chosen in ``PYTORCH_ALLOC_CONF`` is the benchmark worker's too; an allocator installed with ``torch.cuda.memory.change_current_allocator`` is not, and the candidates the worker checks are then poisoned as under PyTorch's own allocator.
 
 .. autoattribute:: Settings.autotune_baseline_atol
 
-   Absolute tolerance for baseline output comparison during autotune accuracy checks. Default is ``1e-2``.
+   Absolute tolerance for baseline output comparison during autotune accuracy checks. For floating-point tensors the default is ``1e-2 * max(1, rms(baseline))`` per tensor, including when only the relative tolerance is set. Both tolerances default to zero under ``autotune_fp8_accuracy="bitwise"`` only when every tensor of the outputs and of the arguments that the baseline wrote is fp8 and neither tolerance is set. (A tensor given to an opaque op such as ``hl.inline_triton`` counts as written.) An explicit absolute tolerance disables this scaling.
 
 .. autoattribute:: Settings.autotune_baseline_rtol
 
-   Relative tolerance for baseline output comparison during autotune accuracy checks. Default is ``1e-2``.
+   Relative tolerance for baseline output comparison during autotune accuracy checks. The default is ``1e-2``, with the same all-fp8 exception as ``autotune_baseline_atol``.
 
 .. autoattribute:: Settings.autotune_baseline_accuracy_check_fn
 
-   Replaces the default accuracy check (and the ``autotune_baseline_atol`` / ``autotune_baseline_rtol`` tolerances and the ``autotune_fp8_accuracy`` mode) with ``check(actual, expected)``, which raises ``AssertionError`` to reject a candidate. :class:`helion.autotuner.AccuracyCheck` builds one from tolerances and an fp8 mode of its own (``fp8_accuracy``, ``"ulp"`` by default), optionally scaling ``atol`` by each output's rms or peak magnitude; the autotune cache keys it by its fields, so a tuned config is reused only under an equal check. An arbitrary callback is not part of the cache key, and makes CuTe flash autotune results one-shot. Default is ``None``.
+   Replaces the default accuracy check (and the ``autotune_baseline_atol`` / ``autotune_baseline_rtol`` tolerances and the ``autotune_fp8_accuracy`` mode) with ``check(actual, expected)``, which raises ``AssertionError`` to reject a candidate. :class:`helion.autotuner.AccuracyCheck` builds one from tolerances and an fp8 mode of its own (``fp8_accuracy``, ``"ulp"`` by default), optionally scaling ``atol`` by each output's rms or peak magnitude; the autotune cache keys it by its fields, so a tuned config is reused only under an equal check. Ordinary searches distinguish the presence of an arbitrary callback from the default check. Its identity is not fingerprinted. CuTe flash autotune results with such a callback are one-shot. Default is ``None``.
 
 .. autoattribute:: Settings.autotune_fp8_accuracy
 
-   How autotune accuracy checks compare fp8 output tensors against the baseline. ``"ulp"`` (default) compares dequantized values: each finite element must lie within one fp8 ulp plus the tolerances (a ``float8_e8m0fnu`` element within one exponent step, without the tolerances), NaN and infinite elements must match exactly, and the one-ulp differences must not be systematically one-directional. ``"bitwise"`` requires identical bytes whenever every output is fp8 and no explicit tolerance is set. Explicit zero tolerances (``autotune_baseline_atol=0`` with ``autotune_baseline_rtol=0``) select ``"bitwise"`` whatever this setting says. Ignored when ``autotune_baseline_accuracy_check_fn`` is set: that check replaces the default one (an :class:`helion.autotuner.AccuracyCheck` compares fp8 outputs by its own ``fp8_accuracy``). Controlled by ``HELION_AUTOTUNE_FP8_ACCURACY``.
+   How autotune accuracy checks compare fp8 output tensors against the baseline. ``"ulp"`` (default) compares dequantized values: each finite element must lie within one fp8 ulp plus the tolerances (a ``float8_e8m0fnu`` element within one exponent step, without the tolerances), NaN and infinite elements must match exactly, and the one-ulp differences must not be systematically one-directional. ``"bitwise"`` requires identical bytes whenever every output, and every argument that the baseline wrote, is fp8 and no explicit tolerance is set. (A tensor given to an opaque op such as ``hl.inline_triton`` counts as written.) Explicit zero tolerances (``autotune_baseline_atol=0`` with ``autotune_baseline_rtol=0``) select ``"bitwise"`` whatever this setting says. Ignored when ``autotune_baseline_accuracy_check_fn`` is set: that check replaces the default one (an :class:`helion.autotuner.AccuracyCheck` compares fp8 outputs by its own ``fp8_accuracy``). Controlled by ``HELION_AUTOTUNE_FP8_ACCURACY``.
 
 .. autoattribute:: Settings.autotune_search_acf
 
@@ -615,6 +621,7 @@ See :class:`helion.autotuner.LocalAutotuneCache` for details on cache keys and b
 .. autoattribute:: Settings.debug_dtype_asserts
 
    Emit ``tl.static_assert`` dtype checks after each lowering step. Default is ``False``. Controlled by ``HELION_DEBUG_DTYPE_ASSERTS``.
+   A combine function that is traced on one-element vectors gets none: in a scan over several dimensions they stand in for slices, whose values can have other dtypes.
 ```
 
 ### Device Execution Modes
@@ -716,7 +723,7 @@ Built-in values for ``HELION_AUTOTUNER`` include ``"LFBOTreeSearch"`` (default; 
 | ``HELION_CUTE_RNG_STREAM`` | ``cute_rng_stream`` | CuTe RNG policy: ``auto``, ``word0`` or ``philox4``. |
 | ``HELION_CUTE_GRAPH_CSE`` | ``cute_graph_cse`` | Set to ``0`` to keep duplicate reductions (and the pure chains between them) of the traced device IR as traced on CuTe, for bisecting structural-matcher regressions. Default ``1``; results are bitwise identical either way. |
 | ``HELION_CUTE_EXACT_DIVISION`` | ``cute_exact_division`` | Set to ``1`` for IEEE round-to-nearest fp32 division on CuTe (eager's quotient bit for bit; a division by a loop-invariant scalar goes through the hoisted Markstein sequence). Default ``0``: ``div.full.f32``, within 2 ulp, bit for bit the Triton backend's division. |
-| ``HELION_CUTE_PTXAS_OPT_LEVEL`` | ``cute_ptxas_opt_level`` | CuTe only. Set to ``0``-``3`` to assemble every CuTe kernel at that ptxas ``-O`` level. Default unset: ptxas's own ``-O3``. helion.inductor sets ``2`` on kernels that store the parts of a complex output. |
+| ``HELION_CUTE_PTXAS_OPT_LEVEL`` | ``cute_ptxas_opt_level`` | CuTe only. Set to ``0``-``3`` to assemble every CuTe kernel at that ptxas ``-O`` level. Default unset: ptxas's own ``-O3``. |
 | ``HELION_CUTE_PROMOTE_HALF_ATOMIC_OUTPUTS`` | ``cute_promote_half_atomic_outputs`` | Set to ``1`` to accumulate a fresh float16 ``hl.atomic_add`` output in float32 and cast once on return (more accurate, one extra kernel per call, differs from the Triton backend). Default ``0``: add into the float16 storage with native packed half reductions. |
 | ``HELION_AUTOTUNE_RANDOM_SEED`` | ``autotune_random_seed`` | Seed used for randomized autotuning searches. |
 | ``HELION_AUTOTUNE_MAX_GENERATIONS`` | ``autotune_max_generations`` | Upper bound on generations for Pattern Search and Differential Evolution. ``HeuristicSearch`` runs until it converges when this is set, at most that many generations of 40 timed configs and at least one (also for ``0``); it is the default search on the CuTe backend at ``quick`` effort, but for the kernels that keep ``LFBOTreeSearch`` there, whose generations this caps (see {doc}`autotuner`). |
@@ -750,7 +757,7 @@ Built-in values for ``HELION_AUTOTUNER`` include ``"LFBOTreeSearch"`` (default; 
 | ``HELION_OUTPUT_ORIGIN_LINES`` | ``output_origin_lines`` | Include ``# src[...]`` comments in generated code; set to ``0`` to disable. |
 | ``HELION_IGNORE_WARNINGS`` | ``ignore_warnings`` | Comma-separated warning names defined in ``helion.exc`` to suppress. |
 | ``HELION_ALLOW_WARP_SPECIALIZE`` | ``allow_warp_specialize`` | Permit warp-specialized code generation for ``tl.range``. |
-| ``HELION_DEBUG_DTYPE_ASSERTS`` | ``debug_dtype_asserts`` | Inject dtype assertions after each lowering step. |
+| ``HELION_DEBUG_DTYPE_ASSERTS`` | ``debug_dtype_asserts`` | Inject dtype assertions after each lowering step, except in a combine function that is traced on one-element vectors. |
 | ``HELION_INTERPRET`` | ``ref_mode`` | Run kernels through the reference interpreter when set to ``1`` (maps to ``RefMode.EAGER``). |
 | ``HELION_AUTOTUNER`` | ``default_autotuner_fn`` | Select which autotuner implementation to instantiate. Default is ``"LFBOTreeSearch"``; on the CuTe backend at ``quick`` effort it is ``"HeuristicSearch"`` with the 100 timed configs of ``full`` effort (not for the kernel of a process group, nor for a kernel that another kernel of its sequence runs right behind or that its graph calls back to back: they keep ``"LFBOTreeSearch"``), and ``HELION_AUTOTUNER=LFBOTreeSearch`` selects the search that ran there before. A search named here is built from the effort profile: ``"HeuristicSearch"`` at ``quick`` effort times 10 configs. Other options: ``"LFBOPatternSearch"``, ``"DESurrogateHybrid"``, ``"PatternSearch"``, ``"DifferentialEvolutionSearch"``, ``"FiniteSearch"``, ``"HeuristicSearch"``, ``"RandomSearch"``, ``"LLMGuidedSearch"``, ``"LLMSeededSearch"``, ``"LLMSeededLFBOTreeSearch"``. See :doc:`autotuner` for LLM configuration. |
 

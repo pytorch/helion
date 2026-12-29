@@ -8,31 +8,49 @@ from typing import cast
 from ... import exc
 from ..ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
 from ..ast_read_writes import ReadWrites
+from ..ast_read_writes import binding_names
+from ..ast_read_writes import target_names
 from ..tile_strategy import _clone_lane_loop_with_body
 from ._ast_pass_utils import _PURE_RELOCATABLE_NAMES
 from ._ast_pass_utils import _is_proven_relocatable_assignment
 from ._ast_pass_utils import _is_proven_relocatable_call
 from ._ast_pass_utils import assigned_name
-from ._ast_pass_utils import block_uniform_scalar
 from ._ast_pass_utils import call_path_str
+from ._ast_pass_utils import names_read
+from ._ast_pass_utils import nontrivial_rename_names
 from .lane_loops.markers import _dtype_ctor_from_identity
 from .lane_loops.markers import _find_lane_reduce_call
 from .lane_loops.markers import _grouped_warp_reduce_expr
 from .lane_loops.markers import _is_lane_reduce_marker_assign
 from .lane_loops.markers import _static_lane_loop_extent
 from .lane_loops.markers import set_marker_owner
-from .lane_loops.owner_guards import _is_proven_uniform_name
+from .lane_loops.owner_guards import _SCALAR_CASTS
+from .lane_loops.owner_guards import _bound_names
+from .lane_loops.owner_guards import _guard_stmt_with_owner
+from .lane_loops.owner_guards import _is_block_uniform_scalar
+from .lane_loops.owner_guards import _lane_reduction_owner_exprs_for_statement
+from .lane_loops.owner_guards import _memory_write_calls
+from .lane_loops.owner_guards import _scalar_uniform_names
+from .lane_loops.owner_guards import _statement_provenance_before
+from .lane_loops.owner_guards import _uniform_loop_target
+from .lane_loops.owner_guards import _uniform_names_within
 from .lane_loops.owner_guards import _update_proven_uniform_names
 from .lane_loops.owner_guards import _update_scalar_definitions
 from .lane_loops.owner_guards import _update_thread_axis_names
+from .lane_loops.split import _forward_live_names
+from .lane_loops.split import _guard_read_roots
+from .lane_loops.split import _is_isolated_plain_store
 from .lane_loops.split import _lane_varying_names
 from .lane_loops.split import _split_one_lane_loop
 from .lane_loops.split import _validate_owned_lane_carry_schedule
 from .lane_loops.split import _validate_renamed_lane_carries
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
     from collections.abc import Mapping
     from collections.abc import Sequence
+
+    from .lane_loops.markers import _LaneReduceMarker
 
 _PROTECTED_GLOBALS = {
     "cutlass",
@@ -42,24 +60,6 @@ _PROTECTED_GLOBALS = {
     "range",
     "_helion_lane_reduce",
     *(name.partition(".")[0] for name in _PURE_RELOCATABLE_NAMES),
-}
-_SCALAR_CASTS = {
-    f"cutlass.{name}"
-    for name in (
-        "Boolean",
-        "Int8",
-        "Int16",
-        "Int32",
-        "Int64",
-        "Uint8",
-        "Uint16",
-        "Uint32",
-        "Uint64",
-        "Float16",
-        "BFloat16",
-        "Float32",
-        "Float64",
-    )
 }
 
 
@@ -156,13 +156,6 @@ def _resolve_physical_reductions(
     ):
         return
 
-    allowed_calls = _SCALAR_CASTS | {"range", "cute.arch.block_idx"}
-
-    def uniform(expr: ast.AST, names: set[str]) -> bool:
-        return block_uniform_scalar(
-            expr, lambda name: _is_proven_uniform_name(name, names), allowed_calls
-        )
-
     def visit(statements: Sequence[ast.AST], names: set[str], complete: bool) -> None:
         for stmt in statements:
             marker = _is_lane_reduce_marker_assign(stmt)
@@ -200,31 +193,28 @@ def _resolve_physical_reductions(
                         stmt.value = ast.parse(
                             marker.finalize_expr(reduced), mode="eval"
                         ).body
-            writes = set(ReadWrites.from_ast(stmt).writes)
-            written = {rename_groups.get(name, name) for name in writes}
+            rw = ReadWrites.from_ast(stmt)
+            writes = set(rw.writes)
+            written = {rename_groups.get(name, name) for name in _bound_names(stmt, rw)}
             unwritten = {
                 name for name in names if rename_groups.get(name, name) not in written
             }
             if isinstance(stmt, ast.For):
-                child_names = set(unwritten)
-                loop_uniform = (
-                    uniform(stmt.iter, names)
-                    and isinstance(stmt.target, ast.Name)
-                    and getattr(stmt, HELION_LANE_LOOP_VAR_ATTR, None) is None
+                loop_uniform = _uniform_loop_target(stmt, names) is not None
+                visit(
+                    stmt.body,
+                    _uniform_names_within(stmt, "body", names, rename_groups),
+                    complete and loop_uniform,
                 )
-                if loop_uniform:
-                    assert isinstance(stmt.target, ast.Name)
-                    child_names.add(stmt.target.id)
-                visit(stmt.body, child_names, complete and loop_uniform)
                 visit(stmt.orelse, set(unwritten), False)
             elif isinstance(stmt, ast.If):
-                branch_uniform = uniform(stmt.test, names)
+                branch_uniform = _is_block_uniform_scalar(stmt.test, names)
                 visit(stmt.body, set(unwritten), complete and branch_uniform)
                 visit(stmt.orelse, set(unwritten), complete and branch_uniform)
             elif (
                 isinstance(stmt, ast.Assign)
                 and all(isinstance(target, ast.Name) for target in stmt.targets)
-                and uniform(stmt.value, names)
+                and _is_block_uniform_scalar(stmt.value, names)
             ):
                 names.update(writes)
                 continue
@@ -244,10 +234,11 @@ def normalize_nested_lane_reductions(
     """Finish an inner lane reduction before an enclosing lane consumes it.
 
     A nested pair of reductions initially shares the innermost scalar body.
-    Only a pure suffix depending on the completed inner reduction may move to
-    the directly enclosing lane. The ordinary splitter proves and lowers the
-    inner reduction, and its carry checks still apply to the complete body.
-    Every other ownership mismatch is left for the strict owner validator.
+    Only a suffix that computes with the completed inner reduction, and stores
+    what it computes, may move to the directly enclosing lane. The ordinary
+    splitter proves and lowers the inner reduction, and its carry checks still
+    apply to the complete body. Every other ownership mismatch is left for the
+    strict owner validator.
     """
     # Without a marker there is no reduction to move. Avoid building scalar
     # dependency state for ordinary generated loops; their owner validation
@@ -261,11 +252,13 @@ def normalize_nested_lane_reductions(
         for node in ast.walk(top)
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
     } & _PROTECTED_GLOBALS
+    renamed = _names_that_depend_on(nontrivial_rename_names(rename_groups), body)
 
     def visit(
         statements: list[ast.AST],
         parent_lane: str | None,
         uniform: set[str],
+        scalar: set[str],
         thread_axes: dict[str, frozenset[int]],
         definitions: dict[str, ast.AST],
     ) -> list[ast.AST]:
@@ -288,7 +281,12 @@ def normalize_nested_lane_reductions(
                         visit(
                             children,
                             lane if is_lane and field == "body" else None,
-                            set(uniform),
+                            _uniform_names_within(
+                                statement, field, uniform, rename_groups, scalar
+                            ),
+                            _uniform_names_within(
+                                statement, field, scalar, rename_groups
+                            ),
                             dict(thread_axes),
                             dict(definitions),
                         ),
@@ -306,16 +304,26 @@ def normalize_nested_lane_reductions(
                         definitions,
                         rename_groups,
                         shadowed_globals,
+                        renamed,
                     )
                 )
             else:
                 result.append(statement)
             _update_proven_uniform_names(statement, uniform, rename_groups)
+            scalar = _scalar_uniform_names([statement], scalar, rename_groups)
             _update_thread_axis_names(statement, thread_axes)
             _update_scalar_definitions(statement, definitions)
         return result
 
-    return visit(body, None, set(uniform_names), {}, {})
+    # ``uniform_names`` (the kernel arguments, the preamble's scalars) also
+    # seed the scalar rule that alone proves a loop's iterator.
+    return visit(body, None, set(uniform_names), set(uniform_names), {}, {})
+
+
+def _reject_schedule() -> NoReturn:
+    raise exc.BackendUnsupported(
+        "cute", "nested reduction has no complete enclosing-lane schedule"
+    )
 
 
 def _normalize_one(
@@ -329,6 +337,7 @@ def _normalize_one(
     definitions: dict[str, ast.AST],
     renames: dict[str, str],
     shadowed_globals: set[str],
+    renamed: set[str],
 ) -> list[ast.AST]:
     markers = {
         index: marker
@@ -342,11 +351,6 @@ def _normalize_one(
     }
     if not foreign:
         return [loop]
-
-    def reject() -> NoReturn:
-        raise exc.BackendUnsupported(
-            "cute", "nested reduction has no complete enclosing-lane schedule"
-        )
 
     own = {
         index: marker for index, marker in markers.items() if marker.owner_lane == lane
@@ -368,26 +372,47 @@ def _normalize_one(
         return [loop]
     cut = max(own) + 1
     if min(foreign) < cut:
-        reject()
+        _reject_schedule()
 
-    # This path has no conditional definitions, repeated bindings, nested
-    # control flow, or mutable state. Each marker has a simple scalar input;
-    # only known pure casts may wrap it. Reads of tensor data stay in the
-    # complete inner reduction slice and are never moved into the suffix.
+    # This path has no conditional definitions, repeated bindings, or mutable
+    # local state. Each marker has a simple scalar input; only known pure casts
+    # may wrap it. Reads of tensor data stay in the complete inner reduction
+    # slice and are never moved into the suffix. The suffix may store what it
+    # computes, also under masks:
+    #
+    #     sum_2 = _helion_lane_reduce(sum_1, ..., owner_lane="lane_2")
+    #     if mask_1:
+    #         (out.iterator + ...).store(sum_2)
     writes: set[str] = set()
+    stores = {
+        index
+        for index, statement in enumerate(loop.body)
+        if index >= cut and _is_relocatable_store(statement)
+    }
     for index, statement in enumerate(loop.body):
+        if index in stores:
+            # Which thread stores goes by the names as they are spelled here, and
+            # a name that the final rename merges with another may hold what the
+            # other was given.
+            if renamed & {*ReadWrites.from_ast(statement).reads}:
+                _reject_schedule()
+            continue
         name = assigned_name(statement)
         if name is None or name in writes or name == lane:
-            reject()
+            _reject_schedule()
         writes.add(name)
         marker = markers.get(index)
         if marker is None:
             if not _is_proven_relocatable_assignment(statement, allow_load=index < cut):
-                reject()
+                _reject_schedule()
+            if stores and index >= cut:
+                assert isinstance(statement, ast.Assign)
+                if _guard_read_roots([], statement.value) != frozenset():
+                    _reject_schedule()
         else:
             marker_call = _find_lane_reduce_call(statement)
             if not isinstance(ast.parse(marker.input_name, mode="eval").body, ast.Name):
-                reject()
+                _reject_schedule()
             assert isinstance(statement, ast.Assign)
             wrapper = statement.value
             while wrapper is not marker_call:
@@ -397,7 +422,7 @@ def _normalize_one(
                     or len(wrapper.args) != 1
                     or wrapper.keywords
                 ):
-                    reject()
+                    _reject_schedule()
                 wrapper = wrapper.args[0]
             for node in ast.walk(statement):
                 if (
@@ -405,27 +430,24 @@ def _normalize_one(
                     and node is not marker_call
                     and not _is_proven_relocatable_call(node, allow_load=False)
                 ):
-                    reject()
+                    _reject_schedule()
 
     original: list[ast.AST] = list(loop.body)
     phase2 = [statement for index, statement in enumerate(original) if index not in own]
-    varying = {lane, *_lane_varying_names(phase2, lane)}
+    varying = {lane, *_lane_varying_names(phase2, lane, renames)}
     suffix = original[cut:]
     if any(
-        (
-            set(ReadWrites.from_ast(statement).reads)
-            | set(ReadWrites.from_ast(statement).writes)
-        )
-        & varying
+        renames.get(name, name) in varying
         for statement in suffix
+        for name in ReadWrites.from_ast(statement)
     ):
-        reject()
+        _reject_schedule()
 
     dependent = {marker.result_var for marker in own.values()}
     for index, statement in enumerate(original[cut:], start=cut):
         reads = set(ReadWrites.from_ast(statement).reads)
         if index in foreign and foreign[index].input_name not in dependent:
-            reject()
+            _reject_schedule()
         if reads & dependent:
             dependent.update(ReadWrites.from_ast(statement).writes)
 
@@ -441,6 +463,93 @@ def _normalize_one(
         definitions,
         renames,
     )
-    result = [*lowered, *suffix]
+    result = [
+        *lowered,
+        *_with_one_writer(original, cut, own, thread_axes, definitions, renames),
+    ]
     _validate_owned_lane_carry_schedule(original, result, lane, set(own), renames)
     return result
+
+
+def _is_relocatable_store(statement: ast.AST) -> bool:
+    """Whether ``statement`` is one plain store, possibly under masks, whose
+    masks, address and value are computed without a load, ``x.iterator[0]``
+    included."""
+    if not _is_isolated_plain_store(statement):
+        return False
+    (store,) = _memory_write_calls(statement)
+    parts = [node.test for node in ast.walk(statement) if isinstance(node, ast.If)]
+    parts += store.args
+    if isinstance(store.func, ast.Attribute):
+        parts.append(store.func.value)
+    return not store.keywords and all(
+        _guard_read_roots([], part) == frozenset() for part in parts
+    )
+
+
+def _names_that_depend_on(roots: Collection[str], body: list[ast.AST]) -> set[str]:
+    """``roots`` and the names whose value depends on one of them, wherever in
+    ``body``: through assignments, and through the tests and the iterators of the
+    statements around them."""
+    found = {*roots}
+    if not found:
+        return found
+    read_by: dict[str, set[str]] = {}
+
+    def collect(statements: Sequence[ast.AST], around: set[str]) -> None:
+        for statement in statements:
+            if isinstance(statement, (ast.For, ast.If, ast.While)):
+                is_loop = isinstance(statement, ast.For)
+                head = statement.iter if is_loop else statement.test
+                reads = around | names_read(head)
+                bound = target_names(statement.target) if is_loop else set()
+                collect([*statement.body, *statement.orelse], reads)
+            else:
+                effects = ReadWrites.from_ast(statement)
+                reads = around | {*effects.reads}
+                bound = {*effects.writes} | binding_names(statement)
+            for name in reads:
+                read_by.setdefault(name, set()).update(bound)
+
+    collect(body, set())
+    left = [*found]
+    while left:
+        new = read_by.get(left.pop(), set()) - found
+        found |= new
+        left.extend(new)
+    return found
+
+
+def _with_one_writer(
+    body: list[ast.AST],
+    cut: int,
+    markers: Mapping[int, _LaneReduceMarker],
+    thread_axes: dict[str, frozenset[int]],
+    definitions: dict[str, ast.AST],
+    renames: dict[str, str],
+) -> list[ast.AST]:
+    """The statements of ``body`` from ``cut`` on, where one of the threads that
+    hold the result of a reduction of ``markers`` stores it, as for a store that
+    stays in the loop of the reduction."""
+    owned = [*markers.items()]
+    dependencies = [
+        (marker, _forward_live_names(body, {marker.result_var})) for _, marker in owned
+    ]
+    axes_before, definitions_before = _statement_provenance_before(
+        body, thread_axes, definitions, renames
+    )
+    return [
+        _guard_stmt_with_owner(
+            statement,
+            _lane_reduction_owner_exprs_for_statement(
+                statement,
+                owned,
+                dependencies,
+                axes_before[id(statement)],
+                definitions_before[id(statement)],
+            ),
+        )
+        if _is_isolated_plain_store(statement)
+        else statement
+        for statement in body[cut:]
+    ]

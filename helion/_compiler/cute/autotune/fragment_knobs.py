@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING
 from typing import ClassVar
 from typing import cast
 
+import sympy
 import torch
 from torch.fx import Node
 
@@ -48,8 +49,13 @@ from ....language import memory_ops
 from ....language import scan_ops
 from ....runtime.config import Config
 from ...autotuner_heuristics.registry import AutotunerHeuristic
+from ...compile_environment import FixedBlockSizeSource
 from ..fragment_dot_support import fragment_half_dot_supported
 from ..fragment_launch import fragment_option_fits_shared_block
+from ..fragment_storage import configured_fragment_expr
+from ..producer_cache import producer_cache_candidates
+from ..producer_cache import pure_producer
+from ..producer_cache import shares_row_values
 from ..state import cute_env_state
 from .config_keys import CUTE_FRAGMENT_KEYS
 from .heuristics import cute_fragment_bounded_gather
@@ -63,6 +69,8 @@ from .heuristics.cute_fragment_common import fragment_root_regions
 from .heuristics.cute_fragment_reduction import MODES as REDUCTION_MODES
 from .heuristics.cute_fragment_reduction import fragment_warp_reduction_supported
 from .heuristics.cute_fragment_reduction import reduction_modes
+from .heuristics.cute_fragment_register_lanes import CHOICES as REGISTER_LANE_CHOICES
+from .heuristics.cute_fragment_register_lanes import OFF as REGISTER_LANES_OFF
 from .heuristics.cute_fragment_resources import fragment_resource_carrier
 from .heuristics.cute_fragment_scan_exports import validate_scan_exports
 from .heuristics.cute_fragment_warp_producer_regions import (
@@ -74,6 +82,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Collection
     from collections.abc import Iterable
+    from collections.abc import Sequence
 
     from torch.fx import Graph
 
@@ -537,6 +546,52 @@ def _min_threads_plan(
     return plan
 
 
+def _register_plan(ctx: CoverageContext, carrier: Carrier) -> CoveragePlan | None:
+    """Every witness's block holds the largest value of the root in registers.
+
+    It has two warps at least, so that the sums over warps can ride on it.
+    """
+    from ..fragment_registers import block_threads_for
+
+    spec = ctx.spec
+    sizes = list(cast("Iterable[int]", carrier.config.config.get("block_sizes", ())))
+
+    def width(block: int) -> int | None:
+        value = spec.block_sizes.config_get(sizes, block, None)
+        return value if isinstance(value, int) else None
+
+    host = ctx.device_ir.host_function
+    assert host is not None
+    with host:
+        threads = max(
+            block_threads_for(
+                ctx.env,
+                region.graphs,
+                width,
+                [count for count in cute_fragment_threads.THREADS if count >= 64],
+            )
+            for region in fragment_regions(ctx.device_ir)
+            if region.root in spec.cute_fragment_register_lanes_root_ids
+        )
+
+    def on_block(config: Config) -> Config:
+        return Config.from_dict(
+            deepcopy(config.config) | {"cute_fragment_threads": threads}
+        )
+
+    dependencies = carrier.dependencies
+    if threads != 128:
+        dependency = _thread_group_dependency(ctx, threads)
+        if dependency is None:
+            return None
+        dependencies = (dependency, *dependencies)
+    resource = ctx.resource_carrier
+    return _default_plan(
+        replace(ctx, resource_carrier=None if resource is None else on_block(resource)),
+        replace(carrier, config=on_block(carrier.config), dependencies=dependencies),
+    )
+
+
 def _stripped_plan(ctx: CoverageContext, carrier: Carrier) -> CoveragePlan | None:
     """The effective config with the knob on, stripped of the knob, is the witness."""
     generation = ctx.spec.create_config_generation()
@@ -807,6 +862,12 @@ def _nodes(region: FragmentRegion) -> Iterable[Node]:
         yield from info.graph.nodes
 
 
+def _holds_registers(env: CompileEnvironment, region: FragmentRegion) -> bool:
+    from ..fragment_registers import register_layout_supported
+
+    return register_layout_supported(env, region.graphs, allow_unbound=True)
+
+
 def _has_scan(env: CompileEnvironment, region: FragmentRegion) -> bool:
     return any(node.target is scan_ops._associative_scan for node in _nodes(region))
 
@@ -832,12 +893,39 @@ def _has_lane_private_load(env: CompileEnvironment, region: FragmentRegion) -> b
     )
 
 
-def _has_producer_cache_candidates(
-    env: CompileEnvironment, region: FragmentRegion
-) -> bool:
-    from ..producer_cache import producer_cache_candidates
+def _has_row_values(env: CompileEnvironment, graphs: Sequence[GraphInfo]) -> bool:
+    """Whether some costly value of a root is read by many elements, at the largest
+    blocks that a config can choose (``producer_cache_candidates``).  A block size that
+    the kernel computes from a tunable counts as one element."""
 
-    return bool(producer_cache_candidates(region.root_graph))
+    def largest(block_id: int) -> int | torch.SymInt | None:
+        source = env.block_sizes[block_id].block_size_source
+        if isinstance(source, FixedBlockSizeSource):
+            return source.value
+        specs = env.config_spec.block_sizes
+        if block_id not in specs.valid_block_ids():
+            return None
+        return specs.block_id_lookup(block_id).max_size
+
+    def extent(size: object) -> int:
+        if isinstance(size, int):
+            return size
+        expression = size._sympy_() if isinstance(size, torch.SymInt) else size
+        resolved = env.specialize_expr(
+            sympy.sympify(
+                configured_fragment_expr(env, cast("sympy.Basic", expression), largest)
+            )
+        )
+        # (An extent of the launch, or one computed from a tunable: as if one element.)
+        return int(resolved) if resolved.is_number else 1
+
+    def shape(sizes: object) -> tuple[int, ...]:
+        return tuple(extent(size) for size in cast("Iterable[object]", sizes))
+
+    return shares_row_values(graphs) and any(
+        producer_cache_candidates(info.graph, shape, several=False, row_values=True)
+        for info in graphs
+    )
 
 
 def _private_int32_updates(
@@ -1038,9 +1126,22 @@ def _kernel_has_warp_reduction(env: CompileEnvironment, ir: DeviceIR) -> bool:
 def _kernel_has_producer_cache_candidates(
     env: CompileEnvironment, ir: DeviceIR
 ) -> bool:
-    from ..producer_cache import producer_cache_candidates
-
     return any(producer_cache_candidates(info.graph) for info in ir.graphs)
+
+
+def _producer_cache_roots(env: CompileEnvironment, ir: DeviceIR) -> RootFacts:
+    return RootFacts(
+        frozenset(
+            region.root
+            for region in fragment_regions(ir)
+            if fragment_supported(env, region)
+            and (
+                producer_cache_candidates(region.root_graph)
+                or _has_row_values(env, region.graphs)
+            )
+        ),
+        specialized=_kernel_has_producer_cache_candidates(env, ir),
+    )
 
 
 # --------------------------------------------------------------------------
@@ -1428,7 +1529,7 @@ def _topk_network_roots(env: CompileEnvironment, ir: DeviceIR) -> RootFacts:
     from ..selection.ordered_selection import is_ordered_selection
     from ..selection.ordered_selection import ordered_selection_args
     from ..selection.ordered_selection import selection_values_only
-    from ..selection.topk import match_topk_root
+    from ..selection.topk import register_topk_owns_root
 
     roots = set()
     cta_roots = set()
@@ -1443,12 +1544,10 @@ def _topk_network_roots(env: CompileEnvironment, ir: DeviceIR) -> RootFacts:
     for region in regions:
         # Preserve the native row owner, including its late layout and alias
         # guards. This coordinate belongs only to fragment roots.
-        if (
-            match_topk_root(
-                region.graphs,
-                noncanonical_block_ids=ir.noncanonical_task_origin_block_ids,
-            )
-            is not None
+        if register_topk_owns_root(
+            env,
+            region.graphs,
+            noncanonical_block_ids=ir.noncanonical_task_origin_block_ids,
         ):
             continue
         # A complete intrinsic owner keeps the existing in-place contract.
@@ -1504,7 +1603,6 @@ def _topk_network_roots(env: CompileEnvironment, ir: DeviceIR) -> RootFacts:
 
 def _register_producer_roots(env: CompileEnvironment, ir: DeviceIR) -> RootFacts:
     """Snapshot roots with a costly pure producer feeding several consumers."""
-    from ..producer_cache import pure_producer
     from ..register_snapshots import snapshot_chains
 
     roots = set()
@@ -1607,6 +1705,30 @@ REGISTER_LOADS = FragmentKnob(
     root_ids_attr="cute_fragment_register_load_root_ids",
     coverage=KnobCoverage(rollback=False, plan=_thread_coupled_plan(None)),
 )
+REGISTER_LANES = FragmentKnob(
+    "cute_fragment_register_lanes",
+    "register_lanes",
+    115,
+    (discovery_supported, _holds_registers),
+    coverage=KnobCoverage(
+        domain=REGISTER_LANE_CHOICES,
+        legacy=REGISTER_LANES_OFF,
+        # A root whose values have one axis takes all 32 lanes for it.
+        witness_values=(16, 4, 32),
+        resource=False,
+        plan=_register_plan,
+    ),
+)
+REGISTER_WARP_SUMS = FragmentKnob(
+    "cute_fragment_register_warp_sums",
+    "register_warp_sums",
+    116,
+    (discovery_supported, _holds_registers),
+    root_ids_attr="cute_fragment_register_lanes_root_ids",
+    coverage=KnobCoverage(
+        carrier=_parent_carrier(("cute_fragment_register_lanes", 1)), resource=False
+    ),
+)
 WARP_RESULTS = FragmentKnob(
     "cute_fragment_warp_results",
     "warp_results",
@@ -1622,8 +1744,7 @@ PRODUCER_CACHE = FragmentKnob(
     "cute_fragment_producer_cache",
     "producer_cache",
     66,
-    (fragment_supported, _has_producer_cache_candidates),
-    precheck=_kernel_has_producer_cache_candidates,
+    roots=_producer_cache_roots,
     coverage=KnobCoverage(rollback=False, resource_override=_producer_cache_resource),
 )
 WARP_SCAN = FragmentKnob(
@@ -1908,6 +2029,8 @@ FRAGMENT_KNOBS: tuple[FragmentKnob, ...] = (
     WARP_PRODUCER_REGIONS,
     BOUNDED_GATHER,
     PURE_PRODUCER_REGIONS,
+    REGISTER_LANES,
+    REGISTER_WARP_SUMS,
     HALF_MMA,
 )
 
@@ -1988,6 +2111,8 @@ CuteFragmentWarpProducerRegionsHeuristic = fragment_knob_heuristic(
     WARP_PRODUCER_REGIONS
 )
 CuteFragmentBoundedGatherHeuristic = fragment_knob_heuristic(BOUNDED_GATHER)
+CuteFragmentRegisterLanesHeuristic = fragment_knob_heuristic(REGISTER_LANES)
+CuteFragmentRegisterWarpSumsHeuristic = fragment_knob_heuristic(REGISTER_WARP_SUMS)
 CuteFragmentPureProducerRegionsHeuristic = fragment_knob_heuristic(
     PURE_PRODUCER_REGIONS
 )
@@ -2045,5 +2170,9 @@ register_fragment_warp_producer_regions_coverage = fragment_knob_registrar(
 register_fragment_bounded_gather_coverage = fragment_knob_registrar(BOUNDED_GATHER)
 register_fragment_pure_producer_regions_coverage = fragment_knob_registrar(
     PURE_PRODUCER_REGIONS
+)
+register_fragment_register_lanes_coverage = fragment_knob_registrar(REGISTER_LANES)
+register_fragment_register_warp_sums_coverage = fragment_knob_registrar(
+    REGISTER_WARP_SUMS
 )
 register_fragment_half_mma_coverage = fragment_knob_registrar(HALF_MMA)

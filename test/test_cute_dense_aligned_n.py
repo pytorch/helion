@@ -114,6 +114,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Iterator
 
+    from helion.runtime.kernel import Kernel
+
 cutlass = pytest.importorskip("cutlass")
 cute = pytest.importorskip("cutlass.cute")
 ir = pytest.importorskip("cutlass._mlir").ir
@@ -1876,6 +1878,17 @@ def test_an_n_major_b_runs_transposed_where_its_widths_tile_worse() -> None:
         )
 
 
+# The host copies operands off TMA's alignment, a small one along with a large one
+# (``stage_aligned_operands``). The transpose rules read the operands in place.
+_unstaged_mm_into = helion.kernel(
+    plain_mm_into.fn,
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    cute_stage_unaligned_operands=False,
+)
+
+
 def test_a_skinny_product_runs_transposed() -> None:
     # tcgen05_transposes_skinny_product (GB300: 152 SMs, 76 SM pairs) puts a
     # skinny M on the MMA's N side, which holds as few as 8 columns.
@@ -1974,7 +1987,7 @@ def test_a_skinny_product_runs_transposed() -> None:
         )
 
     def code(args: tuple[torch.Tensor, ...], block_sizes: list[int]) -> str:
-        bound = plain_mm_into._bind_isolated(args)
+        bound = _unstaged_mm_into._bind_isolated(args)
         return bound.to_code(helion.Config(block_sizes=block_sizes))
 
     # An operand TMA loads neither way round keeps the product as written,
@@ -1982,7 +1995,7 @@ def test_a_skinny_product_runs_transposed() -> None:
     # K-major B), a K-major b's columns b.T's (its K-major A). bf16
     # 32x768x768 stays on the warp-MMA family over a's rows sliced from
     # [32, 776] (1552 bytes apart), and as written over those from [32, 772]
-    # (1544 bytes: 24,576 elements, too few to stage) or an overlapping view
+    # (1544 bytes, if the host does not copy them) or an overlapping view
     # of strides (1, 1); 32x1280x960, past the family's latency-bound regime,
     # transposes over a's rows from [32, 968] as over contiguous ones, but
     # not over b's columns from [1280, 964] or of strides (1, 1).
@@ -2755,6 +2768,74 @@ def test_batched_tma_cache_hints_follow_the_load_slots() -> None:
                 )
 
 
+def test_batched_tma_hints_skip_the_residual() -> None:
+    @helion.kernel(backend="cute", static_shapes=True)
+    def bmm_add(
+        a: torch.Tensor,
+        b: torch.Tensor,
+        c: torch.Tensor,
+        early: hl.constexpr,
+        fixed: hl.constexpr,
+    ) -> torch.Tensor:
+        out = torch.empty_like(c)
+        for z, i, j in hl.tile(c.shape):
+            if early:
+                residual = c[z, i, j]
+            acc = hl.zeros([z, i, j], dtype=torch.float32)
+            for k in hl.tile(a.size(2)):
+                if fixed:
+                    x = hl.load(a, [z, i, k], eviction_policy="evict_first")
+                else:
+                    x = a[z, i, k]
+                acc = torch.baddbmm(acc, x, b[z, k, j])
+            if not early:
+                residual = c[z, i, j]
+            out[z, i, j] = acc + residual.float()
+        return out
+
+    args = tuple(torch.empty(4, 512, 512, dtype=torch.bfloat16) for _ in range(3))
+    key = "load_eviction_policies"
+    fingerprints = []
+    for early in (False, True):
+        bound = bmm_add._bind_isolated((*args, early, False))
+        spec = bound.config_spec
+        with bound.env:
+            fingerprints.append(spec.structural_fingerprint())
+            search = ConfigGeneration(spec)
+            seed = next(
+                cfg
+                for _, cfg in search.seed_flat_config_pairs()
+                if cfg.get("tcgen05_aux_load_mode") == "epi_tma"
+            )
+            expected = ["streaming", "streaming"]
+            expected.insert(0 if early else 2, "")
+            for policies in (["", "", ""], expected, ["streaming"] * 3):
+                validate_sparse_config_shape({key: policies}, config_spec=spec)
+                request = helion.Config.from_dict(seed.config | {key: policies})
+                chosen = search.unflatten(search.flatten(request))
+                assert spec.search_proposal(request, {})[0] == chosen
+                assert chosen.get(key) == (expected if any(policies) else None)
+        code = bound.to_code(chosen)
+        for operand in ("a", "b"):
+            assert any(
+                f"cute.copy(tma_atom_{operand}," in line
+                and "cache_policy=_cute_tma_l2_evict_first()" in line
+                for line in code.splitlines()
+            )
+        aux = [
+            line
+            for line in code.splitlines()
+            if "cute.copy(tcgen05_aux_tma_atom" in line
+        ]
+        assert aux and all("cache_policy=" not in line for line in aux)
+    assert fingerprints[0] == fingerprints[1]  # autotune_multi accepts either order.
+
+    # A fixed matrix input leaves two slots, but one belongs to the residual.
+    fixed = bmm_add._bind_isolated((*args, True, True))
+    with fixed.env:
+        assert key not in {d.name for d in fixed.config_spec.iter_search_dimensions()}
+
+
 def test_a_compute_bound_batch_keeps_its_default() -> None:
     # The batched model's lead takes the autotune-off default only for an
     # HBM-bound tile of whole 16-row groups of B per CTA: bf16 3 x
@@ -2836,7 +2917,7 @@ def _pair_code(args: tuple[torch.Tensor, ...], block_k: int, **changes: object) 
         "pid_type": "persistent_interleaved",
         "tcgen05_cluster_m": 2,
     }
-    bound = plain_mm_into._bind_isolated(args)
+    bound = _unstaged_mm_into._bind_isolated(args)
     return bound.to_code(helion.Config(**(config | changes)))
 
 
@@ -2846,7 +2927,7 @@ def test_operands_off_tma_alignment_keep_the_pair_rules_as_written() -> None:
     # TMA's 16-byte alignment takes TMA off both, and the persistent CTA
     # pairs fall back to the scalar producers behind a host guard that
     # refuses every launch. bf16 512x20008x128 over a's rows sliced from
-    # [512, 129] (258 bytes apart; 65,536 elements, too few to stage), or
+    # [512, 129] (258 bytes apart, if the host does not copy them), or
     # over an overlapping view of strides (1, 1), whose two unit strides
     # fail the TensorMap rule too: the transposed 256x256x64 2x2 config
     # loads neither operand through TMA, nor does the as-written pair (79 N
@@ -3162,16 +3243,19 @@ def test_operands_off_tma_alignment_keep_the_pair_clauses_as_written() -> None:
     # clause transpose products onto CTA pairs, which load both operands
     # through TMA. b's rows off TMA's 16-byte alignment take TMA off both
     # operands either way round: bf16 960x640x360 over b's rows sliced from
-    # [360, 644] (1288 bytes apart; 230,400 elements, too few to stage), the
+    # [360, 644] (1288 bytes apart, if the host does not copy them), the
     # transposed 128x64 pair and the as-written 128x128 one fall back to the
     # scalar producers behind the host guard; over b's rows from [360, 640]
     # the transposed pair loads both operands through TMA.
     guard = "_helion_tcgen05_persistent_total_tiles"
 
     def code(
-        args: tuple[torch.Tensor, ...], block_sizes: list[int], **config: object
+        args: tuple[torch.Tensor, ...],
+        block_sizes: list[int],
+        kernel: Kernel = _unstaged_mm_into,
+        **config: object,
     ) -> str:
-        bound = plain_mm_into._bind_isolated(args)
+        bound = kernel._bind_isolated(args)
         return bound.to_code(helion.Config(block_sizes=block_sizes, **config))
 
     pair: dict[str, object] = {
@@ -3221,8 +3305,8 @@ def test_operands_off_tma_alignment_keep_the_pair_clauses_as_written() -> None:
     b = torch.randn((768, 3076), dtype=torch.bfloat16)[:, :3072]
     out = torch.empty((128, 3072), dtype=torch.bfloat16)
     with pytest.raises(InvalidConfig, match="cp.async"):
-        code((b.T, a.T, out.T), [128, 64, 64], **pair)
-    rendered = code((b.T, a.T, out.T), [128, 16, 64], pid_type="flat")
+        code((b.T, a.T, out.T), [128, 64, 64], plain_mm_into, **pair)
+    rendered = code((b.T, a.T, out.T), [128, 16, 64], plain_mm_into, pid_type="flat")
     assert "tma_atom_a" not in rendered and "tma_atom_b" in rendered
     assert "cpasync.CopyG2SOp" in rendered
 
@@ -3251,17 +3335,10 @@ def test_operands_off_tma_alignment_keep_the_pair_clauses_as_written() -> None:
     # 128x768x1000 (the slab clause's) over a b 8 bytes into its storage
     # runs the scalar producers as written and transposed when host staging
     # is disabled; 16 bytes in, TMA loads both operands.
-    unstaged_plain = helion.kernel(
-        plain_mm_into.fn,
-        backend="cute",
-        static_shapes=True,
-        cute_stage_unaligned_operands=False,
-    )
-
     def unstaged_code(
         args: tuple[torch.Tensor, ...], block_sizes: list[int], **config: object
     ) -> str:
-        bound = unstaged_plain._bind_isolated(args)
+        bound = _unstaged_mm_into._bind_isolated(args)
         return bound.to_code(helion.Config(block_sizes=block_sizes, **config))
 
     a = torch.randn((128, 1000), dtype=torch.bfloat16)

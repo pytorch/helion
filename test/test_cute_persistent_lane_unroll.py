@@ -6,9 +6,10 @@ arithmetic.  The knob unrolls those lanes in blocks whose loads issue first,
 as it does for the lane loops of tile axes; config normalization used to
 reset it to 1 for kernels without such a tile axis.  A seed heuristic offers
 it for a masked persistent row no ``reduction_loops`` slot can roll.  The
-rows render on CPU; the ``cuda`` test runs the knob against the knob-off
+rows render on CPU; a ``cuda`` test runs the knob against the knob-off
 code: masks bit for bit, and floats within the rounding of the multiply-adds
-LLVM contracts once the loads leave the arithmetic.
+LLVM contracts once the loads leave the arithmetic.  Another one runs a row whose
+index a branch changes, against eager.
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ from helion._testing.cute_codegen import forbid_native_compile
 from helion._testing.cute_codegen import mock_cuda_unavailable
 from helion._testing.cute_dropout_rows import dropout_residual_norm
 from helion._testing.cute_dropout_rows import dropout_residual_norm_args
+import helion.language as hl
 
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
 
@@ -183,6 +185,47 @@ def test_the_seed_and_the_search_choices(width: int, seeded: bool) -> None:
     # The knob is open to the search at every width.
     field = spec._flat_fields()["cute_lane_unroll"]
     assert set(field.search_choices) == {1, 2, 4, 8, 16}
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _shifted_rows(
+    x: torch.Tensor, ids: torch.Tensor, out: torch.Tensor, shift: int
+) -> None:
+    for i in hl.grid(ids.size(0)):
+        at = 64 * ids[i] + hl.arange(64)
+        if i < shift:
+            at = at + 3
+        out[i] = torch.sum(x[at], -1)
+
+
+def _shifted_rows_args(device: object) -> tuple[torch.Tensor, ...]:
+    x = (torch.arange(320, device=device) * 7 % 31).float()
+    ids = torch.tensor([2, 0, 3, 1], device=device)
+    return x, ids, torch.zeros(4, device=device)
+
+
+_SHIFTED = {"num_threads": [8], "cute_lane_unroll": 4}
+
+
+def test_a_row_reads_the_index_that_a_branch_changed() -> None:
+    # The lanes' loads do not move ahead of the branch, where the index is
+    # still the one before it.
+    bound = cpu_bind(_shifted_rows, (*_shifted_rows_args("cpu"), 2))
+    code = bound.to_code(helion.Config(**_SHIFTED))
+    assert code.index("(x.iterator") > code.index("if lt:"), code
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_cuda_a_row_reads_the_index_that_a_branch_changed() -> None:
+    # The branch changes the index of the first two rows.
+    x, ids, out = _shifted_rows_args(DEVICE)
+    bound = _shifted_rows.bind((x, ids, out, 2))
+    bound.set_config(helion.Config(**_SHIFTED))
+    bound(x, ids, out, 2)
+    at = 64 * ids[:, None] + torch.arange(64, device=DEVICE)
+    at[:2] += 3
+    assert torch.equal(out, x[at].sum(-1))
 
 
 @functools.cache

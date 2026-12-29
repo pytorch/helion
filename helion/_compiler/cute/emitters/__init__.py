@@ -15,6 +15,9 @@ family's plan in its ``cute_state`` slot; an emitter's ``plan`` reads that slot.
 The codegen entry of each family is resolved on its module at call time, so
 tests that patch the entry on the module keep intercepting it.
 
+The optional blocked prefix emitter proves its complete load/scan/store
+root against the codegen graph inside the grid lowering.
+
 The sibling modules of this package are not root emitters but the
 general-purpose helpers the emitters are written over: ``memory_access`` (the
 index / address / region / mask builders of the load, store, atomic and scan
@@ -34,6 +37,7 @@ from typing import TYPE_CHECKING
 
 from .... import exc
 from ...emitter_protocols import RootEmitter
+from ..blocked_scan import BlockedScanEmitter
 from ..full_reduction_owner import requires_full_reduction_owner
 from ..state import ROOT_PLAN_SLOTS
 
@@ -395,5 +399,6 @@ ROOT_EMITTERS: tuple[RootEmitter, ...] = (
     WARP_MMA_GEMM_ROOT,
     SIMT_GEMV_ROOT,
     ATTENTION_FLASH_ROOT,
+    BlockedScanEmitter(),
     COMPUTED_FRAGMENT_ROOT,
 )

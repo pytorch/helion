@@ -374,6 +374,7 @@ def _aot_measured(bound: BoundKernel, configs: list[helion.Config]) -> list[obje
 
     cache = _aot_cache(bound, "measure")
     cache.autotuner = SimpleNamespace(
+        args=(),
         config_spec=bound.config_spec,
         settings=SimpleNamespace(autotune_precompile=None),
         benchmark_provider=SimpleNamespace(setup=lambda: None, cleanup=lambda: None),

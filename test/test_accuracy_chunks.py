@@ -114,3 +114,15 @@ def test_all_nan_scans_an_expansion_in_chunks() -> None:
         assert accuracy.entirely_nan(expanded, chunk_size=11)
         base[0, -1] = 0
         assert not accuracy.entirely_nan(expanded, chunk_size=11)
+
+
+def test_an_error_of_the_comparison_keeps_its_type() -> None:
+    # torch.testing reports it as a RuntimeError with another text, and a search
+    # acts on one of memory.
+    x = torch.zeros(4)
+    error = torch.OutOfMemoryError("CUDA out of memory.")
+    with (
+        patch.object(torch, "isclose", side_effect=error),
+        pytest.raises(torch.OutOfMemoryError),
+    ):
+        accuracy.assert_close(x, x, atol=0.01, rtol=0.01)

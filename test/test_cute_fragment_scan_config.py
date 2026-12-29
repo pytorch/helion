@@ -190,6 +190,31 @@ def test_both_scan_strategies_codegen_numeric_axes(dtype, axis, reverse):
     assert bound.to_code(bound.config_spec.default_config()) == serial
 
 
+def test_serial_scan_of_reshaped_fragment() -> None:
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def exclusive_prefix(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        out = torch.empty((x.size(1), x.size(0)), dtype=x.dtype, device=x.device)
+        totals = torch.empty(x.size(0), dtype=x.dtype, device=x.device)
+        for _ in hl.grid(1):
+            # Reusing both views keeps the reshaped source in the fragment emitter.
+            values = x[:, :]
+            flat = values.reshape(x.numel())
+            prefix = hl.cumsum(flat, 0) - flat
+            out[:, :] = prefix.reshape(x.shape).transpose(0, 1)
+            totals[:] = values.sum(1)
+        return out, totals
+
+    x = torch.arange(1, 129).view(16, 8)
+    bound = cpu_bind(exclusive_prefix, (x,))
+    code = bound.to_code(_config(bound, "serial"))
+    actual = torch.empty(x.size(1), x.size(0), dtype=x.dtype)
+    totals = torch.empty(x.size(0), dtype=x.dtype)
+    simulate_independent_fragment(code, {"x": x}, {"out": actual, "totals": totals}, 1)
+    expected = x.flatten().cumsum(0) - x.flatten()
+    torch.testing.assert_close(actual, expected.view_as(x).T)
+    torch.testing.assert_close(totals, x.sum(1))
+
+
 def test_partial_tile_bitcast_capability_is_independent_of_scan_strategy():
     bound = cpu_bind(_tiled_scan, (torch.randn(5, 65),))
     for mode in ("serial", "cooperative"):

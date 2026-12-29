@@ -151,9 +151,12 @@ def describe_holder(holder: Holder) -> str:
 
 class LiteralDimAnalysis:
     def __init__(self, graphs: Sequence[GraphInfo], config: Config) -> None:
+        from .device_ir import reachable_graphs
+
         self.env = CompileEnvironment.current()
         self.config = config
-        self.graphs = list(graphs)
+        reached = {info.graph_id for info in reachable_graphs(graphs)}
+        self.graphs = [info for info in graphs if info.graph_id in reached]
         self.by_id = {info.graph_id: info for info in self.graphs}
         self.holders: dict[Node, tuple[Holder, ...]] = {}
         self.final = False
@@ -204,26 +207,8 @@ class LiteralDimAnalysis:
 
     def outer_arg(self, info: GraphInfo, placeholder: Node) -> object:
         """The value bound to ``placeholder`` of body graph ``info``."""
-        from .device_ir import NodeArgsGraphInfo
-
         index = placeholder.graph.find_nodes(op="placeholder").index(placeholder)
         args = self.call_args.get(info.graph_id)
-        if args is None and isinstance(info, NodeArgsGraphInfo):
-            # A reduction loop has no call node: match its recorded argument
-            # by name in the graphs under codegen.
-            recorded = info.node_args[index] if index < len(info.node_args) else None
-            if recorded in self.holders or not isinstance(recorded, Node):
-                return recorded
-            return next(
-                (
-                    node
-                    for other in self.graphs
-                    if other is not info
-                    for node in other.graph.nodes
-                    if node.name == recorded.name
-                ),
-                None,
-            )
         return args[index] if args is not None and index < len(args) else None
 
     def value(self, node: object) -> torch.Tensor | None:

@@ -105,6 +105,17 @@ def scale_tile(chunk: torch.Tensor, groups: int = 8) -> torch.Tensor:
     return chunk.reshape(groups, 32, 4, 4).permute(2, 1, 0, 3).reshape(128, 4 * groups)
 
 
+def hidden_order(values: torch.Tensor) -> torch.Tensor:
+    """A routed W2 tile's values [T, rows] (FlashInfer's trtllm-gen W2 layout:
+    physical row ``32 b + 8 c + m`` of the tile holds hidden ``32 b + 4 m + c``) in
+    hidden order: a register permute, so the tile goes out as contiguous row
+    stores (16-byte vectors through a shared-memory layout change) rather than a
+    2-byte store per (token, row) at the rows' hidden columns."""
+    tokens, n = values.size(0), values.size(1)
+    # [T, blocks, c, m] -> [T, blocks, m, c]
+    return values.reshape(tokens, n // 32, 4, 8).permute(0, 1, 3, 2).reshape(tokens, n)
+
+
 def popcount(v: torch.Tensor) -> torch.Tensor:
     """Set bits per int32 lane."""
     v = v - ((v >> 1) & 0x55555555)

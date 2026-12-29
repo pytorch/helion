@@ -26,7 +26,10 @@ def _scope(source: str):
     assert isinstance(loop, ast.For)
     loop.body = body
     lane_body = [loop]
-    state = SimpleNamespace(codegen=SimpleNamespace(statements_stack=[body]))
+    state = SimpleNamespace(
+        codegen=SimpleNamespace(statements_stack=[body]),
+        device_function=SimpleNamespace(variable_aliases=lambda name: (name,)),
+    )
     strategy = SimpleNamespace(
         lane_context=LaneLoopContext(1, vloop=loop, lane_body=lane_body),
         _mask_var="mask",
@@ -69,10 +72,28 @@ def test_transitive_outer_aliases_keep_row_guard() -> None:
     assert proof.uniform_mask == "(row_copy < rows)"
 
 
+def test_all_assignments_of_a_row_move_together() -> None:
+    # ``upper`` would read the later row if it stayed in the lanes.
+    result = _proof(
+        "rindex = lane_base + cutlass.Int32(vector_lane)\n"
+        "row_copy = row\n"
+        "upper = row_copy < 4\n"
+        "row_copy = row_copy + 1\n"
+    )
+    assert result is not None
+    _scope, proof = result
+    assert [ast.unparse(statement) for statement in proof.moved] == [
+        "row_copy = row",
+        "upper = row_copy < 4",
+        "row_copy = row_copy + 1",
+    ]
+
+
 @pytest.mark.parametrize(
     "suffix",
     [
-        "row_copy = row_copy + 1",
+        # ``earlier`` stays in the lanes, where it would read the later row.
+        "earlier = (x.iterator + row_copy + rindex).load()\nrow_copy = row_copy + 1",
         "if active:\n    row_copy = row_copy + 1",
         "for row_copy in range(2):\n    pass",
         "(matrix.iterator + row).store(value)",
@@ -84,6 +105,18 @@ def test_rebinding_or_effects_decline(suffix: str) -> None:
         _proof(
             "rindex = lane_base + cutlass.Int32(vector_lane)\n"
             "row_copy = row\n" + suffix + "\n"
+        )
+        is None
+    )
+
+
+def test_a_reader_ahead_of_the_assignment_keeps_it_in_the_lanes() -> None:
+    # Behind a ``row_copy = row`` that moved, ``earlier`` would load that row.
+    assert (
+        _proof(
+            "rindex = lane_base + cutlass.Int32(vector_lane)\n"
+            "earlier = (x.iterator + row_copy + rindex).load()\n"
+            "row_copy = row\n"
         )
         is None
     )

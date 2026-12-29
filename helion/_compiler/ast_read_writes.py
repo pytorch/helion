@@ -67,6 +67,9 @@ def binding_names(node: ast.AST) -> set[str]:
     return result
 
 
+# The factory runs with an independent globals dictionary. Module-level
+# rewrites such as Inductor placeholder substitution must skip its body.
+HELION_PRIVATE_GLOBALS_ATTR = "_helion_private_globals"
 HELION_LANE_LOOP_VAR_ATTR = "_helion_lane_loop_var"
 # On a CuTe atomic call: the lane variables of the synthetic lane loops along
 # whose tile axes the atomic is uniform (``cute/atomic_ops.py``); the lane-loop
@@ -101,6 +104,10 @@ HELION_LANE_ORDERED_ATTR = "_helion_lane_ordered"
 # CTA (``cute/block_uniform.py``), so a block-wide barrier may be placed inside
 # either side.
 HELION_BLOCK_UNIFORM_ATTR = "_helion_block_uniform"
+# On the ``for`` statement of a device loop that the program wrote (CuTe): a
+# function that gives the names of the tensors whose stores the program does not
+# order between the loop's iterations (``cute/store_order.py``).
+HELION_UNORDERED_STORES_ATTR = "_helion_unordered_stores"
 # On the CuTe ``cute.arch.sync_threads()`` a marked read-after-write load puts
 # before itself (``cute/memory_ops.py``): the frozenset of the tensor names
 # whose earlier stores it orders.  The barrier pass
@@ -267,6 +274,76 @@ class ReadWrites(typing.NamedTuple):
         return visitor.rw
 
 
+class Liveness:
+    """The names that are live at places of some statements: read there or later,
+    ahead of an assignment to them.  A subclass may know more about the code."""
+
+    def __init__(self) -> None:
+        # What is live behind each loop and each branch.
+        self.behind: dict[ast.stmt, set[str]] = {}
+        # What is live where a pass of each loop ends, as the next one reads it.
+        self.next_pass: dict[ast.stmt, set[str]] = {}
+
+    def ahead(self, body: list[ast.stmt], live: set[str]) -> set[str]:
+        """The names that are live ahead of ``body``, with ``live`` behind it."""
+        for statement in reversed(body):
+            if isinstance(statement, (ast.For, ast.If, ast.While)):
+                self.behind[statement] = live | self.behind.get(statement, set())
+            if isinstance(statement, ast.If):
+                arms = [self.ahead(arm, live) for arm in self.arms(statement)]
+                live = self.reads(statement, live).union(*arms)
+            elif isinstance(statement, (ast.For, ast.While)):
+                live = self._ahead_of_loop(statement, live)
+            else:
+                assigned: set[str] = set()
+                if (
+                    isinstance(statement, (ast.AnnAssign, ast.Assign))
+                    and statement.value is not None
+                ):
+                    targets = binding_targets(statement)
+                    assigned = {t.id for t in targets if isinstance(t, ast.Name)}
+                live = (live - assigned) | self.reads(statement, live)
+        return live
+
+    def _ahead_of_loop(self, loop: ast.For | ast.While, live: set[str]) -> set[str]:
+        next_pass = self.next_pass.setdefault(loop, set())
+        while True:
+            start = self.ahead(loop.body, live | next_pass)
+            if isinstance(loop, ast.For):
+                start = start - target_names(loop.target)
+            else:
+                start = start | self.reads(loop, live)
+            found = self.passed_on(loop, start)
+            if found <= next_pass:
+                break
+            next_pass |= found
+        if isinstance(loop, ast.For):
+            start = start | self.reads(loop, live)
+        return start if self.runs(loop) else start | live
+
+    def reads(self, statement: ast.stmt, live: set[str]) -> set[str]:
+        """The names that ``statement`` reads, with ``live`` behind it; of a loop or a
+        branch only its bounds or its condition."""
+        node: ast.AST = statement
+        if isinstance(statement, ast.For):
+            node = statement.iter
+        elif isinstance(statement, (ast.If, ast.While)):
+            node = statement.test
+        return {*ReadWrites.from_ast(node).reads}
+
+    def passed_on(self, loop: ast.For | ast.While, names: set[str]) -> set[str]:
+        """Those of ``names`` whose value a pass takes from the one before."""
+        return names
+
+    def runs(self, loop: ast.For | ast.While) -> bool:
+        """Whether ``loop`` has at least one pass."""
+        return False
+
+    def arms(self, branch: ast.If) -> list[list[ast.stmt]]:
+        """The arms of ``branch`` that may run."""
+        return [branch.body, branch.orelse]
+
+
 @overload
 def ast_rename(node: ast.expr, renames: dict[str, str]) -> ast.expr: ...
 
@@ -415,12 +492,48 @@ class _DeleteDeadLaneLoops(ast.NodeTransformer):
             or node.target.id != lane_var
         ):
             return node
-        if lane_var in ReadWrites.from_list(node.body).reads or _carries_a_value(
-            node.body, self.rename_groups
+        if (
+            lane_var in ReadWrites.from_list(node.body).reads
+            or _carries_a_value(node.body, self.rename_groups)
+            or _fills_a_list(node.body)
         ):
             return node
         self.changed = True
         return node.body
+
+
+def _fills_a_list(body: list[ast.stmt]) -> bool:
+    """Whether ``body`` appends to a list that it does not make itself.
+
+    ``y[:, tile] = weight[:, None]`` with packets of four columns collects one
+    value per lane::
+
+        vals = []
+        for vec_lane in cutlass.range_constexpr(4):
+            vals.append(cutlass.Float32(load).bitcast(cutlass.Uint32))
+        _cute_store_u32_vec(ptr, vals)
+
+    One append in place of the loop leaves one value in ``vals``, and the store
+    writes one column of the four.
+    """
+    nodes = [node for stmt in body for node in ast.walk(stmt)]
+    made = {
+        target.id
+        for node in nodes
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.List)
+        for target in node.targets
+        if isinstance(target, ast.Name)
+    }
+    return any(
+        # (``shape = cute.append(rows, 4)`` fills none)
+        isinstance(node, ast.Expr)
+        and isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Attribute)
+        and node.value.func.attr == "append"
+        and isinstance(node.value.func.value, ast.Name)
+        and node.value.func.value.id not in made
+        for node in nodes
+    )
 
 
 def _carries_a_value(body: list[ast.stmt], rename_groups: Mapping[str, str]) -> bool:
@@ -515,7 +628,8 @@ def dead_lane_loop_elimination(
     A loop whose body carries a variable from one iteration to the next
     repeats no identical effect and stays: the per-lane accumulation of a
     reduction whose input ignores the lane (``hl.full(...).sum()``) counts
-    every lane.
+    every lane.  So does the list that a packet takes a value of each lane from
+    (``_fills_a_list``).
     """
     transformer = _DeleteDeadLaneLoops(rename_groups or {})
     new_body: list[ast.AST] = []

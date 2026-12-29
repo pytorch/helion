@@ -10,6 +10,8 @@ from helion._testing import skipIfNotCUDA
 from helion._testing import skipUnlessCuteAvailable
 from helion._testing.cute_broadcast_reduction import BROADCAST_PHYSICAL_CONFIGS
 from helion._testing.cute_broadcast_reduction import broadcast_count
+from helion._testing.cute_broadcast_reduction import max_after_masking_first_positive
+from helion._testing.cute_broadcast_reduction import row_tile_config
 
 
 @skipIfNotCUDA()
@@ -58,3 +60,17 @@ def _check_counts(
     replay.fill_(-123)
     graph.replay()
     torch.testing.assert_close(replay, (x > 0).long() * copies, rtol=0, atol=0)
+
+
+@skipIfNotCUDA()
+@skipUnlessCuteAvailable("requires CuTe DSL")
+def test_broadcast_reduction_writes_all_rows_after_retuning() -> None:
+    x = torch.randn(512, 64, device=DEVICE)
+    out = torch.full((512,), torch.nan, device=DEVICE)
+    bound = max_after_masking_first_positive.bind((x, out))
+    bound.compile_config(row_tile_config(16))
+    bound.compile_config(row_tile_config(128))(x, out)
+    col = torch.arange(x.size(1), device=DEVICE)
+    first = torch.where(x > 0, col, x.size(1)).amin(-1)
+    expected = torch.where(col == first[:, None], 0.0, x).amax(-1)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)

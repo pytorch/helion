@@ -19,6 +19,7 @@ import ast
 from dataclasses import dataclass
 import enum
 from itertools import starmap
+import math
 import operator
 from typing import TYPE_CHECKING
 from typing import Any
@@ -36,15 +37,21 @@ from ...language._tracing_ops import _while_loop
 from ...language.atomic_ops import ATOMIC_OPS
 from ...language.atomic_ops import atomic_add
 from ...language.memory_ops import load
+from ..ast_extension import clone_ast
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
 from ..dtype_utils import cast_ast
 from ..matmul_utils import _needs_f32_accumulator
 from ..utils import is_full_slice
+from .dtypes import FP8_DTYPES
+from .dtypes import cute_cast_text
+from .dtypes import cute_unsigned_read
+from .dtypes import e5m2_with_infinity_text
 from .indexing import CutePackedAffineLoad
 from .indexing import CutePackedTerms
 from .indexing import match_cute_stack_reshape_rhs
+from .math_templates import float_literal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -77,6 +84,8 @@ def cute_f32_mma_matches_dot(
     """
     if lhs_dtype == rhs_dtype == torch.int8:
         return out_dtype in (None, torch.int32) and acc_dtype in (None, torch.int32)
+    if cute_narrowed_product_dtype(lhs_dtype, rhs_dtype, acc_dtype, out_dtype):
+        return False
     if not _needs_f32_accumulator(lhs_dtype, rhs_dtype) and not any(
         dtype is not None and dtype.is_floating_point and dtype.itemsize < 4
         for dtype in (acc_dtype, out_dtype)
@@ -95,6 +104,7 @@ def cute_scalar_reduction_dtype(
     Sub-32-bit operands, and a sub-32-bit float accumulator, sum in fp32 and
     narrow the result once: rounding every product to fp16/bf16 would lose
     precision that ``hl.dot`` (and Triton's fp32 ``tl.dot`` tile) does not.
+    So do fp32 products that become an integer.
     Sub-32-bit integer operands with an int32 (or no) accumulator sum in
     int32, exact like Triton's integer ``tl.dot``; fp32 is exact only below
     2**24.  Wider integers keep their own dtype.
@@ -106,21 +116,98 @@ def cute_scalar_reduction_dtype(
         and not rhs_dtype.is_floating_point
         and lhs_dtype.itemsize < 4
         and rhs_dtype.itemsize < 4
-        and (
-            requested is None
-            or (not requested.is_floating_point and requested.itemsize <= 4)
-        )
+        and (requested is None or not requested.is_floating_point)
     ):
-        return torch.int32
+        # The bits of an int64 sum are those of a uint64 one, and a signed operand
+        # widens to it with its sign.
+        wide = requested is not None and requested.itemsize > 4
+        return torch.int64 if wide else torch.int32
     if (
         lhs_dtype is not None
         and rhs_dtype is not None
         and _needs_f32_accumulator(lhs_dtype, rhs_dtype)
     ) or (
-        requested is not None and requested.is_floating_point and requested.itemsize < 4
+        requested is not None
+        and (
+            requested.itemsize < 4
+            if requested.is_floating_point
+            else lhs_dtype == torch.float32
+        )
     ):
         return torch.float32
     return requested
+
+
+def _dtype_holds(dtype: torch.dtype, source: torch.dtype) -> bool:
+    """Whether every value of ``source`` keeps its value in ``dtype`` (False for
+    an integer that becomes a float, which some widths would round)."""
+    return dtype == source or (
+        dtype.is_floating_point == source.is_floating_point
+        and dtype.itemsize > source.itemsize
+        and (dtype.is_signed or not source.is_signed)
+    )
+
+
+def cute_cast_from(value: ast.AST, dtype: torch.dtype, source: torch.dtype) -> ast.AST:
+    """``value``, a scalar of dtype ``source``, converted to ``dtype`` as eager
+    converts it (``cute_cast_text``: a negative float reaches uint8 through int64)."""
+    dtype_str = CompileEnvironment.current().backend.dtype_str(dtype)
+    return expr_from_string(cute_cast_text("{value}", dtype_str, source), value=value)
+
+
+def cute_narrowed_product_dtype(
+    lhs_dtype: torch.dtype | None,
+    rhs_dtype: torch.dtype | None,
+    acc_dtype: torch.dtype | None,
+    out_dtype: torch.dtype | None,
+) -> torch.dtype | None:
+    """The dtype that the product of an ``hl.dot`` takes ahead of the accumulation
+    and that its sum over K does not hold: int16 of int8 operands, which are summed
+    in int32.  The accumulator then stays out of that sum.
+
+    None where the two are summed together: ``out_dtype`` holds the sum, or is the
+    accumulator's (its default), which a float sum is rounded to once, after the
+    addition, and an integer one wraps in either way.
+
+    The sum has to be whole before it takes another dtype.  Where a thread walks
+    lanes of K it then completes once per K tile (``_cute_running_sum_route``),
+    for up to 256 lanes and without packets along K."""
+    if acc_dtype is None:
+        return None
+    product = out_dtype or acc_dtype
+    summed = cute_scalar_reduction_dtype(lhs_dtype, rhs_dtype, acc_dtype)
+    assert summed is not None
+    if _dtype_holds(product, summed) or (
+        product == acc_dtype and product.is_floating_point == summed.is_floating_point
+    ):
+        return None
+    return product
+
+
+def cute_accumulate_product(
+    acc: ast.AST,
+    product: ast.AST,
+    *,
+    acc_dtype: torch.dtype | None,
+    narrowed_dtype: torch.dtype | None,
+    reduction_dtype: torch.dtype,
+) -> ast.AST:
+    """``acc + product`` in the accumulator's dtype.  ``product`` is a whole
+    sum over K in ``reduction_dtype``; it takes ``narrowed_dtype``
+    (``cute_narrowed_product_dtype``) first."""
+    if narrowed_dtype is not None:
+        assert acc_dtype is not None
+        product = cute_cast_from(product, narrowed_dtype, reduction_dtype)
+        # A 16-bit float accumulator is rounded once, after the addition.
+        sum_dtype = cute_scalar_reduction_dtype(None, None, acc_dtype)
+        assert sum_dtype is not None
+        reduction_dtype = sum_dtype
+        product = cute_cast_from(product, reduction_dtype, narrowed_dtype)
+    if acc_dtype is None or acc_dtype == reduction_dtype:
+        return expr_from_string("{acc} + {prod}", acc=acc, prod=product)
+    base = cast_ast(acc, reduction_dtype)
+    total = expr_from_string("{acc} + {prod}", acc=base, prod=product)
+    return cast_ast(total, acc_dtype)
 
 
 def cute_matmul_root_placements(
@@ -853,6 +940,9 @@ def emit_cute_serial_mm_from_load_views(
     if lhs_k_extent != rhs_k_extent or lhs_k_extent < 1:
         return None
 
+    narrowed_dtype = cute_narrowed_product_dtype(
+        lhs_val.dtype, rhs_val.dtype, acc_dtype, out_dtype
+    )
     reduction_dtype = (
         cute_scalar_reduction_dtype(
             lhs_val.dtype, rhs_val.dtype, acc_dtype or out_dtype
@@ -875,15 +965,16 @@ def emit_cute_serial_mm_from_load_views(
         )
     )
     result: ast.AST = expr_from_string(acc_var)
-    final_dtype = out_dtype
     if acc is not None:
-        base = acc
-        if acc_dtype is not None and acc_dtype != reduction_dtype:
-            base = cast_ast(base, reduction_dtype)
-        result = expr_from_string("{acc} + {prod}", acc=base, prod=result)
-        final_dtype = acc_dtype
-    if final_dtype is not None and final_dtype != reduction_dtype:
-        result = cast_ast(result, final_dtype)
+        return cute_accumulate_product(
+            acc,
+            result,
+            acc_dtype=acc_dtype,
+            narrowed_dtype=narrowed_dtype,
+            reduction_dtype=reduction_dtype,
+        )
+    if out_dtype is not None and out_dtype != reduction_dtype:
+        result = cute_cast_from(result, out_dtype, reduction_dtype)
     return result
 
 
@@ -1081,9 +1172,11 @@ def cute_atomic_consumer_lane_route(
     if is_acc_none and _linear_atomic_add_consumer(fx_node) is not None:
         val = fx_node.meta["val"]
         assert isinstance(val, torch.Tensor)
-        # Per-lane partials are exact for integer results and carry one fp32
-        # rounding each; half-precision results would stack one rounding per
-        # K lane, so they take the owned product-sum route instead.
+        # Per-lane partials are exact in an integer that holds the sum and carry
+        # one fp32 rounding each; half-precision results would stack one rounding
+        # per K lane, so they take the owned product-sum route instead.  So should
+        # an integer that does not hold the sum, which each K lane converts to on
+        # its own (KNOWN_GAPS.md, cute-atomic-converts-a-product-per-lane).
         if val.dtype in (torch.float32, torch.float64) or not val.is_floating_point():
             return CuteAtomicLaneRoute.PER_LANE
         return CuteAtomicLaneRoute.OWNED
@@ -1606,6 +1699,26 @@ def cute_rematerialize_rhs_at_index_override(
         cute_state.tcgen05.matmul_operand_index_override = previous
 
 
+def cute_outer_accumulator_narrows_product(
+    lhs_dtype: torch.dtype,
+    rhs_dtype: torch.dtype,
+    outer_acc_dtype: torch.dtype | None,
+    out_dtype: torch.dtype | None,
+) -> bool:
+    """Whether the kernel itself adds an ``hl.dot`` to a total, and the product
+    takes an integer ``out_dtype`` first that its sum over K does not hold, as with
+    an accumulator (``cute_narrowed_product_dtype``).  A float product is summed in
+    the total's dtype instead (``cute_outer_accumulator_out_dtype``)."""
+    return (
+        out_dtype is not None
+        and not out_dtype.is_floating_point
+        and cute_narrowed_product_dtype(
+            lhs_dtype, rhs_dtype, outer_acc_dtype, out_dtype
+        )
+        is not None
+    )
+
+
 def cute_outer_accumulator_out_dtype(
     resolved_out_dtype: torch.dtype,
     outer_acc_dtype: torch.dtype | None,
@@ -1639,7 +1752,9 @@ class CuteFoldLoad:
     ``scalar_positions`` are the subscript positions a uniform scalar index
     (an ``hl.grid`` index, ``tile.begin``, a host integer) drops from the
     value; the fold re-reads them with the scalar's own expression. ``scale``
-    folds in any scalar multipliers seen on the way to the load. Any
+    folds in the scalar multipliers of the finished sum
+    (``_cute_fold_factor``), and ``operations`` are those of the kernel ahead of
+    them, which each element goes through (``_cute_fold_element``). Any
     ``permute`` chain is accepted: the fold re-reads each dimension through
     its own block index variable (K through the fold's loop variable) at the
     tensor's own stride, so neither the order the operand presents its
@@ -1656,6 +1771,7 @@ class CuteFoldLoad:
     index_offsets: tuple[int, ...]
     scalar_positions: tuple[int, ...]
     scale: float
+    operations: tuple[torch.fx.Node, ...]
 
 
 # Storage the fold cannot re-read element by element: ``_cute_scalar_load_expr``
@@ -1694,6 +1810,96 @@ def _cute_fold_scalar_index(index: object) -> bool:
     return False
 
 
+def _cute_fold_factor(node: torch.fx.Node) -> float | None:
+    """The factor by which the sum of a folded matmul makes up for ``node``, a
+    conversion or a multiplication by a number between the load of an operand and the
+    matmul: 1.0 for a conversion that keeps every value.
+
+    None where only the element itself can take the operation: it may wrap, truncate
+    or saturate, a conversion may round, or the factor is not finite.  A product of a
+    float and a number rounds too, but the sum takes its factor without that, as the
+    attention plans do with the scale of a query: one multiplication in the dtype of the
+    sum, which has to hold the sum without the factor (KNOWN_GAPS.md,
+    cute-fold-scales-a-sum-that-overflows)."""
+    dtype = node.meta["val"].dtype
+    (source_node,) = node.all_input_nodes
+    source = source_node.meta["val"].dtype
+    keeps = _dtype_holds(dtype, source) or (
+        dtype.is_floating_point
+        and not source.is_floating_point
+        # The integers up to 2 / eps are values of the float.
+        and (
+            source is torch.bool or torch.iinfo(source).max < 2 / torch.finfo(dtype).eps
+        )
+    )
+    if not keeps:
+        return None
+    if node.target is torch.ops.prims.convert_element_type.default:
+        return 1.0
+    (factor,) = (arg for arg in node.args if not isinstance(arg, torch.fx.Node))
+    assert isinstance(factor, (int, float))
+    return float(factor) if dtype.is_floating_point and math.isfinite(factor) else None
+
+
+def _cute_fold_element(
+    cg: CodegenInterface, fold: CuteFoldLoad, value: str
+) -> ast.AST | None:
+    """An element of a folded operand, computed from ``value``, the one in storage,
+    by the kernel's own lowering of each of ``fold.operations``.  None where it is
+    the one in storage.
+
+    A conversion to ``float8_e5m2`` has eager's infinity here
+    (``e5m2_with_infinity_text``), which no packed store looks for."""
+    from ._ast_pass_utils import substitute_names
+    from .scalar_lowering import lower_pointwise_scalar
+
+    # A bool lies in a byte, of which any but zero is true.  The byte of an e4m3
+    # element is what the lowering of a load's value takes.
+    dtype = fold.tensor.dtype
+    text = f"({value} != cutlass.Uint8(0))" if dtype is torch.bool else value
+    if dtype not in FP8_DTYPES:
+        text = cute_unsigned_read(text, dtype)
+    if text == value and not fold.operations:
+        return None
+
+    def clone(node: ast.AST) -> ast.AST:
+        return cast("ast.AST", clone_ast(node))
+
+    element = expr_from_string(text)
+    for node in fold.operations:
+        statements: list[ast.AST] = []
+        result = lower_pointwise_scalar(
+            cast("GenerateAST", cg),
+            node,
+            node.meta["lowering"],
+            [element],
+            env={},
+            statements=statements,
+        )
+        assert isinstance(result, ast.AST)
+        # The function that the generated call passes on is one expression.
+        temporaries: dict[str, ast.AST] = {}
+        for statement in statements:
+            assert isinstance(statement, ast.Assign)
+            (target,) = statement.targets
+            assert isinstance(target, ast.Name)
+            temporaries[target.id] = substitute_names(
+                clone(statement.value), temporaries, clone=clone
+            )
+        element = substitute_names(result, temporaries, clone=clone)
+        dtype = node.meta["val"].dtype
+        if (
+            isinstance(element, ast.Call)
+            and ast.unparse(element.func) == "cutlass.Float8E5M2"
+        ):
+            (converted,) = element.args
+            select = e5m2_with_infinity_text("{value}", "cutlass.Float8E5M2({value})")
+            element = expr_from_string(select, value=converted)
+    if fold.operations and dtype in FP8_DTYPES:
+        element = cute_cast_from(element, torch.float32, dtype)
+    return element
+
+
 def _cute_trace_matmul_operand_load(
     cg: CodegenInterface,
     node: torch.fx.Node,
@@ -1711,6 +1917,7 @@ def _cute_trace_matmul_operand_load(
     """
     from ...language._tracing_ops import _new_var
     from ..device_ir import NodeArgsGraphInfo
+    from ..inductor_lowering import PointwiseLowering
 
     def graph_info_for(graph: torch.fx.Graph) -> object | None:
         for graph_info in getattr(cg, "codegen_graphs", ()):
@@ -1723,7 +1930,11 @@ def _cute_trace_matmul_operand_load(
         return None
     # Source dim of the operand's contraction axis, updated through permutes.
     k_dim = contraction_dim % operand_val.ndim
+    # What the kernel does to an element between the load and the matmul, the last
+    # operation first: the finished sum takes the factors behind the last one that
+    # only the element can take.
     scale = 1.0
+    operations: list[torch.fx.Node] = []
     current: object = node
     seen: set[int] = set()
     while isinstance(current, torch.fx.Node) and id(current) not in seen:
@@ -1783,18 +1994,23 @@ def _cute_trace_matmul_operand_load(
                 index_offsets=tuple(index_offsets),
                 scalar_positions=tuple(scalar_positions),
                 scale=scale,
+                operations=tuple(reversed(operations)),
             )
-        if target is torch.ops.aten.mul.Tensor and len(current.args) == 2:
-            lhs_arg, rhs_arg = current.args
-            if isinstance(lhs_arg, (int, float)) and isinstance(rhs_arg, torch.fx.Node):
-                scale *= float(lhs_arg)
-                current = rhs_arg
-                continue
-            if isinstance(rhs_arg, (int, float)) and isinstance(lhs_arg, torch.fx.Node):
-                scale *= float(rhs_arg)
-                current = lhs_arg
-                continue
-            return None
+        if target is torch.ops.prims.convert_element_type.default or (
+            target is torch.ops.aten.mul.Tensor
+            and len(current.args) == 2
+            and any(isinstance(arg, (int, float)) for arg in current.args)
+        ):
+            (source_node,) = current.all_input_nodes
+            factor = None if operations else _cute_fold_factor(current)
+            if factor is not None:
+                scale *= factor
+            elif isinstance(current.meta.get("lowering"), PointwiseLowering):
+                operations.append(current)
+            else:
+                return None
+            current = source_node
+            continue
         if target is torch.ops.aten.permute.default and len(current.args) == 2:
             order = current.args[1]
             ndim = current.meta["val"].ndim
@@ -1807,7 +2023,7 @@ def _cute_trace_matmul_operand_load(
             k_dim = order[k_dim] % ndim
             current = current.args[0]
             continue
-        if target is torch.ops.prims.convert_element_type.default or target is _new_var:
+        if target is _new_var:
             current = current.args[0]
             continue
         if current.op == "placeholder":
@@ -1971,6 +2187,9 @@ def emit_cute_synthetic_lane_fold_mm(
     # the same type. Automatic indexing widens both to Int64 when an
     # input's K stride takes the last element past the Int32 limit.
     index_type = env.index_type()
+    narrowed_dtype = cute_narrowed_product_dtype(
+        lhs_dtype, rhs_dtype, acc_dtype, out_dtype
+    )
     reduction_dtype = (
         cute_scalar_reduction_dtype(lhs_dtype, rhs_dtype, acc_dtype or out_dtype)
         or torch.float32
@@ -2027,11 +2246,17 @@ def emit_cute_synthetic_lane_fold_mm(
     # lane-reduction splitter (``tile_strategy``), which stashes the value
     # once per lane instead of re-running the fold in every pass.
     acc_var = cg.device_function.new_var("mm_fold_acc")
+    elements = ""
+    for side, fold in (("lhs", lhs_fold), ("rhs", rhs_fold)):
+        value = cg.device_function.new_var("fold_element")
+        element = _cute_fold_element(cg, fold, value)
+        if element is not None:
+            elements += f", {side}_element=lambda {value}: {ast.unparse(element)}"
     cg.add_statement(
         f"{acc_var} = _cute_fold_dot({lhs_base}, {lhs_step}, {rhs_base}, {rhs_step}, "
         f"cutlass.Boolean({valid}), {reduction_str}(0), k={k_extent}, "
         f"lhs_e4m3={lhs_fold.tensor.dtype is torch.float8_e4m3fn}, "
-        f"rhs_e4m3={rhs_fold.tensor.dtype is torch.float8_e4m3fn})"
+        f"rhs_e4m3={rhs_fold.tensor.dtype is torch.float8_e4m3fn}{elements})"
     )
 
     result: ast.AST = expr_from_string(acc_var)
@@ -2039,18 +2264,18 @@ def emit_cute_synthetic_lane_fold_mm(
         result = expr_from_string(
             "{acc} * {scale}",
             acc=result,
-            scale=expr_from_string(f"{reduction_str}({fold_scale!r})"),
+            scale=expr_from_string(f"{reduction_str}({float_literal(fold_scale)})"),
         )
     if acc is not None:
-        base = acc
-        if acc_dtype is not None and acc_dtype != reduction_dtype:
-            base = cast_ast(base, reduction_dtype)
-        result = expr_from_string("{acc} + {prod}", acc=base, prod=result)
-        final_dtype = acc_dtype
-    else:
-        final_dtype = out_dtype
-    if final_dtype is not None and final_dtype != reduction_dtype:
-        result = cast_ast(result, final_dtype)
+        return cute_accumulate_product(
+            acc,
+            result,
+            acc_dtype=acc_dtype,
+            narrowed_dtype=narrowed_dtype,
+            reduction_dtype=reduction_dtype,
+        )
+    if out_dtype is not None and out_dtype != reduction_dtype:
+        result = cute_cast_from(result, out_dtype, reduction_dtype)
     return result
 
 

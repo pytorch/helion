@@ -70,19 +70,37 @@ class FragmentScanEmitter(FragmentContext):
             self.emit(f"{initialized} = False")
             position = f"{source.shape[dim] - 1} - {index}" if reverse else index
             location = (*coords[:dim], position, *coords[dim:])
-            value = source.read(location)
-            self.emit(
-                f"for {index} in range({source.shape[dim]}):\n"
-                f"    if ({position}) < ({extent}):\n"
-                f"        if {initialized}:\n"
-                f"            {total} = {self.cast(f'{total} + {value}', source.dtype)}\n"
-                f"        else:\n"
-                f"            {total} = {value}\n"
-                f"        {initialized} = True\n"
-                f"        {result.read(location)} = {total}\n"
-                f"    else:\n"
-                f"        {result.read(location)} = {self.cast('0', source.dtype)}"
+            loop = cast(
+                "ast.For",
+                statement_from_string(
+                    f"for {index} in range({source.shape[dim]}):\n    pass"
+                ),
             )
+            loop.body.clear()
+            with self.cg.set_statements(cast("list[ast.AST]", loop.body)):
+                dest = result.read(location)
+                valid = cast(
+                    "ast.If",
+                    statement_from_string(f"if ({position}) < ({extent}):\n    pass"),
+                )
+                valid.body.clear()
+                # A view can emit coordinate locals when read. They depend on
+                # the scan index, and the source is only valid inside this guard.
+                with self.cg.set_statements(cast("list[ast.AST]", valid.body)):
+                    value = source.read(location)
+                    self.emit(
+                        f"if {initialized}:\n"
+                        f"    {total} = {self.cast(f'{total} + {value}', source.dtype)}\n"
+                        f"else:\n"
+                        f"    {total} = {value}"
+                    )
+                    self.emit(f"{initialized} = True")
+                    self.emit(f"{dest} = {total}")
+                valid.orelse = [
+                    statement_from_string(f"{dest} = {self.cast('0', source.dtype)}")
+                ]
+                self.cg.add_statement(valid)
+            self.cg.add_statement(loop)
 
         self.elements((*source.shape[:dim], *source.shape[dim + 1 :]), line)
         self.held.pop()

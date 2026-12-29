@@ -3040,6 +3040,54 @@ class TestCrossLoopCodegenHelpers(TestCase):
             self.assertEqual(kind("fast_expf(counter, 1)"), "skipped")
             self.assertEqual(kind("_helion_fast_expf(x)"), "skipped")
 
+    @pytest.mark.cpu_only
+    def test_copied_argreduce_wrappers_only_compute(self) -> None:
+        # A kernel where ``helion_triton_helpers`` can be another binding
+        # calls copies of Helion's argreduce wrappers under reserved names
+        # (``_copied_argreduce_helpers``).  The persistent argreduce's copies,
+        # which the reservation records, are pure, as Inductor's
+        # ``max_with_index`` is; the rolled update's copy, a name nothing
+        # reserved as pure, and in a kernel with raw inline Triton code a
+        # call without the marker, stay skipped.
+        device_function = object.__new__(DeviceFunction)
+        device_function._has_raw_inline = False
+        device_function._raw_inline_names = set()
+        device_function._module_helper_markers = {}
+        device_function._libdevice_helpers = {}
+        device_function._pure_helpers = {
+            "_helion_argreduce_max_with_index",
+            "_helion_argreduce_min_with_index_",
+        }
+        cast("Any", device_function).codegen = SimpleNamespace(
+            device_function=device_function
+        )
+
+        def kind(source: str) -> str:
+            call = cast("ast.Call", ast.parse(source, mode="eval").body)
+            return cross_loop_codegen._effect_kind(call)
+
+        with device_function:
+            self.assertEqual(kind("_helion_argreduce_max_with_index(v, i, 1)"), "pure")
+            self.assertEqual(kind("_helion_argreduce_min_with_index_(v, i, 1)"), "pure")
+            self.assertEqual(
+                kind("_helion_argreduce_min_with_index(v, i, 1)"), "skipped"
+            )
+            self.assertEqual(
+                kind("_helion_argreduce_maximum_with_index(a, i, b, j)"), "skipped"
+            )
+            device_function._has_raw_inline = True
+            call = cast(
+                "ast.Call",
+                ast.parse(
+                    "_helion_argreduce_max_with_index(v, i, 1)", mode="eval"
+                ).body,
+            )
+            self.assertEqual(cross_loop_codegen._effect_kind(call), "skipped")
+            cast("ast.Name", call.func).id = _ModuleHelperName(
+                "_helion_argreduce_max_with_index"
+            )
+            self.assertEqual(cross_loop_codegen._effect_kind(call), "pure")
+
     def test_opaque_tile_body_clone_is_structurally_identical(self) -> None:
         body = ast.parse("value = value * 2\nout[index] = value\n").body
         cloned = _clone_opaque_statements(body)
@@ -3193,11 +3241,17 @@ class TestCrossLoopCodegenHelpers(TestCase):
         device_function._variable_renames = {}
         device_function.sync_roles = {}
         device_function.dce_vars = ["unused"]
-        cast("Any", device_function).codegen = SimpleNamespace(module_statements=[])
+        cast("Any", device_function).tile_strategy = SimpleNamespace(strategies=[])
+        device_function.has_snippet_beyond_arithmetic = False
+        cast("Any", device_function).codegen = SimpleNamespace(
+            module_statements=[], device_function=device_function
+        )
         cast("Any", device_function).helper_manager = SimpleNamespace(
             codegen_helper_functions=list
         )
-        environment = SimpleNamespace(backend_name="triton", backend=TritonBackend())
+        environment = SimpleNamespace(
+            backend_name="triton", backend=TritonBackend(), tunable_values={}
+        )
         with mock.patch.object(CompileEnvironment, "current", return_value=environment):
             for source, kept in (
                 # A loop whose only statement goes keeps a pass under it.

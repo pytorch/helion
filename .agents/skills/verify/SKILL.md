@@ -38,7 +38,8 @@ re-record.
 claims GPUs itself (`-n K`, or `--gpus 2,5` for specific ones) and releases
 them when it finishes; it refuses to start when nothing is free, or when a GPU
 you named is claimed by another account or busy, rather than piling onto
-someone's GPU (`--force` overrides). The CPU lane needs no GPU. Never run two
+someone's GPU (`--force` overrides, for GPUs you know are yours). The CPU
+lane needs no GPU. Never run two
 suites on one GPU.
 
 ## 4. Run
@@ -55,7 +56,7 @@ scripts/run_tests.py --backend cute test/test_cute_x.py -- -k softmax   # pytest
 
 Each run writes logs, junit files, the exact commands and `summary.txt` under
 `.logs/tests/<timestamp>-<tag>/`, and prints a `VERDICT` line (if the
-script itself fails rather than reporting a verdict, stop and report it, per
+script itself fails rather than reporting a verdict, fix or report it, per
 `AGENTS.md`):
 
 - `PASS`: everything passed.

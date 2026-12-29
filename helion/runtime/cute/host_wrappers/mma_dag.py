@@ -36,6 +36,61 @@ def tensor_byte_span(tensor: torch.Tensor) -> int:
     return (last + 1) * tensor.element_size()
 
 
+def _byte_layout(tensor: torch.Tensor) -> tuple[tuple[int, int], ...]:
+    """(stride in bytes, extent) of every dim of ``tensor`` that has more than one
+    element, and of the bytes of an element."""
+    width = tensor.element_size()
+    dims = zip(tensor.shape, tensor.stride(), strict=True)
+    return (1, width), *((stride * width, size) for size, stride in dims if size > 1)
+
+
+def _laid_out_as(tensor: torch.Tensor, compiled: object) -> bool:
+    """Whether a kernel that was compiled for ``compiled``, the bytes of an element, the
+    sizes and the strides, addresses the elements that ``tensor`` has."""
+    if not isinstance(compiled, tuple):
+        return False
+    width, sizes, strides = compiled
+    return (
+        width == tensor.element_size()
+        and sizes == tuple(tensor.shape)
+        and all(
+            size <= 1 or stride == want
+            for size, stride, want in zip(sizes, tensor.stride(), strides, strict=True)
+        )
+    )
+
+
+def columns_are_disjoint(
+    first: tuple[tuple[int, int], ...],
+    second: tuple[tuple[int, int], ...],
+    offset: int,
+) -> bool:
+    """Whether two tensors whose spans overlap share no byte, because they are
+    different columns of one matrix (``dk[..., :128]`` and ``dk[..., 128:]``).
+
+    ``second`` starts ``offset`` bytes behind ``first``, both as ``_byte_layout``.
+    For a row pitch that divides every wider stride of the two, each tensor's bytes
+    have the residues of one row of it: a window as long as the span of its narrower
+    dims.  Two windows that do not meet, nor wrap around the pitch, share no byte.
+    """
+    for pitch in {stride for stride, _size in (*first, *second) if stride > 0}:
+        windows = []
+        for layout in (first, second):
+            wide = [stride for stride, _size in layout if stride >= pitch]
+            if any(stride % pitch for stride in wide):
+                break
+            windows.append(
+                1
+                + sum(stride * (size - 1) for stride, size in layout if stride < pitch)
+            )
+        if len(windows) < 2:
+            continue
+        start = offset % pitch
+        if start >= windows[0] and start + windows[1] <= pitch:
+            return True
+    return False
+
+
 _COMPILED_FOR = (
     "the kernel addresses the tensor by what it was compiled for (the tensor "
     "is another than the kernel was bound for, or a function that the "
@@ -220,6 +275,12 @@ class MmaDagAliasGuard:
     does not end before it begins: two bisections per store over the
     sorted begins and ends; only a failure names the pair.
 
+    Spans of two sets of columns of one matrix overlap although they share no byte.
+    Where a cute_mma_dag kernel takes such views of a tensor itself (``dk[..., :128]``),
+    its plan names the layouts that it was compiled for (``column_layouts``, by tensor
+    name), and a pair that both have at the launch may be such columns
+    (``columns_are_disjoint``).  Every other overlap of a stored span is refused.
+
     A plan may name the layout that its kernel was compiled for
     (``compiled_dtypes``, ``compiled_sizes`` and ``compiled_strides``, by
     tensor name: the plan of a grouped output that is not proved fresh). The
@@ -233,6 +294,7 @@ class MmaDagAliasGuard:
         "aligned",
         "family",
         "indices",
+        "layouts",
         "names",
         "passed",
         "pick",
@@ -256,8 +318,10 @@ class MmaDagAliasGuard:
         sizes = plan.get("compiled_sizes", {})
         strides = plan.get("compiled_strides", {})
         aligned_spec = plan.get("aligned_bytes", {})
+        columns = plan.get("column_layouts", {})
         if (
-            not isinstance(dtypes, dict)
+            not isinstance(columns, dict)
+            or not isinstance(dtypes, dict)
             or not isinstance(sizes, dict)
             or not isinstance(strides, dict)
             or not isinstance(aligned_spec, dict)
@@ -267,6 +331,7 @@ class MmaDagAliasGuard:
         kept_names: list[str] = []
         stores: list[int] = []
         spans: list[int] = []
+        layouts: list[tuple[tuple[int, int], ...] | None] = []
         aligned: list[tuple[int, int]] = []
         for index, name, is_store in zip(indices, names, stored, strict=True):
             if type(index) is not int or not isinstance(name, str):
@@ -303,6 +368,11 @@ class MmaDagAliasGuard:
             kept.append(index)
             kept_names.append(name)
             spans.append(span)
+            layouts.append(
+                _byte_layout(tensor)
+                if _laid_out_as(tensor, columns.get(name))
+                else None
+            )
         # The kernel family that the refusal names. A plan may state its own:
         # the block-scaled contraction's alias plan does, and its names are
         # tensor roles.
@@ -310,6 +380,7 @@ class MmaDagAliasGuard:
         self.indices = tuple(kept)
         self.names = tuple(kept_names)
         self.spans = tuple(spans)
+        self.layouts = tuple(layouts)
         self.stores = tuple(stores)
         self.aligned = tuple(aligned)
         # The guarded tensors of a launch (``args[index]`` for each index).
@@ -345,21 +416,33 @@ class MmaDagAliasGuard:
                 - bisect.bisect_right(sorted_ends, begins[store])
                 > 1
             ):
-                self.refuse(store, begins, ends)
+                self.check_columns(store, begins, ends)
         if len(self.passed) >= ALIAS_PASSED_LIMIT:
             self.passed.clear()
         self.passed.add(begins)
 
-    def refuse(
+    def check_columns(
         self, store: int, begins: tuple[int, ...], ends: tuple[int, ...]
-    ) -> NoReturn:
-        other = next(
-            index
-            for index in range(len(begins))
-            if index != store
-            and begins[index] < ends[store]
-            and begins[store] < ends[index]
-        )
+    ) -> None:
+        """Refuse the launch unless every tensor whose span meets that of ``store``
+        holds other columns of the same rows."""
+        own = self.layouts[store]
+        for index, layout in enumerate(self.layouts):
+            if (
+                index != store
+                and begins[index] < ends[store]
+                and begins[store] < ends[index]
+                and (
+                    own is None
+                    or layout is None
+                    or not columns_are_disjoint(
+                        own, layout, begins[index] - begins[store]
+                    )
+                )
+            ):
+                self.refuse(store, index)
+
+    def refuse(self, store: int, other: int) -> NoReturn:
         first, second = sorted((store, other))
         raise exc.BackendUnsupported(
             "cute",

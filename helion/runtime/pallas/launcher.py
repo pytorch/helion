@@ -152,7 +152,11 @@ def _pallas_make_block_spec(
                 assert kind == "scalar"
                 scalar_refs = grid_args[-num_scalar_prefetch:]
                 scalar_ref = scalar_refs[scalar_pos]
-                return jnp.int32(scalar_ref[grid_args[work_grid_dim]])  # type: ignore[index,union-attr]
+                index = jnp.int32(scalar_ref[grid_args[work_grid_dim]])  # type: ignore[index,union-attr]
+                # A masked consumer checks the original coordinate in the
+                # kernel, but the transfer itself must always be in bounds.
+                index = jnp.where(index < 0, index + tensor_shape[d], index)  # pyrefly: ignore[missing-attribute]
+                return jnp.clip(index, 0, max_block_index[d])  # pyrefly: ignore[missing-attribute]
             # Flat grid decomposition: (grid_dim, stride, num_blocks)
             grid_dim, stride, num_blocks = g
             assert isinstance(grid_dim, int)

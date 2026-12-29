@@ -1075,8 +1075,7 @@ class _Rewriter:
         static_range = _global_reference(hl.static_range, self.host, self.local_names)
         if not (
             isinstance(k_extent, int)
-            # (an empty contraction keeps its loop: hl.static_range(0)
-            # leaves the accumulator nothing to type)
+            # (an empty contraction keeps its K loop, which takes no step)
             and 0 < k_extent <= RANK1_MAX_K
             and static_range is not None
         ):

@@ -391,7 +391,7 @@ def physical_capture_axes(cg: GenerateAST) -> frozenset[int]:
 
     env = CompileEnvironment.current()
     fn = cg.device_function
-    graphs = cg.host_function.device_ir.graphs
+    graphs = cg.host_function.device_ir.source_graphs
     if (
         fn.cute_state.lanes.simt_cluster_n != 1
         or len(cg.host_function.device_ir.root_ids) != 1
@@ -466,7 +466,7 @@ def owned_iota_reduction_axes(cg: GenerateAST) -> frozenset[int]:
     env = CompileEnvironment.current()
     result = set()
     for node, iotas in free_iota_reductions(
-        env, cg.host_function.device_ir.graphs
+        env, cg.host_function.device_ir.source_graphs
     ).items():
         lowering = node.meta["lowering"]
         assert isinstance(lowering, ReductionLowering)

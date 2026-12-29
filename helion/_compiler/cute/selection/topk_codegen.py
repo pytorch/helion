@@ -18,6 +18,8 @@ from ..fx_matcher import _GeneratedCodeTemplate
 from ..row_fragment import RowFragmentLayout
 from ..row_fragment import emit_replicated_register_gather
 from ..row_value_facts import RowValueRequirement
+from .ordered_selection import FULL_PRECISION_DTYPES
+from .ordered_selection import INTEGER_SELECTION_DTYPES
 from .selection_lowering import emit_coarse_selection_network
 from .selection_lowering import emit_selection_network
 
@@ -75,13 +77,15 @@ def codegen_topk_root(cg: GenerateAST, plan: CuteTopKPlan) -> bool:
     if plan.coarse_keys:
         assert distributed and plan.selection_dtype == torch.float32
         assert plan.n > 1 and padded_k <= plan.n
-    full_precision = plan.selection_dtype == torch.float32
+    integer = plan.selection_dtype in INTEGER_SELECTION_DTYPES
+    full_precision = plan.selection_dtype in FULL_PRECISION_DTYPES
     packed_type = "cutlass.Int64" if full_precision else "cutlass.Int32"
     selection_word_type = "cutlass.Uint32" if full_precision else "cutlass.Uint16"
     input_bytes = plan.x.element_size()
     input_word_type = "cutlass.Uint32" if input_bytes == 4 else "cutlass.Uint16"
-    output_bytes = torch.finfo(plan.selection_dtype).bits // 8
-    index_bits = (plan.n - 1).bit_length()
+    output_bytes = plan.selection_dtype.itemsize
+    # An int64 value fills the key: its selection has no index (``match_row_topk``).
+    index_bits = 0 if plan.selection_dtype == torch.int64 else (plan.n - 1).bit_length()
     index_mask = (1 << index_bits) - 1
     # NaNs use rank 32767. For either dtype, ordinal negative infinity
     # (-1 - infinity_bits) also fits this conservative signed rank range.
@@ -240,6 +244,14 @@ if topk_magnitude > cutlass.Int32(2139095040):
     topk_ordered = cutlass.Int32(2147483647)
 {reverse}
 {key_store}
+"""
+        if integer:
+            # The value's own order: every bit is a value bit, and the complement
+            # reverses it without an overflow.  (An int64 value that equals the
+            # padding is what the padding decodes to.)
+            encode = f"""
+topk_ordered = {"topk_bits" if plan.largest else "topk_bits ^ -1"}
+{full_key if index_bits else "topk_keys[topk_i] = topk_ordered"}
 """
     vector_word = f"{input_word_type}(topk_vector[topk_element])"
     scalar_word = "topk_input_bits[topk_row, topk_col]"
@@ -454,6 +466,11 @@ for topk_i in cutlass.range({fragment_size}, unroll_full=True):
         numeric = requirement is RowValueRequirement.NUMERIC
         if source is None:
             source = f"{x}[topk_row, topk_selected_index]"
+        if integer:
+            rank = f"({key} >> cutlass.Int32({index_bits}))" if index_bits else key
+            if plan.selection_dtype == torch.int32:
+                rank = f"cutlass.Int32({rank})"
+            return f"{destination} = {rank}{'' if plan.largest else ' ^ -1'}\n"
         if plan.value_mode == "gather":
             return f"{destination} = {source}\n"
         if full_precision:

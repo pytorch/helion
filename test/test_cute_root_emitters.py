@@ -46,10 +46,12 @@ ROOT_ORDER = (
     "warp_mma_gemm",
     "simt_gemv",
     "attention_flash",
+    "blocked_scan",
     "computed_fragment",
 )
 GENERATOR_ORDER = (
     "dependent_phases",
+    "precopied_gemm",
     "grouped_prefix_adaptive_n",
     "packed_operand",
     "row_resident",

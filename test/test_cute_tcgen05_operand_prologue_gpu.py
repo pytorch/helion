@@ -130,6 +130,21 @@ class TestCuteTcgen05OperandPrologueGPU(TestCase):
                     )
 
     @onlyBackends(["cute"])
+    def test_one_cta_prologue_output_edges_sm100(self) -> None:
+        torch.manual_seed(0)
+        for m, n in ((137, 512), (128, 544), (137, 544)):
+            x = torch.randn(m, 512, dtype=torch.bfloat16, device=DEVICE) * 0.5
+            w = torch.randn(n, 512, dtype=torch.bfloat16, device=DEVICE) * 0.5
+            for fn, rhs, ref in (
+                (k_gelu_a, w.T, F.gelu(x.float()).to(x.dtype) @ w.T),
+                (k_b_gelu_nk_inplace, w, x @ F.gelu(w.float()).to(w.dtype).T),
+            ):
+                with self.subTest(m=m, n=n, fn=fn):
+                    bound = fn.bind((x, rhs))
+                    run = bound.compile_config(bound.config_spec.default_config())
+                    torch.testing.assert_close(run(x, rhs), ref, rtol=1.5e-2, atol=5e-2)
+
+    @onlyBackends(["cute"])
     def test_side_b_int8_fp8_pointwise_sm100(self) -> None:
         torch.manual_seed(1)
         m, n, k = 512, 512, 256

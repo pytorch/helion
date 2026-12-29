@@ -21,6 +21,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 from types import ModuleType
@@ -44,9 +45,9 @@ from helion._testing import DEVICE
 from helion._testing import RefEagerTestDisabled
 from helion._testing import import_path
 from helion._testing import onlyBackends
+from helion._testing import onlyOn
 from helion._testing import skipIfPallasTpu
 from helion._testing import skipIfRefEager
-from helion._testing import skipIfXPU
 from helion._testing import skipUnlessCuteAvailable
 from helion.autotuner import PatternSearch
 from helion.autotuner import benchmark_job
@@ -95,8 +96,10 @@ from helion.autotuner.precompile_future import _load_compiled_fn
 from helion.autotuner.precompile_future import _run_kernel_in_subprocess_spawn
 from helion.autotuner.precompile_future import _serialize_compiled_fn
 from helion.autotuner.precompile_future import _unload_compiled_fn
+from helion.autotuner.process_utils import SupervisedWorker
 from helion.autotuner.process_utils import signal_process_tree
 from helion.autotuner.process_utils import start_isolated_process_group
+from helion.autotuner.process_utils import worker_pipe
 from helion.autotuner.random_search import RandomSearch
 from helion.autotuner.surrogate_pattern_search import LFBOPatternSearch
 import helion.language as hl
@@ -468,13 +471,15 @@ class _OutOfMemoryWhileAlive:
 
 
 @dataclasses.dataclass
-class _SpawnChildAndSleep:
+class _SpawnChild:
     pid_path: str
+    sleep: bool
 
     def __call__(self) -> None:
         child = subprocess.Popen(["sleep", "60"])
         Path(self.pid_path).write_text(str(child.pid))
-        time.sleep(60)
+        if self.sleep:
+            time.sleep(60)
 
 
 def _close_descriptors_and_sleep(
@@ -3788,9 +3793,7 @@ class TestBenchmarkWorkerFailureModes(unittest.TestCase):
         with (
             patch("helion.autotuner.benchmark_worker.threading.Timer") as timer,
             patch("helion.autotuner.benchmark_worker.time.monotonic", return_value=0.0),
-            patch(
-                "helion.autotuner.benchmark_worker.signal_process_tree"
-            ) as signal_tree,
+            patch.object(process, "kill") as kill,
             patch(
                 "helion.autotuner.benchmark_worker._wait_for_exit", return_value=False
             ) as wait_for_exit,
@@ -3804,7 +3807,7 @@ class TestBenchmarkWorkerFailureModes(unittest.TestCase):
             def poll_after_watchdog(_timeout: float) -> bool:
                 # The ordinary poll-timeout path also kills. Check before that
                 # path runs so a missing or ineffective watchdog cannot pass.
-                signal_tree.assert_called_once_with(process, signal.SIGKILL)
+                kill.assert_called_once_with()
                 self.assertIsNotNone(worker._fatal_error)
                 return False
 
@@ -3817,7 +3820,7 @@ class TestBenchmarkWorkerFailureModes(unittest.TestCase):
         self.assertEqual(timer.call_args.args[0], 0.01)
         timer.return_value.start.assert_called_once_with()
         timer.return_value.cancel.assert_called_once_with()
-        signal_tree.assert_called_once_with(process, signal.SIGKILL)
+        kill.assert_called_once_with()
         wait_for_exit.assert_called_once_with(process, _REAP_TIMEOUT_SECONDS)
         connection.close.assert_called_once_with()
         self.assertIs(worker._process, process)
@@ -3893,7 +3896,7 @@ class TestBenchmarkWorkerFailureModes(unittest.TestCase):
                 "helion.autotuner.benchmark_worker.threading.Event",
                 side_effect=event_factory,
             ),
-            patch("helion.autotuner.benchmark_worker.signal_process_tree"),
+            patch.object(process, "kill"),
             patch(
                 "helion.autotuner.benchmark_worker._wait_for_exit", return_value=True
             ),
@@ -3918,7 +3921,7 @@ class TestBenchmarkWorkerFailureModes(unittest.TestCase):
         worker._parent_connection = connection
 
         with (
-            patch("helion.autotuner.benchmark_worker.signal_process_tree"),
+            patch.object(process, "kill"),
             patch(
                 "helion.autotuner.benchmark_worker._wait_for_exit", return_value=False
             ),
@@ -3959,7 +3962,7 @@ class TestBenchmarkWorkerFailureModes(unittest.TestCase):
         return worker, process
 
     @staticmethod
-    def _forget_exiting(process: mp.process.BaseProcess) -> None:
+    def _forget_exiting(process: mp.process.BaseProcess | SupervisedWorker) -> None:
         """Take ``process`` out of the module's exiting workers, which every
         ``BenchmarkWorker`` of the test process shares."""
         with benchmark_worker_module._exiting_lock:
@@ -3984,7 +3987,7 @@ class TestBenchmarkWorkerFailureModes(unittest.TestCase):
         # and the next one may start, as when join() eventually reaped it.
         worker, process = self._exiting_worker()
         with (
-            patch("helion.autotuner.benchmark_worker.signal_process_tree"),
+            patch.object(process, "kill"),
             patch("helion.autotuner.benchmark_worker._REAP_TIMEOUT_SECONDS", 0.5),
         ):
             worker._kill()
@@ -4006,7 +4009,7 @@ class TestBenchmarkWorkerFailureModes(unittest.TestCase):
         process.start()
         os.close(release)
         self.addCleanup(os.close, release_writer)
-        benchmark_worker_module._poll_until_reaped(process, time.monotonic() + 30.0)
+        benchmark_worker_module._wait_for_exit(process, 30.0)
         self.assertEqual(process.exitcode, 0)
         self.assertFalse(mp_connection.wait([process.sentinel], 0))
         worker = BenchmarkWorker()
@@ -4064,7 +4067,7 @@ class TestBenchmarkWorkerFailureModes(unittest.TestCase):
         worker._process = process
         worker._parent_connection = connection
         with (
-            patch("helion.autotuner.benchmark_worker.signal_process_tree"),
+            patch.object(process, "kill"),
             patch("helion.autotuner.benchmark_worker._REAP_TIMEOUT_SECONDS", 0.5),
         ):
             worker._kill()
@@ -4103,7 +4106,7 @@ class TestBenchmarkWorkerFailureModes(unittest.TestCase):
         exiting."""
         worker, process = self._exiting_worker(release)
         with (
-            patch("helion.autotuner.benchmark_worker.signal_process_tree"),
+            patch.object(process, "kill"),
             patch("helion.autotuner.benchmark_worker._REAP_TIMEOUT_SECONDS", 0.5),
         ):
             worker._kill()
@@ -4259,6 +4262,253 @@ class TestBenchmarkWorkerFailureModes(unittest.TestCase):
         self.assertEqual(provider._effective_source_repairs, {})
 
     @pytest.mark.slow
+    @unittest.skipUnless(os.name == "posix", "requires fork")
+    def test_benchmark_supervisor_releases_unrelated_pipe_writers(self) -> None:
+        worker = BenchmarkWorker()
+        read, write = os.pipe()
+        self.addCleanup(worker.shutdown)
+        self.addCleanup(os.close, read)
+        try:
+            self.assertEqual(worker.run(_ReturnValue(7), timeout=30.0), 7)
+        finally:
+            os.close(write)
+        self.assertTrue(select.select([read], [], [], 5)[0])
+        self.assertEqual(os.read(read, 1), b"")
+        self.assertTrue(worker.alive())
+
+    @pytest.mark.slow
+    @unittest.skipUnless(os.name == "posix", "requires fork")
+    def test_stalled_fork_hook_does_not_block_other_workers_shutdown(self) -> None:
+        # Register a hook before Helion's without affecting later tests.
+        script = textwrap.dedent(
+            """
+            import gc
+            import os
+            import threading
+
+            launchers = []
+            resumed = threading.Event()
+            resume = threading.Event()
+
+            def stall():
+                launchers.append(threading.current_thread())
+                resume.wait(30)
+                resumed.set()
+
+            # Fork hooks run in reverse registration order.
+            active = False
+            read, write = os.pipe()
+
+            def check_collection():
+                if not active:
+                    os.write(write, b"on" if gc.isenabled() else b"off")
+
+            os.register_at_fork(
+                before=lambda: active and stall(), after_in_child=check_collection
+            )
+            from helion.autotuner.benchmark_worker import BenchmarkWorker, BenchmarkWorkerDied
+
+            gc.enable()
+            first = BenchmarkWorker()
+            first._start()
+            os.close(write)
+            assert os.read(read, 3) == b"off", "GC enabled in early child hook"
+            os.close(read)
+            active = True
+            try:
+                try:
+                    BenchmarkWorker(start_timeout=1)._start()
+                except BenchmarkWorkerDied as error:
+                    assert "did not start" in str(error)
+                else:
+                    raise AssertionError("start should time out")
+                assert launchers
+                assert gc.isenabled(), "fork timeout left garbage collection off"
+                first.shutdown()
+                assert not resumed.is_set(), "shutdown waited for the stalled fork"
+            finally:
+                resume.set()
+                for launcher in launchers:
+                    launcher.join(10)
+                first.shutdown()
+            """
+        )
+        subprocess.run(
+            [sys.executable, "-c", script],
+            check=True,
+            timeout=90,
+            env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+        )
+
+    @pytest.mark.slow
+    @unittest.skipUnless(os.name == "posix", "requires fork")
+    def test_benchmark_start_timeout_cancels_a_stalled_spawn(self) -> None:
+        worker = BenchmarkWorker(start_timeout=0.5)
+        self.addCleanup(worker.shutdown)
+        started = time.monotonic()
+        with (
+            patch(
+                "helion.autotuner.process_utils._spawn_worker",
+                side_effect=lambda *_: time.sleep(60),
+            ),
+            self.assertRaisesRegex(BenchmarkWorkerDied, "did not start"),
+        ):
+            worker.run(_ReturnValue(7), timeout=30.0)
+        self.assertLess(time.monotonic() - started, 15.0)
+        self.assertIsNone(worker._fatal_error)
+        self.assertIsNone(worker._process)
+
+    @pytest.mark.slow
+    def test_abandoned_reply_cannot_reach_the_next_job(self) -> None:
+        worker = BenchmarkWorker()
+        self.addCleanup(worker.shutdown)
+        worker.run(_ReturnValue(None), timeout=30)
+        assert worker._parent_connection is not None
+        with (
+            patch.object(
+                worker._parent_connection, "poll", side_effect=KeyboardInterrupt
+            ),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            worker.run(_ReturnValue(7), timeout=30)
+        self.assertEqual(worker.run(_ReturnValue(8), timeout=30), 8)
+
+    @pytest.mark.slow
+    @unittest.skipUnless(os.name == "posix", "requires fork")
+    def test_monitor_start_failure_allows_another_worker(self) -> None:
+        worker = BenchmarkWorker()
+        self.addCleanup(worker.shutdown)
+        with (
+            patch(
+                "helion.autotuner.process_utils._exec_monitor",
+                side_effect=lambda *_: os._exit(1),
+            ),
+            self.assertRaisesRegex(
+                BenchmarkWorkerDied, "monitor exited during startup"
+            ),
+        ):
+            worker.run(_ReturnValue(7), timeout=30)
+        self.assertEqual(worker.run(_ReturnValue(8), timeout=30), 8)
+
+    def test_watchdog_closes_pipe_after_serialization_error(self) -> None:
+        worker = BenchmarkWorker()
+        process = Mock(pid=123, exitcode=-9)
+        process.is_alive.return_value = True
+        connection = Mock()
+        worker._process = process
+        worker._parent_connection = connection
+        with (
+            patch("helion.autotuner.benchmark_worker.threading.Timer") as timer,
+            patch(
+                "helion.autotuner.benchmark_worker._wait_for_exit", return_value=True
+            ),
+            self.assertRaisesRegex(ValueError, "serialization failed"),
+        ):
+
+            def send(job: object) -> None:
+                timer.call_args.args[1]()
+                raise ValueError("serialization failed")
+
+            connection.send.side_effect = send
+            worker.run(_ReturnValue(7), timeout=30.0)
+        connection.close.assert_called_once()
+
+    def test_lost_supervisor_prevents_respawn(self) -> None:
+        worker = BenchmarkWorker()
+        process = Mock(spec=SupervisedWorker, state="lost", pid=123)
+        process.wait.return_value = True
+        worker._process = process
+        worker._parent_connection = Mock()
+        with self.assertRaisesRegex(BenchmarkWorkerUnkillable, "lost the supervisor"):
+            worker.run(_ReturnValue(7), timeout=30.0)
+        process.close.assert_called_once()
+        with self.assertRaises(BenchmarkWorkerUnkillable):
+            worker.run(_ReturnValue(7), timeout=30.0)
+
+    @pytest.mark.slow
+    def test_interrupted_ready_wait_releases_the_worker(self) -> None:
+        worker = BenchmarkWorker()
+        pipe, other = mp.Pipe()
+        with (
+            pipe,
+            other,
+            patch.object(type(pipe), "poll", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            worker.run(_ReturnValue(7), timeout=30.0)
+        self.assertIsNone(worker._process)
+        self.assertIsNone(worker._parent_connection)
+
+    @pytest.mark.slow
+    @unittest.skipUnless(
+        sys.platform == "linux" and hasattr(os, "waitid"), "uses procfs and waitid"
+    )
+    def test_shutdown_kills_descendants_before_releasing_the_group(self) -> None:
+        owner = os.getpid()
+        killpg = os.killpg
+        owner_signals: list[int] = []
+
+        def record(group: int, sig: int) -> None:
+            if os.getpid() == owner:
+                # The owner has no way to know that this ID is still safe.
+                owner_signals.append(group)
+                return
+            killpg(group, sig)
+
+        worker = BenchmarkWorker()
+        with tempfile.TemporaryDirectory() as tmpdir, patch("os.killpg", record):
+            pid_path = Path(tmpdir) / "child.pid"
+            try:
+                worker.run(_SpawnChild(str(pid_path), sleep=False), timeout=30.0)
+            finally:
+                worker.shutdown()
+            self.assertEqual(owner_signals, [])
+            self._assert_child_gone(pid_path)
+
+    def _assert_child_gone(self, pid_path: Path) -> None:
+        child_pid = int(pid_path.read_text())
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                state = Path(f"/proc/{child_pid}/stat").read_text().split()[2]
+            except (FileNotFoundError, ProcessLookupError):
+                state = "gone"
+            if state in {"gone", "Z"}:
+                break
+            time.sleep(0.1)
+        self.assertIn(state, {"gone", "Z"})
+
+    @pytest.mark.slow
+    @unittest.skipUnless(os.name == "posix", "requires fork")
+    def test_supervisor_reports_closed_sentinel_before_exit(self) -> None:
+        worker = BenchmarkWorker()
+        with worker_pipe() as (parent, child):
+            process = SupervisedWorker(
+                "spawn", _close_descriptors_and_sleep, (600.0, None), job_pipe=child
+            )
+            process.start()
+        worker._process = process
+        worker._parent_connection = parent
+        try:
+            deadline = time.monotonic() + 60
+            while not process.exiting and time.monotonic() < deadline:
+                self.assertFalse(process.wait(0.1))
+            self.assertTrue(process.exiting)
+            with (
+                patch.object(process, "kill"),
+                patch("helion.autotuner.benchmark_worker._REAP_TIMEOUT_SECONDS", 0.1),
+            ):
+                worker._kill()
+            self.assertIn(process, benchmark_worker_module._exiting)
+            process.kill()
+            self.assertFalse(benchmark_worker_module._reap_exiting())
+            self.assertEqual(process.exitcode, -signal.SIGKILL)
+        finally:
+            worker.shutdown()
+            process.close()
+            self._forget_exiting(process)
+
+    @pytest.mark.slow
     def test_timeout_kills_worker_process_group(self) -> None:
         worker = BenchmarkWorker()
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -4266,18 +4516,8 @@ class TestBenchmarkWorkerFailureModes(unittest.TestCase):
             try:
                 worker.run(_ReturnValue(None), timeout=30.0)
                 with self.assertRaises(BenchmarkTimeout):
-                    worker.run(_SpawnChildAndSleep(str(pid_path)), timeout=1.0)
-                child_pid = int(pid_path.read_text())
-                deadline = time.monotonic() + 5
-                while time.monotonic() < deadline:
-                    try:
-                        state = Path(f"/proc/{child_pid}/stat").read_text().split()[2]
-                    except (FileNotFoundError, ProcessLookupError):
-                        state = "gone"
-                    if state in {"gone", "Z"}:
-                        break
-                    time.sleep(0.1)
-                self.assertIn(state, {"gone", "Z"})
+                    worker.run(_SpawnChild(str(pid_path), sleep=True), timeout=1.0)
+                self._assert_child_gone(pid_path)
             finally:
                 worker.shutdown()
 
@@ -4333,10 +4573,7 @@ class TestBenchmarkWorkerFailureModes(unittest.TestCase):
 
         try:
             with (
-                patch(
-                    "helion.autotuner.benchmark_worker.signal_process_tree",
-                    side_effect=lambda *_args: child_connection.close(),
-                ),
+                patch.object(process, "kill", side_effect=child_connection.close),
                 patch(
                     "helion.autotuner.benchmark_worker._wait_for_exit",
                     return_value=True,
@@ -4477,9 +4714,7 @@ class TestBenchmarkWorkerFailureModes(unittest.TestCase):
             child_connection.send(_PhaseReport(PHASE_COMPILED))
             child_connection.send(benchmark_worker_module._WorkerFailure.capture(error))
             with (
-                patch(
-                    "helion.autotuner.benchmark_worker.signal_process_tree"
-                ) as signal_tree,
+                patch.object(process, "kill") as kill,
                 patch(
                     "helion.autotuner.benchmark_worker._wait_for_exit",
                     return_value=True,
@@ -4493,9 +4728,9 @@ class TestBenchmarkWorkerFailureModes(unittest.TestCase):
         self.assertEqual(job_phase(raised.exception), PHASE_COMPILED)
         killed = worker._process is None
         if killed:
-            signal_tree.assert_called_once_with(process, signal.SIGKILL)
+            kill.assert_called_once_with()
         else:
-            signal_tree.assert_not_called()
+            kill.assert_not_called()
         # It arrives by the worker's text: as a ``RuntimeError`` where the
         # worker read a sticky error in it, which is what killed the worker.
         self.assertIs(
@@ -4690,9 +4925,7 @@ class TestBenchmarkWorkerFailureModes(unittest.TestCase):
                         )
                     )
                     with (
-                        patch(
-                            "helion.autotuner.benchmark_worker.signal_process_tree"
-                        ) as signal_tree,
+                        patch.object(process, "kill") as kill,
                         patch(
                             "helion.autotuner.benchmark_worker._wait_for_exit",
                             return_value=True,
@@ -4706,10 +4939,10 @@ class TestBenchmarkWorkerFailureModes(unittest.TestCase):
 
                 self.assertEqual(job_phase(raised.exception), PHASE_COMPILED)
                 if sticky:
-                    signal_tree.assert_called_once_with(process, signal.SIGKILL)
+                    kill.assert_called_once_with()
                     self.assertIsNone(worker._process)
                 else:
-                    signal_tree.assert_not_called()
+                    kill.assert_not_called()
                     self.assertIs(worker._process, process)
 
     @pytest.mark.slow
@@ -5552,9 +5785,7 @@ class TestSuspiciousRebenchmark(unittest.TestCase):
             patch(
                 "helion.autotuner.benchmark_worker._prune_exiting", return_value=False
             ),
-            patch(
-                "helion.autotuner.benchmark_worker.signal_process_tree"
-            ) as signal_tree,
+            patch.object(process, "kill") as kill,
             patch(
                 "helion.autotuner.benchmark_worker._wait_for_exit", return_value=True
             ),
@@ -5566,7 +5797,7 @@ class TestSuspiciousRebenchmark(unittest.TestCase):
 
         self.assertEqual(result, math.inf)
         # The worker that ran out of memory was killed and a new one started ...
-        signal_tree.assert_called_once_with(process, signal.SIGKILL)
+        kill.assert_called_once_with()
         start.assert_called_once_with()
         # ... and the job is reported as one that raised past its compile.
         provider.log.warning.assert_called_once_with(
@@ -5672,10 +5903,7 @@ class TestSuspiciousRebenchmark(unittest.TestCase):
                         return_value=False,
                     ),
                     patch.object(provider, "_probe_long_kernel", return_value=False),
-                    # (a kill would signal pid 123's process group)
-                    patch(
-                        "helion.autotuner.benchmark_worker.signal_process_tree"
-                    ) as signal_tree,
+                    patch.object(process, "kill") as kill,
                     patch(
                         "helion.autotuner.benchmark_worker._wait_for_exit",
                         return_value=True,
@@ -5691,7 +5919,7 @@ class TestSuspiciousRebenchmark(unittest.TestCase):
                 parent_connection.close()
                 child_connection.close()
             self.assertEqual(result, math.inf)
-            signal_tree.assert_not_called()
+            kill.assert_not_called()
             self.assertIs(worker._process, process)
             return provider
 
@@ -6415,16 +6643,13 @@ class TestSubprocessBenchmarkIntegration(RefEagerTestDisabled, unittest.TestCase
     test of a small kernel timed and checked in the worker."""
 
     @pytest.mark.slow
-    @skipIfXPU("matmul config space includes maxnreg, unsupported on XPU")
+    @onlyOn(["cuda", "rocm", "xpu"])
     def test_autotune_continues_when_subprocess_reports_inf(self) -> None:
         # Patches _benchmark_function_subprocess to return inf for a
         # fraction of configs, simulating BenchmarkTimeout / worker death;
         # autotune must still pick a best config from the rest. The other two
         # thirds of the configs run the real worker path, so this is also the
         # happy-path search through the worker.
-        if not torch.cuda.is_available():
-            self.skipTest("requires CUDA")
-
         original = LocalBenchmarkProvider._benchmark_function_subprocess
         call_count = [0, 0]  # [total, simulated_failures]
 

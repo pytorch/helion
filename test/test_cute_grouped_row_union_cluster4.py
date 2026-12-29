@@ -36,6 +36,7 @@ from helion._compiler.program_id import FlatProgramIDs
 from helion._compiler.program_id import PIDInfo
 from helion._testing import cpu_render_target
 from helion._testing.cute_codegen import cpu_pid_codegen
+from helion._testing.cute_passes import cute_to_core_pass
 from helion.exc import BackendUnsupported
 from helion.exc import InvalidConfig
 from helion.runtime.cute.launcher import _append_cute_wrapper_plan
@@ -878,7 +879,7 @@ def test_actual_wrapper_descriptor_and_device_copy_coremlir(case, tmp_path):
                 pipeline = (
                     "builtin.module(canonicalize,cute-desugar,cute-expand-ops,cute-fold-static,canonicalize"
                     + (
-                        ",convert-cute-to-core,canonicalize)"
+                        f",{cute_to_core_pass()},canonicalize)"
                         if kind == "descriptor"
                         else ")"
                     )

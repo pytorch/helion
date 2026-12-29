@@ -235,11 +235,13 @@ def e5m2_with_infinity_text(value: str, converted: str, signed: bool = True) -> 
     writes is the infinity: so the infinity is a constant of the dtype, and
     no conversion of one.  A NaN is no such value and takes the conversion.
 
-    Three conversions take the select, each new text for its kernels: a
+    Four conversions take the select, each new text for its kernels: a
     float64 value's, which is rounded to odd first; an integer's in a
     lowering that asks ``cute_cast_text`` (a register program), which did
-    not compile; and that of a number that the kernel converts, once it is
-    emitted in its own float type (``handler_ops.number_to_fp8_expr``).
+    not compile; that of a number that the kernel converts, once it is
+    emitted in its own float type (``handler_ops.number_to_fp8_expr``); and
+    that of an operand that a folded matmul reads again
+    (``matmul_utils._cute_fold_element``).
     The others keep the DSL's conversion, which saturates for a value that
     the kernel loads or computes: the packed fp8 stores read its text
     (KNOWN_GAPS.md, ``cute-conversions-of-fp8-tensors``)."""

@@ -1443,7 +1443,9 @@ def test_an_aot_hold_drops_compiled_code_only_where_the_backend_reads_it(
     code would only be compiled again."""
     bound = SimpleNamespace(
         config_spec=SimpleNamespace(
-            unversioned_aot_code=False, unversioned_aot_owner=False
+            unversioned_aot_code=False,
+            unversioned_aot_owner=False,
+            seeds_rest_on_addresses=False,
         ),
         settings=SimpleNamespace(static_shapes=False),
         env=SimpleNamespace(
@@ -1833,6 +1835,84 @@ def test_standalone_constexpr_observes_the_bound_literal(
         with pytest.raises(ValueError, match="specialized input value"):
             run(out, other, _launcher=hold)
     hold.assert_not_called()
+
+
+@skipIfRefEager("generates code, which ref mode does not build")
+@onlyBackends(["triton"])
+def test_kernel_names_do_not_capture_device_or_dispatcher_globals(
+    tmp_path: Path,
+) -> None:
+    def tl_math(x):
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            out[tile] = torch.sin(x[tile])
+        return out
+
+    def getattr(x):  # noqa: A001 - shadow a builtin read by a user snippet
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            value = x[tile]
+            out[tile] = hl.inline_triton(
+                "{0}.to(getattr({0}, 'dtype'))", [value], value
+            )
+        return out
+
+    def tuple(x):  # noqa: A001 - shadow the dispatcher's builtin
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            out[tile] = x[tile] + 1
+        return out
+
+    def tensor_descriptor(x):
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            out[tile] = x[tile] - 1
+        return out
+
+    x = torch.linspace(-1, 1, 64)
+    for fn, expected in (
+        (tl_math, x.sin()),
+        (getattr, x),
+        (tuple, x + 1),
+        (tensor_descriptor, x - 1),
+    ):
+        name = fn.__name__
+        with cpu_render_target():
+            bound = cpu_bind(helion.kernel(fn, static_shapes=True), (x,))
+            config = bound.config_spec.default_config()
+            ordinary = bound.to_code(config)
+            if fn is tl_math:
+                assert "tl_math.sin(" in ordinary
+                other = bound.to_code(Config(block_sizes=[32]))
+                dynamic = generate_standalone_file(
+                    name, [ordinary, other], "def key_tl_math(x): return 1\n", tmp_path
+                )
+                dispatch = load_generated_module(dynamic).tl_math
+                torch.testing.assert_close(
+                    dispatch(x=x, _launcher=interpret_triton_kernel), expected
+                )
+            standalone = bound.to_code(
+                config, options=helion.OutputCodeOptions(allow_helion_deps=False)
+            )
+        aot = generate_standalone_file(
+            name, [ordinary], "", tmp_path, dispatch_keys=[_standalone_call_key((x,))]
+        )
+        for kind, source in (
+            ("ordinary", ordinary),
+            ("standalone", standalone),
+            ("aot", aot.read_text()),
+        ):
+            path = tmp_path / f"{name}_{kind}.py"
+            path.write_text(source)
+            module = load_generated_module(path)
+            entry = vars(module)[name]
+            assert entry.__name__ == name
+            if kind != "aot":
+                device = vars(module)[f"_helion_{name}"]
+                assert device is entry.__globals__[f"_helion_{name}"]
+                assert "x" in inspect.signature(entry).parameters
+            actual = entry(x=x, _launcher=interpret_triton_kernel)
+            torch.testing.assert_close(actual, expected)
 
 
 @skipIfRefEager("generates code, which ref mode does not build")
@@ -4441,6 +4521,83 @@ def test_custom_provider_aot_artifacts_are_deterministic(monkeypatch, tmp_path, 
         monkeypatch.setenv("HELION_AOT_MODE", "evaluate")
         assert make_cache().shape_key == first.shape_key
         assert "cache reuse is disabled" not in caplog.text
+
+
+@helion.aot_kernel()
+def _explicit_aot_sum(x, total):
+    for tile in hl.tile(x.numel()):
+        hl.atomic_add(total, [tile], x[tile])
+
+
+@onlyBackends(["triton", "cute"])
+def test_collection_leaves_the_arguments_as_they_were(monkeypatch, tmp_path):
+    """The run that the hashes are of is not the caller's. The call that tunes the
+    kernel runs it afterwards, and would count twice. Host code that asks whether x
+    requires a gradient gets the caller's answer: the hashes are those of that call."""
+    monkeypatch.setenv("HELION_AOT_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("HELION_AOT_MODE", "collect")
+    hardware = HardwareInfo("cuda", "CPU bookkeeping proof", "0", "sm100")
+    x, total = torch.ones(8, requires_grad=True), torch.zeros(8)
+    with (
+        cpu_render_target(),
+        patch.object(aot_cache_module, "get_hardware_info", return_value=hardware),
+    ):
+        bound = cpu_bind(_explicit_aot_sum, (x, total))
+        config = bound.config_spec.default_config()
+        configs = [config, Config(block_sizes=[16])]
+        cache = AOTAutotuneCache(FiniteSearch(bound, (x, total), configs))
+        runs = []
+
+        def run(x, total):
+            total.add_(x if x.requires_grad else torch.zeros_like(x))
+            runs.append(True)
+
+        with patch.object(bound, "compile_config", return_value=run):
+            cache.put(config)
+    assert runs == [True]
+    assert (total.tolist(), total.grad_fn) == ([0.0] * 8, None)
+    (tuned,) = cache._tuned_configs[bound.kernel.name]
+    ones, zeros = map(aot_cache_module.compute_tensor_hash, (x, torch.zeros(8)))
+    assert tuned.tensor_hashes == [[ones, zeros], [ones, ones], []]
+
+
+@onlyBackends(["triton", "cute"])
+def test_a_search_behind_failed_measurements_has_a_provider_of_its_own(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The first one was cleaned up: it restores the caller's arguments no more. And the
+    second one gets these, not the tensors of the first one's candidates."""
+    monkeypatch.setenv("HELION_AOT_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("HELION_AOT_MODE", "measure")
+    hardware = HardwareInfo("cuda", "CPU bookkeeping proof", "0", "sm100")
+    args = (torch.arange(8.0),)
+
+    class OnOtherTensors(LocalBenchmarkProvider):
+        def __init__(self, *, args: tuple[torch.Tensor], **kwargs: object) -> None:
+            self.given, self.args = args, (args[0].data,)
+            self.setup, self.cleanup = Mock(), Mock()
+
+    with (
+        cpu_render_target(),
+        patch.object(aot_cache_module, "get_hardware_info", return_value=hardware),
+    ):
+        bound = cpu_bind(_explicit_aot_pointwise, args)
+        config = bound.config_spec.default_config()
+        search = FiniteSearch(
+            bound,
+            args,
+            [config, Config(block_sizes=[16])],
+            benchmark_provider_cls=OnOtherTensors,
+        )
+        cache = AOTAutotuneCache(search)
+        cache._add_tuned_config(bound.kernel.name, config, cache.shape_key)
+        with patch.object(search, "benchmark", side_effect=RuntimeError("failed")):
+            assert cache.measure_all_configs() == []
+        first = search.benchmark_provider
+        first.cleanup.assert_called_once_with()
+        search._prepare()
+        second = search.benchmark_provider
+        assert second is not first and second.given[0] is first.given[0] is args[0]
 
 
 @onlyBackends(["triton", "cute"])

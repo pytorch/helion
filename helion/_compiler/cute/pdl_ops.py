@@ -15,6 +15,7 @@ from ..ast_extension import expr_from_string
 from ..compile_environment import CompileEnvironment
 from .autotune.config_keys import COMPACT_ROWS_KEY
 from .grouped_row_union import physical_schedule
+from .tcgen05_constants import TCGEN05_PROLOGUE_PRECOPY_CONFIG_KEY
 
 if TYPE_CHECKING:
     from ...autotuner.config_spec import ConfigSpec
@@ -59,7 +60,8 @@ def config_conflicts_with_required_owner(spec: ConfigSpec, config: Config) -> bo
     if not spec.has_explicit_pdl and not assertion:
         return False
     if (
-        config.get("tcgen05_grouped_prefix_adaptive_n", False)
+        config.get(TCGEN05_PROLOGUE_PRECOPY_CONFIG_KEY, False)
+        or config.get("tcgen05_grouped_prefix_adaptive_n", False)
         or config.get("cute_materialized_operand_schedule", "off") != "off"
         or config.get("cute_materialized_schedule", "off") != "off"
         or config.get("cute_mma_f32_conversion") in {"warp_raw", "tma_rn"}

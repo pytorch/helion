@@ -33,6 +33,7 @@ from torch._inductor.ir import IRNode
 from torch._inductor.ir import Layout
 from torch._inductor.ir import MultiOutputLayout
 from torch._inductor.ir import MutationOutput
+from torch._inductor.ir import NoneLayout
 from torch._inductor.ir import ReinterpretView
 from torch._inductor.ir import TemplateBuffer
 from torch._inductor.ir import TensorBox
@@ -54,13 +55,17 @@ import torch.utils._pytree as pytree
 from torch.utils._sympy.symbol import SymT
 from torch.utils._sympy.symbol import free_symbol_is_type
 
+from ... import exc
+from ...autotuner.base_cache import without_a_search
 from ...language import memory_ops
 from ...language.loops import static_range
 from .._dynamo.higher_order_ops import _rebuild_container_args
 from .._dynamo.higher_order_ops import get_helion_kernel
+from .._dynamo.higher_order_ops import helion_kernel_wrapper_checking
 from .._dynamo.higher_order_ops import helion_kernel_wrapper_functional
 from .._dynamo.higher_order_ops import helion_kernel_wrapper_mutation
 from .._dynamo.higher_order_ops import plain_constant_args
+from .._dynamo.variables import _CONTAINER_WRITES
 from .._dynamo.variables import _DEVICE_HOST_ALIAS_FULL_STORAGE
 from .._dynamo.variables import _HOST_SEMANTIC_FINGERPRINT
 from .._dynamo.variables import _HOST_SEMANTIC_INPUT_NORMALIZATION
@@ -71,6 +76,7 @@ from .._dynamo.variables import _get_flat_output
 from ..ast_extension import ExtendedAST
 from ..ast_extension import LoopType
 from ..ast_extension import unparse
+from ..ast_read_writes import HELION_PRIVATE_GLOBALS_ATTR
 from ..ast_read_writes import ReadWrites
 from ..backend_registry import get_backend
 from ..compile_environment import HELION_STATIC_DIMS_ATTR
@@ -80,6 +86,8 @@ from ..compile_environment import tensor_input_sources
 from ..generate_ast import generate_ast
 from ..host_tensor_placeholders import namespace_inductor_record
 from ..indexing_strategy import SubscriptIndexing
+from ..output_code_utils import needs_kernel_scope
+from ..output_code_utils import scope_kernel_globals
 from ..output_header import _active_library_imports
 from ..type_info import CallableType
 from ..type_info import SequenceType
@@ -584,6 +592,84 @@ class HelionTemplateBuffer(TemplateBuffer):
             cloned_inputs=self._cloned_inputs,
         )
 
+    def _checks_on_the_device(self) -> bool:
+        host_function = self._bound_kernel.host_function
+        return host_function is not None and host_function.device_ir.has_assertions
+
+    def _config_without_a_search(self) -> Config:
+        """The config of a kernel that checks a value on the device: the one that an eager
+        call has selected, else the given one, or the first of several given ones that
+        renders.  If none are given, the one that an eager call left in the autotune
+        cache, else the default.  ``force_autotune`` sets given ones and the cache aside.
+        A search would launch the kernel on the example inputs, zeros or random numbers,
+        for which the check may fail where it holds for those of the call: that ends the
+        CUDA context."""
+        bound = self._bound_kernel
+        if (config := bound._config) is not None:
+            return config
+        if (config := bound._retained_fresh_selection()) is not None:
+            return config
+        if (config := bound._user_provided_config()) is not None:
+            return config
+        if bound.kernel._selects_given_config():
+            config = self._first_given_config()
+        elif (cached := self._cached_config()) is not None:
+            return cached
+        else:
+            tuner = self._tuning_kernel()
+            with self._call_facts(tuner):
+                config = tuner._unsearched_default_config()
+        log.info(
+            "%s checks a value on the device: no search, which would launch it on "
+            "example inputs. Runs %s",
+            bound.kernel.name,
+            config,
+        )
+        return config
+
+    def _first_given_config(self) -> Config:
+        given = self._bound_kernel.kernel.configs
+        if (admit := self._bound_kernel.settings.autotune_config_filter) is not None:
+            given = [each for each in map(admit, given) if each is not None]
+        if not given:
+            raise exc.NoConfigFound(": autotune_config_filter drops each given one")
+        return next(filter(self._renders, given), given[0])
+
+    def _cached_config(self) -> Config | None:
+        """The config that the autotune cache has for an eager call, by whose key it is
+        asked: this kernel has no search under the facts of a render (``_call_facts``),
+        which would have written one by their key."""
+        assert self._autotune_args is not None
+        bound = self._bound_kernel
+        try:
+            with without_a_search():
+                config = bound.env.backend.autotune(
+                    bound,
+                    bound.kernel.normalize_args(*self._autotune_args),
+                    force=False,
+                )
+        except exc.NoConfigFound:
+            return None
+        # A cache of the application may give one of another structural policy.
+        config = bound._normalize_config(config)
+        if self._renders(config):
+            return config
+        log.warning(
+            "%s checks a value on the device, and this compiled function cannot have the "
+            "config that the autotune cache holds, %s: it runs the default config",
+            bound.kernel.name,
+            config,
+        )
+        return None
+
+    def _renders(self, config: Config) -> bool:
+        """Whether the backend accepts ``config`` for this kernel."""
+        try:
+            self._build_and_unparse(config, rename_with_placeholders=True)
+        except (exc.BackendUnsupported, exc.InvalidConfig):
+            return False
+        return True
+
     def _tunes_on_own_binding(self) -> bool:
         """Whether the lowering tunes through a binding of its own
         (``_tuning_kernel``): its binding is the kernel's cached one, which
@@ -628,6 +714,7 @@ class HelionTemplateBuffer(TemplateBuffer):
         use_fusion_autotune = (
             self._autotune_args is not None
             and hook_outputs
+            and bk.settings.torch_compile_fusion
             and bk.settings.autotune_with_torch_compile_fusion
         )
         # A config tuned under the render's facts is cached by them, on disk
@@ -639,7 +726,9 @@ class HelionTemplateBuffer(TemplateBuffer):
             if bk.reads_inductor_call_facts
             else ()
         )
-        if use_fusion_autotune:
+        if self._checks_on_the_device() and self._autotune_args is not None:
+            cfg = self._config_without_a_search()
+        elif use_fusion_autotune:
             fusion_key = (tuple(sorted(hook_outputs.items())), facts)
             bk_cache = self._fusion_config_cache.get(bk)
             if bk_cache is not None and fusion_key in bk_cache:
@@ -742,7 +831,7 @@ class HelionTemplateBuffer(TemplateBuffer):
         def _compile_for_config(
             config: Config,
         ) -> tuple[Callable[..., object], str | None]:
-            _root, source = self._build_and_unparse(config)
+            root, source = self._build_and_unparse(config)
 
             def _const(v: str) -> Callable[[], str]:
                 return lambda: v
@@ -751,6 +840,12 @@ class HelionTemplateBuffer(TemplateBuffer):
                 k: _const(v) for k, v in hook_outputs.items()
             }
             finalized = PartialRender(source, hooks).finalize_all()
+            # Only the benchmark keeps the user's name. Apply scoping once
+            # the fusion hooks have filled in the Python source.
+            if needs_kernel_scope(root, kernel_name):
+                finalized = ast.unparse(
+                    scope_kernel_globals(ast.parse(finalized), kernel_name)
+                )
             # Import all active library imports unconditionally — the benchmark
             # kernel is ephemeral and never shown to users, so unused imports
             # are harmless.
@@ -1010,6 +1105,8 @@ class HelionTemplateBuffer(TemplateBuffer):
         )
         buf.allow_prologue_fusion = prologue_enabled
         buf.allow_epilogue_fusion = fusion_enabled
+        if buf._checks_on_the_device():
+            _DeviceCheck(buf)
         for inp in mutated_nodes:
             V.graph.never_reuse_buffers.add(inp.get_name())
 
@@ -1113,9 +1210,27 @@ class HelionTemplateBuffer(TemplateBuffer):
             if isinstance(target, ast.Name)
         }
 
+        # A host function can carry metadata, e.g. gemm.launches = 2.
+        # Leaving gemm unchanged raises NameError when the wrapper loads.
+        # Only rename the receiver at module scope, never a host local.
+        for stmt in root.body:
+            if isinstance(stmt, ast.Assign):
+                for target in stmt.targets:
+                    if (
+                        isinstance(target, ast.Attribute)
+                        and isinstance(target.value, ast.Name)
+                        and target.value.id == host_fn
+                    ):
+                        target.value.id = str(Placeholder.KERNEL_NAME)
+
         device_def: ast.FunctionDef | None = None
-        # Rename functions, module-level vars, and all references to them.
-        for node in ast.walk(root):
+        # Inline function factories execute with a private globals dict.
+        # Their own definitions and references do not belong to this scope.
+        for node in itertools.chain.from_iterable(
+            ast.walk(stmt)
+            for stmt in root.body
+            if not getattr(stmt, HELION_PRIVATE_GLOBALS_ATTR, False)
+        ):
             if isinstance(node, ast.FunctionDef):
                 if node.name == host_fn:
                     node.name = str(Placeholder.KERNEL_NAME)
@@ -2189,8 +2304,18 @@ def lower_helion_kernel(
                 flat_leaves[i] = flat_leaves[repeated[i]]
                 continue
             spec_shape = cast("list[int | sympy.Expr]", spec.get("shape", []))
-            if not sampled_repeat and not any(
-                not isinstance(s, int) for s in spec_shape
+            # Nested tensors can retain Helion's private symbols even
+            # after guards made the corresponding Inductor sizes static.
+            if (
+                not sampled_repeat
+                and not (
+                    "__container_specs" in constant_args
+                    and any(
+                        isinstance(s, torch.SymInt)
+                        for s in (*leaf.shape, *leaf.stride())
+                    )
+                )
+                and not any(not isinstance(s, int) for s in spec_shape)
             ):
                 continue
             # build_multi_outputs aliases repeated example objects. The same
@@ -2311,6 +2436,27 @@ def lower_helion_kernel(
     return result
 
 
+class _DeviceCheck(ExternKernel):
+    """Reads the kernel of ``buffer`` for the check that it makes.  Inductor removes a
+    template whose results nothing reads: it asks extern kernels for side effects, and no
+    template.  This one has no code."""
+
+    def __init__(self, buffer: HelionTemplateBuffer) -> None:
+        super().__init__(None, NoneLayout(device=buffer.get_device()), [buffer])
+        self.name = V.graph.register_buffer(self)
+        V.graph.register_operation(self)
+
+    def should_allocate(self) -> bool:
+        return False
+
+    def has_side_effects(self) -> bool:
+        return True
+
+    def codegen(self, wrapper: PythonWrapperCodegen) -> None:
+        pass
+
+
+@register_lowering(helion_kernel_wrapper_checking, type_promotion_kind=None)
 @register_lowering(helion_kernel_wrapper_functional, type_promotion_kind=None)
 def lower_helion_kernel_functional(
     *,
@@ -2327,6 +2473,19 @@ def lower_helion_kernel_functional(
         else tb
         for n, tb in tensor_args.items()
     }
+    # Match the functional HOP's strided copies, before sharing a clone
+    # among aliases. A source that was itself a producer needs a layout.
+    if _CONTAINER_WRITES in output_spec:
+        for name in tensors_to_clone:
+            if name in same or not isinstance(tensor_args.get(name), TensorBox):
+                continue
+            source = TemplateBuffer.realize_template_input(tensor_args[name])
+            required = ExternKernel.require_exact_strides(
+                cloned[name], source.get_stride()
+            )
+            cloned[name] = (
+                required if isinstance(required, TensorBox) else TensorBox(required)
+            )
     for alias, owner in same.items():
         cloned[alias] = cloned[owner]
     for name in cast(
