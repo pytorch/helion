@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import functools
 import itertools
+import re
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -10,6 +11,7 @@ import pytest
 import sympy
 import torch
 from torch._inductor import config
+from torch._inductor import metrics
 from torch._inductor.codecache import PyCodeCache
 from torch._inductor.codegen.common import CSEVariable
 from torch._inductor.codegen.common import IndentedBuffer
@@ -51,6 +53,7 @@ from helion._testing.inductor_cpu import stock_inductor_fusion
 from helion._testing.inductor_cpu import symbolic_size
 from helion.inductor.codegen.kernel import HelionKernel
 from helion.inductor.codegen.kernel import misplaces_a_term
+from helion.inductor.codegen.kernel import split_low_part
 from helion.inductor.codegen.unroll_runs import unroll_runs
 from helion.runtime.settings import _get_backend
 
@@ -283,6 +286,258 @@ class TestIndexTensorExpr(TestCase):
             "((-2147483648) + tile_x.index + 8*tile_y.index.reshape([tile_y, 1])"
             " + 16*tmp0.reshape([tile_y, 1])).expand(tile_z, tile_y, tile_x)",
         )
+
+
+class TestSplitLowPart(TestCase):
+    """split_low_part(): what of an index cannot carry into the rest leaves its
+    comparisons (HelionKernel.compare_high_part())."""
+
+    def test_splits(self):
+        r, y, x = (sympy_index_symbol(name) for name in ("r0_index", "y", "x"))
+        ranges = {
+            r: ValueRanges(0, 143),
+            y: ValueRanges(0, 15),
+            x: ValueRanges(0, 999),
+        }
+        back = ModularIndexing(y - 1, 1, 16)
+        cases = (
+            # An rdim of 144 in groups 144 apart, and in groups 288 apart.
+            (r + 144 * x, 55296, (x, 144, r)),
+            (r + 288 * x, 55296, (x, 288, r)),
+            # An offset goes where it fits: 7 with r in groups 288 apart, a
+            # pad's -144 with the multiples of 144.
+            (r + 288 * x + 7, 55296, (x, 288, r + 7)),
+            (r + 144 * x - 144, 55296, (x - 1, 144, r)),
+            # Two tiles below a third, a strided one, a group read backwards.
+            (r + 144 * y + 2304 * x, 4608, (x, 2304, r + 144 * y)),
+            (4 * y + 64 * x, 1024, (x, 64, 4 * y)),
+            (r - 144 * x, 55296, (-x, 144, r)),
+            # The other tiles by quotient and modulo, as a flattened axis.
+            (
+                r + 144 * ModularIndexing(x, 1, 8) + 1152 * FloorDiv(x, 8),
+                2304,
+                (FloorDiv(x, 8), 1152, r + 144 * ModularIndexing(x, 1, 8)),
+            ),
+            # The low part may carry: groups overlap, start 7 elements in or 96
+            # before their multiple, or the modulus cuts a group.
+            (r + 100 * x, 55296, None),
+            (r + 144 * x + 7, 55296, None),
+            (r + 144 * x - 96, 55296, None),
+            (r + 144 * x, 55260, None),
+            (r, 80, None),
+            # (y - 1) % 16 at y = 0 is -1 to bound_sympy() and 15 as printed.
+            (4 + 4 * back + 64 * x, 1024, None),
+            (r + 144 * back + 144, 1152, None),
+            # So are x // -2 and a remainder by -3.
+            (2 + 64 * x - ModularIndexing(r, -2, 3), 1024, None),
+            (64 * x + ModularIndexing(r, 1, -3), 1024, None),
+        )
+        for index, whole, expected in cases:
+            split = split_low_part(index, whole, ranges)
+            self.assertEqual(split, expected, f"{index} by {whole}")
+            if split is not None:
+                high, step, low = split
+                self.assertEqual(sympy.expand(step * high + low - index), 0)
+
+    @staticmethod
+    def rms_of_groups(*parts: torch.Tensor) -> torch.Tensor:
+        y = torch.cat(parts, 1).view(64, -1, 32)
+        return y * torch.rsqrt(y.square().mean(-1, keepdim=True) + 1e-6)
+
+    def test_a_group_is_in_one_part_of_a_cat(self):
+        # An RMSNorm over groups of 32 values of three tensors side by side: 4,
+        # 8 and 4 groups. One mask for each group, over tile_x alone.
+        parts = [cuda_tensor(64, size) for size in (128, 256, 128)]
+        (source,) = helion_sources(self.rms_of_groups, *parts)
+        self.assertIn("for tile_y, tile_x in hl.tile([64, 16]):", source)
+        self.assertIn(" = (tile_x.index).to(torch.int64)", source)
+        for load in ("in0", "in1", "in2"):
+            self.assertRegex(
+                source,
+                load + r", \[[^\n]*slice\(None\)\], extra_mask=[^\n]*tile_x, 1\]",
+            )
+
+        def lane_comparisons(source: str) -> list[str]:
+            """The comparisons of (hl.arange(rdim) + 32*tile_x.index...)."""
+            (lane,) = re.findall(r"(tmp\d+) = \(hl\.arange\(rdim\) \+ 32", source)
+            return re.findall(rf"(tmp\d+) = {lane} (?:<|>=)", source)
+
+        self.assertEqual(lane_comparisons(source), [])
+        # Parts of 100 and 412 values cut the fourth group: its lanes ask.
+        parts = [cuda_tensor(64, size) for size in (100, 412)]
+        (source,) = helion_sources(self.rms_of_groups, *parts)
+        self.assertGreater(
+            max(
+                len(re.findall(rf"\b{name}\b", source))
+                for name in lane_comparisons(source)
+            ),
+            1,
+        )
+
+    def test_a_group_of_a_cat_cuts_no_tile(self):
+        # tile_x.index < 16 of 32 groups is one mask for each rdim, and no cut of
+        # tile_x into two segments (HelionKernel.pointwise_segments()), whose kernel
+        # would hold the norm twice. So for the variances of 12 groups of 3136, whose
+        # rdim is a loop: one for the groups of both parts.
+        parts = [cuda_tensor(64, 512) for _ in range(2)]
+        (source,) = helion_sources(self.rms_of_groups, *parts)
+        self.assertIn("for tile_y, tile_x in hl.tile([64, 32]):", source)
+        self.assertEqual(source.count("torch.sum("), 1)
+        parts = [cuda_tensor(64, 3136 * groups) for groups in (4, 8)]
+        (source,) = helion_sources(
+            lambda a, b: torch.cat([a, b], 1).view(64, 12, 3136).var(-1),
+            *parts,
+        )
+        self.assertIn("for tile_y, tile_x in hl.tile([64, 12]):", source)
+        self.assertEqual(source.count("for tile_r in hl.tile("), 1)
+
+    def test_a_cat_beside_the_sum_of_one_is_stored_whole(self):
+        # The sum reads the first cat back from what the kernel stores of it: the
+        # kernel names an rdim of 768, and no other of 512 or 256 for the second cat
+        # (HelionScheduling.rdim_segments()).
+        def fn(a, b, c, d):
+            x = torch.cat([a, b], -1)
+            return x, torch.cat([c, d], -1) * x.float().mean(-1, keepdim=True)
+
+        parts = [cuda_tensor(64, size, dtype=torch.bfloat16) for size in (512, 256)]
+        (source,) = helion_sources(fn, *parts, *parts)
+        self.assertIn("out1[tile_x, :] = ", source)
+        self.assertNotRegex(source, r"\d+:\d+\]")
+
+    def test_an_inspected_group_counts_once(self):
+        # A variance over groups of 2048 is emitted to tell what it needs of its rdim,
+        # to tell whether it would loop with r in its comparisons, and for good:
+        # metrics.generated_kernel_count, which tests compare with the kernels a graph
+        # launches, has one kernel.
+        def fn(x):
+            groups = torch.cat([x[:8], x[8:]], 1).view(8, 4, -1)
+            return torch.var_mean(groups, -1)
+
+        metrics.reset()
+        options = {"split_reductions": False, "triton.multi_kernel": 1}
+        (source,) = helion_sources(fn, cuda_tensor(16, 4096), **options)
+        self.assertNotIn("for tile_r in", source)
+        self.assertEqual(metrics.generated_kernel_count, 1)
+
+    def test_a_comparison_stays_in_its_range(self):
+        # (r - 32*x + 224).to(torch.uint8) < 160 is -x < -2, which is 254 in uint8,
+        # and (r - 16*x + 112).to(torch.uint8) < 112 is -x < 0, where -1 is 255.
+        def first(a, b):
+            x, r = (torch.arange(n, device=a.device) for n in (8, 32))
+            i = (224 - 32 * x[:, None] + r).to(torch.uint8)
+            return torch.where(i < 160, a, b).sum(-1)
+
+        def second(a, b):
+            x, r = (torch.arange(n, device=a.device) for n in (8, 16))
+            i = (112 - 16 * x[:, None] + r).to(torch.uint8)
+            return torch.where(i < 112, a, b).sum(-1)
+
+        # The product wraps in int64 at x = 2, where the minimum is no longer 3.
+        def wraps(a, b):
+            y, x = (torch.arange(n, device=a.device) for n in (3, 16))
+            low = torch.minimum(x * (2**62 + 1), torch.full_like(x, 3))
+            return torch.where(4 * y[:, None] + low < 4, a, b).sum(-1)
+
+        (source,) = helion_sources(wraps, cuda_tensor(3, 1), cuda_tensor(16))
+        self.assertRegex(source, r"(tmp\d+) = .*torch\.minimum\((.|\n)*= \1 < tmp")
+
+        # The bound of these would be 2**63: an offset of -2**62 pairs, and the
+        # pairs below 2**64.
+        def third(a, b):
+            x, r = (torch.arange(n, device=a.device) for n in (2, 16))
+            i = (r - 8) * (2**60 + 2) + 16 + x[:, None]
+            return torch.where(i <= 2**63 - 1, a, b).sum(-1)
+
+        def fourth(a, b):
+            x, r = (torch.arange(n, device=a.device) for n in (2, 16))
+            i = (2 * r + x[:, None]).to(torch.uint64)
+            return torch.where(i <= 2**64 - 1, a, b).sum(-1)
+
+        args = cuda_tensor(2, 1), cuda_tensor(16)
+        for fn in (third, fourth):
+            (source,) = helion_sources(fn, *args)
+            self.assertNotIn(f"hl.full([], {2**63}", source)
+        for fn, sizes, index, bound in (
+            (first, (8, 32), "(-1)*tile_x.index", -2),
+            (second, (8, 16), "(-1)*tile_x.index", 0),
+        ):
+            args = cuda_tensor(*sizes), cuda_tensor(sizes[1])
+            (source,) = helion_sources(fn, *args)
+            self.assertIn(f" = ({index}).to(torch.int64)", source)
+            self.assertIn(f" = hl.full([], {bound}, dtype=torch.int64)", source)
+
+    def test_a_pointwise_kernel_compares_each_element(self):
+        # It has no rdim to share a mask: the select of a cat of [n, 16, 32] and
+        # [n, 8, 32] values over tiles of 24 and 32 is as without groups.
+        def fn(a, w, b):
+            scaled = (a.view(64, 16, 32) * w).view(64, 512)
+            return torch.cat([scaled, b], 1)
+
+        args = cuda_tensor(64, 512), cuda_tensor(32), cuda_tensor(64, 256)
+        (source,) = helion_sources(fn, *args)
+        self.assertIn(" = (tile_x.index + 32*tile_y.index", source)
+        self.assertNotIn(" = (tile_y.index).to(torch.int64)", source)
+
+    def test_a_sum_keeps_its_rdim(self):
+        # With r + 8*x < 128 as x < 16 the value is the same on all lanes of an
+        # rdim, and the CuTe backend's launch would have no threads for them
+        # (HelionScheduling.create_kernel_choices()).
+        def fn(a, b):
+            i = torch.arange(384, device=a.device).view(48, 8)
+            return torch.where(i < 128, a, b).sum(-1)
+
+        b = cuda_tensor(48, 1)
+        (source,) = helion_sources(fn, b, b)
+        lane = r"(tmp\d+) = \(hl\.arange\(rdim\) \+ 8\*tile_x"
+        self.assertRegex(source, lane)
+        self.assertNotIn(".expand(tile_x, rdim)", source)
+        # Also where another node of the kernel has the index than the one that
+        # compares it.
+
+        def apart(a, b):
+            i = torch.arange(384, device=a.device).as_strided((48, 8), (8, 1))
+            return torch.where(i < 128, a, b).sum(-1)
+
+        (source,) = helion_sources(apart, b, b)
+        self.assertRegex(source, lane)
+        # With an `a` that has the rdim one mask for each rdim is enough.
+        (source,) = helion_sources(fn, cuda_tensor(48, 8), b)
+        self.assertIn(" = (tile_x.index).to(torch.int64)", source)
+
+        # Over 4 runs of 12 (tile_q, reduced behind the loop over tile_r).
+        def runs(a, b):
+            i = torch.arange(48 * 4 * 12, device=a.device).view(48, 4, 12)
+            return torch.where(i < 1152, a[:, None], b[:, None]).sum((1, 2))
+
+        a = cuda_tensor(48, 12)
+        (source,) = helion_sources(runs, a, a)
+        self.assertIn("(tile_r.index + 12*tile_q.index", source)
+        self.assertNotIn(".expand(tile_x, tile_q, tile_r)", source)
+
+        # In the segment of the first 32 of 64 x, where x + r is below 64.
+        def segments(a, b, c):
+            x = torch.arange(32, device=a.device)[:, None]
+            r = torch.arange(8, device=a.device)
+            chosen = torch.where(64 * (x // 3) + x + r < 128, a, b)
+            return torch.cat([chosen, c.expand(32, 8)], 0).sum(-1)
+
+        a = cuda_tensor(32, 1)
+        (source,) = helion_sources(segments, a, a, a)
+        self.assertIn("for tile_x in hl.tile(32):", source)
+        self.assertRegex(source, r"= \(hl\.arange\(rdim\) \+ tile_x.*\+ 64\*\(tile_x")
+        self.assertNotIn("(tile_x.index // 3).to(", source)
+
+        # The pad's tile_x.index >= 32 would cut x into segments, and
+        # 16*x + 2*r < 511 is true all over the first and false in the second.
+        def constant_segments(a, b, c):
+            i = torch.arange(0, 1024, 2, device=a.device).view(64, 8)
+            tail = F.pad(c.expand(256), (256, 0)).view(64, 8)
+            return (torch.where(i < 511, a, b) + tail).sum(-1)
+
+        args = cuda_tensor(64, 1), cuda_tensor(64, 1), cuda_tensor(1)
+        (source,) = helion_sources(constant_segments, *args)
+        self.assertIn("for tile_x in hl.tile(64):", source)
+        self.assertNotIn(".expand(tile_x, rdim)", source)
 
 
 class TestSpanSubscript(TestCase):
@@ -1390,6 +1645,36 @@ class TestPersistentLoad(TestCase):
                 "cute_reduction_reloads": ["register"],
             }
             self.assertIn("_helion_kernel", bound.to_code(helion.Config(**lanes)))
+
+    def test_a_norm_over_a_cat_keeps_one_rdim(self):
+        # LayerNorm over cat([a, b], -1), 512 and 256 values: its sums read the
+        # whole rdim under the masks of the parts, and so does the pass that writes
+        # it. As slices, out0[tile_x, 0:512] and out0[tile_x, 512:768], that pass
+        # would have two rdims of its own.
+        def norm(a, b, w, v):
+            return torch.nn.functional.layer_norm(torch.cat([a, b], -1), (768,), w, v)
+
+        parts = [cuda_tensor(64, size, dtype=torch.bfloat16) for size in (512, 256)]
+        args = [*parts, *(cuda_tensor(768, dtype=torch.bfloat16) for _ in range(2))]
+        for backend, effort in itertools.product(("cute", "triton"), ("none", "quick")):
+            with self.subTest(backend, effort=effort):
+                (source,) = helion_sources(
+                    norm, *args, backend=backend, autotune_effort=effort
+                )
+                self.assertIn("out0[tile_x, :] = ", source)
+                self.assertNotRegex(source, r"\d+:\d+\]")
+
+        # An RMSNorm of whole rdims whose result is written in swapped halves
+        # (RoPE's rotate_half) reads no part in its sum, and keeps the slices.
+        def rotated(x):
+            y = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-6)
+            return torch.cat([-y[:, 128:], y[:, :128]], -1)
+
+        (source,) = helion_sources(
+            rotated, cuda_tensor(64, 256), autotune_effort="quick"
+        )
+        for part in ("0:128", "128:256"):
+            self.assertIn(f"out0[tile_x, {part}] = ", source)
 
     def test_short_rdim_is_named_by_an_input(self):
         # A softmax over rdims of 9 (ConvBert's dynamic convolution), its
