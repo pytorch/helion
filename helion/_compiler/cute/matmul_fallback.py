@@ -456,6 +456,8 @@ def _emit_cute_grouped_sum_reduction(
     loop_state: object,
     k_block_id: int,
 ) -> str:
+    from .reduction_emitter import mark_vec_lanes_of_other_blocks
+
     backend = CompileEnvironment.current().backend
     if backend.name != "cute":
         return backend.reduction_expr(input_name, "sum", 0, threads_in_group=1)
@@ -474,6 +476,7 @@ def _emit_cute_grouped_sum_reduction(
     reduce_extent = axis_sizes.get(thread_axis, 1)
     if reduce_extent <= 1:
         return input_name
+    mark_vec_lanes_of_other_blocks(cast("GenerateAST", cg), k_block_id)
 
     pre = 1
     for axis in range(thread_axis):

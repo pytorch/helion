@@ -519,6 +519,44 @@ def _block_loads_under_a_mask(fn: DeviceFunction, block_index: int) -> bool:
     return False
 
 
+def mark_vec_lanes_of_other_blocks(codegen: GenerateAST, reduced: int) -> None:
+    """Record the constexpr V-loops that enclose a reduction over the block
+    ``reduced`` but iterate another one (``CuteLaneState.unfoldable_vec_lanes``).
+
+    The V-fold of ``cute/hoist_warp_reduce.py`` combines a V-loop's lanes
+    before the cross-thread reduce, which is the reduction itself only when
+    the lanes are elements of the reduced block.  A vector width on the tile
+    of ``s[tile] = x[tile, :].sum(-1)`` gives each lane its own row, so those
+    lanes must each reduce on their own and feed one element of the vector
+    store.  So must the lanes of a full-slice dim the reduction keeps,
+    ``out[tile, :] = x[tile, :, :].sum(-1)`` with the kept row on fewer
+    threads than it has elements: that dim's persistent or looped reduction
+    strategy walks it in a V-loop of its own (``synthetic_lane_N``,
+    ``reduction_vec_lane_N``).  The sum of a matrix product over the
+    contracted dim is such a reduction, and the columns of
+    ``out[tile, :] = x[tile, :] @ y[:, :]`` such a dim.
+
+    Every strategy that walks a block in a lane loop registers the loop
+    under its block id (``DeviceFunction.lane_contexts``): the per-thread
+    tile strategies and those two reduction strategies.
+    """
+    env = CompileEnvironment.current()
+    active_block_ids = {
+        block for block, loops in codegen.active_device_loops.items() if loops
+    }
+    if codegen.current_grid_state is not None:
+        active_block_ids.update(codegen.current_grid_state.block_ids)
+    canonical = env.canonical_block_id(reduced)
+    unfoldable = codegen.device_function.cute_state.lanes.unfoldable_vec_lanes
+    for other, context in codegen.device_function.lane_contexts.items():
+        if (
+            context.vec_lane_var is not None
+            and other in active_block_ids
+            and env.canonical_block_id(other) != canonical
+        ):
+            unfoldable.add(context.vec_lane_var)
+
+
 class CuteReductionEmitter(ReductionEmitter[S]):
     """The lane-loop reduction machinery every CuTe reduction strategy shares.
 
@@ -543,41 +581,7 @@ class CuteReductionEmitter(ReductionEmitter[S]):
             )
 
     def mark_cross_block_vec_lanes(self, state: CodegenState) -> None:
-        """Record the constexpr V-loops that enclose a reduction over ``block_id``
-        but iterate another block (``CuteDeviceFunctionState.unfoldable_vec_lanes``).
-
-        The V-fold of ``cute/hoist_warp_reduce.py`` combines a V-loop's lanes
-        before the cross-thread reduce, which is the reduction itself only when
-        the lanes are elements of the reduced block.  A vector width on the tile
-        of ``s[tile] = x[tile, :].sum(-1)`` gives each lane its own row, so those
-        lanes must each reduce on their own and feed one element of the vector
-        store.  So must the lanes of a full-slice dim the reduction keeps,
-        ``out[tile, :] = x[tile, :, :].sum(-1)`` with the kept row on fewer
-        threads than it has elements: that dim's persistent or looped reduction
-        strategy walks it in a V-loop of its own (``synthetic_lane_N``,
-        ``reduction_vec_lane_N``).
-
-        Every strategy that walks a block in a lane loop registers the loop
-        under its block id (``DeviceFunction.lane_contexts``): the per-thread
-        tile strategies and those two reduction strategies.
-        """
-        strategy = self.strategy
-        env = CompileEnvironment.current()
-        codegen = state.codegen
-        active_block_ids = {
-            block for block, loops in codegen.active_device_loops.items() if loops
-        }
-        if codegen.current_grid_state is not None:
-            active_block_ids.update(codegen.current_grid_state.block_ids)
-        reduced = env.canonical_block_id(strategy.block_index)
-        unfoldable = state.device_function.cute_state.lanes.unfoldable_vec_lanes
-        for other, context in state.device_function.lane_contexts.items():
-            if (
-                context.vec_lane_var is not None
-                and other in active_block_ids
-                and env.canonical_block_id(other) != reduced
-            ):
-                unfoldable.add(context.vec_lane_var)
+        mark_vec_lanes_of_other_blocks(state.codegen, self.strategy.block_index)
 
     def _vector_lane_loop_var(self) -> str | None:
         """The lane variable of the VECTORIZED device lane loop that

@@ -1,7 +1,8 @@
 """Run generated CuTe scalar code thread by thread on the CPU.
 
-Cutlass scalars are Python numbers, every launched CTA and thread runs in
-turn, and nothing is compiled.  ``cute.arch.sync_threads()`` is a barrier
+Cutlass scalars are Python numbers and ``cutlass.range_constexpr`` runs as
+Python ``range``. Every launched CTA and thread runs in turn, and nothing
+is compiled.  ``cute.arch.sync_threads()`` is a barrier
 (every thread of a CTA runs up to it before one passes it), the CTAs can
 run in reverse launch order, and the values stored per element are
 returned: a program that is free of races between CTAs has one result in
@@ -344,7 +345,9 @@ def execute_thread_program(
         "torch": torch,
         "operator": operator,
         "_cute_python_mod": operator.mod,
-        "cutlass": SimpleNamespace(Int32=int, Int64=int, Float32=float, Boolean=bool),
+        "cutlass": SimpleNamespace(
+            Int32=int, Int64=int, Float32=float, Boolean=bool, range_constexpr=range
+        ),
         "cute": SimpleNamespace(
             arch=SimpleNamespace(
                 block_idx=lambda: current["block"],

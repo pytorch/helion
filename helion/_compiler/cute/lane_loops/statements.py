@@ -912,8 +912,30 @@ def _scope_packet(scope: LaneScope) -> tuple[str, str] | None:
     return None
 
 
+def _hinted_scalar_loads(node: ast.AST) -> frozenset[int]:
+    """Cache-hinted single-element loads in a scalar register tile.
+
+    The emitter spells a scalar pointer load with a hint as cute.arch.load.
+    Unsigned carriers can hold several packed elements.
+    """
+    scalar = {"cutlass.Int32", "cutlass.Int64", "cutlass.Float32", "cutlass.Float64"}
+    return frozenset(
+        id(call)
+        for call in ast.walk(node)
+        if isinstance(call, ast.Call)
+        and call.keywords
+        and (access := match_packet_access(call)) is not None
+        and access.kind == "arch_load"
+        and access.carrier in scalar
+        and access.cache_policy() is not None
+    )
+
+
 def _access_addresses(
-    node: ast.AST, packets: Mapping[int, tuple[str, str]] | None = None
+    node: ast.AST,
+    packets: Mapping[int, tuple[str, str]] | None = None,
+    *,
+    scalar_loads: Collection[int] = (),
 ) -> dict[str, list[_Access]]:
     """The address of every tensor mention of ``node``, per tensor name.
 
@@ -949,7 +971,9 @@ def _access_addresses(
                         continue
                     owner = parents.get(owner)
                 addresses[child.value.id].append(
-                    _pointer_access(address, owner, parents, packets or {})
+                    _pointer_access(
+                        address, owner, parents, packets or {}, scalar_loads
+                    )
                 )
             elif child.attr == "__setitem__":
                 call = parents.get(child)
@@ -970,6 +994,7 @@ def _pointer_access(
     owner: ast.AST | None,
     parents: Mapping[ast.AST, ast.AST],
     packets: Mapping[int, tuple[str, str]],
+    scalar_loads: Collection[int],
 ) -> _Access:
     """The access through the pointer ``address``, whose consumer is ``owner``."""
     if isinstance(owner, ast.Attribute):
@@ -990,6 +1015,8 @@ def _pointer_access(
         return _Access(address, False)
     if isinstance(owner, ast.Call):
         if _is_atomic_call(owner):
+            return _Access(address, True)
+        if id(owner) in scalar_loads and owner.args[0] is address:
             return _Access(address, True)
         if _is_persistent_vec_access(
             owner, _PERSISTENT_VEC_LOAD
