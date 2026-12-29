@@ -166,6 +166,7 @@ def test_uniform_loads_beside_collective_matmul(compute: str, kernel_name: str) 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("compute", ["warp", "tcgen05"])
 @pytest.mark.parametrize("kernel", [_tensor_loaded_before, _row_store])
+@pytest.mark.usefixtures("products_stay")
 def test_per_element_statements_beside_collective_matmul_are_refused(
     compute: str, kernel: object
 ) -> None:
@@ -247,6 +248,7 @@ def _carried_side_args() -> tuple[torch.Tensor, ...]:
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("compute", ["warp", "tcgen05"])
 @pytest.mark.parametrize("kernel", [_index_sum_in_a_branch, _index_sum_in_a_loop])
+@pytest.mark.usefixtures("products_stay")
 def test_a_carried_per_element_value_beside_collective_matmul_is_refused(
     compute: str, kernel: object
 ) -> None:

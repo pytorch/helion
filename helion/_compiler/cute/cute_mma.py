@@ -159,6 +159,7 @@ from .grouped_row_union import physical_schedule
 from .grouped_row_union import resident_ctas_supported
 from .grouped_row_union import schedule_supported as row_union_schedule_supported
 from .grouped_static_tail import analyze_grouped_static_tail
+from .handed_on_products import PRODUCTS_HANDED_ON
 from .loop_nesting import k_loop_branches
 from .loop_nesting import k_loop_in_a_loop
 from .matmul_utils import _cute_matmul_reread_unsafe
@@ -9738,6 +9739,8 @@ def analyze_cute_mma_node(
         return None
     from ..compile_environment import CompileEnvironment
 
+    if PRODUCTS_HANDED_ON in CompileEnvironment.current().bind_facts:
+        return None
     operands = _analyze_mma_operands(
         target.lhs,
         target.rhs,

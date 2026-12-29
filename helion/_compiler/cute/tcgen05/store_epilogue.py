@@ -53,6 +53,7 @@ from ..epilogue_fanout import (
     store_protocol_supported as fanout_store_protocol_supported,
 )
 from ..epilogue_fanout import suffix_used_load_nodes
+from ..handed_on_products import BesideAProduct
 from ..pipeline_smem import tcgen05_priced_epilogue_tile
 from ..split_k_exchange import SPLIT_K_ADDEND_FRAGMENT
 from ..split_k_exchange import SPLIT_K_ADDEND_SUBTILE
@@ -1220,9 +1221,8 @@ def _codegen_cute_store_tcgen05_tile(
                 "partition the layout",
             )
     if actual_block_ids != expected_block_ids:
-        raise exc.BackendUnsupported(
-            "cute",
-            "tcgen05 matmul store requires the exact zero-offset output tile axes",
+        raise BesideAProduct(
+            "tcgen05 matmul store requires the exact zero-offset output tile axes"
         )
     if row_union is not None and (
         tensor.ndim != 2
@@ -1482,8 +1482,7 @@ def _codegen_cute_store_tcgen05_tile(
     )
     epi_tile_bits = epi_tile_torch_dtype.itemsize * 8
     if tensor.dtype.itemsize > epi_tile_torch_dtype.itemsize:
-        raise exc.BackendUnsupported(
-            "cute",
+        raise BesideAProduct(
             "tcgen05 epilogue element-type mismatch: matmul plan was set "
             f"up with the epilogue dtype {epi_tile_dtype!r} but the store "
             f"target tensor dtype is the wider {target_dtype!r}.",
@@ -4832,12 +4831,12 @@ def _codegen_cute_store_tcgen05_tile(
                 lines.append(_emit_broadcast_aux(rec))
                 continue
             if rowvec_stage is None and unconditional_full_tile:
+                loaded = rec.mask_value(f"{rec.ttr_aux_subtile}.load()")
                 lines.append(
                     f"{prelude_indent}{rec.ttr_aux_subtile} = "
                     f"{rec.ttr_aux_grouped}"
                     f"[(None, None, None, cutlass.Int32(_tcgen05_subtile))]\n"
-                    f"{prelude_indent}{rec.aux_loaded} = "
-                    f"{rec.ttr_aux_subtile}.load()\n"
+                    f"{prelude_indent}{rec.aux_loaded} = {loaded}\n"
                 )
                 continue
             if rowvec_stage is None and (

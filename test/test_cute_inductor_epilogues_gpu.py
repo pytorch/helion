@@ -130,6 +130,19 @@ def test_boolean_mask_on_partial_tiles_matches_torch(
     torch.testing.assert_close(out, expected, atol=0.25, rtol=1.6e-2)
 
 
+def test_boolean_mask_stored_by_the_threads_matches_torch() -> None:
+    """Whole tiles of the register store, which select by the mask."""
+    (masked,) = [e for e in INDUCTOR_EPILOGUES if e.name == "threshold_grad"]
+    args = inductor_epilogue_args(masked, 256, 192, 128, device=DEVICE, random=True)
+    a, b, mask, out = args
+    bound = masked.kernel.bind(args)
+    config = helion.Config(block_sizes=[128, 64, 64], tcgen05_c_store_mode="direct")
+    bound.set_config(bound.config_spec.normalized_config(config))
+    bound(*args)
+    expected = masked.reference(a.float() @ b.float(), mask).to(out.dtype)
+    torch.testing.assert_close(out, expected, atol=0.25, rtol=1.6e-2)
+
+
 def test_boolean_mask_with_a_c_input_warp_matches_torch() -> None:
     """The C-input producer warp's SMEM ring would carry a mask at the one-bit
     width of ``cutlass.Boolean``; the mask stays on the GMEM read."""

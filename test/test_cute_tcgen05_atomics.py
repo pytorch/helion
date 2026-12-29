@@ -12,6 +12,7 @@ a kernel that could hang.
 
 from __future__ import annotations
 
+import pytest
 import torch
 
 import helion
@@ -49,6 +50,7 @@ def _args(size: int, sem: str) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor
 @onlyBackends(["cute"])
 @skipIfCudaCapabilityLessThan((10, 0), reason="tcgen05 needs sm100")
 class TestCuteTcgen05Atomics(TestCase):
+    @pytest.mark.usefixtures("products_stay")
     def test_ordered_atomic_beside_warp_roles_is_refused(self) -> None:
         for sem in ("release", "acquire", "acq_rel"):
             for config in (_PERSISTENT, {"block_sizes": [128, 128, 64]}):

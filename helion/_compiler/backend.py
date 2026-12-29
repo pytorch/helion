@@ -3940,6 +3940,15 @@ class Backend(abc.ABC):
         """
         return None
 
+    def fact_for_another_binding(
+        self, bound: BoundKernel[Any], args: tuple[object, ...]
+    ) -> str | None:
+        """A fact about the kernel that only ``bound``, its finished binding to ``args``,
+        shows, and that has to be known from the start: the kernel is bound again with it
+        among the ``CompileEnvironment.bind_facts``, and that binding is asked in its
+        turn.  ``None``: ``bound`` stands."""
+        return None
+
     def after_bind(self, bound: BoundKernel[Any], args: tuple[object, ...]) -> None:
         """Check a traced binding against ``args``, outside its compile environment.
 

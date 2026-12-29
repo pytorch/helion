@@ -232,6 +232,7 @@ def _not_sink_cases() -> dict[str, tuple[object, tuple[torch.Tensor, ...]]]:
 
 
 @pytest.mark.parametrize("case", sorted(_not_sink_cases()))
+@pytest.mark.usefixtures("products_stay")
 def test_other_reductions_are_no_sinks(case: str) -> None:
     kernel, args = _not_sink_cases()[case]
     bound = kernel._bind_isolated(args)  # pyrefly: ignore [missing-attribute]
@@ -973,6 +974,7 @@ def _colvec_relu_epilogue(
     return out
 
 
+@pytest.mark.usefixtures("products_stay")
 def test_atomic_row_reduction_refuses_non_relaxed_and_non_sum() -> None:
     """Non-relaxed atomics, non-sum reductions, narrowed casts, used results,
     and in-place residual chains are declined as atomic sinks and keep

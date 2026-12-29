@@ -15897,7 +15897,11 @@ class CuteTcgen05ThreadLocalEpilogueHeuristic(AutotunerHeuristic):
             )
 
         bm = select(bm_fragment, (128,))
-        bn = select(bn_fragment, (128, 64))
+        # (The program takes whole tiles alone.)
+        extents = spec.tcgen05.matmul_compile_time_static_extents
+        columns = extents[1] if extents is not None else None
+        widths = tuple(bn for bn in (128, 64) if (columns or 0) % bn == 0)
+        bn = select(bn_fragment, widths)
         bk = select(bk_fragment, (128, 64, 32, 16))
         if bm is None or bn is None or bk is None:
             return None

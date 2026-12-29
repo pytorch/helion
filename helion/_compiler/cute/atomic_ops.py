@@ -53,6 +53,7 @@ from .cute_reshape import subscript_rebound_block_dims
 from .dtypes import cute_cast_text
 from .dtypes import cute_unsigned_buffer_read
 from .dtypes import cute_unsigned_read
+from .handed_on_products import BesideAProduct
 from .iota_utils import ATOMIC_RANGE_COPIES
 from .iota_utils import range_is_exact_in
 from .thread_budget import MAX_THREADS_PER_BLOCK
@@ -313,16 +314,14 @@ def reject_atomics_beside_warp_roles(
             name = node.target.__name__
             sem = atomic_sem(node.args)
             if sem != "relaxed":
-                raise exc.BackendUnsupported(
-                    "cute",
+                raise BesideAProduct(
                     f"a {sem} hl.{name} in a warp-specialized tcgen05 matmul: the "
-                    "block-wide barrier ordering it would separate the warp roles",
+                    "block-wide barrier ordering it would separate the warp roles"
                 )
             if ctas_per_tile is not None:
-                raise exc.BackendUnsupported(
-                    "cute",
+                raise BesideAProduct(
                     f"hl.{name} in a tcgen05 matmul whose {ctas_per_tile}: it "
-                    "would run once per CTA, not once per tile",
+                    "would run once per CTA, not once per tile"
                 )
 
 

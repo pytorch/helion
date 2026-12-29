@@ -5172,14 +5172,36 @@ class Kernel(Generic[_R]):
             )
         except RecursionError as error:
             raise self._endless_read(error) from error
-        return BoundKernel(
-            self,
+        return self._new_binding(
             args,
-            base_spec_key=signature,
-            is_distributed=is_distributed,
-            cache_managed=False,
-            rewrite_ast=rewrite_ast,
+            functools.partial(
+                BoundKernel,
+                self,
+                args,
+                base_spec_key=signature,
+                is_distributed=is_distributed,
+                cache_managed=False,
+                rewrite_ast=rewrite_ast,
+            ),
         )
+
+    @staticmethod
+    def _new_binding(
+        args: tuple[object, ...], make: Callable[..., BoundKernel[_R]]
+    ) -> BoundKernel[_R]:
+        """``make()``, a binding of ``args``, made again with one more of its
+        ``bind_facts`` as long as its backend asks for it
+        (``Backend.fact_for_another_binding``)."""
+        facts: frozenset[str] = frozenset()
+        bound = make()
+        while bound.host_function is not None:
+            fact = bound.env.backend.fact_for_another_binding(bound, args)
+            if fact is None:
+                break
+            assert fact not in facts, fact
+            facts |= {fact}
+            bound = make(bind_facts=facts)
+        return bound
 
     def _bind(self, args: tuple[object, ...]) -> BoundKernel[_R]:
         self._validate_structural_policy()
@@ -5284,11 +5306,15 @@ class Kernel(Generic[_R]):
                         else []
                     )
                 else:
-                    bound_kernel = BoundKernel(
-                        self,
+                    bound_kernel = self._new_binding(
                         args,
-                        base_spec_key=signature,
-                        is_distributed=is_distributed,
+                        functools.partial(
+                            BoundKernel,
+                            self,
+                            args,
+                            base_spec_key=signature,
+                            is_distributed=is_distributed,
+                        ),
                     )
                     created = True
                 if bound_kernel.env.requires_fresh_binding:
@@ -6481,6 +6507,7 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         is_distributed: bool | None = None,
         cache_managed: bool = True,
         rewrite_ast: bool = True,
+        bind_facts: frozenset[str] = frozenset(),
     ) -> None:
         """
         Initialize a BoundKernel object.
@@ -6494,6 +6521,8 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             cache_managed: Whether this bound participates in the kernel's shared
                 specialization and bound caches.
             rewrite_ast: Whether to apply the backend's AST customizations.
+            bind_facts: What earlier bindings showed about the kernel
+                (``CompileEnvironment.bind_facts``).
         """
         super().__init__()
         kernel._validate_structural_policy()
@@ -6637,6 +6666,7 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                 index_dtype=index_dtype,
                 wide_empty_grid=wide_empty_grid,
                 is_distributed=is_distributed,
+                bind_facts=bind_facts,
             )
         except RecursionError as error:
             raise kernel._endless_read(error) from error
@@ -8577,6 +8607,33 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             }
         with self.env.use_runtime_arg_values(values):
             yield
+
+    @contextlib.contextmanager
+    def rendered_on_trial(
+        self, args: tuple[object, ...]
+    ) -> Generator[None, None, None]:
+        """Generate code of this binding of ``args`` before it has its cache key, to see
+        whether a config compiles (``Backend.fact_for_another_binding``).
+
+        The code is what the first compile generates: it reads the facts about ``args``
+        that the key is going to record.  What the renders learn of the input sizes is
+        forgotten.  A guard fact that they published would be the schema of the signature,
+        ahead of the one that this binding publishes with its key."""
+        env = self.env
+        recorded = env.bound_runtime_input_specialization_results
+        shapes = env.codegen_facts()
+        managed = self._cache_managed
+        try:
+            self._cache_managed = False
+            if not recorded:
+                env.snapshot_runtime_input_specialization_results(
+                    dict(zip(self.kernel.signature.parameters, args, strict=False))
+                )
+            yield
+        finally:
+            self._cache_managed = managed
+            env.bound_runtime_input_specialization_results = recorded
+            env.restore_codegen_facts(shapes)
 
     @contextlib.contextmanager
     def _compiling_for(self, args: tuple[object, ...]) -> Generator[None, None, None]:

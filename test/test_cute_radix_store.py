@@ -195,6 +195,7 @@ def test_cta_tiles_must_partition_the_runs():
     )
 
 
+@pytest.mark.usefixtures("products_stay")
 def test_box_crossing_runs_and_fanout_are_refused():
     args = (
         torch.empty((1024, 256), dtype=torch.bfloat16),

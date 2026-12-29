@@ -78,6 +78,8 @@ from .dtypes import cute_cast_text
 from .exp2_fastmath import FTZ_SAFE_EXP2_META_KEY
 from .exp2_fastmath import TEMPLATE_EXP2_META_KEY
 from .gathered_launch import gathered_launch_compatible
+from .handed_on_products import PRODUCTS_HANDED_ON
+from .handed_on_products import every_config_is_refused
 from .launch_shape import LaunchShapeFlags
 from .launch_shape import check_launch_shape
 from .launch_shape import live_grid_thread_extents
@@ -3850,6 +3852,11 @@ class CuteBackend(Backend):
             return deepcopy(seed)
         return super().unsearched_default_config(bound)
 
+    def fact_for_another_binding(
+        self, bound: BoundKernel[Any], args: tuple[object, ...]
+    ) -> str | None:
+        return PRODUCTS_HANDED_ON if every_config_is_refused(bound, args) else None
+
     def after_bind(self, bound: BoundKernel[Any], args: tuple[object, ...]) -> None:
         from .q4_kv_attention import check_q4_views_follow_their_storage
 
@@ -7595,7 +7602,6 @@ class CuteBackend(Backend):
                 codegen.device_function.body,
                 codegen.suppressed_lane_names,
                 codegen.device_function.dce_vars,
-                backend=self,
             )
         cute_codegen_state(codegen).remainder_fills = append_device_remainder_fills(
             codegen, host, config

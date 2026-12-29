@@ -207,6 +207,7 @@ def _column_condition_mm(
 
 
 @pytest.mark.parametrize("condition", ("scalar", "column"))
+@pytest.mark.usefixtures("products_stay")
 def test_where_needs_a_tensor_condition(condition: str) -> None:
     """``cute.where`` takes a tensor condition: a condition over tile-uniform
     scalars (``scale[()] > 0``) or a per-row value read once per thread (a
@@ -477,6 +478,24 @@ def test_boolean_mask_on_tma_store_edge_tiles_reads_its_int8_storage() -> None:
     assert "_edge_atom" not in code
     assert re.search(r"cute\.make_rmem_tensor\([^\n]*, cutlass\.Int8\)", code)
     assert re.search(r"= tcgen05_aux_rmem(?:_\d+)*\.load\(\) != 0$", code, re.MULTILINE)
+
+
+def test_boolean_mask_stored_by_the_threads_reads_its_int8_storage() -> None:
+    """Whole tiles of the register store load the mask's fragment in one piece, which has
+    the type of its byte storage too: ``cute.where`` refused it as a condition."""
+    (dropout,) = [e for e in INDUCTOR_EPILOGUES if e.name == "dropout"]
+    bound = dropout.kernel._bind_isolated(
+        inductor_epilogue_args(dropout, 256, 192, 128, device=CPU_DEVICE, random=False)
+    )
+    code = bound.to_code(
+        helion.Config(block_sizes=[128, 64, 64], tcgen05_c_store_mode="direct")
+    )
+    assert re.search(
+        r"tcgen05_aux_loaded(?:_\d+)* = "
+        r"tcgen05_tTR_gAux_subtile(?:_\d+)*\.load\(\) != 0$",
+        code,
+        re.MULTILINE,
+    )
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")

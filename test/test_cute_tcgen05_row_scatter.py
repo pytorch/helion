@@ -279,6 +279,7 @@ def test_row_scatter_planning_and_codegen_vectorized_and_scalar() -> None:
         )
 
 
+@pytest.mark.usefixtures("products_stay")
 def test_row_scatter_negative_guards() -> None:
     """Non-relaxed atomics, integer-cast addends, used atomic return values,
     sibling tile stores, non-unit destination stride, and aliased destination

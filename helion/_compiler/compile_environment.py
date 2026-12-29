@@ -1110,10 +1110,14 @@ class CompileEnvironment:
         wide_empty_grid: bool = False,
         is_distributed: bool = False,
         symbolic_storage_offsets: bool = False,
+        bind_facts: frozenset[str] = frozenset(),
     ) -> None:
         from ..autotuner.config_spec import ConfigSpec
 
         super().__init__()
+        # What the backend learned about the kernel from earlier bindings of it
+        # (``Backend.fact_for_another_binding``).
+        self.bind_facts = bind_facts
         # pyrefly: ignore [read-only]
         self.device = device
         self.settings = settings

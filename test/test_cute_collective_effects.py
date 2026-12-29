@@ -197,6 +197,7 @@ def test_default_reads_the_row_when_a_branch_swaps_the_print_operands() -> None:
     assert "x.iterator" in source and "cute.printf('row{} {}'" in source
 
 
+@pytest.mark.usefixtures("products_stay")
 def test_a_selected_live_print_refuses_a_tile_without_row_coordinates() -> None:
     with cpu_target():
         bound = _bind_row_effect("live block size")

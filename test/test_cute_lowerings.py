@@ -6709,6 +6709,7 @@ class TestCuteLowerings(unittest.TestCase):
                 expected = x @ y
                 torch.testing.assert_close(out, expected, atol=2e-1, rtol=1e-2)
 
+    @pytest.mark.usefixtures("products_stay")
     def test_tcgen05_fused_epilogue_store_raises_backend_unsupported(self) -> None:
         """A user-level epilogue lambda whose op chain is *not* on the
         chain-analyzer whitelist (e.g., reads an auxiliary tensor
@@ -7431,6 +7432,7 @@ class TestCuteLowerings(unittest.TestCase):
             bound.to_code(cfg)
         self.assertIn("tcgen05 MMA path", str(cm.exception))
 
+    @pytest.mark.usefixtures("products_stay")
     def test_tcgen05_fused_colvec_broadcast_rejected_at_classify_time(
         self,
     ) -> None:
@@ -7562,6 +7564,7 @@ class TestCuteLowerings(unittest.TestCase):
         self.assertGreaterEqual(view_pos, 0)
         self.assertGreater(load_pos, view_pos)
 
+    @pytest.mark.usefixtures("products_stay")
     def test_tcgen05_fused_bias_broadcast_rejects_non_contiguous(self) -> None:
         """Reject rank-1 broadcast aux loads whose underlying tensor
         is non-contiguous (stride != 1).
@@ -7612,6 +7615,7 @@ class TestCuteLowerings(unittest.TestCase):
             )
             cute_matmul_bias_strided(x, y, bias)
 
+    @pytest.mark.usefixtures("products_stay")
     def test_tcgen05_fused_aux_rejects_extra_mask(self) -> None:
         """Reject auxiliary loads with non-default ``extra_mask``
         arguments. ``hl.load(aux, [...], extra_mask=...)`` carries
@@ -7670,6 +7674,7 @@ class TestCuteLowerings(unittest.TestCase):
         # loud-failure backstop message).
         self.assertIn("tcgen05 MMA path", str(cm.exception))
 
+    @pytest.mark.usefixtures("products_stay")
     def test_tcgen05_fused_aux_rejects_rank_mismatch(self) -> None:
         """Reject 2-D aux loads whose underlying tensor is rank-3
         with a static collapse (``aux3d[tile_m, tile_n, 0]``). The

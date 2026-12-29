@@ -349,6 +349,7 @@ def _not_adopted_cases() -> dict[str, tuple[object, tuple[object, ...]]]:
         "scalar_written",
     ),
 )
+@pytest.mark.usefixtures("products_stay")
 def test_aux_only_store_the_epilogue_would_reorder_is_not_adopted(case: str) -> None:
     """The epilogue stores the copy with asynchronous TMA stores and reads its
     operands per subtile after the K loop; where that would reorder a read or

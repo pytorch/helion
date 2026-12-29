@@ -31,6 +31,7 @@ from ...compile_environment import CompileEnvironment
 from ...tile_strategy import _rename_groups
 from .. import target_facts
 from .._ast_pass_utils import helpers_trusted
+from ..handed_on_products import BesideAProduct
 from ..passes.hoist_chunk_recurrence import hoist_lane_invariant_chunk_recurrence
 from ..passes.pipeline import _reload_modes
 from ..register_tile_admission import RegisterTileOptions
@@ -50,7 +51,6 @@ from .tile_trips import serialize_tile_lane_trips
 if TYPE_CHECKING:
     import ast
 
-    from ...backend import Backend
     from ...generate_ast import GenerateAST
 
 
@@ -348,7 +348,7 @@ def sink_root_vector_loops(codegen: GenerateAST) -> None:
 
 
 def reject_lane_reads_without_lane_loops(
-    body: list[ast.AST], lane_names: set[str], dce_vars: list[str], *, backend: Backend
+    body: list[ast.AST], lane_names: set[str], dce_vars: list[str]
 ) -> None:
     """Refuse a kernel that reads a lane-loop definition of a root whose lane
     loops a collective matmul suppressed.
@@ -365,9 +365,9 @@ def reject_lane_reads_without_lane_loops(
     dead_expression_elimination(live)
     read = set(ReadWrites.from_list(live).reads)
     if missing := sorted(read & lane_names):
-        raise backend.unsupported(
+        raise BesideAProduct(
             "statements beside a collective matmul read per-element tile "
             f"coordinates ({', '.join(missing)}) that only the root lane loops "
             "the collective path removes define; only values uniform across "
-            "the tile can be read or written there",
+            "the tile can be read or written there"
         )

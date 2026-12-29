@@ -1619,6 +1619,7 @@ class TestCuteTcgen05OperandPrologueCPU(TestCase):
             bk_alias = cpu_bind(_aliased_view_side_b, (xs, ws))
             self.assertFalse(bk_alias.config_spec.tcgen05.prologue_active)
 
+    @pytest.mark.usefixtures("products_stay")
     def test_prologue_outer_shared_loop_packed_int4_align_and_cluster_splitk_cap(
         self,
     ) -> None:
@@ -1999,6 +2000,7 @@ class TestCuteTcgen05OperandPrologueCPU(TestCase):
                 bk_vec.config_spec.tcgen05.prologue_raw_mode, "compact_tma"
             )
 
+    @pytest.mark.usefixtures("products_stay")
     def test_prologue_soundness_and_normalizer_guards_cpu(self) -> None:
         """CPU regression coverage for operand-prologue soundness and config repair:
         1. Seeded accumulator + hoisted MN vector declines prologue (no 0.0 suppression);

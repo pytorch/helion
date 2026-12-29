@@ -626,6 +626,7 @@ def test_c_stages_gate_charges_every_output_store_ring() -> None:
 
 
 @pytest.mark.parametrize("fn", (aliased_outputs, output_reload))
+@pytest.mark.usefixtures("products_stay")
 def test_unproved_alias_and_reload_decline(fn: Callable[..., object]) -> None:
     bound = bind(fn)
     assert not bound.config_spec._cute_tcgen05_config.epilogue_fanout_plans

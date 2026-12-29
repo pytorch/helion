@@ -449,6 +449,20 @@ def _cpu_render_marker(request: pytest.FixtureRequest) -> Generator[None, None, 
         yield
 
 
+@pytest.fixture
+def products_stay() -> Generator[None, None, None]:
+    """Keep the binding of a CuTe kernel whose matrix product no config of the
+    tensor-core search compiles, which is made again as that of a tile loop otherwise
+    (``cute/handed_on_products.py``): for the tests that pin what those programs refuse."""
+    # (Imported lazily, as above.)
+    from unittest.mock import patch
+
+    from helion._compiler.cute.backend import CuteBackend
+
+    with patch.object(CuteBackend, "fact_for_another_binding", return_value=None):
+        yield
+
+
 def pytest_configure(config: pytest.Config) -> None:
     # xdist workers inherit this environment.  Left alone, OpenMP and OpenBLAS
     # in every worker start a busy-waiting thread per CPU when torch is

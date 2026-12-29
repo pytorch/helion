@@ -6,6 +6,7 @@ from typing import cast
 import unittest
 from unittest.mock import patch
 
+import pytest
 import sympy
 import torch
 from torch.fx import Graph
@@ -413,6 +414,7 @@ class TestCuteEpilogue(unittest.TestCase):
         self.assertIn("tcgen05_aux_loaded_0", chain_lines[1])
         self.assertNotIn("tcgen05_aux_loaded_1", code)
 
+    @pytest.mark.usefixtures("products_stay")
     @onlyBackends(["cute"])
     def test_tcgen05_fused_auxiliary_unary_expr_codegen(self) -> None:
         """Whitelisted unary ops can consume a grouped auxiliary expression."""

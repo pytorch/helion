@@ -7253,38 +7253,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   `test_a_table_scaled_value_of_rank_two_is_refused_by_its_plan_pin` (the
   fourth).
 
-## cute-gemm-scaled-by-a-tile-scalar-default-refused
-
-- Area: CuTe tcgen05 matcher and store code generation on tcgen05
-  targets, for a plain GEMM scaled by a table entry at a tile scalar or
-  stored into one plane of a rank 3 output.
-- What is wrong: A plain GEMM that stores
-  `(acc * scale[tile_m.begin]).to(out.dtype)` is a tcgen05 candidate, but
-  its default (`[256, 256, 64]`, `persistent_interleaved`) and 12 seeds
-  are refused at the store ("does not yet emit per-block-id indices and
-  masks"), so it fails under `autotune_effort="none"`. This is bound
-  without a device for B200 and GB300 (BF16, 512 x 256 and 256 x 512).
-  `Config(block_sizes=[256, 256, 64], pid_type="flat")` renders the
-  generic lowering, and no config computes a wrong result. A GEMM that
-  stores `out[0, tile_m, tile_n]` or `out[tile_m.end, tile_m, tile_n]`
-  (B200, BF16 256 x 256, output 257 x 256 x 256) has its default and 6
-  seeds refused ("tcgen05 matmul store requires the exact zero-offset
-  output tile axes").
-- Since: on `main` at `a157afaba` when the entry was added.
-- Why deferred: `analyze_cute_mma_node` asks a store analysis only of
-  batched and doubly transposed contractions, and asking it of plain ones
-  needs a census of GEMM kernels that render today without one. A check
-  for the second kernel, tried uncommitted, changes its defaults and
-  drops PDL from working configs, which a device must judge.
-- Pinned by: `test/test_cute_gemm_scaled_by_a_tile_scalar.py`,
-  `test_a_gemm_scaled_by_a_tile_scalar_is_refused_under_its_default_pin`
-  (the candidate, the default and the seeds refused, the config that
-  renders the generic lowering) and, for the second kernel,
-  `test_a_gemm_stored_into_one_plane_is_refused_under_its_default_pin`
-  (no store analysis, the candidate, the default and the first seed
-  refused, the config that renders the generic lowering and its store at
-  the plane that the source names).
-
 ## cute-gather-rereads-loaded-tiles
 
 - Area: CuTe `torch.gather` after a write through an alias of the source.

@@ -934,9 +934,31 @@ def test_machine_filling_renders_carry_no_family_key() -> None:
     assert "warp_mma" not in bound.to_code(config)
 
 
+def _stored_transposed(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0), w.size(1)], device=x.device)
+    for tile_m, tile_n in hl.tile(out.shape):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(x.size(1)):
+            acc = hl.dot(x[tile_m, tile_k], w[tile_k, tile_n], acc=acc)
+        hl.store(out, [tile_m, tile_n], acc.T)
+    return out
+
+
+def test_a_tile_that_is_stored_transposed_is_not_admitted() -> None:
+    """The family writes the product itself, and did so here."""
+    x = torch.empty((128, 128), dtype=torch.bfloat16, device=CPU_DEVICE)
+    bound = helion.kernel(_stored_transposed, backend="cute", static_shapes=True).bind(
+        (x, x)
+    )
+    assert not bound.config_spec._cute_tcgen05_config.warp_mma_admitted
+    with pytest.raises(InvalidConfig, match="not admitted"):
+        _strict(bound, _warp_config([16, 16, 128], 1))
+
+
 @pytest.mark.parametrize(
     "kernel_fn", [_extra_root_store_after, _extra_root_store_before]
 )
+@pytest.mark.usefixtures("products_stay")
 def test_root_statements_outside_the_gemm_fail_closed(kernel_fn: object) -> None:
     # The family replaces the whole device body.  A second store in the root tile loop
     # (before or after the K loop) is not part of the matched GEMM: the family is not
@@ -1040,6 +1062,7 @@ def test_admission_mirrors_the_detector_gates() -> None:
     [_folded_products, _gemm_then_k_sums, _gemm_in_one_side],
     ids=["folded", "k sums", "one side"],
 )
+@pytest.mark.usefixtures("products_stay")
 def test_a_second_product_or_k_loop_is_not_admitted(kernel_fn: object) -> None:
     # The detector walks every codegen graph, a side a config folds away
     # included: a second product, a tcgen05 candidate or not, a second loop
@@ -1076,6 +1099,7 @@ def test_a_second_product_or_k_loop_is_not_admitted(kernel_fn: object) -> None:
     ],
     ids=["branch in the root", "second root", "second product in the root"],
 )
+@pytest.mark.usefixtures("products_stay")
 def test_a_body_the_detector_declines_is_not_admitted(
     kernel_fn: object, reason: str
 ) -> None:
@@ -2066,6 +2090,7 @@ def test_m_major_int16_cast_operand_matches_torch() -> None:
         _check(out, torch.matmul(x.float(), w.float()))
 
 
+@pytest.mark.usefixtures("products_stay")
 @_sm100_gpu
 @pytest.mark.cuda
 @pytest.mark.parametrize(

@@ -157,6 +157,7 @@ class TestCuteTcgen05EpiloguePackedF32x2(TestCase):
                 self.assertIn(expected_tok, src)
 
     @onlyBackends(["cute"])
+    @pytest.mark.usefixtures("products_stay")
     def test_tcgen05_stride0_expanded_scalar_and_guards(self) -> None:
         """Stride-0 expanded scalars hoist as ``tcgen05_scalar`` (no SMEM row
         stage); scalar clamps and boolean-destination stores refuse cleanly."""

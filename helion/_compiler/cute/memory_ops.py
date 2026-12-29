@@ -153,6 +153,7 @@ from .emitters.memory_access import protect_numeric_coordinates
 from .emitters.memory_access import resolve_tensor_index_args
 from .gathered_bounds import mask_bounded_gather_positions
 from .gathered_bounds import proven_gather_positions
+from .handed_on_products import BesideAProduct
 from .indexing import CUTE_SCALAR_LOAD_SITE_META
 from .indexing import CuteScalarLoadSite
 from .indexing import is_cute_direct_iota_index
@@ -5992,8 +5993,7 @@ def _(state: CodegenState) -> ast.AST:
         and value_node is not None
         and reach_tcgen05_matmul_anchors(state, value_node)
     ):
-        raise exc.BackendUnsupported(
-            "cute",
+        raise BesideAProduct(
             "tcgen05 MMA path does not yet emit per-block-id indices "
             "and masks for non-whitelisted fused epilogues that follow "
             "the MMA. The store target's value chain depends on a "
@@ -11167,8 +11167,7 @@ def _cute_load_has_placeholder_value(state: CodegenState) -> bool:
             _tcgen05_output_store_anchor(state, store_node) is not None
         ),
     ):
-        raise exc.BackendUnsupported(
-            "cute",
+        raise BesideAProduct(
             f"{node.name} reads per-element tile coordinates beside a "
             "collective matmul, which runs the rest of the tile body once per "
             "thread; only the matmul's fused epilogue can consume such a load",

@@ -156,6 +156,7 @@ def test_converted_column_vector_reads_its_conversion_with_the_bias_first():
     assert re.search(r"= \(?tcgen05_aux_loaded_0\)?\.to\(cutlass\.Float32\)", code)
 
 
+@pytest.mark.usefixtures("products_stay")
 def test_column_vectors_that_do_not_cover_the_rows_are_not_admitted():
     # A vector shorter than the rows (the tile check alone would read past
     # its end) and a strided one keep the refusal they had before.

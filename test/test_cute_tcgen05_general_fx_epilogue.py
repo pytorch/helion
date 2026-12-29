@@ -298,6 +298,7 @@ def test_fanout_chain_key_supports_pointwise_tensor_expr() -> None:
     assert key1[0] == key2[0]
 
 
+@pytest.mark.usefixtures("products_stay")
 def test_negative_guards_index_remapping_bool_out_and_float64() -> None:
     @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
     def flip_mm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
@@ -697,6 +698,7 @@ def test_fanout_shared_prefix_compares_2000_deep_chains_without_recursion_error(
     assert _chain_key(shared_chain) == _chain_key(split_chain)
 
 
+@pytest.mark.usefixtures("products_stay")
 def test_trunc_float_div_declined_and_bool_ordered_compare_avoids_signed_i1() -> None:
     """Float truncating division declines the fused approximate-div path, and
     two-bool ordered comparisons / maximum / minimum use boolean algebra rather
