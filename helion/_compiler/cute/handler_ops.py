@@ -43,6 +43,7 @@ from ..inductor_lowering import rounds_its_quotient
 from ..inductor_lowering_extra import carried_by_its_loop
 from ..inductor_lowering_extra import power_multiplies_as_eager
 from .dtypes import FP8_DTYPES
+from .dtypes import cast_operand_text
 from .dtypes import cute_cast_text
 from .dtypes import e5m2_with_infinity_text
 from .dtypes import past_a_double
@@ -2479,7 +2480,7 @@ def conversion_by_source_expr(
     ``dtypes.cute_cast_text`` says which ones do: a float converts to
     uint64 directly (one of 2**63 or more is a uint64 value, which the
     Int64 that other conversions to uint64 go through does not hold) and
-    to uint8 through Int64, an int8 or int16 converts to uint32 through
+    to uint8 as through Int64, an int8 or int16 converts to uint32 through
     Int32 (the DSL would zero-extend it), a ``float8_e4m3fn`` or
     ``float8_e5m2`` value converts through its fp32 value, and a float64
     value converts to one of those two dtypes as eager rounds it; ``byte`` is
@@ -2498,10 +2499,11 @@ def conversion_by_source_expr(
         # (``integer_to_float_expr``).
         return None
     type_name = CompileEnvironment.current().backend.dtype_str(dtype)
-    text = cute_cast_text("{x}", type_name, src_dtype, byte=byte)
-    if text == cute_cast_text("{x}", type_name):
+    value = cast_operand_text(x)
+    text = cute_cast_text(value, type_name, src_dtype, byte=byte)
+    if text == cute_cast_text(value, type_name):
         return None
-    return expr_from_string(text, x=x)
+    return expr_from_string(text, value=x)
 
 
 # The sources of a number that the kernel converts to an 8-bit float, and

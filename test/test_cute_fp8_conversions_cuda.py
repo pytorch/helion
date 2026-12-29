@@ -12,7 +12,9 @@ float to an integer with C's cast, which is undefined for a NaN, an infinity
 and a value outside the integer's range, and for a negative value to an
 unsigned integer; to uint8 alone it converts through int64 and narrows
 (torch's ``TypeCast.h``), so every finite value has a result there (-1.0 is
-255).  A NaN is a NaN in both, whatever its bits."""
+255).  A NaN is a NaN in both, whatever its bits.  (One test of uint8 compares
+infinities, NaNs and values past int64 as well: generated code finds the byte
+in 32 bits, and has to give the one that this GPU's conversion to int64 gives.)"""
 
 from __future__ import annotations
 
@@ -310,6 +312,29 @@ def test_a_float_converts_to_uint8_as_eager_does(dtype: torch.dtype) -> None:
     _assert_converted(both[1], x, torch.uint8)
     cube = x.reshape(4, 4, 4)
     _assert_converted(converted_rows(cube, like), cube, torch.uint8)
+
+
+@pytest.mark.parametrize(
+    "dtype", [torch.float16, torch.bfloat16, torch.float32], ids=str
+)
+def test_floats_of_every_magnitude_convert_to_uint8(dtype: torch.dtype) -> None:
+    """The low byte of the int64 value, found in 32 bits (``_float_to_uint8_text``): every
+    16-bit float, and float32 numbers of every exponent.  Those that int64 does not hold
+    are compared too: the same GPU converts them in both."""
+    if dtype is torch.float32:
+        # A step of an odd number of bit patterns, for all the low bits as well.
+        bits = torch.arange(1 << 20, device=DEVICE) * 4093
+        # The infinities, and 2**63 and its negative.
+        special = [0x7F800000, 0xFF800000, 0x5F000000, 0xDF000000]
+        bits = torch.cat((bits, torch.tensor(special, device=DEVICE)))
+        x = (bits - (bits >= 2**31) * 2**32).to(torch.int32).view(dtype)
+    else:
+        bits = torch.arange(-(1 << 15), 1 << 15, device=DEVICE)
+        x = bits.to(torch.int16).view(dtype)
+    assert x.isinf().sum() == 2 and x.isnan().any()
+    like = torch.empty(1, dtype=torch.uint8, device=DEVICE)
+    for converted in converted_and_stored(x, like):
+        torch.testing.assert_close(converted, x.to(torch.uint8), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(

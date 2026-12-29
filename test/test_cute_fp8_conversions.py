@@ -20,6 +20,7 @@ The values are compared on a GPU in
 
 from __future__ import annotations
 
+import ast
 import functools
 import re
 
@@ -99,6 +100,20 @@ def _site(kernel: object, args: tuple[torch.Tensor, ...]) -> str:
         return _device_function(bound.to_code(bound.config_spec.default_config()))
 
 
+def _spelled(text: str) -> str:
+    """The expression ``text`` as generated code has it."""
+    return ast.unparse(ast.parse(text, mode="eval"))
+
+
+def _in_32_bits(name: str) -> str:
+    """The low byte of the int64 value of a variable that float32 holds."""
+    fp32 = f"cutlass.Float32({name})"
+    return (
+        f"cutlass.Uint8(cutlass.Int32({fp32})) if cute.math.abs({fp32}) < 2147483648.0 "
+        f"else cutlass.Uint8(255) if {fp32} >= 9.223372036854776e+18 else cutlass.Uint8(0)"
+    )
+
+
 def test_an_fp8_value_converts_through_its_fp32_value() -> None:
     """``cute_cast_text``, told that its value is of an fp8 dtype."""
     f32 = "cutlass.Float32"
@@ -135,13 +150,19 @@ def test_an_fp8_value_converts_through_its_fp32_value() -> None:
         assert cute_cast_text("v", type_name, source, byte=byte) == text
 
 
-def test_a_float_converts_to_uint8_through_int64() -> None:
+def test_a_float_converts_to_uint8_as_through_int64() -> None:
     """Eager converts a float to uint8 through int64 and keeps the low
     byte: -1.0 is 255 and 65536.0 is 0.  The DSL's ``cutlass.Uint8(value)``
-    is 0 for a value of -1 or less and 255 for one of 65536 or more."""
-    through = "cutlass.Uint8(cutlass.Int64(v))"
+    is 0 for a value of -1 or less and 255 for one of 65536 or more.
+
+    A variable that float32 holds takes no 64-bit conversion.  That reads it in
+    the arms of a condition, where no thread may be alone in a warp's sum."""
     for source in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
-        assert cute_cast_text("v", "cutlass.Uint8", source) == through
+        for value in ("v", "register_input[3]", "total(v)", "v + w", "x[i]", "{v}"):
+            text = f"cutlass.Uint8(cutlass.Int64({value}))"
+            if source is not torch.float64 and value in ("v", "register_input[3]"):
+                text = _in_32_bits(value)
+            assert _spelled(cute_cast_text(value, "cutlass.Uint8", source)) == text
         # No other target takes the route.
         assert cute_cast_text("v", "cutlass.Int8", source) == "cutlass.Int8(v)"
         assert cute_cast_text("v", "cutlass.Uint32", source) == "cutlass.Uint32(v)"
@@ -152,18 +173,18 @@ def test_a_float_converts_to_uint8_through_int64() -> None:
     assert direct == "cutlass.Uint8(v)"
 
     like = torch.empty(1, dtype=torch.uint8)
-    for dtype in (torch.float32, torch.float64):
+    for dtype, converted in (
+        (torch.float32, _in_32_bits("{}")),
+        (torch.float64, "cutlass.Uint8(cutlass.Int64({}))"),
+    ):
         code = _site(converted_and_stored, (torch.empty(64, dtype=dtype), like))
-        stored = re.findall(
-            r" = cutlass\.Uint8\(cutlass\.Int64\(load(?:_1)?\)\)\n", code
-        )
-        assert len(stored) == 2, code
+        for load in ("load", "load_1"):
+            assert f" = {converted.replace('{}', load)}\n" in code, code
         rows = torch.empty(4, 4, 4, dtype=dtype)
         program = _site(converted_rows, (rows, like))
-        found = re.findall(
-            r"cutlass\.Uint8\(cutlass\.Int64\(register_input\[\d\]\)\)", program
-        )
-        assert len(found) == 4, program
+        for register in range(4):
+            element = f"register_input[{register}]"
+            assert converted.replace("{}", element) in program, program
 
 
 @pytest.mark.parametrize("kernel_name", ["to", "store"])
