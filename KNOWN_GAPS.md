@@ -2054,6 +2054,27 @@ inputs with two seeds, six element layouts and three loop layouts.
   would put the code of one version under the digest of the other.
 - Pinned by: none.
 
+## two-filters-share-a-search-result
+
+- Area: every backend, Helion's cache of search results
+  (`helion/autotuner/local_cache.py`) and the identifiers of
+  `HELION_AOT_MODE=collect`, for a kernel with an `autotune_config_filter`
+  or an `autotune_benchmark_fn`. A CuTe flash search with one does not use
+  that cache, but it does collect.
+- What is wrong: the key says that there is such a function, but not which.
+  One kernel function wrapped twice, with `autotune_config_filter=lambda
+  config: config if config["num_warps"] == n else None` for an `n` of 2 and
+  of 4, has one entry. The second one runs the two warps that its filter
+  drops, in the same process or in a later one. Measured on an H100, Triton.
+- Since: on `main` when the entry was added.
+- Why deferred: scoped out of the change that listed it, which left what
+  `main` has as well to changes of their own. The key could have the
+  fingerprint of the function (`_python_function_cache_policy`), and its
+  presence where there is none. That fingerprint holds the file of the
+  function, so any edit of the file would tune the kernel again.
+- Pinned by: `test_a_filter_and_a_benchmark_function_have_keys_of_their_own`
+  (`test/test_accuracy_check_cache_banks.py`).
+
 ## float-scalar-rounding-without-libdevice
 
 - Area: rounding of float scalars to integers in device code, TileIR and

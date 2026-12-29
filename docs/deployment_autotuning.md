@@ -442,7 +442,10 @@ configurations and the timing/search policy itself.
 The fp16 and bf16 roundoff check preserves default cache keys and AOT shape
 identifiers. Collect mode re-tunes shapes for searches with explicit accuracy
 tolerances, custom baselines or custom checks that the identifier did not name
-before. Deployed heuristics keep working.
+before. It re-tunes those with an `autotune_config_filter` or an
+`autotune_benchmark_fn` as well, once: their identifiers say now that there is one.
+They do not say what it does, so collect into an empty data directory after a change
+of such a function. Deployed heuristics keep working.
 
 Benchmark argument files are private, trusted worker messages. The parent and
 worker must use matching Helion versions for the cell records in new payloads.

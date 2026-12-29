@@ -1563,6 +1563,9 @@ class Settings(_Settings):
             "(fns: list[Callable[[], object]], *, repeat: int, desc: str | None = None) -> list[float]. "
             "Return one time in milliseconds per callable. A nonpositive value "
             "or NaN keeps the previous reading. Positive infinity marks a failure. "
+            "The autotune cache keeps the results apart from those of searches without one, "
+            "but does not tell two such functions apart: tune the kernel again after a change, "
+            "and collect AOT shapes again into an empty data directory. "
             "If None (default), uses the built-in benchmark function."
         ),
         "autotune_best_available_max_configs": (
@@ -1594,6 +1597,9 @@ class Settings(_Settings):
             "the config is skipped entirely (no compilation, no benchmarking).  If it returns a Config "
             "(which may be a modified copy of the original), that config is used for benchmarking. "
             "Also filters the explicit ``configs=[...]`` list when one is provided. "
+            "The autotune cache keeps the results apart from those of searches without one, "
+            "but does not tell two filters apart: tune the kernel again after a change, "
+            "and collect AOT shapes again into an empty data directory. "
             "Pass as @helion.kernel(..., autotune_config_filter=my_filter_fn)."
         ),
         "autotune_with_torch_compile_fusion": (

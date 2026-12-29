@@ -465,7 +465,11 @@ attention backward kernel has another one, without such rows: neither had rows t
 lose. `HELION_AUTOTUNER=LFBOTreeSearch` keeps the rows.
 
 An ordinary kernel's entry in the default cache, `LocalAutotuneCache` (and in
-`RemoteAutotuneCache`, which has its key), is not keyed by the search. A result that
+`RemoteAutotuneCache`, which has its key), is keyed by whether the kernel has an
+`autotune_config_filter` or an `autotune_benchmark_fn`. It is not keyed by what they do:
+after an edit of one, tune the kernel again with `kernel.autotune(args)`.
+
+That entry is not keyed by the search either. A result that
 `LFBOTreeSearch` stored there at `quick` effort is still a hit and is used as stored;
 the new default runs when a kernel is tuned for the first time or again
 (`HELION_FORCE_AUTOTUNE=1`, `kernel.autotune(args)`, another `HELION_CACHE_DIR`). A CuTe
