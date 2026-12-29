@@ -1211,7 +1211,9 @@ class Settings(_Settings):
             "kernel runs with untuned can still wait when the budget of the "
             "first batch is spent, because others compiled sooner: it gets one "
             "attempt then, however long it compiles and past the share below as "
-            "well, and so does the search's default. A search that "
+            "well, and so does the search's default. A search that starts from "
+            "the results of earlier searches of its kernel times the newest of "
+            "them also when the budget is spent. A search that "
             "hands over another batch while none of them worked has 3 more for "
             "it: LFBOTreeSearch goes on from a from_best_available population "
             "without random padding, the one it starts from at quick effort, to "
@@ -1565,7 +1567,8 @@ class Settings(_Settings):
         ),
         "autotune_best_available_max_configs": (
             "Maximum number of cached configs to use for FROM_BEST_AVAILABLE initial population "
-            "and for helion.from_cache() warm-start in FiniteSearch. "
+            "and for helion.from_cache() warm-start in FiniteSearch, and of the results of "
+            "earlier searches of the same kernel that a search starts from. "
             "Set HELION_BEST_AVAILABLE_MAX_CONFIGS=N to override. Default is 20."
         ),
         "autotune_best_available_max_cache_scan": (

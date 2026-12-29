@@ -111,7 +111,8 @@ number of timed configs, or runs until nothing it tries helps any more. Where th
 surrogate-driven searches learn a kernel's space from a large random population, it
 starts from what is already known: the user's `autotune_seed_configs` and the
 compiler's seed configs first (the promoted default, then the seeds the compiler ranks
-first for the kernel, then the others, most different first), then the single changes
+first for the kernel, then the others, most different first), then what earlier searches
+of the same kernel returned (timed on top of that number), then the single changes
 a backend lists as the ones that paid off on kernels measured before
 ({py:class}`~helion.autotuner.heuristic_policy.HeuristicPolicy`), a
 coordinate walk over the remaining knobs and a short search around each alternative
@@ -122,10 +123,12 @@ re-timing the candidate beside the incumbent.
 A backend names the few changes that gained most as lead moves
 (`HeuristicPolicy.lead_moves`): they are tried ahead of its other changes.
 A search starts from no seed when the kernel has none, neither the compiler's nor the
-user's, or when none of them compiled and ran. Nothing chose the loop geometry of the
-config such a search starts from (the default config, or the config the kernel runs
-with untuned), so it goes through that geometry before its other changes, which can
-take a budget of 10 configs whole, with the lead moves ahead of it. A seed that ran
+user's, or when none of them compiled and ran; what an earlier search of the kernel
+returned is no seed here. Nothing chose the loop geometry of the config such a search
+starts from (the default config, the config the kernel runs with untuned, or such an
+earlier result where it is faster), so it goes through that geometry before its other
+changes, which can take a budget of 10 configs whole, with the lead moves ahead of it.
+A seed that ran
 chose the geometry, the user's as much as the compiler's: a search that starts from one
 keeps to the order above. Where the backend names the kernel's loops (below), the
 geometry of a search that starts from no seed begins with loop layouts: each loop that
@@ -246,6 +249,10 @@ multi-shape search (`Kernel.autotune_multi`) has three attempts for all its batc
 those two included, and times every one of them: it returns the fastest of its first
 three seeds that run.
 
+What earlier searches of the kernel returned is timed behind that first batch, and takes
+none of these attempts. The newest of it is timed also when the time budget is spent, so
+such a search returns that result where it is faster than the seed or config above.
+
 ```{eval-rst}
 .. automodule:: helion.autotuner.heuristic_search
    :members: HeuristicSearch
@@ -313,7 +320,9 @@ single-shape search. In a multi-shape search the three attempts are those of the
 whole search and are all timed: this search returns the fastest of its first three
 seeds that ran, and a further batch of either search has the attempts that the first
 batch left, which is none behind a first batch of which three configs or more reach
-the provider.
+the provider. This search, and `LFBOTreeSearch` from a `from_random` population, also
+time the newest result of an earlier search of the kernel, as one attempt more if they
+have not tried it yet, and return it where it is faster.
 
 What the user says about the search still decides:
 
@@ -326,7 +335,8 @@ What the user says about the search still decides:
   (`autotune_initial_population_strategy`, `HELION_AUTOTUNER_INITIAL_POPULATION`), or
   `HELION_CAP_AUTOTUNE_NUM_NEIGHBORS`. A kernel that asks for
   `from_best_available` therefore still starts from the cached configs of other
-  shapes, which `HeuristicSearch` does not read.
+  kernels with the same specialization and structural fingerprint, which
+  `HeuristicSearch` does not read.
 - `max_generations` and `finishing_rounds` are the two keyword arguments that both
   searches take. A kernel that passes `max_generations`, or sets it
   (`autotune_max_generations`), stays with `HeuristicSearch`, which then runs until it
@@ -360,8 +370,9 @@ its generations):
   no kernel has the mark.
 
 Settings that shape only the steps of `LFBOTreeSearch` have no effect on this default:
-`autotune_best_available_max_configs` and `autotune_best_available_max_cache_scan`
-(read for a `from_best_available` population), and the knobs of the single-pass final
+`autotune_best_available_max_cache_scan` (read for a `from_best_available` population;
+of `autotune_best_available_max_configs` this default takes the limit on the results of
+earlier searches of the kernel), and the knobs of the single-pass final
 verification (`HELION_AUTOTUNE_FINAL_REBENCHMARK_*`); `HeuristicSearch` reads its three
 fastest configs again instead, unless its time budget is spent by then.
 

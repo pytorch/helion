@@ -2181,7 +2181,10 @@ def test_slotted_fault_is_shared_only_until_the_outer_search_exits(
 def test_best_of_k_excludes_faults_in_other_trials_and_rebench() -> None:
     bad, good, alias = [helion.Config(block_sizes=[n]) for n in (32, 64, 128)]
     settings = helion.Settings(
-        autotune_best_of_k=2, autotune_random_seed=10, autotune_log_level=0
+        autotune_best_of_k=2,
+        autotune_random_seed=10,
+        autotune_log_level=0,
+        autotune_best_available_max_configs=0,
     )
     cache = LocalAutotuneCache.__new__(LocalAutotuneCache)
     cache.args = ()

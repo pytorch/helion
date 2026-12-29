@@ -2618,6 +2618,7 @@ class TestCandidateTimer(TestCase):
         trial.best_perf_so_far = 0.002
         cache = SimpleNamespace(
             _autotuner_factory=lambda: trial,
+            _run_search=trial.autotune,
             _format_performance=str,
             _trial_faults=None,
             _best_of_k_trials_read_replays=False,

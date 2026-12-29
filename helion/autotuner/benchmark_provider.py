@@ -1020,6 +1020,10 @@ class BenchmarkProvider(abc.ABC):
     # hook above has said that the budget is spent and they still wait for a turn
     # because others compiled sooner.
     last_attempts: Sequence[Config] = ()
+    # Whether a batch of one config renders in a worker, as a longer one does.  A
+    # render in this process can change the code of the configs timed before it
+    # (``LocalBenchmarkProvider._render_ahead``).
+    renders_one_in_worker: bool = False
 
     @abc.abstractmethod
     def __init__(
@@ -4646,7 +4650,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
     def _render_ahead(self, configs: list[Config]) -> RenderAhead | None:
         """Start rendering ``configs`` in forked workers, or None for inline.
 
-        Inline for a single config. Inline for a single worker too, where
+        Inline for a single config, unless the search asks for a worker
+        (``renders_one_in_worker``). Inline for a single worker too, where
         the state check below is on: one worker renders nothing concurrently
         (the parent waits for each config in turn), and with the check its
         sources are those of the parent's renders in turn, so it would only
@@ -4655,7 +4660,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         which a batch rendered in the parent would move, so the sources
         timed must not depend on the number of workers.
         """
-        if len(configs) < 2 or not self._render_pool_enabled():
+        fewest = 1 if self.renders_one_in_worker else 2
+        if len(configs) < fewest or not self._render_pool_enabled():
             return None
         # Where the kernel loaded from a worker's source is the one that
         # runs, only the source the parent would render now is taken. Where
@@ -7560,6 +7566,7 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
         case_index: int,
         raise_if_no_viable_config: bool = True,
     ) -> list[BenchmarkResult]:
+        child.renders_one_in_worker = self.renders_one_in_worker
         try:
             return child.benchmark(
                 configs,

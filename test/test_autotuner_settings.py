@@ -11,6 +11,7 @@ import math
 import operator
 import os
 from pathlib import Path
+import random
 import tempfile
 import time
 from types import SimpleNamespace
@@ -54,6 +55,7 @@ from helion.autotuner.benchmark_provider import MultiShapeBenchmarkProvider
 from helion.autotuner.benchmark_provider import _compile_config_failure_source_hash
 from helion.autotuner.benchmark_provider import _MultiShapeAutotuneArgs
 from helion.autotuner.finite_search import FiniteSearch
+from helion.autotuner.heuristic_search import HeuristicSearch
 from helion.autotuner.local_cache import LocalAutotuneCache
 from helion.autotuner.local_cache import StrictLocalAutotuneCache
 from helion.autotuner.logger import AutotuningLogger
@@ -64,12 +66,14 @@ from helion.autotuner.precompile_future import PrecompileFuture
 from helion.autotuner.render_pool import RenderFuture
 from helion.autotuner.search_space_logger import canonical_config_id
 import helion.language as hl
+from helion.runtime.config_cache import ConfigSet
 from helion.runtime.settings import Settings
 from helion.runtime.settings import _get_backend
 
 if TYPE_CHECKING:
     from collections.abc import Collection
     from collections.abc import Iterator
+    from collections.abc import Sequence
 
 
 class TestWorkerStartTimeoutSetting(TestCase):
@@ -3623,6 +3627,107 @@ class TestBudgetedInitialPopulation(TestCase):
                 run = self._run(search, bound, _StubClock(), preparation_seconds=100)
                 measured = [r for r in run.batches[0][1] if math.isfinite(r.perf)]
                 self.assertEqual(len(measured), 1 + 44 // 12)
+
+    @staticmethod
+    def _drawn(
+        search: PopulationBasedSearch, count: int, but: Sequence[helion.Config]
+    ) -> list[helion.Config]:
+        """``count`` random configs of ``search`` that are not among ``but``."""
+        random.seed(3)
+        drawn = ConfigSet()
+        for _ in range(100 * count):
+            config = search.config_gen.random_config()
+            if config not in but:
+                drawn.add(config)
+            if len(drawn) == count:
+                return list(drawn)
+        found = f"{len(drawn)} of {count} configs in {100 * count} draws"
+        raise AssertionError(f"found {found}")
+
+    @staticmethod
+    def _attempts(run: SimpleNamespace) -> list[int]:
+        """How many configs of each batch were attempted."""
+        return [
+            sum(result.status != "skipped" for result in results)
+            for _configs, results in run.batches
+        ]
+
+    def test_earlier_winners_leave_the_first_batch_its_time(self) -> None:
+        """They are timed behind it, the newest alone and the others in a share of
+        what is left.  No floor of the surface holds for them."""
+        population = {"initial_population": 12, "copies": 1, "max_generations": 1}
+        for cls, limits, budget, floor, attempts in (
+            (PatternSearch, population, 100, 0, [4, 1, 2]),
+            (PatternSearch, population, 400, 0, [12, 1, 7]),
+            (PatternSearch, population, 200, 7, [8, 1, 4]),
+            (LFBOTreeSearch, population, 200, 7, [8, 1, 4]),
+            (DifferentialEvolutionSearch, {"population_size": 6}, 100, 0, [4, 1, 2]),
+            (HeuristicSearch, {"max_trials": 12}, 100, 0, [None, 1, None]),
+        ):
+            bound, args = self._make_bound(autotune_budget_seconds=budget)
+            with (
+                self.subTest(search=cls.__name__, budget=budget, floor=floor),
+                patch.object(cls, "_initial_population_floor", return_value=floor),
+            ):
+                alone = self._run(cls(bound, args, **limits), bound, _StubClock())
+                first = alone.batches[0][0]
+                search = cls(bound, args, **limits)
+                winners = self._drawn(search, 8, but=first)
+                search._earlier_winners = winners
+                timed = search._time_earlier_winners
+                given: list[PopulationMember] = []
+
+                def time_winners(*args, timed=timed, given=given):
+                    result = timed(*args)
+                    given.extend(member for group in result for member, _asked in group)
+                    return result
+
+                with patch.object(search, "_time_earlier_winners", time_winners):
+                    beside = self._run(search, bound, _StubClock())
+                self.assertEqual(
+                    [configs for configs, _results in beside.batches[:3]],
+                    [first, winners[:1], winners[1:]],
+                )
+                self.assertEqual(self._attempts(beside)[0], self._attempts(alone)[0])
+                for count, expected in zip(
+                    self._attempts(beside), attempts, strict=False
+                ):
+                    self.assertIn(expected, (None, count))
+                # One that was never attempted is no failure of the search.
+                self.assertTrue(given)
+                self.assertFalse([m for m in given if m.status == "skipped"])
+
+    def test_a_spent_budget_leaves_an_attempt_at_the_newest_winner(self) -> None:
+        """It takes none of the attempts that a search has while nothing is measured,
+        and is what the search returns where none of these runs."""
+        bound, args = self._make_bound(autotune_budget_seconds=50)
+
+        def run(
+            winners: list[helion.Config], runs: helion.Config | None = None
+        ) -> SimpleNamespace:
+            search = PatternSearch(
+                bound, args, initial_population=12, copies=1, max_generations=1
+            )
+            search._earlier_winners = winners
+            return self._run(
+                search,
+                bound,
+                _StubClock(),
+                preparation_seconds=60,
+                compile_fails=lambda config: runs is not None and config != runs,
+            )
+
+        alone = run([])
+        first = alone.batches[0][0]
+        winners = self._drawn(PatternSearch(bound, args), 3, but=first)
+        self.assertEqual(self._attempts(alone), [1])
+        self.assertEqual(self._attempts(run(winners)), [1, 1])
+        for runs in (first[2], winners[0]):
+            beside = run(winners, runs)
+            self.assertEqual(self._attempts(beside), [3, 1])
+            self.assertEqual(beside.best, runs)
+        with self.assertRaisesRegex(exc.BackendUnsupported, "config unsupported"):
+            run(winners, winners[1])
 
     def test_an_ample_budget_keeps_the_search_trajectory(self) -> None:
         for budget in (None, 10**6):
