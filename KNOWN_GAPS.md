@@ -302,37 +302,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   launch shape of every such kernel.
 - Pinned by: none.
 
-## cute-two-slices-of-one-store-on-one-reduction-dim
-
-- Area: CuTe backend, a store with two full slices of one length whose
-  value shape does not show one block on two dims.
-- What is wrong: Slices of one length share a reduction dim
-  (`CompileEnvironment.allocate_reduction_dimension`), and the store
-  indexes both target dims with that dim's one lane coordinate, a
-  diagonal. `_check_store_target` counts tiles and tensor indices, no
-  full slice. With `y` of 3 x 32, `second` of 3 x 32 x 32 and symbolic
-  shapes, in a kernel of this one loop
-
-  ```python
-  for tile in hl.tile(y.size(0)):
-      second[tile, :, :] = y[tile, :].unsqueeze(-1).expand(-1, -1, 32) * 2
-  ```
-
-  2,976 of 3,072 elements differ from eager's on a CPU model of the
-  launch, with the default config and with `block_sizes=[1]`. Behind a
-  first root loop, static shapes are refused. A stored number reaches the
-  defect with static shapes too. With `out` of 2 x 2 x 3 x 2 and
-  `cols = [0, 1]`, in a tile loop over `[out.size(1), cols.size(0)]`,
-  `out[:, tile_r.index[:, None], None, cols[tile_c][:, None]] = 7` writes
-  8 of its 16 elements on that model.
-- Since: on `main` when this entry was added.
-- Why deferred: Counting slices by reduction dim refuses right stores,
-  because `hl.split` views, stack-tensor loads and slices ahead of a
-  point index address a slice through other coordinates. A check built
-  that way refused right stores three times, and a correct one must
-  follow the store lowering's own mapping for every form of store.
-- Pinned by: none.
-
 ## cute-load-behind-per-lane-atomics-reads-early-lanes
 
 - Area: CuTe backend, a load after per-lane atomics on its tensor in a

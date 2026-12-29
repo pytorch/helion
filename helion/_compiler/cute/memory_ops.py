@@ -74,12 +74,14 @@ from ..runtime_tensor_guards import _prepared_guard_source
 from ..utils import compute_slice_size
 from ..utils import indexed_dims
 from . import target_facts
+from ._ast_pass_utils import HELION_STORE_SLICE_LOOP_ATTR
 from ._ast_pass_utils import assigned_name
 from ._ast_pass_utils import call_path_str
 from ._ast_pass_utils import is_name_assign
 from ._ast_pass_utils import names_read
 from ._ast_pass_utils import names_stored_or_deleted
 from ._ast_pass_utils import rename_names
+from .bounded_gather import integer_bounds
 from .cache_policy_loads import CachePolicy
 from .cache_policy_loads import element_load_hint
 from .cache_policy_loads import hint_wide_packets
@@ -106,11 +108,13 @@ from .cute_reshape import codegen_cute_load_mask_rebound
 from .cute_reshape import codegen_cute_store_rebound_value
 from .cute_reshape import cute_affine_rows_keep_thread_elements
 from .cute_reshape import describe_rebound_block_dims
+from .cute_reshape import describe_store_slices
 from .cute_reshape import flattened_tile_partner
 from .cute_reshape import flattened_tile_strategy
 from .cute_reshape import is_cute_thread_moving_reshape_value
 from .cute_reshape import run_deferred_rebound_checks
 from .cute_reshape import store_rebound_dims
+from .cute_reshape import store_slice_context
 from .cute_reshape import tcgen05_rebound_store_error
 from .dtypes import CUTLASS_INTEGER_TYPE_NAMES
 from .dtypes import cute_cast_text
@@ -133,6 +137,7 @@ from .emitters.lane_packets import _cute_register_tile_unroll_vec_store
 from .emitters.lane_packets import _cute_unroll_vec_extract
 from .emitters.lane_packets import cute_is_byte_word_packet
 from .emitters.memory_access import AccessSite
+from .emitters.memory_access import CuteDimResolution
 from .emitters.memory_access import CuteSubscriptResolution
 from .emitters.memory_access import _cute_access_regions
 from .emitters.memory_access import _cute_active_index_var
@@ -140,10 +145,12 @@ from .emitters.memory_access import _cute_active_mask_var
 from .emitters.memory_access import _cute_combined_mask
 from .emitters.memory_access import _cute_index_exprs
 from .emitters.memory_access import _cute_index_tuple
+from .emitters.memory_access import _cute_make_rolled_replica
 from .emitters.memory_access import _cute_resolve_subscript
 from .emitters.memory_access import _cute_scalar_load_expr
 from .emitters.memory_access import _cute_scalar_pointer_expr
 from .emitters.memory_access import _cute_scalar_storage_dtype
+from .emitters.memory_access import _cute_slice_index_expr
 from .emitters.memory_access import _cute_tag_access_regions
 from .emitters.memory_access import _cute_tensor_dim_size_expr
 from .emitters.memory_access import _cute_unique_graph_block_id
@@ -1292,26 +1299,458 @@ def _cute_masked_value_expr(
     )
 
 
-def _cute_guarded_store(
-    state: CodegenState, store_expr: ast.AST, mask_expr: str | None
-) -> ast.AST:
-    """Emit ``store_expr`` as a statement under ``if mask_expr:`` and return
-    the store op's (None) value; without a mask the store expression itself
-    is the op's value."""
-    if mask_expr is None:
-        return store_expr
-    mask_ast = expr_from_string(mask_expr)
-    assert isinstance(mask_ast, ast.expr)
-    assert isinstance(store_expr, ast.expr)
-    state.add_statement(
-        ast.fix_missing_locations(
-            ast.If(
-                test=mask_ast,
-                body=[ast.Expr(value=store_expr)],
-                orelse=[],
-            )
+class _SliceLoop(NamedTuple):
+    lane: str
+    extent: str
+    target: str | None
+    description: str
+
+
+_SliceLoops = tuple[_SliceLoop, ...]
+
+
+def _cancels_index(node: torch.fx.Node) -> bool:
+    """Integer differences of parallel ranges and identical operands."""
+    subtract = node.target is torch.ops.aten.sub.Tensor
+    if node.kwargs or not (
+        subtract or node.target is torch.ops.aten.bitwise_xor.Tensor
+    ):
+        return False
+    left, right = node.args
+    if not (isinstance(left, torch.fx.Node) and isinstance(right, torch.fx.Node)):
+        return False
+    if left is right:
+        return True
+    if left.target is right.target is load and left.next is right:
+        # The same read with no intervening operation.
+        return left.args == right.args and left.kwargs == right.kwargs
+    a = _cute_affine_arange(left, tile_index=True)
+    b = _cute_affine_arange(right, tile_index=True)
+    if a is None or b is None or a[1] != b[1] or (not subtract and a != b):
+        return False
+
+    # A range and a tile can use different lanes even at the same size.
+    # Follow the integer arithmetic back to the coordinate itself.
+    def source(term: torch.fx.Node) -> torch.fx.Node:
+        while term.target not in (tile_ops.tile_index, torch.ops.prims.iota.default):
+            (term,) = term.all_input_nodes
+        return term
+
+    x, y = source(left), source(right)
+    return x is y or (x.target is y.target is tile_ops.tile_index and x.args == y.args)
+
+
+def _store_index_predicate(
+    condition: object, captured: dict[torch.fx.Node, tuple[int, int]]
+) -> bool | None:
+    """A monotone comparison that holds or fails over the entire index range."""
+    if not isinstance(condition, torch.fx.Node):
+        return None
+    comparisons: dict[object, Callable[[int, int], bool]] = {
+        torch.ops.aten.ge.Scalar: operator.ge,
+        torch.ops.aten.gt.Scalar: operator.gt,
+        torch.ops.aten.le.Scalar: operator.le,
+        torch.ops.aten.lt.Scalar: operator.lt,
+    }
+    compare = comparisons.get(condition.target)
+    if compare is None:
+        return None
+    operand, limit = condition.args
+    span = integer_bounds(operand, captured_bounds=captured)
+    if span is None or type(limit) is not int or not isinstance(operand, torch.fx.Node):
+        return None
+    # PyTorch converts the scalar to the operand dtype before comparing.
+    held = torch.iinfo(operand.meta["val"].dtype)
+    if not held.min <= limit <= held.max:
+        return None
+    lo, hi = (compare(end, limit) for end in span)
+    return lo if lo == hi else None
+
+
+def _uniform_store_index(
+    entry: torch.fx.Node, axis: int, complete_tile: tuple[int, int] | None
+) -> bool:
+    """Whether every element along this index axis selects the same point.
+
+    For example, ``t.index - t.index`` still has t's shape but always
+    selects zero, leaving the tile's lanes free to index a whole slice.
+    Follow broadcasts and pointwise ops as in ``_cute_constant_along``.
+    Integer expressions can also collapse a varying coordinate to one
+    value, including when that value indexes a table.
+    """
+    env = CompileEnvironment.current()
+    captured: dict[torch.fx.Node, tuple[int, int]] = {}
+
+    def tile_index(node: object) -> bool:
+        return (
+            complete_tile is not None
+            and isinstance(node, torch.fx.Node)
+            and node.target is tile_ops.tile_index
+            and env.get_block_id(node.meta["val"].shape[0]) == complete_tile[0]
         )
+
+    @functools.cache
+    def uniform(node: object, dim: int) -> bool:
+        if not isinstance(node, torch.fx.Node):
+            return False
+        value = node.meta.get("val")
+        if not isinstance(value, torch.Tensor):
+            return False
+        if complete_tile is not None and tile_index(node):
+            # The complete tile starts at zero. Its bound can be the
+            # guarded upper bound of a symbolic extent.
+            captured[node] = (0, complete_tile[1] - 1)
+        elif node.target is load:
+            if value.dtype in (torch.int32, torch.int64):
+                limits = torch.iinfo(value.dtype)
+                captured[node] = (limits.min, limits.max)
+            # A vector gathered at a single repeated point.
+            indices = node.args[1]
+            if (
+                value.ndim == 1
+                and isinstance(indices, (list, tuple))
+                and len(indices) == 1
+                and node.args[2] is None
+                and isinstance(indices[0], torch.fx.Node)
+                and isinstance(index := indices[0].meta.get("val"), torch.Tensor)
+                and index.ndim == 1
+            ):
+                return uniform(indices[0], 0)
+        needs = _cute_constant_along_needs(node, dim)
+        if needs is not None and all(itertools.starmap(uniform, needs)):
+            return True
+        if not is_integer_dtype(value.dtype):
+            return False
+        if _cancels_index(node):
+            return True
+        if complete_tile is not None and node.target is torch.ops.aten.div.Tensor_mode:
+            # On every live lane i of this tile, 0 <= i < size, even
+            # when both the loop bound and the divisor are symbolic.
+            dividend, divisor = node.args
+            size = env.block_sizes[complete_tile[0]].size
+            if (
+                tile_index(dividend)
+                and node.kwargs.get("rounding_mode") in ("floor", "trunc")
+                and isinstance(divisor, torch.fx.Node)
+                and isinstance(limit := divisor.meta.get("val"), torch.SymInt)
+                and isinstance(size, (int, torch.SymInt))
+                and env.known_equal(limit, size)
+            ):
+                return True
+        if node.target is torch.ops.aten.where.self:
+            condition, yes, no = node.args
+            if (take := _store_index_predicate(condition, captured)) is not None:
+                branch = yes if take else no
+                if isinstance(branch, torch.fx.Node):
+                    offset = dim - value.ndim + branch.meta["val"].ndim
+                    return offset < 0 or uniform(branch, offset)
+        interval = integer_bounds(node, captured_bounds=captured)
+        if interval is not None:
+            captured[node] = interval
+            return interval[0] == interval[1]
+        affine = _cute_affine_arange(node, tile_index=True)
+        return affine is not None and affine[1] == 0
+
+    return uniform(entry, axis)
+
+
+def _store_index_blocks(
+    state: CodegenState, *, complete_tile: tuple[int, int] | None = None
+) -> set[int]:
+    """Reduction coordinates taken by indices, or those of a candidate tile.
+
+    ``complete_tile`` is the block and its proved upper bound from
+    ``_store_tile_covers_slice``. A stack's pointer table is an index too.
+    """
+    node = state.fx_node
+    assert node is not None
+    index = node.args[1]
+    assert isinstance(index, (list, tuple))
+    env = CompileEnvironment.current()
+    blocks: set[int] = set()
+    # A range sized by t.block_size (or a vector loaded at that range)
+    # can have t's shape and still run on its own thread axis or lane
+    # loop. Only count the tile if the range did not get its own lane.
+    cg = cute_codegen_state(state.codegen)
+    independent = {
+        key[0]
+        for key in (*cg.synthetic_arange_axes, *cg.synthetic_arange_lane_exprs)
+        if len(key) == 2  # (FreeArangeLanes class, length)
+    }
+
+    def reserve(entry: object, value: torch.Tensor) -> None:
+        for axis, size in enumerate(value.shape):
+            block = env.resolve_block_id(size)
+            if block is None or env.known_equal(value.stride(axis), 0):
+                continue
+            if complete_tile is None:
+                if env.block_sizes[block].is_tile:
+                    continue
+            elif block != complete_tile[0]:
+                continue
+            if isinstance(entry, torch.fx.Node):
+                if (
+                    independent
+                    and value.ndim == 1
+                    and complete_tile is not None
+                    and cute_free_arange_lanes(state.codegen).root(entry) in independent
+                ):
+                    continue
+                if _uniform_store_index(entry, axis, complete_tile):
+                    continue
+            blocks.add(block)
+
+    target = state.proxy_arg(0)
+    if isinstance(target, tuple):
+        assert isinstance(node.args[0], tuple)
+        reserve(node.args[0][1], target[1])
+    tensor = state.proxy_tensor_arg(0)
+    for dim, entry in zip(indexed_dims(tensor.ndim, index), index, strict=True):
+        if dim is None or not isinstance(entry, torch.fx.Node):
+            continue
+        value = entry.meta.get("val")
+        if isinstance(value, torch.Tensor) and not env.known_equal(
+            tensor.shape[dim], 1
+        ):
+            reserve(entry, value)
+    return blocks
+
+
+def _store_tile_covers_slice(state: CodegenState, block: int, slice_block: int) -> bool:
+    """Can an enclosing tile supply a second equal slice of this store?
+
+    In ``out[a, :, :] = x[a, :, b]``, a tile b spanning the whole axis
+    supplies all the columns. Combining columns across iterations would
+    assume that the destination, value and mask stay the same across
+    them. Even the control flow can depend on the tile.
+    Require one live, zero-based tile covering the entire slice, with
+    no other index using its element coordinate.
+    """
+    from ..reduction_strategy import PersistentReductionStrategy
+    from ..tile_strategy import PerThreadNDTileStrategy
+    from ..tile_strategy import _stepped_grid_block
+
+    node = state.fx_node
+    if node is None or node.target is not store:
+        return True
+    index = node.args[1]
+    assert isinstance(index, (list, tuple))
+    if sum(isinstance(entry, slice) for entry in index) < 2:
+        return True
+    env = CompileEnvironment.current()
+    width = state.device_function.resolved_block_size(block)
+    strategy = _cute_lane_strategy(state, block)
+    info = _cute_tile_loop_info(state.codegen, block)
+    if (
+        not isinstance(width, int)
+        or _stepped_grid_block(block, width)
+        or info is None
+        or info.begin_expr != 0
+        or info.end_expr is None
+        or not isinstance(env.block_sizes[slice_block].size, (int, torch.SymInt))
+        or (
+            isinstance(strategy, PerThreadNDTileStrategy)
+            and block in strategy.inactive_block_ids
+        )
+    ):
+        return False
+    size = env.block_sizes[slice_block].numel
+    if env.shape_env.replace(info.end_expr) != env.shape_env.replace(size):
+        return False
+    extent = _specialized_int(env, size)
+    if extent is None:
+        # For a dynamic axis the persistent reduction's host guard
+        # bounds every call by the bucket this layout covers.
+        owner = _cute_lane_strategy(state, slice_block)
+        if isinstance(owner, PersistentReductionStrategy):
+            extent = owner._cute_hint_bucket
+    return (
+        extent is not None
+        and width >= extent
+        and block not in _store_index_blocks(state, complete_tile=(block, extent))
     )
+
+
+def _store_slice_loops(
+    state: CodegenState,
+    tensor: torch.Tensor,
+    resolution: CuteSubscriptResolution,
+    index_exprs: list[str],
+) -> _SliceLoops:
+    """Give broadcast slices sharing a lane independent store coordinates.
+
+    Look at the address *after* the store's rewrites. Equal slices can
+    already have different blocks, or a split view, a pointer table or topk
+    can supply a coordinate of its own. Keep each available lane (and its
+    mask) for the dim the stored element or its mask varies along, preferring
+    the innermost dim when both are constant. The remaining dims walk their
+    exact slice lengths.
+    """
+    slices: dict[int, list[CuteDimResolution]] = {}
+    for dim in resolution.dims:
+        if (
+            dim.kind in ("slice", "replica", "partial_slice")
+            and dim.block_id is not None
+            and dim.index_expr == index_exprs[dim.tensor_dim]
+        ):
+            slices.setdefault(dim.block_id, []).append(dim)
+    if sum(map(len, slices.values())) < 2:
+        return ()
+
+    env = CompileEnvironment.current()
+    subscript = state.proxy_arg(1)
+    assert isinstance(subscript, (list, tuple))
+    node = state.fx_node
+    assert node is not None
+    indexed = None
+    positions = value_dim_positions(subscript)
+
+    def varying_blocks(dim: CuteDimResolution) -> list[int | None]:
+        # Each operand broadcasts from the right against the region.
+        offset = positions.index(dim.pos) - len(positions)
+        blocks: list[int | None] = []
+        for operand in node.args[2:4]:
+            if not isinstance(operand, torch.fx.Node):
+                continue
+            value = operand.meta.get("val")
+            if not isinstance(value, torch.Tensor):
+                continue
+            axis = offset + value.ndim
+            if axis < 0 or _cute_constant_along(operand, axis):
+                continue
+            # A tile of one element broadcasts its current element over a
+            # slice, even when its traced size is a block symbol.
+            block = env.resolve_block_id(value.shape[axis])
+            if (
+                block is not None
+                and env.block_sizes[block].is_tile
+                and _resolve_tile_extent(value.shape[axis], env, state.config) == 1
+            ):
+                continue
+            blocks.append(block)
+        return blocks
+
+    # Barriers compare device argument names. A stack member reached
+    # through a pointer has no such name (the example only gives its layout).
+    name = (
+        state.device_function.tensor_arg(tensor).name
+        if isinstance(state.proxy_arg(0), torch.Tensor)
+        else None
+    )
+
+    loops: list[_SliceLoop] = []
+    for block, group in slices.items():
+        size = env.block_sizes[block].size
+        if isinstance(size, (int, torch.SymInt)) and (
+            env.known_equal(size, 1) or env.known_equal(size, 0)
+        ):
+            continue
+        if len(group) == 1:
+            # The resolver already proved a borrowed tile independent.
+            if env.block_sizes[block].is_tile:
+                continue
+            # Even with a complete tile for the second slice, the first
+            # can share its lane with a range or a table index of the
+            # same length. Loop over it only for such a pair of slices.
+            peer = next(
+                (
+                    slices[b][0]
+                    for b in _matching_block_ids(env, size)
+                    if b != block and b in slices
+                ),
+                None,
+            )
+            if peer is None:
+                continue
+        else:
+            peer = group[1]
+        if indexed is None:
+            indexed = _store_index_blocks(state)
+        occupied = block in indexed
+        if len(group) == 1 and not occupied:
+            continue
+        if env.block_sizes[block].is_tile:
+            occupied = not _store_tile_covers_slice(state, block, block)
+        keep: CuteDimResolution | None = None
+        description = describe_store_slices(node, group[0].tensor_dim, peer.tensor_dim)
+        for dim in group:
+            blocks = varying_blocks(dim)
+            if not blocks:
+                continue
+            # A literal extent can run on its own free range, separate
+            # from a symbolic slice of the same length at bind time.
+            if keep is not None or occupied or any(b != block for b in blocks):
+                if keep is not None:
+                    description = describe_store_slices(
+                        node, keep.tensor_dim, dim.tensor_dim
+                    )
+                raise exc.BackendUnsupported(
+                    "cute",
+                    f"{description} needs independent coordinates: the value, "
+                    "mask and indices cannot share one slice lane",
+                )
+            keep = dim
+        if keep is None:
+            if not occupied:
+                keep = group[-1]
+            elif env.block_sizes[block].is_tile:
+                # Outside a rolled reduction only the enclosing tile may be
+                # active. Reuse the reduction's threads for the inner slice
+                # as for a single slice without an active coordinate.
+                replica = _cute_make_rolled_replica(
+                    state, size, indexed | slices.keys()
+                )
+                if replica is not None:
+                    lane = _cute_active_index_var(state, replica)
+                    assert lane is not None
+                    keep = group[-1]
+                    idx = subscript[keep.pos]
+                    assert isinstance(idx, slice)
+                    index_exprs[keep.tensor_dim] = _cute_slice_index_expr(
+                        state, idx, lane
+                    )
+        for dim in group:
+            if dim is keep:
+                continue
+            idx = subscript[dim.pos]
+            assert isinstance(idx, slice)
+            extent = compute_slice_size(idx, tensor.shape[dim.tensor_dim])
+            lane = state.device_function.new_var("slice_lane", dce=True)
+            index_exprs[dim.tensor_dim] = _cute_slice_index_expr(state, idx, lane)
+            loops.append(
+                _SliceLoop(
+                    lane, state.device_function.literal_expr(extent), name, description
+                )
+            )
+    return tuple(loops)
+
+
+def _wrap_slice_loops(loops: _SliceLoops, stmt: ast.stmt) -> ast.stmt:
+    for loop in reversed(loops):
+        stmt = statement_from_string(
+            f"for {loop.lane} in range({loop.extent}):\n    {{store}}", store=stmt
+        )
+        setattr(stmt, HELION_STORE_SLICE_LOOP_ATTR, (loop.target, loop.description))
+    return stmt
+
+
+def _cute_guarded_store(
+    state: CodegenState,
+    store_expr: ast.AST,
+    mask_expr: str | None,
+    loops: _SliceLoops = (),
+) -> ast.AST:
+    """Emit the store and its slice loops under their common mask. A plain
+    store with neither loops nor mask remains an expression."""
+    if mask_expr is None and not loops:
+        return store_expr
+    assert isinstance(store_expr, ast.expr)
+    stmt = _wrap_slice_loops(loops, ast.Expr(value=store_expr))
+    if mask_expr is not None:
+        mask_ast = expr_from_string(mask_expr)
+        assert isinstance(mask_ast, ast.expr)
+        stmt = ast.If(test=mask_ast, body=[stmt], orelse=[])
+    state.add_statement(ast.fix_missing_locations(stmt))
     return ast.Constant(value=None)
 
 
@@ -2446,6 +2885,7 @@ class StackTensorAddress:
     ``pointer`` is ``cute.make_ptr(T, cutlass.Int64(<table entry>), gmem) +
     offset`` with ``T`` the ``target_dtype``, and ``mask`` the conjunction of
     ``tensor_like``'s and the table's bounds, None when both are complete.
+    A store can walk broadcast member dimensions with ``loops``.
     Built in the order the load and store lowerings always used (offset, then
     mask), which fixes the numbering of the lifted ``tile_begin_N`` /
     ``mask_N`` names.
@@ -2454,6 +2894,7 @@ class StackTensorAddress:
     target_dtype: str
     pointer: ast.AST
     mask: str | None
+    loops: _SliceLoops
 
     @classmethod
     def from_site(
@@ -2477,13 +2918,22 @@ class StackTensorAddress:
             state, tensor_like, [*subscript], ast_subscript, for_store=for_store
         )
         index_exprs = resolution.index_exprs
+        loops = (
+            _store_slice_loops(state, tensor_like, resolution, index_exprs)
+            if for_store
+            else ()
+        )
         offset_expr = _cute_stack_tensor_offset_expr(state, tensor_like, index_exprs)
         target_dtype = CompileEnvironment.current().backend.dtype_str(tensor_like.dtype)
         pointer = _cute_stack_tensor_pointer_expr(
             "cutlass.Uint8" if raw_bool else target_dtype, dev_ptrs_ast, offset_expr
         )
         mask_indices = _cute_resolve_full_slices(
-            state, tensor_like, subscript, index_exprs, "store" if for_store else "load"
+            state,
+            tensor_like,
+            subscript,
+            resolution.index_exprs,
+            "store" if for_store else "load",
         )
         member_mask, mask = _cute_stack_tensor_mask_expr(
             state, tensor_like, dev_ptrs, mask_indices, extra_mask, for_store=for_store
@@ -2522,7 +2972,7 @@ class StackTensorAddress:
                 offset,
                 member_mask,
             )
-        return cls(target_dtype, pointer, mask)
+        return cls(target_dtype, pointer, mask, loops)
 
 
 def _cute_tile_loop_info(cg: GenerateAST, block_id: int) -> LoopDimInfo | None:
@@ -2912,7 +3362,7 @@ def _codegen_cute_store_stack_load(
                     state, tensor_like, [*proxy_indices], [*ast_indices]
                 ).index_exprs,
             )
-        target_index_exprs = _cute_index_exprs(
+        resolution = _cute_resolve_subscript(
             state,
             [*subscript],
             ast_subscript,
@@ -2920,6 +3370,7 @@ def _codegen_cute_store_stack_load(
             inactive_singleton_slice_expr="0",
             for_store=True,
         )
+        target_index_exprs = resolution.index_exprs
         if len(target_index_exprs) != tensor.ndim:
             return None
         _cute_refuse_table_longer_than_destination(state, dev_ptrs, tensor, value_node)
@@ -2964,19 +3415,19 @@ def _codegen_cute_store_stack_load(
             )
         if member_mask is not None:
             member_value = f"{target_dtype}({member_value}) if {member_mask} else {target_dtype}(0)"
-        store_expr = _cute_scalar_store_expr(tensor_name, target_indices, member_value)
         mask_expr = _cute_resolved_store_mask(
             state, tensor, subscript, target_indices, extra_mask
         )
+        loops = _store_slice_loops(state, tensor, resolution, target_indices)
+        store_expr = _cute_scalar_store_expr(tensor_name, target_indices, member_value)
         if mask_expr is None:
             body = f"    {store_expr}"
         else:
             body = f"    if {mask_expr}:\n        {store_expr}"
-        state.add_statement(
-            statement_from_string(
-                f"for {loop_var} in range({fn.tensor_size(dev_ptrs, 1).name}):\n{body}"
-            )
+        copy = statement_from_string(
+            f"for {loop_var} in range({fn.tensor_size(dev_ptrs, 1).name}):\n{body}"
         )
+        state.add_statement(_wrap_slice_loops(loops, copy))
         return ast.Constant(value=None)
 
     ptr_subscript_proxy = map_arg(ptr_subscript, lambda arg: arg.meta["val"])
@@ -2992,7 +3443,7 @@ def _codegen_cute_store_stack_load(
     if "None" in ptr_index_exprs:
         return None
 
-    target_index_exprs = _cute_index_exprs(
+    resolution = _cute_resolve_subscript(
         state,
         [*subscript],
         ast_subscript,
@@ -3000,6 +3451,7 @@ def _codegen_cute_store_stack_load(
         inactive_singleton_slice_expr="0",
         for_store=True,
     )
+    target_index_exprs = resolution.index_exprs
     # An inserted axis of the destination's subscript is no dim of the
     # destination and takes no coordinate: the subscript's entries are then
     # not the destination's coordinates one for one, and the code below,
@@ -3047,6 +3499,7 @@ def _codegen_cute_store_stack_load(
     region = value_dim_positions(subscript)
     broadcast_dims = len(region) - loaded.ndim
     rewritten_index_exprs = list(target_index_exprs)
+    table_positions: set[int] = set()
     for number, position in enumerate(region):
         idx = subscript[position]
         if not (isinstance(idx, slice) and idx == slice(None)):
@@ -3095,9 +3548,26 @@ def _codegen_cute_store_stack_load(
                 "the table's tile or its whole dim",
             )
         rewritten_index_exprs[position] = ptr_index_exprs[table_dim]
-    # Two ``:`` over dims of one size resolve to one block and so to one
-    # coordinate: the diagonal of the two dims, which is no store of the
-    # value.
+        table_positions.add(position)
+
+    tensor_name = state.device_function.tensor_arg(tensor).name
+    backend = CompileEnvironment.current().backend
+    target_dtype = backend.dtype_str(tensor.dtype)
+    value = expr_from_string(
+        backend.ast_to_dtype_expr("{value}", target_dtype),
+        value=value,
+    )
+    assert isinstance(value, ast.expr)
+    mask_expr = _cute_resolved_store_mask(
+        state, tensor, subscript, rewritten_index_exprs, extra_mask
+    )
+    # Keep the coordinates that selected the pointers, even when their
+    # spelling matches the original slice lane. Only the member's slices
+    # can be walked without selecting another pointer.
+    member = CuteSubscriptResolution(
+        tuple(dim for dim in resolution.dims if dim.pos not in table_positions)
+    )
+    loops = _store_slice_loops(state, tensor, member, rewritten_index_exprs)
     if any(
         isinstance(idx, slice)
         and idx == slice(None)
@@ -3110,23 +3580,11 @@ def _codegen_cute_store_stack_load(
             "a store of a stack-tensor load whose ':' entries take one "
             "coordinate (two dims of one size)",
         )
-
-    tensor_name = state.device_function.tensor_arg(tensor).name
-    backend = CompileEnvironment.current().backend
-    target_dtype = backend.dtype_str(tensor.dtype)
-    value = expr_from_string(
-        backend.ast_to_dtype_expr("{value}", target_dtype),
-        value=value,
-    )
-    assert isinstance(value, ast.expr)
     store_expr = expr_from_string(
         _cute_scalar_store_expr(tensor_name, rewritten_index_exprs, "{value}"),
         value=value,
     )
-    mask_expr = _cute_resolved_store_mask(
-        state, tensor, subscript, rewritten_index_exprs, extra_mask
-    )
-    return _cute_guarded_store(state, store_expr, mask_expr)
+    return _cute_guarded_store(state, store_expr, mask_expr, loops)
 
 
 def _cute_affine_range_block_id(state: CodegenState, affine: object) -> int | None:
@@ -3942,7 +4400,7 @@ def _codegen_cute_store_loaded_index_trailing_slices(
 
     prefix_subscript = [*subscript[: indexer_value.ndim]]
     prefix_ast_subscript = [*ast_subscript[: indexer_value.ndim]]
-    target_prefix = _cute_index_exprs(
+    resolution = _cute_resolve_subscript(
         state,
         prefix_subscript,
         prefix_ast_subscript,
@@ -3950,6 +4408,7 @@ def _codegen_cute_store_loaded_index_trailing_slices(
         inactive_singleton_slice_expr="0",
         for_store=True,
     )
+    target_prefix = resolution.index_exprs
     if len(target_prefix) != indexer_value.ndim:
         return None
 
@@ -3981,6 +4440,7 @@ def _codegen_cute_store_loaded_index_trailing_slices(
     target_mask = _cute_resolved_store_mask(
         state, tensor, prefix_subscript, target_prefix, extra_mask
     )
+    slice_loops = _store_slice_loops(state, tensor, resolution, target_indices)
     masks = [mask for mask in (source_mask, target_mask) if mask is not None]
     mask_expr = " and ".join(f"({mask})" for mask in masks) if masks else None
     load_expr = cute_unsigned_read(
@@ -4047,7 +4507,7 @@ def _codegen_cute_store_loaded_index_trailing_slices(
             orelse=[],
             type_comment=None,
         )
-    state.add_statement(stmt)
+    state.add_statement(_wrap_slice_loops(slice_loops, stmt))
     return ast.Constant(value=None)
 
 
@@ -4660,7 +5120,7 @@ def _codegen_cute_store_expand_broadcast_tile(
                     load_coords = None
                     load_subscript_proxy = None
 
-    index_exprs = _cute_index_exprs(
+    resolution = _cute_resolve_subscript(
         state,
         subscript,
         ast_subscript,
@@ -4668,6 +5128,7 @@ def _codegen_cute_store_expand_broadcast_tile(
         inactive_singleton_slice_expr="0",
         for_store=True,
     )
+    index_exprs = resolution.index_exprs
     if len(index_exprs) != tensor.ndim or "None" in index_exprs:
         return None
     # ``broadcast_dim`` is a dim of the stored value.  Below it is read as the
@@ -4831,11 +5292,6 @@ def _codegen_cute_store_expand_broadcast_tile(
         backend.ast_to_dtype_expr("{value}", target_dtype),
         value=value,
     )
-    store_expr = expr_from_string(
-        _cute_scalar_store_expr(tensor_name, index_exprs, "{value}"),
-        value=value,
-    )
-
     # Base mask excludes the broadcast position (its bound is enforced by the lane
     # bound below); other positions keep their tile/tensor masks.
     base_subscript = [
@@ -4844,6 +5300,11 @@ def _codegen_cute_store_expand_broadcast_tile(
     ]
     mask_expr = _cute_resolved_store_mask(
         state, tensor, base_subscript, index_exprs, extra_mask
+    )
+    loops = _store_slice_loops(state, tensor, resolution, index_exprs)
+    store_expr = expr_from_string(
+        _cute_scalar_store_expr(tensor_name, index_exprs, "{value}"),
+        value=value,
     )
     dim_size = _cute_tensor_dim_size_expr(state, tensor, broadcast_dim)
     lane_bound = f"({broadcast_coord}) < {dim_size}"
@@ -4877,7 +5338,7 @@ def _codegen_cute_store_expand_broadcast_tile(
         orelse=[],
         type_comment=None,
     )
-    state.add_statement(loop_stmt)
+    state.add_statement(_wrap_slice_loops(loops, loop_stmt))
     return ast.Constant(value=None)
 
 
@@ -5812,14 +6273,15 @@ def _store_access_site(
     subscript: list[object] | tuple[object, ...],
     ast_subscript: list[object] | tuple[object, ...],
     extra_mask: ast.AST | None,
-) -> tuple[AccessSite, bool, _TopkStoreLanes | None]:
-    """The ``AccessSite`` of an ``hl.store`` and the two value-driven
-    re-addressings: whether an ``hl.split`` view coordinate replaced a
-    full-slice address (``_apply_cute_value_coord_meta``; the value's
-    own lanes then decide the mask) and the topk lane guard
-    (``_cute_topk_store_index_exprs``)."""
+) -> tuple[AccessSite, bool, _TopkStoreLanes | None, _SliceLoops]:
+    """Build the address, mask, topk guard and broadcast loops of a store.
+
+    The flag disables packet stores when an ``hl.split`` view or a broadcast
+    loop replaced an address. The mask uses the original lane for a pair
+    of equal slices, even when a loop takes over one of the two.
+    """
     tensor_name = state.device_function.tensor_arg(tensor).name
-    index_exprs = _cute_index_exprs(
+    resolution = _cute_resolve_subscript(
         state,
         subscript,
         ast_subscript,
@@ -5827,6 +6289,7 @@ def _store_access_site(
         inactive_singleton_slice_expr="0",
         for_store=True,
     )
+    index_exprs = resolution.index_exprs
     # Regions come from the subscript as written: a re-addressed full-slice
     # dim (below) stays inside the slice's extent, so they remain an
     # over-approximation of the elements this store touches.
@@ -5882,8 +6345,9 @@ def _store_access_site(
             if loops and (own := row_of_ranks_guard(state.codegen, loops[-1].strategy)):
                 mask_expr = f"({mask_expr}) and ({own})" if mask_expr else own
     mask_expr = _compressed_split_bounds(state, tensor, index_exprs, mask_expr)
+    loops = _store_slice_loops(state, tensor, resolution, index_exprs)
     site = AccessSite(tensor_name, index_exprs, regions, mask_expr)
-    return site, value_readdressed, topk
+    return site, value_readdressed or bool(loops), topk, loops
 
 
 @_decorators.codegen(store, "cute")
@@ -6035,6 +6499,7 @@ def _(state: CodegenState) -> ast.AST:
         if rebound:
             raise exc.BackendUnsupported(
                 "cute",
+                f"{store_slice_context(state, tensor_like, subscript)}"
                 f"stack tensor store re-binds {describe_rebound_block_dims(rebound)}; "
                 "the value must be held by the thread that owns the destination lane",
             )
@@ -6172,7 +6637,7 @@ def _(state: CodegenState) -> ast.AST:
         store_expr = expr_from_string(
             "({ptr}).store({value})", ptr=address.pointer, value=value
         )
-        return _cute_guarded_store(state, store_expr, address.mask)
+        return _cute_guarded_store(state, store_expr, address.mask, address.loops)
     if not isinstance(tensor, torch.Tensor):
         raise exc.BackendUnsupported("cute", f"store target type: {type(tensor)}")
 
@@ -6304,7 +6769,7 @@ def _(state: CodegenState) -> ast.AST:
 
     drain_deferred_rebound_checks()
 
-    site, value_readdressed, topk = _store_access_site(
+    site, value_readdressed, topk, slice_loops = _store_access_site(
         state, tensor, subscript, ast_subscript, extra_mask
     )
     from .handler_ops import converted_scalar
@@ -6749,8 +7214,8 @@ def _(state: CodegenState) -> ast.AST:
             if site.mask_expr is None
             else f"({site.mask_expr}) and {topk_mask}"
         )
-    if site.mask_expr is None or store_uses_pointer:
-        return _cute_guarded_store(state, assign_expr, site.mask_expr)
+    if site.mask_expr is None or store_uses_pointer or slice_loops:
+        return _cute_guarded_store(state, assign_expr, site.mask_expr, slice_loops)
     return expr_from_string(
         f"({store_expr} if {site.mask_expr} else None)",
         value=value,

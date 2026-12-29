@@ -191,6 +191,7 @@ from ...ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
 from ...ast_read_writes import HELION_RAW_BARRIER_TENSORS_ATTR
 from ...ast_read_writes import HELION_UNORDERED_STORES_ATTR
 from ...ast_read_writes import ReadWrites
+from .._ast_pass_utils import HELION_STORE_SLICE_LOOP_ATTR
 from .._ast_pass_utils import _backward_slice
 from .._ast_pass_utils import call_path_str
 from .._ast_pass_utils import is_vloop
@@ -3027,9 +3028,21 @@ def add_thread_barriers(
         if separated(first, second, level) and (sequential or first_only(first, level)):
             continue
         if not sequential:
+            # A broadcast row and a broadcast column of the same square
+            # can meet across lanes. Identify the store and its slice dims.
+            context = next(
+                (
+                    f"{marker[1]}: "
+                    for leaf in (first, second)
+                    for item in ast.walk(leaf.statement.node)
+                    if (marker := getattr(item, HELION_STORE_SLICE_LOOP_ATTR, None))
+                    and marker[0] in tensors
+                ),
+                "",
+            )
             raise exc.BackendUnsupported(
                 "cute",
-                f"an access of {', '.join(sorted(tensors))} (gathered, or another "
+                f"{context}an access of {', '.join(sorted(tensors))} (gathered, or another "
                 "lane's element) conflicts with another access of it across the "
                 "lanes of one lane loop, which no barrier orders as the program "
                 "does (the loop would have to be split)",

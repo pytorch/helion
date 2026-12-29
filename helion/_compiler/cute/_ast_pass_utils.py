@@ -90,6 +90,10 @@ HELION_ATOMIC_INDEXED_AXES_ATTR = "_helion_atomic_indexed_axes"
 # nothing else (``scan_ops.cute_reread``).  ``lane_loops.row_copies`` places it.
 HELION_ROW_COPY_ATTR = "_helion_row_copy"
 
+# The destination and a description of the broadcast slice pair walked
+# by this loop (memory_ops). The same threads own every iteration.
+HELION_STORE_SLICE_LOOP_ATTR = "_helion_store_slice_loop"
+
 
 # --------------------------------------------------------------------------
 # Names
