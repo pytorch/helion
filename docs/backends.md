@@ -275,6 +275,8 @@ register_flex_attention()
 try:
     attention = torch.compile(flex_attention, fullgraph=True, dynamic=False)
     out = attention(q, k, v, block_mask=mask)
+    # With PyTorch #211671, you can also require Helion for a specific call:
+    # out = attention(q, k, v, block_mask=mask, kernel_options={"BACKEND": "HELION"})
 finally:
     unregister_flex_attention()
 ```
@@ -299,22 +301,29 @@ again is harmless.
 - **Training:** CuTe needs a supported fused backward pattern, such as
   additive score bias. Otherwise backward can fall back independently.
   PyTorch rejects compiled FlexAttention training on MPS before lowering.
-- **Backend choice:** With `AUTO` or no `BACKEND`, a decline tries the
-  previous user lowering and then native Inductor. Explicit built-in choices
-  bypass Helion. If the native backend also lacks support, its error is
-  reported.
+- **Automatic selection:** With `AUTO` or no `BACKEND`, Inductor tries named
+  providers in registration order when supported, then the previous user
+  lowering and native Inductor. Explicit built-in choices bypass Helion.
+  If the native backend also lacks support, its error is reported.
+- **Explicit selection:** With [PyTorch #211671](https://github.com/pytorch/pytorch/pull/211671),
+  `BACKEND="HELION"` tries only Helion and raises if a requirement above is
+  not met. Stock PyTorch rejects this name. Use `AUTO` instead.
 - **Registration lifetime:** Register, compile, run backward and unregister
   in the same execution context (thread and asyncio task). Unregistering from
   another context raises and leaves the registration intact. Registering from
   a fresh context also raises. Use `finally` before the owning thread or task
   exits, or the registration can remain active for the rest of the process.
-  Do not compile concurrently: the lowerings are process-wide, but cache
-  settings are local to the execution context.
-- **Caching:** Registration disables compiler caches in that context until
-  you unregister. An `AUTO` call can have the same graph cache key with or
-  without Helion, so a cache hit can skip lowering entirely. Registration does
-  not invalidate existing Dynamo graphs. Do not reuse compiled functions
-  across changes in registration.
+  Lowerings are process-wide. Serialize the whole register-to-unregister
+  sequence across threads. Do not compile FlexAttention in another thread or
+  task while Helion is registered.
+- **Caching:** On builds with the proposed `cache_key=` extension to
+  [PyTorch #211671](https://github.com/pytorch/pytorch/pull/211671), Inductor
+  and AOTAutograd can reuse compiled code when the registration and settings
+  match. If a provider in the chain has no key, PyTorch skips caching for
+  FlexAttention graphs. On older builds, registration
+  disables compiler caches in the current context until you unregister.
+  Registration does not invalidate existing Dynamo graphs. Do not reuse
+  compiled functions across changes in registration.
 
 ## Switching, Tuning and Deployment
 

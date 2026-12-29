@@ -324,12 +324,15 @@ def flex_attention_backward(
     return dq, dk, dv
 
 
-def get_kernel(backend: str, *, backward: bool) -> helion.Kernel:
-    # Kernel settings are read at construction; don't reuse them across changes.
-    env = tuple(
+def kernel_environment() -> tuple[tuple[str, str], ...]:
+    return tuple(
         sorted((k, v) for k, v in os.environ.items() if k.startswith("HELION_"))
     )
-    return _kernel(backend, backward, env)
+
+
+def get_kernel(backend: str, *, backward: bool) -> helion.Kernel:
+    # Kernel settings are read at construction; don't reuse them across changes.
+    return _kernel(backend, backward, kernel_environment())
 
 
 @functools.lru_cache(maxsize=8)
