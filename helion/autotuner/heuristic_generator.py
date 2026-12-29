@@ -38,6 +38,7 @@ from typing import Literal
 import numpy as np
 
 from ..runtime.config import Config
+from ..runtime.config import config_source
 from ..runtime.cute.structural_config import CuteStructuralConfig
 from ..runtime.structural_policy import StructuralConfig
 from ..runtime.structural_policy import StructuralPolicyError
@@ -232,7 +233,7 @@ def generate_configs_code(configs: list[Config]) -> str:
     """Generate Python code for config list."""
     lines: list[str] = []
     for config in configs:
-        lines.append(f"        {dict(config)!r},")
+        lines.append(f"        {config_source(dict(config))},")
     return "\n".join(lines)
 
 

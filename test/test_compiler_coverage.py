@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 from dataclasses import FrozenInstanceError
 import json
+import math
 import os
 import random
 from types import SimpleNamespace
@@ -38,6 +39,7 @@ from helion.autotuner.surrogate_pattern_search import LFBOTreeSearch
 from helion.exc import InvalidConfig
 import helion.language as hl
 from helion.runtime.config import Config
+from helion.runtime.config import _config_value_key
 from helion.runtime.settings import Settings
 from helion.runtime.settings import default_autotuner_fn
 
@@ -57,6 +59,14 @@ def _pointwise(x: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(x)
     for tile in hl.tile(x.size(0)):
         out[tile] = x[tile] + 1
+    return out
+
+
+def _raised_to(x: torch.Tensor, fragment: hl.constexpr) -> torch.Tensor:
+    floor = hl.register_tunable("floor", fragment)
+    out = torch.empty_like(x)
+    for rows, columns in hl.tile(x.shape):
+        out[rows, columns] = torch.clamp(x[rows, columns], min=floor)
     return out
 
 
@@ -769,6 +779,49 @@ def test_coverage_is_after_every_flash_best_available_return(
         assert random.getstate() == rng
     assert actual[: len(expected)] == expected
     assert len(actual) == len(expected) + (1 if target > 0 else 0)
+
+
+def test_a_config_is_text_that_reads_as_the_same_config() -> None:
+    config = Config(floor=-math.inf, others=[math.nan, {"b": math.inf}, 1.5])
+    carrier = CoverageWitness(config, True).carrier
+    assert _config_value_key(carrier.config) == _config_value_key(config.config)
+    for own in (config, Config(others=[-math.nan, math.nan])):
+        printed = eval(repr(own), {"helion": helion})
+        assert _config_value_key(printed.config) == _config_value_key(own.config)
+
+
+def test_a_config_with_a_negative_nan_is_no_text() -> None:
+    """``json.loads`` would read it as another NaN, whose sign can change the code."""
+    with pytest.raises(ValueError, match="a sign or a payload"):
+        CoverageWitness(Config(others=[{"b": -math.nan}]), True)
+
+
+@skipUnlessBackends(["cute"])
+@pytest.mark.parametrize("value", [math.inf, -math.inf, math.nan], ids=str)
+def test_a_tunable_may_be_a_number_that_json_has_no_word_for(value: float) -> None:
+    """A kernel with one and a compiler seed binds, its witnesses are timed, and the
+    config that a search ends with is printed."""
+    fragment = EnumFragment((value, 1.0))
+    with tcgen05_target():
+        bound = helion.kernel(_raised_to, backend="cute").bind(
+            (torch.empty(64, 256), hl.constexpr(fragment))
+        )
+        spec = bound.config_spec
+        rows, outcomes = append_compiler_coverage(
+            [],
+            spec.create_config_generation(),
+            cached_configs=list,
+            pin=lambda config: None,
+        )
+    assert rows
+    assert {outcome.outcome for outcome in outcomes} <= {"added", "addition_limit"}
+    # (A witness has the value that the tunable has where its seed does not name it.)
+    held = {repr(outcome.requested.config["floor"]) for outcome in outcomes}
+    assert held == {repr(value)}
+    record = bound.config_envelope(spec.default_config())
+    assert repr(record.config["floor"]) == repr(value)
+    printed = eval(repr(record), {"helion": helion})
+    assert repr(printed.config) == repr(record.config)
 
 
 @skipUnlessBackends(["cute"])

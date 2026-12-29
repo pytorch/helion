@@ -20,6 +20,8 @@ from typing import Literal
 from typing import cast
 
 from ..config import Config
+from ..config import config_source
+from ..config import config_text
 from ..structural_policy import StructuralConfig
 from ..structural_policy import StructuralPolicyError as StructuralPolicyError
 from ..structural_policy import bound_structural_policy as bound_structural_policy
@@ -69,9 +71,7 @@ class CuteStructuralConfig(StructuralConfig):
         object.__setattr__(
             self,
             "_config_json",
-            json.dumps(
-                dict(config), sort_keys=True, separators=(",", ":"), allow_nan=False
-            ),
+            config_text(config),
         )
 
     @property
@@ -118,7 +118,7 @@ class CuteStructuralConfig(StructuralConfig):
 
     def __repr__(self) -> str:
         return (
-            f"helion.CuteStructuralConfig(config=helion.Config.from_dict({json.loads(self._config_json)!r}), "
+            f"helion.CuteStructuralConfig(config=helion.Config.from_dict({config_source(json.loads(self._config_json))}), "
             f"policy=helion.CuteStructuralPolicy.from_dict({self.policy.to_dict()!r}))"
         )
 

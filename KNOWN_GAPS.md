@@ -11037,3 +11037,27 @@ inputs with two seeds, six element layouts and three loop layouts.
   reductions. That needs searches of those kernels before and after.
 - Pinned by: `test_cute_flash_bwd_row_mma.py` and `test_cute_pdl.py` compare
   whole modules with and without `cute_pdl` and expect no count.
+
+## negative-nan-tunable-loses-its-sign
+
+- Area: `hl.register_tunable` with a negative NaN among its values, on every
+  backend, and the texts in which configs are kept (`Config.to_json`, the
+  autotuner's cache on disk, the rows of the AOT cache).
+- What is wrong: the generated module holds the value as `s = float('nan')`,
+  and `json` reads every NaN as a positive one:
+
+      s = hl.register_tunable("s", EnumFragment((-math.inf, -math.nan)))
+      for i in hl.tile(x.size(0)):
+          out[i] = torch.copysign(x[i], s)
+
+  With `s` at `-nan` a GB300 stores `|x|`, where eager gives `-|x|`, under
+  Triton (`main` ad58be6ad) and under CuTe. A config that holds the value
+  comes back from the cache with `nan`.
+- Since: on `main` when the entry was added.
+- Why deferred: Triton takes the literal of a NaN without its sign, so that
+  each use of such a tunable needs its bits and a cast. JSON has no word for
+  a negative NaN: a form of its own changes every file that keeps configs,
+  which older versions then cannot read.
+- Pinned by: none. A CuTe config that is kept as text for the autotuner's own
+  use refuses the value
+  (`test/test_compiler_coverage.py::test_a_config_with_a_negative_nan_is_no_text`).

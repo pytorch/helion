@@ -10,7 +10,9 @@ from typing import cast
 
 from ..exc import InvalidConfig
 from ..runtime.config import Config
+from ..runtime.config import _config_value_key
 from ..runtime.config import _copy_config_structure
+from ..runtime.config import config_text
 from ..runtime.config_cache import ConfigSet
 from ..runtime.config_cache import _stored_config
 from .config_fragment import BooleanFragment
@@ -50,10 +52,7 @@ class CoverageWitness:
     def __init__(self, carrier: Config, value: CoverageValue) -> None:
         if type(value) not in (bool, int, str, type(None)):
             raise ValueError(f"Coverage mode must be a typed scalar, got {value!r}")
-        payload = json.dumps(
-            carrier.config, sort_keys=True, separators=(",", ":"), allow_nan=False
-        )
-        object.__setattr__(self, "_carrier_json", payload)
+        object.__setattr__(self, "_carrier_json", config_text(carrier.config))
         object.__setattr__(self, "value", value)
 
     @property
@@ -303,8 +302,11 @@ def append_compiler_coverage(
     }
 
     def old_values(config: Config) -> dict[str, object]:
+        # (By the keys of configs, under which a NaN equals itself.)
         return {
-            key: value for key, value in config.config.items() if key not in owned_keys
+            key: _config_value_key(value)
+            for key, value in config.config.items()
+            if key not in owned_keys
         }
 
     def append(

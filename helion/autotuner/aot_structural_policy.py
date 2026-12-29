@@ -17,6 +17,7 @@ import os
 import sys
 from typing import TYPE_CHECKING
 
+from ..runtime.config import config_source
 from ..runtime.cute.structural_config import CuteStructuralConfig
 from ..runtime.cute.structural_config import config_artifact_json
 from ..runtime.cute.structural_config import decode_structural_policy
@@ -235,7 +236,7 @@ def attach_model_policy(
     result = (
         "".join(lines)
         + f"\nfrom helion.runtime.cute.structural_config import CuteStructuralConfig as {_CONFIG_READER}\n"
-        + f"\n{MODEL_MANIFEST} = {payload!r}\n"
+        + f"\n{MODEL_MANIFEST} = {config_source(payload)}\n"
     )
     if feature_names is not None:
         for name, features in feature_names.items():

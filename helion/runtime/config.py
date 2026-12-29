@@ -5,6 +5,7 @@ from collections.abc import Iterator
 from collections.abc import Mapping
 from dataclasses import dataclass
 import json
+import math
 import os
 from pathlib import Path
 import struct
@@ -103,6 +104,47 @@ def _copy_config_structure(value: _ConfigValue) -> _ConfigValue:
             "_ConfigValue", tuple(_copy_config_structure(item) for item in value)
         )
     return value
+
+
+def config_text(config: Mapping[str, object]) -> str:
+    """``config`` as canonical JSON, with the words that Python's module has for an
+    infinity and for a NaN.  ``json.loads`` reads every NaN as ``math.nan``, so that one
+    with a sign or a payload of its own is refused."""
+
+    def check(value: object) -> None:
+        if isinstance(value, float) and math.isnan(value):
+            if struct.pack("!d", value) != struct.pack("!d", math.nan):
+                raise ValueError(
+                    "A config holds a NaN with a sign or a payload of its own, which "
+                    "no text keeps: use math.nan"
+                )
+        elif isinstance(value, Mapping):
+            for item in value.values():
+                check(item)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                check(item)
+
+    check(config)
+    return json.dumps(dict(config), sort_keys=True, separators=(",", ":"))
+
+
+def config_source(value: object) -> str:
+    """``value`` as Python source: its ``repr``, but for an infinity or a NaN, whose
+    ``repr`` is a name that no module has."""
+    if isinstance(value, float) and not math.isfinite(value):
+        # (Python writes a NaN of either sign as ``nan``.)
+        sign = "-" if math.copysign(1.0, value) < 0 else ""
+        return f"float('{sign}{'nan' if math.isnan(value) else 'inf'}')"
+    if type(value) is dict:
+        items = (f"{key!r}: {config_source(item)}" for key, item in value.items())
+        return f"{{{', '.join(items)}}}"
+    if type(value) is list:
+        return f"[{', '.join(map(config_source, value))}]"
+    if type(value) is tuple:
+        comma = "," if len(value) == 1 else ""
+        return f"({', '.join(map(config_source, value))}{comma})"
+    return repr(value)
 
 
 IndexingLiteral = Literal["pointer", "tensor_descriptor", "block_ptr"]
@@ -1445,7 +1487,10 @@ class Config(Mapping[str, object]):
         return f"helion.{self.__str__()}"
 
     def __str__(self) -> str:
-        args = [f"{key}={value!r}" for key, value in sorted(self.config.items())]
+        args = [
+            f"{key}={config_source(value)}"
+            for key, value in sorted(self.config.items())
+        ]
         return f"Config({', '.join(args)})"
 
     def __eq__(self, other: object) -> bool:
