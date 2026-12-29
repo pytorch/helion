@@ -257,9 +257,21 @@ def test_simt_gemm_root_layout_predicate() -> None:
 
 
 @skipIfNotCUDA()
-@pytest.mark.parametrize("layout", ["blocked", "strided"])
-@pytest.mark.parametrize("shape", [(64, 256, 64), (65, 130, 70)])
-def test_simt_gemm_matches_reference(shape: tuple[int, int, int], layout: str) -> None:
+@pytest.mark.parametrize(
+    ("shape", "layout", "threads"),
+    [
+        ((64, 256, 64), "blocked", (16, 16)),
+        ((64, 256, 64), "strided", (16, 16)),
+        ((65, 130, 70), "blocked", (16, 16)),
+        ((65, 130, 70), "strided", (16, 16)),
+        # One thread along an output axis.
+        ((65, 130, 70), "blocked", (1, 64)),
+        ((65, 130, 70), "strided", (64, 1)),
+    ],
+)
+def test_simt_gemm_matches_reference(
+    shape: tuple[int, int, int], layout: str, threads: tuple[int, int]
+) -> None:
     m, k, n = shape
     a = torch.randn(m, k, device=DEVICE)
     b = torch.randn(n, k, device=DEVICE).T
@@ -268,7 +280,7 @@ def test_simt_gemm_matches_reference(shape: tuple[int, int, int], layout: str) -
     config = _simt_config(
         bound,
         block_sizes=[64, 64, 8],
-        num_threads=[16, 16, 0],
+        num_threads=[*threads, 0],
         cute_simt_mma=True,
         cute_simt_mma_layout=layout,
     )
@@ -277,6 +289,38 @@ def test_simt_gemm_matches_reference(shape: tuple[int, int, int], layout: str) -
         a.normal_()
         b.normal_()
         torch.testing.assert_close(compiled(a, b), a @ b, atol=1e-3, rtol=1e-3)
+
+
+@helion.kernel(backend="cute", static_shapes=True, dot_precision="ieee")
+def _product_from_column_one(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    m, k = a.shape
+    _, n = b.shape
+    out = torch.empty((m, n), device=a.device, dtype=a.dtype)
+    for tile_m, tile_n in hl.tile([0, 1], [m, n + 1]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        out[tile_m, tile_n.index - 1] = acc
+    return out
+
+
+@skipIfNotCUDA()
+@pytest.mark.parametrize("layout", ["blocked", "strided"])
+def test_a_grid_past_the_operand_reads_zeros(layout: str) -> None:
+    # 64 columns are two tiles of 32, and the second one ends at column 64.
+    a = torch.randn(32, 64, device=DEVICE)
+    b = torch.randn(64, 64, device=DEVICE)
+    bound = _product_from_column_one.bind((a, b))
+    config = _simt_config(
+        bound,
+        block_sizes=[32, 32, 8],
+        num_threads=[16, 16, 0],
+        cute_simt_mma=True,
+        cute_simt_mma_layout=layout,
+    )
+    product = bound.compile_config(config)(a, b)
+    torch.testing.assert_close(product[:, :-1], (a @ b)[:, 1:], atol=1e-4, rtol=1e-4)
+    assert torch.equal(product[:, -1], torch.zeros(32, device=DEVICE))
 
 
 @skipIfNotCUDA()
