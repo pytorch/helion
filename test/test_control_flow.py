@@ -1175,6 +1175,104 @@ class TestControlFlowJoins(RefEagerTestBase, TestCase):
         rows = [31 * x, 33 * x + 6, 66 * x, 101 * x + 300, 603 * x, 1132 * x + 200]
         torch.testing.assert_close(result, torch.stack(rows), rtol=0, atol=0)
 
+    def test_a_while_loop_moves_values_behind_a_branch_or_a_loop(self):
+        # The body starts with copies of its inputs, which the branch or the inner loop
+        # assigns. The merge behind the ``while`` gave them each other's names, so that
+        # the first copy overwrote the input of the second: ``b = a``, ``a = b``.
+        @helion.kernel(static_shapes=False)
+        def fn(x: torch.Tensor, flag: int) -> torch.Tensor:
+            out = torch.empty([9, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                a, b = x[tile], 10 * x[tile]
+                step = hl.full([], 0, dtype=torch.int32)
+                while step < 3:
+                    if flag > 0:
+                        a, b = a + 1, b + 2
+                    a, b = b, a
+                    step = step + 1
+                out[0, tile] = a
+                out[1, tile] = b
+                # The branch assigns one of them.
+                a, b = x[tile], 10 * x[tile]
+                step = hl.full([], 0, dtype=torch.int32)
+                while step < 3:
+                    if flag > 0:
+                        b = b + 2
+                    a, b = b, a
+                    step = step + 1
+                out[2, tile] = a
+                out[3, tile] = b
+                # Three values, behind another ``while``
+                a, b, c = x[tile], 10 * x[tile], 100 * x[tile]
+                step = hl.full([], 0, dtype=torch.int32)
+                while step < 2:
+                    inner = hl.full([], 0, dtype=torch.int32)
+                    while inner < 2:
+                        a, b = a + 1, b + flag
+                        inner = inner + 1
+                    a, b, c = b, c, a
+                    step = step + 1
+                out[4, tile] = a
+                out[5, tile] = b
+                out[6, tile] = c
+                # Two values, behind a loop of the device
+                a, b = x[tile] + 1, 10 * x[tile]
+                step = hl.full([], 0, dtype=torch.int32)
+                while step < 3:
+                    for _i in hl.grid(2):
+                        a, b = a + 1, b + 2
+                    a, b = b, a
+                    step = step + 1
+                out[7, tile] = a
+                out[8, tile] = b
+            return out
+
+        x = torch.arange(300, dtype=torch.float32, device=DEVICE)
+        for flag in (0, 1):
+            _, result = code_and_output(fn, (x, flag))
+            rows = [10 * x + 5 * flag, x + 4 * flag, 10 * x + 4 * flag, x + 2 * flag]
+            rows += [100 * x + 2 * flag, x + 2, 10 * x + 2 * flag + 2]
+            rows += [10 * x + 10, x + 9]
+            torch.testing.assert_close(result, torch.stack(rows), rtol=0, atol=0)
+
+    def test_a_while_loop_moves_no_value_where_a_tensor_is_updated_in_place(self):
+        @helion.kernel(static_shapes=False)
+        def fn(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([4, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                # Both names are in the copy of ``b``. The update reaches both.
+                a, b = x[tile], x[tile] + 1
+                step = hl.full([], 0, dtype=torch.int32)
+                while step < 2:
+                    for _i in hl.grid(2):
+                        b = b + 1
+                    a = b.detach()
+                    step = step + 1
+                for _i in hl.grid(3):
+                    b += 1
+                out[0, tile] = a
+                out[1, tile] = b
+                # Only the merges of the outer loop join the copies of ``a`` and ``b``.
+                a = x[tile] * 2
+                b = a.detach()
+                for _k in hl.grid(2):
+                    step = hl.full([], 0, dtype=torch.int32)
+                    while step < 2:
+                        for _i in hl.grid(2):
+                            a += 1
+                        for _i in hl.grid(2):
+                            b += 1
+                        a, b = b, a
+                        step = step + 1
+                out[2, tile] = a
+                out[3, tile] = b
+            return out
+
+        x = torch.arange(300, dtype=torch.float32, device=DEVICE)
+        _, result = code_and_output(fn, (x,))
+        rows = [x + 8, x + 8, 2 * x + 16, 2 * x + 16]
+        torch.testing.assert_close(result, torch.stack(rows), rtol=0, atol=0)
+
     def test_a_later_pass_of_an_unrolled_loop_reads_the_value(self):
         # Behind the inner loop only the next pass reads ``a``. An unrolled loop
         # copies nothing into a pass, unlike a loop on the device.

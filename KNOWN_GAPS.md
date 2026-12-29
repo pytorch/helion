@@ -5058,7 +5058,9 @@ inputs with two seeds, six element layouts and three loop layouts.
   at the default config: a loop or branch that rebinds a name of a tensor
   whose value has a second holder, in a kernel whose device code updates
   a tensor in place (`CompilerState.updates_in_place`): any, also in a
-  function that it calls. And, in any kernel, a `while` loop that rebinds a
+  function that it calls. In such a kernel also a `while` loop whose body
+  swaps or rotates values behind a branch or a loop, of different tensors
+  too. And, in any kernel, a `while` loop that rebinds a
   name of a tensor and that has a read of another name that holds the same
   tensor, itself or in a container (a tuple, a list or a dict). That goes by
   the source of the loop: a read in an arm that the config rules out counts,
@@ -5138,6 +5140,33 @@ inputs with two seeds, six element layouts and three loop layouts.
   a view of the clone is a result as well, and an update of either has to
   reach the other, so the two have to be told from `total` together.
 
+  In such a kernel, a `while` loop whose body swaps two values behind a
+  branch or a loop is wrong too. With `x` fp32 of 64 elements and `flag` a
+  one-element tensor:
+
+  ```python
+  for tile in hl.tile(x.size(0)):
+      a, b = x[tile], x[tile] + 10
+      other = x[tile] + 0.0
+      other += 1
+      step = hl.full([], 0, dtype=torch.int32)
+      while step < 3:
+          if flag[0] > 0:
+              a, b = a + 1, b + 2
+          a, b = b, a
+          step = step + 1
+      out[0, tile], out[1, tile], out[2, tile] = a, b, other
+  ```
+
+  With ones for `x` and `flag`, `a` and `b` are 7 and 6 on both backends (an
+  H100), where eager mode has 16 and 5: each pass starts with `b = a`. Without
+  `other += 1` the two results get variables of their own
+  (`WhileLoopGraphInfo._move_results`). A kernel with an update keeps them as
+  they are, as two names of a loop may hold one tensor there, `a = b.detach()`
+  in place of the swap. The merges then make one variable of the copies that
+  the body has of them, also the merges of a later or an outer loop, and an
+  update of either copy has to reach the other.
+
   And an update in place can miss a name that eager mode updates. With `x`
   fp32 of 64 elements:
 
@@ -5192,7 +5221,9 @@ inputs with two seeds, six element layouts and three loop layouts.
   records which name each statement reads, where the tracer goes by the
   tensor, and that answers `b is a` as eager mode does.
 - Pinned by: `test/test_control_flow.py::TestControlFlowJoins::test_an_update_in_place_leaves_shared_variables_alone`
-  (a kernel that updates in place keeps one variable).
+  (a kernel that updates in place keeps one variable), and
+  `test_a_while_loop_moves_no_value_where_a_tensor_is_updated_in_place` in
+  the same class.
 
 ## tile-index-written-by-a-loop-or-branch
 

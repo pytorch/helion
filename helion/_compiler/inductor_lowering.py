@@ -3335,7 +3335,10 @@ def codegen_call_with_graph(
     args: list[ast.AST],
     *,
     copy_named_args: bool = True,
+    copies: dict[str, str] | None = None,
 ) -> list[object]:
+    """Emit the statements of ``graph`` with ``args`` for its inputs, and return its
+    outputs.  ``copies`` receives the variable that each copy is of."""
     with compile_lock:
         CompileEnvironment.current().backend.prepare_graph_codegen(cg, graph)
         new_args = []
@@ -3356,6 +3359,8 @@ def codegen_call_with_graph(
                         statement_from_string(f"{copy_name} = {{arg}}", arg=arg)
                     )
                 new_args.append(expr_from_string(copy_name))
+                if copies is not None:
+                    copies[copy_name] = arg.id
             else:
                 with cg.statement_owner_node(placeholder):
                     new_args.append(cg.lift(arg))
