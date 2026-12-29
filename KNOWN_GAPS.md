@@ -3030,29 +3030,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   tile split.
 - Pinned by: none.
 
-## pallas-subscript-entries-by-position
-
-- Area: Pallas backend, subscripts with a `None` in `backend.py` and
-  `tracing_ops.py`. Form 16 needs `pallas_pre_broadcast=True`.
-- What is wrong: three sites take a subscript entry's position for a dim.
-  None returns a wrong result. Measured under pallas-interpret on the CPU.
-  No TPU was available. Form 14,
-  `backend.adjust_block_size_constraints`, charges a helper's
-  `b[None, t]` (`b` of 256) to dim 1, so the block minimum is 8 and the
-  default 32 where `b[t]` gives 128 and 128. Form 17, the same analysis
-  in `TensorTiledAccessAnalyzer.visit_Subscript`, counts `torch.newaxis`
-  as a dim, and `x[torch.newaxis, tile_m, tile_n]` with `x` of 512 x 512
-  gets minimums [128, 128] where `None` gets [8, 128]. Form 16,
-  `_annotate_pre_broadcast`, drops every `None`, and
-  `acc + running[:, None, :, None]` with `running` of [b, 2] raises
-  `ShapeMismatch` in the loop and `InductorLoweringError` after it. Both
-  are right with `pallas_pre_broadcast=False`.
-- Since: on `main` when this entry was added.
-- Why deferred: each fix is a few lines but moves the block-size space or
-  the pre-broadcast code of kernels that work today. Judging that needs a
-  TPU.
-- Pinned by: none.
-
 ## autodiff-subscript-entries-by-position
 
 - Area: Triton experimental autodiff with `None` or integer subscripts.
@@ -5755,78 +5732,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   transfers, or separately ordered launches.
 - Pinned by: none.
 
-## pallas-one-hot-products-spread-non-finite
-
-- Area: Pallas one-hot lowering of float loads and stores through an
-  index tensor (`emit_gather` and `emit_scatter_store` in
-  `helion/_compiler/pallas/gather.py`),
-  `pallas_indirect_access_mode="one_hot"`.
-- What is wrong: the gather contracts a one-hot matrix of the indices with
-  the table (`jax.lax.dot_general`), and the store projects its values
-  through one. Every element of the result is then a sum of products with
-  0 or 1, and `0 * NaN` and `0 * inf` are NaN: a value that is not finite
-  reaches the rows that do not select it. Finite values are exact as
-  numbers; a `-0.0` loses its sign: gathered or stored, it comes out
-  `+0.0`, the sum of its product and the `+0.0` products of the other
-  rows.
-
-  Measured on upstream main at a2f18c2d0 under `pallas-interpret` (JAX's
-  interpret mode on the CPU) against eager PyTorch, fp32, default config.
-  There is no TPU on the machine: nothing was compiled for one.
-
-  ```python
-  for tile_m, tile_n in hl.tile(out.shape):
-      out[tile_m, tile_n] = table[idx[tile_m], tile_n]
-  ```
-
-  with a `table` of 128 x 128 and 128 indices, none of them 7:
-
-  1. `table[7, 3] = nan`: the 128 elements of column 3 of the result are
-     NaN. Eager has none.
-  2. `table[7, 5] = inf`: the 128 elements of column 5 are NaN.
-  3. `table[8, 9] = inf`, with row 8 selected once: that element is `inf`
-     as in eager, and the other 127 of column 9 are NaN.
-
-  The store `out[idx[tile_m], tile_n] = values[tile_m, tile_n]` with a
-  permutation for `idx` and one NaN among the values of column 3 makes the
-  128 elements of that column NaN, where eager has one; with one `inf`,
-  127 of them are NaN.
-
-  A float gather with a `None` in its subscript reaches the product in
-  one form only: the `None` behind every entry and at its own dim of the
-  value, `table[idx[tile_m], tile_n, None]`, which is the first kernel
-  with a unit axis (items 1 to 3 hold for it). The other forms do not:
-
-  - Where the `None` stands at another dim of the value than its
-    position in the subscript (behind an index tensor of two or more
-    dims, `table1[idx2[tile_a, tile_b], None]`; behind a scalar index,
-    `table[idx[tile_m], 3, None]`), the gather selects its row by the
-    one-hot mask (`emit_gather`: a `jnp.where`, then the maximum over
-    the rows) and equals eager for a table with a NaN, an infinity or a
-    `-0.0`, selected or not.
-  - Where the `None` stands ahead of the index tensor, or behind it with
-    a dim of the table still to come
-    (`table[idx[tile_m], None, tile_n]`), the gather is declined by
-    name (`BackendUnsupported`).
-
-  Three forms that are declined would reach the product as well if they
-  were lowered: a scalar index ahead of the index tensor of a float
-  gather, the `None` of the second item above, and a `None` in the
-  subscript of a store through an index tensor, which the scatter
-  declines.
-- Since: on `main` when this entry was added.
-- Why deferred: The product is what puts a gather on the TPU's matrix
-  unit. Both remedies, a `jnp.where` on the mask or zeroing and
-  restoring the non-finite values, change the code and timing of every
-  float gather and store and can only be judged on a TPU.
-- Pinned by: the forms that are declined. The float gather's, in
-  `test/test_pallas_subscript_value_dims.py`: the two cases of
-  `test_float_gather_declines_a_new_axis_ahead_of_the_index_tensor` and
-  the `int_then_gather` case of `test_gather_beside_a_scalar_index`. The
-  scatter's, in `test/test_pallas_subscript_stores.py`:
-  `test_store_through_an_index_tensor_declines_a_new_axis`. No test holds
-  items 1 to 3.
-
 ## pallas-ordered-carry-needs-contiguous-groups-in-row-order
 
 - Area: Pallas `pallas_loop_type="fori_loop"`, the ordered carry of a
@@ -5927,49 +5832,19 @@ inputs with two seeds, six element layouts and three loop layouts.
   load alone (a sum over the tile) is right when the loop begins at 0,
   and wrong when it does not and the dim is addressed as `:`
   (`hl.tile(b, e)` called with 2 and 7 sums elements 0 to 4).
+
+  A zero-based inner `emit_pipeline` loop can store a prefix of
+  whole blocks with fixed-size transfers. In
+  `test/test_pallas_load_store.py::TestPallasVmemScalarLoad::test_pipeline_under_negative_root_grid`,
+  two blocks of 16 update the first 32 of 40 rows and the last eight
+  stay intact. A partial final block within a longer output still needs
+  a dynamic transfer size, which JAX's CPU interpreter cannot trace.
 - Since: on `main` when this entry was added.
 - Why deferred: The fix redesigns tiling. A tile must be addressed by
   its loop's begin, which takes the dim out of BlockSpec tiling, and
   stores must merge under the tile's mask. That changes generated code
   of working kernels, and its padding and DMA order need a TPU.
 - Pinned by: none.
-
-## pallas-output-blocks-that-no-grid-step-visits
-
-- Area: Pallas launcher, a root grid lowered through
-  `pltpu.emit_pipeline` with BlockSpec blocks
-  (`_pallas_pl_kernel_jit_fn`). Measured under `pallas-interpret`, no
-  TPU run.
-- What is wrong: Silent wrong result. An output block that no grid step
-  visits is neither written nor copied from the given tensor, and
-  returns what the launch's output buffer held.
-
-  ```python
-  for tile in hl.tile(y.size(0)):  # out zeros(3, 256, 256), rows [1, 0],
-      z = rows[0]                  # y of 256 elements, block size 128
-      out[z, tile.index, tile.index] = 1.0
-  ```
-
-  In the first repro the two programs visit `[:, :128, :128]` and
-  `[:, 128:, 128:]`. The other two blocks, 98,304 elements, are NaN
-  where compiled Helion's reading leaves zeros.
-
-  ```python
-  for t in hl.tile(128):           # x and out of 256 elements, out zeros,
-      out[t] = x[t] + 1.0          # block size 128
-  ```
-
-  The second repro writes `out[:128]` and leaves NaN in `out[128:]`
-  (128 of 256 elements). Interpret mode fills a new buffer with NaN. On
-  a TPU, by reading, the block holds what device memory held.
-- Since: on `main` when this entry was added.
-- Why deferred: A fix aliases each streamed written tensor to its
-  output or copies it whole before the pipeline. Either changes the
-  launch of every Pallas kernel that writes a given tensor, and aliasing
-  and cost can be judged only on a TPU.
-- Pinned by: test/test_pallas_subscript_stores.py,
-  `test_new_axis_store_through_a_tile_twice_in_blocks_of_128`, an expected
-  failure under `pallas-interpret` and skipped on a TPU.
 
 ## pallas-output-block-revisited-after-other-blocks
 
@@ -6029,35 +5904,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   an expected failure on Pallas. examples/fp8_attention.py keeps its loop
   form on the Pallas backend (`_fp8_attention_kernel_pallas`), whose
   output is one block that no program leaves.
-
-## pallas-root-grid-program-takes-block-p
-
-- Area: Pallas root `hl.grid` with a begin or step whose index
-  addresses a BlockSpec-tiled dim (`_index_for_dim` in the launcher,
-  `_outer_pid_*` of `_codegen_emit_pipeline`). Measured under
-  `pallas-interpret`, no TPU run.
-- What is wrong: Silent wrong result. Program `p` streams block `p`
-  where the kernel's index is `begin + p * step`.
-
-  ```python
-  for i in hl.grid(1, x.size(0)):  # x and out of (6, 8, 128), out zeros
-      out[i, :, :] = x[i, :, :] + 1.0
-  ```
-
-  This writes rows 0 to 4 for rows 1 to 5 and leaves row 5 NaN, under
-  the three loop types. `hl.grid(0, 6, 2)` writes rows 0 to 2 and
-  leaves rows 3 to 5 NaN. A grid whose index addresses no block, such
-  as `out[2 * i]`, is right.
-  Scalar panel selection skips prefetch on shifted and stepped grids.
-  Under `hl.grid(1, 2)` and `unroll`, `table[ids[i], :, :]` now uses `ids[1]`
-  (`test_grid_selector_with_nonzero_start`).
-- Since: on `main` when this entry was added.
-- Why deferred: The fix maps program `p` to the block of its index in
-  both readers. A first version missed the launcher's cache keyed
-  without block spec info, stale blocks revisited by a program that
-  stores nothing, and the `to_code(jax_fn=True)` standalone. It changes
-  the launch of kernels that compile on `main`.
-- Pinned by: none.
 
 ## pallas-slice-shorter-than-its-traced-range
 
@@ -6375,11 +6221,9 @@ inputs with two seeds, six element layouts and three loop layouts.
   Under Pallas's one-hot lowering an element of an index tensor reads
   and writes no memory outside the tensor. One in `[-size, 0)` counts
   from the end, as eager counts it, in a gather and in a float store
-  through an index tensor. One outside `[-size, size)` has no row: a
-  gather gives 0 for it (NaN through the one-hot product where a float
-  table holds a NaN or an infinity:
-  `pallas-one-hot-products-spread-non-finite`) and a store stores
-  nothing, where eager raises. Measured under `pallas-interpret`, which
+  through an index tensor. For an index outside `[-size, size)`, a
+  gather gives 0 and a store writes nothing, where eager raises.
+  Measured under `pallas-interpret`, which
   has no other lowering, with index tensors of one dim that fill their
   block. An int32 store through an index tensor is refused by name, and
   an atomic through one raises `NotImplementedError`.

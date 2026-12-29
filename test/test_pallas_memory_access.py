@@ -38,6 +38,32 @@ if TYPE_CHECKING:
 
 
 @onlyBackends(["pallas"])
+def test_new_axis_does_not_shift_tile_alignment() -> None:
+    @helion.kernel(backend="pallas", static_shapes=True)
+    def copy(x: torch.Tensor) -> torch.Tensor:
+        out = torch.empty_like(x)
+        for m, n in hl.tile(x.shape):
+            out[m, n] = x[torch.newaxis, m, n].squeeze(0)
+        return out
+
+    spec = copy.bind((torch.empty(512, 512),)).config_spec
+    assert [block.min_size for block in spec.block_sizes] == [8, 128]
+
+    @helion.kernel(backend="pallas", static_shapes=True)
+    def add_bias(x, epilogue):
+        out = torch.empty_like(x)
+        for t in hl.tile(x.size(0)):
+            out[t, :] = x[t, :] + epilogue(t)
+        return out
+
+    # Only the helper's load indexes the minor dim with t.
+    bias = torch.empty(256)
+    bound = add_bias.bind((torch.empty(256, 128), lambda t: bias[None, t].T))
+    assert bound.config_spec.block_sizes[0].min_size == 128
+    assert bound.config_spec.default_config().block_sizes == [128]
+
+
+@onlyBackends(["pallas"])
 @pytest.mark.parametrize("dtype", [torch.int8, torch.uint8, torch.int16])
 def test_narrow_index_widens_before_scalar_extraction(dtype: torch.dtype) -> None:
     @helion.kernel(backend="pallas", static_shapes=True)

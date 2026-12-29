@@ -78,11 +78,9 @@ def _(state: CodegenState) -> None:
     plan = state.fx_node.meta.get(TENSORCORE_PLAN_META) if state.fx_node else None
     from .ordered_carry import emit_carry_store
 
-    if not isinstance(plan, (DmaScatterPlan, OneHotScatterPlan)):
-        # The ref takes the block that its index names, which has no axis
-        # for a ``None``.  A store through an index tensor keeps the value of
-        # its subscript's shape: ``gather.build_scatter_plan`` declines a
-        # ``None`` beside the one-hot projection.
+    if not isinstance(plan, DmaScatterPlan):
+        # Both the ref and the one-hot projection take the block without
+        # the unit axes inserted by None.
         if none_dims:
             pallas_codegen.note_new_axis_write(state, tensor)
         value = pallas_codegen.without_unit_axes(value, none_dims)
@@ -97,6 +95,9 @@ def _(state: CodegenState) -> None:
         and state.fx_node.args[3] is not True
     ):
         raise exc.BackendUnsupported("pallas", "extra_mask on stores is not supported")
+    # Symbolic clamps must use the logical rows of the int16 view, even
+    # when the launcher packs pairs of FP16 rows in an int32 ref.
+    name = pallas_codegen.projection_ref(state, tensor, name)
     value = pallas_codegen.sliced_value_for_store(
         state,
         tensor,

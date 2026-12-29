@@ -175,11 +175,8 @@ class _JaxExportTensor(torch.Tensor):
             out._view_parent = t
             return out
 
-        # ``_pallas_apply_ds_padding`` calls ``torch.nn.functional.pad``
-        # on adapter inputs to bring tile-misaligned tensors up to a
-        # block multiple before the pallas_call.  Mirror the same
-        # zero-padding on the JAX side so the JAX array passed to the
-        # kernel matches the adapter's reported shape.
+        # Mirror explicit host-side padding on the JAX array. Launcher
+        # padding runs separately on raw arrays in _pallas_jax_call.
         if func is torch.nn.functional.pad:
             t = args[0]
             assert isinstance(t, _JaxExportTensor)
@@ -321,7 +318,6 @@ def default_pallas_jax_launcher(
     reshape/view operations stay traceable.
     """
     from ..settings import is_pallas_interpret
-    from .launcher import _pallas_apply_ds_padding
     from .launcher import _pallas_jax_call
 
     interpret = (
@@ -330,24 +326,6 @@ def default_pallas_jax_launcher(
 
     output_indices = _output_indices if _output_indices is not None else []
     inplace_indices = set(_inplace_indices or [])
-    wrapper_args = args
-
-    # Capture original shapes BEFORE padding so output-only tensors can
-    # be sliced back after the pallas_call.  ``_pallas_apply_ds_padding``
-    # calls ``F.pad`` on each entry, which the adapter intercepts and
-    # mirrors on the JAX side, so no JAX-side duplicate is needed here.
-    orig_shapes: dict[int, tuple[int, ...]] = {}
-    if _ds_pad_dims:
-        for arg_idx, _, _, _ in _ds_pad_dims:
-            if arg_idx in orig_shapes:
-                continue
-            a = args[arg_idx]
-            if isinstance(a, _JaxExportTensor):
-                orig_shapes[arg_idx] = tuple(int(s) for s in a._jax_arr.shape)  # type: ignore[union-attr]
-            elif isinstance(a, torch.Tensor):  # output-only: a plain meta tensor
-                orig_shapes[arg_idx] = tuple(int(s) for s in a.shape)
-
-        args, _ = _pallas_apply_ds_padding(args, output_indices, _ds_pad_dims)
 
     device = next(
         (a._declared_device for a in args if isinstance(a, _JaxExportTensor)),
@@ -407,7 +385,6 @@ def default_pallas_jax_launcher(
         grid_scalar_prefetch_arg_indices=_grid_scalar_prefetch_arg_indices,
         interpret=interpret,
         compact=compact,
-        orig_shapes=orig_shapes,
         ds_pad_dims=_ds_pad_dims,
         return_all_outputs=True,
     )
@@ -415,7 +392,7 @@ def default_pallas_jax_launcher(
     for output_result, arg_index in zip(output_results, output_indices, strict=True):
         if arg_index not in inplace_indices:
             continue
-        adapter = wrapper_args[arg_index]
+        adapter = args[arg_index]
         assert isinstance(adapter, _JaxExportTensor)
         adapter._replace_jax_array(output_result)
 

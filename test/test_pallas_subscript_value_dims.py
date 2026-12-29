@@ -6,13 +6,8 @@ many as it has.  The position of an entry in its subscript is therefore not
 a dim of the value: these tests put a ``None`` or a masked or clamped tile
 behind such an entry and compare with eager PyTorch.
 
-The int32 path of the one-hot gather is held to the same.  Its float path
-puts a ``None`` at its dim of the value and selects the row where that dim
-is not the entry's position; the forms that would take the table through
-the one-hot product in a new shape (KNOWN_GAPS.md,
-pallas-one-hot-products-spread-non-finite) are declined with errors of
-their own: a scalar index or a ``None`` ahead of the index tensor, and a
-``None`` behind it with a dim of the table still to come.
+One-hot gathers contract the indexed axis of the resident block and
+insert new axes at their positions in the result.
 """
 
 from __future__ import annotations
@@ -362,40 +357,79 @@ class TestPallasSubscriptValueDims(TestCase):
                 torch.equal(torch.signbit(out)[held], torch.signbit(expected)[held])
             )
 
-    def test_float_gather_declines_a_new_axis_ahead_of_the_index_tensor(self) -> None:
-        """The float path of the one-hot gather takes the position of the
-        index tensor in the subscript for the table dim it indexes, which it
-        is not behind a ``None``: the form is declined by name where an
-        assertion stopped it.  So is a ``None`` behind the index tensor
-        with a dim of the table still to come, which the same assertion
-        stopped: its value would go through the one-hot product."""
-        table = torch.randn(M, N, device=DEVICE)
-        idx = torch.randint(0, M, (M,), dtype=torch.int32, device=DEVICE)
-        with (
-            self.subTest(kernel="none_then_gather"),
-            self.assertRaisesRegex(
-                helion.exc.BackendUnsupported,
-                "new axis .* ahead of the index tensor in the subscript of a gather",
-            ),
-        ):
-            y3 = torch.randn(4, M, N, device=DEVICE)
-            code_and_output(none_then_gather, (table, idx, y3), block_sizes=[32, 128])
-        with (
-            self.subTest(kernel="gather_then_none"),
-            self.assertRaisesRegex(
-                helion.exc.BackendUnsupported,
-                "new axis .* between the index tensor and a later dim of the table",
-            ),
-        ):
-            x3 = torch.randn(M, 4, N, device=DEVICE)
-            code_and_output(gather_then_none, (table, idx, x3), block_sizes=[32, 128])
+    def test_float_gather_with_a_new_axis_before_a_table_dim(self) -> None:
+        table = torch.randn(16, N, device=DEVICE)
+        table[0, 0] = float("inf")
+        idx = torch.randint(0, 16, (M,), dtype=torch.int32, device=DEVICE)
+        y3 = torch.randn(4, M, N, device=DEVICE)
+        _, out = code_and_output(
+            none_then_gather, (table, idx, y3), block_sizes=[32, 128]
+        )
+        torch.testing.assert_close(out, table[None, idx.long(), :] + y3)
+        x3 = torch.randn(M, 4, N, device=DEVICE)
+        _, out = code_and_output(
+            gather_then_none, (table, idx, x3), block_sizes=[32, 128]
+        )
+        torch.testing.assert_close(out, table[idx.long(), None, :] + x3)
+
+    def test_clamped_gather_with_a_new_axis(self) -> None:
+        # Each load must supply the same block of 128 columns before addition.
+        idx = torch.randint(0, 16, (M,), dtype=torch.int32, device=DEVICE)
+        for dtype in (torch.float32, torch.int32):
+            with self.subTest(dtype=dtype):
+                table = torch.randint(0, 100, (16, 100), dtype=dtype, device=DEVICE)
+                x = torch.randint(0, 100, (M, 4, 100), dtype=dtype, device=DEVICE)
+                _, out = code_and_output(
+                    gather_then_none, (table, idx, x), block_sizes=[32, 128]
+                )
+                torch.testing.assert_close(out, table[idx.long(), None, :] + x)
+
+    def test_clamped_gather_after_a_rank_two_index(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=False)
+        def gather(table, idx, x):
+            out = torch.empty_like(x)
+            for m, n in hl.tile([x.size(0), x.size(2)]):
+                out[m, :, n] = table[idx[m, :], n] + x[m, :, n]
+            return out
+
+        # The symbolic width is axis 1 of the table and axis 2 of the value.
+        table = torch.randn(16, 100, device=DEVICE)
+        idx = torch.randint(0, 16, (32, 8), dtype=torch.int32, device=DEVICE)
+        x = torch.randn(32, 8, 100, device=DEVICE)
+        _, out = code_and_output(gather, (table, idx, x), block_sizes=[32, 128])
+        torch.testing.assert_close(out, table[idx.long()] + x)
+
+    def test_fp16_gather_with_a_new_axis_after_a_rank_two_index(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def gather(table, idx):
+            out = torch.empty(
+                (idx.size(0), idx.size(1), table.size(1)),
+                device=table.device,
+                dtype=table.dtype,
+            )
+            for m in hl.tile(idx.size(0)):
+                out[m, :, None] = table[idx[m, :], None]
+            return out
+
+        # Both subscripts leave the column slice implicit. The new axis
+        # follows both index dimensions in the projected value.
+        table = torch.randn(16, N, dtype=torch.float16)
+        table[0, 0] = -0.0
+        table[1, 1] = float("nan")
+        idx = torch.arange(8 * N, dtype=torch.int32).reshape(8, N) % 16
+        code, out = code_and_output(
+            gather, (table.to(DEVICE), idx.to(DEVICE)), block_sizes=[8]
+        )
+        self.assertIn("table.bitcast(jnp.int16)[:, :]", code)
+        self.assertIn("out.bitcast(jnp.int16)[:, :, :] =", code)
+        self.assertTrue(
+            torch.equal(
+                out.cpu().view(torch.int16), table.view(torch.int16)[idx.long()]
+            )
+        )
 
     def test_gather_beside_a_scalar_index(self) -> None:
-        """A scalar index takes its dim out of the block a gather works on.
-        The int32 path sizes its mask for that block.  The float path
-        contracts the index tensor's position, which is another axis of the
-        block behind a scalar index: it gathered along the wrong dim where
-        two extents of the table were equal, as here, and is declined."""
+        """A scalar index takes its dim out of the resident block."""
         ids = torch.randint(0, 16, (M,), dtype=torch.int32, device=DEVICE)
         itable3 = torch.randint(0, 100, (16, 8, N), dtype=torch.int32, device=DEVICE)
         with self.subTest(kernel="int32_gather_then_int"):
@@ -407,15 +441,39 @@ class TestPallasSubscriptValueDims(TestCase):
             # the block keeps the dims that the subscript does not name
             _, out = code_and_output(int32_gather_short_subscript, (itable3, ids))
             self.assertTrue(torch.equal(out, itable3[ids.long()]))
-        with (
-            self.subTest(kernel="int_then_gather"),
-            self.assertRaisesRegex(
-                NotImplementedError, "scalar index ahead of the index tensor"
-            ),
-        ):
+        with self.subTest(kernel="int_then_gather"):
             idx = torch.randint(0, M, (M,), dtype=torch.int32, device=DEVICE)
             table3 = torch.randn(4, M, N, device=DEVICE)
-            code_and_output(int_then_gather, (table3, idx), block_sizes=[32, 128])
+            _, out = code_and_output(
+                int_then_gather, (table3, idx), block_sizes=[32, 128]
+            )
+            torch.testing.assert_close(out, table3[1, idx.long(), :])
+
+    def test_gather_beside_a_negative_scalar_tensor(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def gather(table, sel, idx, before: hl.constexpr):
+            out = torch.empty(
+                (idx.size(0), table.size(2)), device=table.device, dtype=table.dtype
+            )
+            for m, n in hl.tile(out.shape):
+                if before:
+                    out[m, n] = table[sel, idx[m], n]
+                else:
+                    out[m, n] = table[idx[m], sel, n]
+            return out
+
+        table = torch.randn(4, 16, N, device=DEVICE)
+        sel = torch.tensor(-1, dtype=torch.int32, device=DEVICE)
+        idx = torch.randint(0, 16, (M,), dtype=torch.int32, device=DEVICE)
+        for before in (True, False):
+            panels = table if before else table.transpose(0, 1).contiguous()
+            code, out = code_and_output(
+                gather, (panels, sel, idx, before), block_sizes=[128, 128]
+            )
+            torch.testing.assert_close(out, table[-1, idx.long()])
+            # The interpreter wraps negative starts implicitly. Mosaic needs
+            # the normalized panel coordinate in the generated ref access.
+            self.assertIn("jnp.where(sel[0] < 0, sel[0] + jnp.int32(4), sel[0])", code)
 
     def test_mask_beside_a_new_axis(self) -> None:
         """A load's mask is shaped for the value with its unit axes, so it is

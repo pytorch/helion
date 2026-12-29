@@ -689,9 +689,7 @@ class TileStrategyDispatch:
         a flattened tile's dims share one dimension and its key.
 
         Where no dims share one (``Backend.flattened_tile_shares_one_index``)
-        the keys are the physical ones as they are, whatever the shape:
-        Pallas's pre-broadcast rewrites ``m[:, :, None]`` to ``m[:, :]`` on a
-        value that keeps its trailing dim, so it has fewer keys than dims.
+        the keys are already the physical ones.
         """
         if not CompileEnvironment.current().backend.flattened_tile_shares_one_index():
             return [*keys]

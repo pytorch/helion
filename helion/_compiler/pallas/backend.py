@@ -19,6 +19,7 @@ from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 from ... import exc
 from ..._compat import num_compute_units
 from ..ast_extension import expr_from_string
+from ..ast_extension import statement_from_string
 from ..backend import AutotuneGridPolicy
 from ..backend import Backend
 from ..backend import BackendState
@@ -29,6 +30,8 @@ from ..backend import dedupe_preserve_order
 from ..backend import read_launcher_source
 
 if TYPE_CHECKING:
+    from typing import Literal
+
     import sympy
     from torch._inductor.ops_handler import OpsHandler
 
@@ -37,6 +40,7 @@ if TYPE_CHECKING:
     from ...runtime.config import Config
     from ...runtime.kernel import BoundKernel
     from ...runtime.kernel import OutputCodeOptions
+    from ...runtime.pallas.launcher import _BlockSpecGridDim
     from ...runtime.settings import DotPrecision
     from ..aten_lowering import Lowering
     from ..autotuner_heuristics.registry import AutotunerHeuristicType
@@ -48,6 +52,13 @@ if TYPE_CHECKING:
     from .compact_worklist import CompactWorklistPlan
 
     InductorOpOverrides = OpsHandler[Any]
+    # Unlike the launcher's concrete _BlockSpecInfo, a template can still
+    # contain symbolic grid arguments. The host wrapper resolves them.
+    _GridDim = (
+        _BlockSpecGridDim
+        | tuple[Literal["grid"], int, int | torch.SymInt, int | torch.SymInt]
+    )
+    _BlockSpecTemplate = tuple[tuple[int | None, ...], tuple[_GridDim, ...]]
 
 
 # Static unroll duplicates each loop body in the generated JAX program. Beyond
@@ -519,6 +530,8 @@ class PallasBackend(Backend):
         prefix: list[ast.stmt],
         ctx: DeviceBodyContext,
     ) -> list[ast.stmt]:
+        from .tensorcore_plan import fp16_projection_args
+
         # The code of a kernel's ``and`` / ``or`` / ``not`` calls
         # ``_helion_and`` / ``_helion_or`` / ``_helion_not`` (truth_ops.py).
         # A kernel that has such a name itself takes it in the generated
@@ -537,7 +550,16 @@ class PallasBackend(Backend):
                 "the generated code calls a helper of that name (give the "
                 "kernel another name)",
             )
-        return super().finalize_kernel_def(fn_def, prefix, ctx)
+        trailing = super().finalize_kernel_def(fn_def, prefix, ctx)
+        # Keep the argument ABI with the device function so it survives
+        # JAX export, which replaces the generated Torch host wrapper.
+        if indices := fp16_projection_args(ctx):
+            trailing.append(
+                statement_from_string(
+                    f"{fn_def.name}._helion_fp16_projection_args = {indices!r}"
+                )
+            )
+        return trailing
 
     # Config keys that Pallas actually uses.  Everything else
     # (pid_type, num_warps, num_stages, maxnreg, indexing, etc.)
@@ -692,7 +714,6 @@ class PallasBackend(Backend):
         return host_str
 
     def scalar_arg_preamble(self, arg: Argument) -> list[ast.AST]:
-        from ..ast_extension import statement_from_string
         from ..device_function import SymbolArgument
         from ..device_function import TensorSizeArg
         from ..device_function import TensorStrideArg
@@ -949,9 +970,11 @@ class PallasBackend(Backend):
         from ..compile_environment import BlockSizeInfo
         from helion._compiler.compile_environment import _to_sympy
         from helion._compiler.host_function import HostFunction
+        from helion._compiler.type_info import LiteralType
         from helion._compiler.type_info import SequenceType
         from helion._compiler.type_info import TensorType
         from helion._compiler.type_info import TileIndexType
+        from helion._compiler.utils import dim_subscripts
 
         host_func = HostFunction.current()
 
@@ -969,49 +992,32 @@ class PallasBackend(Backend):
                 if not isinstance(value_type, TensorType):
                     return
                 tensor = value_type.fake_value
-                if isinstance(node.slice, (ast.Tuple, ast.List)):
-                    num_squeezed_dimensions = 0
-                    for i, subscript in enumerate(node.slice.elts):
-                        if (
-                            isinstance(subscript, ast.Constant)
-                            and subscript.value is None
-                        ):
-                            num_squeezed_dimensions += 1
-                            continue
-                        accessed_dim = i - num_squeezed_dimensions
-                        self.maybe_update_alignment_requirement(
-                            tensor, accessed_dim, subscript
-                        )
-                else:
-                    self.maybe_update_alignment_requirement(tensor, 0, node.slice)
+                assert isinstance(node.slice, ExtendedAST)
+                key = node.slice._type_info
+                entries = key.element_types if isinstance(key, SequenceType) else (key,)
+                # torch.newaxis and aliases have the same type as a literal
+                # None. Each inserts an axis without indexing the tensor.
+                indices = [
+                    part.value if isinstance(part, LiteralType) else part
+                    for entry in entries
+                    for part in (
+                        entry.element_types
+                        if isinstance(entry, SequenceType)
+                        else (entry,)
+                    )
+                ]
+                for dim, entry in dim_subscripts(tensor.ndim, indices):
+                    if isinstance(entry, TileIndexType):
+                        self.record_access(tensor, dim, entry.block_id)
                 # Nested subscripts (e.g. idx[tile] in table[idx[tile], :])
                 # are themselves tiled accesses and need their own alignment.
                 self.generic_visit(node)
 
-            def maybe_update_alignment_requirement(
-                self, tensor: torch.Tensor, accessed_dim_start: int, subscript: ast.AST
-            ) -> None:
-                if not isinstance(subscript, ExtendedAST):
-                    return
-                subscript_type = subscript._type_info
-                tile_index_types: list[TileIndexType] = []
-                if isinstance(subscript_type, TileIndexType):
-                    tile_index_types.append(subscript_type)
-                elif isinstance(subscript_type, SequenceType):
-                    for el_type in subscript_type.element_types:
-                        if isinstance(el_type, TileIndexType):
-                            tile_index_types.append(el_type)
-
-                for i, tile_index_type in enumerate(tile_index_types):
-                    bid = tile_index_type.block_id
-                    accessed_dim = accessed_dim_start + i
-                    dim_from_end = tensor.ndim - accessed_dim - 1
-                    bitwidth = tensor.dtype.itemsize * 8
-
-                    required_alignment = self.backend._get_pallas_required_alignment(
-                        dim_from_end, tensor.ndim, bitwidth
-                    )
-                    self.maybe_update_required_alignment(bid, required_alignment)
+            def record_access(self, tensor: torch.Tensor, dim: int, bid: int) -> None:
+                alignment = self.backend._get_pallas_required_alignment(
+                    tensor.ndim - dim - 1, tensor.ndim, tensor.dtype.itemsize * 8
+                )
+                self.maybe_update_required_alignment(bid, alignment)
 
             def maybe_update_required_alignment(
                 self, bid: int, required_alignment: int
@@ -1034,20 +1040,11 @@ class PallasBackend(Backend):
                     if not isinstance(info, BlockSizeInfo):
                         continue
                     for tensor, subscripts in self.backend.fake_tensor_loads:
-                        for dim, subscript in enumerate(subscripts):
+                        for dim, subscript in dim_subscripts(tensor.ndim, subscripts):
                             if isinstance(subscript, torch.SymInt) and info.dim_matches(
                                 _to_sympy(subscript)
                             ):
-                                dim_from_end = tensor.ndim - 1 - dim
-                                bitwidth = tensor.dtype.itemsize * 8
-                                required_alignment = (
-                                    self.backend._get_pallas_required_alignment(
-                                        dim_from_end, tensor.ndim, bitwidth
-                                    )
-                                )
-                                self.maybe_update_required_alignment(
-                                    info.block_id, required_alignment
-                                )
+                                self.record_access(tensor, dim, info.block_id)
 
         analyzer = TensorTiledAccessAnalyzer(self)
         for stmt in host_func.body:
@@ -1154,19 +1151,7 @@ class PallasBackend(Backend):
         self,
         sorted_args: list[Argument] | None,
         config: Config,
-    ) -> (
-        list[
-            tuple[
-                tuple[int | None, ...],
-                tuple[
-                    int | tuple[int, int, int] | tuple[str, int, int] | None,
-                    ...,
-                ],
-            ]
-            | None
-        ]
-        | None
-    ):
+    ) -> list[_BlockSpecTemplate | None] | None:
         """Compute per-tensor ``(block_shape, grid_dims)`` from codegen tiling info.
 
         Uses ``DeviceFunction.pallas_tensor_dim_tilings`` (recorded during
@@ -1185,6 +1170,7 @@ class PallasBackend(Backend):
         from ..host_function import HostFunction
         from ..program_id import FlatProgramIDs
         from .memory_access import tensor_origin_key
+        from .plan_tiling import root_grid_origin
 
         env = CompileEnvironment.current()
         device_fn = DeviceFunction.current()
@@ -1236,16 +1222,7 @@ class PallasBackend(Backend):
                     flat_decomp[bid] = (0, stride, num_blocks)
                     stride *= num_blocks
 
-        result: list[
-            tuple[
-                tuple[int | None, ...],
-                tuple[
-                    int | tuple[int, int, int] | tuple[str, int, int] | None,
-                    ...,
-                ],
-            ]
-            | None
-        ] = []
+        result: list[_BlockSpecTemplate | None] = []
 
         for arg in sorted_args:
             if isinstance(arg, (SymbolArgument, TensorSizeArg, TensorStrideArg)):
@@ -1263,9 +1240,7 @@ class PallasBackend(Backend):
                 result.append(None)
                 return None
             block_shape: list[int | None] = []
-            grid_dims: list[
-                int | tuple[int, int, int] | tuple[str, int, int] | None
-            ] = []
+            grid_dims: list[_GridDim] = []
             scalar_indices = device_fn.pallas_grid_scalar_indices.get(id(tensor), {})
             for d in range(tensor.ndim):
                 if (selector := scalar_indices.get(d)) is not None:
@@ -1298,7 +1273,13 @@ class PallasBackend(Backend):
                         elif flat_decomp is not None and bid in flat_decomp:
                             grid_dims.append(flat_decomp[bid])
                         else:
-                            grid_dims.append(block_id_to_grid_dim[bid])
+                            grid_axis = block_id_to_grid_dim[bid]
+                            origin = root_grid_origin(env, bid)
+                            assert origin is not None
+                            if origin:
+                                grid_dims.append(("grid", grid_axis, *origin))
+                            else:
+                                grid_dims.append(grid_axis)
                         continue
                 block_shape.append(None)
                 grid_dims.append(None)
@@ -1335,8 +1316,8 @@ class PallasBackend(Backend):
     ) -> list[tuple[int, int, int, int]] | None:
         """Identify tensor dimensions that may need padding and their block sizes.
 
-        Uses ``pallas_pad_info`` recorded during codegen for root BlockSpecs
-        and explicit ``pl.ds()`` slices, plus the one dummy row an
+        Uses ``pallas_pad_info`` recorded during codegen for explicit
+        ``pl.ds()`` slices and staged windows, plus the one dummy row an
         empty resident operand needs (see :meth:`_zero_row_resident_pad_info`).
 
         Returns ``[(arg_index, tensor_dim, block_size, extra_pad), ...]``
@@ -1800,28 +1781,9 @@ class PallasBackend(Backend):
         from ..device_function import TensorArg
         from ..host_function import HostFunction
         from ..variable_origin import BlockSizeOrigin
+        from .internal_scratch import top_level_empty_names
 
         device_fn = DeviceFunction.current()
-
-        def _empty_allocated_vars(body: list[ast.stmt]) -> set[str]:
-            """Return names of variables allocated with torch.empty/empty_like/new_empty.
-
-            Only checks top-level assignments; allocations nested inside
-            if/with/try are conservatively missed (treated as needing input,
-            which is correct but suboptimal).
-            """
-            result: set[str] = set()
-            for stmt in body:
-                if (
-                    isinstance(stmt, ast.Assign)
-                    and len(stmt.targets) == 1
-                    and isinstance(stmt.targets[0], ast.Name)
-                    and isinstance(stmt.value, ast.Call)
-                    and isinstance(stmt.value.func, ast.Attribute)
-                    and stmt.value.func.attr in ("empty", "empty_like", "new_empty")
-                ):
-                    result.add(stmt.targets[0].id)
-            return result
 
         output_indices: list[int] = []
         # Indices of output tensors that are also read by the kernel
@@ -1840,7 +1802,7 @@ class PallasBackend(Backend):
             # to use HBM BlockSpecs.  Tensors allocated with torch.zeros_like,
             # torch.full, etc. have meaningful initial values that must be
             # preserved via VMEM BlockSpecs.
-            empty_vars = _empty_allocated_vars(host_fn.body)
+            empty_vars = top_level_empty_names(host_fn)
             for i, arg in enumerate(sorted_args):
                 if not isinstance(arg, TensorArg):
                     continue
@@ -1908,7 +1870,9 @@ class PallasBackend(Backend):
         if block_spec_info is not None:
             if has_rng_ops:
                 block_spec_info.append(None)  # RNG seed buffer is untiled
-            launcher_args.append(f"_block_spec_info={block_spec_info!r}")
+            launcher_args.append(
+                f"_block_spec_info={HostFunction.current().literal_expr(block_spec_info, config)}"
+            )
         grid_scalar_prefetch_args = self._grid_scalar_prefetch_arg_indices(sorted_args)
         if grid_scalar_prefetch_args:
             launcher_args.append(
@@ -3198,14 +3162,6 @@ def _jax_entrypoint_source(meta: JaxLaunchMeta, device_kernel: str) -> str:
         *out_lines,
         *const_lines,
         f"    _scratch_shapes = {scratch_shapes}",
-        "    orig_shapes = {pos: tuple(slots[pos].shape) for pos in _OUTPUT_INDICES}",
-        "    for arg_idx, dim, block_size, extra_pad in _DS_PAD_DIMS:",
-        "        value = slots[arg_idx]",
-        "        pad_amount = (-value.shape[dim]) % block_size + extra_pad",
-        "        if pad_amount:",
-        "            pad_widths = [(0, 0)] * value.ndim",
-        "            pad_widths[dim] = (0, pad_amount)",
-        "            slots[arg_idx] = jnp.pad(value, pad_widths)",
         "    results = _pallas_jax_call(",
         f"        {device_kernel},",
         "        _grid,",
@@ -3220,7 +3176,6 @@ def _jax_entrypoint_source(meta: JaxLaunchMeta, device_kernel: str) -> str:
         "        interpret=_INTERPRET,",
         "        use_low_level_scheduler=_USE_LOW_LEVEL_SCHEDULER,",
         "        compact=None,",
-        "        orig_shapes=orig_shapes,",
         "        ds_pad_dims=_DS_PAD_DIMS,",
         "    )",
         "    return results[0] if len(results) == 1 else tuple(results)",

@@ -2,8 +2,7 @@
 
 A ``None`` makes a unit axis of the stored value and indexes no dim of the
 tensor: the ref takes the value without that axis, and an atomic gives its
-previous value back with it.  A store through an index tensor and a store
-on a carried row tile decline the form.
+previous value back with it.  A store on a carried row tile declines the form.
 """
 
 from __future__ import annotations
@@ -15,9 +14,7 @@ from helion._testing import DEVICE
 from helion._testing import TestCase
 from helion._testing import code_and_output
 from helion._testing import onlyBackends
-from helion._testing import skipIfPallasTpu
 from helion._testing import skipUnlessPallas
-from helion._testing import xfailIfPallasInterpret
 from helion._testing import xfailIfPallasTpu
 import helion.language as hl
 
@@ -385,24 +382,24 @@ class TestPallasSubscriptStores(TestCase):
         expected[1, 4:, 4:] = 1.0
         torch.testing.assert_close(out, expected)
 
-    @skipIfPallasTpu(
-        "the blocks that no grid step visits hold what the output buffer held "
-        "(KNOWN_GAPS.md, pallas-output-blocks-that-no-grid-step-visits)"
-    )
-    @xfailIfPallasInterpret(
-        "the blocks that no grid step visits are NaN "
-        "(KNOWN_GAPS.md, pallas-output-blocks-that-no-grid-step-visits)"
-    )
+    def test_unvisited_output_suffix(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def update(x, out):
+            for tile in hl.tile(128):
+                out[tile] = x[tile] + 1
+            return out
+
+        x = torch.randn(256, device=DEVICE)
+        initial = torch.arange(256.0)
+        _, result = code_and_output(
+            update, (x, initial.clone().to(DEVICE)), block_sizes=[128]
+        )
+        initial[:128] = x.cpu()[:128] + 1
+        torch.testing.assert_close(result.cpu(), initial)
+
     def test_new_axis_store_through_a_tile_twice_in_blocks_of_128(self) -> None:
-        """Tiles of 128 make one grid dim the block index of dims 1 and 2,
-        so no program visits the blocks off the diagonal, which compiled
-        Helion's store leaves at zero (and so do reference mode's and
-        PyTorch's, which pair the index tensors beside the 0-d one).  They
-        come back as the launch's output buffer held them,
-        NaN in interpret mode and by reading the device's memory on a TPU,
-        with the new axis as without it on origin/main (KNOWN_GAPS.md,
-        pallas-output-blocks-that-no-grid-step-visits).  This passes once
-        the launch keeps them."""
+        """Each program writes a diagonal block. Off-diagonal blocks retain
+        the initial values even though no program stages them."""
         rows = torch.tensor([1, 0], dtype=torch.int32, device=DEVICE)
         y = torch.arange(256.0, device=DEVICE)
         _, out = code_and_output(
@@ -540,23 +537,34 @@ class TestPallasSubscriptStores(TestCase):
                     pallas_loop_type="fori_loop",
                 )
 
-    def test_store_through_an_index_tensor_declines_a_new_axis(self) -> None:
-        """The one-hot scatter projects the value of the subscript's shape
-        onto a block without the unit axis: declined by name where the store
-        failed on its shape.  Without a ``None`` the store writes eager's
-        rows, an index element below zero counted from the end."""
+    def test_store_through_an_index_tensor_with_a_new_axis(self) -> None:
+        """The projection takes the value without the inserted axis."""
         values = torch.randn(M, N, device=DEVICE)
+        values[0, 3] = float("nan")
         idx = torch.randperm(M, device=DEVICE).to(torch.int32)
-        with self.assertRaisesRegex(
-            NotImplementedError, "Pallas scatter: a new axis .* is not supported"
-        ):
-            code_and_output(scatter_none, (values, idx), block_sizes=[32, 128])
-        with self.subTest(kernel="scatter_rows"):
-            signed = idx.clone()
-            signed[::2] -= M
-            _, out = code_and_output(
-                scatter_rows, (values, signed), block_sizes=[32, 128]
-            )
-            expected = torch.zeros_like(values)
-            expected[signed.long()] = values
-            torch.testing.assert_close(out, expected)
+        idx[::2] -= M
+        expected = torch.zeros_like(values)
+        expected[idx.long()] = values
+        for kernel in (scatter_none, scatter_rows):
+            with self.subTest(kernel=kernel.name):
+                _, out = code_and_output(kernel, (values, idx), block_sizes=[32, 128])
+                torch.testing.assert_close(
+                    out, expected, equal_nan=True, rtol=0, atol=0
+                )
+
+        half = values.cpu().half()
+        half[1, 3] = -0.0
+        # Compare to the exact words received by the kernel. A transfer
+        # can change a NaN payload independently of the scatter.
+        device_half = half.to(DEVICE)
+        expected_words = device_half.cpu().view(torch.int16).clone()
+        self.assertTrue(torch.isnan(expected_words.view(torch.float16)[0, 3]))
+        self.assertEqual(expected_words[1, 3].item(), -32768)
+        code, out = code_and_output(
+            scatter_none, (device_half, idx), block_sizes=[128, 128]
+        )
+        self.assertIn("values.bitcast(jnp.int16)[:, :]", code)
+        self.assertIn("out.bitcast(jnp.int16)[:, :] =", code)
+        self.assertEqual(out.dtype, torch.float16)
+        actual_words = out.cpu().view(torch.int16)[idx.cpu().long()]
+        torch.testing.assert_close(actual_words, expected_words, rtol=0, atol=0)
