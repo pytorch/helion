@@ -1369,6 +1369,25 @@ def _input_tensors_laid_out_as(
         return False
 
 
+def _shared_global_layout(value: object) -> Hashable:
+    """Read a global sharing a cell's symbols without running layout overrides."""
+    if not (
+        isinstance(value, torch.Tensor)
+        and _captured_tensor_is_plain(value)
+        and _holds_none_of_its_own(value, "storage_offset")
+    ):
+        return None
+    with torch._C.DisableTorchFunction():
+        if _tensor_layout(value) is not torch.strided:
+            return None
+        return (
+            _tensor_dtype(value),
+            _native_device(value),
+            _captured_tensor_metadata((), value),
+            _tensor_storage_offset(value),
+        )
+
+
 def _input_tensor_aliases(
     values: Sequence[object], *, by_storage: bool = False
 ) -> tuple[Hashable, ...] | None:
@@ -1830,11 +1849,12 @@ class _SpecializationAlias:
 class PreparedMetadataSpecializationExtractor:
     """Specialization read from input tensor metadata.
 
-    Exact metadata, which ``_make_prepared_arg_guard`` checks, implies its
-    result unless it reads a storage offset (``_implied_by_exact_metadata``).
+    Exact argument metadata can omit a storage offset or a tensor a
+    callable record selects through its closure (``_implied_by_exact_metadata``).
     """
 
     extractor: Callable[[Sequence[object]], Hashable]
+    per_call: bool = False
 
     def __call__(self, args: Sequence[object]) -> Hashable:
         return self.extractor(args)
@@ -1901,6 +1921,19 @@ class _HostModesTrustedExtractor:
         return host_modes_trusted()
 
 
+def _needs_closure_replay(env: CompileEnvironment, source: Source) -> bool:
+    """Check every cell owner, including cells holding containers or functions."""
+    while isinstance(source, (AttrSource, GetItemSource)):
+        if (
+            isinstance(source, AttrSource)
+            and source.member == "__closure__"
+            and source.base not in env.pinned_closure_owners
+        ):
+            return True
+        source = source.base
+    return False
+
+
 def _implied_by_exact_metadata(
     extractor: Callable[[Sequence[object]], Hashable],
 ) -> bool:
@@ -1912,7 +1945,10 @@ def _implied_by_exact_metadata(
     dynamic-shape compile), so a guard fact over a storage-offset symbol is
     evaluated on every call like pointer alignment and scalar values.
     """
-    if not isinstance(extractor, PreparedMetadataSpecializationExtractor):
+    if (
+        not isinstance(extractor, PreparedMetadataSpecializationExtractor)
+        or extractor.per_call
+    ):
         return False
     inner = extractor.extractor
     return not (
@@ -7861,6 +7897,7 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                             constexpr_args,
                             rewrite_ast=rewrite_ast,
                         )
+                        self.env.key_traced_zeros()
                 except Exception:
                     config = self.env.config_spec.default_config()
                     self.maybe_log_repro(log.warning, args, config=config)
@@ -9366,8 +9403,18 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         tensor_descriptor_alignment_guards = getattr(
             self.env, "tensor_descriptor_alignment_guards", {}
         )
+        # A callable record can select a tensor of another rank even
+        # when the metadata of every field is unchanged. Key the rank
+        # as well, so a new axis can change the helper's control flow.
+        rank_sources = [
+            source
+            for source in self.env.rank_checked_sources
+            if _needs_closure_replay(self.env, source)
+            and _is_supported_tensor_input_source(source, allow_closures=True)
+        ]
         if (
-            not self.env.specialized_vars
+            not rank_sources
+            and not self.env.specialized_vars
             and not self.env.specialized_strides
             and not tensor_descriptor_layout_guards
             and not tensor_descriptor_alignment_guards
@@ -9377,22 +9424,23 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             return []
 
         def make_extractor(
-            v: Source, *, captured: bool = False
+            v: Source, *, captured: bool = False, allow_closures: bool = False
         ) -> Callable[[Sequence[object]], Hashable]:
-            """Read ``v`` from a call's arguments.  ``captured`` also admits
-            a tensor that a callable argument captures, through its closure
-            cell, as the generated host code reads it: for the sources of a
-            runtime input specialization alone.  A specialized size or
-            stride of such a tensor stays refused: the prepared paths skip
-            those extractors where the argument guard pins the tensor's
-            metadata, which it does not behind a callable record
-            (KNOWN_GAPS.md, callable-record-closure-not-keyed)."""
+            """Read a source from the caller's arguments. A runtime input
+            specialization can use the captured tensor itself. A helper
+            that took a stride as an integer must also replay the closure
+            leading to that stride. Other specialized sizes still need an
+            ordinary argument source."""
             if isinstance(v, TensorPropertySource):
                 index = v.idx
                 if index is None:
                     # A storage offset: neither a size nor a stride.
                     raise exc.SpecializeArgType(v)
-                inner = make_extractor(v.base, captured=captured)
+                inner = make_extractor(
+                    v.base,
+                    captured=captured,
+                    allow_closures=v in self.env.specialized_strides,
+                )
                 if v.prop == TensorProperty.SIZE:
 
                     def size_extractor(
@@ -9401,7 +9449,12 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                         _index: int = index,
                     ) -> Hashable:
                         result = _inner(args)
-                        return cast("torch.Tensor", result).size(_index)
+                        if (
+                            not isinstance(result, torch.Tensor)
+                            or not -result.ndim <= _index < result.ndim
+                        ):
+                            return None
+                        return result.size(_index)
 
                     return size_extractor
                 if v.prop == TensorProperty.STRIDE:
@@ -9412,17 +9465,24 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                         _index: int = index,
                     ) -> Hashable:
                         result = _inner(args)
-                        return cast("torch.Tensor", result).stride(_index)
+                        if (
+                            not isinstance(result, torch.Tensor)
+                            or not -result.ndim <= _index < result.ndim
+                        ):
+                            return None
+                        return result.stride(_index)
 
                     return stride_extractor
                 raise exc.SpecializeArgType(v)
             if isinstance(v, AttrSource):
                 if not (
-                    _is_supported_tensor_input_source(v)
+                    _is_supported_tensor_input_source(v, allow_closures=allow_closures)
                     or (captured and _is_captured_tensor_input_source(v))
                 ):
                     raise exc.SpecializeArgType(v)
-                inner = make_extractor(v.base, captured=captured)
+                inner = make_extractor(
+                    v.base, captured=captured, allow_closures=allow_closures
+                )
 
                 def attribute_extractor(
                     args: Sequence[object],
@@ -9435,7 +9495,9 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             if isinstance(v, GetItemSource):
                 if not isinstance(v.index, (int, str)) or v.index_is_slice:
                     raise exc.SpecializeArgType(v)
-                inner = make_extractor(v.base, captured=captured)
+                inner = make_extractor(
+                    v.base, captured=captured, allow_closures=allow_closures
+                )
 
                 def getitem_extractor(
                     args: Sequence[object],
@@ -9467,6 +9529,23 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         extractors: list[
             tuple[Hashable | None, Callable[[Sequence[object]], Hashable]]
         ] = []
+        for source in sorted(rank_sources, key=repr):
+
+            def rank_extractor(
+                args: Sequence[object], _source: Source = source
+            ) -> Hashable:
+                roots = dict(zip(arg_name_to_index, args, strict=False))
+                tensor = _replay_tensor_input_source(_source, roots)
+                return tensor.ndim if isinstance(tensor, torch.Tensor) else None
+
+            extractors.append(
+                (
+                    ("helper_rank", source),
+                    PreparedMetadataSpecializationExtractor(
+                        rank_extractor, per_call=True
+                    ),
+                )
+            )
         extracted_strides: set[TensorPropertySource] = set()
         # The singleton sizes that a guard fact of this binding pins to a
         # constant: an equality that holds at the bind.  One that does not
@@ -9496,7 +9575,9 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             source = sources[0]
             extractor = make_extractor(source)
             if isinstance(source, TensorPropertySource):
-                extractor = PreparedMetadataSpecializationExtractor(extractor)
+                extractor = PreparedMetadataSpecializationExtractor(
+                    extractor, per_call=_needs_closure_replay(self.env, source.base)
+                )
             extractors.append((("value", source), extractor))
             if (
                 isinstance(source, TensorPropertySource)
@@ -9510,7 +9591,10 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             extractors.append(
                 (
                     ("value", source),
-                    PreparedMetadataSpecializationExtractor(make_extractor(source)),
+                    PreparedMetadataSpecializationExtractor(
+                        make_extractor(source),
+                        per_call=_needs_closure_replay(self.env, source.base),
+                    ),
                 )
             )
         candidate_configs: tuple[Config, ...] | None
@@ -9831,10 +9915,22 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         )
         param_names = tuple(self.kernel.signature.parameters)
         facts: dict[_GuardedInputFact, None] = {}
+        # Literal strides have no symbol, and a lifted callable in
+        # fake_args has the wrapper's cells. Replay these checks directly
+        # on the original arguments, just like symbolic zero predicates.
+        zeros = self.env.input_zero_checks.keys() - self.env.specialized_strides
+        zeros.difference_update(
+            sources[symbol]
+            for symbol in self.env.specialized_vars - self.env.singleton_vars
+            if symbol in sources
+        )
         for symbol, expr, equal in relations:
             if (quantity := guarded_quantity(symbol)) is None:
                 continue
             lhs, block = quantity
+            if not block and expr == 0 and equal:
+                zeros.add(sources[symbol])
+                continue
             free_symbols = sorted(
                 {
                     cast("sympy.Symbol", free)
@@ -9843,18 +9939,70 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                 key=str,
             )
             if lhs.free_symbols and all(free in sources for free in free_symbols):
+                bindings = tuple((free, sources[free]) for free in free_symbols)
+                if isinstance(lhs, sympy.Symbol) and lhs == symbol and expr == 0:
+                    lhs = sympy.Symbol(lhs.name, integer=True)
+                    bindings = ((lhs, sources[symbol]),)
                 facts.setdefault(
                     _GuardedInputFact(
                         lhs,
                         expr,
-                        tuple((free, sources[free]) for free in free_symbols),
+                        bindings,
                         block,
                         equal,
                         param_names,
                     )
                 )
+        # The same property can have different symbol names and assumptions
+        # on different traces. Publish one predicate per input path.
+        for source in zeros:
+            facts.setdefault(
+                _GuardedInputFact(
+                    _ZERO_INPUT,
+                    sympy.Integer(0),
+                    ((_ZERO_INPUT, source),),
+                    False,
+                    True,
+                    param_names,
+                )
+            )
+        for alias, original in self.env.aliased_input_properties.items():
+            if isinstance(original, sympy.Integer):
+                facts.setdefault(
+                    _GuardedInputFact(
+                        _CAPTURED_PROPERTY,
+                        original,
+                        ((_CAPTURED_PROPERTY, alias),),
+                        False,
+                        True,
+                        param_names,
+                    )
+                )
+                continue
+            facts.setdefault(
+                _GuardedInputFact(
+                    _INPUT_PROPERTY,
+                    _CAPTURED_PROPERTY,
+                    ((_INPUT_PROPERTY, original), (_CAPTURED_PROPERTY, alias)),
+                    False,
+                    True,
+                    param_names,
+                )
+            )
+        for (lhs, rhs), bindings in self.env.helper_layout_conditions.items():
+            # A helper can decide a comparison in Python before torch
+            # records a guard. Replay the decision on the original cells.
+            facts.setdefault(
+                _GuardedInputFact(lhs, rhs, bindings, False, True, param_names)
+            )
         return [
-            PreparedMetadataSpecializationExtractor(fact)
+            PreparedMetadataSpecializationExtractor(
+                fact,
+                per_call=any(
+                    _needs_closure_replay(self.env, source.base)
+                    for _, source in fact.sources
+                ),
+            )
             for fact in sorted(facts, key=repr)
         ]
 
@@ -11978,6 +12126,8 @@ def tensor_property_value(
     if source.prop == TensorProperty.STORAGE_OFFSET:
         return int(tensor.storage_offset())
     assert source.idx is not None
+    if not -tensor.ndim <= source.idx < tensor.ndim:
+        return None
     if source.prop == TensorProperty.SIZE:
         return int(tensor.size(source.idx))
     return int(tensor.stride(source.idx))
@@ -11989,6 +12139,11 @@ def evaluate_sympy_expr(expr: sympy.Expr, values: dict[sympy.Symbol, int]) -> in
     if isinstance(expr, sympy.Integer):
         return int(expr)
     return int(expr.xreplace(values))
+
+
+_ZERO_INPUT = sympy.Symbol("input_property", integer=True)
+_INPUT_PROPERTY = sympy.Symbol("input_layout", integer=True)
+_CAPTURED_PROPERTY = sympy.Symbol("captured_layout", integer=True)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -12028,6 +12183,10 @@ class _GuardedInputFact:
 
     def bound_value(self, env: CompileEnvironment) -> Hashable:
         """This fact at ``env``'s bind-time hints (None when not recoverable)."""
+        if self.lhs == _ZERO_INPUT:
+            source = self.sources[0][1]
+            if source in env.input_zero_checks:
+                return env.input_zero_checks[source]
         symbols = {
             source: symbol
             for symbol, sources in env.shape_env.var_to_sources.items()
@@ -12036,8 +12195,13 @@ class _GuardedInputFact:
         hints = shape_env_var_hints(env.shape_env)
         values: dict[sympy.Symbol, int] = {}
         for symbol, source in self.sources:
+            # Aliased captures only have a hint at the original source.
+            original = env.aliased_input_properties.get(source, source)
+            if isinstance(original, sympy.Integer):
+                values[symbol] = int(original)
+                continue
             if (
-                bound_symbol := symbols.get(source)
+                bound_symbol := symbols.get(original)
             ) is None or bound_symbol not in hints:
                 return None
             values[symbol] = int(hints[bound_symbol])

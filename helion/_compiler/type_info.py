@@ -7,10 +7,12 @@ import copy
 import dataclasses
 import functools
 from inspect import getattr_static
+from inspect import getsource
 from itertools import starmap
 import math
 import operator
 import re
+from textwrap import dedent
 import types
 from typing import TYPE_CHECKING
 from typing import Any
@@ -28,6 +30,7 @@ from torch.fx.experimental import proxy_tensor
 from torch.fx.experimental.symbolic_shapes import GuardOnDataDependentSymNode
 from torch.fx.experimental.symbolic_shapes import free_symbols
 from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
+from torch.overrides import TorchFunctionMode
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_leaves
 from torch.utils._pytree import tree_map_only
@@ -42,6 +45,7 @@ except ImportError:  # older torch has no effect query: torch.ops calls stay opa
     _get_effect = None
 
 from .. import exc
+from .._utils import _read_cell
 from .._utils import cdiv
 from .._utils import next_power_of_2
 from ..autotuner.config_fragment import _BUILTIN_TUNABLE_FRAGMENTS
@@ -78,6 +82,7 @@ from .fragment_call import guard_fragment_call_input
 from .host_function import HostFunction
 from .host_function import NoCurrentFunction
 from .host_function import SymbolOrigin
+from .lift_closures import lift_closures
 from .symbolic_method_checks import checked_first
 from .tensor_utils import host_dispatch_mode
 from .tensor_utils import host_modes_trusted
@@ -102,6 +107,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from typing_extensions import Self
 
+    from torch._guards import Source
     from torch._ops import OpOverload
     from torch._ops import OpOverloadPacket
 
@@ -681,6 +687,528 @@ def _held_symbols(
                 [getattr(leaf, field.name) for field in fields], holders
             )
     return held
+
+
+def host_tensor_stride(
+    tensor: torch.Tensor,
+    origin: Origin | None,
+    source: Source | None,
+    dim: int | None = None,
+) -> int | torch.SymInt | tuple[int | torch.SymInt, ...]:
+    host = HostFunction.current()
+    env = CompileEnvironment.current()
+
+    def symbolic(value: int | torch.SymInt, axis: int) -> int | torch.SymInt:
+        known = env.known_stride(tensor, axis)
+        if known is not None:
+            # A stride that every call has stays the literal that type
+            # propagation gave it (``stride_type``).
+            return known
+        result = (
+            env.input_symint(
+                value, TensorPropertySource(source, TensorProperty.STRIDE, axis)
+            )
+            if source is not None
+            else env.cached_create_unbacked_symint(
+                ("host_tensor_stride", id(tensor), axis), env.size_hint(value)
+            )
+        )
+        # A host helper can run before the first grid, when the locals
+        # (including its result) have not yet been given host names.
+        if origin is not None and isinstance(result, torch.SymInt):
+            host.expr_to_origin[result._sympy_()] = SymbolOrigin(
+                TensorStrideOrigin(origin, axis), fake_value=tensor
+            )
+        return result
+
+    if dim is None:
+        return tuple(
+            symbolic(value, axis) for axis, value in enumerate(tensor.stride())
+        )
+    value = tensor.stride(dim)
+    return symbolic(value, dim % tensor.ndim)
+
+
+_HELPER_METADATA = frozenset(
+    {"stride", "size", "numel", "storage_offset", "shape", "ndim"}
+)
+
+
+@functools.lru_cache(maxsize=256)
+def _stride_helper_body(code: types.CodeType) -> tuple[ast.AST, ...]:
+    """Inspect the code we call, without following user __wrapped__ attributes."""
+    try:
+        tree = ast.parse(dedent(getsource(code)))
+    except (OSError, TypeError, SyntaxError):
+        return ()
+    if code.co_name == "<lambda>":
+        lambdas = [node for node in ast.walk(tree) if isinstance(node, ast.Lambda)]
+        return (lambdas[0].body,) if len(lambdas) == 1 else ()
+    match tree.body:
+        case [ast.FunctionDef(name=name, body=body)] if name == code.co_name:
+            return tuple(body)
+    return ()
+
+
+def _is_stride_arithmetic(fn: types.FunctionType) -> bool:
+    """Allow arithmetic on known operands and direct metadata reads.
+
+    Check each callee separately. Passing a stride to an unknown call can
+    expose its type even in a helper that also calls native tensor methods.
+    """
+    code = fn.__code__
+    body = _stride_helper_body(code)
+    if (
+        not body
+        or type(fn.__globals__) is not dict
+        or type(fn.__builtins__) is not dict
+    ):
+        return False
+
+    local_names = {*code.co_varnames, *code.co_freevars}
+
+    def global_value(node: ast.expr) -> object:
+        if isinstance(node, ast.Name) and node.id not in local_names:
+            return fn.__globals__.get(node.id, fn.__builtins__.get(node.id))
+        if isinstance(node, ast.Attribute):
+            owner = global_value(node.value)
+            if (
+                owner is torch
+                or owner is _NATIVE_TENSOR_CLASS
+                or any(type(owner) is cls for cls in _TORCH_OPS_LOOKUP_TYPES)
+            ):
+                return getattr_static(owner, node.attr, None)
+        return None
+
+    def dimension(node: ast.expr) -> bool:
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+            node = node.operand
+        return isinstance(node, ast.Constant) and type(node.value) is int
+
+    def arithmetic(node: ast.AST) -> bool:
+        match node:
+            case ast.Constant(value=value):
+                return type(value) in (int, float, bool)
+            case ast.Name(id=name):
+                return name in local_names
+            case ast.Subscript(value=value, slice=index):
+                return arithmetic(value) and dimension(index)
+            case ast.Attribute(value=value, attr="shape" | "ndim"):
+                return arithmetic(value)
+            case ast.Call(func=func, args=args, keywords=keywords):
+                callee = global_value(func)
+                if any(callee is op for op in (min, max, abs, sum)):
+                    return not keywords and all(map(arithmetic, args))
+                if args and any(callee is read for read in _STRIDE_READS):
+                    receiver, *dims = args
+                elif isinstance(func, ast.Attribute) and func.attr in _HELPER_METADATA:
+                    receiver, dims = func.value, args
+                else:
+                    return False
+                return (
+                    arithmetic(receiver)
+                    and all(map(dimension, dims))
+                    and all(kw.arg == "dim" and dimension(kw.value) for kw in keywords)
+                )
+            case ast.Assign(targets=[ast.Name()], value=value):
+                return arithmetic(value)
+            case ast.Expr(value=ast.Constant(value=str())):
+                return True  # docstring
+            case ast.Return(value=ast.expr() as value):
+                return arithmetic(value)
+            case ast.Compare(ops=ops) if any(
+                isinstance(op, (ast.Is, ast.IsNot, ast.In, ast.NotIn)) for op in ops
+            ):
+                return False
+            case (
+                ast.BinOp()
+                | ast.UnaryOp()
+                | ast.BoolOp()
+                | ast.Compare()
+                | ast.If()
+                | ast.IfExp()
+            ):
+                return all(
+                    arithmetic(child)
+                    for child in ast.iter_child_nodes(node)
+                    if isinstance(child, (ast.expr, ast.stmt))
+                )
+            case _:
+                return False
+
+    return all(map(arithmetic, body))
+
+
+_STRIDE_READS = (
+    torch._C.TensorBase.__dict__["stride"],
+    torch.ops.aten.stride,
+    torch.ops.aten.stride.default,
+    torch.ops.aten.stride.int,
+    torch.ops.aten.sym_stride,
+    torch.ops.aten.sym_stride.default,
+    torch.ops.aten.sym_stride.int,
+)
+
+
+_OFFSET_READS = (
+    torch._C.TensorBase.__dict__["storage_offset"],
+    torch.ops.aten.storage_offset,
+    torch.ops.aten.storage_offset.default,
+    torch.ops.aten.sym_storage_offset,
+    torch.ops.aten.sym_storage_offset.default,
+)
+
+
+def storage_offset_receiver(
+    func: object, args: Sequence[_T], kwargs: dict[str, _T] | dict[str | int, _T]
+) -> _T | None:
+    # aten.storage_offset calls a concrete-only C++ accessor, which fails
+    # even on a scalar once its offset is symbolic. Trace all spellings
+    # with the tensor method, which also accepts a symbolic layout.
+    if any(func is read for read in _OFFSET_READS):
+        if len(args) == 1 and not kwargs:
+            return args[0]
+        if (
+            not args
+            and kwargs.keys() == {"self"}
+            and func is not torch.Tensor.storage_offset
+        ):
+            return kwargs["self"]
+    return None
+
+
+class _HelperTensorProperties(TorchFunctionMode):
+    """Watch Python helpers' metadata reads, including lifted captures."""
+
+    def __init__(
+        self,
+        env: CompileEnvironment,
+        helper: types.FunctionType,
+        args: list[object],
+        kwargs: dict[str, object],
+    ) -> None:
+        super().__init__()
+        self.env = env
+        self.helper = helper
+        self.args = args
+        self.kwargs = kwargs
+        self.strides = env.helper_stride_symbols
+        self.read_offset = False
+        self.layout_reads: list[sympy.Symbol] = []
+        self.zero_tests: set[sympy.Symbol] = set()
+
+    def compare(self, value: torch.SymInt, other: object) -> None:
+        if not self.layout_reads or self.env.lifting_capture:
+            return
+        # A positive size's comparison with zero can fold before the
+        # SymBool carries any record of its operand.
+        if (
+            type(other) is int
+            and other == 0
+            and value.node.shape_env is self.env.shape_env
+            and isinstance(symbol := value.node.expr, sympy.Symbol)
+            and symbol in self.layout_reads
+        ):
+            self.zero_tests.add(symbol)
+            self.env.key_scalar_zero(value, offsets=True)
+            return
+        # Comparing two aliases can fold to a constant too, even after
+        # a zero test of the very same read. Observe both operands first.
+        self.use_number(value)
+        if isinstance(other, torch.SymInt):
+            self.use_number(other)
+
+    def use_number(self, value: torch.SymInt) -> None:
+        # A helper can both test a value and use it as an integer.
+        if self.layout_reads and value.node.shape_env is self.env.shape_env:
+            self.env.helper_layout_reads.update(
+                _symint_free_symbols(value, original=True).intersection(
+                    self.layout_reads
+                )
+            )
+
+    def observe_layout(self, *values: object) -> None:
+        self.env.key_scalar_zero(*values)
+        for value in values:
+            if isinstance(value, torch.SymInt):
+                self.layout_reads.extend(_symint_free_symbols(value, original=True))
+
+    def guard_layout(self, result: object) -> None:
+        # A lone read used to return a flag needs the zero checks on
+        # both paths, not equality of two positive values. In arithmetic
+        # even a constant SymInt can be the difference of two aliases.
+        if (
+            len(self.layout_reads) == 1
+            and self.layout_reads[0] in self.zero_tests
+            and type(result) in (bool, int, torch.SymBool)
+            # An argument carrying the same symbol can cancel the read
+            # before any comparison sees it, as in m - n == 0.
+            and self.layout_reads[0]
+            not in _held_symbols((self.args, self.kwargs), proxy_tensor.py_sym_types)
+        ):
+            return
+        self.env.helper_layout_reads.update(self.layout_reads)
+
+    def check_truth(self, value: torch.SymBool) -> None:
+        # Compound comparisons can leave no replacement for any single
+        # symbol. A profiler can also suppress guards entirely.
+        self.env.key_scalar_zero(value)
+        if value.node.shape_env is not self.env.shape_env:
+            return
+        expr = value.node.expr
+        if (
+            isinstance(expr, (sympy.Eq, sympy.Ne, sympy.Gt, sympy.Le))
+            and expr.rhs == 0
+            or isinstance(expr, (sympy.Lt, sympy.Ge))
+            and expr.rhs == 1
+        ) and isinstance(expr.lhs, sympy.Symbol):
+            # The zero key is sufficient, including for max(stride, 1).
+            self.zero_tests.add(expr.lhs)
+            return
+        if self.layout_reads and not expr.free_symbols.isdisjoint(self.layout_reads):
+            self.env.key_helper_layout_condition(expr)
+        for symbol in self.strides.intersection(expr.free_symbols):
+            self.env.specialize_helper_stride(symbol)
+
+    @functools.cached_property
+    def _symbolic_strides(self) -> bool:
+        # Keep simple metadata arithmetic symbolic. An opaque Python use
+        # can observe even type(stride) or f"{stride}", neither of which a
+        # SymInt can intercept. Give it a guarded int. Inspect only helpers
+        # that actually read a stride, looking through our own lift wrapper.
+        fn = self.helper
+        if fn.__globals__ is lift_closures.__globals__:
+            fn = vars(fn).get("__wrapped__", fn)
+        # Even an exact Tensor can shadow a method on the instance. Check
+        # the descriptors without invoking them, including on defaults and
+        # the original cells of a lifted closure.
+        used = _HELPER_METADATA.intersection(fn.__code__.co_names)
+
+        def known(value: object) -> bool:
+            if type(value) is tuple:
+                return all(known(item) for item in value)
+            if type(value) is _NATIVE_TENSOR_CLASS or type(value) is FakeTensor:
+                return all(
+                    getattr_static(value, name, None)
+                    is torch._C.TensorBase.__dict__[name]
+                    for name in used
+                )
+            return any(
+                type(value) is cls
+                for cls in (torch.SymInt, int, float, bool, type(None))
+            )
+
+        return all(
+            known(arg)
+            for arg in (
+                *self.args,
+                *self.kwargs.values(),
+                *(fn.__defaults__ or ()),
+                *(fn.__kwdefaults__ or {}).values(),
+                *(_read_cell(cell)[1] for cell in fn.__closure__ or ()),
+            )
+        ) and _is_stride_arithmetic(fn)
+
+    def stride_argument(self, value: object, *, index: bool = False) -> object:
+        # A helper can pass its stride to another helper. The consumer
+        # determines whether this is still arithmetic or needs an int.
+        if (
+            self.strides
+            and isinstance(value, torch.SymInt)
+            and value.node.shape_env is self.env.shape_env
+            and (symbols := _symint_free_symbols(value))
+            and symbols <= self.strides
+            and (index or not self._symbolic_strides)
+        ):
+            for symbol in symbols:
+                self.env.specialize_helper_stride(symbol)
+            return self.env.size_hint(value)
+        return value
+
+    def __torch_function__(
+        self,
+        func: Callable[..., Any],
+        types: tuple[type, ...],
+        args: tuple[Any, ...] = (),
+        kwargs: dict[str, Any] | None = None,
+    ) -> object:
+        kwargs = kwargs or {}
+        if self.env.lifting_capture:
+            return func(*args, **kwargs)
+        tensor = storage_offset_receiver(func, args, kwargs)
+        if (
+            isinstance(tensor, torch.Tensor)
+            and self.env.fake_mode.is_our_fake(tensor)
+            and tensor.layout == torch.strided
+        ):
+            self.read_offset = True
+            named = HostFunction.current().compiler_state.named_tensor(tensor)
+            result = named.storage_offset()
+        else:
+            result = func(*args, **kwargs)
+        reads_stride = any(func is read for read in _STRIDE_READS)
+        # An empty shape or stride and a plain integer rank leave no
+        # symbols to observe. Remember a direct read of a helper's cell
+        # even when the helper receives no tensor arguments.
+        if reads_stride or isinstance(result, (torch.Size, torch.SymInt, int, list)):
+            receiver = args[0] if args else kwargs.get("self", kwargs.get("input"))
+            if (
+                isinstance(receiver, torch.Tensor)
+                and not isinstance(receiver, Tile)
+                and (source := self.env.input_sources.get(receiver)) is not None
+            ):
+                self.env.rank_checked_sources.add(source)
+        if reads_stride:
+            tensor = args[0] if args else kwargs["self"]
+            dim = args[1] if len(args) > 1 else kwargs.get("dim")
+            env = self.env
+            if not env.fake_mode.is_our_fake(tensor) or tensor.layout != torch.strided:
+                return result
+            host = HostFunction.current()
+            tensor = host.compiler_state.named_tensor(tensor)
+            # Use the same independent stride as an explicit x.stride(i) in
+            # the kernel. The fake can have a literal stride of one, or a
+            # stride expressed in terms of an unrelated size.
+            if (
+                (dim is None or type(dim) is int)
+                and (source := env.input_sources.get(tensor)) is not None
+                and not env.tensor_has_runtime_layout(tensor)
+            ):
+                strides = host_tensor_stride(
+                    tensor, host.tensor_to_origin.get(tensor), source, dim
+                )
+                values = strides if isinstance(strides, tuple) else (strides,)
+                env.key_scalar_zero(*values)
+                for value in values:
+                    if isinstance(value, torch.SymInt) and isinstance(
+                        symbol := _symint_expr(value), sympy.Symbol
+                    ):
+                        self.strides.add(symbol)
+                if not isinstance(strides, tuple):
+                    return self.stride_argument(strides)
+                items = map(self.stride_argument, strides)
+                return list(items) if isinstance(result, list) else tuple(items)
+            env.key_helper_view_strides(tensor)
+        elif isinstance(result, torch.SymInt):
+            self.observe_layout(result)
+        elif isinstance(result, torch.Size) or (
+            type(result) is list
+            and (
+                func is torch.ops.aten.sym_size
+                or func is torch.ops.aten.sym_size.default
+            )
+        ):
+            # x.shape and x.size() return a Size, aten.sym_size a list.
+            self.observe_layout(*result)
+        return result
+
+
+@contextlib.contextmanager
+def helper_zero_guards(
+    env: CompileEnvironment,
+    helper: types.FunctionType,
+    args: list[object],
+    kwargs: dict[str, object],
+    leaves: Sequence[object] | None = None,
+) -> Iterator[tuple[list[object], dict[str, object], _HelperTensorProperties]]:
+    # A Python helper can do scalar arithmetic on its arguments, including
+    # sizes it reads from a tensor itself.
+    if leaves is None:
+        leaves = tree_leaves((args, kwargs))
+    env.key_scalar_zero(*leaves)
+    for leaf in leaves:
+        if isinstance(leaf, torch.Tensor) and not isinstance(leaf, Tile):
+            env.key_scalar_zero(*leaf.size())
+            if (source := env.input_sources.get(leaf)) is not None:
+                env.rank_checked_sources.add(source)
+
+    with contextlib.ExitStack() as stack:
+        reads = stack.enter_context(_HelperTensorProperties(env, helper, args, kwargs))
+        # Even arithmetic can implicitly call __index__ (sequence * stride).
+        # Install the check before the call, alongside the truth checks.
+        # Preserve the type pass's refusal for every other symbol.
+        original_index = torch.SymInt.__index__
+
+        def index(value: torch.SymInt) -> int:
+            reads.use_number(value)
+            result = reads.stride_argument(value, index=True)
+            return result if type(result) is int else original_index(value)
+
+        stack.enter_context(patch.object(torch.SymInt, "__index__", index))
+        if reads.strides:
+            # A previous helper may have returned a stride inside a record.
+            # Rebuild only containers with a converted leaf, once per object
+            # even when several arguments share it.
+            memo: dict[int, object] = {}
+
+            def convert(arg: object) -> object:
+                if id(arg) not in memo:
+                    memo[id(arg)] = rebuild(arg)
+                return memo[id(arg)]
+
+            def changed(items: tuple[object, ...]) -> tuple[object, ...] | None:
+                converted = tuple(map(convert, items))
+                if any(
+                    old is not new for old, new in zip(items, converted, strict=True)
+                ):
+                    return converted
+                return None
+
+            def rebuild(arg: object) -> object:
+                if type(arg) is slice:
+                    if parts := changed((arg.start, arg.stop, arg.step)):
+                        return slice(*parts)
+                elif type(arg) is dict:
+                    if values := changed(tuple(arg.values())):
+                        return dict(zip(arg, values, strict=True))
+                elif type(arg) is list:
+                    if values := changed(tuple(arg)):
+                        return list(values)
+                elif type(arg) is torch.Size:
+                    if values := changed(tuple(arg)):
+                        return torch.Size(cast("tuple[int, ...]", values))
+                elif type(arg) is tuple:
+                    return changed(arg) or arg
+                elif isinstance(arg, tuple) and hasattr(type(arg), "_fields"):
+                    if values := changed(tuple(tuple.__iter__(arg))):
+                        return tuple.__new__(type(arg), values)
+                elif dataclasses.is_dataclass(arg) and not isinstance(arg, type):
+                    fields = dataclasses.fields(arg)
+                    if values := changed(tuple(getattr(arg, f.name) for f in fields)):
+                        # As in to_fake, preserve frozen and init=False fields
+                        # without re-running the record's constructor.
+                        result = object.__new__(type(arg))
+                        for field, item in zip(fields, values, strict=True):
+                            object.__setattr__(result, field.name, item)
+                        return result
+                else:
+                    return reads.stride_argument(arg)
+                return arg
+
+            args = [convert(arg) for arg in args]
+            kwargs = {k: convert(v) for k, v in kwargs.items()}
+        # Lifting can discover aliases inside the call. Install the checks
+        # before entering user contexts, and restore them in reverse order.
+        for name in ("__eq__", "__ne__", "__gt__", "__le__", "__lt__", "__ge__"):
+            method = getattr(torch.SymInt, name)
+            stack.enter_context(
+                patch.object(torch.SymInt, name, checked_first(method, reads.compare))
+            )
+        stack.enter_context(
+            patch.object(
+                torch.SymInt,
+                "__int__",
+                checked_first(torch.SymInt.__int__, reads.use_number),
+            )
+        )
+        for name in ("__bool__", "__int__"):
+            method = getattr(torch.SymBool, name)
+            stack.enter_context(
+                patch.object(
+                    torch.SymBool, name, checked_first(method, reads.check_truth)
+                )
+            )
+        yield args, kwargs, reads
 
 
 # The ops that lay a tensor out by strides, or by steps, of the caller's.
@@ -1705,11 +2233,22 @@ class TensorType(TypeInfo):
 
     def populate_symbol_origins(self, origin: Origin) -> None:
         shape_env = CompileEnvironment.current().shape_env
-        expr_to_origin = HostFunction.current().expr_to_origin
-        tensor_to_origin = HostFunction.current().tensor_to_origin
+        host = HostFunction.current()
+        expr_to_origin = host.expr_to_origin
+        tensor_to_origin = host.tensor_to_origin
+        explicit = self.origin.is_argument() and not self.origin.needs_rename()
+        if explicit:
+            # Keep the live input name even if a host assignment has
+            # rebound the parameter itself.
+            host.compiler_state.input_layout_origins.setdefault(self.fake_value, origin)
+        # A cell can be lifted before the first grid names the inputs.
+        # Its operand is resolved in the helper. Even a deeply nested
+        # input must supply the ordinary device operand outside it.
+        current = tensor_to_origin.get(self.fake_value)
         if (
-            self.fake_value not in tensor_to_origin
-            or origin.depth() < tensor_to_origin[self.fake_value].depth()
+            current is None
+            or origin.depth() < current.depth()
+            or (explicit and current.is_argument() and current.needs_rename())
         ):
             tensor_to_origin[self.fake_value] = origin
         for i, size in enumerate(self.fake_value.size()):
@@ -2305,6 +2844,10 @@ class CallableType(LiteralType):
             and origin.is_device()
         ):
             raise exc.UnsupportedSplitOperation(op="torch.tensor_split")
+        if isinstance(
+            receiver := storage_offset_receiver(self.value, args, kwargs), TensorType
+        ):
+            return TypeInfo.from_example(receiver.fake_value.storage_offset(), origin)
         if (
             self.value is torch.Tensor.stride
             and args
@@ -2522,6 +3065,9 @@ class CallableType(LiteralType):
             isinstance(leaf, (torch.SymBool, torch.SymInt, torch.SymFloat))
             for leaf in leaves
         )
+        dynamic_helper = (
+            not env.settings.static_shapes and type(self.value) is types.FunctionType
+        )
         if self.value is float and any(map(_compares_loop_symbol, leaves)):
             # ``float()`` of a SymBool is torch's TypeError; raise the error
             # of the other conversions.
@@ -2720,15 +3266,30 @@ class CallableType(LiteralType):
                     _decided_bool_comparisons_refused(f"{self.name}()")
                     if given_symbol
                     else contextlib.nullcontext(),
+                    (
+                        helper_zero_guards(
+                            env, self.value, proxy_args, call_kwargs, leaves
+                        )
+                        if dynamic_helper
+                        else contextlib.nullcontext((proxy_args, call_kwargs, None))
+                    ) as (call_args, call_kw, reads),
                 ):
                     result = _called_on_proxies(
                         self.value,
-                        proxy_args,
-                        call_kwargs,
+                        call_args,
+                        call_kw,
                         origin,
                         self._name_in_torch,
                         host_tensors if origin.is_device() else (),
                     )
+                    if reads is not None:
+                        reads.guard_layout(result)
+                        if origin.is_host() and reads.read_offset:
+                            ExtendedAST.current()[-1]._reads_storage_offset = True
+                if given_symbol and isinstance(
+                    result, (int, float, torch.SymInt, torch.SymFloat, torch.SymBool)
+                ):
+                    env.key_scalar_zero(*leaves, offsets=isinstance(result, bool))
                 if origin.is_host():
                     if not isinstance(
                         self.value,
@@ -4376,6 +4937,8 @@ def host_float_operation(
 
 
 def _eval_unary(op: ast.unaryop, value: object) -> object:
+    if isinstance(value, torch.SymInt) and CompileEnvironment.has_current():
+        CompileEnvironment.current().key_scalar_zero(value)
     result = _eval_unary_impl(op, value)
     result = _preserve_host_float_operation(result, op, (value,))
     if CompileEnvironment.has_current():
@@ -4406,6 +4969,17 @@ def _eval_unary_impl(op: ast.unaryop, value: object) -> object:
 
 
 def _eval_binary(op: ast.operator, left: object, right: object) -> object:
+    # A bare extent divided by a positive literal needs only a
+    # nonnegative numerator. Keep derived block sizes like n // 2
+    # unkeyed. A shifted numerator (n - 1) can change sign at zero.
+    if not (
+        isinstance(op, (ast.FloorDiv, ast.Mod))
+        and isinstance(left, torch.SymInt)
+        and isinstance(left.node.expr, sympy.Symbol)
+        and type(right) is int
+        and right > 0
+    ):
+        _key_scalar_operands(left, right)
     result = _eval_binary_impl(op, left, right)
     result = _preserve_host_float_operation(result, op, (left, right))
     if CompileEnvironment.has_current():
@@ -4413,6 +4987,18 @@ def _eval_binary(op: ast.operator, left: object, right: object) -> object:
             result, _eval_binary_impl, op, (left, right)
         )
     return result
+
+
+def _key_scalar_operands(
+    left: object, right: object, *, comparison: bool = False
+) -> None:
+    if (
+        (isinstance(left, torch.SymInt) or isinstance(right, torch.SymInt))
+        and not isinstance(left, torch.Tensor)
+        and not isinstance(right, torch.Tensor)
+        and CompileEnvironment.has_current()
+    ):
+        CompileEnvironment.current().key_scalar_zero(left, right, offsets=comparison)
 
 
 def _symbool_operand_guards(
@@ -4674,6 +5260,7 @@ def _eval_compare(
     the comparison stands in device code, where it becomes generated code:
     there a comparison of a symbolic bool that sympy would decide is
     refused (``_device_bool_comparison``)."""
+    _key_scalar_operands(left, right, comparison=True)
     result = _eval_compare_impl(op, left, right, device=device)
     if CompileEnvironment.has_current() and isinstance(
         op, (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE)
@@ -4931,6 +5518,8 @@ def _eval_compare_impl(
         converted = tree_leaves(_compared_items(left, right))
     else:
         converted = []
+    if converted and CompileEnvironment.has_current():
+        CompileEnvironment.current().key_scalar_zero(*converted, offsets=True)
     if any(map(_names_loop_symbol, converted)):
         # Python's membership test takes ``bool()`` of each ``==`` it makes:
         # of a loop symbol and an element (``tile.begin in (0, 4)``), or of a

@@ -6,9 +6,11 @@ import ctypes
 import dataclasses
 import errno
 import functools
+import inspect
 import itertools
 import json
 import mmap
+import os
 from pathlib import Path
 import runpy
 import shutil
@@ -42,6 +44,7 @@ from helion._testing import patch_target_facts
 from helion._testing import sharding
 from helion._testing.cute_codegen import CpuRefMode
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import load_generated_module
 from helion._testing.cute_codegen import mock_cuda_unavailable
 from helion._testing.cute_codegen import tcgen05_target
 from helion._testing.sharding import MIN_WEIGHT
@@ -59,6 +62,22 @@ if TYPE_CHECKING:
     from helion._compiler.backend import Backend
 
 pytestmark = pytest.mark.cpu_only
+
+
+def test_generated_module_reloads_equal_length_source(tmp_path):
+    path = tmp_path / "generated_equal_size.py"
+    # A test can render two specializations to the same file within
+    # one clock tick. Triton reads the source of the loaded function.
+    try:
+        for value in (0, 1, 0):
+            source = f"def kernel():\n    return {value}\n"
+            path.write_text(source)
+            os.utime(path, (1_700_000_000, 1_700_000_000))
+            module = load_generated_module(path)
+            assert module.kernel() == value
+            assert inspect.getsource(module.kernel) == source
+    finally:
+        sys.modules.pop(path.stem, None)
 
 
 @onlyBackends(["cute"])

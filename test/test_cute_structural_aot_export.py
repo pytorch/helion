@@ -2100,6 +2100,45 @@ def _listed_rows(w: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _scalar_metadata(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    at_start = bool(x.storage_offset() == 0)
+    for i in hl.grid(out.size(0)):
+        out[i] = max(x.size(0), 1) + at_start
+    return out
+
+
+def test_export_selects_the_zero_predicates_of_each_binding(tmp_path: Path) -> None:
+    # Packet residues are identical for all three inputs.
+    policy = CuteStructuralPolicy()
+    kernel = helion.aot_kernel(
+        _relocate(_scalar_metadata, tmp_path),
+        backend="cute",
+        static_shapes=False,
+        cute_structural_policy=policy,
+    )
+    x = torch.empty(16)
+    out = torch.empty(4, dtype=torch.int32)
+    model = tmp_path / "model.py"
+    path = policy_path(tmp_path / f"original_{kernel.name}_standalone.py", policy)
+    cases = [(value, out) for value in (x[8:], x[:8], x[:0])]
+    sources = []
+    for args in cases:
+        bound = kernel._bind_isolated(args)
+        config = bound.config_spec.default_config()
+        if not sources:
+            model.write_text(_one_config_model(kernel.name, config, policy))
+        cache = AOTAutotuneCache(BaseSearch(bound, args))
+        with patch.object(cache, "_find_heuristic_file", return_value=model):
+            cache._maybe_run_compile()
+        sources.append(bound.to_code(config))
+    exported = _module(path)
+    assert len(set(sources)) == 3
+    for args, source in zip(cases, sources, strict=True):
+        _, calls = _call(getattr(exported, kernel.name), args)
+        assert len(calls) == 1
+        assert calls[0]["source"] in source
+
+
 @pytest.mark.parametrize("first", [320, 0])
 def test_a_masked_kernel_exports_tables_with_and_without_rows(
     tmp_path: Path, first: int

@@ -1245,6 +1245,7 @@ def _stub_export_cache(
             wide_empty_grid=False,
             backend=get_backend("triton"),
             specialized_vars=set(),
+            input_zero_checks={},
             without_storage_facts=contextlib.nullcontext,
             without_per_call_facts=lambda *, static_aot=False: contextlib.nullcontext(),
         ),
@@ -1776,6 +1777,52 @@ def test_dynamic_standalone_checks_baked_inputs(
     for mismatch in mismatches:
         with pytest.raises(ValueError, match="specialized input value"):
             run(owner=owner, x=mismatch, out=out, _launcher=hold)
+    hold.assert_not_called()
+
+
+@skipIfRefEager("executes a generated standalone module")
+@onlyBackends(["triton"])
+def test_dynamic_standalone_checks_zero_predicates(tmp_path: Path) -> None:
+    source = tmp_path / "source.py"
+    source.write_text(
+        "import helion.language as hl\n"
+        "def metadata(view, x, out):\n"
+        "    at_start = bool(x.storage_offset() == 0)\n"
+        "    for i in hl.grid(out.size(0)):\n"
+        "        out[i] = max(x.size(0), 1) + max(x.stride(0), 1) + at_start\n"
+    )
+    kernel = helion.kernel(load_generated_module(source).metadata, static_shapes=False)
+    out = torch.empty(1, dtype=torch.int32)
+    # Converting the view first memoizes x as view._base. The guard
+    # belongs to x even when a later call passes independent tensors.
+    base = torch.empty(4)
+    args = (base[:0], base, out)
+    model = tmp_path / "model.py"
+    model.write_text("CONFIGS = [{}]\n")
+    with (
+        cpu_render_target(),
+        patch(
+            "helion.autotuner.aot_cache.get_hardware_info",
+            return_value=HardwareInfo("cuda", "CPU proof", "13.0", "sm100"),
+        ),
+    ):
+        cache = AOTAutotuneCache(BaseSearch(cpu_bind(kernel, args), args))
+        with patch.object(cache, "_find_heuristic_file", return_value=model):
+            cache._maybe_run_compile()
+    run = load_generated_module(tmp_path / "source_metadata_standalone.py").metadata
+    view = torch.empty(0)
+    for n in (1, 5):
+        run(
+            view,
+            torch.empty_strided((n,), (2,)),
+            out,
+            _launcher=interpret_triton_kernel,
+        )
+        assert out.item() == n + 3
+    hold = Mock()
+    for other in (torch.empty(0), torch.empty(1).expand(4), torch.empty(5)[1:]):
+        with pytest.raises(ValueError, match="specialized input value"):
+            run(view=view, x=other, out=out, _launcher=hold)
     hold.assert_not_called()
 
 
@@ -2360,6 +2407,7 @@ def test_dynamic_standalone_still_accepts_pointer_config(tmp_path: Path) -> None
             wide_empty_grid=False,
             backend=get_backend("triton"),
             specialized_vars=set(),
+            input_zero_checks={},
             without_storage_facts=contextlib.nullcontext,
             without_per_call_facts=lambda *, static_aot=False: contextlib.nullcontext(),
         ),
@@ -2509,6 +2557,7 @@ def _bind_static_export_inputs(cache: AOTAutotuneCache, *args: object) -> None:
     if not hasattr(cache.kernel, "env"):
         cache.kernel.env = SimpleNamespace(
             specialized_vars=set(),
+            input_zero_checks={},
             without_storage_facts=contextlib.nullcontext,
             without_per_call_facts=lambda *, static_aot=False: contextlib.nullcontext(),
         )

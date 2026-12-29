@@ -29,8 +29,6 @@ import sympy
 import torch
 from torch._dispatch.python import enable_python_dispatcher
 from torch._dynamo.convert_frame import compile_lock
-from torch._dynamo.source import TensorProperty
-from torch._dynamo.source import TensorPropertySource
 from torch._inductor import inductor_prims
 from torch._inductor.codegen.wrapper import pexpr
 from torch._inductor.decomposition import select_decomp_table
@@ -159,6 +157,9 @@ from .type_info import TypeInfo
 from .type_info import _eval_binary
 from .type_info import _eval_compare
 from .type_info import _eval_unary
+from .type_info import helper_zero_guards
+from .type_info import host_tensor_stride
+from .type_info import storage_offset_receiver
 from .type_info import tensor_may_have_many_elements
 from .type_info import tile_spanned_by_slice
 from .unflattened_loops import pin_unflattened_loops
@@ -169,7 +170,6 @@ from .variable_origin import DeviceOrigin
 from .variable_origin import GetItemOrigin
 from .variable_origin import NameOrigin
 from .variable_origin import Origin
-from .variable_origin import TensorStrideOrigin
 from .variable_origin import TileBeginOrigin
 
 if TYPE_CHECKING:
@@ -182,8 +182,6 @@ if TYPE_CHECKING:
     from types import BuiltinMethodType
     from types import NotImplementedType
     from typing_extensions import Self
-
-    from torch._guards import Source
 
     from ..autotuner.config_spec import AccumulatorFact
     from ..autotuner.config_spec import MemoryOpFact
@@ -528,42 +526,6 @@ def _in_place_decompositions(
     return table
 
 
-def _host_tensor_stride(
-    tensor: torch.Tensor, origin: Origin, source: Source | None, dim: int | None = None
-) -> int | torch.SymInt | tuple[int | torch.SymInt, ...]:
-    host = HostFunction.current()
-    env = CompileEnvironment.current()
-
-    def symbolic(value: int | torch.SymInt, axis: int) -> int | torch.SymInt:
-        known = env.known_stride(tensor, axis)
-        if known is not None:
-            # A stride that every call has stays the literal that type
-            # propagation gave it (``stride_type``).
-            return known
-        stride_origin = TensorStrideOrigin(origin, axis)
-        result = (
-            env.input_symint(
-                value, TensorPropertySource(source, TensorProperty.STRIDE, axis)
-            )
-            if source is not None
-            else env.cached_create_unbacked_symint(
-                ("host_tensor_stride", id(tensor), axis), env.size_hint(value)
-            )
-        )
-        if isinstance(result, torch.SymInt):
-            host.expr_to_origin[result._sympy_()] = SymbolOrigin(
-                stride_origin, fake_value=tensor
-            )
-        return result
-
-    if dim is None:
-        return tuple(
-            symbolic(value, axis) for axis, value in enumerate(tensor.stride())
-        )
-    value = tensor.stride(dim)
-    return symbolic(value, dim % tensor.ndim)
-
-
 _STANDARD_FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
 
 
@@ -891,6 +853,8 @@ def _make_fx(fn: Callable[..., object], *args: object) -> torch.fx.Graph:
     in the graph to originate them.
     """
 
+    state = HostFunction.current().compiler_state
+
     def _get_proxy_slot(
         obj: object,
         tracer: proxy_tensor.PythonKeyTracer,
@@ -898,6 +862,13 @@ def _make_fx(fn: Callable[..., object], *args: object) -> torch.fx.Graph:
         transform: Callable[[object], object] = _slot_itself,
     ) -> object:
         if isinstance(obj, torch.Tensor) and not isinstance(obj, Tile):
+            if state.capture_operand is not None:
+                obj = state.capture_operand(obj)
+            if state.pending_capture_guards:
+                for cell in state.pending_capture_guards.pop(obj, ()):
+                    CompileEnvironment.current().guard_shared_cell(
+                        obj, cell.to_source()
+                    )
             tracker = tracer.tensor_tracker
             if obj not in tracker:
                 host_function = HostFunction.current()
@@ -2265,7 +2236,7 @@ class RolledReductionInfo(NamedTuple):
 # Tensor methods that read the layout of the object they are called on, and
 # whose answer for a copy that the tracer makes of a strided view is another
 # than the view's.
-_LAYOUT_READS = frozenset({"stride", "is_contiguous"})
+_LAYOUT_READS = frozenset({"stride", "is_contiguous", "storage_offset"})
 
 
 # Why a dim older versions rolled, and no loop computes, keeps its saved slot.
@@ -6085,6 +6056,9 @@ class WalkDeviceAST(NodeVisitor):
                 and not isinstance(func_type_info, TensorAttributeType)
                 and not is_api_func(func)
             )
+        offset_tensor = self._named_tensor(storage_offset_receiver(func, args, kwargs))
+        if isinstance(offset_tensor, torch.Tensor):
+            return offset_tensor.storage_offset()
         if args and (
             func is id
             or any(func is getattr(torch.Tensor, name) for name in _LAYOUT_READS)
@@ -6122,9 +6096,7 @@ class WalkDeviceAST(NodeVisitor):
                     # Re-evaluate the actual receiver and dimension. The raw
                     # fake stride can be a size expression or lack a host
                     # symbol origin.
-                    func = functools.partial(
-                        _host_tensor_stride, tensor, origin, source
-                    )
+                    func = functools.partial(host_tensor_stride, tensor, origin, source)
                     args = stride_args
                     # A tensor's method in either spelling: it reads no
                     # fragment that the call's arguments could hold.
@@ -6140,10 +6112,24 @@ class WalkDeviceAST(NodeVisitor):
         if written != (None, None) and mode is not None:
             graph = mode.tracer.graph
             last = next(iter(reversed(graph.nodes)), None)
-        with device_assertion_context(func, args, kwargs):
+        # Type propagation sees only a representative element of a sequence
+        # indexed by an unrolled loop. Observe each actual helper call too.
+        env = CompileEnvironment.current()
+        with (
+            device_assertion_context(func, args, kwargs),
+            (
+                helper_zero_guards(env, func, args, kwargs)
+                if opaque_call
+                and type(func) is types.FunctionType
+                and not env.settings.static_shapes
+                else contextlib.nullcontext((args, kwargs, None))
+            ) as (call_args, call_kw, reads),
+        ):
             try:
                 # pyrefly: ignore [bad-argument-type]
-                result = _CheckForIndexCalls.retry_call(func, args, kwargs)
+                result = _CheckForIndexCalls.retry_call(func, call_args, call_kw)
+                if reads is not None:
+                    reads.guard_layout(result)
             except TypeError:
                 if is_api_func(func):
                     bind_compiler_api_call(func, args, kwargs)
