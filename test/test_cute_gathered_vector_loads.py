@@ -1166,6 +1166,14 @@ def _gather_by_lane_function(x: torch.Tensor, form: hl.constexpr) -> torch.Tenso
                 torch.logical_and(c, c - 3).to(torch.int64) * 16
                 + torch.logical_or(c % 4, c % 8).to(torch.int64) * 8
             )[None, :]
+        elif form == "truth":
+            # A negation of integers and a conversion to bool: 8 to 23. The
+            # opposite of either would leave the warp.
+            ix = (
+                c
+                + 16 * torch.logical_not(c // 24).to(torch.int64)
+                - 16 * (c // 8).to(torch.bool).to(torch.int64)
+            )[None, :]
         elif form == "reversed":
             ix = (31 - c)[None, :]
         elif form == "past_the_warp":
@@ -1247,6 +1255,7 @@ _LANE_FUNCTION_FORMS = [
     "negative_remainder",
     "negative_floor",
     "logical",
+    "truth",
     "reversed",
 ]
 
@@ -1444,6 +1453,7 @@ def test_cuda_lane_function_gather_matches_eager(form: str) -> None:
         "negative_remainder": (lanes - 8) % 32,
         "negative_floor": lanes,
         "logical": ((lanes != 0) & (lanes != 3)) * 16 + (lanes % 8 != 0) * 8,
+        "truth": lanes + 16 * (lanes // 24 == 0) - 16 * (lanes // 8 != 0),
         "reversed": 31 - lanes,
     }[form]
     wanted = torch.gather(x ^ 0x12345678, 1, wanted_index.expand(9, 32))
