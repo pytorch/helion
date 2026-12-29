@@ -98,6 +98,7 @@ from helion.inductor.codegen.scheduling import Unsupported
 from helion.inductor.codegen.scheduling import backend_ops
 from helion.inductor.codegen.scheduling import register_foreach
 from helion.inductor.codegen.scheduling import sum_partials
+from helion.inductor.fusion_plan import register_fusion_plan
 from helion.inductor.fx_passes import post_grad
 from helion.inductor.fx_passes.cat_reductions import pointwise
 from helion.inductor.fx_passes.cat_reductions import split_cat_reductions
@@ -2690,10 +2691,11 @@ class TestForeachLists(TestCase):
             register_foreach()
             self.assertIs(config._post_fusion_custom_pass, before)
             self.assertEqual(len(self.sources(fn, *args)), 2)
-        # A pass of the user's before the fusion does not matter.
+        # With a pass of the user's before the fusion there is no LeastTraffic.
         with config.patch(
             _pre_fusion_custom_pass=lambda nodes: nodes, _post_fusion_custom_pass=None
         ):
+            register_fusion_plan()
             register_foreach()
             self.assertIsInstance(config._post_fusion_custom_pass, GroupForeach)
 

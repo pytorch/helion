@@ -103,6 +103,7 @@ import helion.inductor
 from helion.inductor import choices as choices_module
 from helion.inductor import config as helion_config
 from helion.inductor import dynamo as helion_dynamo
+from helion.inductor import fusion_plan
 from helion.inductor import kernel_sequence
 from helion.inductor import tuner
 from helion.inductor.choices import _UNFUSED_REINDEX
@@ -436,6 +437,15 @@ class StockPersistentChoices(InductorChoices):
     @staticmethod
     def should_use_persistent_reduction(features, cooperative_reduction):
         return stock_persistent_variant(features, cooperative_reduction)
+
+
+@helion.kernel(backend="triton", autotune_effort="none", static_shapes=True)
+def _checked_ids(x: torch.Tensor, limit: int) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        torch._assert_async(torch.all(x[tile] < limit), "id out of range")
+        out[tile] = x[tile] + 1
+    return out
 
 
 @helion.kernel(autotune_effort="none", static_shapes=True, torch_compile_fusion=True)
@@ -1027,6 +1037,51 @@ class InductorBackendTestCase(TestCase):
         self.assertRegex(source, r"part(\d) = part\1 \* torch\.prod\(")
         self.assertRegex(source, r"ws\[2, tile_y, :\] = part2")
         self.assertIn(".sum(dim=0)", self.code)
+
+    def check_fusion_orders(self, backend):
+        """The plan of a searched graph (fusion_plan), its kernels at their default
+        configs: two splits that take two producers, a split that takes one which
+        waits for a sum, and one whose sum over r reads its producer back. Whole
+        numbers, whose sums are exact."""
+
+        def chain(x, w):
+            y = x * w
+            z = y.relu()
+            return y, z, z.sum(0), (z * x).sum(0)
+
+        def small_operand(x, w):
+            y = x - w * x.sum(0, keepdim=True)
+            return y, y.sum(0), (y * x).sum(0), y.sum(-1)
+
+        def split_first(x, w):
+            y = x.relu() + w
+            return y, y.sum(-1), (y * x).sum(0)
+
+        x = torch.randint(-1, 2, (16384, 384), device=DEVICE, dtype=torch.float32)
+        w = torch.randint(-1, 2, (1, 384), device=DEVICE, dtype=torch.float32)
+        for fn in (chain, small_operand, split_first):
+            with self.subTest(fn=fn.__name__):
+                own, chosen = self.compile_as_searched(fn, x, w, backend=backend)
+                self.assertNotEqual(own, chosen)
+
+    def compile_as_searched(self, fn, *args, **options):
+        """The kernels of `fn` at their default configs in Inductor's plan, and in the
+        plan of a searched graph (fusion_plan)."""
+        ask, codes = fusion_plan._has_orders, []
+
+        def searched(nodes):
+            with helion_config.patch(autotune_effort="full"):
+                return ask(nodes)
+
+        for has_orders in (lambda nodes: False, searched):
+            torch._dynamo.reset()
+            with (
+                config.patch(fx_graph_cache=False),
+                patch.object(fusion_plan, "_has_orders", has_orders),
+            ):
+                codes.append(self.compile(fn, *args, tol=0, **options))
+        torch._dynamo.reset()
+        return codes
 
     def check_mix_order_result_order(self, backend):
         """A sum over x of t beside the one over the rest of t. The kernel runs
@@ -3663,6 +3718,9 @@ class TestInductorCute(InductorBackendTestCase):
     def test_mix_order_reduction(self):
         self.check_mix_order_reduction("cute")
 
+    def test_fusion_orders(self):
+        self.check_fusion_orders("cute")
+
     def test_mix_order_result_order(self):
         self.check_mix_order_result_order("cute")
 
@@ -5888,6 +5946,39 @@ class TestInductorBackend(InductorBackendTestCase):
         self.assertRegex(self.code, r"def _helion_add_\w*_fused_mul_relu_0\(")
 
     @skipIfRefEager(
+        "ref mode binds add_kernel without the host function Helion's Dynamo "
+        "variable traces: kernel binding succeeded but host_function is None"
+    )
+    def test_fusion_orders_beside_a_helion_kernel(self):
+        # y joins add_kernel's kernel in Inductor's plan, as the split cannot take what
+        # waits for m. If the split takes y, the result of add_kernel is stored and
+        # loaded: an array more. The slice counts as such in both kernels.
+        def fn(x, a, longer, w):
+            m = w + a.sum(0)
+            y = add_kernel(x, x) + longer[:16384] - m
+            return m, y, (y * a).sum(0)
+
+        x, a, longer = (
+            torch.randint(-1, 2, (rows, 384), device=DEVICE, dtype=torch.float32)
+            for rows in (16384, 16384, 65536)
+        )
+        own, chosen = self.compile_as_searched(
+            fn, x, a, longer, x[0], expected=fn(x, a, longer, x[0])
+        )
+        self.assertEqual(own, chosen)
+
+        # The assertion reads the kernel's own buffer, which has no dtype.
+        def checked(ids, x):
+            y = x.relu()
+            return _checked_ids(ids, 64), y, y.sum(-1), (y * x).sum(0)
+
+        ids = torch.arange(64, device=DEVICE)
+        own, chosen = self.compile_as_searched(
+            checked, ids, x, expected=checked(ids, x)
+        )
+        self.assertNotEqual(own, chosen)
+
+    @skipIfRefEager(
         "ref mode runs scale_kernel in PyTorch: code_and_output returns its "
         "Python source, not Triton code"
     )
@@ -6367,6 +6458,10 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
         # tiles that take Triton and ptxas over 14 minutes, past CI's 180 s timeout.
         with pin_blocks(8):
             self.check_mix_order_reduction("triton")
+
+    def test_fusion_orders(self):
+        with pin_blocks(8):
+            self.check_fusion_orders("triton")
 
     def test_mix_order_result_order(self):
         with pin_blocks(8):

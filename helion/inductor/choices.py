@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import enum
 import math
 import operator
 from typing import TYPE_CHECKING
@@ -80,6 +81,8 @@ from .support import native_matmul_enabled
 from .support import python_wrapper
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from collections.abc import Iterable
     from collections.abc import Iterator
     from collections.abc import Sequence
 
@@ -87,6 +90,8 @@ if TYPE_CHECKING:
     from torch._inductor.ir import IRNode
     from torch._inductor.loop_body import LoopBody
     from torch._inductor.scheduler import Scheduler
+
+    from .codegen.scheduling import HelionScheduling
 
 
 # The reductions that keep Triton's rule for a persistent rdim
@@ -539,6 +544,100 @@ def transposes_onto(node: SchedulerNode, name: str, inner_loop: int) -> bool:
     return False
 
 
+class PointwiseLoops:
+    """The pointwise loops and group before or after trying a split."""
+
+    def __init__(self, node: BaseSchedulerNode) -> None:
+        self.node = node
+        self.group = node.group
+        self.states = [
+            (sn, sn.snapshot_loop_state())
+            for sn in node.get_nodes()
+            if isinstance(sn, SchedulerNode)
+        ]
+
+    def install(self) -> None:
+        for sn, state in self.states:
+            sn.restore_loop_state(state)
+        if isinstance(self.node, FusedSchedulerNode):
+            self.node.group = self.group
+            refresh_group_node_dependencies(self.node)
+
+
+class ProducerOrder(enum.Enum):
+    """When the splits of a graph take their producers, in one run of the fusion. An
+    order holds within a round: Inductor collects the pairs that can fuse, takes them
+    one by one, and starts again."""
+
+    # Before any other pair. For
+    #     y = x.relu(); return y, y.sum(-1), (y * x).sum(0)
+    # the split of the last sum takes y, and only y.sum(-1) reads y back. If the
+    # two sums join each other first, their kernel loads y and x, and so x is
+    # loaded twice.
+    FIRST = enum.auto()
+    # After all other pairs. For
+    #     y = x * w; return y, y.amax(), (y * x).sum(-1)
+    # the sum takes y, and only the split of y.amax() reads y back.
+    LAST = enum.auto()
+    # After the pairs of two pointwise nodes or two reductions, and before the
+    # other pairs of a pointwise node and a reduction. Inductor compares this only
+    # for pairs whose memory scores are within 16 times of each other, and takes the
+    # higher score otherwise. For
+    #     y = x.relu(); z = y * x; return y, z, (y * x).sum(0), z.sum(-1)
+    # y and z join each other, then the split takes both. A split that comes first
+    # takes y alone. One that comes last leaves both to z.sum(-1). In either case
+    # the kernel without y loads x and y again.
+    BETWEEN = enum.auto()
+
+    def rank(self, score: FusionScore) -> FusionScore:
+        if self is ProducerOrder.BETWEEN:
+            # 1 for two nodes of one kind, 0 for a pointwise node and a reduction
+            return dataclasses.replace(score, node_type_score=cast("int", 0.5))
+        # The score that Inductor compares first
+        end = math.inf if self is ProducerOrder.FIRST else -math.inf
+        return dataclasses.replace(score, template_score=cast("int", end))
+
+
+@dataclasses.dataclass
+class SplitReindex:
+    """What a trial of reindex_onto_reduction() found for one pair."""
+
+    score: FusionScore
+    loops: PointwiseLoops
+
+
+@dataclasses.dataclass
+class OrderedFusion:
+    """One run of the fusion with an order for the splits (fusion_plan)."""
+
+    order: ProducerOrder
+    # By the pair of a producer and a split, until the two fuse.
+    reindexes: dict[tuple[BaseSchedulerNode, BaseSchedulerNode], SplitReindex] = (
+        dataclasses.field(default_factory=dict)
+    )
+
+
+def ordered_fusion(
+    scheduler: Scheduler, node1: BaseSchedulerNode, node2: BaseSchedulerNode
+) -> OrderedFusion | None:
+    """The run that decides whether the reduction `node2` takes the pointwise `node1`,
+    None in Inductor's own."""
+    if (
+        inductor_config.cuda_backend == "helion"
+        and not node1.is_reduction()
+        and node2.is_reduction()
+        and (device := node1.get_device()) is not None
+        and device.type == "cuda"
+    ):
+        return cast("HelionScheduling", scheduler.get_backend(device)).ordered_fusion
+    return None
+
+
+def is_split(node: SchedulerNode) -> bool:
+    """Whether this is the first kernel of a split reduction."""
+    return isinstance(node.node, ComputedBuffer) and node.node._split_size is not None
+
+
 def reindex_onto_reduction(
     scheduler: Scheduler, node1: BaseSchedulerNode, node2: BaseSchedulerNode
 ) -> int:
@@ -590,7 +689,13 @@ def reindex_onto_reduction(
     pointwise node that writes or reads the buffer once per element in some
     order of its loops, a reduction that reads it once per element. That is
     what makes the reindex a bijection between their iterations. A pointwise
-    node that mutates or aliases a buffer keeps its loops too."""
+    node that mutates or aliases a buffer keeps its loops too.
+
+    A run of the fusion with an order for the splits (fusion_plan) keeps the
+    new loops for the pair alone, from the scheduler's dependency check
+    (HelionScheduling.can_fuse_vertical()) until fuse(): on the node they would
+    change the score of its other pairs. There a split that has already joined
+    other nodes can take the pointwise node too."""
     device = node1.get_device()
     if not (
         device is not None
@@ -600,6 +705,22 @@ def reindex_onto_reduction(
     ):
         return 0
     pointwise, reduction = (node2, node1) if node1.is_reduction() else (node1, node2)
+    run = ordered_fusion(scheduler, node1, node2)
+    if run is not None and type(node2) is FusedSchedulerNode:
+        # For y = x * w; z = y.relu(), the splits of z.sum(0) and (z * x).sum(0)
+        # can join each other before either can take z, which first waits for y.
+        # The producers then take the loops of a split in the group, and the
+        # scheduler still checks them against the whole group.
+        reduction = next(
+            (
+                sn
+                for sn in node2.get_nodes()
+                if isinstance(sn, SchedulerNode)
+                and is_split(sn)
+                and pointwise.get_operation_names() & sn.ancestors
+            ),
+            node2,
+        )
     if not isinstance(reduction, SchedulerNode) or reduction._body is None:
         return 0
     if not all(isinstance(sn, SchedulerNode) for sn in pointwise.get_nodes()):
@@ -622,10 +743,7 @@ def reindex_onto_reduction(
     # each tile_x (in0[:, tile_x]) of both inputs and took 37.0 us, against
     # 25.3 us for the pointwise kernel and 5.0 us for the sums over y that
     # read its output back (GB300).
-    if not (
-        isinstance(reduction.node, ComputedBuffer)
-        and reduction.node._split_size is not None
-    ):
+    if not is_split(reduction):
         return 0
     # The reindex sticks once the pair passes can_fuse(), which the scheduler
     # asks of every candidate pair before it picks one: a pointwise node that
@@ -643,7 +761,9 @@ def reindex_onto_reduction(
         # A buffer's defining op is the node that wrote it, never a fused group.
         producer = scheduler.name_to_buf[dep.name].defining_op
         if isinstance(producer, SchedulerNode) and not producer.is_reduction():
-            return 0
+            # A smaller output, 0.1 * x.mean(0), fuses with neither.
+            if run is None or V.graph.get_numel(dep.name) == pointwise.group[1][0]:
+                return 0
     snodes = cast("list[SchedulerNode]", pointwise.get_nodes())
     if pointwise.has_aliasing_or_mutation() or any(
         sn._sizes != snodes[0]._sizes for sn in snodes
@@ -675,7 +795,10 @@ def reindex_onto_reduction(
         pointwise.read_writes.buffer_names() & reduction.read_writes.buffer_names(),
         key=lambda name: (
             -V.graph.sizevars.optimization_hint(
-                V.graph.get_buffer(name).get_numel(), fallback=0
+                # The kernel that wrote b[mask] = v in place has no tensor output:
+                # ask for b itself.
+                V.graph.get_numel(scheduler.mutation_real_name.get(name, name)),
+                fallback=0,
             )
         ),
     )
@@ -701,15 +824,10 @@ def reindex_onto_reduction(
     if plan is None:
         return 0
     shared, red_order, pw_vars, pw_order = plan
-    states = [(sn, sn.snapshot_loop_state()) for sn in snodes]
-    group = pointwise.group
+    original = PointwiseLoops(pointwise)
 
     def restore() -> int:
-        for sn, state in states:
-            sn.restore_loop_state(state)
-        if isinstance(pointwise, FusedSchedulerNode):
-            pointwise.group = group
-            refresh_group_node_dependencies(pointwise)
+        original.install()
         return 0
 
     # 1. The pointwise loops in the shared buffer's memory order (loops of one
@@ -726,7 +844,10 @@ def reindex_onto_reduction(
     for sn in snodes:
         if in_memory_order != sorted(in_memory_order):
             sn.apply_new_loop_order(in_memory_order)
-        sn.apply_loop_reindexing(red_dims)
+        # With config.avoid_modular_indexing Inductor can refuse new loops
+        # (older versions return None).
+        if sn.apply_loop_reindexing(red_dims) is False:
+            return restore()
         if to_reduction != sorted(to_reduction):
             sn.apply_new_loop_order(to_reduction)
     inner_loop = shared_inner_loop(snodes, shared)
@@ -748,8 +869,14 @@ def reindex_onto_reduction(
     score = scheduler.score_fusion_memory(node1, node2)
     if score <= 0:
         return restore()
+    if run is not None:
+        ranking = InductorChoices.score_fusion(scheduler, node1, node2)
+        run.reindexes[node1, node2] = SplitReindex(
+            cast("FusionScore", ranking), original
+        )
+        return score
     names = frozenset(pointwise.get_operation_names())
-    for sn, state in states:
+    for sn, state in original.states:
         # The loops before the first reindex of the node, kept until a
         # reduction takes it or its kernel is emitted
         # (restore_unfused_reindex()).
@@ -763,6 +890,24 @@ def reindex_onto_reduction(
 _UNFUSED_REINDEX: weakref.WeakKeyDictionary[
     SchedulerNode, tuple[frozenset[str], tuple[Any, ...]]
 ] = weakref.WeakKeyDictionary()
+
+
+def save_unfused_reindexes(nodes: Iterable[object]) -> Callable[[], None]:
+    """What puts back the loops that `nodes` have here to be restored, after another
+    run of the fusion (fusion_plan)."""
+    entries = {
+        node: _UNFUSED_REINDEX.get(node)
+        for node in nodes
+        if isinstance(node, SchedulerNode)
+    }
+
+    def put_back() -> None:
+        for node, entry in entries.items():
+            _UNFUSED_REINDEX.pop(node, None)
+            if entry is not None:
+                _UNFUSED_REINDEX[node] = entry
+
+    return put_back
 
 
 def fused_reindex(node: BaseSchedulerNode) -> None:
@@ -1416,10 +1561,10 @@ def looped_split_first_kernel(node: BaseSchedulerNode) -> bool:
     64 values): those first kernels are not held here."""
     return any(
         isinstance(sn, SchedulerNode)
-        and isinstance(sn.node, ComputedBuffer)
-        and sn.node._split_size is not None
+        and is_split(sn)
         and V.graph.sizevars.statically_known_gt(
-            sympy_product(sn.node.get_reduction_size()), UNROLLED_RDIM_MAX
+            sympy_product(cast("ComputedBuffer", sn.node).get_reduction_size()),
+            UNROLLED_RDIM_MAX,
         )
         for sn in node.get_nodes()
     )
@@ -3128,14 +3273,27 @@ class HelionChoices(InductorChoices):
             and (holds_reduction_prologue(node1, node2) or not orders_partials(node2))
         ):
             return False
+        run = ordered_fusion(scheduler, node1, node2)
         if HelionChoices.mix_order_reductions(node1, node2):
             shared_data_score = max(
                 shared_data_score, MixOrderReduction.get_fusion_score(node1, node2)
             )
-        elif shared_data_score == 0:
-            shared_data_score = reindex_onto_reduction(
-                scheduler, node1, node2
-            ) or HelionChoices.align_matmul_reduction(node1, node2)
+        elif shared_data_score == 0 or (
+            # An input smaller than y that both read decides nothing. For
+            # y = x * c with a scalar c, the split of (y * x * c).sum(0) reads
+            # c as y does. It can still take y. (Less than a byte for each
+            # element of y is smaller in any dtype.)
+            run is not None
+            and V.graph.sizevars.statically_known_lt(
+                sympy.Integer(shared_data_score),
+                cast("sympy.Expr", node1.group[1][0]),
+            )
+        ):
+            shared_data_score = (
+                reindex_onto_reduction(scheduler, node1, node2)
+                or shared_data_score
+                or HelionChoices.align_matmul_reduction(node1, node2)
+            )
         return InductorChoices.can_fuse(scheduler, node1, node2, shared_data_score)
 
     @staticmethod
@@ -3170,7 +3328,27 @@ class HelionChoices(InductorChoices):
         terminal sum or maximum, prefer the dot and pointwise pair on a
         tie so both readers can use the dot tile. For a returned matmul
         epilogue read by a row reduction, break ties with the proximity
-        score only (reduce_matmul_side_output())."""
+        score only (reduce_matmul_side_output()). In a run with an order for
+        the splits, a producer of a split has the score of its trial, ranked
+        by the order (ProducerOrder.rank())."""
+        run = ordered_fusion(scheduler, node1, node2)
+        if (
+            run is not None
+            and node1.get_operation_names() & node2.ancestors
+            and any(
+                isinstance(sn, SchedulerNode) and is_split(sn)
+                for sn in node2.get_nodes()
+            )
+        ):
+            trial = run.reindexes.get((node1, node2))
+            return run.order.rank(
+                trial.score
+                if trial is not None
+                else cast(
+                    "FusionScore",
+                    InductorChoices.score_fusion(scheduler, node1, node2),
+                )
+            )
         # InductorChoices.score_fusion() returns a FusionScore, typed Sortable.
         score = cast(
             "FusionScore", InductorChoices.score_fusion(scheduler, node1, node2)
