@@ -186,6 +186,7 @@ from .simt_gemm import k_step_tests
 from .simt_gemm import mark_simt_gemm
 from .simt_gemm import simt_mma_requested
 from .simt_gemm import simt_owned_loop_declined
+from .simt_gemm_packed import step_range
 from .split_k_exchange import render_split_k_exchange
 from .split_k_exchange import render_split_k_exchange_persistent
 from .split_k_exchange import render_split_k_prologue
@@ -435,6 +436,7 @@ if TYPE_CHECKING:
     from ..tile_strategy import DeviceGridState
     from .dense_aligned_n import DenseAlignedNPlan
     from .grouped_row_placement import GroupedRowPlacement
+    from .simt_gemm_packed import StepRange
     from .strategies import Tcgen05WarpSpec
     from .tcgen05.grouped_a_producer import GroupedAProducerPlan
     from .tcgen05.grouped_epilogue import GroupedWorklistEpiloguePlan
@@ -6722,6 +6724,38 @@ def _unwrap_lossless_mma_upcast(node: Node) -> Node:
             # scalar fallback still sees the unchanged conversion node.
             return source
     return node
+
+
+def _k_step_range(
+    df: DeviceFunction,
+    device_loop: DeviceLoopState,
+    k_block_id: int,
+    bk: int,
+    grid_state: DeviceGridState | None,
+    parent_block_id: int | None,
+) -> StepRange:
+    """What is known of the bounds of a k loop with steps of ``bk``.
+
+    A loop over the whole of K has the bounds of its own, one over a tile of
+    the grid (``hl.tile(tile_k.begin, tile_k.end)``) those of the tile: a
+    multiple of the tile's size from the grid's begin, and at most its end.
+    """
+    if parent_block_id is None:
+        info = device_loop.block_id_to_info[k_block_id]
+        width = 0
+    else:
+        assert grid_state is not None
+        info = grid_state.block_id_to_info[parent_block_id]
+        width = df.resolved_block_size(parent_block_id)
+    begin, end = _static_int(info.begin_expr), _static_int(info.end_expr)
+    if begin is None or end is None or not isinstance(width, int):
+        return step_range((1,), whole=False, some=False)
+    # (A tile of the grid is not empty.)
+    return step_range(
+        (begin, end, width, bk),
+        whole=(end - begin) % bk == 0 and width % bk == 0,
+        some=begin < end,
+    )
 
 
 def _loop_subrange_parent_block_id(
@@ -20729,6 +20763,7 @@ class SimtGemmPlan:
     rhs_load: Node
     lhs_source: torch.Tensor
     rhs_source: torch.Tensor
+    k_steps: StepRange
     k_tests: tuple[str, ...]
     m_local: str
     n_local: str
@@ -20758,6 +20793,7 @@ class SimtGemmPlan:
             rhs_load=self.rhs_load,
             lhs_source=self.lhs_source,
             rhs_source=self.rhs_source,
+            k_steps=self.k_steps,
             k_tests=self.k_tests,
             m_local=self.m_local,
             n_local=self.n_local,
@@ -23653,6 +23689,9 @@ def plan_tcgen05_pipeline(
             rhs_load=rhs_info.load,
             lhs_source=lhs_operand.source_fake,
             rhs_source=rhs_operand.source_fake,
+            k_steps=_k_step_range(
+                df, device_loop, k_block_id, bk, grid_state, k_subrange_parent
+            ),
             k_tests=k_step_tests(
                 env,
                 k_block_id if k_subrange_parent is None else k_subrange_parent,

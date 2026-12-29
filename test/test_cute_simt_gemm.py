@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import functools
+
 import pytest
 import torch
 
@@ -9,6 +11,7 @@ import helion
 from helion import exc
 from helion._testing import DEVICE
 from helion._testing import import_example
+from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
@@ -178,7 +181,12 @@ def test_split_k_barrier_ordered_phases_and_seeds() -> None:
     split_k_matmul = import_example("split_k_barrier").split_k_matmul
 
     kernel = _kernel(split_k_matmul.fn)
-    bound = cpu_bind(kernel, (torch.ones(128, 4096), torch.ones(4096, 128)))
+    # (a device from before sm_100, which has the packed layout's own seeds)
+    bound = cpu_bind(
+        kernel,
+        (torch.ones(128, 4096), torch.ones(4096, 128)),
+        capability=(9, 0),
+    )
     spec = bound.config_spec
     # ``hl.register_tunable`` and the ``cdiv`` / ``next_power_of_2`` prelude
     # are pure metadata: the barrier phases may launch in order.
@@ -323,6 +331,52 @@ def test_a_grid_past_the_operand_reads_zeros(layout: str) -> None:
     assert torch.equal(product[:, -1], torch.zeros(32, device=DEVICE))
 
 
+@functools.cache
+def _blocked_product() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Operands whose tiles pass both ends, and their product by the blocked
+    layout: for every element the fused multiply-adds in the order of k."""
+    a = torch.randn(130, 200, device=DEVICE)
+    b = torch.randn(200, 140, device=DEVICE)
+    bound = _kernel(_mm_ieee).bind((a, b))
+    config = _simt_config(
+        bound, block_sizes=[64, 64, 8], num_threads=[16, 16, 0], cute_simt_mma=True
+    )
+    return a, b, bound.compile_config(config)(a, b)
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0), reason="the packed layout needs sm_100")
+@pytest.mark.parametrize(
+    ("storage", "groups"),
+    [("rows", 1), ("rows", 2), ("columns", 1), ("unaligned", 1)],
+)
+def test_packed_gemm_has_the_bits_of_the_blocked_layout(
+    storage: str, groups: int
+) -> None:
+    a, b, blocked = _blocked_product()
+    if storage == "columns":
+        a, b = a.T.contiguous().T, b.T.contiguous().T
+    elif storage == "unaligned":
+        a = torch.cat([a.new_zeros(1), a.flatten()])[1:].view(a.shape)
+        b = torch.cat([b.new_zeros(1), b.flatten()])[1:].view(b.shape)
+    bound = _kernel(_mm_ieee).bind((a, b))
+    config = _simt_config(
+        bound,
+        block_sizes=[64, 64, 64],
+        num_threads=[2, 64, 0],
+        cute_simt_mma=True,
+        cute_simt_mma_layout="packed",
+        cute_simt_mma_k_groups=groups,
+    )
+    product = bound.compile_config(config)(a, b)
+    if groups == 1:
+        assert torch.equal(product, blocked)
+    else:
+        # Each group's k steps are summed on their own.
+        exact = (a.double() @ b.double()).float()
+        torch.testing.assert_close(product, exact, atol=1e-4, rtol=0)
+
+
 @skipIfNotCUDA()
 def test_split_k_barrier_simt_gemm_matches_reference() -> None:
     split_k_matmul = import_example("split_k_barrier").split_k_matmul
@@ -335,10 +389,24 @@ def test_split_k_barrier_simt_gemm_matches_reference() -> None:
     first = next(
         seed for seed in spec.compiler_seed_configs if seed.config.get("cute_simt_mma")
     )
-    # The first seed, and the lead where this device's SM count gives one:
+    # The first seed, and the lead where this device's SM count gives another one:
     # the only seed that sizes the reducer's tiles.
-    for seed in (first, *spec.autotuner_lead_seeds):
-        compiled = bound.compile_config(seed)
+    configs = [first, *(lead for lead in spec.autotuner_lead_seeds if lead != first)]
+    if first.config["cute_simt_mma_layout"] == "packed":
+        # And the layout of the seeds of older devices.
+        configs.append(
+            helion.Config.from_dict(
+                {
+                    **first.config,
+                    "block_sizes": [64, 64, 16, *first.block_sizes[3:]],
+                    "num_threads": [16, 16, 0, *first.num_threads[3:]],
+                    "cute_simt_mma_layout": "blocked",
+                    "cute_simt_mma_k_groups": 1,
+                }
+            )
+        )
+    for config in configs:
+        compiled = bound.compile_config(config)
         for _ in range(3):
             a.normal_()
             b.normal_()

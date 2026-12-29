@@ -1003,6 +1003,7 @@ def _detect_specialized_mma_loop(
     from .cute_mma import ensure_tcgen05_fragment_epilogue_plan
     from .mma_support import cute_fp32_dot_uses_tf32
     from .simt_gemm import simt_gemm_root_layout_supported
+    from .simt_gemm import simt_mma_layout
     from .simt_gemm import simt_mma_requested
 
     if _detect_grouped_rank3_specialized_mma_loop(
@@ -1258,6 +1259,7 @@ def _detect_specialized_mma_loop(
                 root_n_threads=root_n_threads,
                 root_m_threads_explicit=root_m_threads_explicit,
                 root_n_threads_explicit=root_n_threads_explicit,
+                layout=simt_mma_layout(config),
             )
         ):
             # The exact fp32 SIMT GEMM owns the K loop (no K lanes); the
@@ -4680,6 +4682,7 @@ class CuteBackend(Backend):
             "_cute_inline_asm_elementwise": "from helion._compiler.cute.inline_asm_helpers import inline_asm_elementwise as _cute_inline_asm_elementwise",
             "_cute_fp8e4m3fn_to_float32": "from helion._compiler.cute.quantized_helpers import fp8e4m3fn_to_float32 as _cute_fp8e4m3fn_to_float32",
             "_cute_fp8e4m3fn_x2_to_float32": "from helion._compiler.cute.quantized_helpers import fp8e4m3fn_x2_to_float32 as _cute_fp8e4m3fn_x2_to_float32",
+            "_cute_simt_gemm_runtime": "import helion._compiler.cute._simt_gemm_runtime as _cute_simt_gemm_runtime",
             "_cute_fold_dot": "from helion._compiler.cute.fold_helpers import fold_dot as _cute_fold_dot",
             "_cute_float4_e2m1fn_x2_to_float32": "from helion._compiler.cute.quantized_helpers import float4_e2m1fn_x2_to_float32 as _cute_float4_e2m1fn_x2_to_float32",
             "_cute_float4_e2m1fn_x16_to_float16": "from helion._compiler.cute.quantized_helpers import float4_e2m1fn_x16_to_float16 as _cute_float4_e2m1fn_x16_to_float16",
