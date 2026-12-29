@@ -369,6 +369,11 @@ class HelionCSEProxy(CSEProxy):
                 i for i, arg in enumerate(args) if isinstance(arg, CSEVariable)
             )
             args = (*args[:first], kernel.as_tensor(args[first]), *args[first + 1 :])
+        high = None
+        if name in ("lt", "le", "gt", "ge"):
+            high = kernel.compare_high_part(name, args)
+        if high is not None:
+            name, args = high
         args = kernel.align_args(args)
         result = super()._default(name, args, kwargs)
         if name == "where" and isinstance(result, CSEVariable):
@@ -380,7 +385,9 @@ class HelionCSEProxy(CSEProxy):
         ):
             kernel.numbers.add(result.name)
         if isinstance(result, CSEVariable):
-            cast("HelionKernel", self.kernel).note_predicate(name, args, result)
+            cast("HelionKernel", self.kernel).note_predicate(
+                name, args, result, cuts=high is None
+            )
         # CSEProxy propagates dtypes and shapes for a backend with the feature
         # DTYPE_SHAPE_PROPAGATION, which HelionScheduling declares from PyTorch
         # 2.17 on, for every op but masked and dot (HelionKernel types those).
@@ -1114,6 +1121,40 @@ def in_buffer_order(buffer: str, result: str, order: list[int]) -> str:
     return f"{buffer}.copy_({result}.view({shape}))"
 
 
+def split_low_part(
+    index: sympy.Expr, whole: int, ranges: dict[sympy.Symbol, ValueRanges]
+) -> tuple[sympy.Expr, int, sympy.Expr] | None:
+    """`index` as (high, step, low), step * high + low with low in [0, step) for
+    the tiles' `ranges` and `whole` a multiple of step; None if it has no such
+    split. low then never carries into the rest: with r < 144,
+        r + 144*x < 4608 where x < 32.
+    None also for an index with a modulo of what may be negative. bound_sympy() takes
+    C's, whose remainder is negative as well, and the kernel prints Python's %:
+        2*(((x - 9) // 2) % 3) - ((r - 1) // 2) % 3 < 4
+    has a last term of 0 to 1 in C for r up to 2, but -2 to 0 as printed."""
+    if any(
+        bound_sympy(cast("sympy.Expr", arg), ranges).lower < 0
+        for modulo in index.atoms(ModularIndexing)
+        for arg in modulo.args  # x // -2 is negative, and % -3 takes that sign
+    ):
+        return None
+    terms = []
+    for part in sympy.Add.make_args(sympy.expand(index)):
+        scale, factor = cast("sympy.Expr", part).as_coeff_Mul()
+        if not isinstance(scale, sympy.Integer):
+            return None
+        terms.append((int(scale), factor))
+    terms.sort(key=lambda term: abs(term[0]))
+    for cut in reversed(range(len(terms))):  # as much of the index as stays below
+        step = math.gcd(whole, *(scale for scale, _ in terms[cut:]))
+        low = sympy.Add(*itertools.starmap(sympy.Mul, terms[:cut]))
+        bound = bound_sympy(low, ranges)
+        if step > 1 and bound.lower >= 0 and bound.upper < step:
+            high = (sympy.Mul(scale // step, factor) for scale, factor in terms[cut:])
+            return sympy.Add(*high), step, low
+    return None
+
+
 class HelionKernel(SIMDKernel[CSEVariable]):
     """A Helion kernel: pointwise range trees become one hl.tile loop and the
     reduction range tree an inner hl.tile loop, or, in a persistent reduction
@@ -1139,6 +1180,12 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         # no_runs: a kernel whose runs unroll_runs() declined reads its rdim
         # flat (HelionScheduling.create_kernel_choices()).
         no_runs = kwargs.pop("no_runs", False)
+        # Whether comparisons keep the tiles that cannot decide them
+        # (compare_high_part()): where the kernel would reduce a value without r
+        # (HelionScheduling.create_kernel_choices()).
+        self.keeps_carries = kwargs.pop("keeps_carries", False)
+        # Whether a comparison lost one, r + 8*x < 128 being x < 16.
+        self.lost_carries = False
         self.fold: MatmulReduction | None = kwargs.pop("fold", None)
         self.epilogue: MatmulReduction | None = kwargs.pop("matmul_reduction", None)
         self.full_row = self.epilogue is not None and self.epilogue.persistent
@@ -3757,7 +3804,65 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         return ", ".join(map(entry, coordinates))
 
     def index_expr(self, expr: sympy.Expr, dtype: torch.dtype) -> CSEVariable:
-        index = self.tile_index(expr)
+        return self.index_value(self.tile_index(expr), dtype)
+
+    def compare_high_part(
+        self, name: str, args: tuple[Any, ...]
+    ) -> tuple[str, tuple[Any, ...]] | None:
+        """The comparison `name` of an index and an integer without the tiles
+        that cannot decide it (split_low_part()), None if it has none. An
+        RMSNorm over groups of 128 of cat([a, b], 1).view(n, 256, 128), with a
+        [n, 4096], asks each element for its part,
+            tmp0 = (hl.arange(rdim) + 128*tile_x.index.reshape([tile_x, 1])).to(...)
+            tmp4 = tmp0 < tmp3                        # 4096
+        where a group is in one part: tile_x.index < 32, one mask for its rdim. Not in
+        a pointwise kernel, which has no rdim to share a mask."""
+        if not self.features.is_reduction():
+            return None
+        lhs, rhs = (
+            self.symbolic.get(arg.name) if isinstance(arg, CSEVariable) else None
+            for arg in args
+        )
+        if lhs is None or rhs is None or self.keeps_carries:
+            return None
+        less = name in ("lt", "le")
+        # n <= c is n < c + 1, and n > c is n >= c + 1; c > n is n < c.
+        above = name in ("le", "gt")
+        if isinstance(lhs, sympy.Integer):
+            lhs, rhs, less, above = rhs, lhs, not less, not above
+        if not isinstance(rhs, sympy.Integer):
+            return None
+        bound = int(rhs) + above
+        ranges = self.value_ranges(self.symbols)
+        if (split := split_low_part(lhs, bound, ranges)) is None:
+            return None
+        high, step, low = split
+        first, tiles = high.as_coeff_Add()
+        if not low.free_symbols or not tiles.free_symbols:
+            return None
+        # In int64, whatever the index was compared in: (x + 32*y + 96).to(
+        # torch.uint8) < 64 leaves y < -1, and in uint8 -1 is 255.
+        bound = bound // step - int(first)
+        extremes = bound_sympy(tiles, ranges)
+        if min(bound, extremes.lower) < -(2**63) or max(bound, extremes.upper) >= 2**63:
+            return None
+        reduced = {self.symbols.get(axis) for axis in ("q_", "r0_")}
+        if not reduced.isdisjoint(lhs.free_symbols - tiles.free_symbols) and (
+            self.mix_order_reduction or self.runs is not None
+        ):
+            # The CuTe backend has no thread for an r that no index names.
+            # HelionScheduling.create_kernel_choices() finds a reduction without its
+            # r by a probe, but probes no mix-order kernel, and a kernel over runs
+            # takes no value that is broadcast along them (rdim_runs()).
+            return None
+        self.lost_carries = True
+        return "lt" if less else "ge", (
+            self.index_value(tiles, torch.int64),
+            V.ops.constant(bound, torch.int64),
+        )
+
+    def index_value(self, index: sympy.Expr, dtype: torch.dtype) -> CSEVariable:
+        """`index`, over the tile indices, as a value of `dtype`."""
         dtype = upcast_compute_type(dtype)
         if not index.free_symbols:
             value = int(index) if index.is_Integer else float(index)
@@ -3775,23 +3880,44 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             )
         if dtype != torch.bool and not dtype.is_floating_point:
             # Only where the cast keeps every value: int8(tile_x.index) < 100
-            # holds at 128..255 too, where the cast wraps negative.
-            bound = bound_sympy(index, self.value_ranges(self.symbols))
-            info = torch.iinfo(dtype)
+            # holds at 128..255 too, where the cast wraps negative. And where the
+            # kernel's int64 has the values that sympy bounds: sums and products
+            # that wrap are undone by the terms after them, but
+            #     torch.minimum(x * (2**62 + 1), 3)
+            # is negative at x = 2, not 3.
+            ranges = self.value_ranges(self.symbols)
+            wraps = [
+                arg
+                for term in sympy.preorder_traversal(index)
+                if not isinstance(term, (sympy.Add, sympy.Mul))
+                for arg in term.args
+            ]
             sizevars = V.graph.sizevars
-            if sizevars.statically_known_geq(
-                bound.lower, info.min
-            ) and sizevars.statically_known_leq(bound.upper, info.max):
+            if all(
+                sizevars.statically_known_geq(bound.lower, info.min)
+                and sizevars.statically_known_leq(bound.upper, info.max)
+                for terms, info in (
+                    ((index,), torch.iinfo(dtype)),
+                    (wraps, torch.iinfo(torch.int64)),
+                )
+                for bound in (bound_sympy(term, ranges) for term in terms)
+            ):
                 self.symbolic[var.name] = index
         return var
 
     def note_predicate(
-        self, name: str, args: tuple[Any, ...], result: CSEVariable
+        self, name: str, args: tuple[Any, ...], result: CSEVariable, *, cuts: bool
     ) -> None:
         """Keep what `result` of op `name` says of the tiles: the integer of a
         constant, and the comparisons of indices and integers (and their
         conjunctions) a mask is, as the mask tile_x.index < 30522 of a pad of
-        x from 30522 to 30528 (masked_extents())."""
+        x from 30522 to 30528 (masked_extents()).
+
+        `cuts`: whether the comparison may cut an axis into segments
+        (pointwise_segments()). Not one that compare_high_part() shortened: the
+        groups that a norm takes from either part of a cat, tile_x.index < 16 of
+        32, have one mask for each rdim already. As two segments the kernel
+        would hold the norm twice, over half the groups."""
 
         def value(arg: object) -> sympy.Expr | None:
             if isinstance(arg, CSEVariable):
@@ -3831,7 +3957,8 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                     relation[name](lhs, rhs, evaluate=False)
                 ]
                 self.note_rdim_cut(self.predicates[result.name][0])
-                self.note_axis_cut(self.predicates[result.name][0])
+                if cuts:
+                    self.note_axis_cut(self.predicates[result.name][0])
         elif name in ("and_", "logical_and") and len(args) == 2:
             parts = [
                 self.predicates.get(arg.name) if isinstance(arg, CSEVariable) else None

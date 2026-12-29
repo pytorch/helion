@@ -20,6 +20,7 @@ from torch._inductor.codegen.triton import TritonScheduling
 from torch._inductor.dependencies import WeakDep
 from torch._inductor.ir import ComputedBuffer
 from torch._inductor.ir import Reduction
+from torch._inductor.loop_body import MemoryUsageType
 from torch._inductor.ops_handler import OpsHandler
 from torch._inductor.scheduler import BaseSchedulerNode
 from torch._inductor.scheduler import FusedMixOrderReductions
@@ -921,26 +922,68 @@ class HelionScheduling(SIMDScheduling):
         )
         group, earlier = self.trailing_nodes(kernel_features.node_schedule)
         cuttable = any(node._body.subblocks for node in group)
-        if not long_rdim and not short_rdim and not masked:
+        probed = long_rdim or short_rdim or masked
+        if not probed and (
+            kernel.keeps_carries or not self.compares_indices(kernel_features)
+        ):
             return [kernel]
         self.probe(kernel_features, kernel)
-        loops = (
-            kernel.uses_rdim
-            and kernel.rdim_anchor is None
-            and (
-                short_rdim
-                or (
-                    long_rdim
-                    and not self.rolls_factory_rdim(
-                        kernel,
-                        masked,
-                        lambda: self.late_read_runs(
-                            group, earlier, kernel, kernel_features
-                        ),
+        if not kernel.keeps_carries and (
+            (kernel.lost_carries and kernel.reduces_broadcast)
+            or kernel.pointwise_segments() is not None
+        ):
+            # torch.where(torch.arange(384).view(48, 8) < 128, a, b).sum(-1), a and
+            # b [48, 1]: with r + 8*x < 128 as x < 16 the value to sum is the same
+            # on all lanes of its rdim,
+            #     tmp4 = tmp2 < tmp3
+            #     tmp7 = torch.where(tmp4, tmp5, tmp6)
+            #     tmp9 = torch.sum(tmp7.reshape([tile_x, 1]).expand(tile_x, rdim), -1)
+            # which the CuTe backend launches without threads for the rdim, so that
+            # each sum takes its neighbors' values (KNOWN_GAPS.md,
+            # reduction-over-a-broadcast-rdim). In a segment of x more comparisons
+            # lose their r: where a cat cuts x at 64, 128*(x // 3) + x + r < 640 is
+            # x // 3 < 5 in the first segment, whose x + r is below 128.
+            kernel_kwargs = {**kernel_kwargs, "keeps_carries": True}
+            return self.create_kernel_choices(
+                kernel_features, kernel_args, kernel_kwargs
+            )
+        if not probed:
+            return [HelionKernel(*kernel_args, **kernel_kwargs)]
+
+        def loops_over_rdim(probe: HelionKernel) -> bool:
+            return (
+                probe.uses_rdim
+                and probe.rdim_anchor is None
+                and (
+                    short_rdim
+                    or (
+                        long_rdim
+                        and not self.rolls_factory_rdim(
+                            probe,
+                            masked,
+                            lambda: self.late_read_runs(
+                                group, earlier, probe, kernel_features
+                            ),
+                        )
                     )
                 )
             )
-        )
+
+        loops = loops_over_rdim(kernel)
+        if (
+            (long_rdim or short_rdim)
+            and not loops
+            and kernel.lost_carries
+            and kernel.welford_reduces()
+        ):
+            # A group from either part of a cat names the rdim, in0[tile_y, tile_x, :],
+            # so that one block would hold it. A variance that loops over the rdim
+            # with every tile in its comparisons keeps its loop, whose numerics one
+            # block has not: groups of 2048 values of 2**120 have a finite mean and
+            # the variance 0.
+            carries = {**kernel_kwargs, "keeps_carries": True}
+            self.probe(kernel_features, kept := HelionKernel(*kernel_args, **carries))
+            loops = loops_over_rdim(kept)
         if masked and (parts := self.reduction_segments(kernel, loops)) is not None:
 
             def over_parts() -> HelionKernel:
@@ -990,6 +1033,17 @@ class HelionScheduling(SIMDScheduling):
         return [kernel]
 
     @staticmethod
+    def compares_indices(kernel_features: SIMDKernelFeatures) -> bool:
+        """Whether the kernel may compare an index, as those of torch.arange(): one
+        node has it, and that one or another, which reads it back, an order of values."""
+        bodies = [node._body for node in kernel_features.scheduler_nodes()]
+        return any(
+            body.memory_usage[MemoryUsageType.INDEX_EXPR] for body in bodies
+        ) and any(
+            body.has_op(name) for body in bodies for name in ("lt", "le", "gt", "ge")
+        )
+
+    @staticmethod
     def rolls_factory_rdim(
         kernel: HelionKernel, masked: bool, late: Callable[[], tuple[int, int]]
     ) -> bool:
@@ -1020,12 +1074,13 @@ class HelionScheduling(SIMDScheduling):
         cute-persistent-lane-sums-chain). So a power of two is one block only
         where the tensors read along it sum exactly within a binade in any
         order (HelionKernel.rdim_reads_sum_exactly(): bf16 and fp16 inputs);
-        a float32 input keeps the loop, whose block sums and merges are at
-        least as accurate as stock's (or, but for a variance, the reduction of
+        a float32 input keeps the loop (or, but for a variance, the reduction of
         its parts, reduction_segments()). The float32 BatchNorm over a cat of the
         same shape, one block, summed a constant channel 13 float32 spacings
         off at the default config (32 threads, 256 lanes each), where stock's
-        is exact.
+        is exact. Its loop is exact there on both backends, as a variance
+        merges the means of its blocks. (The CuTe backend's loop adds plain
+        sums in one chain: KNOWN_GAPS.md's cute-looped-sums-chain.)
         The BatchNorm in training of an NCHW bf16 [32, 1152, 7, 7], whose rdim
         of 32 runs of 49 the kernel reads through r // 49 and r % 49:
             for tile_x in hl.tile(1152):
@@ -1299,9 +1354,23 @@ class HelionScheduling(SIMDScheduling):
         rdim (HelionKernel.rdim_segment()), and the segments: the trailing
         nodes (trailing_nodes()), when their comparisons of the rdim index cut
         the rdim (rdim_cut_segments()) and none reads an rdim that a node before
-        them writes, whose value is the whole rdim's."""
+        them writes, whose value is the whole rdim's.
+
+        No node before them may read parts of its rdim itself, these or others, as the
+        reductions of a LayerNorm over cat([a, b], -1) do, a of 512 elements along r
+        and b of 256. They load the whole rdim under the masks of the parts, and beside
+            tmp5 = hl.load(in0, [hl.arange(rdim) + 512*...], extra_mask=tmp4)
+            out0[tile_x, 0:512] = tmp38.to(torch.bfloat16)
+            out0[tile_x, 512:768] = tmp51.to(torch.bfloat16)
+        the kernel would have three rdims, of 768, 512 and 256 elements, where
+            out0[tile_x, :] = tmp38.to(torch.bfloat16)
+        has the one that its reductions load. For three the CuTe backend finds no
+        packets, and refuses the default config of a softmax over two parts of 256.
+        """
         segments = kernel.rdim_cut_segments(node.get_name() for node in group)
-        if segments is None:
+        if segments is None or any(
+            node.get_name() in kernel.rdim_cuts for node in earlier
+        ):
             return None
         # extents: the tile of the runs, where the rdim is one run (rdim_runs()).
         numel = sympy.Mul(

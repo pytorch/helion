@@ -9762,6 +9762,37 @@ inputs with two seeds, six element layouts and three loop layouts.
   every persistent kernel.
 - Pinned by: none.
 
+## cute-looped-sums-chain
+
+- Area: the CuTe backend's reductions in a loop over `tile_r`, float32 sums, at
+  configs whose loop takes many trips: at the default block of 32 elements, 256
+  trips for a rdim of 8192.
+- What is wrong: each trip adds the sum of its block to one accumulator,
+
+      for tile_offset_1 in range(cutlass.Int32(0), cutlass.Int32(8192), ...):
+          sum_1 = cutlass.Float32(_cute_grouped_reduce_warp(tmp0, 'sum', ...))
+          acc = acc_copy_0 + sum_1
+
+  a chain of 256 adds, as cute-persistent-lane-sums-chain has over a thread's
+  lanes. `x.flip(-1).sum(-1)` of 512 float32 rows on a GB200, default config,
+  error against float64 in float32 spacings, mean / worst:
+
+  | Rows | CuTe | Triton | Stock Inductor |
+  | --- | ---: | ---: | ---: |
+  | 2048, each constant | 4.5 / 14 | 0 / 0 | 0 / 0 |
+  | 8192, each constant | 20 / 54 | 0 / 0 | 0.5 / 2 |
+  | 32768, each constant | 79 / 239 | 0 / 0 | 2.4 / 8 |
+  | 8192, uniform random | 2.1 / 12 | 0.4 / 1.5 | 0.4 / 1.5 |
+
+  Without the flip the kernel reads each row as one block, and CuTe is as close as
+  stock.
+- Since: on `main` (4a18d02be) when this entry was added. helion.inductor loops over
+  a rdim past 1024 that no input names, as here the flipped one.
+- Why deferred: the fix keeps several partial sums across trips, or gives the default
+  config larger blocks for a long rdim. Either changes the generated code and the
+  timing of every looped reduction, and needs its own measurement over them.
+- Pinned by: none.
+
 ## cute-ptxas-lost-spill
 
 - Area: the CuTe backend with ptxas 13.4.59, which nvidia-cutlass-dsl 4.8.1 and

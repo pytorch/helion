@@ -30,6 +30,7 @@ from torch._inductor.choices import InductorChoices
 from torch._inductor.codecache import PyCodeCache
 from torch._inductor.codegen import common
 from torch._inductor.test_case import TestCase
+from torch._inductor.test_operators import realize
 from torch._inductor.utils import fresh_cache
 from torch._inductor.utils import run_and_get_code
 from torch._inductor.virtualized import V
@@ -354,8 +355,8 @@ def kernel(in_out0: torch.Tensor, out0: torch.Tensor) -> None:
 
 def pin_blocks(r_block: int):
     """A patch of helion.kernel that pins each kernel's blocks: 1 for its outer
-    tiles and r_block for the tile of its inner loop (tile_r, or a mix-order
-    kernel's tile_x), if it has one. A split's first kernel tiles its x and
+    tiles and r_block for the tile of each inner loop (tile_r, or a mix-order
+    kernel's tile_x). A split's first kernel tiles its x and
     chunks of R,
         for tile_y, tile_x in hl.tile([8, 64]):
     its second kernel x alone."""
@@ -366,7 +367,7 @@ def pin_blocks(r_block: int):
             return functools.partial(pinned, **kwargs)
         source = inspect.getsource(fn)
         outer, *inner = re.findall(r"for (.*) in hl\.tile\(", source)
-        blocks = [1] * (outer.count(",") + 1) + [r_block] * bool(inner)
+        blocks = [1] * (outer.count(",") + 1) + [r_block] * len(inner)
         return kernel(fn, config=helion.Config(block_sizes=blocks), **kwargs)
 
     return patch("helion.kernel", pinned)
@@ -1891,6 +1892,38 @@ def check_channel_cat_segments(test: InductorBackendTestCase, backend: str) -> N
     test.assertNotIn("hl.tile([1024, 1])", source)
 
 
+def check_norm_over_a_cat(test: InductorBackendTestCase, backend: str) -> None:
+    """Norms over the rdims of a cat along r, whose sums read the whole rdim under
+    the masks of the parts: the pass that writes them takes no slice of it
+    (HelionScheduling.rdim_segments()). Over parts of 128 and 64 and of 100 and 28
+    values. Over halves of 64 (one transposed), beside RoPE's rotate_half of the
+    result, which reads both halves in each, the kernel has two rdims and no mask
+    (check_rdim_parts())."""
+    test.enterContext(pin_blocks(8))
+    part = lambda *shape: torch.randn(*shape, device=DEVICE)  # noqa: E731
+    pairs = (
+        (part(48, 128), part(48, 64)),
+        (part(48, 64), part(64, 48).T),
+        (part(48, 100), part(48, 28)),
+    )
+
+    def rotated(a, b, w, v):
+        x = torch.cat([a, b], 1)
+        x = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-6) * w
+        return x + torch.cat([-x[:, 64:], x[:, :64]], 1) * v
+
+    norm = lambda a, b, w, v: F.layer_norm(torch.cat([a, b], 1), w.shape, w, v)  # noqa: E731
+    for a, b in pairs:
+        w, v = part(2, a.shape[1] + b.shape[1])
+        halves = a.shape == b.shape
+        fn = rotated if halves else norm
+        (source,) = test.compile(fn, a, b, w, v, tol=1e-4, backend=backend)
+        test.assertNotRegex(source, "extra_mask=" if halves else r"\d+:\d+")
+        a, b = a.bfloat16(), b.bfloat16()
+        softmax = lambda a, b: torch.cat([a, b], 1).float().softmax(-1)  # noqa: E731
+        test.compile(softmax, a, b, tol=1e-4, backend=backend)
+
+
 def check_unequal_cat_segment_loops(
     test: InductorBackendTestCase, backend: str
 ) -> None:
@@ -2074,6 +2107,148 @@ def check_window_spans(test: InductorBackendTestCase, backend: str) -> None:
     window = "\n".join(sources)
     test.assertRegex(window, r"out\d\[[^\n]*%[^\n]*, tile_x\] = ")
     test.assertRegex(window, r"tmp\d+ = in\d\[[^\n]*%[^\n]*, tile_x\]")
+
+
+def check_group_rdims(test: InductorBackendTestCase, backend: str) -> None:
+    """Norms over groups, whose x is one axis over the groups of all y: what of an
+    index cannot carry is outside its comparisons (HelionKernel.compare_high_part()).
+    An RMSNorm over groups of 32 takes each group from one of three tensors, whole (a
+    cat of 128, 256 and 128 elements, or of two halves), or cut (of 100, 300 and
+    112), or reads it after a pad or a roll. Variances over groups of 3136 loop over
+    each group."""
+    part = lambda size: torch.randn(64, size, device=DEVICE)  # noqa: E731
+    groups = lambda a, b: torch.cat([a, b], 1).view(64, 6, 3136).var(-1)  # noqa: E731
+    test.enterContext(pin_blocks(8))
+    parts = part(2 * 3136), part(4 * 3136)
+    test.compile(groups, *parts, tol=1e-4, backend=backend)
+
+    def rms(x, w):
+        y = x.view(64, *w.shape)
+        return y * torch.rsqrt(y.square().mean(-1, keepdim=True) + 1e-6) * w
+
+    def cat(*args):
+        *parts, w = args
+        return rms(torch.cat(parts, 1), w)
+
+    w = torch.randn(32, 32, device=DEVICE)
+    test.compile(cat, part(512), part(512), w, tol=1e-4, backend=backend)
+    w = w[:16]
+    for sizes in ((128, 256, 128), (100, 300, 112)):
+        test.compile(cat, *map(part, sizes), w, tol=1e-4, backend=backend)
+    for shift in (32, 48):
+        pad = lambda x, w, shift=shift: rms(F.pad(x, (shift, 0)), w)  # noqa: E731
+        test.compile(pad, part(512 - shift), w, tol=1e-4, backend=backend)
+        roll = lambda x, w, shift=shift: rms(x.roll(shift, 1), w)  # noqa: E731
+        test.compile(roll, part(512), w, tol=1e-4, backend=backend)
+
+
+def check_group_variances(test: InductorBackendTestCase, backend: str) -> None:
+    """Variances over groups of 2048 of a cat keep their loop, though each group
+    names its rdim (HelionScheduling.create_kernel_choices()): values of 2**120 have
+    a finite mean, a constant group has the variance 0, and with an infinity at
+    index 5 the mean is nan, with one in the last element inf, as in eager."""
+
+    def stats(a, b):
+        x = torch.cat([a, b], 1).view(64, 4, 2048)
+        return torch.var_mean(x, -1, correction=0)
+
+    # So for rows of either part, whose mask is over the outer of two pointwise axes.
+    def rows(a, b, c):
+        x = torch.cat([a, b], 0).view(4, 64, 2048) + c.flip(-1)
+        return torch.var_mean(x, -1, correction=0)
+
+    test.enterContext(pin_blocks(8))
+    huge = torch.full((64, 4096), 2.0**120, device=DEVICE)
+    constant = (1 + torch.rand(64, 1, device=DEVICE)).expand(-1, 4096).contiguous()
+    constant[0, 5] = constant[0, 4095] = torch.inf
+    zeros = torch.zeros(4, 1, 2048, device=DEVICE)
+    with config.patch({"split_reductions": False, "triton.multi_kernel": 1}):
+        (source,) = test.compile(stats, huge, constant, tol=0, backend=backend)
+        test.assertEqual(source.count("for tile_r"), 1)
+        halves = huge.view(128, 2048), constant.view(128, 2048)
+        (source,) = test.compile(rows, *halves, zeros, tol=0, backend=backend)
+        test.assertEqual(source.count("for tile_r"), 1)
+
+
+def check_index_comparisons(test: InductorBackendTestCase, backend: str) -> None:
+    """Comparisons of an index that lose the tiles which cannot decide them
+    (HelionKernel.compare_high_part()) select what they did, at pinned configs.
+    Where one alone tells the lanes of an rdim apart, a sum would add its neighbors'
+    values on the CuTe backend: blocks of 32 x have some."""
+
+    def lanes(a, b):
+        i = torch.arange(384, device=a.device).view(48, 8)
+        chosen = torch.where(i < 128, a, b)
+        return chosen.sum(-1), chosen.amax(-1)
+
+    # Another node of the kernel has the index than the one that compares it.
+    def apart(a, b):
+        i = realize(torch.arange(384, device=a.device)).view(48, 8)
+        return torch.where(i < 128, a, b).sum(-1)
+
+    def segments(a, b, c):
+        x, r = (torch.arange(n, device=a.device) for n in (64, 8))
+        chosen = torch.where(128 * (x[:, None] // 3) + x[:, None] + r < 640, a, b)
+        return torch.cat([chosen, c.expand(64, 8)], 0).sum(-1)
+
+    def constant_segments(a, b, c):
+        i = torch.arange(0, 1024, 2, device=a.device).view(64, 8)
+        tail = F.pad(c[0].expand(256), (256, 0)).view(64, 8)
+        return (torch.where(i < 511, a, b) + tail).sum(-1)
+
+    # The elements 127 and 128 are the last of one rdim and the first of the next.
+    def bounds(a, b):
+        i = torch.arange(384, device=a.device).view(48, 8)
+        whole = torch.full((), 128, device=a.device)
+        masks = (i <= 127, i > 127, whole > i, whole <= i, i <= 128, i >= 127)
+        return [torch.where(mask, a, b).sum(-1) for mask in masks]
+
+    a, b = torch.randn(2, 48, 1, device=DEVICE)
+    values = torch.randn(3, 64, 1, device=DEVICE)
+    with pin_config(block_sizes=[32]):
+        test.compile(lanes, a, b, tol=1e-5, backend=backend)
+        test.compile(apart, a, b, tol=1e-5, backend=backend)
+        test.compile(
+            bounds, torch.randn(48, 8, device=DEVICE), b, tol=1e-5, backend=backend
+        )
+        test.compile(segments, *values, tol=1e-5, backend=backend)
+        test.compile(constant_segments, *values, tol=1e-5, backend=backend)
+
+    def runs(a, b):
+        i = torch.arange(48 * 4 * 12, device=a.device).view(48, 4, 12)
+        return torch.where(i < 1152, a[:, None], b[:, None]).sum((1, 2))
+
+    def moments(a, b):
+        i = torch.arange(48 * 3136, device=a.device).view(48, 3136)
+        return torch.var_mean(torch.where(i < 16 * 3136, a, b), -1)
+
+    # One thread for all of tile_r, and tile_q on the launch's axis 0: the fold over
+    # it takes four threads in a row.
+    pins = {"num_threads": [32, 1], "loop_orders": [[1, 0]]}
+    parts = torch.randn(2, 48, 12, device=DEVICE)
+    with pin_config(block_sizes=[32, 16], **(pins if backend == "cute" else {})):
+        test.compile(runs, *parts, tol=1e-5, backend=backend)
+    with pin_config(block_sizes=[32, 16]):
+        (source,) = test.compile(moments, a, b, tol=1e-4, backend=backend)
+        # (a kernel that loops over tile_r has threads for it, and takes one mask)
+        test.assertIn(".expand(tile_x, tile_r)", source)
+
+    def narrow(a, b):
+        y, x = (torch.arange(n, device=a.device) for n in (8, 32))
+        up = (32 * y[3:, None] + x).to(torch.uint8) < 64
+        down = (224 - 32 * y[:5, None] + x).to(torch.uint8) < 224
+        return [torch.where(mask, a, b).sum(-1) for mask in (up, down)]
+
+    # The product wraps in int64 at 2, where the minimum is negative.
+    def wraps(a, b):
+        x, y = (torch.arange(n, device=a.device) for n in (16, 5))
+        low = torch.minimum(x * (2**62 + 1), torch.full_like(x, 3))
+        return torch.where(4 * y[:, None] + low < 4, a, b).sum(-1)
+
+    a, b = torch.randn(5, 1, device=DEVICE), torch.randn(32, device=DEVICE)
+    with pin_blocks(8):
+        test.compile(narrow, a, b, tol=1e-5, backend=backend)
+        test.compile(wraps, a, b[:16], tol=1e-5, backend=backend)
 
 
 def check_split_axis(test: InductorBackendTestCase, backend: str) -> None:
@@ -3904,6 +4079,9 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
     def test_channel_cat_segments(self):
         check_channel_cat_segments(self, "cute")
 
+    def test_norm_over_a_cat(self):
+        check_norm_over_a_cat(self, "cute")
+
     def test_unequal_cat_segment_loops(self):
         check_unequal_cat_segment_loops(self, "cute")
 
@@ -4593,6 +4771,19 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
 
     def test_window_spans(self):
         check_window_spans(self, "cute")
+
+    def test_group_rdims(self):
+        check_group_rdims(self, "cute")
+
+    @skipIfRefEager(
+        "ref mode runs each hl.tile as one block over its whole range, where a "
+        "group with an infinity has the mean inf"
+    )
+    def test_group_variances(self):
+        check_group_variances(self, "cute")
+
+    def test_index_comparisons(self):
+        check_index_comparisons(self, "cute")
 
     def test_split_axis(self):
         check_split_axis(self, "cute")
@@ -7400,6 +7591,9 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
     def test_channel_cat_segments(self):
         check_channel_cat_segments(self, "triton")
 
+    def test_norm_over_a_cat(self):
+        check_norm_over_a_cat(self, "triton")
+
     def test_unequal_cat_segment_loops(self):
         check_unequal_cat_segment_loops(self, "triton")
 
@@ -7417,6 +7611,19 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
 
     def test_window_spans(self):
         check_window_spans(self, "triton")
+
+    def test_group_rdims(self):
+        check_group_rdims(self, "triton")
+
+    @skipIfRefEager(
+        "ref mode runs each hl.tile as one block over its whole range, where a "
+        "group with an infinity has the mean inf"
+    )
+    def test_group_variances(self):
+        check_group_variances(self, "triton")
+
+    def test_index_comparisons(self):
+        check_index_comparisons(self, "triton")
 
     def test_split_axis(self):
         check_split_axis(self, "triton")
