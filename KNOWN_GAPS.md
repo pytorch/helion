@@ -3085,6 +3085,67 @@ inputs with two seeds, six element layouts and three loop layouts.
   element. The first kernel, the loop-carried one and the block of 1
   are pinned by none.
 
+## cute-row-at-an-index-of-static-size-without-its-mask
+
+- Area: CuTe loads and stores of a row at an index tensor in which the row's
+  dim has a static size, with sums and means of the loaded row, and of what is
+  0 where the load is (`v * 2`, `v - w`, `v * w`). Such an index has an
+  `hl.arange` that broadcasts, `view` or `unsqueeze` of one, `hl.full([i, 6], 2)`
+  of a tile `i` and fewer than 16 columns, or one address that `expand` spreads
+  over the row. (A shape of numbers alone is padded as a whole:
+  `padded-static-extent-typed-as-its-lane-count`.) A range in an index of one
+  dim is affected where a sum in chunks (`reduction_loops`) stands behind the
+  loop that loads the row. The default config and searched ones. The code of the
+  staged schedules (`resident_reductions.py`) runs no lane past a row and is
+  right, but a config that names one gets the ordinary code where the row has one
+  element a thread.
+- What is wrong: A row can run on more lanes than it has elements. The sum
+  leaves its own mask out, because a load gives 0 in the lanes past the row.
+  But the load finds the row's mask by the sizes in its index
+  (`_cute_combined_mask`, `helion/_compiler/cute/emitters/memory_access.py`):
+  a slice has the size of the sum's block, a static size is only a number, and
+  a range is looked for behind an index of one dim (`cute_arange_index_source`).
+  So these lanes load what lies at their address, and the sum adds it.
+
+  ```python
+  for i in hl.tile(7):
+      out[i] = x[hl.arange(48) + 64 * i.index[:, None]].sum(-1)
+  ```
+
+  With 448 values `x` = 1, 2, 3, ... the first sum is 2080 for 1176 on a GB300
+  (`main` 18fd45b6e, default config). It is right with `hl.arange(48)[None, :]`,
+  whose dim gets the size of the block, with `.amax(-1)`, and on Triton. The
+  address is checked at its upper end only: where the range is subtracted, the
+  lanes past it can read in front of `x`.
+
+  A store takes the mask of the first block of that length that has one and that
+  no dim before has taken. If the range's dim comes ahead of a tile's as long,
+  whose last part is not full, that is the tile's mask, and the lanes past the row
+  store too:
+
+  ```python
+  at = splits * rows * hl.arange(34).unsqueeze(1).unsqueeze(2) + row
+  flat[at] = t.permute(2, 0, 1)  # t is [s, r, 34], row [1, s, r]
+  ```
+
+  With 34 splits, 4 of them a tile, and rows on 64 threads, 3,060 elements behind
+  `flat` were written on a GB300 (`main` d8314c0eb). The `hl.full` and the sum in
+  chunks were run on a CPU model of the threads only.
+
+  In the ordinary schedule, where a thread holds several columns of a row, a
+  column sum beside sums that depend on each other is refused if a load, store or
+  atomic of the kernel has an index tensor with a dim of static size other than 1
+  (`_indexes_by_a_static_size`, `helion/_compiler/cute/lane_loops/split.py`).
+- Since: present on `main` when listed.
+- Why deferred: A mask by the size alone is not enough. It has to hold for the
+  lanes of a rolled sum, whose loop is not open at the load. An index of one
+  address for all lanes takes none, so that a value that is the same in every
+  thread stays so, and its sum has to keep a mask of its own instead. And a
+  range has to be followed through views and loads. That changes the generated
+  code of loads that are right today, whose times have to be measured.
+- Pinned by: none. `test_dependent_sums_decline_an_index_of_static_size` in
+  `test/test_cute_lane_carry_nest.py` holds the refusal.
+
 ## cute-shape-op-moves-a-tile-dim-to-another-tile
 
 - Area: CuTe backend, `expand` (`aten_lowering.codegen_expand_cute`),
@@ -9738,17 +9799,20 @@ inputs with two seeds, six element layouts and three loop layouts.
 
 - Area: CuTe persistent reductions (`lane_loops/split.py` accumulate
   pass), float32 sums, configs with many lanes per thread. At the
-  default config an rdim of 8192 gives each thread 256 lanes.
+  default config an rdim of 8192 gives each thread 256 lanes. Rows under
+  `cute_reduction_schedule` "resident" and "pipelined"
+  (`resident_reductions.py`) add up the same way without
+  `cute_reduction_local_tree`.
 - What is wrong: a thread sums its lanes as a chain, `acc = acc + v`,
   where stock Inductor's Triton kernel folds in a tree. A chain of equal
-  values rounds from the third add, so a constant rdim's sum is inexact
+  values can round from the third add, so a constant rdim's sum is inexact
   where stock's is exact. Measured with welford_vs_stock on GB300
   (default config, float32, 10 seeds), a LayerNorm over [64, 8192] with
   constant rdims gives y 255 float32 spacings off the bias and a nonzero
   variance, while stock and eager are exact. A BatchNorm over
   [32, 512, 7, 7] of 1000 + 0.01x gives 22829 spacings against stock's
-  21243. Within one binade, 16-bit values sum exactly in fp32. This hides the
-  constant reduction dimension in the bf16 sweep.
+  21243. Within one binade, up to 8192 fp16 or 65536 bf16 values sum exactly
+  in fp32. This hides the constant reduction dimension in the bf16 sweep.
 - Since: on `main` (a5e5b3a09) when this entry was added. helion.inductor's
   rules that make power-of-two and BatchNorm-over-a-cat rdims one block
   (`HelionScheduling.rolls_factory_rdim()`,
@@ -9799,9 +9863,10 @@ inputs with two seeds, six element layouts and three loop layouts.
   4.9.0 embed, at -O2 and -O3 (its default), for a kernel whose values do not
   fit in its registers. ptxas then saves registers to the stack: `nvdisasm -c`
   marks the instructions `(*"SpillRefill"*)`. Configs come there by many
-  threads a CTA, wide vector lanes, `cute_reduction_reloads="register"`, and
-  what lowers the register limit (`cute_min_blocks_per_mp`,
-  `cute_pipeline_row_packets`). Many kernels that spill are right.
+  threads a CTA, wide vector lanes, `cute_reduction_reloads="register"`, a long
+  row on few threads under `cute_reduction_schedule`, and what lowers the
+  register limit (`cute_min_blocks_per_mp`, `cute_pipeline_row_packets`). Many
+  kernels that spill are right.
 - What is wrong: ptxas can overwrite a value that such a kernel still needs.
   The values are then wrong in the same elements in every launch. The PTX is
   right. On a B200 this kernel, on float16 `torch.randn` inputs x [32, 64,
@@ -9849,6 +9914,30 @@ inputs with two seeds, six element layouts and three loop layouts.
       LDL.LU.64 R10, [R1+0x20]                     // loads the pair R10, R11
       LDL.LU R11, [R1]                             // another value, in R11
       FMUL2 R14, R14.F32x2.HI_LO, R10.F32x2.HI_LO  // first read of the pair
+
+  This loop, on int32 x and int64 y [5, 7, 8192] of -2 to 2, keeps 1024 fp32
+  values in the registers of a thread under `cute_reduction_schedule="resident"`
+  with 32 threads, vectors of 4 and `cute_reduction_reloads="register"`:
+
+  ```python
+  for s in hl.tile(x.size(0)):
+      acc = hl.zeros([s, x.size(2)], dtype=torch.float32)
+      acc2 = hl.zeros([s, x.size(2)], dtype=torch.float32)
+      for r in hl.tile(x.size(1)):
+          row = (x[s, r, :].to(torch.float32)) * y[s, r, :].to(torch.float32)
+          row = row - torch.sum(row, dim=-1, keepdim=True)
+          a[s, r, :] = (row * 1.0)
+          b[s, r, :] = (row * 2.0)
+          c[s, r, :] = (row * 3.0).to(torch.int32)
+          acc = acc + row.sum(1)
+          acc2 = acc2 + (row * x[s, r, :].to(torch.float32)).sum(1)
+      p[0, s, :] = acc
+      p[1, s, :] = acc2
+  ```
+
+  On a GB300 one of the 256 columns of each thread is wrong at -O2 and -O3, and
+  none at -O0 and -O1 from the same PTX. In its disassembly one reloaded pair
+  has a half that is overwritten unread.
 
   The accuracy check of a search (`Settings.autotune_accuracy_check`) rejects
   a config whose wrong values it sees. A config that somebody names is not
