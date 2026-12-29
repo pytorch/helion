@@ -16,6 +16,7 @@ from unittest.mock import patch
 import pytest
 import torch
 from torch import Tensor
+from torch._dynamo.utils import counters
 from torch._inductor import config as inductor_config
 from torch._inductor.codecache import FxGraphCache
 from torch._inductor.codecache import PyCodeCache
@@ -50,6 +51,15 @@ from helion._testing import skipIfCute
 from helion._testing import skipIfFn
 from helion._testing import skipIfTileIR
 import helion.language as hl
+
+
+def _scaled(x: torch.Tensor) -> torch.Tensor:
+    # The value shows which config runs.
+    factor = hl.register_tunable("factor", helion.autotuner.EnumFragment((1, 2, 3)))
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] * factor
+    return out
 
 
 def _captured_as_hop() -> bool:
@@ -6307,6 +6317,92 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
             result = torch.compile(f, fullgraph=True, backend="inductor")(x, y)
         torch.testing.assert_close(result, torch.relu(x + y), rtol=1e-4, atol=1e-4)
         self.assertEqual(captured_codes, [], "No config is searched again")
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_the_graph_cache_knows_the_config(self):
+        """A process finds no code of an earlier one whose kernel had another config."""
+        if not _captured_as_hop():
+            self.skipTest("Dynamo traces into the kernel's call")
+        # Needs a PyTorch that captures the call.
+        from helion._compiler._dynamo.higher_order_ops import helion_kernel_side_table
+
+        x = torch.ones(128, device=DEVICE)
+        counters.clear()
+        caches = {"fx_graph_cache": True, "force_disable_caches": False}
+        with fresh_cache(), inductor_config.patch(caches):
+            # The declared factor, and the one of set_config(), whose code is for
+            # its process alone.
+            runs = (2, None), (3, None), (3, None), (3, 1), (3, None), (3, 2)
+            for declared, chosen in runs:
+                # As in a new process, which counts its kernels from 0.
+                helion_kernel_side_table.reset_table()
+                torch._dynamo.reset()
+                kernel = helion.kernel(
+                    _scaled, config=helion.Config(block_sizes=[32], factor=declared)
+                )
+                if chosen is not None:
+                    kernel.bind((x,)).set_config(
+                        helion.Config(block_sizes=[32], factor=chosen)
+                    )
+
+                def fn(x: torch.Tensor, kernel=kernel) -> torch.Tensor:
+                    return kernel(x) + 1
+
+                result = torch.compile(fn, backend="inductor", fullgraph=True)(x)
+                torch.testing.assert_close(result, x * (chosen or declared) + 1)
+        self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 2)
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_a_config_that_is_set_behind_the_capture_is_not_cached(self):
+        """PyTorch lowers a backward graph at its first run.  The graph's key does not
+        know a set_config() ahead of that, so the code has the declared config."""
+        if not _captured_as_hop():
+            self.skipTest("Dynamo traces into the kernel's call")
+        kernel = helion.kernel(
+            _scaled, config=helion.Config(block_sizes=[32], factor=2)
+        )
+
+        class ScaledGradient(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx: object, x: torch.Tensor) -> torch.Tensor:
+                return x + 1
+
+            @staticmethod
+            def backward(ctx: object, grad: torch.Tensor) -> torch.Tensor:
+                return kernel(grad)
+
+        x = torch.ones(128, device=DEVICE, requires_grad=True)
+        bound = kernel.bind((x.detach(),))
+        other = helion.Config(block_sizes=[32], factor=3)
+        with fresh_cache():
+            compiled = torch.compile(
+                lambda x: ScaledGradient.apply(x) * 1,
+                backend="inductor",
+                fullgraph=True,
+            )
+            result = compiled(x)
+            bound.set_config(other)
+            result.sum().backward()
+        torch.testing.assert_close(x.grad, torch.full_like(x, 2))
+
+        # Another thread, while PyTorch compiles the function.
+        from helion._compiler._inductor.template_buffer import HelionTemplateBuffer
+
+        kernel.reset()
+        torch._dynamo.reset()
+        bound = kernel.bind((x.detach(),))
+        render = HelionTemplateBuffer._render_with_hooks
+
+        def set_and_render(*args: object) -> object:
+            bound.set_config(other)
+            return render(*args)
+
+        with (
+            fresh_cache(),
+            patch.object(HelionTemplateBuffer, "_render_with_hooks", set_and_render),
+            self.assertRaisesRegex(InductorError, "was given another config"),
+        ):
+            torch.compile(lambda x: kernel(x) + 1, backend="inductor")(x.detach())
 
     @skipUnlessBackendFuses
     @requires_fusion_support

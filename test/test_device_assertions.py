@@ -860,7 +860,6 @@ def test_a_compiled_function_takes_what_the_filter_leaves_or_a_call_selected(
         if added == 1:
             kernel.bind((x, 64)).set_config(selected)
         torch._dynamo.reset()
-        # Inductor's cache would give the second function the first one's code.
         with fresh_cache():
             compiled = torch.compile(fn, backend="inductor", fullgraph=True)
             assert torch.equal(compiled(x), (x + added) * 2)
