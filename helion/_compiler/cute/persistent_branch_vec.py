@@ -249,6 +249,7 @@ def _definition_snapshots(
     required_names: set[str] | None = None,
     admit: Callable[[str, ast.expr], bool] | None = None,
     written_aliases: Callable[[set[str]], set[str]] | None = None,
+    entry: dict[str, ast.expr] | None = None,
 ) -> list[dict[str, ast.expr]] | None:
     """Return the definitions dominating each top-level statement.
 
@@ -258,15 +259,20 @@ def _definition_snapshots(
     definition in the selected dependency closure still declines the proof.
     ``admit`` (name, value) decides which assignments are recorded at all; a
     rejected one still ends the name's earlier definition, and the name stays
-    opaque in the definitions frozen after it.
+    opaque in the definitions frozen after it.  ``entry`` holds definitions of
+    an enclosing scope that are valid ahead of the first statement.
     """
     if required_names is not None:
         required_names = _needed_definition_names(statements, required_names)
-    definitions: dict[str, ast.expr] = {}
-    definition_reads: dict[str, set[str]] = {}
+    definitions: dict[str, ast.expr] = dict(entry or {})
+    definition_reads: dict[str, set[str]] = {
+        name: set(ReadWrites.from_ast(value).reads)
+        for name, value in definitions.items()
+    }
     result: list[dict[str, ast.expr]] = []
     for statement in statements:
-        result.append(dict(definitions))
+        before = dict(definitions)
+        result.append(before)
         exact_definitions = _single_name_definitions([statement])
         # Definitions retain source expressions rather than assignment-time
         # values.  Invalidate every definition that transitively depends on a
@@ -289,6 +295,7 @@ def _definition_snapshots(
                 invalidated.update(definition_reads[name])
         if written_aliases is not None:
             invalidated = written_aliases(invalidated)
+        written = set(invalidated)
         while invalidated:
             newly_invalidated: set[str] = set()
             for name in tuple(definitions):
@@ -309,6 +316,14 @@ def _definition_snapshots(
             frozen = _freeze_definition(value, definitions)
             if frozen is None:
                 return None
+            if name in before:
+                # x = x - 4 reads the x of before. Frozen without that one, it would
+                # define x by the name x, which now means the new value.
+                updated = _freeze_definition(value, {**definitions, name: before[name]})
+                if updated is not None and written.isdisjoint(
+                    ReadWrites.from_ast(updated).reads
+                ):
+                    frozen = updated
             definitions[name] = frozen
             definition_reads[name] = set(ReadWrites.from_ast(frozen).reads)
     return result
@@ -635,14 +650,16 @@ def _memory_definition_snapshots(
     *,
     admit: Callable[[str, ast.expr], bool] | None = None,
     written_aliases: Callable[[set[str]], set[str]] | None = None,
+    entry: dict[str, ast.expr] | None = None,
 ) -> list[dict[str, ast.expr]] | None:
     """Freeze only the definitions needed by scalar addresses and their guards
-    (``admit``: ``_definition_snapshots``'s)."""
+    (``admit`` and ``entry``: ``_definition_snapshots``'s)."""
     return _definition_snapshots(
         statements,
         required_names=_memory_definition_names(statements),
         admit=admit,
         written_aliases=written_aliases,
+        entry=entry,
     )
 
 

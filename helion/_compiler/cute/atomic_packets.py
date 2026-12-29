@@ -366,7 +366,9 @@ class _LaneAdds(_Vectorizer):
             {name for part in parts if part is not None for name in names_read(part)},
         )
 
-    def snapshots(self, body: list[ast.stmt]) -> list[dict[str, ast.expr]] | None:
+    def snapshots(
+        self, body: list[ast.stmt], outer: dict[str, ast.expr] | None = None
+    ) -> list[dict[str, ast.expr]] | None:
         """The definitions ahead of each statement.  A list that the lanes of a loop
         filled is one, too: behind ::
 
@@ -375,7 +377,8 @@ class _LaneAdds(_Vectorizer):
                 column = base + cutlass.Int32(lane)
                 kept.append(column)
 
-        it is ``lambda lane: base + cutlass.Int32(lane)``."""
+        it is ``lambda lane: base + cutlass.Int32(lane)``.  ``outer`` is not needed:
+        the address of an add may keep a name of the enclosing scope."""
         told: list[ast.stmt] = []
         places: list[int] = []
         empty: set[str] = set()
