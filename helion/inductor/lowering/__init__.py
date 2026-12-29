@@ -4,9 +4,10 @@ them).
 
 register_mm() and register_bmm() act where HelionChoices is the compile's
 choices, the lowerings of register_lowerings() where cuda_backend is
-"helion", on a CUDA device or, for as_strided, on any; each hands the op to
-the entry it replaced (a user's lowering, or none, which leaves the op to
-Inductor's own) wherever it declines."""
+"helion", on a CUDA device or, for copy_, on every device but the CPU and for
+as_strided on any; each hands the op to the entry it replaced (a user's
+lowering, or none, which leaves the op to Inductor's own) wherever it
+declines."""
 
 from __future__ import annotations
 
@@ -24,6 +25,8 @@ from .complex_outputs import CONVERT
 from .complex_outputs import lowering_of_complex_conversion
 from .division_modes import DIV_MODES
 from .division_modes import lowering_of_division_modes
+from .in_place_copies import COPY
+from .in_place_copies import lowering_of_copies
 from .max_pool_gradient import SCATTER_ADD
 from .max_pool_gradient import lowering_of_max_pool_gradient
 from .mm import register_bmm
@@ -47,8 +50,8 @@ def register_lowerings() -> None:
     """Replace the user_lowerings entry of aten.scatter_add, of each
     reduction of REDUCTIONS, of aten.constant_pad_nd, of
     prims.convert_element_type, of foreach_map, of prepare_softmax_online, of
-    as_strided and as_strided_copy, of bucketize and searchsorted and of
-    aten.div (Tensor, Tensor_mode,
+    as_strided and as_strided_copy, of bucketize and searchsorted, of
+    aten.copy_ and of aten.div (Tensor, Tensor_mode,
     Scalar_mode) once. Registering again
     (helion.inductor._register() runs again in tests) keeps the one wrapper,
     where wrapping it would apply it twice (reduce_in_memory_order() would
@@ -56,7 +59,8 @@ def register_lowerings() -> None:
     [0, 1, 3, 2] of an H/W-swapped tensor). A pad tries the padded softmax
     first, then the transposed pads; online softmax records its scores for
     it; a downcast that the program asks for rounds, also in the body of a
-    foreach_map; a division by an online softmax's sum multiplies by its
+    foreach_map; a view of a value that reads the tensor it is copied to gets a
+    buffer first; a division by an online softmax's sum multiplies by its
     reciprocal. Float floor division takes out the remainder first and
     truncating tensor division rounds the quotient before truncation."""
     for op, wrap in [
@@ -78,6 +82,7 @@ def register_lowerings() -> None:
         (DIV, lowering_of_softmax_division),
         *((op, lowering_of_division_modes) for op in DIV_MODES),
         *((op, lowering_of_as_strided) for op in AS_STRIDED),
+        (COPY, lowering_of_copies),
     ]:
         current = inductor_lowering.user_lowerings.get(op)
         if not getattr(current, _WRAPPER, False):

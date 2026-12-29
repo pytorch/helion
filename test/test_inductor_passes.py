@@ -98,6 +98,7 @@ from helion.inductor.fx_passes.post_grad import HelionPostGradPrePass
 from helion.inductor.lowering import register_lowerings
 from helion.inductor.lowering.division_modes import DIV_MODES
 from helion.inductor.lowering.division_modes import lowering_of_division_modes
+from helion.inductor.lowering.in_place_copies import COPY
 from helion.inductor.lowering.max_pool_gradient import SCATTER_ADD
 from helion.inductor.lowering.max_pool_gradient import max_pool_gradient
 from helion.inductor.lowering.max_pool_gradient import pool_of
@@ -625,11 +626,70 @@ class TestReductionOrder(TestCase):
         # helion.inductor._register() runs again in tests: a second wrapper
         # would apply a lowering twice, and permute a reduction's input twice,
         # which undoes a swap of two dims.
-        ops = [*REDUCTIONS, SCATTER_ADD, PAD, ONLINE, DIV, *DIV_MODES]
+        ops = [*REDUCTIONS, SCATTER_ADD, PAD, ONLINE, DIV, *DIV_MODES, COPY]
         before = {op: inductor_lowering.user_lowerings.get(op) for op in ops}
         register_lowerings()
         after = {op: inductor_lowering.user_lowerings.get(op) for op in ops}
         self.assertEqual(after, before)
+
+
+class TestInPlaceCopies(TestCase):
+    """x.copy_(value), of a value that is computed from x."""
+
+    def calls(self, fn):
+        """The buffers that each kernel launch of `fn` takes."""
+        code = helion_output_code(fn, cuda_tensor(512, 512), cuda_tensor(512, 512))
+        launches = re.findall(r"^ +helion_\w+\((.*)\)$", code, re.MULTILINE)
+        return [re.findall(r"\b(?:arg|buf)\d+", launch) for launch in launches]
+
+    def test_no_kernel_stores_to_a_tensor_that_it_reads_elsewhere(self):
+        # One kernel loaded in0 = x.t() and stored to out0 = x. Its CTAs loaded
+        # elements that others had stored.
+        def transpose(x, z):
+            x.copy_(x.t() + 1)
+
+        def shift(x, z):
+            x[1:].copy_((x * 2)[:-1])
+
+        def broadcast(x, z):
+            x.copy_(x[:1] * 2)
+
+        def transpose_and_keep(x, z):
+            value = x.t() + 1
+            x.copy_(value)
+            return value @ z
+
+        for fn, kernels in (
+            (transpose, 2),
+            (shift, 2),
+            (broadcast, 2),
+            (transpose_and_keep, 3),
+        ):
+            with self.subTest(fn=fn.__name__):
+                calls = self.calls(fn)
+                self.assertEqual(len(calls), kernels)
+                for buffers in calls:
+                    self.assertEqual(len(set(buffers)), len(buffers))
+
+    def test_a_kernel_updates_a_tensor_in_place(self):
+        for fn in (
+            lambda x, z: x.copy_(x * 2 + z),
+            lambda x, z: x.copy_((x * 2).view(-1).view(512, 512)),
+            lambda x, z: x.copy_((z + 1).t()),
+        ):
+            self.assertEqual(len(self.calls(fn)), 1)
+
+    def test_a_target_without_a_buffer(self):
+        # diagonal_scatter() copies z.t()[0] to a view of a clone of x that no
+        # kernel has stored yet. Asking for its name raised.
+        self.calls(lambda x, z: torch.diagonal_scatter(x, z.t()[0]) + 1)
+
+    def test_another_lowering_that_declines(self):
+        # Inductor's own lowering then has to copy the buffer, not the view.
+        with patch.dict(inductor_lowering.user_lowerings, {COPY: lambda *args: None}):
+            register_lowerings()
+            (value, copy) = self.calls(lambda x, z: x[1:].copy_((x * 2)[:-1]))
+        self.assertEqual(value[1], copy[0])
 
 
 class TestMaxPoolGradient(TestCase):

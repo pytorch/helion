@@ -17,6 +17,7 @@ from torch._inductor.codegen.simd_kernel_features import DisableReduction
 from torch._inductor.codegen.simd_kernel_features import EnableReduction
 from torch._inductor.codegen.simd_kernel_features import NodeScheduleMarker
 from torch._inductor.codegen.triton import TritonScheduling
+from torch._inductor.dependencies import MemoryDep
 from torch._inductor.dependencies import WeakDep
 from torch._inductor.ir import ComputedBuffer
 from torch._inductor.ir import Reduction
@@ -493,6 +494,37 @@ class HelionScheduling(SIMDScheduling):
         )
         return len((reads - writes) | outside) <= MAX_DIRECT_BUFFER_SLOTS
 
+    @staticmethod
+    def _overwrites_before_read(
+        node1: BaseSchedulerNode, node2: BaseSchedulerNode
+    ) -> bool:
+        """Whether node2 stores to a tensor that node1 loads at another place, as the
+        two nodes of x.copy_(x.t() + 1) do. In one kernel,
+
+            for tile_y, tile_x in hl.tile([2048, 2048]):
+                tmp0 = in0[tile_y, tile_x]     # in0 = x.t()
+                ...
+                out0[tile_y, tile_x] = tmp2    # out0 = x
+
+        CTAs loaded elements that others had stored: 1.7 of 4.2 million were wrong
+        on a GB300. The scheduler misses it. At first node1 loads x.t() column
+        by column, at 2048*d0 + d1 like the stores to x, so fusable_weak_dep() drops
+        the order of the two nodes. The loops of node1 are swapped only after that, to
+        fuse it."""
+        real_name = node2.scheduler.mutation_real_name
+        return any(
+            real_name.get(read.name, read.name) == real_name[write.name]
+            and not (
+                isinstance(read, MemoryDep)
+                and isinstance(write, MemoryDep)
+                and read.index == write.index
+                and read.size == write.size
+            )
+            for write in node2.read_writes.writes
+            if write.name in real_name
+            for read in node1.read_writes.reads
+        )
+
     def can_fuse(self, node1: BaseSchedulerNode, node2: BaseSchedulerNode) -> bool:
         """SIMDScheduling.can_fuse() without its check of a pointwise pair's
         tilings (config.triton.tiling_prevents_pointwise_fusion), which
@@ -508,6 +540,8 @@ class HelionScheduling(SIMDScheduling):
         (HelionKernel.dot_axes()). The same holds for two dots that restore
         different unit axes (dot_layouts())."""
         if not self._fits_fusion_resources(node1, node2):
+            return False
+        if self._overwrites_before_read(node1, node2):
             return False
         layouts = dot_layouts(node2)
         if len(dot_layouts(node1) | layouts) > 1:
