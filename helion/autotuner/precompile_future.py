@@ -5,6 +5,7 @@ import ast
 import collections
 import contextlib
 import dataclasses
+import errno
 import functools
 import importlib.util
 import inspect
@@ -39,6 +40,7 @@ from ..runtime.precompile_shim import already_compiled
 from ..runtime.precompile_shim import already_compiled_fail
 from ..runtime.precompile_shim import cached_compile_failure_error
 from ..runtime.precompile_shim import make_precompiler
+from . import process_utils
 from .benchmarking import clear_jit_fast_path_caches
 from .benchmarking import synchronize_device
 from .kernel_args import load_trusted_kernel_args
@@ -49,14 +51,15 @@ from .logger import format_triton_compile_failure
 from .logger import log_generated_triton_code_debug
 from .logger import match_unrecoverable_runtime_error
 from .logger import maybe_dump_triton_failure
+from .process_utils import PidfdWorker
+from .process_utils import SupervisedWorker
+from .process_utils import WorkerGroup
+from .process_utils import WorkerOutcome
 from .process_utils import isolate_forked_worker
-from .process_utils import process_exited
-from .process_utils import release_exited_process
-from .process_utils import signal_process_group
-from .process_utils import signal_process_tree
-from .process_utils import start_isolated_process_group
-from .process_utils import start_without_collection
 from .progress_bar import iter_with_progress
+
+if os.name == "posix":
+    import resource
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -972,7 +975,9 @@ def _run_kernel_in_subprocess_spawn(
     decorator: str,
     stage_passes: tuple[str, ...] = (),
 ) -> None:
-    start_isolated_process_group()
+    # The supervisor establishes the worker's process group. Keep the
+    # original restriction on starting multiprocessing children in the kernel.
+    mp.current_process().daemon = True
     # Exit status 0 only after the "ok" result (see the fork child below).
     status = 1
     _cap: list[str] = [""]
@@ -1049,7 +1054,6 @@ def _run_kernel_in_subprocess_fork(
     result_path: str,
     decorator: str,
 ) -> None:
-    start_isolated_process_group()
     isolate_forked_worker()
     # Exit status 0 tells the parent the config compiled, so it is set only
     # once the "ok" result is written: an exception the handler below does
@@ -1067,6 +1071,88 @@ def _run_kernel_in_subprocess_fork(
         os._exit(status)
 
 
+class _PrecompileWorkerUnkillable(exc.AutotuneError):
+    """A spawned precompile may still be using the device."""
+
+
+def _precompile_launch_budget(
+    queued: collections.deque[PrecompileFuture], running: int
+) -> int:
+    """Bound new launches until the queue next checks its open files."""
+    if not queued or os.name != "posix":
+        return len(queued)
+    limit, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if limit == resource.RLIM_INFINITY:
+        return len(queued)
+    # A supervisor and a direct fork awaiting its pidfd both hold four
+    # descriptors. A spawn supervisor trades one sentinel for its
+    # launch pipe.
+    per_worker = 4
+    # Count the actual usage, including earlier supervisors
+    # awaiting release and files unrelated to precompilation.
+    used = per_worker * running
+    for directory in ("/proc/self/fd", "/dev/fd"):
+        try:
+            # Recent Linux kernels report the count without a directory walk.
+            used = (
+                os.stat(directory).st_size
+                if sys.platform == "linux" and directory == "/proc/self/fd"
+                else 0
+            ) or len(os.listdir(directory))
+            break
+        except OSError as error:
+            if error.errno == errno.EMFILE:
+                used = limit
+                break
+    # A fork briefly needs three more (the child's socket and pipe
+    # ends). Spawn also needs its payload and the exec error pipe.
+    # Leave room for the pidfd, result files and compiler I/O too.
+    slots = max(0, (limit - used - 8) // per_worker)
+    if not slots and not running:
+        # No active worker can free a slot. Give the last supervisors a
+        # chance to exit, then try one launch even under a very low limit.
+        process_utils.release_retired_supervisors()
+        return 1
+    return slots
+
+
+class _WindowsSpawnWorker(SupervisedWorker):
+    """Windows has no fork or POSIX groups. Keep the direct spawn and
+    use the process handle for both waiting and termination. The common
+    finish/discard paths still bound every wait and retire the process.
+    """
+
+    def start(self, *, collection_paused: bool = False) -> None:
+        process = mp.get_context("spawn").Process(
+            target=self._target, args=self._args, daemon=True
+        )
+        self._process = process
+        try:
+            process.start()
+        finally:
+            self.pid = process.pid
+            if self.pid is None:
+                self._process = None
+
+    def fileno(self) -> int:
+        assert self._process is not None
+        return self._process.sentinel
+
+    def wait(self, timeout: float = 0.0) -> bool:
+        if self.state == "running":
+            assert self._process is not None
+            if timeout > 0:
+                connection.wait([self.fileno()], timeout)
+            self.exitcode = self._process.exitcode
+        return self.state != "running"
+
+    def kill(self) -> None:
+        if self._process is not None and self._process.is_alive():
+            self._process.kill()
+
+    terminate = kill
+
+
 @dataclasses.dataclass
 class PrecompileFuture:
     """
@@ -1076,9 +1162,8 @@ class PrecompileFuture:
         ctx (PrecompileContext): What the future needs of the search that
             started the precompilation.
         config (Config): The configuration to be precompiled.
-        process (mp.Process | None): The process running the precompilation;
-            None once it was joined and released (``exitcode`` then holds its
-            exit code), and for a future that never had one (``skip``).
+        process: The worker until the queue releases it, or None for a
+            future that never had one (``skip``).
         timeout (float): The timeout for the precompilation.
         start_time (float): The time when the precompilation started.
         end_time (float | None): The time when the precompilation ended.
@@ -1089,9 +1174,9 @@ class PrecompileFuture:
 
     ctx: PrecompileContext
     config: Config
-    process: mp.Process | None
+    process: SupervisedWorker | None
     timeout: float
-    # Set when the process is actually started. For queued futures this is None.
+    # Monotonic times. The deadline starts at launch, not while queued.
     start_time: float | None = None
     end_time: float | None = None
     ok: bool | None = None
@@ -1112,8 +1197,8 @@ class PrecompileFuture:
     exit_signal: int | None = None
     # The child failed without a result: it exited with a status of its
     # own (the backend compiler's ``exit``, or a result it could not
-    # write), no exit status is to be had (the system or other code in the
-    # process reaped the child), or it died from a signal, which
+    # write), another reaper took its status, the supervisor was lost,
+    # or it died from a signal, which
     # ``exit_signal`` then names. What an in-process compile would do is
     # unknown in each case.
     died_without_result: bool = False
@@ -1121,11 +1206,15 @@ class PrecompileFuture:
     # descriptor left, an I/O error, a damaged file): what the child
     # reported is not known.
     result_unreadable: bool = False
-    # The child's exit code, kept when its process object is released.
-    exitcode: int | None = None
-    # The child's pid, kept with it: the id of the process group it led,
-    # which may hold what the child left behind.
-    _released_pid: int | None = None
+    # A released future holds no descriptors or authority to signal a group.
+    _outcome: WorkerOutcome | None = None
+    # The baseline can compile in-process if the system refused the start
+    # of either the supervisor or the worker.
+    start_refused: bool = False
+
+    @property
+    def exitcode(self) -> int | None:
+        return self._outcome.exitcode if self._outcome is not None else None
 
     @property
     def elapsed(self) -> float:
@@ -1134,7 +1223,7 @@ class PrecompileFuture:
             return 0.0
         if self.end_time is not None:
             return self.end_time - self.start_time
-        return time.time() - self.start_time
+        return time.monotonic() - self.start_time
 
     def seconds_left(self) -> float:
         """Return the number of seconds left before the timeout."""
@@ -1142,13 +1231,32 @@ class PrecompileFuture:
             return 0
         if self.start_time is None:
             return self.timeout
-        return self.timeout - (time.time() - self.start_time)
+        return self.timeout - (time.monotonic() - self.start_time)
 
     def is_alive(self) -> bool:
         """Check if the precompilation process is still alive."""
         if (p := self.process) is None:
             return False
-        return not process_exited(p)
+        return not p.wait()
+
+    def _next_deadline(self) -> float:
+        assert self.start_time is not None and self.process is not None
+        if self.process.cleanup_deadline is not None:
+            return self.process.cleanup_deadline
+        return self.start_time + self.timeout
+
+    def _ready_to_finish(self, now: float) -> bool:
+        if not self.started:
+            return False
+        if not self.is_alive():
+            return True
+        if now < self._next_deadline():
+            return False
+        if self.end_time is None:
+            # Exclude TERM grace and KILL wait from the compile time.
+            self.end_time = now
+        assert self.process is not None
+        return self.process.advance_timeout(now)
 
     @property
     def started(self) -> bool:
@@ -1164,12 +1272,8 @@ class PrecompileFuture:
           the future holds the process object. The child may have exited
           since it was last asked, or never have started: a launch that
           raised leaves the future here until it is completed.
-        - ``released``: the process object was released
-          (``_release_process``), after the child exited or after a launch
-          that raised, and the future is not completed yet: the queue
-          completes and reports it in its turn. What an exited child left
-          in its process group is reached through the kept pid; after a
-          failed launch there is no pid and no exit code.
+        - ``released``: the queue has the outcome and has let the worker
+          go. It completes and reports the future in its turn.
         - ``done``: the result is known (``ok``), also for a future that
           never had a child (``skip``).
         """
@@ -1183,18 +1287,17 @@ class PrecompileFuture:
 
     @property
     def ran_child(self) -> bool:
-        """Whether a child ran and was released. Its exit code may still be
-        unknown: where the system reaps the child (SIGCHLD ignored), or
-        other code in the process does, the child is gone, and
-        ``multiprocessing`` never learns its status."""
-        return self._released_pid is not None
+        """Whether the worker started and the queue released it."""
+        return self._outcome is not None and self._outcome.pid is not None
 
-    def start(self) -> None:
+    def start(self, *, wait_for_launch: bool = True) -> None:
         """Start the underlying process and set the timer if not already started."""
         if self.process is None or self.started:
             return
-        self.start_time = time.time()
-        start_without_collection(self.process)
+        self.start_time = time.monotonic()
+        self.process.start()
+        if wait_for_launch and isinstance(self.process, PidfdWorker):
+            self.process.launch(self.seconds_left())
 
     @staticmethod
     def skip(
@@ -1205,7 +1308,7 @@ class PrecompileFuture:
     ) -> PrecompileFuture:
         """Dummy precompile future that is already done; ``prepare_error`` is
         the error that rejected the config, when known."""
-        ts = time.time()
+        ts = time.monotonic()
         return PrecompileFuture(
             ctx=ctx,
             config=config,
@@ -1246,7 +1349,6 @@ class PrecompileFuture:
         decorator = ctx.kernel.format_kernel_decorator(config, ctx.settings)
 
         if mode == "spawn":
-            mp_ctx = mp.get_context("spawn")
             assert args_path is not None
             try:
                 fn_spec = _serialize_compiled_fn(fn)
@@ -1258,20 +1360,16 @@ class PrecompileFuture:
                     "Failed to serialize compiled kernel for spawn precompile."
                     ' Set HELION_AUTOTUNE_PRECOMPILE="fork" to fall back to fork mode.'
                 ) from err
-            process = cast(
-                "mp.Process",
-                mp_ctx.Process(
-                    target=_run_kernel_in_subprocess_spawn,
-                    args=(
-                        fn_spec,
-                        args_path,
-                        result_path,
-                        decorator,
-                        _stage_passes(),
-                    ),
-                ),
+            worker = (
+                process_utils.SupervisedPrecompile
+                if os.name == "posix"
+                else _WindowsSpawnWorker
             )
-            process.daemon = True
+            process = worker(
+                "spawn",
+                _run_kernel_in_subprocess_spawn,
+                (fn_spec, args_path, result_path, decorator, _stage_passes()),
+            )
         else:
             outer = sys.exc_info()[1]
             try:
@@ -1320,15 +1418,10 @@ class PrecompileFuture:
                         else None
                     ),
                 )
-            mp_ctx = mp.get_context("fork")
-            process = cast(
-                "mp.Process",
-                mp_ctx.Process(
-                    target=_run_kernel_in_subprocess_fork,
-                    args=(precompiler, config, ctx.kernel, result_path, decorator),
-                ),
+            process = process_utils.fork_precompile_worker(
+                _run_kernel_in_subprocess_fork,
+                (precompiler, config, ctx.kernel, result_path, decorator),
             )
-            process.daemon = True
         return PrecompileFuture(
             ctx=ctx,
             config=config,
@@ -1341,18 +1434,7 @@ class PrecompileFuture:
         """Wait for the precompilation to finish and return true on success."""
         if self.ok is not None:
             return self.ok
-        process = self.process
-        assert process is not None
-        try:
-            # Start now if not already started (single-future path)
-            if not self.started:
-                self.start()
-            process.join(self.seconds_left())
-        finally:
-            self._mark_complete()
-        self._consume_result(raise_on_raise=True)
-        assert self.ok is not None
-        return self.ok
+        return self.wait_for_all([self])[0]
 
     def failure_error(self) -> Exception | None:
         """Why the precompile rejected the config, for the compile-failure
@@ -1374,8 +1456,7 @@ class PrecompileFuture:
             )
         if self.died_without_result:
             status = (
-                "its exit status is not to be had: the system or other code "
-                "in this process reaped it"
+                "its exit status was unavailable"
                 if self.exitcode is None
                 else f"exit status {self.exitcode}"
             )
@@ -1407,10 +1488,10 @@ class PrecompileFuture:
             description=desc,
             enabled=desc is not None,
         )
-        next(progress, None)  # display the progress bar immediately
         progress_left = len(futures)
         remaining = [f for f in futures if f.ok is None]
         try:
+            next(progress, None)  # display the progress bar immediately
             while remaining:
                 remaining = PrecompileFuture._wait_for_all_step(remaining)
                 while progress_left > len(remaining):
@@ -1419,6 +1500,9 @@ class PrecompileFuture:
         except BaseException:
             PrecompileFuture._cancel_all(futures)
             raise
+        # Closing a worker polls its supervisor without holding up the
+        # queue. Give the last supervisors one bounded wait for the batch.
+        process_utils.release_retired_supervisors()
         result = []
         for f in futures:
             assert f.ok is not None
@@ -1432,7 +1516,7 @@ class PrecompileFuture:
         futures: list[PrecompileFuture],
     ) -> list[PrecompileFuture]:
         """Start up to the concurrency cap, wait for progress, and return remaining futures."""
-        cap = futures[0].ctx.jobs if futures else 1
+        cap = max(1, futures[0].ctx.jobs) if futures else 1
         running = []
         for f in futures:
             if f.phase != "running":
@@ -1440,210 +1524,197 @@ class PrecompileFuture:
             if f.is_alive():
                 running.append(f)
             else:
-                # Exited since the last step: closed before a child is
-                # started in its place, so that no more than ``cap`` process
-                # objects are open. The loop below completes and reports it
-                # in its turn, after the deadlines of the futures before it.
-                f._reap_exited()
+                # Close the control socket before starting a replacement.
+                # The loop below reports results in queue order.
+                f._release_process()
 
-        # Start queued futures up to the cap
+        # Charge even a worker that exits immediately until we recount:
+        # its supervisor can still hold two descriptors after release.
         queued = collections.deque(f for f in futures if f.phase == "queued")
-        while len(running) < cap and queued:
+        launches = _precompile_launch_budget(queued, len(running))
+        while len(running) < cap and queued and launches:
+            launches -= 1
             job = queued.popleft()
-            job.start()
+            try:
+                job.start(wait_for_launch=False)
+            except OSError:
+                job.start_refused = True
+                raise
+            # Start compiling already-forked jobs while the next fork
+            # is in progress. A launch that still needs its handle is
+            # polled again below, alongside the active compilers.
+            for index in reversed(range(len(running))):
+                earlier = running[index]
+                if (
+                    isinstance(earlier.process, PidfdWorker)
+                    and earlier.process.pid is None
+                ):
+                    earlier.process.launch(0)
+                    if earlier.process.start_error is not None:
+                        earlier._release_process()
+                        # A refusal during timeout cleanup settles as a
+                        # timeout. It has no handle or deadline left.
+                        running.pop(index)
             if job.is_alive():
                 running.append(job)
             else:
                 # Exited already: closed here as well, so that a queue of
                 # children that exit at once does not hold every one's
                 # descriptors until the loop below.
-                job._reap_exited()
+                job._release_process()
 
-        # Wait for at least one to finish or time out
-        timeout = min([f.seconds_left() for f in running], default=0.0)
-        handles = [f.process.sentinel for f in running if f.process is not None]
-        if handles and timeout > 0:
-            connection.wait(handles, timeout)
+        # A pidfd replaces the launch socket when the worker starts. A
+        # worker in its TERM grace or KILL wait keeps its slot, but never
+        # delays another worker's deadline.
+        while running:
+            timeout = min(f._next_deadline() for f in running) - time.monotonic()
+            if timeout <= 0:
+                break
+            handles = {
+                f.process.fileno(): f.process for f in running if f.process is not None
+            }
+            ready = cast("list[int]", connection.wait(list(handles), timeout))
+            if not ready or any(handles[fd].wait() for fd in ready):
+                break
+        # Signal every expired worker before reporting results. Reading
+        # a result or logging its traceback can itself take time.
+        finished: list[PrecompileFuture] = []
         remaining: list[PrecompileFuture] = []
+        now = time.monotonic()
         for f in futures:
             if f.ok is not None:
                 continue
-            if f.started and (not f.is_alive() or f.seconds_left() <= 0):
-                f._mark_complete()
-                f._consume_result(raise_on_raise=True)
+            if f._ready_to_finish(now):
+                finished.append(f)
             else:
                 remaining.append(f)
+        for f in finished:
+            f._mark_complete()
+            f._consume_result(raise_on_raise=True)
         return remaining
 
     @staticmethod
     def _cancel_all(futures: Iterable[PrecompileFuture]) -> None:
-        """Cancel any futures that have not completed."""
+        """Kill all active workers first and share one bounded wait."""
         active = [future for future in futures if future.ok is None]
-        for future in active:
-            with contextlib.suppress(Exception):
-                future._kill_without_wait()
-        for future in active:
-            with contextlib.suppress(Exception):
-                future.cancel()
-
-    def _kill_without_wait(self) -> None:
-        """Issue a hard kill to the underlying process without waiting for exit."""
-        if self.phase == "released":
-            self._kill_released_group()
-        elif self.phase == "running":
-            process = self.process
-            assert process is not None
-            with contextlib.suppress(Exception):
-                signal_process_tree(process, signal.SIGKILL)
-
-    def _kill_released_group(self) -> None:
-        """Kill what an exited child left in its process group, for a future
-        that is cancelled while ``released``: between the queue's release of
-        the child (``_reap_exited``) and its completion. Until the release
-        the group was killed through the process object, as it is for every
-        other future that is cancelled incomplete."""
-        assert self.phase == "released"
-        # No pid: the child's launch failed, and it led no group.
-        if self._released_pid is not None:
-            signal_process_group(self._released_pid, signal.SIGKILL)
+        workers = WorkerGroup(
+            f.process for f in active if f.process is not None and f.started
+        )
+        cancelled = []
+        try:
+            workers.close()
+        finally:
+            for future in active:
+                if future.end_time is None:
+                    future.end_time = time.monotonic()
+                if future.process is not None:
+                    future._outcome = future.process.outcome
+                    future.process = None
+                    cancelled.append(future)
+                future.ok = False
+                future.failure_reason = "error"
+                with contextlib.suppress(Exception):
+                    future._consume_result(raise_on_raise=False)
+            # Even a failed close discards the other workers before
+            # raising. A recoverable error must not hide a spawn that
+            # could still be using the device.
+            for future in cancelled:
+                future._check_cleanup()
 
     def cancel(self) -> None:
-        """Terminate the underlying process (if any) without waiting for success."""
+        """Cancel this future, including a worker that has not yet started."""
+        self._cancel_all([self])
+
+    def _check_cleanup(self) -> None:
+        outcome = self._outcome
+        # An interrupted discard can leave a worker running without
+        # exhausting the SIGKILL wait. Its exit is just as uncertain.
+        if outcome is None or outcome.state not in ("lost", "running"):
+            return
+        # A spawn precompile runs the kernel. As for a benchmark worker,
+        # do not launch a replacement alongside an unaccounted-for device
+        # context. Fork precompiles only compile, like render workers.
+        if self.ctx.settings.autotune_precompile == "spawn":
+            reason = (
+                "lost its supervisor"
+                if outcome.state == "lost"
+                else "did not confirm exit after SIGKILL"
+            )
+            raise _PrecompileWorkerUnkillable(
+                f"A spawned precompile worker {reason} and may still hold device "
+                "memory. Refusing to start another worker."
+            )
+        if outcome.state == "lost":
+            self.ctx.log.warning(
+                "Lost the supervisor of a precompile worker. The worker or "
+                "its descendants may still be running."
+            )
+        if outcome.outlived_kill and outcome.pid is None:
+            self.ctx.log.warning(
+                "A precompile worker was still starting after it was to be killed. "
+                "The search closed its launch connection and will continue without it."
+            )
+            return
+        warning = process_utils.outlived_kill_warning(outcome, "precompile worker")
+        if warning is not None:
+            self.ctx.log.warning(warning)
+
+    def _release_process(self) -> None:
+        """Let go of an exited worker or one at its deadline. The pidfd
+        or supervisor owns the group through its final signal, even if
+        another reaper took the status. Keep the worker attached
+        until finish returns so cancellation can retry an interrupted close.
+        """
+        process = self.process
+        assert process is not None
         if self.end_time is None:
-            # Unless it is set: the queue closed the exited child before,
-            # or a completion that was interrupted set it.
-            self.end_time = time.time()
-        if self.phase == "released":
-            self._kill_released_group()
-        elif self.phase == "running":
-            process = self.process
-            assert process is not None
-            with contextlib.suppress(Exception):
-                signal_process_tree(process, signal.SIGKILL)
-                process.join()
-                self._release_process()
-        if self.ok is None:
-            self.ok = False
-        if self.failure_reason is None:
-            self.failure_reason = "error"
-        self._consume_result(raise_on_raise=False)
+            self.end_time = time.monotonic()
+        outcome = self._outcome = process.finish(0)
+        self.process = None
+        if outcome.state == "not_started" and not outcome.timed_out:
+            # Failure after start() returned. Cancelling startup at the
+            # deadline is itself a timeout, handled in _mark_complete.
+            self.start_refused = outcome.start_refused
+            message = f"Could not start precompile worker: {outcome.start_error}"
+            if self.start_refused:
+                raise OSError(message)
+            raise RuntimeError(message)
+        self._check_cleanup()
 
     def _mark_complete(self) -> bool:
-        """
-        Mark the precompile future as complete and kill the process if needed.
-
-        Returns:
-            True if the precompilation was successful, False otherwise.
-        """
-        if self.end_time is None:
-            # Unless the queue closed the exited child before
-            # (``_reap_exited``), which is when its compile ended.
-            self.end_time = time.time()
-        # If the process hasn't been started yet (shouldn't happen in normal flow),
-        # start and immediately terminate to maintain invariants.
-        if not self.started:
-            assert self.process is not None
-            self.start()
-        if self.phase == "running" and not self.is_alive():
-            self._reap_exited()
-        process = self.process
-        # Released: the queue closed the exited child before, or this did.
-        if process is None:
-            # Set once the process is closed: an error raised before leaves
-            # the future incomplete, for ``_cancel_all`` to close or, where
-            # the close itself was interrupted, to kill its group through
-            # the kept pid (``_release_process``).
+        """Settle a worker's outcome and result in queue order."""
+        if self.process is not None:
+            self._release_process()
+        outcome = self._outcome
+        assert outcome is not None
+        if outcome.timed_out:
+            self.ok = False
+            self.failure_reason = "timeout"
+            if (
+                self.ctx.report_failures
+                and not self.ctx.settings.autotune_ignore_errors
+            ):
+                msg = f"Timeout after {self.elapsed:.0f}s compiling {self.config}"
+                if outcome.killed:
+                    self.ctx.log.warning(msg, "(SIGKILL required)")
+                else:
+                    self.ctx.log.warning(msg)
+        else:
+            # A worker exits zero only after writing its success. If its
+            # exit status was lost, trust only a complete result file.
             reported = self._result_received or (
                 self.result_path is not None and os.path.exists(self.result_path)
             )
-            if self.exitcode is None and self.ran_child:
-                # No exit status is to be had (the system reaped the child,
-                # SIGCHLD being ignored, or other code in the process did,
-                # waiting for any child). Its result says whether it compiled,
-                # and what a child that did not left in its group is killed
-                # here, where ``_reap_exited`` could not tell: also when
-                # reporting its error raises, after which no one else would.
-                self.died_without_result = not reported
-                try:
-                    self._consume_result(raise_on_raise=False)
-                finally:
-                    if self.ok is not True:
-                        assert self._released_pid is not None
-                        signal_process_group(self._released_pid, signal.SIGKILL)
-                self.ok = self.ok is True
-            else:
-                self.ok = self.exitcode == 0
-                # A child that succeeded wrote its result before it exited.
-                self.died_without_result = (
-                    self.ran_child and not self.ok and not reported
-                )
-                self._consume_result(raise_on_raise=False)
-            if self.ok:
-                self.failure_reason = "ok"
-            elif self.failure_reason is None:
-                self.failure_reason = "error"
-            exitcode = self.exitcode
-            if not reported and exitcode is not None and exitcode < 0:
-                self.exit_signal = -exitcode
-            return self.ok
-        signal_process_tree(process, signal.SIGTERM)
-        process.join(10)
-        msg = f"Timeout after {self.elapsed:.0f}s compiling {self.config}"
-        report = (
-            self.ctx.report_failures and not self.ctx.settings.autotune_ignore_errors
-        )
-        if not process_exited(process):
-            if report:
-                self.ctx.log.warning(
-                    msg,
-                    "(SIGKILL required)",
-                )
-        elif report:
-            self.ctx.log.warning(msg)
-        # The worker can exit on SIGTERM before a compiler grandchild does.
-        # Always hard-kill the process group after the grace period.
-        signal_process_tree(process, signal.SIGKILL)
-        process.join()
-        self._release_process()
-
-        self.ok = False
-        self.failure_reason = "timeout"
+            if outcome.exitcode is not None:
+                self.ok = outcome.exitcode == 0
+                if not reported and outcome.exitcode < 0:
+                    self.exit_signal = -outcome.exitcode
+            self.died_without_result = not self.ok and not reported
         self._consume_result(raise_on_raise=False)
-        return False
-
-    def _reap_exited(self) -> None:
-        """Release the process object of a child that has exited, after
-        killing what a failed child left in its process group. The compile
-        ended by now, whenever the future is completed and reported."""
-        process = self.process
-        assert process is not None
-        if self.end_time is None:
-            self.end_time = time.time()
-        # Without an exit status (the child was reaped for this process)
-        # the result decides, when the future is completed
-        # (``_mark_complete``).
-        if process.exitcode not in (0, None):
-            signal_process_tree(process, signal.SIGKILL)
-        self._release_process()
-
-    def _release_process(self) -> None:
-        """Release the exited child's process object (closed, or dropped on
-        a Python where closing is not safe: ``release_exited_process``),
-        keeping its exit code.
-
-        It holds two pipe descriptors until it is closed or collected, and
-        the futures of a batch live until the batch is benchmarked: unclosed,
-        a few hundred configs reach the usual limit of 1024 open files.
-        """
-        process = self.process
-        assert process is not None
-        self.exitcode = process.exitcode
-        self._released_pid = process.pid
-        # Cleared first: a release that is interrupted (Ctrl-C inside the
-        # close) leaves an object whose pid cannot be read, and the cancel
-        # that follows kills the group through the kept pid.
-        self.process = None
-        release_exited_process(process)
+        self.ok = self.ok is True
+        if self.failure_reason is None:
+            self.failure_reason = "ok" if self.ok else "error"
+        return self.ok
 
     def _consume_result(self, *, raise_on_raise: bool) -> None:
         if not self._result_received and self.result_path is not None:
@@ -1664,8 +1735,7 @@ class PrecompileFuture:
                         classification="warn",
                     )
             finally:
-                with contextlib.suppress(Exception):
-                    os.remove(self.result_path)
+                _remove_result_file(self.result_path)
             if message_data is None:
                 if self.failure_reason == "timeout":
                     # Timeout warnings have already been emitted; suppress secondary EOF logs.

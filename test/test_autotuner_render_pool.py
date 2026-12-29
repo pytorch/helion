@@ -486,19 +486,23 @@ def _kill_if_still(pid: int, started: str) -> None:
 def _precompile_once(result_path: str) -> int | None:
     """Run a fork-mode precompile worker whose precompiler collects garbage,
     started by ``PrecompileFuture.start``; the worker's exit code."""
-    process = mp.get_context("fork").Process(
+    process = process_utils.fork_precompile_worker(
         target=precompile_future_module._run_kernel_in_subprocess_fork,
         args=(gc.collect, helion.Config(), None, result_path, ""),
     )
-    PrecompileFuture(
+    future = PrecompileFuture(
         ctx=Mock(),
         config=helion.Config(),
         process=process,
         timeout=60,
         result_path=result_path,
-    ).start()
-    _join(process, 60)
-    return process.exitcode
+    )
+    try:
+        future.start()
+        assert process.wait(60)
+        return process.exitcode
+    finally:
+        process.close(timeout=30)
 
 
 class _RecordedPools:
@@ -597,6 +601,7 @@ class TestForkedWorkerIsolation(TestCase):
             with open(result_path, "rb") as f:
                 self.assertEqual(pickle.load(f), {"status": "ok"})
 
+    @pytest.mark.cpu_only
     def test_workers_cannot_collect_before_their_isolation(self) -> None:
         if not gc.isenabled():
             gc.enable()

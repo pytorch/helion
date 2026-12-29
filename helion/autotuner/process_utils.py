@@ -5,17 +5,22 @@ import contextlib
 import ctypes
 import dataclasses
 import errno
+import functools
 import gc
+import marshal
 import multiprocessing as mp
 from multiprocessing import connection as mp_connection
+from multiprocessing import reduction
 from multiprocessing import resource_tracker
 from multiprocessing import spawn as mp_spawn
 from multiprocessing import util as mp_util
 import os
+import select
 import signal
 import socket
 import struct
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -23,12 +28,18 @@ from typing import TYPE_CHECKING
 from typing import Literal
 import warnings
 
+if os.name == "posix":
+    from multiprocessing import popen_spawn_posix
+
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Iterable
     from collections.abc import Iterator
     from collections.abc import Mapping
     from collections.abc import Sequence
     from multiprocessing.connection import Connection
+    from multiprocessing.synchronize import Semaphore
+    from typing import BinaryIO
 
 
 def start_isolated_process_group() -> None:
@@ -375,21 +386,6 @@ def signal_process_group(pid: int, sig: signal.Signals) -> bool:
     return True
 
 
-def signal_process_tree(process: mp.process.BaseProcess, sig: signal.Signals) -> None:
-    pid = process.pid
-    if pid is None:
-        # Never started (its launch failed, say): nothing to signal, and
-        # ``terminate``/``kill`` raise an AttributeError for such a process.
-        return
-    if signal_process_group(pid, sig):
-        return
-    with contextlib.suppress(OSError):
-        if sig == signal.SIGTERM:
-            process.terminate()
-        else:
-            process.kill()
-
-
 # What a supervisor tells this process about its worker, and what it is
 # told (``SupervisedWorker``): one message each, the kind in the first byte.
 _STARTED = b"S"  # then the worker's pid
@@ -403,6 +399,7 @@ _OTHER_ERROR = b"X"
 _REFUSAL_ERRNOS = frozenset([errno.EAGAIN, errno.ENOMEM, errno.EMFILE, errno.ENFILE])
 _TERMINATE = b"T"
 _KILL = b"K"
+_START = b"G"  # The owner has recorded the spawned supervisor.
 
 # Of the reason in a ``_FAILED`` message.
 _START_ERROR_BYTES = 4096
@@ -523,22 +520,40 @@ def _die_with_supervisor(supervisor: int) -> None:
         os._exit(1)
 
 
-def _exit_code_of_unreaped(pid: int) -> tuple[int | None, bool]:
-    """The exit code of the caller's child ``pid`` as ``multiprocessing``
-    gives it (a signal negated), or None while it runs; and whether asking
-    reaped it. It does not, but where ``os.waitid`` is missing (macOS
-    before Python 3.13)."""
-    if not hasattr(os, "waitid"):
-        reaped, status = os.waitpid(pid, os.WNOHANG)
-        if reaped == 0:
-            return None, False
-        return os.waitstatus_to_exitcode(status), True
-    info = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-    if info is None:
-        return None, False
-    if info.si_code == os.CLD_EXITED:
-        return info.si_status, False
-    return -info.si_status, False
+def _finish_exited_child(pid: int) -> int | None:
+    """If the worker has exited, kill its group before reaping it. Only
+    its supervisor waits here, so it owns the id through the last signal.
+    """
+    if hasattr(os, "waitid"):
+        info = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        if info is None:
+            return None
+        _signal_unreaped_group(pid, signal.SIGKILL)
+        _reap_killed_child(pid, _KILLED_WORKER_REAP_SECONDS)
+        return info.si_status if info.si_code == os.CLD_EXITED else -info.si_status
+    if sys.platform == "darwin":
+        # macOS before Python 3.13 lacks os.waitid. NOTE_EXIT observes
+        # the exit without consuming it. The kernel can also reject a
+        # watch on an already exited child with ESRCH.
+        event = select.kevent(
+            pid,
+            filter=select.KQ_FILTER_PROC,
+            flags=select.KQ_EV_ADD,
+            fflags=select.KQ_NOTE_EXIT,
+        )
+        with (
+            contextlib.closing(select.kqueue()) as queue,
+            contextlib.suppress(ProcessLookupError),
+        ):
+            events = queue.control([event], 1, 0)
+            if not events:
+                return None
+            if events[0].flags & select.KQ_EV_ERROR:
+                error = events[0].data
+                raise OSError(error, os.strerror(error))
+        _signal_unreaped_group(pid, signal.SIGKILL)
+    reaped, status = os.waitpid(pid, os.WNOHANG)
+    return os.waitstatus_to_exitcode(status) if reaped else None
 
 
 def _is_unreaped_child(pid: int) -> bool:
@@ -834,6 +849,7 @@ def _supervise(
     target: Callable[..., object],
     args: Sequence[object],
     job_pipe: Connection | None = None,
+    launch_gate: Semaphore | None = None,
 ) -> None:
     """The supervisor process of a ``SupervisedWorker``: start the worker,
     signal its process group when told to, kill what the worker leaves in
@@ -880,7 +896,8 @@ def _supervise(
     and until it does the worker's pid and the id of its group are the
     worker's. Every signal to the group is the supervisor's, sent before it
     reaps the worker: none can reach a group that the system made of a
-    freed number. This process signals nothing. It asks over a connection
+    freed number. Once a supervisor can start a worker, the searching
+    process asks over a connection
     (``terminate``, ``kill``) and is told how the worker ended
     (``exitcode``), so whoever reaps the supervisor here
     (``multiprocessing`` at any process start, other code that waits for
@@ -938,6 +955,11 @@ def _supervise(
         # and the processes that the start made.
         requests: list[bytes] = []
         started: list[int] = []
+        # A precompile timeout and the supervisor compete for a single
+        # permit. Taking it commits the supervisor to owning the worker.
+        # Until then the parent can safely cancel a stalled bootstrap.
+        if launch_gate is not None and not launch_gate.acquire(False):
+            return
         try:
             if mode == "fork":
                 pid = _fork_worker()
@@ -1039,7 +1061,7 @@ def _supervise(
         with contextlib.suppress(OSError):
             os.setpgid(pid, pid)
         _watch_worker(connection, pid, requests)
-    except ConnectionError:
+    except (ConnectionError, EOFError):
         # (the searching process has let go, with or without unread data)
         pass
     except Exception:
@@ -1075,17 +1097,23 @@ def _close_application_files(keep: set[int]) -> None:
     os.closerange(first, os.sysconf("SC_OPEN_MAX"))
 
 
+def _supervisor_source() -> str | None:
+    # A frozen application can spawn via freeze_support but cannot
+    # execute a Python command. A ZIP loader has no standalone script.
+    source = globals().get("__file__")
+    if getattr(sys, "frozen", False) or not source or not os.path.isfile(source):
+        return None
+    return source
+
+
 def _exec_monitor(
     connection: Connection,
     spawned: mp.process.BaseProcess,
     ready: Connection,
     requests: list[bytes],
 ) -> None:
-    # A frozen application can spawn via freeze_support but cannot
-    # execute a Python command. Keep the original supervisor there and
-    # where the package loader provides no standalone source file.
-    source = globals().get("__file__")
-    if getattr(sys, "frozen", False) or not source or not os.path.isfile(source):
+    source = _supervisor_source()
+    if source is None:
         _watch_worker(connection, spawned.pid, requests, spawned.sentinel, ready)
         return
     # Preserve both directions of multiprocessing's sentinel pipes. The
@@ -1148,12 +1176,8 @@ def _watch_worker(
                 pid, signal.SIGTERM if command == _TERMINATE else signal.SIGKILL
             )
         while not _supervisor_terminated:
-            code, reaped = _exit_code_of_unreaped(pid)
+            code = _finish_exited_child(pid)
             if code is not None:
-                if not reaped:
-                    # What the worker started and left in its group.
-                    _signal_unreaped_group(pid, signal.SIGKILL)
-                    os.waitpid(pid, 0)
                 pid = None
                 connection.send_bytes(_EXITED + _EXIT_CODE.pack(code))
                 return
@@ -1305,7 +1329,7 @@ class SupervisedWorker:
       ``discard`` kills it, and both say what it was (``WorkerOutcome``)
       and can be called again after an interrupt (Ctrl-C). ``close``
       alone lets go of it without a wait.
-    - This process signals nothing. It asks the supervisor
+    - Once a supervisor can start a worker, this process asks the supervisor
       (``terminate``, ``kill``, ``stop``) and is told how the worker
       ended (``wait``, ``exitcode``), so a pid that was reaped and given
       to another process is never signalled.
@@ -1339,7 +1363,7 @@ class SupervisedWorker:
 
     One thread at a time calls a worker's methods.
 
-    (Where ``os.waitid`` is missing, on macOS before Python 3.13, the
+    (Where ``os.waitid`` is missing outside macOS, the
     supervisor learns of the exit by reaping the worker, and what the
     worker left in its group is not killed.)
     """
@@ -1356,6 +1380,8 @@ class SupervisedWorker:
         # The supervisor drops its copy after the descriptor transfer.
         assert job_pipe is None or mode == "spawn"
         self._job_pipe = job_pipe
+        self._launch_gate: Semaphore | Connection | None = None
+        self._prevented_start = False
         self.exiting = False
         self.pid: int | None = None
         self.exitcode: int | None = None
@@ -1387,7 +1413,28 @@ class SupervisedWorker:
         self._timed_out = False
         self._killed = False
         self._outlived_kill = False
+        self.cleanup_deadline: float | None = None
         self._outcome: WorkerOutcome | None = None
+
+    def _make_process(
+        self, channel: Connection, sender: socket.socket
+    ) -> mp.process.BaseProcess:
+        args = self._args
+        if self._job_pipe is not None:
+            args = (self._job_pipe, *args)
+        return mp.get_context("fork").Process(  # pyrefly: ignore[missing-attribute]
+            target=_supervise,
+            args=(
+                channel,
+                self._mode,
+                mp.get_start_method(allow_none=True),
+                self._target,
+                args,
+                self._job_pipe,
+                self._launch_gate,
+            ),
+            daemon=True,
+        )
 
     def start(self, *, collection_paused: bool = False) -> None:
         """Start the supervisor, which starts the worker: once.
@@ -1397,20 +1444,18 @@ class SupervisedWorker:
         first: an exception may be raised in the caller as soon as a call
         returns, before the caller has stored what was returned, and a
         running worker that was lost that way could not be closed by
-        anyone. Whenever ``start`` raises, the worker holds nothing
-        (``not_started``, and ``close`` has nothing to release), and once
-        it has returned the worker is the caller's to close. A caller
+        anyone. Whenever ``start`` raises, the worker is ``not_started``
+        with nothing left to ``close``. Any process with a known pid is
+        retired for ``release_retired_supervisors``. Once ``start``
+        has returned the worker is the caller's to close. A caller
         that takes any exception out of this call for a start that
         failed closes the worker all the same: a signal handler's
         exception may be raised as the call returns, with the worker
         running."""
         assert not self._started
         self._started = True
-        mode, target, args = self._mode, self._target, self._args
-        if self._job_pipe is not None:
-            args = (self._job_pipe, *args)
         context = mp.get_context("fork")
-        if mode == "spawn":
+        if self._mode == "spawn":
             # A main module without its ``if __name__ == "__main__"`` guard
             # that starts workers while a spawned interpreter imports it:
             # ``multiprocessing`` raises its error for that where the new
@@ -1422,7 +1467,6 @@ class SupervisedWorker:
             # tracker, which their supervisors inherit: started here, not
             # one by each supervisor.
             resource_tracker.ensure_running()
-        start_method = mp.get_start_method(allow_none=True)
         ours: Connection | None = None
         theirs: Connection | None = None
         sender: socket.socket | None = None
@@ -1437,11 +1481,7 @@ class SupervisedWorker:
                         _supervisor_connections[self._job_pipe] = threading.get_ident()
                     sender = _sending_socket(ours)
                     _worker_connections.add(sender)
-                process = context.Process(  # pyrefly: ignore[missing-attribute]
-                    target=_supervise,
-                    args=(theirs, mode, start_method, target, args, self._job_pipe),
-                    daemon=True,
-                )
+                process = self._make_process(theirs, sender)
                 if self._job_pipe is None:
                     start_without_collection(process)
                 else:
@@ -1481,28 +1521,23 @@ class SupervisedWorker:
             # stored when the interrupt came, inside ``Process.start``: it
             # ends as the others do and is not reaped. KNOWN_GAPS.md,
             # interrupt-inside-process-start-leaves-the-child-untracked.)
-            # The worker holds nothing of it: an interrupt may have come
-            # between the stores above.
-            self._connection = self._sender = self._process = None
             self.start_error = type(error).__name__
-            with _worker_connections_lock:
-                if theirs is not None:
+            if theirs is not None:
+                with _worker_connections_lock:
                     _supervisor_connections.pop(theirs, None)
                     theirs.close()
-                if ours is not None:
-                    _worker_connections.discard(ours)
-                    ours.close()
-                if sender is not None:
-                    _worker_connections.discard(sender)
-                    sender.close()
-            if process is not None and process.pid is not None:
-                with _retired_supervisors_lock:
-                    _retired_supervisors.append(
-                        _RetiredSupervisor(
-                            process,
-                            time.monotonic() + _SUPERVISOR_EXIT_SECONDS,
-                        )
-                    )
+            # An interrupt may have come between the stores above. Retire
+            # as usual so a direct fork that already has a pid also gets
+            # its signal if it never reaches the launch socket.
+            self._connection = ours
+            self._sender = sender
+            self._process = (
+                process if process is not None and process.pid is not None else None
+            )
+            self.retire()
+            # Only the retirement list owns a failed start. A caller's
+            # close must not depend on whether that process has exited.
+            self._retired = None
             raise
 
     @property
@@ -1523,6 +1558,21 @@ class SupervisedWorker:
         assert self._connection is not None
         return self._connection.fileno()
 
+    def _prevent_start(self) -> bool:
+        # Missing _STARTED alone proves nothing. Only the holder of the
+        # single permit can launch a worker, even if the socket closes.
+        gate = self._launch_gate
+        if self.pid is not None or gate is None:
+            return False
+        if not self._prevented_start:
+            if isinstance(gate, mp_connection.Connection):
+                self._prevented_start = not gate.closed and _take_spawn_permit(
+                    gate.fileno()
+                )
+            else:
+                self._prevented_start = gate.acquire(False)
+        return self._prevented_start
+
     def wait(self, timeout: float = 0.0) -> bool:
         """Read what the supervisor tells, for up to ``timeout`` seconds;
         whether the worker is no longer ``running``, as far as this process
@@ -1541,7 +1591,11 @@ class SupervisedWorker:
             try:
                 message = connection.recv_bytes()
             except (EOFError, OSError):
-                if self._job_pipe is not None and self.pid is None:
+                if self._prevented_start or (
+                    self._mode == "spawn" and self._prevent_start()
+                ):
+                    self.start_error = "precompile supervisor exited before launch"
+                elif self._job_pipe is not None and self.pid is None:
                     self.start_error = "worker monitor exited during startup"
                 else:
                     self._lost = True
@@ -1594,6 +1648,26 @@ class SupervisedWorker:
         it; None until then."""
         return self._outcome
 
+    def advance_timeout(self, now: float) -> bool:
+        """Advance a timed-out worker without blocking its queue.
+
+        Called for a worker still running at its compile deadline and
+        again at each ``cleanup_deadline``. The queue waits for all its
+        workers together and calls ``finish`` on exit or when this returns
+        True after the last wait.
+        """
+        if not self._timed_out:
+            self._timed_out = True
+            self.terminate()
+            self.cleanup_deadline = now + TERM_GRACE_SECONDS
+        elif not self._killed:
+            self.kill()
+            self._killed = True
+            self.cleanup_deadline = now + KILL_WAIT_SECONDS
+        else:
+            self._outlived_kill = True
+        return self._outlived_kill
+
     def finish(
         self,
         timeout: float,
@@ -1620,7 +1694,7 @@ class SupervisedWorker:
         if self._outcome is None:
             if not self._timed_out and not self.wait(timeout):
                 self._timed_out = True
-            if self._timed_out and self.state == "running":
+            if self._timed_out and self.state == "running" and not self._outlived_kill:
                 if not self._killed:
                     stopped = self.stop(TERM_GRACE_SECONDS if grace is None else grace)
                     self._killed = not stopped
@@ -1644,10 +1718,14 @@ class SupervisedWorker:
         repeats only the ``close``."""
         try:
             if self._outcome is None and self.state == "running":
-                self.kill()
-                self._killed = True
                 if deadline is None:
                     deadline = time.monotonic() + KILL_WAIT_SECONDS
+                if self._killed and self.cleanup_deadline is not None:
+                    # A sibling's failure cancelled the queue. Do not
+                    # restart a SIGKILL wait already in progress.
+                    deadline = min(deadline, self.cleanup_deadline)
+                self.kill()
+                self._killed = True
                 self._outlived_kill = not self.wait(deadline - time.monotonic())
         finally:
             outcome = self._let_go()
@@ -1656,6 +1734,11 @@ class SupervisedWorker:
     def _let_go(self) -> WorkerOutcome:
         outcome = self._outcome
         if outcome is None:
+            # Even if we could not signal a stalled supervisor, winning
+            # the permit proves that no worker could outlive the wait.
+            if self._prevented_start and self.start_error is None:
+                self.start_error = "precompile cancelled before supervisor startup"
+                self._outlived_kill = False
             # (taken first: a close that is interrupted is made again by
             # the next call, for the same outcome)
             outcome = self._outcome = WorkerOutcome(
@@ -1750,6 +1833,650 @@ class SupervisedWorker:
             _send_to_supervisor(sender, command)
 
 
+# Linux UAPI, asm-generic/socket.h, linux/socket.h and linux/pidfd.h.
+# Python exposes pidfd_send_signal but not these constants.
+_SO_PASSPIDFD = 76
+_SCM_PIDFD = 4
+_PIDFD_SIGNAL_PROCESS_GROUP = 1 << 2
+_FD = struct.Struct("i")
+
+
+def _message_pidfd(ancillary: list[tuple[int, int, bytes]]) -> int | None:
+    for level, kind, data in ancillary:
+        if level == socket.SOL_SOCKET and kind == _SCM_PIDFD:
+            return _FD.unpack(data)[0]
+    return None
+
+
+def _pidfd_handshake(handshake: Callable[[], bool]) -> bool:
+    """Receive and either register or close a pidfd before another fork."""
+    # Python handlers run only on the main thread, even for a SIGINT
+    # delivered to another thread. Keep recvmsg and adoption together off
+    # that thread: an exception as recvmsg returns can lose the raw fd.
+    # Changing the process handler would also reset the caller's SA_RESTART.
+    if threading.current_thread() is not threading.main_thread():
+        with _worker_connections_lock:
+            return handshake()
+
+    cancelled = False
+    result: bool | BaseException | None = None
+
+    def receive() -> None:
+        nonlocal result
+        with _worker_connections_lock:
+            if cancelled:
+                return
+            try:
+                result = handshake()
+            except BaseException as error:
+                result = error
+
+    thread = threading.Thread(target=receive)
+    try:
+        thread.start()
+        thread.join()
+    except BaseException as error:
+        # Even start() can be interrupted with the thread already live.
+        # Either prevent the read or wait for its owner before unwinding.
+        with _worker_connections_lock:
+            cancelled = True
+        if isinstance(error, RuntimeError) and thread.ident is None:
+            # The system counts threads and processes against the same limit.
+            raise OSError(errno.EAGAIN, str(error)) from error
+        raise
+    if isinstance(result, BaseException):
+        raise result
+    assert result is not None
+    return result
+
+
+def _receive_pidfd(channel: socket.socket) -> Connection | None:
+    """Inside _pidfd_handshake, take ownership of a group handle, or None on EOF."""
+    # SO_PASSPIDFD supplies a handle for the actual sender. Opening one
+    # from Process.pid instead could open a new owner of a recycled pid.
+    handle = mp_connection.Connection.__new__(mp_connection.Connection)
+    message, ancillary, _, _ = channel.recvmsg(
+        1, socket.CMSG_SPACE(_FD.size), socket.MSG_CMSG_CLOEXEC
+    )
+    fd = _message_pidfd(ancillary)
+    if fd is None:
+        if not message:
+            return None
+        raise OSError("precompile worker did not send its pidfd")
+    if fd < 0:
+        raise OSError(-fd, os.strerror(-fd))
+    try:
+        mp_connection.Connection.__init__(handle, fd, writable=False)
+        return handle
+    except BaseException:
+        # Construction can fail on either side of the handle store.
+        # Only the owner may close the fd.
+        if handle.closed:
+            os.close(fd)
+        else:
+            handle.close()
+        raise
+
+
+@functools.cache
+def _supports_group_pidfds() -> bool:
+    """Probe both the socket option and group signalling (Linux 6.9).
+    Older kernels and restricted processes use a dedicated supervisor.
+    """
+    if (
+        sys.platform != "linux"
+        or not hasattr(signal, "pidfd_send_signal")
+        or not hasattr(os, "P_PIDFD")
+    ):
+        return False
+
+    def probe() -> bool:
+        reader, writer = socket.socketpair()
+        with reader, writer:
+            reader.setsockopt(socket.SOL_SOCKET, _SO_PASSPIDFD, 1)
+            writer.send(b"S")
+            handle = _receive_pidfd(reader)
+            if handle is None:
+                return False
+            # Signal zero checks support. We may not lead a group.
+            with handle, contextlib.suppress(ProcessLookupError):
+                signal.pidfd_send_signal(
+                    handle.fileno(), 0, None, _PIDFD_SIGNAL_PROCESS_GROUP
+                )
+        return True
+
+    try:
+        return _pidfd_handshake(probe)
+    except OSError:
+        return False
+
+
+def _await_pidfd(
+    channel: Connection,
+    owner: int,
+    target: Callable[..., object],
+    args: Sequence[object],
+) -> None:
+    _die_with_supervisor(owner)
+    start_isolated_process_group()
+    with channel:
+        # Until the owner has a handle there must be no compiler, even
+        # if the launch was abandoned halfway through multiprocessing.
+        try:
+            os.write(channel.fileno(), b"S")
+            if os.read(channel.fileno(), 1) != b"G":
+                os._exit(1)
+        except OSError:
+            os._exit(1)
+    target(*args)
+
+
+if os.name == "posix":
+    # Keep this module's code, without retaining its frame. A frozen
+    # loader need not offer get_code(), and importing the whole package
+    # in the supervisor would load PyTorch and its fork hooks there.
+    _SUPERVISOR_CODE = sys._getframe().f_code
+
+    class _SpawnSupervisorPopen(popen_spawn_posix.Popen):
+        """Start a fresh supervisor with the worker's spawn data.
+
+        A fork in the search process can block indefinitely in application
+        hooks, even on a launcher thread (the hook may hold logging's
+        lock). Use the same hook-free exec as multiprocessing's spawn.
+        """
+
+        # Populated by the spawn reducers via duplicate_for_child.
+        _fds: list[int]
+
+        def _launch(self, process_obj: mp.process.BaseProcess) -> None:
+            assert isinstance(process_obj, _SpawnPrecompileProcess)
+            tracker = resource_tracker.getfd()
+            assert tracker is not None
+            prep = mp_spawn.get_preparation_data(process_obj.name)
+            # The worker can import the main module between the two
+            # unpickles. A pipe write here could wait forever for that
+            # import, and so prevent the queue enforcing its deadline.
+            with self._supervisor_pipe() as supervisor, contextlib.ExitStack() as files:
+                data = files.enter_context(tempfile.TemporaryFile())
+                process_obj.parent_sentinel = self.sentinel
+                self._write_payload(data, prep, process_obj)
+                fds = [
+                    process_obj.control_fd,
+                    process_obj.gate_fd,
+                    supervisor,
+                    data.fileno(),
+                ]
+                executable = os.fsdecode(mp_spawn.get_executable())
+                worker = mp_spawn.get_command_line(
+                    tracker_fd=tracker, pipe_handle=data.fileno()
+                )
+                # Follow multiprocessing.set_executable even when a frozen
+                # application put sys.executable in argv[0].
+                worker[0] = executable
+                args = ["precompile", *map(str, fds), *worker]
+                source = _supervisor_source()
+                if source is None:
+                    bootstrap = files.enter_context(tempfile.TemporaryFile())
+                    command = self._packaged_supervisor(bootstrap, tracker, args)
+                else:
+                    command = [
+                        executable,
+                        *mp_util._args_from_interpreter_flags(),  # pyrefly: ignore[missing-attribute]
+                        "-S",
+                        "-c",
+                        "import runpy, sys; runpy.run_path(sys.argv.pop(1), run_name='__main__')",
+                        source,
+                        *args,
+                    ]
+                self.pid = mp_util.spawnv_passfds(
+                    os.fsencode(executable),
+                    command,
+                    [*fds, tracker, self.sentinel, *self._fds],
+                )
+
+        @contextlib.contextmanager
+        def _supervisor_pipe(self) -> Iterator[int]:
+            self.sentinel, writer = os.pipe()
+            self.finalizer = mp_util.Finalize(self, os.close, (self.sentinel,))
+            try:
+                yield writer
+            except BaseException:
+                # The failed Popen never reaches Process.close(), and
+                # the exception can retain it long after this attempt.
+                self.finalizer()
+                raise
+            finally:
+                os.close(writer)
+
+        def _packaged_supervisor(
+            self, bootstrap: BinaryIO, tracker: int, args: list[str]
+        ) -> list[str]:
+            # A frozen executable may only understand the spawn command
+            # line. Send our own module code in a private spawn payload,
+            # with just its argv as preparation data. Only the worker
+            # imports the application main.
+            supervisor = mp.context.SpawnProcess(
+                target=exec,
+                args=(
+                    "import marshal; exec(marshal.loads(code))",
+                    {"__name__": "__main__", "code": marshal.dumps(_SUPERVISOR_CODE)},
+                ),
+            )
+            self._write_payload(bootstrap, {"sys_argv": [__name__, *args]}, supervisor)
+            self._fds.append(bootstrap.fileno())
+            command = mp_spawn.get_command_line(
+                tracker_fd=tracker, pipe_handle=bootstrap.fileno()
+            )
+            if not getattr(sys, "frozen", False):
+                # Skip site hooks as for a standalone supervisor.
+                command.insert(1, "-S")
+            return command
+
+        def _write_payload(
+            self,
+            data: BinaryIO,
+            prep: dict[str, object],
+            process_obj: mp.process.BaseProcess,
+        ) -> None:
+            mp.context.set_spawning_popen(self)
+            try:
+                reduction.dump(prep, data)
+                reduction.dump(process_obj, data)
+            finally:
+                mp.context.set_spawning_popen(None)
+            data.seek(0)
+
+    class _SpawnPrecompileProcess(mp.context.SpawnProcess):
+        parent_sentinel: int
+        control_fd: int
+        gate_fd: int
+
+        def _bootstrap(self, parent_sentinel: int | None = None) -> int:
+            # spawn_main duplicated the payload as its sentinel. That
+            # file is always readable. Watch the supervisor's actual
+            # exit pipe just as the owner does.
+            assert parent_sentinel is not None
+            os.close(parent_sentinel)
+            return super()._bootstrap(self.parent_sentinel)  # pyrefly: ignore[missing-attribute]
+
+        @staticmethod
+        def _Popen(process_obj: mp.process.BaseProcess) -> _SpawnSupervisorPopen:
+            try:
+                return _SpawnSupervisorPopen(process_obj)
+            except OSError as error:
+                # Serialization now runs in the owner. As in _supervise,
+                # only a system refusal permits the baseline to compile
+                # in-process without a deadline. A payload I/O error
+                # must fail the attempt.
+                if error.errno in _REFUSAL_ERRNOS:
+                    raise
+                raise RuntimeError(
+                    f"Could not start precompile worker: {error}"
+                ) from error
+
+
+def _take_spawn_permit(fd: int) -> bool:
+    # Only one reader can take the byte. A concurrent fork may keep a
+    # copy of the short-lived writer open, so never block waiting for EOF.
+    try:
+        return bool(os.read(fd, 1))
+    except BlockingIOError:
+        return False
+
+
+def _supervise_precompile(
+    control: int,
+    gate: int,
+    sentinel: int,
+    data: int,
+    command: list[str],
+) -> None:
+    """Only the worker imports the application. Its supervisor owns its
+    pid from fork through the last group signal, including during exec.
+    """
+    connection = mp_connection.Connection(control)
+    pid = None
+    try:
+        # No compile if the owner was interrupted inside Process.start.
+        if connection.recv_bytes() != _START:
+            return
+        start_isolated_process_group()
+        supervisor = os.getpid()
+        inherited = signal.getsignal(signal.SIGCHLD)
+        mask = signal.pthread_sigmask(
+            signal.SIG_BLOCK, {signal.SIGCHLD, signal.SIGTERM, signal.SIGINT}
+        )
+        signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+        if not _take_spawn_permit(gate):
+            return
+        os.close(gate)
+        # A supervisor started via spawn_main has the owner's tracker
+        # installed. Preserve it across the fork and the worker's exec.
+        pid = _fork_worker()
+        if pid == 0:
+            _die_with_supervisor(supervisor)
+            with contextlib.suppress(OSError):
+                os.setpgid(0, 0)
+            connection.close()
+            os.close(sentinel)
+            signal.signal(signal.SIGCHLD, inherited)
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+            os.execv(command[0], command)
+        os.close(data)
+        with contextlib.suppress(OSError):
+            os.setpgid(pid, pid)
+        _watch_worker(connection, pid, [])
+    except (ConnectionError, EOFError):
+        pass
+    except OSError as error:
+        if pid is None:
+            # The sentinel or fork failed before a worker existed.
+            kind = _REFUSED if error.errno in _REFUSAL_ERRNOS else _OTHER_ERROR
+            connection.send_bytes(
+                _FAILED + kind + str(error).encode()[:_START_ERROR_BYTES]
+            )
+    finally:
+        if pid == 0:
+            os._exit(1)
+        _end_supervisor(pid)
+
+
+class SupervisedPrecompile(SupervisedWorker):
+    """Keep control of a precompile through supervisor startup.
+
+    A fork precompile needs the search process's state. A spawn
+    precompile normally execs a clean supervisor that can fork without
+    application hooks. Its worker leads a group even during imports.
+    Where the script cannot run, the supervisor and worker both use
+    the multiprocessing spawn protocol.
+
+    A supervisor can stall before it reads the control socket. On Linux,
+    stop it by handle only after preventing launch. Both the fork
+    semaphore and the spawn pipe are created only for active workers.
+    """
+
+    _bootstrap_socket: tuple[int, os.stat_result] | None = None
+
+    def start(self, *, collection_paused: bool = False) -> None:
+        super().start(collection_paused=collection_paused)
+        if self._mode == "spawn":
+            self._tell(_START)
+
+    def _remember_bootstrap_socket(self, channel: Connection) -> None:
+        fd = channel.fileno()
+        self._bootstrap_socket = fd, os.fstat(fd)
+
+    def _make_process(
+        self, channel: Connection, sender: socket.socket
+    ) -> mp.process.BaseProcess:
+        if self._mode == "spawn":
+            # A one-byte pipe is a single permit shared across exec,
+            # including on systems without named semaphores.
+            gate, writer = mp.Pipe(duplex=False)
+            self._launch_gate = gate
+            with writer:
+                os.set_blocking(gate.fileno(), False)
+                os.write(writer.fileno(), _START)
+            self._remember_bootstrap_socket(channel)
+            process = _SpawnPrecompileProcess(
+                target=self._target, args=self._args, daemon=True
+            )
+            process.control_fd = channel.fileno()
+            process.gate_fd = gate.fileno()
+            return process
+        if sys.platform == "linux" and hasattr(signal, "pidfd_send_signal"):
+            # A container can lack writable shared memory. The control
+            # socket still works once the supervisor has started.
+            with contextlib.suppress(OSError, ImportError):
+                self._launch_gate = mp.get_context("fork").Semaphore(1)
+            if self._launch_gate is not None:
+                self._remember_bootstrap_socket(channel)
+        return super()._make_process(channel, sender)
+
+    def _cancel_bootstrap(self) -> None:
+        if not self._prevent_start():
+            return
+        if sys.platform == "linux" and hasattr(signal, "pidfd_send_signal"):
+            self._signal_starting_child(signal.SIGKILL)
+
+    def _tell(self, command: bytes) -> None:
+        super()._tell(command)
+        if command == _KILL:
+            self._cancel_bootstrap()
+
+    def retire(self) -> _RetiredSupervisor | None:
+        self._cancel_bootstrap()
+        retired = super().retire()
+        if isinstance(self._launch_gate, mp_connection.Connection):
+            self._launch_gate.close()
+        self._launch_gate = None
+        return retired
+
+    def _signal_starting_child(self, sig: signal.Signals) -> None:
+        """Reach a child stuck in a fork hook or multiprocessing bootstrap."""
+        process, sender = self._process, self._sender
+        if (
+            process is None
+            or sender is None
+            or sender.fileno() < 0
+            or self._bootstrap_socket is None
+        ):
+            return
+        socket_fd, expected = self._bootstrap_socket
+        pid = process.pid
+        assert pid is not None
+
+        def send() -> bool:
+            # Some Python builds expose pidfd_send_signal but not pidfd_open.
+            # Linux accepts a /proc/PID directory fd for signalling too.
+            fd = (
+                os.pidfd_open(pid)
+                if hasattr(os, "pidfd_open")
+                else os.open(f"/proc/{pid}", os.O_DIRECTORY)
+            )
+            try:
+                # Check *after* opening the handle. An outside wait may
+                # already have freed the number, even for another child
+                # of ours. Check the original socket for a hangup, even
+                # if there is an unread handshake (POLLIN) in the queue.
+                poll = select.poll()
+                poll.register(sender, select.POLLHUP)
+                if not _is_unreaped_child(pid) or poll.poll(0):
+                    return False
+                # A descendant forked in a child hook can keep the peer
+                # open after the original child dies. Require this pid
+                # itself to still own the original socket at its fork fd.
+                actual = os.stat(f"/proc/{pid}/fd/{socket_fd}")
+                if not os.path.samestat(expected, actual):
+                    return False
+                # No go-ahead yet, so no compiler and possibly no group.
+                signal.pidfd_send_signal(fd, sig)
+                return True
+            finally:
+                os.close(fd)
+
+        # Protect the raw fd from interrupts and concurrent forks as in
+        # launch. On failure the pending request still prevents a compile.
+        with contextlib.suppress(OSError):
+            _pidfd_handshake(send)
+
+
+class PidfdWorker(SupervisedPrecompile):
+    """A fork precompile with a Linux handle in place of a second fork.
+
+    The handle stays bound to the original process group even after an
+    outside waitpid, including when only a grandchild remains. The owner
+    polls that handle for exit. The launch socket is used only until the
+    handle is installed, so closing descriptors early cannot fake an exit.
+    Before the handshake, a temporary handle can stop the child alone.
+    It cannot start a compiler until the owner accepts its group handle.
+    """
+
+    _requested: signal.Signals | None = None
+    _exited = False
+    _supervised = False
+
+    def _make_process(
+        self, channel: Connection, sender: socket.socket
+    ) -> mp.process.BaseProcess:
+        # Linux delivers the parent-death signal when the forking
+        # thread exits. An asynchronous caller can hand the future to
+        # another thread. Decide here, on the thread doing the fork.
+        if threading.current_thread() is not threading.main_thread():
+            self._supervised = True
+            return super()._make_process(channel, sender)
+        self._remember_bootstrap_socket(channel)
+        sender.setsockopt(socket.SOL_SOCKET, _SO_PASSPIDFD, 1)
+        return mp.get_context("fork").Process(  # pyrefly: ignore[missing-attribute]
+            target=_await_pidfd,
+            args=(channel, os.getpid(), self._target, self._args),
+            daemon=True,
+        )
+
+    @property
+    def state(self) -> WorkerState:
+        return "exited" if self._exited else super().state
+
+    def launch(self, timeout: float) -> bool:
+        """Allow the child to compile once we can signal it."""
+        sender = self._sender
+        if (
+            self._supervised
+            or sender is None
+            or self.pid is not None
+            or self.start_error is not None
+        ):
+            return True
+        if not mp_connection.wait([sender], max(0.0, timeout)):
+            return False
+
+        def adopt() -> bool:
+            old = self._connection
+            assert old is not None
+            handle = _receive_pidfd(sender)
+            if handle is None:
+                # The fork succeeded but the child died before the
+                # handshake. It could not have started a compiler.
+                self._exited = True
+                return False
+            try:
+                _worker_connections.add(handle)
+                self._connection = handle
+            finally:
+                unused = old if self._connection is handle else handle
+                unused.close()
+                _worker_connections.discard(unused)
+            return True
+
+        try:
+            acquired = _pidfd_handshake(adopt)
+            assert self._process is not None
+            self.pid = self._process.pid
+        except BaseException as error:
+            # Cancellation must not wait for a second handshake.
+            if not isinstance(error, OSError):
+                self.start_error = type(error).__name__
+                raise
+            self.start_error = str(error)
+            self.start_refused = error.errno in _REFUSAL_ERRNOS
+            return True
+        if not acquired:
+            return True
+        with _worker_connections_lock:
+            if self._requested is None:
+                with contextlib.suppress(OSError):
+                    sender.send(b"G", socket.MSG_NOSIGNAL)
+            else:
+                self._signal(self._requested)
+            sender.close()
+            _worker_connections.discard(sender)
+            self._sender = None
+        return True
+
+    def _signal(self, sig: signal.Signals) -> None:
+        # Cancellation can retry a close interrupted after retirement.
+        handle = self._connection
+        if handle is None or handle.closed:
+            return
+        if self.pid is None:
+            self._signal_starting_child(sig)
+            return
+        fd = handle.fileno()
+        try:
+            signal.pidfd_send_signal(fd, sig, None, _PIDFD_SIGNAL_PROCESS_GROUP)
+        except ProcessLookupError:
+            # Isolation can fail before a group exists. The handle still
+            # identifies the worker itself, or no process at all.
+            with contextlib.suppress(ProcessLookupError):
+                signal.pidfd_send_signal(fd, sig)
+
+    def _tell(self, command: bytes) -> None:
+        if self._supervised:
+            super()._tell(command)
+        elif self.state == "running":
+            self._requested = (
+                signal.SIGTERM if command == _TERMINATE else signal.SIGKILL
+            )
+            self._signal(self._requested)
+
+    def wait(self, timeout: float = 0.0) -> bool:
+        if self._supervised:
+            return super().wait(timeout)
+        if self.state != "running":
+            return True
+        deadline = time.monotonic() + max(0.0, timeout)
+        if not self.launch(timeout):
+            return False
+        if self._exited or self.start_error is not None:
+            return True
+        if self._connection is None or self._connection.closed:
+            # As for a closed supervisor connection, a released handle
+            # can no longer tell us whether its worker exited.
+            self._lost = True
+            return True
+        if not mp_connection.wait(
+            [self.fileno()], max(0.0, deadline - time.monotonic())
+        ):
+            return False
+        assert self._process is not None
+        self._signal(signal.SIGKILL)
+        # Reap by handle too. A waitpid here could take the status of
+        # another child if an outside wait reaped ours and its pid wrapped.
+        try:
+            info = os.waitid(os.P_PIDFD, self.fileno(), os.WEXITED | os.WNOHANG)
+        except ChildProcessError:
+            # No status for multiprocessing. Drop its object as in
+            # release_exited_process without polling a numeric pid again.
+            self._process = None
+        else:
+            if info is None:
+                return False
+            self.exitcode = (
+                info.si_status if info.si_code == os.CLD_EXITED else -info.si_status
+            )
+            # Keep multiprocessing's poll and close from waiting again.
+            self._process._popen.returncode = self.exitcode  # pyrefly: ignore[missing-attribute]
+        self._exited = True
+        return True
+
+    def retire(self) -> _RetiredSupervisor | None:
+        if not self._supervised and not self._exited:
+            self._signal(signal.SIGKILL)
+        return super().retire()
+
+
+def fork_precompile_worker(
+    target: Callable[..., object], args: Sequence[object]
+) -> SupervisedWorker:
+    """Prefer a direct fork when the kernel can identify its group.
+    A supervisor preserves the exact status under SIGCHLD=SIG_IGN or a
+    custom handler that might reap the compiler before we see its exit.
+    """
+    if _supports_group_pidfds() and signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL:
+        return PidfdWorker("fork", target, args)
+    return SupervisedPrecompile("fork", target, args)
+
+
 class WorkerGroup:
     """The workers that a pool has in flight: started here, and let go of
     here, one by one (``finish``) or all that are left (``close``).
@@ -1761,8 +2488,10 @@ class WorkerGroup:
     group's methods.
     """
 
-    def __init__(self) -> None:
-        self._workers: list[SupervisedWorker] = []
+    def __init__(self, workers: Iterable[SupervisedWorker] = ()) -> None:
+        # A precompile queue already holds its workers in futures and
+        # hands them over as a group when it cancels the batch.
+        self._workers = list(workers)
 
     def start(
         self,
@@ -1850,7 +2579,10 @@ class WorkerGroup:
             raise error
 
 
-if __name__ == "__main__":
+if __name__ == "__main__" and sys.argv[1] == "precompile":
+    control, gate, sentinel, data = map(int, sys.argv[2:6])
+    _supervise_precompile(control, gate, sentinel, data, sys.argv[6:])
+elif __name__ == "__main__":
     _, control_fd, worker_pid, sentinel_fd, ready_fd, commands = sys.argv
     _watch_worker(
         mp_connection.Connection(int(control_fd)),

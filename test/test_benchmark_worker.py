@@ -93,11 +93,12 @@ from helion.autotuner.metrics import AutotuneMetrics
 from helion.autotuner.precompile_future import _INLINE_SOURCE_MODULES
 from helion.autotuner.precompile_future import SerializedCompiledFunction
 from helion.autotuner.precompile_future import _load_compiled_fn
+from helion.autotuner.precompile_future import _PrecompileWorkerUnkillable
 from helion.autotuner.precompile_future import _run_kernel_in_subprocess_spawn
 from helion.autotuner.precompile_future import _serialize_compiled_fn
 from helion.autotuner.precompile_future import _unload_compiled_fn
 from helion.autotuner.process_utils import SupervisedWorker
-from helion.autotuner.process_utils import signal_process_tree
+from helion.autotuner.process_utils import _signal_unreaped_group
 from helion.autotuner.process_utils import start_isolated_process_group
 from helion.autotuner.process_utils import worker_pipe
 from helion.autotuner.random_search import RandomSearch
@@ -822,22 +823,22 @@ class TestBenchmarkWorkerFailureModes(unittest.TestCase):
         setsid.assert_called_once_with()
 
     def test_precompile_timeout_signals_process_group(self) -> None:
-        process = Mock(pid=123)
-        with patch("helion.autotuner.process_utils.os.killpg") as killpg:
-            signal_process_tree(process, signal.SIGKILL)
+        with patch.object(os, "kill") as kill, patch.object(os, "killpg") as killpg:
+            _signal_unreaped_group(123, signal.SIGKILL)
 
+        # Before the group exists the child could still create it and
+        # launch a compiler. Stop the child first, then its whole group.
+        kill.assert_called_once_with(123, signal.SIGKILL)
         killpg.assert_called_once_with(123, signal.SIGKILL)
-        process.kill.assert_not_called()
 
     def test_precompile_timeout_falls_back_when_group_is_not_ready(self) -> None:
-        process = Mock(pid=123)
-        with patch(
-            "helion.autotuner.process_utils.os.killpg",
-            side_effect=ProcessLookupError,
+        with (
+            patch.object(os, "killpg", side_effect=ProcessLookupError),
+            patch.object(os, "kill") as kill,
         ):
-            signal_process_tree(process, signal.SIGTERM)
+            _signal_unreaped_group(123, signal.SIGTERM)
 
-        process.terminate.assert_called_once_with()
+        kill.assert_called_once_with(123, signal.SIGTERM)
 
     @skipUnlessCuteAvailable("_create_cute_wrapper requires the CuTe DSL")
     def test_cute_wrapper_failure_does_not_leak_linecache(self) -> None:
@@ -2591,20 +2592,26 @@ class TestBenchmarkWorkerFailureModes(unittest.TestCase):
         provider.log = Mock()
         provider._autotune_metrics = AutotuneMetrics()
         provider._worker_failure_config_ids = []
+        provider._compile_failure_config_ids = []
 
-        with (
-            patch.object(
-                provider,
-                "_run_subprocess_benchmark_job",
-                side_effect=BenchmarkWorkerUnkillable("worker remained alive"),
-            ),
-            self.assertRaisesRegex(BenchmarkWorkerUnkillable, "remained alive"),
+        for failure in (
+            BenchmarkWorkerUnkillable("worker remained alive"),
+            _PrecompileWorkerUnkillable("compiler remained alive"),
         ):
-            provider._benchmark_function_subprocess(
-                Config(), cast("CompiledConfig", object())
-            )
+            with self.subTest(failure=type(failure)):
+                with (
+                    patch.object(
+                        provider, "_run_subprocess_benchmark_job", side_effect=failure
+                    ),
+                    self.assertRaisesRegex(type(failure), "remained alive") as caught,
+                ):
+                    provider._benchmark_function_subprocess(
+                        Config(), cast("CompiledConfig", object())
+                    )
+                self.assertIs(caught.exception, failure)
 
         self.assertEqual(provider._autotune_metrics.num_worker_failures, 0)
+        self.assertEqual(provider._autotune_metrics.num_compile_failures, 0)
 
     def test_unkillable_worker_aborts_subprocess_accuracy_check(self) -> None:
         provider = LocalBenchmarkProvider.__new__(LocalBenchmarkProvider)
@@ -2641,6 +2648,12 @@ class TestBenchmarkWorkerFailureModes(unittest.TestCase):
             MultiShapeBenchmarkProvider._is_skippable_child_failure(
                 cast("LocalBenchmarkProvider", child),
                 BenchmarkWorkerUnkillable("worker remained alive"),
+            )
+        )
+        self.assertFalse(
+            MultiShapeBenchmarkProvider._is_skippable_child_failure(
+                cast("LocalBenchmarkProvider", child),
+                _PrecompileWorkerUnkillable("compiler remained alive"),
             )
         )
 

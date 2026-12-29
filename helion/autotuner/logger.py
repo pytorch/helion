@@ -24,6 +24,7 @@ from typing import IO
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Callable
+from typing import ClassVar
 from typing import Iterator
 from typing import Literal
 from typing import NamedTuple
@@ -1209,6 +1210,80 @@ def _flush_quietly(stream: IO[str]) -> None:
         stream.flush()
 
 
+# Output redirection is process-wide. Serialize the transitions only:
+# a pair of concurrent compiles can each be waiting for the other.
+_capture_lock = threading.RLock()
+
+
+def _after_capture_fork() -> None:
+    # The child inherits the redirected streams, but the thread that
+    # owned the lock in the parent might not be the one that forked.
+    global _capture_lock
+    _capture_lock = threading.RLock()
+
+
+if sys.platform != "win32":
+    os.register_at_fork(after_in_child=_after_capture_fork)
+
+
+@contextlib.contextmanager
+def _restore_lock() -> Iterator[None]:
+    """Finish restoring a capture even if lock acquisition is interrupted.
+
+    ExitStack will close the saved descriptors after restore returns or
+    raises. A link left in the chain would then own a closed descriptor.
+    """
+    interrupted: BaseException | None = None
+    entered = False
+    while True:
+        try:
+            with _capture_lock:
+                entered = True
+                yield
+            break
+        except BaseException as error:
+            # A signal handler can raise an application exception too.
+            if entered:
+                raise
+            interrupted = error
+    if interrupted is not None:
+        raise interrupted
+
+
+class _DescriptorRedirect:
+    """One link in the chain of captures of a single descriptor."""
+
+    active: ClassVar[dict[int, list[_DescriptorRedirect]]] = {}
+
+    def __init__(self, fd: int) -> None:
+        self.fd = fd
+        self.inheritable = os.get_inheritable(fd)
+        self.saved = os.dup(fd)
+
+    def close(self) -> None:
+        os.close(self.saved)
+
+    def restore(self) -> None:
+        with _restore_lock():
+            chain = self.active.get(self.fd)
+            # Cleanup is armed before publishing the redirect.
+            if not chain or self not in chain:
+                return
+            index = chain.index(self)
+            chain.pop(index)
+            if not chain:
+                del self.active[self.fd]
+            if index == len(chain):
+                os.dup2(self.saved, self.fd, self.inheritable)
+            else:
+                # The inner capture is still writing. Pass it ownership
+                # of our saved descriptor and close its duplicate of
+                # our capture file in our own cleanup.
+                inner = chain[index]
+                inner.saved, self.saved = self.saved, inner.saved
+                inner.inheritable = self.inheritable
+
+
 def _capture_descriptors(
     stack: contextlib.ExitStack, fds: list[int], result: list[str]
 ) -> None:
@@ -1231,30 +1306,33 @@ def _capture_descriptors(
         result[0] = _read_capture(tmp)
 
     stack.callback(read)
-    # Whether each descriptor is inheritable: ``dup2`` makes its target
-    # inheritable unless told otherwise.
-    inheritable: dict[int, bool] = {}
-    saved: dict[int, int] = {}
-    # (stdout and stderr may share a descriptor)
+    redirects: list[_DescriptorRedirect] = []
+    # Save both before the first redirect. They can share a descriptor.
     for fd in dict.fromkeys(fds):
-        inheritable[fd] = os.get_inheritable(fd)
-        saved[fd] = os.dup(fd)
-        stack.callback(os.close, saved[fd])
-    # Every descriptor is saved before any is redirected. Each restore is
-    # registered just before its redirect: a descriptor is given back once
-    # its redirect was attempted, and not when an earlier step failed.
-    for fd, keep in inheritable.items():
-        stack.callback(os.dup2, saved[fd], fd, keep)
-        os.dup2(tmp.fileno(), fd, keep)
+        redirect = _DescriptorRedirect(fd)
+        stack.callback(redirect.close)
+        redirects.append(redirect)
+    for redirect in redirects:
+        stack.callback(redirect.restore)
+        redirect.active.setdefault(redirect.fd, []).append(redirect)
+        os.dup2(tmp.fileno(), redirect.fd, redirect.inheritable)
 
     def flush(
         exc_type: type[BaseException] | None,
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        _flush_into_capture(inheritable, exc)
+        # A later capture flushed these streams at entry. Flushing its
+        # buffers on our exit could discard its output on a write error.
+        with _capture_lock:
+            active = {r.fd: r.inheritable for r in redirects if r.active[r.fd][-1] is r}
+            if active:
+                _flush_into_capture(active, exc)
 
     stack.push(flush)
+
+
+_python_captures: list[list[IO[str]]] = []
 
 
 def _capture_python_streams(stack: contextlib.ExitStack, result: list[str]) -> None:
@@ -1262,18 +1340,29 @@ def _capture_python_streams(stack: contextlib.ExitStack, result: list[str]) -> N
     streams without a descriptor (under pytest, say); ``stack`` puts the
     streams back and reads the text into ``result``."""
     stdout, stderr = io.StringIO(), io.StringIO()
-    saved = sys.stdout, sys.stderr
+    saved = [sys.stdout, sys.stderr]
 
     def read() -> None:
         result[0] = stdout.getvalue() + stderr.getvalue()
 
     def restore() -> None:
-        sys.stdout, sys.stderr = saved
+        with _restore_lock():
+            index = next(
+                (i for i, pair in enumerate(_python_captures) if pair is saved), None
+            )
+            if index is None:
+                return
+            _python_captures.pop(index)
+            if index == len(_python_captures):
+                sys.stdout, sys.stderr = saved
+            else:
+                _python_captures[index][:] = saved
 
     stack.callback(read)
     # Both streams are saved, and their restore registered, before either
     # is replaced: an interrupt between the two leaves neither on a capture.
     stack.callback(restore)
+    _python_captures.append(saved)
     sys.stdout = stdout
     sys.stderr = stderr
 
@@ -1292,19 +1381,21 @@ def capture_output() -> Iterator[list[str]]:
     (``_capture_python_streams``).
 
     The block must leave ``sys.stdout``, ``sys.stderr`` and their descriptors
-    open and in place.  The redirect is the whole process's: captures from
-    two threads at once are not supported.
+    open and in place. Output goes to the most recently entered active
+    capture, including writes from other threads and native libraries.
+    Captures can exit in any order.
     """
     result = [""]
-    sys.stdout.flush()
-    sys.stderr.flush()
     with contextlib.ExitStack() as stack:
-        try:
-            fds = [stream.fileno() for stream in (sys.stdout, sys.stderr)]
-        except (AttributeError, io.UnsupportedOperation):
-            _capture_python_streams(stack, result)
-        else:
-            _capture_descriptors(stack, fds, result)
+        with _capture_lock:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            try:
+                fds = [stream.fileno() for stream in (sys.stdout, sys.stderr)]
+            except (AttributeError, io.UnsupportedOperation):
+                _capture_python_streams(stack, result)
+            else:
+                _capture_descriptors(stack, fds, result)
         yield result
 
 

@@ -4,6 +4,8 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from dataclasses import replace
 import gc
+import math
+from types import SimpleNamespace
 from typing import NamedTuple
 from typing import cast
 from unittest.mock import Mock
@@ -18,6 +20,7 @@ import torch.distributed._symmetric_memory as symm_mem
 from torch.utils._pytree import register_pytree_node
 
 import helion
+from helion import _dist_utils
 from helion._dist_utils import _UNDETECTED_SYMM_MEM_WARNING
 from helion._dist_utils import is_symm_mem_tensor
 from helion._testing import _get_backend
@@ -27,6 +30,7 @@ from helion._testing import skipIfRefEager
 from helion._testing import skipUnlessBackends
 from helion._testing.binding_observation import assert_scalar_addition
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.search_harness import mock_search
 from helion._testing.tunable_fragments import load_host_function
 from helion.autotuner import benchmark_job
 from helion.autotuner import benchmark_provider
@@ -44,6 +48,7 @@ from helion.autotuner.input_banks import clone_input_banks
 from helion.autotuner.kernel_args import ArgsSnapshot
 from helion.autotuner.kernel_args import _clone_tensor_leaves
 from helion.autotuner.kernel_args import _input_tree_leaves
+from helion.autotuner.precompile_future import PrecompileFuture
 import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
@@ -511,7 +516,9 @@ def _provider_of_a_rank(monkeypatch, args, symmetric):
     monkeypatch.setattr(benchmark_provider, "is_symm_mem_tensor", is_symmetric)
     monkeypatch.setattr(kernel_args, "is_symm_mem_tensor", is_symmetric)
     monkeypatch.setattr(
-        benchmark_provider, "all_gather_object", lambda own, name=None: [own, peer(own)]
+        benchmark_provider,
+        "all_gather_object",
+        lambda own, process_group_name=None: [own, peer(own)],
     )
     return provider, peer
 
@@ -531,6 +538,308 @@ def test_every_rank_copies_symmetric_memory_that_one_wrote(monkeypatch):
         )
         assert provider.mutated_arg_indices == sorted({*own, 1})
         assert provider._compared_arg_indices == compared
+
+
+@pytest.mark.parametrize("fault", [None, "device", "gather"])
+def test_execution_copy_of_a_peers_mutation(monkeypatch, fault):
+    out = torch.ones(1)
+    provider, peer = _provider_of_a_rank(monkeypatch, (out, out), {id(out)})
+    peer.return_value = [
+        kernel_args.path_order(kernel_args._leaf_paths(provider.args)[0])
+    ]
+    provider.mutated_arg_indices = provider._with_symmetric_memory_of_other_ranks([])
+    peer.reset_mock()
+    peer.return_value = None
+    rendezvous = Mock()
+    monkeypatch.setattr(kernel_args, "get_signal_pad_ptrs_dev", lambda t, name: 0)
+    monkeypatch.setattr(symm_mem, "rendezvous", rendezvous)
+    monkeypatch.setattr(symm_mem, "empty", torch.empty)
+    if fault is None:
+        first, alias = provider.fresh_benchmark_args()
+        assert first is alias and first is not out and torch.equal(first, out)
+        rendezvous.assert_called_once_with(first, "group")
+        assert peer.call_count == 2  # Before the one rendezvous and before launch.
+        return
+
+    # An unusable device cannot gather. A failed gather must not be retried.
+    if fault == "device":
+        error = RuntimeError("CUDA error: an illegal memory access was encountered")
+        monkeypatch.setattr(symm_mem, "empty", Mock(side_effect=error))
+    else:
+        error = RuntimeError("gather failed")
+        peer.side_effect = error
+    with pytest.raises(RuntimeError) as raised:
+        provider.fresh_benchmark_args()
+    assert raised.value is error
+    assert peer.call_count == (0 if fault == "device" else 1)
+    rendezvous.assert_not_called()
+
+
+# Baseline and custom runs copy everything. A candidate copies its
+# mutations twice, once for compilation and again for a successful
+# compile's launch. Fail an allocation, a copy before rendezvous, or
+# an ordinary clone after the last symmetric rendezvous.
+@pytest.mark.parametrize(
+    "run, fault",
+    [
+        ("baseline", "empty"),
+        ("baseline", "copy"),
+        ("candidate", "empty"),
+        ("candidate", "copy"),
+        ("candidate", "ordinary"),
+        ("launch", "empty"),
+        ("launch", "copy"),
+        ("launch", "ordinary"),
+        ("custom", "empty"),
+    ],
+)
+def test_symmetric_execution_copy_failure(monkeypatch, run, fault):
+    """Replay the failing rank's gathers on its peer. The copies for the
+    precompile succeed. Neither rank may rendezvous a failed execution
+    copy or launch alone. Both skip a failed candidate together."""
+    config = helion.Config(block_sizes=[1])
+    first, second, ordinary = torch.zeros(1), torch.ones(1), torch.ones(2)
+    launch = Mock()
+    provider = mock_search(
+        helion.Settings(
+            autotune_precompile="fork",
+            autotune_accuracy_check=False,
+            autotune_baseline_fn=launch if run == "custom" else None,
+        ),
+        args=(first, second, ordinary),
+        env=SimpleNamespace(device=torch.device("cpu"), process_group_name="group"),
+        compile_config=Mock(return_value=launch),
+    ).benchmark_provider
+    error = torch.OutOfMemoryError("CUDA out of memory")
+    rendezvous = Mock()
+    gathered = []
+    original_copy = torch.Tensor.copy_
+    original_clone = torch.Tensor.clone
+
+    def gather(obj, process_group_name):
+        assert process_group_name == "group"
+        if local:
+            gathered.append((rendezvous.call_count, obj))
+            return [obj, obj]
+        count, other = next(peer)
+        assert count == rendezvous.call_count
+        return [other, obj]
+
+    def precompile(**kwargs):
+        nonlocal executing
+        executing = run != "launch"
+        return PrecompileFuture.skip(kwargs["ctx"], config, True)
+
+    def compile_in_process(*args):
+        nonlocal executing
+        assert run == "launch"
+        executing = True
+
+    def allocate(*args, **kwargs):
+        if executing and local and fault == "empty":
+            raise error
+        return torch.empty(*args, **kwargs)
+
+    def copy(tensor, source):
+        if executing and local and fault == "copy" and source is second:
+            raise error
+        return original_copy(tensor, source)
+
+    def clone(tensor):
+        if executing and local and fault == "ordinary" and tensor.numel() == 2:
+            raise error
+        return original_clone(tensor)
+
+    monkeypatch.setattr(
+        kernel_args, "is_symm_mem_tensor", lambda t, name: t is not ordinary
+    )
+    monkeypatch.setattr(kernel_args, "get_signal_pad_ptrs_dev", lambda t, name: 0)
+    monkeypatch.setattr(symm_mem, "empty", allocate)
+    monkeypatch.setattr(symm_mem, "rendezvous", rendezvous)
+    monkeypatch.setattr(torch.Tensor, "copy_", copy)
+    monkeypatch.setattr(torch.Tensor, "clone", clone)
+    monkeypatch.setattr(benchmark_provider, "all_gather_object", gather)
+    monkeypatch.setattr(_dist_utils, "all_gather_object", gather)
+    monkeypatch.setattr(PrecompileFuture, "create", staticmethod(precompile))
+    try:
+        for local in (True, False):
+            peer = iter(gathered)
+            executing = run == "custom"
+            rendezvous.reset_mock()
+            if run in ("candidate", "launch"):
+                provider.mutated_arg_indices = [0, 1, 2]
+                provider._copies_symmetric_memory = True
+                _, ok = provider._precompile_candidates([config], [launch], None)
+                assert ok == [True]
+                # The failure is already shared. Skip the config without
+                # a second vote. Only the failing rank records the error.
+                before = provider._autotune_metrics.num_compile_failures
+                debug = Mock()
+                with monkeypatch.context() as executing_rank:
+                    executing_rank.setattr(dist, "is_initialized", lambda: True)
+                    executing_rank.setattr(
+                        benchmark_provider, "_triton_compile", compile_in_process
+                    )
+                    executing_rank.setattr(provider.log, "debug", debug)
+                    assert provider._benchmark_function(config, launch) == math.inf
+                assert provider._autotune_metrics.num_compile_failures == before + int(
+                    local
+                )
+                if not local:
+                    assert "failed on a peer rank" in debug.call_args.args[0]()
+                assert gathered[-1] == (
+                    rendezvous.call_count,
+                    f"OutOfMemoryError: {error}",
+                )
+            else:
+                with pytest.raises(
+                    torch.OutOfMemoryError if local else helion.exc.AutotuneError
+                ) as raised:
+                    if run == "baseline":
+                        provider._run_baseline_config(config, "Reference")
+                    else:
+                        provider._custom_baseline()
+                if local:
+                    assert raised.value is error
+                else:
+                    assert (
+                        str(raised.value)
+                        == f"on a peer rank, OutOfMemoryError: {error}"
+                    )
+            if not local:
+                assert list(peer) == []
+            launch.assert_not_called()
+            assert executing
+            precompiled = {"custom": 0, "launch": 4}.get(run, 2)
+            assert (
+                rendezvous.call_count
+                == precompiled + {"empty": 0, "copy": 1, "ordinary": 2}[fault]
+            )
+    finally:
+        provider.cleanup()
+
+
+def test_candidate_propagates_a_failed_copy_agreement(monkeypatch):
+    provider = mock_search(
+        helion.Settings(autotune_precompile=None, autotune_accuracy_check=False),
+        args=(torch.ones(1),),
+        env=SimpleNamespace(device=torch.device("cpu"), process_group_name="group"),
+    ).benchmark_provider
+    provider.mutated_arg_indices = [0]
+    provider._copies_symmetric_memory = True
+    gather = Mock(side_effect=RuntimeError("gather failed"))
+    rendezvous = Mock()
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(kernel_args, "is_symm_mem_tensor", lambda t, name: True)
+    monkeypatch.setattr(symm_mem, "empty", torch.empty)
+    monkeypatch.setattr(symm_mem, "rendezvous", rendezvous)
+    monkeypatch.setattr(benchmark_provider, "all_gather_object", gather)
+    launch = Mock()
+    try:
+        with pytest.raises(RuntimeError, match="gather failed"):
+            provider._benchmark_function(helion.Config(), launch)
+        gather.assert_called_once_with(None, process_group_name="group")
+        rendezvous.assert_not_called()
+        launch.assert_not_called()
+    finally:
+        provider.cleanup()
+
+
+def test_execution_copies_without_symmetric_memory_need_no_agreement(monkeypatch):
+    x = torch.ones(1)
+    provider = mock_search(
+        helion.Settings(autotune_precompile=None, autotune_accuracy_check=False),
+        args=(x,),
+        compile_config=lambda config, allow_print: lambda value: value,
+    ).benchmark_provider
+    # An ordinary kernel may run with torch.distributed initialized. The
+    # process group belongs to other work and cannot be used for a copy.
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(kernel_args, "is_symm_mem_tensor", lambda t, name: False)
+    gather = Mock(side_effect=AssertionError("unexpected agreement"))
+    monkeypatch.setattr(benchmark_provider, "all_gather_object", gather)
+    monkeypatch.setattr(_dist_utils, "all_gather_object", gather)
+    result, _args = provider._run_baseline_config(helion.Config(), "Reference")
+    assert result is not x and torch.equal(result, x)
+    provider.mutated_arg_indices = [0]
+    assert provider.fresh_benchmark_args()[0] is not x
+    with monkeypatch.context() as failed:
+        error = torch.OutOfMemoryError("no group")
+        failed.setattr(benchmark_provider, "_clone_args", Mock(side_effect=error))
+        with pytest.raises(torch.OutOfMemoryError, match="no group"):
+            provider._benchmark_function(helion.Config(), Mock())
+    # Within a group one rank alone can mutate an ordinary tensor.
+    provider.kernel.env.process_group_name = "group"
+    assert provider.fresh_benchmark_args()[0] is not x
+    # A poisoned device cannot participate in the compile agreement.
+    error = RuntimeError("CUDA error: an illegal memory access was encountered")
+    monkeypatch.setattr(benchmark_provider, "_clone_args", Mock(side_effect=error))
+    with pytest.raises(RuntimeError, match="illegal memory access"):
+        provider._benchmark_function(helion.Config(), Mock())
+    gather.assert_not_called()
+
+
+@pytest.mark.parametrize("compile_error", [None, RuntimeError("peer compile failed")])
+def test_ordinary_copy_failure_meets_the_peer_compile(monkeypatch, compile_error):
+    # Only rank zero mutates the ordinary output. Rank one has nothing
+    # to clone and goes straight to the in-process compile agreement.
+    config = helion.Config(block_sizes=[1])
+    out = torch.ones(2)
+    launch = Mock()
+    provider = mock_search(
+        helion.Settings(autotune_precompile=None, autotune_accuracy_check=False),
+        args=(out,),
+        env=SimpleNamespace(device=torch.device("cpu"), process_group_name="group"),
+        compile_config=Mock(return_value=launch),
+    ).benchmark_provider
+    error = torch.OutOfMemoryError("ordinary copy failed")
+    compile_fn = Mock(return_value=compile_error)
+    clone = Mock(side_effect=error)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(benchmark_provider, "_triton_compile", compile_fn)
+    monkeypatch.setattr(benchmark_provider, "_clone_args", clone)
+    compiled = compile_error is None
+    gather = Mock(side_effect=lambda obj, process_group_name: [obj, compiled])
+    monkeypatch.setattr(benchmark_provider, "all_gather_object", gather)
+    try:
+        provider.mutated_arg_indices = [0]
+        assert provider._benchmark_function(config, launch) == math.inf
+        compile_fn.assert_not_called()
+        gather.assert_called_once_with(False, process_group_name="group")
+
+        provider.mutated_arg_indices = []
+        gather.reset_mock()
+        gather.side_effect = lambda obj, process_group_name: [False, obj]
+        assert provider._benchmark_function(config, launch) == math.inf
+        gather.assert_called_once_with(compiled, process_group_name="group")
+        clone.assert_called_once()
+        compile_fn.assert_called_once()
+        launch.assert_not_called()
+    finally:
+        provider.cleanup()
+
+
+def test_codegen_failure_without_pool_prevents_execution_copy(monkeypatch):
+    # With no precompile, the very next copies are for the baseline run.
+    config = helion.Config(block_sizes=[1])
+    error = helion.exc.InvalidConfig("refused on one rank")
+    compile_config = Mock(side_effect=[error, Mock()])
+    provider = mock_search(
+        helion.Settings(autotune_precompile=None, autotune_accuracy_check=False),
+        args=(torch.zeros(1),),
+        env=SimpleNamespace(device=torch.device("cpu"), process_group_name="group"),
+        compile_config=compile_config,
+    ).benchmark_provider
+    clone = Mock(side_effect=AssertionError("unexpected copy"))
+    monkeypatch.setattr(benchmark_provider, "_clone_args", clone)
+    gather = Mock(side_effect=lambda obj, process_group_name: [obj, None])
+    monkeypatch.setattr(benchmark_provider, "all_gather_object", gather)
+    assert provider._compile_baseline_config(config) is error
+    failure = gather.call_args.args[0]
+    gather.side_effect = lambda obj, process_group_name: [failure, obj]
+    with pytest.raises(benchmark_provider._BaselineAttemptError, match="peer rank"):
+        provider._run_baseline_config(config, "Reference", shrink=False)
+    clone.assert_not_called()
 
 
 def test_ranks_whose_copies_would_not_match_are_refused(monkeypatch):
@@ -618,7 +927,7 @@ def test_every_rank_copies_symmetric_memory_in_the_same_order(monkeypatch):
 
     copied = []
 
-    def clone(tensor, name):
+    def clone(tensor, name, *, before_rendezvous=None):
         copied.append(tensor.tolist())
         return tensor.clone()
 
@@ -1363,7 +1672,7 @@ def test_clone_args_retains_registered_temporary_views(
         monkeypatch.setattr(kernel_args, "is_symm_mem_tensor", is_symmetric)
         monkeypatch.setattr(kernel_args, "get_signal_pad_ptrs_dev", lambda t, name: -1)
 
-        def clone(tensor, name):
+        def clone(tensor, name, *, before_rendezvous=None):
             copies.append(tensor.clone())
             return copies[-1]
 
