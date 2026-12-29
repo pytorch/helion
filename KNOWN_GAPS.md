@@ -11365,3 +11365,32 @@ inputs with two seeds, six element layouts and three loop layouts.
   reductions. That needs searches of those kernels before and after.
 - Pinned by: `test_cute_flash_bwd_row_mma.py` and `test_cute_pdl.py` compare
   whole modules with and without `cute_pdl` and expect no count.
+
+## cute-reduction-in-a-serial-loop-inside-the-lanes
+
+- Area: the CuTe backend, a reduction over a dim of a tile in a device loop
+  inside the tile, where a thread holds several of the tile's elements
+  (`CuteReductionEmitter._lane_reduce_marker_unsupported`); a half of `hl.split`
+  with one element a row too (`x[rows, :].reshape([rows, 1, 2])`).
+- What is wrong: the lanes of a thread run around the device loop, so the
+  reduction has the elements of one lane only:
+
+  ```python
+  for rows, cols in hl.tile([n, d]):
+      v = x[rows, cols]
+      for _ in range(2):
+          v = v - v.sum(0, keepdim=True)
+      out[rows, cols] = v
+  ```
+
+  `x = torch.arange(32.0).view(8, 4)` at `block_sizes=[4, 4]`,
+  `num_threads=[2, 4]`: column 0 of the first tile is 0, 0, 0, 0 for 48, 52,
+  56, 60, on an H100. `mean` and `amax` are wrong too, on a B200, and so is a
+  result that the loop stores. With a thread per row they are right.
+- Since: on `main` when this entry was added.
+- Why deferred: with a `_helion_lane_reduce` marker there, all of these are
+  right or refused. But sums that are right today are then refused: `acc = acc +
+  x[r, tile].sum(0)` in a loop inside `for tile in hl.tile(m)`, where `acc` adds
+  up the lanes' shares. To tell them apart, the passes that place the lane
+  loops have to know which results a loop around the lanes adds up.
+- Pinned by: none.

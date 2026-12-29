@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     import torch
+    from torch.fx import Graph
     from torch.fx.node import Node
 
     from ..device_ir import GraphInfo
@@ -1086,6 +1087,9 @@ class CuteDeviceFunctionState:
     def __init__(self) -> None:
         self.private_grid_init_arg: str | None = None
         self.split_store_owners: dict[Node, int] = {}
+        # Of a kernel with ``hl.split``: arms that the config rules out and bodies of
+        # loops with no pass (``view_subtile.graphs_run``).
+        self.graphs_that_never_run: set[Graph] = set()
         self.tcgen05 = CuteTcgen05State()
         self.flash = CuteFlashState()
         self.lanes = CuteLaneState()
