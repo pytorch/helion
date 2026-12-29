@@ -8,6 +8,7 @@ import functools
 import math
 import statistics
 from typing import TYPE_CHECKING
+import warnings
 
 import pytest
 import torch
@@ -133,9 +134,10 @@ def test_a_preludes_work_stays_out_of_the_reading(
         per_flush: int,
         work_events: int = 0,
         alone_runs: int = 0,
+        **replays: bool,
     ) -> list[tuple[int, float]] | None:
         sessions.append((list(events), per_flush, work_events, alone_runs))
-        return split(events, count, per_flush, work_events, alone_runs)
+        return split(events, count, per_flush, work_events, alone_runs, **replays)
 
     monkeypatch.setattr(benchmarking, "_kernel_trace_samples", recorded)
     runs_before = int(runs)
@@ -174,6 +176,197 @@ def test_a_preludes_work_stays_out_of_the_reading(
             _own_spans_us(events, per_flush, work_events, alone_runs)
         )
         assert own_us < alone_us, (own_us, behind_us, alone_us, l2_bytes)
+
+
+# How often the host has run ``_counted_work`` (its launches run on the
+# device as often as ``runs`` says).
+_host_runs: list[int] = [0]
+
+
+def _counted_work(source: torch.Tensor, runs: torch.Tensor) -> torch.Tensor:
+    """Short work (three launches over 4 KB): other values on every run on
+    the device, which ``runs`` counts in place; ``_host_runs`` counts the
+    host's calls. A CUDA graph replays the launches without the host."""
+    _host_runs[0] += 1
+    scratch = source * 1.0001
+    runs += 1
+    return scratch + runs
+
+
+@skipIfRocm("the kernel trace is NVIDIA-only")
+def test_a_replayed_sequences_work_runs_from_a_graph_in_every_timed_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Behind work the device finishes before the host has queued the call,
+    a call launched from the host starts when the host gets to it. For a
+    sequence that runs from a CUDA graph (``BenchmarkPrelude.replayed``) the
+    window replays batches of the work and the call from one graph and
+    batches of the work alone from another, between CUDA events: the host
+    runs the work for the captures alone, the device runs it in every
+    timed call, and each call reads what its own replay's work made. A
+    sequence that does not say so is traced, with its work launched by the
+    host before every call. (What that does to the gap between the work
+    and the call is the host's to show, and another process on the device
+    hides it: test_benchmark_prelude.py has it on a stand-in clock.)"""
+    for name in ("HELION_AUTOTUNE_L2_FLUSH", "HELION_BENCHMARK_CUDAGRAPH"):
+        monkeypatch.delenv(name, raising=False)
+    if not benchmarking.kernel_timer_available():
+        pytest.skip("this build collects no CUDA activity")
+    if benchmarking.kernel_timer_unready_reason() is not None:
+        pytest.skip("another tool holds the CUDA activity trace")
+    elements = 1024
+    source = torch.randn(elements, device=DEVICE)
+    out = torch.empty(elements, device=DEVICE)
+    split = benchmarking._kernel_trace_samples
+    paired = benchmarking._sequence_batch_samples
+
+    def window(replayed: bool) -> tuple[int, int, int, int]:
+        """The host's runs of the work, the device's, the calls of the
+        window's last traced session or of one of its batches, and the
+        runs of the work alone that close it."""
+        runs = torch.zeros((), dtype=torch.int64, device=DEVICE)
+        prelude = BenchmarkPrelude(
+            (PreludeStep(_counted_work, (source, runs)),),
+            (PreludeOutput(0, 0, (elements,), (1,), 0), out),
+            replayed=replayed,
+        ).loaded()
+        prelude.run()
+        timed = prelude.timed(_candidate)
+        timed()
+        torch.cuda.synchronize()
+        assert benchmarking.prelude_trace_unready_reason(prelude) is None
+        sessions: list[tuple[int, int, int]] = []
+        batches: list[tuple[int, int]] = []
+
+        def recorded(
+            events: list[benchmarking._TraceEvent],
+            count: int,
+            per_flush: int,
+            work_events: int = 0,
+            alone_runs: int = 0,
+        ) -> list[tuple[int, float]] | None:
+            sessions.append((count, work_events, alone_runs))
+            return split(events, count, per_flush, work_events, alone_runs)
+
+        def counted(batch: tuple, di: object, **window: object) -> list[float]:
+            samples = paired(batch, di, **window)  # pyrefly: ignore[bad-argument-type]
+            batches.append((batch[0], len(samples)))
+            return samples
+
+        monkeypatch.setattr(benchmarking, "_kernel_trace_samples", recorded)
+        monkeypatch.setattr(benchmarking, "_sequence_batch_samples", counted)
+        host_before, device_before = _host_runs[0], int(runs)
+        try:
+            reading = _bench_us(timed, "kernel", prelude=prelude)
+        finally:
+            monkeypatch.setattr(benchmarking, "_kernel_trace_samples", split)
+            monkeypatch.setattr(benchmarking, "_sequence_batch_samples", paired)
+        # (Where other processes share the device a pair of replays can
+        # read zero or less, which is no reading: infinite.)
+        assert reading > 0 and (reading < math.inf or replayed)
+        if replayed:
+            # No trace: one window of pairs of replays, which ends with a
+            # batch of the work alone.
+            assert not sessions and len(batches) == 1
+            calls, pairs = batches[0]
+            assert pairs >= 1
+            closing = calls
+        else:
+            # The window was traced, and the runs alone that close its
+            # last session come after its last call.
+            assert sessions and not batches
+            calls, work_events, closing = sessions[-1]
+            assert work_events > 0
+            assert closing == benchmarking._SEQUENCE_WORK_ALONE_RUNS
+        # The last call read what the work of that call made.
+        assert torch.equal(out, source * 1.0001 + (int(runs) - closing) + 2.0)
+        return _host_runs[0] - host_before, int(runs) - device_before, calls, closing
+
+    host, device, calls, closing = window(replayed=False)
+    # Launched call by call: the host runs the work whenever the device does.
+    assert host == device >= calls + closing
+    # (This device's own clock sizes the batches: three captures a window,
+    # without the fourth of the work alone that a sequence too long for
+    # three pairs at the trace clock's step takes, which a slow flush can
+    # make of this one. test_benchmark_prelude.py has that rule on a
+    # stand-in clock.)
+    monkeypatch.setattr(
+        benchmarking, "_sequence_batch_min_calls", lambda added_us=None: 1
+    )
+    host, device, calls, closing = window(replayed=True)
+    # Replayed: the host runs the work where a graph is captured, once on
+    # the capture's stream ahead of each of the window's three captures
+    # (which the device runs too) and once for every call a capture holds
+    # (which it does not): the two calls that size the batches, and the
+    # batch with the call and the batch alone. The device runs it in every
+    # replay: twice the sizing batch, each batch once, then the pairs.
+    probe = benchmarking._SEQUENCE_PROBE_CALLS
+    if calls == probe:
+        # A call of a few milliseconds, on a slow or shared device: the
+        # batch is as long as the sizing graph, which is that batch and is
+        # not captured again.
+        assert host == 2 + 2 * calls
+        assert device >= 2 + 2 * probe + 2 * calls
+    else:
+        assert host == 3 + probe + 2 * calls
+        assert device >= 3 + 2 * probe + 4 * calls
+        assert (device - 3 - 2 * probe) % (2 * calls) == 0
+
+
+@skipIfRocm("the kernel trace is NVIDIA-only")
+@pytest.mark.parametrize("sweeps", [False, True])
+def test_a_replayed_sequences_first_kernel_is_read_from_a_graph(
+    monkeypatch: pytest.MonkeyPatch, sweeps: bool
+) -> None:
+    """The first kernel of a sequence that runs from a CUDA graph has a
+    prelude without a step (``KernelSequenceWork.empty``). Its window is the
+    one of the sequence's later kernels, with no work in it: batches of
+    flushed calls and batches of the flushes, replayed in pairs between
+    CUDA events, no trace and no capture of nothing (which PyTorch warns
+    of), also where the flush is launched from the host (a block that
+    sweeps)."""
+    for name in ("HELION_AUTOTUNE_L2_FLUSH", "HELION_BENCHMARK_CUDAGRAPH"):
+        monkeypatch.delenv(name, raising=False)
+    if not benchmarking.kernel_timer_available():
+        pytest.skip("this build collects no CUDA activity")
+    if benchmarking.kernel_timer_unready_reason() is not None:
+        pytest.skip("another tool holds the CUDA activity trace")
+    elements = 1 << 20
+    source = torch.randn(elements, device=DEVICE)
+    out = torch.empty(elements, device=DEVICE)
+    prelude = BenchmarkPrelude((), (source, out), replayed=True).loaded()
+    assert prelude.empty and prelude.replayed
+    prelude.run()
+    timed = prelude.timed(_candidate)
+    timed()
+    torch.cuda.synchronize()
+    traced: list[int] = []
+    batches: list[tuple[int, int]] = []
+    split = benchmarking._kernel_trace_samples
+    paired = benchmarking._sequence_batch_samples
+
+    def recorded(events: list, count: int, *args: object) -> object:
+        traced.append(count)
+        return split(events, count, *args)  # pyrefly: ignore[bad-argument-type]
+
+    def counted(batch: tuple, di: object, **window: object) -> list[float]:
+        samples = paired(batch, di, **window)  # pyrefly: ignore[bad-argument-type]
+        batches.append((batch[0], len(samples)))
+        return samples
+
+    with benchmarking.l2_flush_sweep(sweeps), warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*CUDA Graph is empty.*")
+        assert benchmarking.prelude_trace_unready_reason(prelude) is None
+        monkeypatch.setattr(benchmarking, "_kernel_trace_samples", recorded)
+        monkeypatch.setattr(benchmarking, "_sequence_batch_samples", counted)
+        reading = _bench_us(timed, "kernel", prelude=prelude)
+    # One window of pairs of replays, none of it traced. (Where other
+    # processes share the device a pair can read zero or less, which is no
+    # reading: infinite.)
+    assert not traced and len(batches) == 1 and batches[0][1] >= 1
+    assert reading > 0
+    torch.cuda.synchronize()
+    assert torch.equal(out, source + 2.0)
 
 
 @helion.kernel(static_shapes=True, autotune_effort="quick", force_autotune=True)
@@ -243,6 +436,51 @@ def test_a_search_inside_timed_behind_times_its_candidates_behind_the_sequence(
     torch.testing.assert_close(
         scaled, x / (x.sum(-1)[:, None] + 1.0), rtol=1e-4, atol=1e-5
     )
+
+
+@pytest.mark.slow
+@pytest.mark.timeout(300)
+@skipIfRocm("the benchmark worker's CUDA timers")
+@skipIfRefEagerMark("ref mode runs no autotuner search")
+def test_a_replayed_sequences_first_kernel_searches_behind_a_prelude_without_steps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first kernel of a sequence that runs from a CUDA graph searches
+    behind a prelude without a step: every job of its benchmark worker
+    carries it, so its candidates are replayed from a graph as the sequence
+    runs them, and the search returns a config that computes the right
+    values."""
+    for name in (
+        "HELION_AUTOTUNE_L2_FLUSH",
+        "HELION_AUTOTUNE_FINAL_L2_FLUSH",
+        "HELION_AUTOTUNE_TARGET_REGIME",
+        "HELION_AUTOTUNE_PRELUDE_REGIME",
+        "HELION_BENCHMARK_CUDAGRAPH",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    jobs: list[str | None] = []
+    run_job = LocalBenchmarkProvider._run_subprocess_benchmark_job
+
+    def recorded(
+        self: LocalBenchmarkProvider, *args: object, **kwargs: object
+    ) -> object:
+        jobs.append(self._prelude_path)
+        return run_job(self, *args, **kwargs)
+
+    monkeypatch.setattr(
+        LocalBenchmarkProvider, "_run_subprocess_benchmark_job", recorded
+    )
+    x = torch.rand(512, 256, device=DEVICE)
+    # (a kernel of its own: the other test's has its config by now)
+    row_sums = helion.kernel(
+        _row_sums.fn, static_shapes=True, autotune_effort="quick", force_autotune=True
+    )
+    prelude = KernelSequence(replayed=True).prelude((x,))
+    assert prelude.steps == () and prelude.replayed
+    with timed_behind(prelude):
+        sums = row_sums(x)
+    assert jobs and None not in jobs and len(set(jobs)) == 1
+    torch.testing.assert_close(sums, x.sum(-1), rtol=1e-4, atol=1e-5)
 
 
 @skipIfRocm("the spin kernel's clock rate is NVIDIA's")

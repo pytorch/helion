@@ -1987,6 +1987,21 @@ class Backend(abc.ABC):
         the autotuning reference config)."""
         return None
 
+    def autotune_path_restart_rounds(self) -> int:
+        """How many more rounds of search paths a surrogate pattern search
+        starts once every path has ended with generations left
+        (``LFBOPatternSearch._path_restart_pool``): each round gives the
+        next ``copies`` best members of the first population that got no
+        path one of their own.  0 keeps the search to the paths it starts
+        with.
+
+        The rounds stay inside ``max_generations``.  Each costs the
+        generations its paths live for: where a search's first paths end at
+        generation 2 to 10 of 20, one more round is 3 to 8 generations
+        (``CuteBackend.autotune_path_restart_rounds`` has what two rounds
+        gained and cost there)."""
+        return 0
+
     def probe_long_autotune_kernels(self, config_spec: ConfigSpec) -> bool:
         """Whether candidate timing should first probe for a long-running kernel.
 

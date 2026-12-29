@@ -2093,7 +2093,11 @@ class HeuristicSearch(PopulationBasedSearch):
         CUDA activity trace: behind such work a trace reading runs to the
         candidate's end from where the work's last kernel ends when it runs
         alone, its start plus its duration in the runs of the work that
-        close the window (``benchmarking.KernelSequenceWork``). It does not
+        close the window (``benchmarking.KernelSequenceWork``). Where the
+        sequence runs from a CUDA graph, the windows of such a search
+        replay the work and the candidate from graphs, between CUDA events,
+        and read what the candidate adds to the work's time: the gap is
+        then the device's in a replay. It does not
         where the search kept CUDA events behind the same work (the trace
         read none of its first configs, or its worker cannot trace):
         between two events a config that closes the gap reads as the one

@@ -445,12 +445,64 @@ worker runs those calls, each at the config it was just tuned to and on the
 port's own tensors, between the L2 flush and every timed call of a
 candidate, and hands the candidate what they produced
 (`common.kernels_in_sequence`, through the autotuner's internal
-`helion.autotuner.benchmark_prelude`). The reading stays the candidate's own
-time: an event pair starts after the earlier kernels have run, and the CUDA
-activity trace reads only the kernels behind a marker launched after them.
+`helion.autotuner.benchmark_prelude`). The reading is what the candidate
+adds behind them, the launch gap between the two included
+(`benchmarking.KernelSequenceWork`).
 Every earlier call is replayed, whether or not its output feeds the kernel,
-because what it read and wrote is in L2 too. The port's first kernel has
-nothing before it and is timed alone.
+because what it read and wrote is in L2 too. The first kernel of a port of
+several has nothing before it and is timed alone; the kernel of a CuTe port
+of one kernel has a prelude without a step.
+
+The bench replays a port from one CUDA graph, so the sequence is one that
+runs from a graph (`KernelSequence(replayed=True)`), and a CuTe search's
+window is timed the way the bench times `cold_us`: a graph of flushed
+calls of the earlier kernels and the candidate and a graph of the same
+calls without the candidate, replayed in turn between CUDA events; the
+reading is the difference over the calls of a graph. The launch gap in it
+is the device's, as in the bench, and no activity trace runs. The window
+of a port's only kernel is a graph of flushed calls of the candidate and a
+graph of the flushes, which is the port's `cold_us` where `forward` does no
+device work ahead of the kernel (var_mean_bc6c8d6fc71e draws a
+`torch.randint` first, which the bench's graph replays and the search's
+does not). A Triton search reads its candidates between CUDA events behind
+a prelude or not, so a Triton port's only kernel is tuned alone. Three
+things this leaves out, each of which such a window read before:
+
+- Timed alone, a CuTe search reads a kernel under 64 us from the CUDA
+  activity trace, and it follows that timer: three cold searches of
+  var_mean_749a69fc18a5 (one kernel) ended at 22.1, 21.0 and 21.0 us by
+  their traced steps and at 23.2 to 23.5 us of `cold_us`, 0.975 of the
+  port's fastest baseline, and a search read from replays ended at 21.9
+  to 22.5 us of `cold_us`, 1.024 (GB300). With
+  `HELION_BENCHMARK_CUDAGRAPH=0` the sequence is not replayed and such a
+  kernel is timed alone, as under `--regime alone`. The first kernel of
+  a port of several kernels is timed alone as well: in a window of
+  replays the next flush follows it, in the port its successor, and a
+  search in that window picked for the flush (var_mean_42fad1ece813 ran
+  0.5 us of 12.0 slower with such a pick of its first kernel,
+  var_mean_841c9dfd6146 3 to 4 us of 81, the later kernels' picks the
+  same).
+
+- Launched from the host in turn, a candidate behind earlier kernels that
+  the device finishes before the host has queued the candidate reads the
+  host's launch path too: a 2 to 5 us kernel read 40 to 65 us, with a
+  spread of 15 to 40% from window to window, so that every step of such a
+  kernel's search was a tie. On a GB300 the second and third kernels of
+  var_mean_42fad1ece813 read 65 to 69 us and 52 to 55 us in three windows
+  each launched from the host.
+- Read from the CUDA activity trace of flushed replays of one graph of the
+  earlier kernels and the candidate, a window read the capture as well as
+  the config: under a trace every kernel of a replayed graph runs 0.13 to
+  0.19 us longer in some captures of the graph than in others (untraced,
+  the same captures replay in the same time). Twelve such windows of one
+  config read 3.68 to 4.19 us and 2.88 to 3.36 us for those two kernels,
+  and 3.76 to 3.86 us and 2.92 to 3.05 us between events (GB300).
+
+What a candidate's own dependent launch gains behind the
+earlier kernels is in such a reading; the launch forms are still chosen
+on the port's time afterwards (Launch forms, below, says what a search
+does not see). With `HELION_BENCHMARK_CUDAGRAPH=0` the sequence is not
+called a replayed one and the windows launch from the host.
 
 Measured on a B200 with the CuTe backend (cold searches of the later kernels
 with the campaign's seeds, the first kernels pinned; each port then benched
@@ -527,13 +579,16 @@ What the record says, and what follows from it:
   every one of its kernels was timed alone. It still benches. `plan_run.py`
   reuses a Triton record of a port with several kernels only for a run
   whose Triton autotunes run in the record's regime (by default they do:
-  `alone`), and `campaign.py --regime alone` repeats the old regime on
+  `alone`), and one of a port of one kernel for any regime, since a Triton
+  port's only kernel is tuned alone in each; `campaign.py --regime alone`
+  repeats the old regime on
   both backends for a comparison with an earlier run. Give `plan_run.py`
   and the campaign of its run the same `--regime`: the plan names the
   regime it reused Triton records for, and `campaign.py` refuses to run in
   another.
 - A kernel is tuned alone, with the reason in the record, when it is the
-  port's first call, or when one of its arguments views an earlier kernel's
+  first call of a port of several kernels (a port's only kernel: above),
+  or when one of its arguments views an earlier kernel's
   output as another dtype (the sequence follows tensors by their storage,
   not their bits). So is every kernel after that one: the call that read
   the view cannot be replayed on what the earlier kernels make. A kernel
@@ -558,6 +613,10 @@ What the record says, and what follows from it:
   flush before every call (`HELION_AUTOTUNE_L2_FLUSH`,
   `HELION_AUTOTUNE_FINAL_L2_FLUSH`, `HELION_AUTOTUNE_TARGET_REGIME`), fails
   the autotune of a port with several kernels with the autotuner's error.
+  The kernel of a port of one kernel is timed alone there, as it is where
+  its search takes no prelude for another reason (a flash search, timing
+  in the autotuning process, the prelude's `cycle` regime, a Triton
+  search); its record says so (`regimes`).
   `--regime alone` takes them as before: it gives no search a prelude, so
   every search is made and timed as it was before the regime existed (two
   searches from one seed still differ by their readings).
@@ -694,9 +753,10 @@ threshold either way, and not measured in a bench.
 
 ### Launch forms: chosen by the port's time
 
-A search reads a candidate's own run time, behind a marker kernel. Four
-knobs of a CuTe kernel act on what lies between two kernels and read as
-ties there, so a pick has them or not by the tie:
+A search reads what a candidate adds behind the port's earlier kernels.
+Four knobs of a CuTe kernel act on what lies between two kernels. A
+search sees them in part (below the list), so a pick still has them or
+not by a tie where it does not:
 
 - `cute_pdl` launches a kernel as a programmatic dependent of the kernel
   before it: part of its launch hides behind that kernel's tail, about 0.3
@@ -724,6 +784,15 @@ ties there, so a pick has them or not by the tie:
   dependent behind a long kernel can run packed (the 4.6 us combine kernel
   of var_mean_mean_e790938418f4 took 11.0 us in one campaign's pick); with
   it some kernels lose more than the launch gains (below).
+
+What a search sees of them: its windows replay the earlier kernels and
+the candidate from one CUDA graph (How a port is tuned), so what a
+candidate's own launch gains behind them is in its reading. What it does
+not: what a kernel's launch is worth to the kernels behind it (the port's
+first kernel has nothing before it, and a kernel that releases its
+dependents early reads a tick slower itself), a form taken by several
+kernels at once, and anything smaller than a short kernel's readings
+repeat to (3 to 8% for a 1.5 to 5 us kernel, from one window to the next).
 
 So when a port's kernels are tuned, `autotune.py` times the port itself, the
 way the bench times `cold_us` (the port's `forward` replayed from a CUDA

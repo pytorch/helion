@@ -71,6 +71,19 @@ if TYPE_CHECKING:
     from .config_generation import CoordinateNeighborProjection
     from .config_generation import FlatConfig
 
+# A search whose backend asks for more rounds of paths
+# (``Backend.autotune_path_restart_rounds``) starts them from the members of
+# its first population that read within this factor of its best one.  The
+# later paths that ended ahead of every earlier one started from members
+# that read 1.1 to 1.5 times the population's best and ended at 0.3 to 0.45
+# of their start's reading, and one that the polish then took further from
+# a member that read 1.8 to 2.0 times it
+# (``LFBOPatternSearch._path_restart_pool``); the bound keeps a round's
+# paths off the members that a path's few generations do not bring that far
+# (a first population's random configs read up to hundreds of times its
+# best).
+_PATH_RESTART_SPREAD = 2.0
+
 # scikit-learn also loads SciPy and is slow to import. Only check here that it
 # is installed, and import it when a surrogate is fit.
 HAS_ML_DEPS = importlib.util.find_spec("sklearn") is not None
@@ -160,6 +173,10 @@ class LFBOPatternSearch(PatternSearch):
             Full CuTe-flash searches qualify every structural leaf, give every
             live family one measured probe generation, then continue the best
             evidence-ranked parent families and every compound leaf.
+            Where the backend asks for more rounds of paths
+            (``Backend.autotune_path_restart_rounds``), the search starts as
+            many again from the next members of its first population each
+            time every path has ended with generations left.
             Default from PATTERN_SEARCH_DEFAULTS.
         max_generations: Maximum number of search iterations per copy.
             Default from PATTERN_SEARCH_DEFAULTS.
@@ -912,21 +929,45 @@ class LFBOPatternSearch(PatternSearch):
                 )
             )
 
+        restart_rounds = self._path_restart_rounds()
+        restart_pool = (
+            self._path_restart_pool(starting_points) if restart_rounds else []
+        )
+        next_copy = len(starting_paths)
+
         for generation in self._budgeted_range(
             first_main_generation, self.max_generations + 1
         ):
             prior_best = self.best
             new_population = {id(prior_best): prior_best}
-            num_neighbors = 0
-            num_active = 0
-            for search_copy in search_copies:
-                added = next(search_copy, ())
-                if added:
-                    assert len(added) > 1
-                    num_active += 1
-                    num_neighbors += len(added) - 1
-                    for member in added:
-                        new_population[id(member)] = member
+            num_neighbors, num_active = self._advance_paths(
+                search_copies, new_population
+            )
+            while num_active == 0 and restart_rounds > 0 and restart_pool:
+                # Every path has ended with generations left: the next
+                # members of the first population get theirs.  (A path
+                # that finds no neighbor it has not visited ends before its
+                # first generation: a round of such paths is over at once,
+                # and the next one starts in the same generation.)
+                restart_rounds -= 1
+                starts = restart_pool[: self.copies]
+                del restart_pool[: self.copies]
+                self.log(
+                    f"Generation {generation}: every search path has ended "
+                    f"(best {self.format_performance(prior_best.perf)}); "
+                    f"{len(starts)} more start from the first population's "
+                    "next members ("
+                    + ", ".join(self.format_performance(m.perf) for m in starts)
+                    + ")"
+                )
+                search_copies = [
+                    self._pruned_pattern_search_from(next_copy + index, member, visited)
+                    for index, member in enumerate(starts)
+                ]
+                next_copy += len(starts)
+                num_neighbors, num_active = self._advance_paths(
+                    search_copies, new_population
+                )
             if num_active == 0:
                 self.log(
                     f"Autotuning stop at generation {generation} because of no active search path"
@@ -976,6 +1017,78 @@ class LFBOPatternSearch(PatternSearch):
         self._polish_descent(visited)
         # Final verification, finishing phase, and (TPU-only) final-pick re-rank.
         return self._finalize()
+
+    @staticmethod
+    def _advance_paths(
+        search_copies: Sequence[Iterator[list[PopulationMember]]],
+        new_population: dict[int, PopulationMember],
+    ) -> tuple[int, int]:
+        """Take the next generation of every path of ``search_copies`` that
+        has one into ``new_population`` (by ``id``): the neighbors they
+        propose and the paths still active, counted."""
+        num_neighbors = 0
+        num_active = 0
+        for search_copy in search_copies:
+            added = next(search_copy, ())
+            if added:
+                assert len(added) > 1
+                num_active += 1
+                num_neighbors += len(added) - 1
+                for member in added:
+                    new_population[id(member)] = member
+        return num_neighbors, num_active
+
+    def _path_restart_rounds(self) -> int:
+        """How many more rounds of ``copies`` paths the main loop starts once
+        every path has ended with generations left
+        (``Backend.autotune_path_restart_rounds``; ``_path_restart_pool``
+        says from where).  0 on a backend that asks for none, for a search
+        built without a config spec (the unit tests' bare searches), and for
+        a CuTe flash search, whose structural qualification chooses its
+        paths.
+
+        The rounds are no part of a search's cache key: the key of a search
+        outside flash names no algorithm policy
+        (``local_cache._search_and_timing_policy_hash``), and a flash search
+        has no rounds.  A winner that a search without the rounds cached is
+        read as before."""
+        backend = self._final_rebenchmark_backend()
+        if backend is None or self.config_spec.cute_flash_search_enabled:
+            return 0
+        return backend.autotune_path_restart_rounds()
+
+    def _path_restart_pool(
+        self, starting_points: Sequence[PopulationMember]
+    ) -> list[PopulationMember]:
+        """The members of the first population (``self.population``, sorted,
+        before the first generation) that a later round of paths starts from,
+        best first: one per kernel, as the first paths' starts are
+        (``_select_starting_paths``), none of ``starting_points``, and none
+        that read beyond ``_PATH_RESTART_SPREAD`` of the best start.
+
+        A search's paths start from the ``copies`` best members of its first
+        population and it ends when they have: at generation 2 to 10 of 20
+        for the later kernels of better-benchmark's BatchNorm ports on CuTe,
+        with 130 to 260 configs timed.  Where that population holds more
+        members near its best than paths, which of them get one is the
+        draw's, and two cold searches of one kernel end in layouts that the
+        other never timed.  The members a first round left out are as good
+        a start as the ones it took: in four paired cold searches (one seed
+        with and without two more rounds; ``CuteBackend.autotune_path_restart_rounds``
+        has the timings) a later round's path ended ahead of every
+        first-round path in three, from starts that read 1.1 to 1.5 times
+        the first population's best, and in the fourth the polish descended
+        further from a later round's member.
+        """
+        started = {id(member) for member in starting_points}
+        bound = _PATH_RESTART_SPREAD * starting_points[0].perf
+        return [
+            member
+            for member in self._one_member_per_kernel(self.population)
+            if id(member) not in started
+            and math.isfinite(member.perf)
+            and member.perf <= bound
+        ]
 
     def _polish_descent(self, visited: MutableSet[Config]) -> None:
         """Full-neighborhood descent after the surrogate-guided main loop.
@@ -3062,6 +3175,10 @@ class LFBOTreeSearch(LFBOPatternSearch):
             Full CuTe-flash searches give every ordinary structural leaf bounded
             qualification work and transfer top representatives to compound leaves,
             then retain at most ``copies`` paths across the best parent families.
+            Where the backend asks for more rounds of paths
+            (``Backend.autotune_path_restart_rounds``), the search starts as
+            many again from the next members of its first population each
+            time every path has ended with generations left.
             Default from PATTERN_SEARCH_DEFAULTS.
         max_generations: Maximum number of search iterations per copy.
             Default from PATTERN_SEARCH_DEFAULTS.

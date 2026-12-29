@@ -29,6 +29,8 @@ from test._autotuner_test_utils import without_env_var
 
 import helion
 from helion import exc
+from helion._compiler.backend import Backend
+from helion._compiler.backend_registry import get_backend
 from helion._testing import DEVICE
 from helion._testing import TestCase
 from helion._testing import onlyBackends
@@ -2059,6 +2061,28 @@ class TestCandidateTimer(TestCase):
             search = settled(best_ms)
             self.assertTrue(search.events_resolve_candidates)
             self.assertFalse(search.traces_candidates)
+            # While the best reading stays at or above the bound the search
+            # is one the events resolve, also ahead of its final
+            # verification.
+            search._events_still_resolve()
+            self.assertTrue(search.events_resolve_candidates)
+        # A search that leaves its initial population far behind (a kernel
+        # whose fast forms no seed has) has a kernel that is short against
+        # an event step by the time it selects: the flag goes, once, and
+        # the search says so.
+        search = settled(0.084)
+        search.best_perf_so_far = 0.0249
+        search.log.reset_mock()
+        search._events_still_resolve()
+        self.assertFalse(search.events_resolve_candidates)
+        said = search.log.call_args.args[0]
+        self.assertIn("24.9 us", said)
+        self.assertIn("under 64 us", said)
+        search.best_perf_so_far = 0.3
+        search.log.reset_mock()
+        search._events_still_resolve()
+        self.assertFalse(search.events_resolve_candidates)
+        search.log.assert_not_called()
         # a short kernel, whether or not the worker can trace it
         self.assertFalse(settled(0.0164).events_resolve_candidates)
         search = settled(0.0164, cannot_trace)
@@ -5401,6 +5425,213 @@ class TestPolishDescent(TestCase):
             with patch.object(PatternSearch, "_generate_neighbors") as generate:
                 search._polish_descent({start.config})
             generate.assert_not_called()
+
+
+class TestPathRestarts(TestCase):
+    """More rounds of search paths once a surrogate pattern search's paths
+    have ended (``Backend.autotune_path_restart_rounds``)."""
+
+    def _run(
+        self,
+        readings_us: list[float],
+        rounds: int,
+        *,
+        max_generations: int = 12,
+        ended: tuple[int, ...] = (),
+    ) -> tuple[list[tuple[int, int]], list[str]]:
+        """Run the real ``_autotune`` of a bare search of two copies whose
+        first population reads ``readings_us`` (member ``i`` the ``i``-th)
+        and whose backend asks for ``rounds`` more rounds, every path a
+        stand-in that lives two generations (none from a member of
+        ``ended``, whose path finds no neighbor and ends before its first):
+        the copy index and member of every path started, in order, and what
+        the search logged."""
+        settings = Settings(autotune_log_level=logging.CRITICAL)
+        search = object.__new__(LFBOTreeSearch)
+        search.settings = settings
+        search.log = Mock(trace_enabled=False)
+        search.kernel = SimpleNamespace(env=SimpleNamespace(process_group_name=None))
+        search.config_spec = mock_kernel(settings).config_spec
+        search.benchmark_provider = SimpleNamespace(
+            settles_source_aliases=lambda: False
+        )
+        search.population = []
+        search._kernels = {}
+        search.best_perf_so_far = min(readings_us) / 1000.0
+        search.initial_population_strategy = InitialPopulationStrategy.FROM_RANDOM
+        search.copies = 2
+        search.max_generations = max_generations
+        search.similarity_penalty = 1.0
+        search.compile_timeout_lower_bound = 0.0
+        search.compile_timeout_quantile = 0.0
+        search.config_gen = Mock(encode_config=lambda flat: flat)
+        search._autotune_metrics = AutotuneMetrics()
+        search.format_performance = lambda perf: f"{perf * 1000.0:.1f}us"
+        members = [
+            PopulationMember(
+                lambda: None,
+                [reading / 1000.0],
+                (index,),
+                helion.Config(block_sizes=[index + 1]),
+                status="ok",
+            )
+            for index, reading in enumerate(readings_us)
+        ]
+        by_flat = {member.flat_values: member for member in members}
+        started: list[tuple[int, int]] = []
+
+        def path(copy_idx, member, visited, *args, **kwargs):
+            started.append((copy_idx, members.index(member)))
+
+            def generations():
+                for step in range(0 if members.index(member) in ended else 2):
+                    key = 1000 * (copy_idx + 1) + step
+                    neighbor = PopulationMember(
+                        lambda: None,
+                        [member.perf * 1.5],
+                        (key,),
+                        helion.Config(block_sizes=[key]),
+                        status="ok",
+                    )
+                    yield [member, neighbor]
+
+            return generations()
+
+        stubs = {
+            "_generate_initial_population_flat": Mock(return_value=[*by_flat]),
+            "make_unbenchmarked": Mock(side_effect=by_flat.get),
+            "benchmark_initial_population": Mock(),
+            "_random_fallback_population_target": Mock(return_value=None),
+            "set_adaptive_compile_timeout": Mock(),
+            "rebenchmark_population": Mock(),
+            "capture_compiler_seed_members": Mock(),
+            "_pruned_pattern_search_from": Mock(side_effect=path),
+            "_budgeted_range": lambda *args: iter(range(*args)),
+            "_finalize": Mock(return_value=members[0].config),
+            "_append_training_sample": Mock(),
+            "_fit_surrogate": Mock(),
+            "_run_flash_structural_qualification": Mock(return_value=0),
+            "_polish_descent": Mock(),
+            "_path_restart_rounds": Mock(return_value=rounds),
+        }
+        for name, stub in stubs.items():
+            setattr(search, name, stub)
+        with patch(
+            "helion.autotuner.surrogate_pattern_search.check_population_consistency",
+            Mock(),
+        ):
+            search._autotune()
+        logged = [
+            call.args[0]
+            for call in search.log.call_args_list
+            if call.args and isinstance(call.args[0], str)
+        ]
+        return started, logged
+
+    @pytest.mark.cpu_only
+    def test_the_next_members_of_the_first_population_get_paths(self) -> None:
+        """The first paths start from the two best members.  With one more
+        round the next two start when those have ended (generation 3: each
+        path lives two generations), under the next copy indices; a member
+        that read beyond twice the best start gets none, and neither does a
+        member a path started from.  The search then stops as before."""
+        readings = [10.0, 25.0, 12.0, 11.0, 19.9, 13.0]
+        started, logged = self._run(readings, 1)
+        self.assertEqual(started, [(0, 0), (1, 3), (2, 2), (3, 5)])
+        (restart,) = [line for line in logged if "every search path has ended" in line]
+        self.assertIn("Generation 3:", restart)
+        self.assertIn("2 more start", restart)
+        self.assertIn("(12.0us, 13.0us)", restart)
+        (stop,) = [line for line in logged if "no active search path" in line]
+        self.assertIn("generation 5", stop)
+
+    @pytest.mark.cpu_only
+    def test_rounds_end_with_the_pool_the_generations_or_the_count(self) -> None:
+        readings = [10.0, 25.0, 12.0, 11.0, 19.9, 13.0]
+        # No round: the search is what it was.
+        started, logged = self._run(readings, 0)
+        self.assertEqual(started, [(0, 0), (1, 3)])
+        self.assertFalse(any("every search path has ended" in line for line in logged))
+        (stop,) = [line for line in logged if "no active search path" in line]
+        self.assertIn("generation 3", stop)
+        # Two rounds: the second takes what the pool has left (the member at
+        # 19.9; the one at 25.0 is beyond twice the best), and a third finds
+        # the pool empty.
+        started, logged = self._run(readings, 3)
+        self.assertEqual(started, [(0, 0), (1, 3), (2, 2), (3, 5), (4, 4)])
+        self.assertEqual(
+            sum("every search path has ended" in line for line in logged), 2
+        )
+        # The rounds stay inside the generations: with four, the second
+        # round's paths get two and no third round starts.
+        started, logged = self._run(readings, 3, max_generations=4)
+        self.assertEqual(started, [(0, 0), (1, 3), (2, 2), (3, 5)])
+        self.assertFalse(any("no active search path" in line for line in logged))
+
+    @pytest.mark.cpu_only
+    def test_a_round_whose_paths_end_at_once_is_followed_by_the_next(self) -> None:
+        """A path that finds no neighbor it has not visited ends before its
+        first generation.  A round of such paths does not end the search
+        while rounds, members and generations are left: the next round
+        starts in the same generation."""
+        readings = [10.0, 25.0, 12.0, 11.0, 19.9, 13.0]
+        # The second round's two members (12.0 and 13.0) have no neighbor:
+        # the third round's member (19.9) starts in generation 3 as well.
+        started, logged = self._run(readings, 2, ended=(2, 5))
+        self.assertEqual(started, [(0, 0), (1, 3), (2, 2), (3, 5), (4, 4)])
+        restarts = [line for line in logged if "every search path has ended" in line]
+        self.assertEqual(len(restarts), 2)
+        self.assertTrue(all("Generation 3:" in line for line in restarts))
+        (stop,) = [line for line in logged if "no active search path" in line]
+        self.assertIn("generation 5", stop)
+        # With one round, or with nothing left in the pool, the search ends
+        # where the round did.
+        started, logged = self._run(readings, 1, ended=(2, 5))
+        self.assertEqual(started, [(0, 0), (1, 3), (2, 2), (3, 5)])
+        (stop,) = [line for line in logged if "no active search path" in line]
+        self.assertIn("generation 3", stop)
+        started, logged = self._run(readings, 3, ended=(2, 5, 4))
+        self.assertEqual(started, [(0, 0), (1, 3), (2, 2), (3, 5), (4, 4)])
+        (stop,) = [line for line in logged if "no active search path" in line]
+        self.assertIn("generation 3", stop)
+
+    @pytest.mark.cpu_only
+    def test_which_searches_ask_for_rounds(self) -> None:
+        """The backend names the rounds; a search built without a config
+        spec, one whose spec names no backend and a CuTe flash search, whose
+        structural qualification chooses its paths, get none."""
+        self.assertEqual(Backend.autotune_path_restart_rounds(Mock()), 0)
+        self.assertEqual(get_backend("triton").autotune_path_restart_rounds(), 0)
+        self.assertEqual(get_backend("cute").autotune_path_restart_rounds(), 2)
+        search = object.__new__(LFBOTreeSearch)
+        self.assertEqual(search._path_restart_rounds(), 0)
+        search.config_spec = SimpleNamespace(cute_flash_search_enabled=False)
+        self.assertEqual(search._path_restart_rounds(), 0)
+        search.config_spec = SimpleNamespace(
+            cute_flash_search_enabled=False, backend_name="cute"
+        )
+        self.assertEqual(search._path_restart_rounds(), 2)
+        search.config_spec = SimpleNamespace(
+            cute_flash_search_enabled=True, backend_name="cute"
+        )
+        self.assertEqual(search._path_restart_rounds(), 0)
+
+    @pytest.mark.cpu_only
+    def test_the_rounds_are_no_part_of_a_searchs_cache_key(self) -> None:
+        """The key of a search outside flash names no algorithm policy
+        (``local_cache._search_and_timing_policy_hash``), and a flash search
+        has no rounds: nothing a search's algorithm says of its paths
+        reaches its key, so a winner that a search without the rounds cached
+        is read by one with them."""
+
+        def key(policy: dict[str, object]) -> str:
+            kernel = mock_kernel(Settings(autotune_log_level=logging.CRITICAL))
+            kernel.config_spec.compiler_seed_configs = ()
+            search = PopulationBasedSearch(cast("_AutotunableKernel", kernel), ())
+            with patch.object(search, "_algorithm_cache_policy", return_value=policy):
+                return _search_policy_hash(search, cute_flash_search_enabled=False)
+
+        self.assertEqual(key({}), key({"path_restart_rounds": 2}))
 
 
 class TestFiniteSearchWarmStart(TestCase):

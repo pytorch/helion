@@ -116,10 +116,12 @@ def triton_reuse(
     """Why the Triton autotune record at ``path`` cannot be reused, or None.
     A record of a port with several kernels stands only for the regime its
     searches ran in (``common.record_regime``: ``alone`` for every record
-    made before ``autotune.py`` named one); a port with one kernel is tuned
-    alone in every regime. ``regime`` is the one the run's Triton autotunes
-    will run in (None: Triton's default, ``common.default_regime``, which is
-    ``alone``, so the records of earlier runs stand)."""
+    made before ``autotune.py`` named one); a Triton port with one kernel
+    is tuned alone in every regime (``common._only_kernel_refusal``: a
+    Triton search reads its candidates between CUDA events behind a prelude
+    or not). ``regime`` is the one the run's Triton autotunes will run in
+    (None: Triton's default, ``common.default_regime``, which is ``alone``,
+    so the records of earlier runs stand)."""
     if issue := common.activity_issue(record, reuse_unsampled):
         return issue
     regime = regime or common.default_regime("triton")

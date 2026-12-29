@@ -315,8 +315,9 @@ def tuning_regime_lines(regimes: dict[str, Any]) -> list[str]:
                 f"{count} record(s) `{regime}`"
                 for regime, count in sorted(by_regime.items())
             )
-            + f". Kernels: {kernels['port']} tuned behind the earlier kernels of "
-            f"their port (run between the L2 flush and every timed call), "
+            + f". Kernels: {kernels['port']} tuned in their port's sequence "
+            f"(the earlier kernels of the port, none for a port's only one, run "
+            f"between the L2 flush and every timed call), "
             f"{kernels['alone']} tuned alone after a flush"
             + (
                 f", {kernels['unrecorded']} in records that name no regime "

@@ -3695,6 +3695,18 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         )
         if reason is not None:
             raise PreludeRefused(reason)
+        if (
+            not self._benchmark_prelude.steps
+            and self.settings.autotune_prelude_regime == "cycle"
+        ):
+            # The cycle timer captures the prelude's work, which here is no
+            # call: an empty graph, and a reading of back-to-back calls that
+            # is no flushed one.
+            raise PreludeRefused(
+                "a benchmark prelude without a step (the only kernel of a "
+                "sequence that runs from a CUDA graph) is not timed in the "
+                "cycle regime (autotune_prelude_regime)"
+            )
 
     def setup(self) -> None:
         """Prepare precompile tmpdir and args for spawn mode."""
@@ -6938,6 +6950,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                             # the sweep)
                             prelude_path=self._prelude_path,
                             l2_flush_sweep=l2_flush_sweep_enabled(),
+                            timeout_s=float(self.settings.autotune_benchmark_timeout),
                         ),
                         timeout=float(self.settings.autotune_benchmark_timeout),
                     )
@@ -6951,11 +6964,24 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     # probe is a bug, unlike a reason it returns (another
                     # tool holding the activity API): say so.
                     reason = f"the probe failed: {type(error).__name__}: {error}"
-                    self.log.warning(
-                        f"The benchmark worker's kernel trace probe failed: {reason}"
-                    )
+                    if self._prelude_path is None:
+                        self.log.warning(
+                            "The benchmark worker's kernel trace probe failed: "
+                            f"{reason}"
+                        )
                 available = reason is None
-                if not available:
+                if not available and self._prelude_path is not None:
+                    # Said where the search's user reads it (once, a probe
+                    # that raised included): behind a prelude the search
+                    # then reads its candidates with CUDA events, which hold
+                    # the host's launch of a candidate behind work the
+                    # device finishes first (``do_bench``). The worker's own
+                    # warnings are captured with its output.
+                    self.log.warning(
+                        "The benchmark worker cannot time this search's "
+                        f"windows behind its prelude from the trace: {reason}"
+                    )
+                elif not available:
                     # debug: ``_traceable`` says it loudly where ``kernel``
                     # was asked for, not where it is only the default
                     self.log.debug(

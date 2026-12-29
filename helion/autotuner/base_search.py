@@ -2616,8 +2616,12 @@ class PopulationBasedSearch(BaseSearch):
     # CUDA events, read by their central mean, where the backend names the
     # trace for the kernels the events cannot tell apart
     # (``_events_rank_finalists``). Never set on a search that settled on
-    # the trace or on graph replays.
+    # the trace or on graph replays, and cleared ahead of the final
+    # verification when the search's best reading has come under that
+    # bound since (``_events_still_resolve``), which
+    # ``_events_resolve_above_us`` keeps for it, in microseconds.
     events_resolve_candidates: bool = False
+    _events_resolve_above_us: float = 0.0
 
     def __init__(
         self,
@@ -4732,6 +4736,7 @@ class PopulationBasedSearch(BaseSearch):
             and _resolve_l2_flush_mode(None) == "call"
             and not _env_get_bool(_BENCHMARK_CUDAGRAPH_ENV, default=False)
         )
+        self._events_resolve_above_us = bound
         if (
             self.performance_unit != "ms"
             # (behind a flushed prelude any length moves to the trace:
@@ -4803,10 +4808,17 @@ class PopulationBasedSearch(BaseSearch):
                 f"{reason}: timing this search's candidates with CUDA events"
             )
             return
+        prelude = self._benchmark_prelude
+        how = (
+            # (``benchmarking.KernelSequenceWork.replayed``: no trace runs)
+            "by replays of its sequence's CUDA graphs with and without "
+            "them, between CUDA events"
+            if prelude is not None and prelude.replayed
+            else "by their kernels' durations in the CUDA activity trace"
+        )
         self.log(
             f"The best initial config reads {best_us:.1f} us ({why}): timing "
-            "this search's candidates by their kernels' durations in the CUDA "
-            "activity trace"
+            f"this search's candidates {how}"
         )
 
     @property
@@ -4821,16 +4833,26 @@ class PopulationBasedSearch(BaseSearch):
     def reads_kernel_durations(self) -> bool:
         """Whether this search settled on a timer that reads a kernel's
         duration without its launch latency, in steps far below the event
-        clock's: the CUDA activity trace (``traces_candidates``) or batched
-        graph replays (``replays_candidates``). Either resolves steps
-        smaller than its readings repeat to, so the paths of such a search
-        count those as ties (``pattern_search.trace_tie_tolerance``)."""
+        clock's: the CUDA activity trace (``traces_candidates``; behind a
+        sequence that runs from a CUDA graph, that worker timer reads
+        replays of the sequence's graphs between events,
+        ``benchmarking.KernelSequenceWork.replayed``) or batched graph
+        replays (``replays_candidates``). Either resolves steps smaller than
+        its readings repeat to, so the paths of such a search count those
+        as ties (``pattern_search.trace_tie_tolerance``)."""
         return self.traces_candidates or self.replays_candidates
 
     def candidate_timer_tick(self, perf: float) -> float:
         """The relative step of a reading of ``perf`` on the timer this
         search settled on (``reads_kernel_durations``): a step of the
-        trace's clock, or of one batched-replay sample."""
+        trace's clock, or of one batched-replay sample. Behind a sequence
+        that runs from a CUDA graph the worker's windows are differences of
+        event readings over a batch of calls, sized so that a sample's step
+        is the trace clock's or finer, or, for a call too long to be
+        batched that deep, a share of its reading that is under the floor
+        of the tie rule (``benchmarking._sequence_batch_min_calls``): the
+        larger of the trace's step and that floor bounds it, which is what
+        ``pattern_search.trace_tie_tolerance`` takes of this value."""
         if self.replays_candidates:
             return replay_batch_tick(perf)
         if math.isfinite(perf) and perf > 0.0:
@@ -6198,6 +6220,7 @@ class PopulationBasedSearch(BaseSearch):
         member and perform one apples-to-apples final verification over the best
         unique configs observed during the run.
         """
+        self._events_still_resolve()
         by_config: MutableMapping[Config, PopulationMember] = ConfigCache()
         candidates = [
             *self._pinned_finalist_members.values(),
@@ -6730,6 +6753,9 @@ class PopulationBasedSearch(BaseSearch):
         behind a memory system the flush has had time to leave. Such a
         search ranks its finalists as it ranked its candidates, per call
         between CUDA events, in a worker that ran no profiling session.
+        (A search whose best reading came under the bound after its initial
+        population is no such search by the time it selects:
+        ``_events_still_resolve``.)
         A regime that the environment names stands
         (``final_selection_regime_named``: the selection's own, the
         search's or the target's): that selection runs as named, in the
@@ -6740,6 +6766,45 @@ class PopulationBasedSearch(BaseSearch):
             and self._backend_final_regime() == "kernel"
             and not final_selection_regime_named()
         )
+
+    def _events_still_resolve(self) -> None:
+        """Ahead of the final verification: whether the kernel of a search
+        that kept the event timer because its initial population's best
+        config read at or above the bound of the timer choice
+        (``events_resolve_candidates``) is still long against an event step.
+
+        The timer is chosen once, from the initial population
+        (``_settle_candidate_timer``), and a search can leave that
+        population far behind: a kernel whose fast forms none of its seeds
+        has. Its best configs are then read in steps of several percent of
+        them, and by the events the finalists tie or stand a step apart.
+        On a GB300, better-benchmark's var_mean_749a69fc18a5 (one kernel:
+        a residual add and a LayerNorm with fp64 moments, 23 us in the
+        benchmark at its tuned configs) started at 84 us, above CuTe's bound
+        of 64 us, kept the events, and ended at 24.9 us by them; its ten
+        finalists read 26.64 and 26.69 us and then 28.57 to 29.14 us by the
+        central mean of the event times, two steps of the event clock, where
+        the search had read all ten 25.0 to 25.7 us, and two cold searches'
+        picks that read alike there took 22.6 and 23.2 us in the benchmark.
+        Such a search's finalists are short against a step, which is what
+        the backend names the trace for: the flag is cleared, once, and
+        the selection runs in the backend's regime as that of a search that
+        traced its candidates does (``_events_rank_finalists``). The
+        candidates were read by the events all the same; a search that
+        moved to the trace when its best reading came under the bound would
+        read its later candidates there too."""
+        if (
+            self.events_resolve_candidates
+            and self.best_perf_so_far * 1000.0 < self._events_resolve_above_us
+        ):
+            self.events_resolve_candidates = False
+            self.log(
+                f"The best config reads {self.best_perf_so_far * 1000.0:.1f} us "
+                f"(under {self._events_resolve_above_us:g} us; the initial "
+                "population's best read at or above it, so the candidates were "
+                "timed with CUDA events): the finalists are not ranked by the "
+                "events"
+            )
 
     def _final_backend_regime(self) -> str | None:
         """``_backend_final_regime`` as this search's final selection uses

@@ -1545,9 +1545,12 @@ def _bound_kernel(name: str, kernel: Any) -> Any:
 # ``--regime``, the autotune record's ``regime``). ``port``: a kernel that
 # runs behind earlier kernel calls of its port is timed behind them, each at
 # the config it runs with, on the port's own tensors
-# (``kernels_in_sequence``); the port's first kernel is timed alone, which
-# is how the port runs it. ``alone``: every kernel is timed alone after an
-# L2 flush, as every record made before the regime existed was.
+# (``kernels_in_sequence``); the port's first kernel is timed alone, but
+# for the kernel of a port of one kernel whose search takes a prelude
+# without a step (``_only_kernel_refusal``: a CuTe search in the default
+# regimes), which is timed as the bench replays the port, from a CUDA
+# graph. ``alone``: every kernel is timed alone after an L2 flush, as
+# every record made before the regime existed was.
 REGIMES = ("port", "alone")
 
 
@@ -1597,6 +1600,47 @@ searching_call: contextvars.ContextVar[dict[str, Any] | None] = contextvars.Cont
 )
 
 
+def sequence_is_replayed() -> bool:
+    """Whether a port's kernels are a sequence that runs from a CUDA graph
+    (``KernelSequence(replayed=True)``): ``bench.py`` replays a port's
+    ``forward`` from one graph, unless the timers' graphs are turned off
+    (``HELION_BENCHMARK_CUDAGRAPH=0``, which the launch forms' timer honours
+    too)."""
+    from helion.autotuner.benchmarking import _BENCHMARK_CUDAGRAPH_ENV
+    from helion.runtime.settings import _env_get_bool
+
+    return _env_get_bool(_BENCHMARK_CUDAGRAPH_ENV, default=True)
+
+
+def _only_kernel_refusal(kernel: Any, call_args: tuple[Any, ...]) -> str | None:
+    """Why the search of a port's only kernel on ``call_args`` takes no
+    prelude without a step, None where it does: a search that cannot time
+    its candidates behind a benchmark prelude
+    (``helion.autotuner.benchmark_provider.benchmark_prelude_unsupported``:
+    a job environment that sets ``HELION_BENCHMARK_CUDAGRAPH=1``, an L2
+    regime that does not flush before every call, timing in this process,
+    a flash search); a backend whose searches read every candidate between
+    CUDA events, behind a prelude or not (one that names no bound for a
+    short kernel, ``Backend.autotune_short_kernel_below_us``: Triton's on
+    an NVIDIA device), for which such a prelude changes no timer; and the
+    prelude's ``cycle`` regime (``autotune_prelude_regime``), whose timer
+    captures the prelude's work, which here is no call."""
+    from helion.autotuner.benchmark_provider import benchmark_prelude_unsupported
+
+    bound = kernel.bind(call_args)
+    spec = bound.config_spec
+    refused = benchmark_prelude_unsupported(bound.settings, spec, bound)
+    if refused is not None:
+        return refused
+    # (asked of the backend, as ``helion.inductor``'s sequences ask it,
+    # without importing that package, which needs a newer torch)
+    if spec.backend.autotune_short_kernel_below_us(spec) is None:
+        return "its backend's searches read every candidate between CUDA events"
+    if bound.settings.autotune_prelude_regime == "cycle":
+        return "the cycle regime times no prelude without a step"
+    return None
+
+
 @contextlib.contextmanager
 def kernels_in_sequence(
     module: types.ModuleType,
@@ -1620,7 +1664,34 @@ def kernels_in_sequence(
     internal entry point of the autotuner): the benchmark worker runs them,
     at the configs they run with and on the port's own tensors, between the
     L2 flush and each timed call, and hands the candidate what they
-    produced. The timed quantity is still the kernel's own time. Every
+    produced. The bench replays a port from one CUDA graph, and the
+    sequence says so (``KernelSequence(replayed=True)``, unless
+    ``HELION_BENCHMARK_CUDAGRAPH=0`` turns the timers' graphs off): a search
+    that reads its candidates from the CUDA activity trace where they run
+    alone, as CuTe's do, replays the earlier calls and the candidate from
+    one graph too, between CUDA events, and reads what the candidate adds
+    behind them with the device's launch gap, not the host's. The kernel
+    of a port of one kernel is that sequence as well, with no call before
+    it: its prelude has no step, and its candidates are read from a graph
+    of flushed calls less a graph of the flushes, which is how the bench
+    reads the port's ``cold_us`` where ``forward`` does no device work
+    ahead of the kernel (where its search can take such a prelude: one
+    that cannot, ``_only_kernel_refusal``, times the kernel alone, with
+    the reason in the record; a Triton search is one). Searched without a
+    prelude it would be read from the
+    trace, and a search follows its timer: var_mean_749a69fc18a5, one
+    kernel, tuned to 0.975 of its fastest baseline's ``cold_us`` on the
+    trace and to 1.024 on the replays (GB300, three bench processes each;
+    ``benchmarking.KernelSequenceWork``). The first kernel of a port of
+    several is timed alone after a flush, as it is where the sequence is
+    not replayed: in such a window the next flush follows the candidate,
+    in the port its successor, and what a config does for the successor
+    (an output it keeps in L2, a dependent launch) reads there as nothing
+    or as a cost. Searched in that window, the first kernels of
+    var_mean_42fad1ece813 and var_mean_841c9dfd6146 took picks with which
+    the ports ran 0.5 us of 12.0 and 3 to 4 us of 81 slower than with the
+    picks of searches that timed them alone, the later kernels' picks the
+    same. Every
     earlier call is replayed, whether or not it feeds the kernel: what it
     read and wrote is in L2 too. Only kernel calls are replayed: a tensor
     that host code makes between two kernels (the ``torch.sort`` of
@@ -1636,7 +1707,10 @@ def kernels_in_sequence(
     check read them as before. ``regimes`` receives, per kernel, how its
     first call (the one that searches) was treated: ``regime`` (``port`` or
     ``alone``), ``reason``, and ``behind``, the kernels launched before it,
-    one name per call. A call that reads an earlier output as another dtype
+    one name per call (none for the kernel of a port of one kernel, whose
+    regime is ``port`` where the sequence is replayed and its search takes
+    a prelude without a step, ``_only_kernel_refusal``). A call that reads
+    an earlier output as another dtype
     has no prelude, and neither has any call after it (``KernelSequence``):
     those kernels are tuned alone, with that reason. During every call
     ``searching_call`` names it, for the search it may start. ``launched``,
@@ -1649,7 +1723,10 @@ def kernels_in_sequence(
     if regime not in REGIMES:
         raise ValueError(f"regime {regime!r}: one of {REGIMES}")
     kernels = port_kernels(module)
-    sequence = KernelSequence()
+    # (where it is not, the sequence is one launched call by call, and its
+    # searches' cache keys say so)
+    replayed = sequence_is_replayed()
+    sequence = KernelSequence(replayed=replayed)
     if launched is None:
         launched = []
 
@@ -1673,10 +1750,22 @@ def kernels_in_sequence(
             call_args = (
                 kernel.normalize_args(*args, **kwargs) if regime == "port" else ()
             )
-            if not launched:
-                entry["reason"] = "the port's first kernel call: nothing runs before it"
-            elif regime == "alone":
-                entry["reason"] = alone_reason
+            first = "the port's first kernel call: nothing runs before it"
+            refused = None
+            if regime == "port" and not launched and replayed and len(kernels) == 1:
+                # The kernel of a port of one kernel would get a prelude
+                # without a step.  A search that takes no prelude
+                # (``_only_kernel_refusal``) times it alone, as every search
+                # of such a kernel did before that prelude existed; the
+                # prelude of a later kernel is the port regime itself, and
+                # a search that refuses it fails the autotune.
+                refused = _only_kernel_refusal(kernel, call_args)
+            if regime == "alone":
+                entry["reason"] = alone_reason if launched else first
+            elif not launched and not (replayed and len(kernels) == 1):
+                entry["reason"] = first
+            elif refused is not None:
+                entry["reason"] = f"{first}; its search takes no prelude: {refused}"
             else:
                 try:
                     prelude = sequence.prelude(call_args)
@@ -1687,6 +1776,15 @@ def kernels_in_sequence(
                     entry["reason"] = (
                         f"runs behind {len(launched)} earlier kernel call(s) of "
                         "the port"
+                        if launched
+                        # (a prelude without a step: the search replays the
+                        # candidate from a CUDA graph, as the bench does;
+                        # device work of ``forward`` ahead of the call, a
+                        # ``torch.randint`` for one, is in the bench's graph
+                        # and not in the search's)
+                        else "the port's only kernel: no Helion kernel runs "
+                        "before it, replayed from a CUDA graph as the bench "
+                        "replays the port"
                     )
             regimes.setdefault(name, entry)
             # (without a prelude ``timed_behind`` names nothing)

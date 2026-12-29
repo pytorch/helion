@@ -5217,6 +5217,26 @@ class TestFinalSelection(TestCase):
             self.assertEqual(search._final_selection_regime(), "kernel")
             self.assertIsNone(search._final_selection_second_regime("kernel"))
             self.assertFalse(search._final_selection_reads_central_mean("call"))
+        # A search that kept the events because its initial population read
+        # at or above the backend's bound, and whose best reading has come
+        # under it since, has a kernel the events cannot tell apart after
+        # all: its finalists are ranked from the trace, by their medians.
+        search, _member_ = self._trace_backend_search(events_resolve=True)
+        search._events_resolve_above_us = 64.0
+        search.log = Mock()  # type: ignore[method-assign]
+        with (
+            patch.dict(os.environ, {}),
+            patch.object(search, "_kernel_timer_usable", return_value=True),
+        ):
+            _clear_regime_envs()
+            search.best_perf_so_far = 0.0843
+            search._events_still_resolve()
+            self.assertTrue(search._events_rank_finalists())
+            search.best_perf_so_far = 0.0249
+            search._events_still_resolve()
+            self.assertFalse(search._events_rank_finalists())
+            self.assertEqual(search._final_selection_regime(), "kernel")
+            self.assertFalse(search._final_selection_reads_central_mean("call"))
         # a backend that names no timer keeps its medians, whatever the
         # search's kernel reads
         search = _make_search([_member(32, 0.3)], policy=FinalSelectionConfig())

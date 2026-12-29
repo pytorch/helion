@@ -38,6 +38,8 @@ from torch.utils._pytree import tree_flatten
 
 from ..runtime.settings import _env_get_bool
 from ..runtime.settings import is_pallas_interpret
+from .logger import match_device_out_of_memory
+from .logger import match_unrecoverable_runtime_error
 from .progress_bar import iter_with_progress
 from helion._dist_utils import all_gather_object
 from helion._dist_utils import all_ranks_agree
@@ -545,8 +547,12 @@ def _capture_stream() -> torch.cuda.Stream:
 
 
 @contextlib.contextmanager
-def _graph_capture(stream: torch.cuda.Stream) -> Iterator[torch.cuda.CUDAGraph]:
-    """``cute_cuda_graph`` capturing on ``stream``, a ``_capture_stream``.
+def _graph_capture(
+    stream: torch.cuda.Stream, pool: object = None
+) -> Iterator[torch.cuda.CUDAGraph]:
+    """``cute_cuda_graph`` capturing on ``stream``, a ``_capture_stream``,
+    into the memory pool ``pool`` (``torch.cuda.graph_pool_handle``) where
+    one is named and into a pool of the graph's own otherwise.
 
     On ROCm a capture that raises and leaves ``stream`` still capturing
     retires it as its device's capture stream, and the next capture there
@@ -562,8 +568,10 @@ def _graph_capture(stream: torch.cuda.Stream) -> Iterator[torch.cuda.CUDAGraph]:
     """
     from ..runtime import cute_cuda_graph
 
+    # (a pool is named only where the caller has one)
+    shared = {} if pool is None else {"pool": pool}
     try:
-        with cute_cuda_graph(stream=stream) as graph:
+        with cute_cuda_graph(stream=stream, **shared) as graph:  # pyrefly: ignore[bad-argument-type]
             yield graph
     except BaseException:
         if any(kept is stream for kept in _hip_capture_streams.values()):
@@ -728,11 +736,89 @@ class KernelSequenceWork(abc.ABC):
     flushed calls, each kernel behind the one before it). Read alone, the
     knob never wins.
 
+    A sequence that runs as replays of one CUDA graph says so
+    (``replayed``), and its windows are not traced: they read what the
+    candidate adds to the time of the sequence's replay, between CUDA
+    events (``_sequence_batch_samples``). A window captures two graphs,
+    a batch of [flush, work, call] and the same batch of [flush, work],
+    replays them in turn, and a sample is the difference of the two over
+    the batch's calls: the device's time from the work's end to the
+    candidate's, the launch gap between the two and any delay of the work
+    included, with what a candidate's own launch does behind the work in
+    a captured graph (a programmatic dependent's overlap, a detached
+    launch beside the work). That is how a benchmark that replays the
+    sequence from one graph reads it (better-benchmark's ``cold_us``: a
+    graph of flushed calls of the port between events, less the flushes).
+
+    A kernel that is its sequence's only call can be read the same way,
+    behind work that is no call (``empty``): a batch of [flush, call] less
+    the same batch of flushes, which is the replay of that sequence.
+    Timed alone instead, from the trace, a search of the kernel follows
+    what the trace shows of it, which is not what the sequence's replay
+    takes: on a GB300 three cold searches of better-benchmark's
+    one-kernel var_mean_749a69fc18a5 on the trace ended at kernels of
+    22.1, 21.0 and 21.0 us by their traced steps and of 23.2 to 23.5 us
+    by ``cold_us`` (0.975 of the fastest baseline), and a search whose
+    candidates were read from batched replays between events ended at
+    21.9 to 22.5 us by ``cold_us`` (1.024). In every such window the next
+    flush follows the candidate, so the window is the sequence's for its
+    last kernel: for the first of several kernels a harness keeps the
+    timer of a kernel alone (better-benchmark's ``kernels_in_sequence``
+    has the measurement).
+
+    Such a window was traced before, as [flush, marker, replay] per call
+    with the work and the candidate in one graph, and read by the rule
+    above. But under an activity trace the kernels of a replayed graph run
+    longer by an amount that is the capture's: in some captures of one
+    graph every kernel takes 0.13 to 0.19 us more than in others, the
+    tensors and the kernels the same, and the same captures replay in the
+    same time without a trace. On a GB300, six captures of the second and
+    third kernels of better-benchmark's var_mean_42fad1ece813 behind
+    their work read 3.8 to 4.2 us and 2.9 to 3.4 us from the trace, each
+    capture the same in every window, while [flush, replay] of the same
+    six took 51.35 to 51.54 us and 55.26 to 55.44 us between events,
+    without a trace; captures of three additions into the same three
+    tensors show it as well (every kernel 1.09 us in some and 1.25 us in
+    others, by the order of the captures). A window captures its graphs
+    anew, so a config's reading moved by a tenth of a short kernel from
+    one window to the next, and a search took steps of that size for
+    ties. Twelve windows of the two kernels read 3.76 to 3.86 us and 2.92
+    to 3.05 us between events.
+
+    Launched from the host in turn, a candidate behind work that the
+    device finishes before the host has queued the candidate starts when
+    the host gets to it: the reading holds the host's launch path, which
+    no config moves and which differs from call to call by more than the
+    configs of a short kernel do. On a GB300, behind the two earlier
+    kernels of var_mean_42fad1ece813, the third kernel read 52 to 55 us
+    in three traced windows launched from the host; its second kernel
+    read 65 to 69 us. A candidate that cannot be captured behind work
+    that replays has no reading (the sequence could not run it). Work
+    that is not replayed (``_sequence_replay_refusal``:
+    ``HELION_BENCHMARK_CUDAGRAPH=0``, a process without CUDA graphs, a
+    step that cannot be captured) has no reading of this kind at all, in
+    any process: the search's worker says so when it is asked
+    (``prelude_trace_unready_reason``) and the search keeps CUDA events,
+    one scale for all its candidates, where windows launched from the
+    host in one process and replayed in another would rank on two.
+
     Other preludes keep the candidate's own span, behind a marker that
     follows their work: better-benchmark's ``--cold-timer trace`` times a
     whole graph behind ``ReleaseL2Pins`` (a sweep that completes the flush,
     not a kernel of the graph's sequence), and its readings must not move.
     """
+
+    # Whether the sequence runs as replays of one CUDA graph: a window then
+    # replays the work and the candidate from graphs, between CUDA events.
+    replayed: bool = False
+    # Whether the work is no call at all: the candidate is the sequence's
+    # first kernel (its only one, where the harness follows the docstring).
+    # Behind such work of a sequence that runs from a CUDA graph a window
+    # reads a graph of flushed calls of the candidate less a graph of the
+    # flushes (``_sequence_batches``), as a benchmark that replays a
+    # sequence of that kernel reads it; nothing is captured to learn the
+    # work's events, of which there are none.
+    empty: bool = False
 
     @abc.abstractmethod
     def run(self) -> None: ...
@@ -1172,9 +1258,14 @@ def _make_batched_cudagraph_replay(
     calls: int,
     *,
     keep_outputs: bool = False,
+    pool: object = None,
+    stream: torch.cuda.Stream | None = None,
 ) -> Callable[[], None]:
     """Capture ``calls`` x [``clear_cache``; ``fn``] (``fn`` may be None for the
-    flush-only reference graph) and return its replay.
+    flush-only reference graph) and return its replay. ``pool`` and
+    ``stream`` name the memory pool and the stream of captures that share
+    their memory (``_sequence_batches``); without them the graph
+    has a pool of its own and the capture a stream from ``_capture_stream``.
 
     With ``keep_outputs`` every call's outputs stay alive with the replay: a
     sequence of calls that dropped each output would let the graph pool hand
@@ -1189,7 +1280,11 @@ def _make_batched_cudagraph_replay(
     the benchmark callable to expose them).
     """
     steady_graph_dispatch()
-    stream = _capture_stream()
+    if stream is None:
+        stream = _capture_stream()
+    else:
+        # (as ``_capture_stream``: behind what is queued on the current one)
+        stream.wait_stream(torch.cuda.current_stream())
     if fn is not None:
         try:
             with torch.cuda.stream(stream):
@@ -1199,7 +1294,7 @@ def _make_batched_cudagraph_replay(
             torch.cuda.current_stream().wait_stream(stream)
     torch.cuda.synchronize()
     outputs: list[object] = []
-    with _graph_capture(stream) as graph:
+    with _graph_capture(stream, pool) as graph:
         for _ in range(calls):
             clear_cache()
             if fn is not None:
@@ -2615,7 +2710,7 @@ def _retry_short_trace(
 def _traced_flush_events(
     clear_cache: Callable[[], None],
     di: Any,  # noqa: ANN401
-    after: Callable[[], None] | None = None,
+    after: Callable[[], object] | None = None,
     *,
     prelude: TimedPrelude | None = None,
 ) -> tuple[int, int, int]:
@@ -2753,6 +2848,119 @@ _sequence_work_sweep_traces: weakref.WeakKeyDictionary[object, int] = (
 )
 
 
+# Why the work of a sequence that runs from a CUDA graph does not replay
+# from one here, per prelude (``_sequence_replay_refusal``).
+_sequence_replay_refusals: weakref.WeakKeyDictionary[object, str] = (
+    weakref.WeakKeyDictionary()
+)
+
+# The longest work, in microseconds a flushed replay, behind which a search
+# settles on windows of replays (``_sequence_work_too_long``).  A call of a
+# few microseconds needs 62 calls a batch (``_sequence_batch_min_calls``),
+# each batch replayed three times and beside one of the work alone: behind
+# 25 ms of work that is ten seconds a window, a third of the benchmark
+# worker's default timeout.  Behind longer work the search keeps CUDA
+# events for all its candidates.  That is the search's decision, made once
+# when it settles on its timer: decided by candidate (the short calls
+# refused, the long ones read) it would lose a search its fastest members
+# and keep the slower ones, and decided again by every window, a worker
+# that replaces another in the middle of a search could read the work a
+# little longer and refuse what the search has settled on.
+_SEQUENCE_WORK_MAX_US = 25_000.0
+# The benchmark worker's timeout, in seconds, that this bound is sized for
+# (the default of ``autotune_benchmark_timeout``).
+_SEQUENCE_WORK_TIMEOUT_S = 30.0
+# The flushed replays of the work that the decision reads the shortest of.
+_SEQUENCE_WORK_SAMPLES = 3
+
+
+def _sequence_work_max_us(timeout_s: float | None) -> float:
+    """``_SEQUENCE_WORK_MAX_US`` for a worker that gives a job ``timeout_s``
+    seconds (``autotune_benchmark_timeout``): in proportion, so that a
+    window of the finest batch stays a third of the timeout; the default's
+    bound where the timeout is not known."""
+    if timeout_s is None:
+        return _SEQUENCE_WORK_MAX_US
+    return _SEQUENCE_WORK_MAX_US * timeout_s / _SEQUENCE_WORK_TIMEOUT_S
+
+
+def _sequence_work_too_long(
+    prelude: KernelSequenceWork, timeout_s: float | None = None
+) -> str | None:
+    """Why a search behind ``prelude`` (the work of a sequence that runs
+    from a CUDA graph, which this process has captured once already:
+    ``_learn_sequence_work_trace``) should not settle on windows of
+    replays: one flushed replay of the work takes more than
+    ``_sequence_work_max_us(timeout_s)``, by the shortest of
+    ``_SEQUENCE_WORK_SAMPLES``; ``None`` where it does not, and for work
+    that is no call.  Asked once a search, of the worker's probe
+    (``prelude_trace_unready_reason`` with ``settling``): no window asks
+    it."""
+    if prelude.empty:
+        return None
+    # (inside an ``l2_flush_sweep`` block the clearer sweeps too)
+    clear_cache = _make_l2_cache_clearer()
+    replay = _replayed_once(prelude.run, torch.cuda)
+    work_us = _single_replay_estimate_us(
+        replay, clear_cache, torch.cuda, samples=_SEQUENCE_WORK_SAMPLES
+    )
+    longest_us = _sequence_work_max_us(timeout_s)
+    if work_us > longest_us:
+        return (
+            f"one replay of it takes {work_us / 1000.0:.1f} ms, and a search "
+            "reads its candidates from replays behind work of at most "
+            f"{longest_us / 1000.0:.0f} ms"
+        )
+    return None
+
+
+def _device_fault(error: BaseException) -> bool:
+    """Whether ``error`` is the device's and not the capture's: an
+    allocation that failed (PyTorch's or the driver's) or an error that
+    leaves the CUDA context unusable. Such an error says nothing about
+    whether a call can be captured, and whoever caught it as a capture
+    failure would time the next call on a broken context."""
+    return (
+        isinstance(error, torch.OutOfMemoryError)
+        or match_device_out_of_memory(error)
+        or match_unrecoverable_runtime_error(error)
+    )
+
+
+def _replayed_once(
+    fn: Callable[[], object],
+    di: Any,  # noqa: ANN401
+) -> Callable[[], object]:
+    """The replay of one CUDA graph of a call of ``fn``
+    (``_make_cudagraph_replay``), replayed once: the tensors the capture
+    allocated hold what the call makes, and the first replay's one-time
+    costs are behind it."""
+    replay = _make_cudagraph_replay(fn)
+    replay()
+    di.synchronize()
+    return replay
+
+
+def _sequence_replay_refusal(prelude: KernelSequenceWork) -> str | None:
+    """Why the work of a sequence that runs from a CUDA graph
+    (``KernelSequenceWork.replayed``) is not replayed from one in this
+    process, ``None`` where it is (or where no capture has failed yet):
+    ``HELION_BENCHMARK_CUDAGRAPH=0`` turns the timers' graphs off, CUDA
+    graphs are unavailable (``_cudagraph_unavailable_reason``), or a capture
+    of the work failed (``_learn_sequence_work_trace``: a step that
+    synchronizes with the host). Behind such work no window has a reading
+    of the timer that replays the sequence
+    (``prelude_trace_unready_reason``): launched from the host, the work
+    and the candidate would read on another scale than the sequence runs
+    on, and than the windows of a process that does replay them."""
+    if not _env_get_bool(_BENCHMARK_CUDAGRAPH_ENV, default=True):
+        return f"{_BENCHMARK_CUDAGRAPH_ENV} turns CUDA graph benchmarking off"
+    reason = _cudagraph_unavailable_reason()
+    if reason is not None:
+        return f"CUDA graphs are unavailable ({reason})"
+    return _sequence_replay_refusals.get(prelude)
+
+
 def _learn_sequence_work_trace(
     clear_cache: Callable[[], None],
     di: Any,  # noqa: ANN401
@@ -2763,16 +2971,42 @@ def _learn_sequence_work_trace(
     ``l2_flush_sweep`` block that sweeps), marker, work] twice, learned once
     per prelude (its work is the same for every candidate); ``None`` when
     the flush has no footprint or the trace is not that (the work differs
-    from run to run, or other work ran on the device)."""
+    from run to run, or other work ran on the device). The work runs as the
+    windows run it: for a sequence that runs from a CUDA graph
+    (``KernelSequenceWork.replayed``) as the replay of a graph of it,
+    captured for this trace alone, and ``None`` where that work is not
+    replayed (``_sequence_replay_refusal``: a capture that fails here, other
+    than by a fault of the device, which propagates, is remembered for the
+    prelude). The windows behind such work read between CUDA events and
+    need no trace (``_sequence_batches``); they are a search's where its
+    worker answers for this one, so that a worker that cannot replay the
+    work and one that can do not rank on two scales."""
     per_flush = _learn_flush_trace(clear_cache, di)
     if per_flush == 0:
+        return None
+    if prelude.replayed and _sequence_replay_refusal(prelude) is not None:
         return None
     traces = (
         _sequence_work_sweep_traces if _L2_FLUSH_SWEEP.get() else _sequence_work_traces
     )
     learned = traces.get(prelude)
+    if learned is None and prelude.replayed and prelude.empty:
+        # (no call to capture or to trace: a capture of nothing is a graph
+        # without a node, which PyTorch warns of)
+        learned = traces[prelude] = 0
     if learned is None:
-        flush, work, traced = _traced_flush_events(clear_cache, di, prelude.run)
+        run_work: Callable[[], object] = prelude.run
+        if prelude.replayed:
+            try:
+                run_work = _replayed_once(prelude.run, di)
+            except Exception as error:
+                if _device_fault(error):
+                    raise
+                _sequence_replay_refusals[prelude] = (
+                    f"a capture of the work failed: {type(error).__name__}: {error}"
+                )
+                return None
+        flush, work, traced = _traced_flush_events(clear_cache, di, run_work)
         learned = work if flush == per_flush else -1
         traces[prelude] = learned
         if learned < 0:
@@ -2787,7 +3021,12 @@ def _learn_sequence_work_trace(
     return None if learned < 0 else learned
 
 
-def prelude_trace_unready_reason(prelude: TimedPrelude) -> str | None:
+def prelude_trace_unready_reason(
+    prelude: TimedPrelude,
+    *,
+    settling: bool = False,
+    timeout_s: float | None = None,
+) -> str | None:
     """Why a process that can trace (``kernel_timer_unready_reason`` is None)
     cannot time windows behind ``prelude`` from the trace, ``None`` when it
     can: the footprint of the flush and the prelude's work is learned here
@@ -2795,17 +3034,39 @@ def prelude_trace_unready_reason(prelude: TimedPrelude) -> str | None:
     sequence's work), and there is none when two runs of the work do not
     show the same events. ``do_bench`` would then time the window with CUDA
     events, as it does where the flush has no footprint; the benchmark
-    worker asks first (``BenchmarkJob``) and gives no reading."""
+    worker asks first (``BenchmarkJob``) and gives no reading.
+
+    ``settling`` is the question of a search that chooses its timer (the
+    worker's probe, once a search): behind the work of a sequence that
+    runs from a CUDA graph it also has a reason where the work is too long
+    for windows of replays (``_sequence_work_too_long``, by the seconds
+    the worker gives a job, ``timeout_s``). A window does
+    not ask that: the search has settled, and the worker that times it,
+    which may have replaced the one that was asked, replays whatever the
+    work takes there."""
     if isinstance(prelude, KernelSequenceWork):
         # (inside an ``l2_flush_sweep`` block the clearer sweeps too)
         if (
             _learn_sequence_work_trace(_make_l2_cache_clearer(), torch.cuda, prelude)
             is None
         ):
+            refusal = _sequence_replay_refusal(prelude) if prelude.replayed else None
+            if refusal is not None:
+                return (
+                    "the work of a sequence that runs from a CUDA graph does "
+                    f"not replay from one here: {refusal}"
+                )
             return (
                 "the CUDA activity trace of the sequence's work is not the "
                 "same from one run to the next"
             )
+        if settling and prelude.replayed:
+            too_long = _sequence_work_too_long(prelude, timeout_s)
+            if too_long is not None:
+                return (
+                    "the work of a sequence that runs from a CUDA graph is "
+                    f"too long for windows of replays: {too_long}"
+                )
         return None
     traces = _prelude_traces()
     if prelude not in traces:
@@ -2867,6 +3128,263 @@ def kernel_timer_unready_reason() -> str | None:
     return None
 
 
+# A window behind the work of a sequence that runs from a CUDA graph times
+# two graphs of batches (``_sequence_batches``) in pairs of replays. A batch
+# holds as many calls as let ``_SEQUENCE_WINDOW_PAIRS`` pairs fit the
+# window, at most ``_SEQUENCE_BATCH_MAX_CALLS`` and at least what its
+# call's reading needs (``_sequence_batch_min_calls``), and a batch of
+# ``_SEQUENCE_PROBE_CALLS`` calls sizes it. A sample is the difference of
+# two event readings over a
+# batch's calls, so it reads in steps of the event clock's step over those
+# calls (0.03 us for 64 calls), and the device's spread from call to call
+# enters it over as many calls: few pairs of long batches read a short
+# kernel behind long work more closely than many pairs of short ones.
+_SEQUENCE_WINDOW_PAIRS = 3
+_SEQUENCE_BATCH_MAX_CALLS = 64
+_SEQUENCE_PROBE_CALLS = 2
+
+
+# What a sample's step may be at most where a batch is too short for the
+# trace clock's: this share of what the call adds to its sequence. A
+# search's tie rule never takes less than ``pattern_search._TIE_FLOOR`` for
+# a tie, over ``_TIE_TICKS`` steps of its timer: this many steps are under
+# that floor.
+_SEQUENCE_STEP_SHARE = 0.0015
+
+
+def _sequence_batch_min_calls(added_us: float | None = None) -> int:
+    """The calls a sized batch of a replayed sequence's window holds at
+    least, for a call that adds ``added_us`` to its sequence's time (None:
+    not known): as many as bring a sample's step (the event clock's, over
+    the batch's calls) to the step of the trace's clock
+    (``KERNEL_TRACE_TICK_US``; 62 calls of the 1.95 us of a CUDA event) or,
+    where fewer do, to ``_SEQUENCE_STEP_SHARE`` of what the call adds.
+
+    A search that settled on the kernel timer takes its readings to move in
+    steps of the trace's clock (``PopulationBasedSearch.candidate_timer_tick``),
+    behind a sequence that is launched call by call and behind one that is
+    replayed alike, and counts a step of its timer as a tie
+    (``pattern_search.trace_tie_tolerance``). Three pairs of 62 calls fit
+    the window of a sequence that takes up to 134 us a call. Behind a
+    longer one a short call still gets its 62 calls, in fewer pairs (a
+    window that outlasts ``rep`` where one pair does): its reading would
+    otherwise move in steps of several percent that the search takes for
+    finer ones. A long call does not need them: a step under
+    ``_SEQUENCE_STEP_SHARE`` of its reading is under the floor of the tie
+    rule whatever the search takes its timer's step for, so a call of 5 ms
+    is timed once a batch, as before. (The work's own length is bounded
+    where a search settles on these windows: ``_sequence_work_max_us``.)"""
+    finest = math.ceil(event_tick_us() / KERNEL_TRACE_TICK_US)
+    if added_us is None or not math.isfinite(added_us) or added_us <= 0.0:
+        return finest
+    share = math.ceil(event_tick_us() / (_SEQUENCE_STEP_SHARE * added_us))
+    return max(1, min(finest, share))
+
+
+def _sequence_batches(
+    benchmark_function: Callable[[], object],
+    clear_cache: Callable[[], None],
+    di: Any,  # noqa: ANN401
+    work: KernelSequenceWork,
+    rep: float,
+    fixed_repetitions: int | None = None,
+    *,
+    warmup: float = 0.0,
+    probe_long_kernel: bool = False,
+) -> tuple[int, float, Callable[[], None], Callable[[], None], float | None]:
+    """The two batches of a window of ``rep`` milliseconds behind the work
+    of a sequence that runs from a CUDA graph
+    (``KernelSequenceWork.replayed``): ``(calls, call_us, with_call,
+    alone, probed)``, the replay of a graph of ``calls`` x [flush, work,
+    call], the replay of one of ``calls`` x [flush, work], and what one
+    [flush, work, call] takes in a first batch of ``_SEQUENCE_PROBE_CALLS``
+    calls, which sizes the two: as many calls as let
+    ``_SEQUENCE_WINDOW_PAIRS`` pairs fit the window, at most
+    ``_SEQUENCE_BATCH_MAX_CALLS``. Each has been replayed once: the first
+    replay's one-time costs are behind it.
+
+    Where that is fewer calls than bring a sample's step to the trace
+    clock's (a sequence of more than 134 us a call), a batch of the work
+    alone of the first batch's calls says what the call adds, and the
+    batches hold the calls that such a call's reading needs
+    (``_sequence_batch_min_calls``). Under ``probe_long_kernel`` a call
+    whose [flush, work, call] outlasts both windows and that the two
+    first batches read as finely as it needs (one that adds 651 us or
+    more) is read from them (``probed``, in milliseconds, with the first
+    batches in the place of the sized ones; ``do_bench``'s long-kernel
+    probe): nothing more is captured or replayed for it. ``probed`` is
+    None otherwise. A search settles on these windows only behind work
+    of ``_sequence_work_max_us`` a replay at most
+    (``_sequence_work_too_long``: 25 ms for a worker that gives a job the
+    default 30 seconds, in proportion for another timeout), so the 62
+    calls a batch of a short call take a window about ten seconds at worst
+    by default, a third of the timeout.
+
+    A window of ``fixed_repetitions`` calls (the retry of a config whose
+    window timed out) has no first batch and no estimate (``call_us`` is
+    not a number): its batches hold the largest count of calls, up to
+    ``_SEQUENCE_BATCH_MAX_CALLS``, that divides the count asked for, so
+    that whole pairs time exactly that many. Such a reading moves in
+    coarser steps than a sized window's (the event clock's over fewer
+    calls); it is of a config that outlasted a whole window.
+
+    The graphs capture into one memory pool, on one stream: each run of
+    the work then takes the blocks an earlier run gave back, so the work
+    writes the same addresses in both graphs, and what a kernel takes
+    depends on where its operands lie. With a pool for each graph, the
+    fourth kernel of better-benchmark's var_mean_841c9dfd6146 (1.9 us
+    behind 94 us of work) read 1.70 to 2.11 us in eight windows on a
+    GB300: the two graphs' work differed by up to 0.3 us from one capture
+    to the next. With one pool it read 1.89 to 1.98 us. The graphs are
+    the window's and are replayed in it alone, in turn: the candidate's
+    module is unloaded behind the window, which can take a library that a
+    step of the work shares with it
+    (``precompile_future._unload_compiled_fn``).
+
+    Inside an ``l2_flush_sweep`` block that sweeps, ``clear_cache`` is the
+    flush and the sweep, and a graph holds neither: a batch of flushed
+    calls with the sweep inside read hinted calls low (``l2_flush_sweep``).
+    A batch is then ``calls`` x [flush and sweep, launched from the host;
+    the replay of a graph of one call], which the device runs one behind
+    the other for as long as a flush and a sweep outlast the host's two
+    launches (they take the device tens of microseconds).
+
+    Behind work that is no call (``KernelSequenceWork.empty``, a
+    sequence's first or only kernel) the batches are ``calls`` x [flush, call] and
+    ``calls`` x [flush]; where the flush is launched from the host, the
+    second is the flushes alone, with no graph of nothing."""
+
+    def work_then_call() -> object:
+        work.run()
+        return benchmark_function()
+
+    work_alone: Callable[[], object] = work.run
+    sweeps = _L2_FLUSH_SWEEP.get()
+    pool, stream = torch.cuda.graph_pool_handle(), _capture_stream()
+
+    def batch(fn: Callable[[], object], calls: int) -> Callable[[], None]:
+        if not sweeps:
+            return _make_batched_cudagraph_replay(
+                fn, clear_cache, calls, pool=pool, stream=stream
+            )
+        one: Callable[[], None] = _no_cache_clear
+        if not (work.empty and fn is work_alone):
+            one = _make_batched_cudagraph_replay(
+                fn, _no_cache_clear, 1, pool=pool, stream=stream
+            )
+
+        def flushed_replays() -> None:
+            for _ in range(calls):
+                clear_cache()
+                one()
+
+        return flushed_replays
+
+    if fixed_repetitions is not None:
+        calls = max(
+            count
+            for count in range(1, min(fixed_repetitions, _SEQUENCE_BATCH_MAX_CALLS) + 1)
+            if fixed_repetitions % count == 0
+        )
+        call_us = math.nan
+        with_call = batch(work_then_call, calls)
+        with_call()
+    else:
+
+        def probed_us(replay: Callable[[], None]) -> float:
+            estimate = _single_replay_estimate_us(
+                replay, _no_cache_clear, di, samples=2
+            )
+            return estimate / _SEQUENCE_PROBE_CALLS
+
+        with_call = batch(work_then_call, _SEQUENCE_PROBE_CALLS)
+        call_us = probed_us(with_call)
+        finest = _sequence_batch_min_calls()
+        calls = max(_SEQUENCE_BATCH_MAX_CALLS, finest)
+        if math.isfinite(call_us) and call_us > 0:
+            fit = rep * 1000.0 / (2.0 * _SEQUENCE_WINDOW_PAIRS * call_us)
+            calls = max(1, min(calls, int(fit)))
+        if calls < finest:
+            # Too long a sequence for three pairs at the trace clock's
+            # step: what the call adds says how many calls its reading
+            # needs (``_sequence_batch_min_calls``).
+            alone = batch(work_alone, _SEQUENCE_PROBE_CALLS)
+            added_us = call_us - probed_us(alone)
+            needed = _sequence_batch_min_calls(added_us)
+            if (
+                probe_long_kernel
+                and call_us / 1000.0 >= max(warmup, rep)
+                and needed <= _SEQUENCE_PROBE_CALLS
+            ):
+                # One [flush, work, call] outlasts both windows, and the
+                # first batches read the call as finely as it needs.
+                di.synchronize()
+                return (
+                    _SEQUENCE_PROBE_CALLS,
+                    call_us,
+                    with_call,
+                    alone,
+                    added_us / 1000.0,
+                )
+            calls = max(calls, needed)
+        if calls != _SEQUENCE_PROBE_CALLS:
+            with_call = batch(work_then_call, calls)
+            with_call()
+    alone = batch(work_alone, calls)
+    alone()
+    di.synchronize()
+    return calls, call_us, with_call, alone, None
+
+
+def _sequence_batch_samples(
+    batches: tuple[int, float, Callable[[], None], Callable[[], None], float | None],
+    di: Any,  # noqa: ANN401
+    *,
+    warmup: float,
+    rep: float,
+    fixed_repetitions: int | None,
+) -> list[float]:
+    """What a call adds to the time of its sequence's replay, in
+    milliseconds per call: one sample per pair of replays of ``batches``
+    (``_sequence_batches``), the batch with the call and then the batch of
+    the work alone, each between two CUDA events; a sample is the
+    difference over the batch's calls. The two replays of a pair run one
+    behind the other, so a drift of the device's clock enters both.
+
+    The pairs are counted as ``do_bench`` counts calls: those that fit
+    ``rep`` milliseconds (one at least) behind those that fit ``warmup``,
+    which are replayed and not read; ``fixed_repetitions`` calls are that
+    many calls in whole pairs of batches sized for them
+    (``_sequence_batches``), with no warm-up. A call that its first
+    batches already read (``probed``: one that outlasts both windows, under
+    the long-kernel probe) is that one sample."""
+    calls, call_us, with_call, alone, probed = batches
+    if probed is not None:
+        return [probed]
+    pair_ms = 2.0 * calls * call_us / 1000.0
+    if fixed_repetitions is not None:
+        n_warmup, n_repeat = 0, max(1, fixed_repetitions // calls)
+    elif math.isfinite(pair_ms) and pair_ms > 0:
+        n_warmup, n_repeat = math.ceil(warmup / pair_ms), max(1, int(rep / pair_ms))
+    else:
+        n_warmup, n_repeat = 1, 1
+    pairs = []
+    for _ in range(n_warmup + n_repeat):
+        events = [di.Event(enable_timing=True) for _ in range(4)]
+        events[0].record()
+        with_call()
+        events[1].record()
+        events[2].record()
+        alone()
+        events[3].record()
+        pairs.append(events)
+    di.synchronize()
+    return [
+        (began.elapsed_time(ended) - alone_began.elapsed_time(alone_ended)) / calls
+        for began, ended, alone_began, alone_ended in pairs[n_warmup:]
+    ]
+
+
 def _do_bench_kernel_durations(
     benchmark_function: Callable[[], object],
     clear_cache: Callable[[], None],
@@ -2895,7 +3413,15 @@ def _do_bench_kernel_durations(
     flush alone, the work runs after the marker (``_learn_sequence_work_trace``
     learns how many events it issues), each traced session closes with runs
     of the work alone, and a sample runs from where the work's last kernel
-    alone ends to the end of the candidate's last kernel.
+    alone ends to the end of the candidate's last kernel. Where the
+    sequence runs from a CUDA graph (``KernelSequenceWork.replayed``), the
+    window is not traced: it reads, between CUDA events, what the call adds
+    to the time of a graph of flushed replays of the work
+    (``_sequence_batches``, ``_sequence_batch_samples``;
+    ``KernelSequenceWork`` says why); a call that cannot be captured behind
+    work that replays reads as a trace that cannot be read (below), and a
+    fault of the device during a capture (an allocation that failed, an
+    error that leaves the context unusable) propagates as itself.
 
     The per-call flush regime timed by CUDA events reads the flush plus the
     call minus the flush alone. Once the flush's dirty lines and the call's
@@ -2943,28 +3469,6 @@ def _do_bench_kernel_durations(
         if learned is None:
             return None
         work_events = learned
-    # Behind a sequence's work, each traced session closes with runs of the
-    # work alone, which give its last kernel's duration alone in the regime
-    # of the session's settled calls.
-    alone_runs = _SEQUENCE_WORK_ALONE_RUNS if work is not None and work_events else 0
-    _trace_marker()  # built for this device outside any trace
-
-    def work_alone() -> None:
-        for _ in range(alone_runs):
-            clear_cache()
-            _trace_marker()
-            work.run()  # pyrefly: ignore [missing-attribute]
-
-    def flushed_call() -> None:
-        if grad_to_none is not None:
-            # a backward benchmark measures every call from the same state
-            for tensor in grad_to_none:
-                tensor.grad = None
-        clear_cache()
-        _trace_marker()
-        if work is not None:
-            work.run()
-        benchmark_function()
 
     def summarized(samples: list[float]) -> float | tuple[float, ...]:
         return cast(
@@ -2995,14 +3499,15 @@ def _do_bench_kernel_durations(
 
     def reading(readings: list[float]) -> float | tuple[float, ...]:
         # Behind a sequence's work a call may read zero or less
-        # (``_kernel_trace_samples``). A window whose samples' median is zero
-        # or less adds nothing beyond the work's spread that the trace can
-        # tell, and neither does one read by a statistic that comes out zero
-        # or less (a mean, a minimum or a low quantile over a lopsided
-        # spread): such a reading would rank as the fastest. A window read
-        # as all its samples keeps them, signs included.
+        # (``_kernel_trace_samples``; between events, where the work alone
+        # read longer than the work and the call). A window whose samples'
+        # median is zero or less adds nothing beyond the work's spread that
+        # the timer can tell, and neither does one read by a statistic that
+        # comes out zero or less (a mean, a minimum or a low quantile over a
+        # lopsided spread): such a reading would rank as the fastest. A
+        # window read as all its samples keeps them, signs included.
         summary = summarized(readings)
-        if not work_events:
+        if work is None:
             return summary
         if quantiles is None and return_mode == "all":
             statistic: Sequence[float] = ()
@@ -3016,6 +3521,64 @@ def _do_bench_kernel_durations(
                 f"read zero or less behind its work ({below} of {len(readings)} calls)"
             )
         return summary
+
+    if work is not None and work.replayed:
+        # The window of a sequence that runs from a CUDA graph: replays of
+        # the work and the call between events, no trace
+        # (``KernelSequenceWork``).
+        try:
+            batches = _sequence_batches(
+                benchmark_function,
+                clear_cache,
+                di,
+                work,
+                rep,
+                fixed_repetitions,
+                warmup=warmup,
+                probe_long_kernel=probe_long_kernel,
+            )
+        except Exception as error:
+            # A fault of the device is no verdict on the capture.
+            if _device_fault(error):
+                raise
+            # Its rivals replay from graphs: launched from the host, this
+            # call would read on another scale than theirs.
+            return unreadable(
+                "could not capture the call behind its sequence's work in "
+                f"a CUDA graph ({type(error).__name__}: {error})"
+            )
+        return reading(
+            _sequence_batch_samples(
+                batches,
+                di,
+                warmup=warmup,
+                rep=rep,
+                fixed_repetitions=fixed_repetitions,
+            )
+        )
+
+    # Behind a sequence's work, each traced session closes with runs of the
+    # work alone, which give its last kernel's duration alone in the regime
+    # of the session's settled calls.
+    alone_runs = _SEQUENCE_WORK_ALONE_RUNS if work is not None and work_events else 0
+    _trace_marker()  # built for this device outside any trace
+
+    def work_alone() -> None:
+        for _ in range(alone_runs):
+            clear_cache()
+            _trace_marker()
+            work.run()  # pyrefly: ignore [missing-attribute]
+
+    def flushed_call() -> None:
+        if grad_to_none is not None:
+            # a backward benchmark measures every call from the same state
+            for tensor in grad_to_none:
+                tensor.grad = None
+        clear_cache()
+        _trace_marker()
+        if work is not None:
+            work.run()
+        benchmark_function()
 
     if fixed_repetitions is None:
         # Flushed calls size the windows with the flush, which every warmup
@@ -3441,10 +4004,15 @@ def do_bench(
     :param fixed_repetitions: Skip adaptive estimation and time exactly this many
         calls after the initial setup call. For the cold timer's explicit CUDA
         graph replays behind a pin release, a trace missing one activity can
-        require a second batch of replays to collect these samples.
+        require a second batch of replays to collect these samples. (Behind the
+        work of a sequence that runs from a CUDA graph,
+        ``KernelSequenceWork.replayed``, the setup is the capture of the
+        window's two batches and one replay of each: ``_sequence_batches``.)
     :param probe_long_kernel: Estimate from a single call first and reuse that
         probe as the timing sample when it already exceeds both timing windows;
-        CuTe flash enables it for multi-second attention candidates. Between
+        CuTe flash enables it for multi-second attention candidates. (Behind
+        the work of a sequence that runs from a CUDA graph the probe is the
+        window's two first batches: ``_sequence_batches``.) Between
         events, a probe during which the caching allocator of any rank took
         memory from the device is launched again first, and that launch is
         the probe (``_settled_estimate_batch``); the ``kernel`` and trace
@@ -3487,8 +4055,13 @@ def do_bench(
         15.6 us behind sixteen small launches; the trace, reading the call's
         own kernels, read 4.4 us behind both). The trace reading behind a
         sequence's work, which runs past the work's end, holds that host
-        time too. The offset is the launch's, alike for every config of
-        a kernel. A spin on the device after the work removes it but lets the
+        time too. Not so the window of a sequence that runs from a CUDA
+        graph (``KernelSequenceWork.replayed``), which the ``kernel``
+        regime and a search's traced windows read from replays of graphs
+        of the work and the call, between events: the gap is the device's
+        (``_sequence_batches``). The
+        offset is the launch's: no config moves it, and it differs from
+        call to call. A spin on the device after the work removes it but lets the
         memory system settle, which a kernel that streams cold operands
         then reads (98 us by events against 110 us in the trace for one
         over 370 MB): the timer does not spin, and a search behind a prelude
@@ -3506,8 +4079,10 @@ def do_bench(
         which would run ``fn`` on the arguments of its capture; a call that
         launches several kernels (``_launches_several_kernels``), which the
         trace and ``kernel`` windows read as a replay when it is timed alone,
-        runs eagerly behind a prelude. None (the default) is a call timed
-        alone: nothing here runs.
+        runs eagerly behind a prelude (but behind the work of a sequence
+        that runs from a CUDA graph, ``KernelSequenceWork.replayed``, where
+        those windows capture every call together with the work). None
+        (the default) is a call timed alone: nothing here runs.
     :param replay_batch_us: Kernel time that one timed replay of a batched
         CUDA graph holds at least, where the call is timed through graph
         replays. ``None`` batches only a call near the graph launch floor

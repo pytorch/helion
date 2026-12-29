@@ -1,18 +1,25 @@
 """How the kernels of a tuned port launch behind one another, chosen by the
 port's own time.
 
-A search times a candidate by its own run time (README, "How a port is
-tuned"), which cannot see how a kernel launches behind the kernel before it:
-a programmatic dependent launch (``cute_pdl``) hides part of a kernel's
-launch behind its predecessor's tail, a kernel whose wait is deferred
-(``cute_pdl_defer_wait``) reads and computes while a predecessor that writes
-none of its operands still runs, a kernel that leaves the kernels it is
-independent of (``cute_pdl_detach``: neither writes what the other reads
-or writes) is launched by the kernel it does depend on and runs beside
-them, and a dependent's CTAs can pack onto the SMs its primary left idle
-unless its shared memory is padded (``cute_pdl_spread``). In a search
-these knobs tie, and a pick has them or not by the tie; in the port they
-are worth microseconds either way.
+A search times a candidate by what it adds behind the port's earlier
+kernels (README, "How a port is tuned"), and four knobs act on what lies
+between two kernels: a programmatic dependent launch (``cute_pdl``) hides
+part of a kernel's launch behind its predecessor's tail, a kernel whose
+wait is deferred (``cute_pdl_defer_wait``) reads and computes while a
+predecessor that writes none of its operands still runs, a kernel that
+leaves the kernels it is independent of (``cute_pdl_detach``: neither
+writes what the other reads or writes) is launched by the kernel it does
+depend on and runs beside them, and a dependent's CTAs can pack onto the
+SMs its primary left idle unless its shared memory is padded
+(``cute_pdl_spread``). A search sees part of that: its windows replay
+the earlier kernels and the candidate from one CUDA graph, so what a
+candidate's own launch gains behind them is in its reading. It does not
+see what a kernel's launch is worth to the kernels behind it (a first
+kernel has nothing before it and ties; a kernel that releases its
+dependents early reads a tick slower itself), nor a form of several
+kernels at once, and a short kernel's readings repeat to more than these
+knobs move it. So a pick still has them or not by a tie in part; in the
+port they are worth microseconds either way.
 
 So once every kernel of a port is tuned, ``choose`` times the port itself,
 the way ``bench.py`` times ``cold_us`` (the autotuner's ``interleaved_bench``:
