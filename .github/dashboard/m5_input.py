@@ -1,18 +1,23 @@
-"""M5 data contract: local shape sweep in; only eight aggregate speedups out."""
+"""Project the M5 sweep into eight aggregate speedups and an optional test count."""
 
 from __future__ import annotations
 
-import datetime as dt
-import json
 import math
-import os
 from pathlib import Path
-import re
 from statistics import median
+import sys
+
+if __name__ == "__main__" and sys.flags.isolated:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import nightly_input as wire
+from nightly_input import check
+from nightly_input import encode
 
 ALIAS = "m5"
+BACKENDS: tuple[str, ...] = ()
 DEVICE = "Apple M5 Max"
-MAX_WIRE = 2048
+SOURCE = "m5-nightly-v1"
+WORKFLOW = "benchmark_m5_ingest.yml"
 # Pin the local Helion kernels and recipes separately from the broader
 # measurement protocol. Only the kernel digest appears in the aggregate.
 KERNEL_SHA = "12025a5bf1aa029a313d3cb328988c9c646ade87d918560c76a34e0c5dac9fb5"
@@ -29,42 +34,6 @@ EXPECTED = {
     "linear_gate_up": (12, "torch_matmul", 0.01),
     "linear_lm_head": (13, "torch_matmul", 0.01),
 }
-
-
-def check(ok: bool, reason: str) -> None:
-    if not ok:
-        raise ValueError(reason)
-
-
-def decode(raw: bytes) -> dict:
-    def unique(pairs: list) -> dict:
-        obj = dict(pairs)
-        check(len(obj) == len(pairs), "duplicate JSON key")
-        return obj
-
-    def invalid(_: str) -> None:
-        raise ValueError("invalid JSON number")
-
-    return json.loads(
-        raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=invalid
-    )
-
-
-def encode(obj: object) -> bytes:
-    return json.dumps(obj, separators=(",", ":"), allow_nan=False).encode("ascii")
-
-
-def timestamp(value: str) -> dt.datetime:
-    check(
-        isinstance(value, str)
-        and bool(
-            re.fullmatch(
-                r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", value
-            )
-        ),
-        "expected UTC timestamp",
-    )
-    return dt.datetime.fromisoformat(value[:-1] + "+00:00")
 
 
 def speedups(doc: dict) -> dict:
@@ -165,79 +134,37 @@ def speedups(doc: dict) -> dict:
         "status": status,
         "speedups": aggregates,
     }
+    # Standalone benchmarks and older reports have no test receipt. Never
+    # infer one from a successful benchmark or the absence of a regression.
+    if "unit_tests_passed" in doc:
+        payload["schema"] = 4
+        payload["unit_tests_passed"] = doc["unit_tests_passed"]
     return receive_speedups(encode(payload), doc["helion_sha"], doc["date"])
 
 
 def receive_speedups(raw: bytes, head: str, created: str) -> dict:
-    check(len(raw) <= MAX_WIRE, "speedup payload too large")
-    doc = decode(raw)
-    check(
-        type(doc) is dict
-        and set(doc)
-        == {"schema", "helion_sha", "source_sha", "date", "status", "speedups"},
-        "speedup fields",
+    doc = wire.validate(
+        raw,
+        head,
+        created,
+        digest=KERNEL_SHA,
+        expected=EXPECTED,
+        schemas={3: set(), 4: {"unit_tests_passed"}},
     )
-    check(type(doc["schema"]) is int and doc["schema"] == 3, "speedup schema")
-    check(doc["source_sha"] == KERNEL_SHA, "wrong kernel digest")
-    check(
-        isinstance(head, str)
-        and bool(re.fullmatch("[a-f0-9]{40}", head))
-        and doc["helion_sha"] == head,
-        "measurement must match dispatch main SHA",
-    )
-    check(
-        -300 <= (timestamp(created) - timestamp(doc["date"])).total_seconds() <= 86400,
-        "measurement age",
-    )
+    if doc["schema"] == 4:
+        passed = doc["unit_tests_passed"]
+        check(type(passed) is int and 1 <= passed <= 9_999_999, "invalid M5 test count")
     check(doc["status"] in ("baseline", "pass", "regression"), "measurement status")
-    stats = doc["speedups"]
-    check(type(stats) is dict and set(stats) == set(EXPECTED), "kernel inventory")
-    for kernel, values in stats.items():
-        check(
-            type(values) is dict and set(values) == {"geomean", "best_speedup", "wins"},
-            "aggregate fields",
-        )
-        check(
-            type(values["wins"]) is int and 0 <= values["wins"] <= EXPECTED[kernel][0],
-            "wins",
-        )
-        for name in ("geomean", "best_speedup"):
-            v = values[name]
-            check(
-                type(v) in (int, float) and 0.0001 <= v <= 1e6 and v == round(v, 4),
-                "speedup",
-            )
-        check(values["geomean"] <= values["best_speedup"], "impossible speedup")
     return doc
 
 
 def records(doc: dict) -> list[dict]:
-    """Convert verified aggregates to the same format as pretuned_kernels/run.py."""
-    result = []
-    for kernel, values in sorted(doc["speedups"].items()):
-        total, ref, _ = EXPECTED[kernel]
-        result.append(
-            {
-                "kernel": kernel,
-                "device": DEVICE,
-                "total": total,
-                "geomean": values["geomean"],
-                "best_speedup": values["best_speedup"],
-                "helion_wins": values["wins"],
-                "baselines": {ref: {**values, "total": total}},
-            }
-        )
-    return result
+    return wire.records(doc, DEVICE, EXPECTED)
+
+
+def project(path: Path) -> bytes:
+    return encode(speedups(wire.decode(wire.read_file(path, 4_000_000))))
 
 
 if __name__ == "__main__":
-    # Never interpolate workflow inputs into shell syntax or checkout paths.
-    try:
-        now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
-        raw = event["inputs"]["report"]
-        check(isinstance(raw, str), "expected a JSON string")
-        payload = receive_speedups(raw.encode(), os.environ["GITHUB_SHA"], now)
-        Path("m5.json").write_bytes(encode(payload))
-    except (ValueError, OverflowError, RecursionError, KeyError):
-        raise SystemExit("Rejected M5 payload") from None
+    wire.ingest(receive_speedups, ALIAS)

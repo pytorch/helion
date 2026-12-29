@@ -26,8 +26,15 @@ For a recovered row, both timings come from the validated repeat, just as
 in the sweep stability checks.
 The projection retains eight rounded geometric mean and best
 speedup values, win counts, the Helion revision, kernel digest, UTC measurement
-time and status. No shape IDs, per-case latencies, numerical diagnostics or logs are
+time and status. For confined runs the launcher also records one positive count
+of passed M5 tests, only after the entire selection passed (wire schema 4).
+No test names, shape IDs, per-case latencies, numerical diagnostics or logs are
 sent. A partial or inconclusive measurement cannot be projected.
+
+On **Pretuned → Apple M5 Max**, **M5 unit tests** describes the published
+measurement, not a later unpublished attempt. A failed or incomplete local gate
+still blocks benchmarking and publication. Older and standalone reports (schema
+3) show **Not reported** rather than inferring success.
 
 The feed is disabled until maintainers configure a dedicated publisher's
 numeric GitHub actor ID in `M5_PUBLISHER_ID` and restrict the `m5-intake`
@@ -43,6 +50,40 @@ per UTC day, and uses the same history as other platforms. It does not expect
 M5 on a regular GPU dispatch. A missing Mac report leaves the prior measurement
 visible, so check the date. The intake archive lifetime is 90 days; the prior
 published site is needed for longer history.
+
+## Optional RTX 5090 feed
+
+Run the [offline SM120 launcher](../../scripts/sm120/README.md) with the
+full benchmark, `--baseline` and both marked GPU lanes. A calibration or a
+legacy run without `baseline_supplied` cannot replace a checked nightly.
+In a separate trusted checkout
+with the matching suite, point the projector at that run's output directory:
+
+```sh
+python -I -S -B .github/dashboard/publish_rtx5090.py --project-from /path/to/run /path/to/payload.json
+python -I -S -B .github/dashboard/publish_rtx5090.py /path/to/payload.json
+```
+
+Both steps are offline. Inspect the payload before dispatch. It contains the
+measured main SHA and UTC start, a digest of the benchmark protocol and each
+case's recorded `config` (including BF16 attention presets and `null` for
+static cases that use defaults), pass or regression status, nine rounded
+speedup groups and pass/fail/skip counts for
+CuTe and Triton. No test names, logs, environment details or individual
+measurements are uploaded. Speedups compare to PyTorch on predecoded data;
+a regression means the worker reported a slowdown against its saved Helion
+baseline. Both lanes must have executed tests. Counts are per backend, not
+unique tests. Failures on the initial run count even if they pass in isolation.
+
+This is opt-in. Configure the dedicated publisher's numeric GitHub ID in
+`RTX5090_PUBLISHER_ID` and restrict the `rtx5090-intake` environment to
+protected main. Only on a separate authorized publisher with
+`RTX5090_DASHBOARD_TOKEN`, repeat the second command with
+`--dispatch REVIEWED_SHA256`. Do not give the worker credentials. As for M5,
+intake requires the measured SHA to match main at dispatch; never relabel a
+measurement. The latest accepted report per UTC day is kept. Incomplete jobs
+cannot replace a measurement. Check its date: after 36 hours a previously
+passing result is marked stale. These reports do not affect hosted CI status.
 
 ## Local development
 

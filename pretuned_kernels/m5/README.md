@@ -40,7 +40,9 @@ collection hook. This mark does not change other CI lanes.
 
 A missing test selection, no native tests, a collection error, a skip, an
 expected failure or any non-passing test blocks timing. Inspect `unit-tests.log`
-in the private output directory. Only after success does the launcher run the
+in the private output directory. On success the launcher adds the number of
+passed tests to `report.json` for the dashboard. No test names or logs are
+included in the aggregate. Only after success does the launcher run the
 trusted suite against the same compiler in a new offline macOS sandbox with
 fresh caches. No credentials, inherited Python paths, user home,
 or network are needed by the worker. The sandbox requires Apple Xcode or

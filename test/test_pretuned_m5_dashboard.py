@@ -28,9 +28,9 @@ def modules(monkeypatch):
         importlib.import_module(name)
         for name in (
             "m5_input",
-            "m5_source",
+            "nightly_source",
             "build_pretuned_dashboard_data",
-            "publish_m5",
+            "publish_nightly",
         )
     )
 
@@ -80,7 +80,7 @@ def test_only_complete_aggregate_can_leave_the_host(modules, tmp_path):
     r = _report(m)
     raw = tmp_path / "report.json"
     raw.write_bytes(m.encode(r))
-    wire = publisher.project(raw)
+    wire = m.project(raw)
     assert len(wire) <= 2048
     for word in (
         b"NEVER_PUBLISH",
@@ -116,7 +116,7 @@ def test_only_complete_aggregate_can_leave_the_host(modules, tmp_path):
     ]:
         raw.write_bytes(m.encode(invalid))
         with pytest.raises(ValueError):
-            publisher.project(raw)
+            m.project(raw)
     with pytest.raises(ValueError):
         m.receive_speedups(wire, "f" * 40, r["date"])
     for bad in (
@@ -133,6 +133,32 @@ def test_only_complete_aggregate_can_leave_the_host(modules, tmp_path):
     ):
         with pytest.raises(ValueError):
             m.receive_speedups(m.encode(bad), r["helion_sha"], r["date"])
+
+
+def test_m5_test_count_is_optional_and_strict(modules, tmp_path):
+    m, _, _, publisher = modules
+    report = _report(m)
+    path = tmp_path / "payload.json"
+    legacy = m.speedups(report)
+    assert legacy["schema"] == 3 and "unit_tests_passed" not in legacy
+    path.write_bytes(m.encode(legacy))
+    assert publisher.prepare(m, path)[0] == legacy
+    report["unit_tests_passed"] = 172
+    report["unit_tests_log"] = "NEVER_PUBLISH"
+    # Performance regressions are independent of a successful test gate.
+    report["status"] = report["rows"][0]["verdict"] = "regression"
+    wire = m.speedups(report)
+    assert wire == dict(legacy, schema=4, status="regression", unit_tests_passed=172)
+    path.write_bytes(m.encode(wire))
+    clean, body = publisher.prepare(m, path)
+    assert clean == wire and b"NEVER_PUBLISH" not in body
+    assert json.loads(body)["inputs"]["report"] == path.read_text()
+    for value in [None, False, True, 0, -1, 10_000_000, 2.5, "123", {"log": "text"}]:
+        with pytest.raises(ValueError, match="test count"):
+            m.speedups(dict(report, unit_tests_passed=value))
+    for bad in [dict(legacy, schema=4), dict(wire, schema=3), dict(wire, log="text")]:
+        with pytest.raises(ValueError):
+            m.receive_speedups(m.encode(bad), wire["helion_sha"], wire["date"])
 
 
 def test_recovered_projects_only_the_matching_validated_pair(modules):
@@ -155,20 +181,20 @@ def test_publisher_default_and_destination(modules, tmp_path, monkeypatch):
     doc = m.speedups(_report(m))
     path = tmp_path / "payload.json"
     path.write_bytes(m.encode(doc))
-    monkeypatch.setattr(sys, "argv", ["publish_m5", str(path)])
+    monkeypatch.setattr(sys, "argv", ["publish_nightly", str(path)])
     with patch.object(publisher, "HTTPSConnection") as client:
-        publisher.main()
+        publisher.main(m)
         monkeypatch.setattr(
-            sys, "argv", ["publish_m5", str(path), "--dispatch", "wrong"]
+            sys, "argv", ["publish_nightly", str(path), "--dispatch", "wrong"]
         )
         with pytest.raises(ValueError):
-            publisher.main()
+            publisher.main(m)
         client.assert_not_called()
         monkeypatch.setenv("M5_DASHBOARD_TOKEN", "mock")
         client.return_value.getresponse.return_value.status = 307
-        _, body = publisher.prepare(path)
+        _, body = publisher.prepare(m, path)
         with pytest.raises(RuntimeError, match="HTTP 307"):
-            publisher.dispatch(body)
+            publisher.dispatch(m, body)
         client.assert_called_once_with("api.github.com", timeout=45)
         send = client.return_value.request
         send.assert_called_once()
@@ -184,10 +210,11 @@ def test_publisher_default_and_destination(modules, tmp_path, monkeypatch):
 
 def test_independent_nightlies_and_history(modules, tmp_path):
     m, source, builder, _ = modules
-    first, second = [m.speedups(_report(m, age)) for age in (1, 0)]
+    first = m.speedups(_report(m, 1))
+    second = m.speedups(dict(_report(m), unit_tests_passed=172))
     ready = []
     source.extend(
-        ready, {}, str(tmp_path), [("101", first), ("102", second), ("102", second)]
+        m, ready, {}, str(tmp_path), [("101", first), ("102", second), ("102", second)]
     )
     data = builder.build_dashboard_data(str(tmp_path), ready, {}, {"m5", "h100"})
     assert len(data["runs"]) == 2
@@ -201,15 +228,17 @@ def test_independent_nightlies_and_history(modules, tmp_path):
         assert row["status"] == "regressed"
     assert not builder.parse_run(str(tmp_path / "102"))
     ready = []
-    source.extend(ready, data, str(tmp_path), [])
+    source.extend(m, ready, data, str(tmp_path), [])
     cached = builder.build_dashboard_data(str(tmp_path), ready, data, {"m5", "h100"})
     assert cached["summary"] == data["summary"]
+    assert "unit_tests_passed" not in cached["runs"][0]
+    assert cached["runs"][1]["unit_tests_passed"] == 172
 
 
 def test_docs_ingest_with_mock_actions(modules, tmp_path, monkeypatch):
     m, source, builder, _ = modules
     repo = "pytorch/helion"
-    doc = m.speedups(_report(m))
+    doc = m.speedups(dict(_report(m), unit_tests_passed=172))
     meta = {
         "id": 501,
         "actor": {"id": 42},
@@ -227,13 +256,13 @@ def test_docs_ingest_with_mock_actions(modules, tmp_path, monkeypatch):
         archive.writestr("m5.json", m.encode(doc))
 
     def api(endpoint):
-        if "/workflows/" in endpoint:
+        if "/workflows/benchmark_m5_ingest.yml/runs" in endpoint:
             return {"workflow_runs": [meta, dict(meta, id=999, head_branch="feature")]}
         assert "/501/artifacts?" in endpoint
         return {
             "artifacts": [
                 {
-                    "name": source.SOURCE,
+                    "name": m.SOURCE,
                     "id": 96,
                     "expired": False,
                     "size_in_bytes": len(buf.getvalue()),
@@ -242,6 +271,7 @@ def test_docs_ingest_with_mock_actions(modules, tmp_path, monkeypatch):
         }
 
     monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("RTX5090_PUBLISHER_ID", raising=False)
     monkeypatch.setenv("M5_PUBLISHER_ID", "42")
     monkeypatch.setattr(
         sys,
@@ -269,11 +299,12 @@ def test_docs_ingest_with_mock_actions(modules, tmp_path, monkeypatch):
     assert data["platform_shorts"] == ["m5"]
     assert data["runs"][0]["full_sha"] == doc["helion_sha"]
     assert data["runs"][0]["measurement_status"] == "pass"
+    assert data["runs"][0]["unit_tests_passed"] == 172
     assert len(data["summary"]) == 8
 
 
 def test_only_trusted_main_intake(modules):
-    _, source, _, _ = modules
+    m, source, _, _ = modules
     repo = "pytorch/helion"
     run = {
         "id": 1,
@@ -285,7 +316,7 @@ def test_only_trusted_main_intake(modules):
         "path": ".github/workflows/benchmark_m5_ingest.yml",
         "conclusion": "success",
     }
-    assert source.trusted(run, repo, "42")
+    assert source.trusted(m, run, repo, "42")
     for change in [
         {"head_branch": "test"},
         {"run_attempt": 2},
@@ -294,11 +325,11 @@ def test_only_trusted_main_intake(modules):
         {"path": "other.yml"},
         {"head_repository": {"full_name": "fork/helion"}},
     ]:
-        assert not source.trusted({**run, **change}, repo, "42")
-    assert not list(source.discover(repo, "", {}, pytest.fail))
+        assert not source.trusted(m, {**run, **change}, repo, "42")
+    assert not list(source.discover(m, repo, "", {}, pytest.fail))
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as archive:
         archive.writestr("m5.json", b"{}")
         archive.writestr("other.json", b"{}")
     with pytest.raises(ValueError):
-        source.unpack(buf.getvalue())
+        source.unpack(m, buf.getvalue())

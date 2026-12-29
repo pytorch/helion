@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       report:
-        description: 'Eight aggregate M5 speedups only. Never submit a raw report.'
+        description: 'Eight M5 speedup summaries and optional passed-test count. Never submit a raw report.'
         type: string
         required: true
 
@@ -25,10 +25,12 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout-cone-mode: false
-          sparse-checkout: /.github/dashboard/m5_input.py
+          sparse-checkout: |
+            /.github/dashboard/m5_input.py
+            /.github/dashboard/nightly_input.py
       - name: Validate and reserialize data only
         # Read the event file so the runner does not echo a payload in step env.
-        run: python3 -I .github/dashboard/m5_input.py
+        run: python3 -I -S -B .github/dashboard/m5_input.py
       - uses: actions/upload-artifact@v7
         with:
           name: m5-nightly-v1

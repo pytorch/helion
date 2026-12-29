@@ -284,20 +284,29 @@ def read_result(directory: Path, name: str) -> bytes:
         os.close(folder)
 
 
-def run_tests(directory: Path, git: Path, src: Path, out: Path) -> bool:
-    """Require a completed test phase, not just a zero process exit code."""
+def unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    # Reserializing the worker report must not hide duplicate keys from the
+    # publisher, which would otherwise reject them (including in nested rows).
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("Duplicate worker report field")
+    return obj
+
+
+def run_tests(directory: Path, git: Path, src: Path, out: Path) -> int:
+    """Return the all-passed count, or zero if the test gate did not complete."""
     root = directory / "tests"
     root.mkdir()
     if offline(root, git, src, out, None, tests=True) != 0:
-        return False
+        return 0
     try:
         count = read_result(root / "scratch", "test-count")
     except FileNotFoundError:
-        return False
+        return 0
     if not re.fullmatch(rb"[1-9][0-9]{0,6}\n", count):
-        return False
+        return 0
     print(f"M5 unit tests: {int(count)} passed", flush=True)
-    return True
+    return int(count)
 
 
 def main() -> int:
@@ -339,7 +348,8 @@ def main() -> int:
         out.mkdir(parents=True)
         src, sha = fetch(directory, git)
         print(f"Helion main: {sha}", flush=True)
-        if not run_tests(directory, git, src, out):
+        passed = run_tests(directory, git, src, out)
+        if not passed:
             print("M5 tests failed or incomplete; see unit-tests.log", file=sys.stderr)
             return 1
         started = datetime.now(timezone.utc).replace(microsecond=0)
@@ -349,7 +359,7 @@ def main() -> int:
             raw = read_result(folder, "report.json")
         except FileNotFoundError:
             raise RuntimeError("Worker incomplete; see worker.log") from None
-        report = json.loads(raw)
+        report = json.loads(raw, object_pairs_hook=unique_fields)
         date = datetime.strptime(report["date"], "%Y-%m-%dT%H:%M:%SZ").replace(
             tzinfo=timezone.utc
         )
@@ -375,7 +385,12 @@ def main() -> int:
             if unattributed:
                 raise ValueError("Measurements without a Helion revision")
             (out / "measurements.jsonl").write_bytes(measurements)
-        (out / "report.json").write_bytes(raw)
+        # Only the launcher's successful test phase supplies this count, never
+        # the benchmark worker, which has no access to the test scratch tree.
+        report["unit_tests_passed"] = passed
+        (out / "report.json").write_text(
+            json.dumps(report, allow_nan=False, indent=2) + "\n"
+        )
         flags = sum(row["verdict"] == "regression" for row in rows)
         uncertain = sum(row["verdict"] == "inconclusive" for row in rows)
         print(

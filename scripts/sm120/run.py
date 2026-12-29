@@ -303,6 +303,7 @@ def main() -> int:
         metadata = {
             "sha": sha,
             "date": datetime.now(timezone.utc).isoformat(),
+            "baseline_supplied": args.baseline is not None,
             "jobs": status,
         }
         (out / "run.json").write_text(json.dumps(metadata, indent=2) + "\n")
