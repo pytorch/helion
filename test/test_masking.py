@@ -561,6 +561,197 @@ class TestMasking(RefEagerTestBase, TestCase):
                     result, expected_acc.sum(dim=1), rtol=0, atol=0
                 )
 
+    def test_a_row_that_a_while_loop_changes_is_masked_in_its_sum(self):
+        """The padded lanes of ``row`` are 0 ahead of the loop, and minus the sum
+        behind its first pass. The test of the loop and the loops and branches in
+        it read them too, and so do other rows made from it."""
+
+        @helion.kernel(static_shapes=True)
+        def in_the_body(x: torch.Tensor, flag: int) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                row = x[tile, :]
+                step = hl.full([], 0, dtype=torch.int32)
+                while step < 3:
+                    row = row - row.sum(-1, keepdim=True)
+                    step = step + 1
+                out[tile, :] = row
+            return out
+
+        @helion.kernel(static_shapes=True)
+        def in_the_test(x: torch.Tensor, flag: int) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for i in hl.grid(x.size(0)):
+                row = x[i, :]
+                while row.sum() < 100:
+                    row = row + 1
+                out[i, :] = row
+            return out
+
+        def in_a_branch(x: torch.Tensor, flag: int) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                row = x[tile, :]
+                total = hl.zeros([tile, 1])
+                part = x[tile, :]
+                step = hl.full([], 0, dtype=torch.int32)
+                while step < 3:
+                    if flag > 0:
+                        half, part = row * 0.5, row * 0.25
+                        total = half.sum(-1, keepdim=True)
+                        total = total + part.sum(-1, keepdim=True)
+                    row = row + total + part
+                    step = step + 1
+                out[tile, :] = row
+            return out
+
+        def in_a_for_loop(x: torch.Tensor, flag: int) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                row = x[tile, :]
+                total = hl.zeros([tile, 1])
+                part = x[tile, :]
+                for _ in range(3):
+                    if flag > 0:
+                        half, part = row * 0.5, row * 0.25
+                        total = half.sum(-1, keepdim=True)
+                        total = total + part.sum(-1, keepdim=True)
+                    row = row + total + part
+                out[tile, :] = row
+            return out
+
+        @helion.kernel(static_shapes=True)
+        def two_rows(x: torch.Tensor, flag: int) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                row, part = x[tile, :], x[tile, :]
+                for _ in range(3):
+                    total = row.sum(-1, keepdim=True)
+                    total = total + part.sum(-1, keepdim=True)
+                    row, part = row + total + part, row * 0.25
+                out[tile, :] = row + part.sum(-1, keepdim=True)
+            return out
+
+        x = (torch.arange(8 * 6, device=DEVICE) * 37 % 13).view(8, 6).float()
+        row = tested = mixed = first = second = x
+        for _ in range(3):
+            row = row - row.sum(-1, keepdim=True)
+            mixed = mixed * 1.25 + (mixed * 0.75).sum(-1, keepdim=True)
+            total = (first + second).sum(-1, keepdim=True)
+            first, second = first + total + second, first * 0.25
+        for _ in range(100):
+            tested = tested + (tested.sum(-1, keepdim=True) < 100)
+        for fn, expected in (
+            (in_the_body, row),
+            (in_the_test, tested),
+            (helion.kernel(in_a_branch, static_shapes=True), mixed),
+            (helion.kernel(in_a_for_loop, static_shapes=True), mixed),
+            (two_rows, first + second.sum(-1, keepdim=True)),
+        ):
+            with self.subTest(kernel=fn.name):
+                _, result = code_and_output(fn, (x, 1))
+                torch.testing.assert_close(result, expected)
+
+    def test_a_product_masks_the_partner_of_a_matrix_that_a_loop_changes(self):
+        """In the padding ``part`` is 0 ahead of the loop and 2 in its third pass, so it
+        keeps its mask. ``other`` is infinite then and needs one too, as 0 times an
+        infinity is a NaN."""
+
+        @helion.kernel(
+            static_shapes=True, config=helion.Config(block_sizes=[16, 16, 32])
+        )
+        def fn(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([a.size(0), b.size(1)], device=a.device)
+            for rows, cols in hl.tile([a.size(0), b.size(1)]):
+                acc = hl.zeros([rows, cols])
+                for k in hl.tile(a.size(1)):
+                    row, part = a[rows, k], a[rows, k]
+                    other = b[k, cols] + 1.0
+                    for _ in range(3):
+                        acc = acc + row.sum(-1, keepdim=True)
+                        acc = hl.dot(part, other, acc=acc)
+                        row, part = row + part + 1.0, row * 2.0
+                        other = other * 1.0e20
+                out[rows, cols] = acc
+            return out
+
+        a, b = torch.ones([16, 31], device=DEVICE), torch.ones([31, 16], device=DEVICE)
+        expected = torch.full([16, 16], float("inf"), device=DEVICE)
+        torch.testing.assert_close(fn(a, b), expected)
+
+    @onlyBackends(["triton"])
+    def test_a_changed_row_gets_no_mask_with_a_number_outside_its_dtype(self):
+        """In the padding ``row - 1`` counts as -1, as ``other`` does. The loop changes
+        ``row``, but a mask would be ``tl.full([], -1, tl.uint8)``, which does not
+        compile."""
+
+        @helion.kernel(static_shapes=True, config=helion.Config(block_sizes=[8]))
+        def fn(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                row, bits = x[tile, :], hl.zeros([tile], dtype=x.dtype)
+                step = hl.full([], 0, dtype=torch.int32)
+                while step < 2:
+                    bits = hl.reduce(torch.bitwise_and, row - 1, dim=1, other=-1)
+                    row = torch.minimum(row, x[tile, :])
+                    step = step + 1
+                out[tile] = bits
+            return out
+
+        x = torch.full([8, 6], 3, dtype=torch.uint8, device=DEVICE)
+        torch.testing.assert_close(fn(x), x[:, 0] - 1)
+
+    def test_a_changed_row_is_masked_with_a_number_that_its_dtype_rounds(self):
+        """The padding is 0.1 ahead of the loop, as ``other`` is, and 1.9 in the second
+        pass. fp32 rounds 0.1, but such a mask compiles."""
+
+        @helion.kernel(static_shapes=True, config=helion.Config(block_sizes=[8]))
+        def fn(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([x.size(0)], device=x.device)
+            for tile in hl.tile(x.size(0)):
+                row, peak = x[tile, :] + 0.1, hl.zeros([tile])
+                step = hl.full([], 0, dtype=torch.int32)
+                while step < 2:
+                    peak = hl.reduce(torch.maximum, row, dim=1, other=0.1)
+                    row = 2.0 - row
+                    step = step + 1
+                out[tile] = peak
+            return out
+
+        x = torch.ones([8, 6], device=DEVICE)
+        torch.testing.assert_close(fn(x), 1.9 - x[:, 0])
+
+    @skipIfRefEager(
+        "Test is block size dependent which is not supported in ref eager mode"
+    )
+    def test_the_mask_of_a_changed_row_spares_the_lanes_of_an_earlier_tile(self):
+        """In the second tile of columns the last two lanes of ``carry`` have the
+        columns of the first one. The sum of the rows takes them, and leaves out
+        the lanes behind the last row."""
+        config = helion.Config(block_sizes=[4, 16])
+
+        @helion.kernel(static_shapes=True, config=config)
+        def fn(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([x.size(0)], device=x.device)
+            width = hl.register_block_size(x.size(1))
+            for rows in hl.tile(x.size(0)):
+                carry, total = hl.zeros([rows, width]), hl.zeros([rows, width])
+                for cols in hl.tile(x.size(1), block_size=width):
+                    row = carry * 2.0
+                    step = hl.full([], 0, dtype=torch.int32)
+                    while step < 2:
+                        total = total + row.sum(0, keepdim=True)
+                        row = row + 1.0
+                        step = step + 1
+                    carry = carry + x[rows, cols]
+                out[rows] = total.sum(-1)
+            return out
+
+        x = (torch.arange(8 * 6, device=DEVICE) * 37 % 13).view(8, 6).float()
+        # Each tile adds 8 rows of 1.0 to 4 lanes, the second one ``carry`` 4 times.
+        expected = (2 * 8 * 4 + 4 * x[:, :4].sum()).expand(8)
+        torch.testing.assert_close(fn(x), expected)
+
     @skipIfRefEager(
         "Test is block size dependent which is not supported in ref eager mode"
     )
