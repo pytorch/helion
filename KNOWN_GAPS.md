@@ -3694,6 +3694,27 @@ inputs with two seeds, six element layouts and three loop layouts.
   and
   `test/test_pallas.py::TestPallas::test_float_floor_division_keeps_inductors_lowering`.
 
+## flydsl-persistent-reductions-of-short-rows
+
+- Area: persistent reductions on FlyDSL, as in the default config, over rows
+  of fewer than 64 columns.
+- What is wrong: All 64 lanes load an element and are folded, without a mask.
+  `out[row] = x[row, :].sum(-1)` with `x` fp32 of 4 x 32 generates this.
+
+  ```python
+  indices_1 = fx.thread_idx.x % 64
+  fx.copy_atom_call(flydsl_atom_0, fx.slice(flydsl_div_0, (None, indices_1)), _r_x)
+  load = fx.memref_load_vec(_r_x)
+  sum_1 = _flydsl_wsum(load.reduce(ReductionOp.ADD, ...)).to(fx.Float32)
+  ```
+
+  So a sum takes the 32 elements behind its row as well. This is read from the
+  generated code and was not run. 65 columns roll, and that loop has a mask.
+- Since: on `main` when this entry was added.
+- Why deferred: Found beside a change of the reductions around `while` loops.
+  The mask is a change of FlyDSL's strategy that needs a ROCm GPU.
+- Pinned by: none.
+
 ## scalar-keyword-not-a-python-number
 
 - Area: `torch.add` with `alpha=`, `torch.addcmul` and `torch.addcdiv`
@@ -5179,7 +5200,8 @@ inputs with two seeds, six element layouts and three loop layouts.
   tensor, itself or in a container (a tuple, a list or a dict). That goes by
   the source of the loop: a read in an arm that the config rules out counts,
   one of another item of the container, and an assignment in an arm, whose
-  other arm hands the old value on.
+  other arm hands the old value on. So it does with `reduction_loops` set, as
+  a row that a `while` loop uses stays persistent.
 - What is wrong: the merge behind a loop or branch makes the old and the
   new value of a name that the statement rebinds one variable, which the
   statement writes. A second holder of the old value that is read later
@@ -5483,9 +5505,10 @@ inputs with two seeds, six element layouts and three loop layouts.
 - Area: `DeviceFunction.dead_code_elimination`, Triton and CuTe with
   `reduction_loops` set, and CuTe argmax at its default config.
 - What is wrong: A `while` loop that binds its carried variable directly
-  to a reduction loses that binding. The elimination runs ahead of the
-  final rename, finds no read of the result's own name and deletes its
-  statement. With `x` fp32 of 8 x 3 x 64 and `out` of 8 rows, run this.
+  to a reduction of a row that it loads loses that binding. The elimination
+  runs ahead of the final rename, finds no read of the result's own name and
+  deletes its statement. With `x` fp32 of 8 x 3 x 64 and `out` of 8 rows, run
+  this.
 
   ```python
   for rows in hl.tile(x.shape[0]):

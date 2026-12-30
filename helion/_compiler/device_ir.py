@@ -42,6 +42,7 @@ from torch._prims_common import elementwise_dtypes
 from torch.fx._lazy_graph_module import _LazyGraphModule
 from torch.fx.experimental import proxy_tensor
 from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
+from torch.fx.node import map_arg
 from torch.fx.traceback import preserve_node_meta
 from torch.utils import _pytree as pytree
 
@@ -123,6 +124,7 @@ from .merge_reduction_dims import chain_reduction_dims
 from .merge_reduction_dims import merge_reduction_dims
 from .mxfp8 import find_packed_mxfp8
 from .mxfp8 import native_packed_mxfp8_target
+from .node_masking import METADATA_TARGETS
 from .node_masking import defer_pallas_load_masks
 from .node_masking import mask_loop_carries
 from .node_masking import remove_unnecessary_masking
@@ -1174,6 +1176,56 @@ def control_flow_child_graph_ids(node: torch.fx.Node) -> tuple[int, ...]:
     return tuple(graph_id for graph_id, _slot in _control_flow_graph_entries(node))
 
 
+# What reads the shape of a value, and none of its elements.
+_SHAPE_READS = (*METADATA_TARGETS, torch.ops.aten.sym_numel.default)
+
+
+def uses_input(
+    placeholder: torch.fx.Node, get_graph: Callable[[int], GraphInfo]
+) -> bool:
+    """Whether a graph may use the elements of its input ``placeholder``: always, but for
+    reads of its shape, and for loops and branches that only hand it on to a graph that
+    does not use it.  They take every value that their source names, so ``row`` as well
+    for ``step = step + row.ndim``.
+
+    A loop uses its bounds and a branch its test.  And a branch hands on the value of a
+    variable that one of its arms does not assign, as ``a`` here where ``step`` is 0::
+
+        if step > 0:
+            a = x[tile] + 1
+        a, b = b, a
+    """
+    for user in placeholder.users:
+        if user.target in _SHAPE_READS:
+            continue
+        # (a ``while`` loop takes its inputs third)
+        captures = {
+            graph_id: 2 if slot is None else slot
+            for graph_id, slot in _control_flow_graph_entries(user)
+        }
+        if not captures:
+            return True
+        others = [
+            arg for at, arg in enumerate(user.args) if at not in captures.values()
+        ]
+        read: list[torch.fx.Node] = []
+        map_arg(others, read.append)
+        if placeholder in read or any(
+            source is placeholder and uses_input(inner, get_graph)
+            for graph_id, slot in captures.items()
+            for source, inner in zip(
+                cast("Sequence[object]", user.args[slot]),
+                get_graph(graph_id).graph.find_nodes(op="placeholder"),
+                strict=True,
+            )
+        ):
+            return True
+    return any(
+        statement.target is _tracing_ops._if
+        for statement in statements_that_rebind(placeholder, get_graph)
+    )
+
+
 def find_calls(
     graph: torch.fx.Graph, targets: Iterable[Callable[..., object]]
 ) -> list[torch.fx.Node]:
@@ -1968,8 +2020,6 @@ _LAYOUT_READS = frozenset({"stride", "is_contiguous"})
 
 # Why a dim older versions rolled, and no loop computes, keeps its saved slot.
 _RETIRED_LOOP_REASON = "no loop over this reduction computes it correctly"
-# Why a dim whose reductions read a range it pads keeps its slot unrolled.
-_PADDED_RANGE_REASON = "its reductions read a range padded past its extent"
 
 
 def _rolled_reduction_info(
@@ -2397,12 +2447,13 @@ class DeviceIR:
                     retired[rdim.block_id] = graphs
                 continue
 
-            # A dim whose reductions read a range it pads stays persistent;
-            # its slot stays, pinned, for the configs older versions saved.
-            pinned = any(
-                roller.reads_padded_range(graph_info.graph)
+            # Such a dim stays persistent; its slot stays, pinned, for the configs
+            # older versions saved.
+            reasons = [
+                roller.persistent_reason(graph_info.graph)
                 for graph_info in self.graphs[:num_original_graphs]
-            )
+            ]
+            pinned = next((reason for reason in reasons if reason is not None), None)
 
             used_graphs: set[int] = set()
             all_graphs_processed = True
@@ -2470,8 +2521,8 @@ class DeviceIR:
                     # its analysis graphs, and with them its slots.)
                     del self.graphs[num_graphs:]
                     del self.rolled_reductions[num_rolled:]
-            elif pinned and allow_loop:
-                persistent_reason = _PADDED_RANGE_REASON
+            elif pinned is not None and allow_loop:
+                persistent_reason = pinned
             rdim_results.append(
                 _RdimRollAnalysis(
                     rdim, allow_loop, used_graphs, fusible, persistent_reason
