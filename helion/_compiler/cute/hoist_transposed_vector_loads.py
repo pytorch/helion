@@ -101,21 +101,28 @@ never fault and zero-fill cleanly.
 from __future__ import annotations
 
 import ast
+from collections import Counter
 from dataclasses import dataclass
+from functools import cache
+from functools import partial
 from typing import TYPE_CHECKING
+from typing import Any
 
 from ..ast_extension import statement_from_string
+from ..ast_read_writes import ReadWrites
+from ..ast_read_writes import binding_targets
+from ..ast_read_writes import target_names
+from ._ast_pass_utils import COMPARISON_CALLS
 from ._ast_pass_utils import _is_proven_relocatable_call
 from ._ast_pass_utils import call_path_str
 from ._ast_pass_utils import deep_clone
 from ._ast_pass_utils import exposed_reads
 from ._ast_pass_utils import is_constexpr_range
 from ._ast_pass_utils import loop_extent
-from ._ast_pass_utils import loop_target_names
 from ._ast_pass_utils import name_assignment
 from ._ast_pass_utils import names_read
-from ._ast_pass_utils import names_stored_or_deleted
 from ._ast_pass_utils import parse_expr
+from ._ast_pass_utils import statement_lists
 from ._ast_pass_utils import tensor_roots_may_alias
 from .cache_policy_loads import MASKED_PACKET_LOAD_HELPERS
 from .cache_policy_loads import CachePolicy
@@ -124,15 +131,22 @@ from .dtypes import CUTLASS_DTYPE_NAME
 from .emitters.lane_packets import _CUTE_VECTOR_UNROLL_CARRIER
 from .fuse_two_pass_loads import _is_store_call
 from .hoist_lane_invariant_loads import _address_roots
+from .hoist_lane_invariant_loads import _binary
+from .hoist_lane_invariant_loads import _integral
+from .hoist_lane_invariant_loads import _store_root
+from .hoist_lane_invariant_loads import integral_bound_names
 from .hoist_lane_invariant_reductions import _is_atomic_call
-from .hoist_lane_invariant_reductions import _rmem_declaration
 from .packet_access import call_write_roots
 from .packet_access import render_masked_packet_load
 from .packet_access import render_packet_load
+from .reduce_call import _SCALAR_SCOPES
+from .reduce_call import GROUPED_REDUCE_HELPERS
+from .scalar_policy_loads import integer_tensor_names
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Collection
+    from collections.abc import Iterator
     from collections.abc import Mapping
 
     import torch
@@ -140,6 +154,45 @@ if TYPE_CHECKING:
 _INT_CAST_CALLS = frozenset(("cutlass.Int32", "cutlass.Uint32", "cutlass.Int64"))
 _SCALAR_POLICY_LOAD = "_cute_scalar_policy_load"
 _MAX_HOISTED_BYTES = 256
+_EARLY_EXITS = (
+    ast.Break,
+    ast.Continue,
+    ast.Return,
+    ast.Raise,
+    ast.Try,
+    ast.While,
+)
+
+# What generated code computes an index or a mask with. An expression with anything else,
+# such as ``*values`` or ``n in values``, stays in its place.
+_PLAIN = (
+    ast.Name,
+    ast.Constant,
+    ast.Attribute,
+    ast.Subscript,
+    ast.Slice,
+    ast.Tuple,
+    ast.List,
+    ast.Call,
+    ast.keyword,
+    ast.BinOp,
+    ast.UnaryOp,
+    ast.BoolOp,
+    ast.IfExp,
+    ast.Compare,
+    ast.Eq,
+    ast.NotEq,
+    ast.Lt,
+    ast.LtE,
+    ast.Gt,
+    ast.GtE,
+    ast.operator,
+    ast.unaryop,
+    ast.boolop,
+    ast.expr_context,
+)
+# Calls that take a list or a register tensor and keep no reference to it
+_READS_VALUES = GROUPED_REDUCE_HELPERS | {"len"}
 
 
 @dataclass(frozen=True)
@@ -157,6 +210,224 @@ class _TransposedLoad:
     zero_expr: ast.expr | None
     zero_is_literal_zero: bool
     scalar_policy: str | None = None
+
+
+class _Definitions(dict[str, ast.expr]):
+    """The value of each name at one place of the kernel, as the expression that it was
+    bound to.
+
+    That expression reads its names as they were. ``limit`` in
+        n = 1
+        limit = n
+        n = 4
+    is 1 and no multiple of 4. So once ``n`` is bound again, ``limit`` stands for itself:
+    it is known at this place, and nothing is known about its value.
+
+    ``integers`` gives the names that are integers wherever the kernel reads them, and
+    ``integer_tensors`` are the tensors of integers."""
+
+    def __init__(
+        self,
+        outer: _Definitions | None,
+        integers: Callable[[], set[str]],
+        integer_tensors: set[str],
+    ) -> None:
+        super().__init__(outer or {})
+        # For each name those whose values read it, and maybe some whose older values did,
+        # as ``(last, (the one before, ...))``: nearly every value reads ``cutlass``, and
+        # each block of the kernel takes a copy.
+        self._readers: dict[str, tuple[str, Any]] = (
+            dict(outer._readers) if outer else {}
+        )
+        self._integers = integers
+        self._integer_tensors = integer_tensors
+
+    def copy(self) -> _Definitions:
+        return _Definitions(self, self._integers, self._integer_tensors)
+
+    def bind(self, name: str, value: ast.expr) -> None:
+        self.forget({name})
+        self[name] = value
+        for read in names_read(value):
+            self._readers[read] = (name, self._readers.get(read))
+
+    def forget(self, names: set[str]) -> None:
+        for name in names:
+            self.pop(name, None)
+        for read in names:
+            readers = self._readers.pop(read, None)
+            while readers is not None:
+                name, readers = readers
+                if name in self and read in names_read(self[name]):
+                    self[name] = ast.Name(id=name, ctx=ast.Load())
+
+    def _values_behind(self, expr: ast.expr) -> list[tuple[str, ast.expr]]:
+        """The names that the value of ``expr`` rests on, in the order in which they were
+        bound: each value reads only names that stand before it."""
+        found: set[str] = set()
+        left = names_read(expr)
+        while left:
+            name = left.pop()
+            if name in self and name not in found:
+                found.add(name)
+                left |= names_read(self[name])
+        if not found:
+            return []
+        return [(name, value) for name, value in self.items() if name in found]
+
+    def is_multiple(
+        self, expr: ast.expr, divisor: int, constexpr_values: Mapping[str, int]
+    ) -> bool:
+        """Whether ``expr`` is provably an integer multiple of ``divisor``."""
+        if divisor <= 1:
+            return True
+        values = self._values_behind(expr)
+        needs_integers = False
+
+        def proven(integers: set[str]) -> bool:
+            multiples: set[str] = set()
+
+            def is_integer(part: ast.expr) -> bool:
+                return _is_integer(part, integers, self._integer_tensors)
+
+            def is_multiple(part: ast.expr) -> bool:
+                nonlocal needs_integers
+                c = _int_const(part, constexpr_values)
+                if c is not None:
+                    return c % divisor == 0
+                part = _unwrap_cast(part)
+                if isinstance(part, ast.Name):
+                    return part.id in multiples
+                if isinstance(part, ast.BinOp):
+                    left, right = part.left, part.right
+                    if isinstance(part.op, (ast.Add, ast.Sub)):
+                        return is_multiple(left) and is_multiple(right)
+                    if isinstance(part.op, ast.Mult):
+                        for factor, other in ((left, right), (right, left)):
+                            if is_multiple(factor):
+                                # 0.25 * 4 is no multiple of 4.
+                                if is_integer(other):
+                                    return True
+                                needs_integers = True
+                return False
+
+            for name, value in values:
+                if is_integer(value):
+                    integers.add(name)
+                if is_multiple(value):
+                    multiples.add(name)
+            return is_multiple(expr)
+
+        # (To find the names that are integers everywhere takes longer.)
+        return proven(set()) or (needs_integers and proven({*self._integers()}))
+
+
+def _written(node: ast.AST) -> Iterator[str]:
+    """Each name that a statement under ``node`` binds, and that of each array or list
+    whose elements it changes: ``keep`` for ``keep[0] = 0`` and ``values`` for
+    ``values.append(v)``. (A generated target can carry no Store context.)"""
+    for child in ast.walk(node):
+        if (
+            isinstance(child, ast.Call)
+            and isinstance(child.func, ast.Attribute)
+            and child.func.attr == "append"
+            and isinstance(child.func.value, ast.Name)
+        ):
+            yield child.func.value.id
+        for target in binding_targets(child):
+            root = _store_root(target)
+            if isinstance(root, ast.Name):
+                yield root.id
+
+
+def _surely_bound(stmt: ast.AST) -> set[str]:
+    """The names that ``stmt`` binds whenever it runs."""
+
+    def by_all(stmts: list[ast.stmt]) -> set[str]:
+        return {name for stmt in stmts for name in _surely_bound(stmt)}
+
+    if isinstance(stmt, ast.For):
+        if loop_extent(stmt) is None or _exits_early(stmt):
+            return set()
+        assert isinstance(stmt.target, ast.Name)
+        return {stmt.target.id} | by_all(stmt.body)
+    if isinstance(stmt, ast.If):
+        return by_all(stmt.body) & by_all(stmt.orelse)
+    assigned = name_assignment(stmt)
+    return set() if assigned is None else {assigned[0]}
+
+
+def _reads(node: ast.AST) -> set[str]:
+    # (A generated target without Store context is no read.)
+    assigned = name_assignment(node)
+    return {*ReadWrites.from_ast(node if assigned is None else assigned[1]).reads}
+
+
+def _may_read(stmts: list[ast.stmt]) -> frozenset[str]:
+    """The names that ``stmts`` may read before they bind them."""
+    return exposed_reads(stmts, reads=_reads, defines=_surely_bound, loops="runs_once")
+
+
+def _makes_registers(value: ast.expr) -> bool:
+    return (
+        isinstance(value, ast.Call)
+        and call_path_str(value.func) == "cute.make_rmem_tensor"
+    )
+
+
+def _always_bound_to(
+    nodes: list[ast.AST], bound: Counter[str], makes: Callable[[ast.expr], bool]
+) -> Counter[str]:
+    """The names that hold what ``makes`` accepts wherever the kernel binds them, and how
+    often it does. ``bound`` counts all bindings in ``nodes``."""
+    made = Counter(
+        assigned[0]
+        for node in nodes
+        if (assigned := name_assignment(node)) and makes(assigned[1])
+    )
+    return Counter(
+        {name: count for name, count in made.items() if bound[name] == count}
+    )
+
+
+def _private_arrays(
+    nodes: list[ast.AST],
+    targets: list[ast.AST],
+    lists: Counter[str],
+    registers: Counter[str],
+    is_number: Callable[[ast.expr], bool],
+) -> set[str]:
+    """The ``lists`` and the register tensors ``registers`` that have one name only. Behind
+        keep = cute.make_rmem_tensor(1, cutlass.Int32)
+        alias = keep
+    a statement can change ``keep`` without naming it. Known not to give an array another
+    name are the statement that makes it, a store to it, an element of it, a slice of a
+    list, which is a new list, ``append()``, ``len()``, a store of its values and a
+    reduction of them. ``targets`` are what ``nodes`` assign to."""
+    made = lists + registers
+    stores = {id(target) for target in targets}
+    used: Counter[str] = Counter()
+    named: Counter[str] = Counter()
+    for node in nodes:
+        uses: list[ast.expr] = []
+        if isinstance(node, ast.Name):
+            named[node.id] += 1
+        elif isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+            # (Not one that makes a view of a register tensor)
+            if node.value.id in lists or id(node) in stores or is_number(node):
+                uses = [node.value]
+        elif isinstance(node, ast.Attribute) and node.attr == "append":
+            uses = [node.value]
+        elif isinstance(node, ast.Call) and (
+            call_path_str(node.func) in _READS_VALUES or _is_store_call(node)
+        ):
+            uses = node.args
+        used.update(use.id for use in uses if isinstance(use, ast.Name))
+    return {name for name in made if named[name] == made[name] + used[name]}
+
+
+def _exits_early(loop: ast.For) -> bool:
+    return any(isinstance(node, _EARLY_EXITS) for node in ast.walk(loop))
 
 
 def _unwrap_cast(node: ast.expr) -> ast.expr:
@@ -192,45 +463,63 @@ def _int_const(node: ast.AST, constexpr_values: Mapping[str, int]) -> int | None
     return None
 
 
-def _expr_divisible_by(
-    expr: ast.expr,
-    divisor: int,
-    defs: Mapping[str, ast.expr],
-    constexpr_values: Mapping[str, int],
-    *,
-    seen: frozenset[str] = frozenset(),
+def _is_integer(expr: ast.expr, integers: set[str], integer_tensors: set[str]) -> bool:
+    """``_integral()``, also for the ``min()`` in the launch of grouped tiles."""
+    if isinstance(expr, ast.Call) and call_path_str(expr.func) in ("min", "max"):
+        return all(_is_integer(arg, integers, integer_tensors) for arg in expr.args)
+    return _integral(expr, integers, integer_tensors)
+
+
+def _is_number(
+    expr: ast.expr, numbers: Collection[str], registers: Collection[str]
 ) -> bool:
-    """True when ``expr`` is provably an integer multiple of ``divisor``."""
-    if divisor <= 1:
-        return True
-    c = _int_const(expr, constexpr_values)
-    if c is not None:
-        return c % divisor == 0
-    expr = _unwrap_cast(expr)
+    """Whether ``expr`` is a number, or a vector of them, and no list or tensor, whose
+    elements can change. ``numbers`` are the names that hold one, and ``registers`` those
+    of register tensors."""
+    if isinstance(expr, ast.Constant):
+        return isinstance(expr.value, (int, float))
     if isinstance(expr, ast.Name):
-        if expr.id in seen or expr.id not in defs:
+        return expr.id in numbers
+    if isinstance(expr, ast.Compare):
+        return True
+    parts: list[ast.expr]
+    if isinstance(expr, ast.Subscript):
+        container, index = expr.value, expr.slice
+        if not (isinstance(container, ast.Name) and container.id in registers):
+            return not _holds_elements(container)
+        # keep[0, None] and keep[:] are views of a register tensor.
+        parts = index.elts if isinstance(index, ast.Tuple) else [index]
+    elif isinstance(expr, ast.Call):
+        path = call_path_str(expr.func) or ""
+        # operator.add(a, b), min(a, b) and math.prod([a]) can give a list.
+        if not (path.startswith(("operator.", "math.")) or path in ("min", "max")):
+            return (
+                path == _SCALAR_POLICY_LOAD
+                or path in _SCALAR_SCOPES
+                or _is_proven_relocatable_call(
+                    expr, allow_load=True, allow_reduction=True
+                )
+            )
+        if expr.keywords:
             return False
-        return _expr_divisible_by(
-            defs[expr.id],
-            divisor,
-            defs,
-            constexpr_values,
-            seen=seen | {expr.id},
-        )
-    if isinstance(expr, ast.BinOp):
-        if isinstance(expr.op, (ast.Add, ast.Sub)):
-            return _expr_divisible_by(
-                expr.left, divisor, defs, constexpr_values, seen=seen
-            ) and _expr_divisible_by(
-                expr.right, divisor, defs, constexpr_values, seen=seen
-            )
-        if isinstance(expr.op, ast.Mult):
-            return _expr_divisible_by(
-                expr.left, divisor, defs, constexpr_values, seen=seen
-            ) or _expr_divisible_by(
-                expr.right, divisor, defs, constexpr_values, seen=seen
-            )
-    return False
+        parts = expr.args
+    elif isinstance(expr, (ast.BinOp, ast.UnaryOp, ast.BoolOp, ast.IfExp)):
+        parts = [
+            part for part in ast.iter_child_nodes(expr) if isinstance(part, ast.expr)
+        ]
+    else:
+        return False
+    return all(_is_number(part, numbers, registers) for part in parts)
+
+
+def _holds_elements(container: ast.expr) -> bool:
+    """Whether what a subscript of ``container`` gives can change: not a stride, nor
+    ``cute.arch.thread_idx()[0]``."""
+    if isinstance(container, ast.Attribute):
+        return container.attr not in ("shape", "stride")
+    if isinstance(container, ast.Call):
+        return not (call_path_str(container.func) or "").startswith("cute.arch.")
+    return True
 
 
 def _match_affine_step1(stmt: ast.stmt, loop_var: str) -> tuple[str, str] | None:
@@ -289,15 +578,15 @@ def _match_tensor_stride(
 
 
 def _is_literal_zero(expr: ast.expr) -> bool:
-    if isinstance(expr, ast.Constant) and expr.value in (0, 0.0, False):
-        return True
-    return (
+    # A conversion keeps a zero, as in cutlass.Float32(0). math.exp(0.0) is 1.
+    if (
         isinstance(expr, ast.Call)
+        and call_path_str(expr.func) in CUTLASS_DTYPE_NAME.values()
         and len(expr.args) == 1
         and not expr.keywords
-        and isinstance(expr.args[0], ast.Constant)
-        and expr.args[0].value in (0, 0.0, False)
-    )
+    ):
+        expr = expr.args[0]
+    return isinstance(expr, ast.Constant) and expr.value in (0, 0.0, False)
 
 
 def _match_scalar_load_rhs(
@@ -387,16 +676,7 @@ def _expand_local_names(
 
 
 def _count_name_stores(stmts: list[ast.stmt], target: str) -> int:
-    count = 0
-    for st in stmts:
-        for node in ast.walk(st):
-            if (
-                isinstance(node, ast.Name)
-                and isinstance(node.ctx, ast.Store)
-                and node.id == target
-            ):
-                count += 1
-    return count
+    return sum(name == target for st in stmts for name in _written(st))
 
 
 def _rewrite_mask_for_base(
@@ -404,7 +684,7 @@ def _rewrite_mask_for_base(
     idx_var: str,
     base_var: str,
     width: int,
-    defs: Mapping[str, ast.expr],
+    defs: _Definitions,
     constexpr_values: Mapping[str, int],
     forbidden_bound_names: Collection[str] = (),
 ) -> ast.expr | None:
@@ -446,7 +726,7 @@ def _rewrite_mask_for_base(
             and lhs.id == idx_var
             and idx_var not in bound_reads
             and not (bound_reads & set(forbidden_bound_names))
-            and _expr_divisible_by(rhs, width, defs, constexpr_values)
+            and defs.is_multiple(rhs, width, constexpr_values)
         ):
             return ast.Compare(
                 left=_replace_name(pred.left, idx_var, base_var),
@@ -456,54 +736,116 @@ def _rewrite_mask_for_base(
     return None
 
 
-def _stmt_is_pure_expr_assign(stmt: ast.stmt) -> bool:
-    """True if ``stmt`` is a simple ``x = expr`` with no memory ops or side effects."""
-    assigned = name_assignment(stmt)
-    if assigned is None:
-        return False
-    _, rhs = assigned
-    for node in ast.walk(rhs):
+def _reads_lists(node: ast.AST, is_number: Callable[[ast.expr], bool]) -> bool:
+    """Whether ``node`` may read each element of a list, as these do: ``a == b``,
+    ``min(a, b)``, ``a + b``, ``a * 1``, ``"%s" % a`` and ``math.prod(a)``."""
+    parts: list[ast.expr] = []
+    lists = 0  # As many of ``parts`` can be lists, and none is read.
+    if (binary := _binary(node)) is not None:
+        op, *parts = binary
+        if isinstance(op, ast.Add):
+            lists = 1  # A list and a number have no sum.
+        elif isinstance(op, ast.Mod):
+            parts = parts[:1]
+        elif not isinstance(op, ast.Mult):
+            return False
+    elif isinstance(node, ast.Compare):
+        parts, lists = [node.left, *node.comparators], 1
+    elif isinstance(node, ast.Call):
+        path = call_path_str(node.func) or ""
+        if path.startswith("math."):
+            parts = node.args
+        elif path in COMPARISON_CALLS or path in ("min", "max"):
+            parts, lists = node.args, 1
+            if len(parts) < 2 or node.keywords:
+                return True
+    return sum(not is_number(part) for part in parts) > lists
+
+
+def _has_no_effect(expr: ast.expr) -> bool:
+    return all(
+        _is_proven_relocatable_call(node, allow_load=False)
+        for node in ast.walk(expr)
+        if isinstance(node, ast.Call)
+    )
+
+
+def _is_pure(
+    expr: ast.expr,
+    arrays: Callable[[], set[str]],
+    is_number: Callable[[ast.expr], bool],
+) -> bool:
+    """Whether ``expr`` keeps its value for as long as its names keep theirs and
+    ``arrays`` their elements: it reads no memory."""
+
+    def is_memory(container: ast.expr) -> bool:
+        if isinstance(container, ast.Name):
+            return container.id not in arrays()
+        return _holds_elements(container) and not isinstance(
+            container, (ast.Tuple, ast.List)
+        )
+
+    for node in ast.walk(expr):
+        if not isinstance(node, _PLAIN) or _reads_lists(node, is_number):
+            return False
+        # ``pointer[0]`` loads, as ``tensor[0]`` does.
+        if isinstance(node, ast.Subscript) and is_memory(node.value):
+            return False
         if isinstance(node, ast.Call):
-            if _is_store_call(node) or _is_atomic_call(node):
-                return False
-            if isinstance(node.func, ast.Attribute) and node.func.attr == "load":
-                return False
-            path = call_path_str(node.func)
-            if path == _SCALAR_POLICY_LOAD:
-                return False
             if not _is_proven_relocatable_call(node, allow_load=False):
                 return False
+            if call_path_str(node.func) == "operator.getitem" and is_memory(
+                node.args[0]
+            ):
+                return False
     return True
+
+
+def _new_list(stmt: ast.AST) -> str | None:
+    """``vals`` for ``vals = []``."""
+    assigned = name_assignment(stmt)
+    if assigned is None or not isinstance(assigned[1], ast.List) or assigned[1].elts:
+        return None
+    return assigned[0]
+
+
+def _appends_to(call: ast.Call, lists: Collection[str]) -> bool:
+    return (
+        isinstance(call.func, ast.Attribute)
+        and call.func.attr == "append"
+        and isinstance(call.func.value, ast.Name)
+        and call.func.value.id in lists
+    )
 
 
 def _collect_write_roots(
     stmts: list[ast.stmt],
     tensor_names: set[str],
-    trace_lists: Collection[str] = (),
+    arrays: Callable[[], set[str]],
+    lists: Collection[str],
+    is_number: Callable[[ast.expr], bool],
 ) -> tuple[set[str], bool]:
-    """Return ``(written_tensor_roots, has_unknown_write)`` across ``stmts``."""
+    """Return ``(written_tensor_roots, has_unknown_write)`` across ``stmts``.
+
+    An element of ``arrays`` is no memory. An element of another list or register tensor,
+    and one of what such an element holds, is an unknown write, and so is what the loops
+    append to a list that is none of ``lists``, their own, also as ``kept += [v]``."""
     roots: set[str] = set()
     unknown = False
-    lists = set(trace_lists)
     for stmt in stmts:
         for node in ast.walk(stmt):
-            if (
-                isinstance(node, ast.Assign)
-                and len(node.targets) == 1
-                and isinstance(node.targets[0], ast.Name)
-                and isinstance(node.value, ast.List)
-                and not node.value.elts
-            ):
-                lists.add(node.targets[0].id)
-    for stmt in stmts:
-        for node in ast.walk(stmt):
+            for target in binding_targets(node):
+                stored = target.value if isinstance(target, ast.Subscript) else None
+                name = stored.id if isinstance(stored, ast.Name) else None
+                if name is not None and name in tensor_names:
+                    roots.add(name)
+                    continue
+                # ``kept += [v]`` changes the list, which can have other names.
+                grows = isinstance(node, ast.AugAssign) and not is_number(node.target)
+                stores = _store_root(target) is not target and name not in arrays()
+                unknown = unknown or grows or stores
             if isinstance(node, ast.Call):
-                if (
-                    isinstance(node.func, ast.Attribute)
-                    and node.func.attr == "append"
-                    and isinstance(node.func.value, ast.Name)
-                    and node.func.value.id in lists
-                ):
+                if _appends_to(node, lists):
                     continue
                 if _is_atomic_call(node):
                     unknown = True
@@ -517,8 +859,11 @@ def _collect_write_roots(
                     else:
                         roots.update(wroots)
                     continue
-                if not _is_proven_relocatable_call(node, allow_load=True):
-                    path = call_path_str(node.func)
+                path = call_path_str(node.func)
+                if node.keywords and path in ("min", "max"):
+                    # ``min(a, key=out.iterator.store)`` stores.
+                    unknown = True
+                elif not _is_proven_relocatable_call(node, allow_load=True):
                     if path not in (
                         "cutlass.range_constexpr",
                         "range",
@@ -535,22 +880,21 @@ def _all_effects_guarded_by(
     stmts: list[ast.stmt],
     mask_var: str,
     tensor_names: set[str],
-    trace_lists: Collection[str] = (),
+    arrays: Callable[[], set[str]],
+    lists: Collection[str],
+    is_number: Callable[[ast.expr], bool],
 ) -> bool:
     """True when every store/side-effect in ``stmts`` sits directly inside
     ``if <mask_var>: ... else: pass`` (or empty else), and ``mask_var`` is not
     mutated before the guard in a way that disagrees."""
-    lists = set(trace_lists)
+
+    def writes(stmt: ast.stmt) -> bool:
+        roots, unknown = _collect_write_roots(
+            [stmt], tensor_names, arrays, lists, is_number
+        )
+        return bool(roots) or unknown
+
     for stmt in stmts:
-        if (
-            isinstance(stmt, ast.Assign)
-            and len(stmt.targets) == 1
-            and isinstance(stmt.targets[0], ast.Name)
-            and isinstance(stmt.value, ast.List)
-            and not stmt.value.elts
-        ):
-            lists.add(stmt.targets[0].id)
-            continue
         if isinstance(stmt, ast.If):
             if (
                 isinstance(stmt.test, ast.Name)
@@ -560,28 +904,24 @@ def _all_effects_guarded_by(
                 continue
             return False
         if isinstance(stmt, ast.For):
-            if not _all_effects_guarded_by(stmt.body, mask_var, tensor_names, lists):
+            # ``for k in (out.iterator.store(v),)`` stores ahead of its body.
+            if writes(ast.For(stmt.target, stmt.iter, [], [])) or (
+                not _all_effects_guarded_by(
+                    stmt.body, mask_var, tensor_names, arrays, lists, is_number
+                )
+            ):
                 return False
             continue
         if isinstance(stmt, ast.Pass):
             continue
-        if _rmem_declaration(stmt) is not None:
-            continue
-        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
-            if (
-                isinstance(stmt.value.func, ast.Attribute)
-                and stmt.value.func.attr == "append"
-                and isinstance(stmt.value.func.value, ast.Name)
-                and stmt.value.func.value.id in lists
-            ):
-                continue
+        appends = (
+            isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Call)
+            and _appends_to(stmt.value, lists)
+        )
+        assigns = isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+        if not (appends or assigns) or writes(stmt):
             return False
-        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
-            wroots, unk = _collect_write_roots([stmt], tensor_names, lists)
-            if wroots or unk:
-                return False
-            continue
-        return False
     return True
 
 
@@ -633,10 +973,12 @@ def _replace_name_with_const(stmt: ast.stmt, name: str, val: int) -> ast.stmt:
 
 def _try_hoist_outer_vloop(
     outer_loop: ast.For,
-    trailing_stmts: list[ast.stmt],
-    outer_defs: Mapping[str, ast.expr],
+    outer_defs: _Definitions,
+    reads_after: Callable[[], frozenset[str]],
     *,
     tensors: Mapping[str, torch.Tensor],
+    arrays: Callable[[], set[str]],
+    is_number: Callable[[ast.expr], bool],
     base_aligned: Callable[[torch.Tensor, int], bool],
     proven_disjoint_tensor_pairs: Collection[frozenset[str]],
     proven_tensor_stride_values: Mapping[tuple[str, int], int],
@@ -646,10 +988,15 @@ def _try_hoist_outer_vloop(
     wide_packets: bool,
     new_var: Callable[[str], str],
 ) -> list[ast.stmt] | None:
-    """Attempt to hoist transposed outer-axis vector loads from ``outer_loop``."""
+    """Attempt to hoist transposed outer-axis vector loads from ``outer_loop``.
+
+    ``reads_after`` gives the names that the kernel may still read behind the loop, as
+    the loop leaves them."""
     if outer_loop.orelse or not isinstance(outer_loop.target, ast.Name):
         return None
     if not is_constexpr_range(outer_loop):
+        return None
+    if not any(isinstance(st, ast.For) for st in outer_loop.body):
         return None
     v_a = loop_extent(outer_loop)
     if v_a is None or v_a < 2:
@@ -660,46 +1007,59 @@ def _try_hoist_outer_vloop(
     # of outer_loop.body, and find the inner loop nest.
     idx_var_a: str | None = None
     base_var_a: str | None = None
-    # Pure prefix assignments other than ``idx_var_a`` itself (leaving
+    # Prefix assignments without an effect, other than ``idx_var_a`` itself (leaving
     # ``idx_var_a`` out lets ``_expand_local_names`` expand ``mask_1`` while
     # preserving ``idx_var_a < E`` for ``_rewrite_mask_for_base``).
     outer_prefix_defs: dict[str, ast.expr] = {}
     prefix_targets: set[str] = {vec_var_a}
+    prefix_reads: set[str] = set()
     inner_container_idx: int | None = None
     for i, st in enumerate(outer_loop.body):
-        m = _match_affine_step1(st, vec_var_a)
-        if m is not None and idx_var_a is None:
-            idx_var_a, base_var_a = m
-            prefix_targets.add(idx_var_a)
-            continue
+        bound = set(_written(st))
+        # Behind the index, after ``ia = ia + 4``, the loads have other rows than a packet
+        # at base_a.
+        if not bound.isdisjoint((vec_var_a, idx_var_a)):
+            return None
+        # A mask is written with a value of the prefix only if that is the one value of
+        # its name: bound once, and ahead of what reads it. (Nothing that reads another
+        # name moves.)
+        for name in bound:
+            outer_prefix_defs.pop(name, None)
         if isinstance(st, ast.For):
             inner_container_idx = i
             break
-        if _stmt_is_pure_expr_assign(st):
-            assigned = name_assignment(st)
-            assert assigned is not None
-            outer_prefix_defs[assigned[0]] = assigned[1]
-            prefix_targets.add(assigned[0])
-            continue
-        return None
+        assigned = name_assignment(st)
+        if assigned is None or not _has_no_effect(assigned[1]):
+            return None
+        target, value = assigned
+        reads = names_read(value)
+        first = target not in prefix_targets | prefix_reads | reads
+        prefix_reads |= reads
+        prefix_targets.add(target)
+        m = _match_affine_step1(st, vec_var_a)
+        if m is not None and idx_var_a is None:
+            if not first:
+                return None
+            idx_var_a, base_var_a = m
+        elif first:
+            outer_prefix_defs[target] = value
 
     if idx_var_a is None or base_var_a is None or inner_container_idx is None:
         return None
-    if base_var_a not in outer_defs:
-        return None
-    if not _expr_divisible_by(
-        outer_defs[base_var_a], v_a, outer_defs, constexpr_values
-    ):
+    # A load behind a ``break`` may never run, and its packet could leave the tensor.
+    if _exits_early(outer_loop):
         return None
 
     # Every name stored inside outer_loop (including loop targets that may lack
     # Store context) cannot be referenced by hoisted setup statements, pointers,
     # predicates, or guards — and base_var_a itself must not be modified inside
-    # outer_loop.
-    outer_all_stored = names_stored_or_deleted(outer_loop) | {
-        n.id for n in loop_target_names(outer_loop)
-    }
-    if base_var_a in outer_all_stored:
+    # outer_loop.  What such a name was ahead of the loop says nothing about it here.
+    outer_all_stored = set(_written(outer_loop))
+    outer_defs = outer_defs.copy()
+    outer_defs.forget(outer_all_stored)
+    if base_var_a not in outer_defs:
+        return None
+    if not outer_defs.is_multiple(outer_defs[base_var_a], v_a, constexpr_values):
         return None
     a_local_vars = set(prefix_targets)
 
@@ -709,7 +1069,7 @@ def _try_hoist_outer_vloop(
     # on ``prefix_targets`` or any name mutated later inside ``outer_loop``).
     hoisted_b_setup: list[ast.stmt] = []
     hoisted_setup_names: set[str] = set()
-    b_setup_defs: dict[str, ast.expr] = dict(outer_defs)
+    b_setup_defs = outer_defs.copy()
     inner_vloop: ast.For | None = None
     inner_vloop_parent_body: list[ast.stmt] | None = None
     inner_vloop_idx_in_parent: int | None = None
@@ -728,32 +1088,27 @@ def _try_hoist_outer_vloop(
                 if isinstance(sub, ast.For):
                     next_for_idx = j
                     break
-                if (
-                    isinstance(sub, ast.Assign)
-                    and len(sub.targets) == 1
-                    and isinstance(sub.targets[0], ast.Name)
-                    and isinstance(sub.value, ast.List)
-                    and not sub.value.elts
-                ):
+                if _new_list(sub) is not None:
                     # Store staging list stays inside vec_lane_A.
                     continue
-                if _stmt_is_pure_expr_assign(sub):
-                    sub_const = _replace_name_with_const(sub, lane1_var, 0)
-                    assigned = name_assignment(sub_const)
-                    assert assigned is not None
+                sub_const = _replace_name_with_const(sub, lane1_var, 0)
+                assigned = name_assignment(sub_const)
+                if assigned is not None and _is_pure(assigned[1], arrays, is_number):
                     # Setup stmt moves above outer_loop: it must not read any
                     # name stored inside outer_loop (except previously hoisted
-                    # setup names), nor be reassigned later inside outer_loop.
+                    # setup names), nor be reassigned later inside outer_loop,
+                    # nor give the prefix another value to read.
                     rhs_reads = names_read(assigned[1])
                     forbidden = outer_all_stored - hoisted_setup_names
                     if (
                         rhs_reads & forbidden
+                        or assigned[0] in prefix_reads
                         or _count_name_stores(outer_loop.body, assigned[0]) != 1
                     ):
                         return None
                     local_setup.append(sub_const)
                     hoisted_setup_names.add(assigned[0])
-                    b_setup_defs[assigned[0]] = assigned[1]
+                    b_setup_defs.bind(*assigned)
                     continue
                 return None
             if next_for_idx is None:
@@ -783,14 +1138,17 @@ def _try_hoist_outer_vloop(
         return None
     assert isinstance(inner_vloop.target, ast.Name)
     vec_var_b = inner_vloop.target.id
-    if vec_var_b == vec_var_a:
+    # The loads become reads of packet vec_var_b, and the loop that loads the packets
+    # binds this name ahead of the prefix.
+    if vec_var_b in prefix_reads or _count_name_stores(inner_vloop.body, vec_var_b):
         return None
 
     # Collect all written tensor roots in outer_loop (so we never hoist a load
     # of a tensor written or potentially aliased in outer_loop).
     tensor_name_set = set(tensors.keys())
+    lists = arrays() & {_new_list(node) for node in ast.walk(outer_loop)}
     written_roots, has_unknown_write = _collect_write_roots(
-        outer_loop.body, tensor_name_set
+        outer_loop.body, tensor_name_set, arrays, lists, is_number
     )
     if has_unknown_write:
         return None
@@ -802,7 +1160,8 @@ def _try_hoist_outer_vloop(
     # or anything depending on them.
     b_body_pure_stmts: list[ast.stmt] = []
     b_body_defs: dict[str, ast.expr] = {}
-    b_all_defs: dict[str, ast.expr] = dict(b_setup_defs)
+    b_all_defs = b_setup_defs.copy()
+    b_reads = set(prefix_reads)
     unmovable: set[str] = set(prefix_targets) | (
         outer_all_stored - hoisted_setup_names - {vec_var_b}
     )
@@ -811,74 +1170,77 @@ def _try_hoist_outer_vloop(
     candidates: list[_TransposedLoad] = []
     total_hoisted_bytes = 0
 
-    # Collect trace lists defined in outer_loop so inner_vloop appends are recognized.
-    outer_trace_lists: set[str] = set()
-    for node in ast.walk(outer_loop):
-        if (
-            isinstance(node, ast.Assign)
-            and len(node.targets) == 1
-            and isinstance(node.targets[0], ast.Name)
-            and isinstance(node.value, ast.List)
-            and not node.value.elts
-        ):
-            outer_trace_lists.add(node.targets[0].id)
-
     for j, st in enumerate(inner_vloop.body):
         # Stop scanning once a memory write appears inside vec_lane_B (no load
         # after a write may move above the loop).
-        wroots, unk = _collect_write_roots([st], tensor_name_set, outer_trace_lists)
+        wroots, unk = _collect_write_roots(
+            [st], tensor_name_set, arrays, lists, is_number
+        )
         if wroots or unk:
             break
+
+        # A definition moves ahead of the loops, so nothing may read its name before
+        # it: that would be the value from before the loops.
+        bound = set(_written(st))
+        read_before = not bound.isdisjoint(b_reads)
+        assigned = name_assignment(st)
+        b_reads |= _reads(st)
 
         m_b = _match_affine_step1(st, vec_var_b)
         if (
             m_b is not None
             and idx_var_b is None
             and m_b[1] not in unmovable
+            and not read_before
             and _count_name_stores(inner_vloop.body, m_b[0]) == 1
         ):
             idx_var_b, base_var_b = m_b
             b_body_pure_stmts.append(st)
             b_body_defs[idx_var_b] = st.value  # type: ignore[attr-defined]
-            b_all_defs[idx_var_b] = st.value  # type: ignore[attr-defined]
+            b_all_defs.bind(idx_var_b, st.value)  # type: ignore[attr-defined]
             unmovable.discard(idx_var_b)
             continue
 
-        assigned = name_assignment(st)
         if assigned is None:
             # Non-simple assignment / control flow / AugAssign kills any stored
             # names from b_body_defs and marks them unmovable.
-            killed = names_stored_or_deleted(st)
-            unmovable.update(killed)
-            for nm in killed:
+            unmovable.update(bound)
+            for nm in bound:
                 b_body_defs.pop(nm, None)
-                b_all_defs.pop(nm, None)
+            b_all_defs.forget(bound)
             continue
         target, rhs = assigned
         matched_load = _match_scalar_load_rhs(rhs)
         if matched_load is None:
             if (
-                _stmt_is_pure_expr_assign(st)
-                and not (names_read(rhs) & unmovable)
+                not (names_read(rhs) & unmovable)
+                and not read_before
                 and _count_name_stores(inner_vloop.body, target) == 1
+                and _is_pure(rhs, arrays, is_number)
             ):
                 b_body_pure_stmts.append(st)
                 b_body_defs[target] = rhs
-                b_all_defs[target] = rhs
+                b_all_defs.bind(target, rhs)
                 unmovable.discard(target)
             else:
                 unmovable.add(target)
                 b_body_defs.pop(target, None)
-                b_all_defs.pop(target, None)
+                b_all_defs.forget(bound)
             continue
 
         # Any load result stays unmovable (it is not available to later loads
         # hoisted in the same phase unless we only hoist independent loads).
         unmovable.add(target)
         b_body_defs.pop(target, None)
-        b_all_defs.pop(target, None)
+        b_all_defs.forget(bound)
 
         ptr_expr, pred_expr, zero_expr, scalar_policy = matched_load
+        # The memory that an offset or a mask reads could change in the loops.
+        if not all(
+            expr is None or _is_pure(expr, arrays, is_number)
+            for expr in (ptr_expr, pred_expr)
+        ):
+            continue
         ptr_match = _match_iterator_ptr(ptr_expr)
         if ptr_match is None:
             continue
@@ -955,7 +1317,7 @@ def _try_hoist_outer_vloop(
                     valid_terms = False
                     break
                 term_ok = False
-                if _expr_divisible_by(term, v_a, b_all_defs, constexpr_values):
+                if b_all_defs.is_multiple(term, v_a, constexpr_values):
                     term_ok = True
                 elif isinstance(term, ast.BinOp) and isinstance(term.op, ast.Mult):
                     sl, _ = _match_tensor_stride(
@@ -979,6 +1341,7 @@ def _try_hoist_outer_vloop(
                     break
                 allowed_names = (
                     set(b_all_defs)
+                    | arrays()
                     | {tensor_name, vec_var_b, "cutlass", "cute"}
                     | set(constexpr_values)
                 )
@@ -1011,6 +1374,8 @@ def _try_hoist_outer_vloop(
             pred_reads = names_read(pred_expr)
             if pred_reads & a_local_vars:
                 expanded = _expand_local_names(pred_expr, outer_prefix_defs)
+                if not _is_pure(expanded, arrays, is_number):
+                    continue
                 hoisted_pred = _rewrite_mask_for_base(
                     expanded,
                     idx_var_a,
@@ -1024,6 +1389,7 @@ def _try_hoist_outer_vloop(
                     continue
                 allowed_pred_names = (
                     set(b_all_defs)
+                    | arrays()
                     | {base_var_a, vec_var_b, "cutlass", "cute"}
                     | set(constexpr_values)
                 )
@@ -1034,6 +1400,7 @@ def _try_hoist_outer_vloop(
                     continue
                 allowed_pred_names = (
                     set(b_all_defs)
+                    | arrays()
                     | {vec_var_b, "cutlass", "cute"}
                     | set(constexpr_values)
                 )
@@ -1075,16 +1442,15 @@ def _try_hoist_outer_vloop(
     #    any ``b_body_defs`` variable, ``vec_var_b``, ``idx_var_b``, or unmovable),
     # 3) Every store/effect in ``outer_loop.body`` is directly guarded by
     #    ``if <mask_var>: ...``,
-    # 4) No variable written inside ``outer_loop`` is read by ``trailing_stmts``.
+    # 4) No variable written inside ``outer_loop`` is read behind it, in this block or
+    #    in one around it.
     uniform_guard_expr: ast.expr | None = None
     uniform_mask_var: str | None = None
     if (
         idx_var_b is not None
         and base_var_b is not None
         and base_var_b in b_setup_defs
-        and _expr_divisible_by(
-            b_setup_defs[base_var_b], v_b, b_setup_defs, constexpr_values
-        )
+        and b_setup_defs.is_multiple(b_setup_defs[base_var_b], v_b, constexpr_values)
         and all(
             c.pred is not None
             and isinstance(c.pred, ast.Name)
@@ -1111,17 +1477,20 @@ def _try_hoist_outer_vloop(
                 | unmovable,
             )
             allowed_guard_names = (
-                set(b_setup_defs) | {"cutlass", "cute"} | set(constexpr_values)
+                set(b_setup_defs)
+                | arrays()
+                | {"cutlass", "cute"}
+                | set(constexpr_values)
             )
             if (
                 rewritten is not None
                 and _count_name_stores(outer_loop.body, mvar) == 1
                 and names_read(rewritten) <= allowed_guard_names
                 and not (names_read(rewritten) & unmovable)
-                and _all_effects_guarded_by(outer_loop.body, mvar, tensor_name_set)
-                and not (
-                    names_stored_or_deleted(outer_loop) & exposed_reads(trailing_stmts)
+                and _all_effects_guarded_by(
+                    outer_loop.body, mvar, tensor_name_set, arrays, lists, is_number
                 )
+                and not (outer_all_stored & reads_after())
             ):
                 uniform_guard_expr = rewritten
                 uniform_mask_var = mvar
@@ -1189,12 +1558,13 @@ def _try_hoist_outer_vloop(
         dtype_name = CUTLASS_DTYPE_NAME[c.dtype]
         elem = f"{c.carrier}({lv}[{vec_var_b}][{vec_var_a}])"
         extract = f"{elem}.bitcast({dtype_name})" if c.carrier != dtype_name else elem
-        if uniform_guard_expr is not None or c.pred is None or c.zero_is_literal_zero:
-            new_rhs = parse_expr(extract)
-        else:
+        new_rhs = parse_expr(extract)
+        if not (
+            uniform_guard_expr is not None or c.pred is None or c.zero_is_literal_zero
+        ):
             assert c.zero_expr is not None
-            new_rhs = parse_expr(
-                f"{extract} if {ast.unparse(c.pred)} else {ast.unparse(c.zero_expr)}"
+            new_rhs = ast.IfExp(
+                test=deep_clone(c.pred), body=new_rhs, orelse=deep_clone(c.zero_expr)
             )
         orig_stmt = inner_vloop.body[c.stmt_index]
         assert isinstance(orig_stmt, ast.Assign)
@@ -1235,9 +1605,13 @@ def _try_hoist_outer_vloop(
 
 def _rewrite_block(
     stmts: list[ast.stmt],
-    outer_defs: dict[str, ast.expr],
+    defs: _Definitions,
+    reads_after: Callable[[], frozenset[str]],
     *,
+    repeats: bool = False,
     tensors: Mapping[str, torch.Tensor],
+    arrays: Callable[[], set[str]],
+    is_number: Callable[[ast.expr], bool],
     base_aligned: Callable[[torch.Tensor, int], bool],
     proven_disjoint_tensor_pairs: Collection[frozenset[str]],
     proven_tensor_stride_values: Mapping[tuple[str, int], int],
@@ -1246,30 +1620,55 @@ def _rewrite_block(
     max_packet_bytes: int,
     wide_packets: bool,
     new_var: Callable[[str], str],
-) -> list[ast.stmt]:
-    defs = dict(outer_defs)
-    out: list[ast.stmt] = []
+) -> None:
+    """Rewrite ``stmts``, one block of the kernel, in place.
 
-    def forget(index: int) -> None:
-        """Drop the definitions that ``stmts[index]`` ends, for those behind it."""
-        if index + 1 < len(stmts):
-            for name in names_stored_or_deleted(stmts[index]) | {
-                target.id for target in loop_target_names(stmts[index])
-            }:
-                defs.pop(name, None)
+    ``defs`` holds at its start. ``reads_after`` gives the names that may be read behind
+    it, and it ``repeats`` where a loop runs it more than once."""
+    rewrite = partial(
+        _rewrite_block,
+        tensors=tensors,
+        arrays=arrays,
+        is_number=is_number,
+        base_aligned=base_aligned,
+        proven_disjoint_tensor_pairs=proven_disjoint_tensor_pairs,
+        proven_tensor_stride_values=proven_tensor_stride_values,
+        constexpr_values=constexpr_values,
+        packet_policies=packet_policies,
+        max_packet_bytes=max_packet_bytes,
+        wide_packets=wide_packets,
+        new_var=new_var,
+    )
+    behind = 0
 
-    for idx, stmt in enumerate(stmts):
+    def reads_behind() -> frozenset[str]:
+        """The names that may be read behind the current statement, as it leaves them."""
+        again = _may_read(stmts) if repeats else frozenset()
+        return again | _may_read(stmts[behind:]) | reads_after()
+
+    while behind < len(stmts):
+        stmt = stmts[behind]
+        behind += 1
+        lane1_var = _is_range_one_loop(stmt)
+        repeated = isinstance(stmt, ast.For) and lane1_var is None
+        # Kill any names modified by loops, branches, AugAssign, Delete, or compound
+        # targets so stale definitions cannot be used for later alignment proofs.
+        # (Behind the last statement nothing asks for them. A hoist takes statements out
+        # of the loop, so they are read ahead of it.)
+        written = set(_written(stmt)) if repeated or behind < len(stmts) else set()
         assigned = name_assignment(stmt)
         if assigned is not None:
-            defs[assigned[0]] = assigned[1]
-            out.append(stmt)
+            defs.forget(written)
+            defs.bind(*assigned)
             continue
         if isinstance(stmt, ast.For):
             rewritten = _try_hoist_outer_vloop(
                 stmt,
-                stmts[idx + 1 :],
                 defs,
+                reads_behind,
                 tensors=tensors,
+                arrays=arrays,
+                is_number=is_number,
                 base_aligned=base_aligned,
                 proven_disjoint_tensor_pairs=proven_disjoint_tensor_pairs,
                 proven_tensor_stride_values=proven_tensor_stride_values,
@@ -1280,86 +1679,20 @@ def _rewrite_block(
                 new_var=new_var,
             )
             if rewritten is not None:
-                out.extend(rewritten)
-                forget(idx)
-                continue
-            # Otherwise recurse into the loop body (tracking range(1) -> 0).
-            child_defs = dict(defs)
-            lane1_var = _is_range_one_loop(stmt)
-            if lane1_var is not None:
-                child_defs[lane1_var] = ast.Constant(value=0)
+                stmts[behind - 1 : behind] = rewritten
+                behind += len(rewritten) - 1
             else:
-                for nm in names_stored_or_deleted(stmt) | {
-                    n.id for n in loop_target_names(stmt)
-                }:
-                    child_defs.pop(nm, None)
-            stmt.body = _rewrite_block(
-                stmt.body,
-                child_defs,
-                tensors=tensors,
-                base_aligned=base_aligned,
-                proven_disjoint_tensor_pairs=proven_disjoint_tensor_pairs,
-                proven_tensor_stride_values=proven_tensor_stride_values,
-                constexpr_values=constexpr_values,
-                packet_policies=packet_policies,
-                max_packet_bytes=max_packet_bytes,
-                wide_packets=wide_packets,
-                new_var=new_var,
-            )
-            if stmt.orelse:
-                stmt.orelse = _rewrite_block(
-                    stmt.orelse,
-                    defs,
-                    tensors=tensors,
-                    base_aligned=base_aligned,
-                    proven_disjoint_tensor_pairs=proven_disjoint_tensor_pairs,
-                    proven_tensor_stride_values=proven_tensor_stride_values,
-                    constexpr_values=constexpr_values,
-                    packet_policies=packet_policies,
-                    max_packet_bytes=max_packet_bytes,
-                    wide_packets=wide_packets,
-                    new_var=new_var,
-                )
-            forget(idx)
-            out.append(stmt)
-            continue
-        if isinstance(stmt, ast.If):
-            stmt.body = _rewrite_block(
-                stmt.body,
-                defs,
-                tensors=tensors,
-                base_aligned=base_aligned,
-                proven_disjoint_tensor_pairs=proven_disjoint_tensor_pairs,
-                proven_tensor_stride_values=proven_tensor_stride_values,
-                constexpr_values=constexpr_values,
-                packet_policies=packet_policies,
-                max_packet_bytes=max_packet_bytes,
-                wide_packets=wide_packets,
-                new_var=new_var,
-            )
-            if stmt.orelse:
-                stmt.orelse = _rewrite_block(
-                    stmt.orelse,
-                    defs,
-                    tensors=tensors,
-                    base_aligned=base_aligned,
-                    proven_disjoint_tensor_pairs=proven_disjoint_tensor_pairs,
-                    proven_tensor_stride_values=proven_tensor_stride_values,
-                    constexpr_values=constexpr_values,
-                    packet_policies=packet_policies,
-                    max_packet_bytes=max_packet_bytes,
-                    wide_packets=wide_packets,
-                    new_var=new_var,
-                )
-            forget(idx)
-            out.append(stmt)
-            continue
-        # Kill any names modified by AugAssign, Delete, or compound targets so
-        # stale definitions cannot be used for later alignment proofs.
-        for nm in names_stored_or_deleted(stmt):
-            defs.pop(nm, None)
-        out.append(stmt)
-    return out
+                # Otherwise recurse into the loop body (tracking range(1) -> 0).
+                child_defs = defs.copy()
+                if lane1_var is not None:
+                    child_defs.bind(lane1_var, ast.Constant(value=0))
+                else:
+                    child_defs.forget(written)
+                rewrite(stmt.body, child_defs, reads_behind, repeats=repeated)
+        elif isinstance(stmt, ast.If):
+            rewrite(stmt.body, defs.copy(), reads_behind)
+            rewrite(stmt.orelse, defs.copy(), reads_behind)
+        defs.forget(written)
 
 
 def hoist_transposed_vector_loads(
@@ -1373,13 +1706,90 @@ def hoist_transposed_vector_loads(
     packet_policies: Mapping[str, CachePolicy | None],
     max_packet_bytes: int,
     wide_packets: bool = False,
+    integer_names: Collection[str],
+    float_names: Collection[str],
+    rename_groups: Mapping[str, str],
     new_var: Callable[[str], str],
 ) -> list[ast.stmt]:
-    """Hoist transposed outer-axis vector loads across nested constexpr V-loops."""
-    return _rewrite_block(
+    """Hoist transposed outer-axis vector loads across nested constexpr V-loops.
+
+    ``integer_names`` and ``float_names`` are the kernel's parameters of these kinds."""
+    # A load moves only out of a ``range_constexpr`` loop that holds another one. This is
+    # asked first, as what follows reads the whole kernel several times.
+    if not any(
+        is_constexpr_range(inner)
+        for block in statement_lists(body)
+        for loop in block
+        if isinstance(loop, ast.For) and is_constexpr_range(loop)
+        for nested in statement_lists(loop.body)
+        for inner in nested
+    ):
+        return body
+    nodes = [node for stmt in body for node in ast.walk(stmt)]
+    # What these bind and read is not looked for. No generated kernel has a ``:=`` or a
+    # loop with an ``else``.
+    if any(
+        isinstance(node, ast.NamedExpr) or (isinstance(node, ast.For) and node.orelse)
+        for node in nodes
+    ):
+        return body
+    body = [*body]
+    parameters = {*tensors, *constexpr_values, *integer_names, *float_names}
+    # Nothing is known about a parameter behind ``x = y``.
+    targets = [target for node in nodes for target in binding_targets(node)]
+    bound = Counter(name for target in targets for name in target_names(target))
+    tensors = {name: tensor for name, tensor in tensors.items() if name not in bound}
+    constexpr_values = {n: v for n, v in constexpr_values.items() if n not in bound}
+    integer_tensors = {
+        *integer_tensor_names({name: tensor.dtype for name, tensor in tensors.items()})
+    }
+
+    @cache
+    def integers() -> set[str]:
+        return integral_bound_names(
+            body,
+            integer_names=integer_names,
+            noninteger_names=float_names,
+            integer_tensors=integer_tensors,
+            rename_groups=rename_groups,
+            integer_value=_is_integer,
+            nodes=nodes,
+        )
+
+    # An element of a register tensor is a number, and one of a list can be a list.
+    registers = _always_bound_to(nodes, bound, _makes_registers)
+
+    @cache
+    def numbers() -> set[str]:
+        return integral_bound_names(
+            body,
+            integer_names=parameters - {*tensors},
+            noninteger_names=(),
+            integer_tensors={*registers},
+            rename_groups=rename_groups,
+            integer_value=_is_number,
+            nodes=nodes,
+        )
+
+    def is_number(expr: ast.expr) -> bool:
+        # (To find the names that are numbers everywhere takes longer.)
+        return _is_number(expr, (), registers) or _is_number(expr, numbers(), registers)
+
+    @cache
+    def arrays() -> set[str]:
+        lists = _always_bound_to(
+            nodes, bound, lambda value: isinstance(value, ast.List)
+        )
+        private = _private_arrays(nodes, targets, lists, registers, is_number)
+        return private - parameters
+
+    _rewrite_block(
         body,
-        {},
+        _Definitions(None, integers, integer_tensors),
+        frozenset,
         tensors=tensors,
+        arrays=arrays,
+        is_number=is_number,
         base_aligned=base_aligned,
         proven_disjoint_tensor_pairs=proven_disjoint_tensor_pairs,
         proven_tensor_stride_values=proven_tensor_stride_values,
@@ -1389,3 +1799,4 @@ def hoist_transposed_vector_loads(
         wide_packets=wide_packets,
         new_var=new_var,
     )
+    return body
