@@ -49,7 +49,7 @@ from ..search_surface import predicated_element_loads_offered
 from .cute import _cached_sweep_values
 from .cute import _device_num_sm
 from .cute import _seq_config_list
-from .cute_nest_storage import host_tensor_accesses
+from .cute_nest_storage import addresses_are_traced
 from .cute_nest_storage import lanes_may_reorder
 
 if TYPE_CHECKING:
@@ -194,7 +194,7 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
     The last seeds are the tiles whose loads go through a shared-memory image
     (``cute_staged_load``, ``_staged_tile_seeds``).  They serve rows of every
     kind, also those that take no packet and have none of the seeds above, in a
-    kernel whose wrapper places none of its tensors (``_addresses_are_traced``).
+    kernel whose wrapper places none of its tensors (``addresses_are_traced``).
 
     A looped row reduction that stores its rows transposed
     (``rolled_transposed_stores``: ``out_t[:, tile_r]`` beside ``x[tile_r,
@@ -423,7 +423,9 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         if layout_stores:
             assert host_function is not None
             with host_function:
-                if not lanes_may_reorder(env, device_ir) and cls._addresses_are_traced(
+                # (The images are filled, and flushed, in packets from the start of the
+                # tensors on.)
+                if not lanes_may_reorder(env, device_ir) and addresses_are_traced(
                     env, device_ir
                 ):
                     for store in layout_stores:
@@ -432,29 +434,6 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
                                 seeds.append(seed)
                                 env.config_spec.seeds_rest_on_addresses = True
         return seeds
-
-    @staticmethod
-    def _addresses_are_traced(env: CompileEnvironment, device_ir: DeviceIR) -> bool:
-        """Whether every launch has all tensors that the kernel loads or stores at the
-        addresses, modulo a packet, that the trace has them at (``traced_base_test``).
-
-        ``cute_staged_load`` fills the images of the loads, and flushes those of the
-        stores, in packets from the start of these tensors on.  Where a tensor starts
-        that the wrapper places, ``buf.as_strided(size, stride, 5)`` or
-        ``a.as_strided_(size, stride, a.storage_offset() // 4)``, the trace may not know
-        (KNOWN_GAPS.md, cute-packet-base-proof-places-views-on-the-stand-in and
-        cute-packet-base-proof-reads-a-wrapper-offset-at-the-trace), and an unversioned
-        AOT bundle launches the code for inputs at any address.  (For a cache of such
-        bundles that takes the binding later, the seeds are ranked again:
-        ``ConfigSpec.seeds_rest_on_addresses``.)"""
-        from ...promote_output_axis import traced_base_test
-
-        accesses = host_tensor_accesses(device_ir)
-        return (
-            accesses is not None
-            and not env.config_spec.unversioned_aot_code
-            and all(map(traced_base_test(env), accesses.tensors.values()))
-        )
 
     @classmethod
     def _staged_tile_seeds(

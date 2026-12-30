@@ -133,6 +133,28 @@ def host_tensor_accesses(
     return HostTensorAccesses(tensors, frozenset(loaded), tuple(stores))
 
 
+def addresses_are_traced(env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+    """Whether every launch has all tensors that the kernel loads or stores at the
+    addresses, modulo a packet, that the trace has them at (``traced_base_test``), asked
+    with the host function current.
+
+    Where a tensor starts that the wrapper places, ``buf.as_strided(size, stride, 5)`` or
+    ``a.as_strided_(size, stride, a.storage_offset() // 4)``, the trace may not know
+    (KNOWN_GAPS.md, cute-packet-base-proof-places-views-on-the-stand-in and
+    cute-packet-base-proof-reads-a-wrapper-offset-at-the-trace), and an unversioned AOT
+    bundle launches the code for inputs at any address.  Seeds that rest on this set
+    ``ConfigSpec.seeds_rest_on_addresses``: a cache of such bundles that takes the binding
+    later has the seeds ranked again."""
+    from ...promote_output_axis import traced_base_test
+
+    accesses = host_tensor_accesses(device_ir)
+    return (
+        accesses is not None
+        and not env.config_spec.unversioned_aot_code
+        and all(map(traced_base_test(env), accesses.tensors.values()))
+    )
+
+
 def proven_apart(
     env: CompileEnvironment, device_ir: DeviceIR, tensors: dict[str, torch.Tensor]
 ) -> set[frozenset[str]] | None:

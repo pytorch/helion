@@ -55,6 +55,7 @@ from helion._compiler.cute.sink_vector_loops import VloopSinkNotApplied
 from helion._compiler.cute.state import CuteRootPlans
 from helion._compiler.cute.state import cute_env_state
 from helion._compiler.reduction_strategy import LoopedReductionStrategy
+from helion._hardware import HardwareInfo
 from helion._testing import DEVICE
 from helion._testing import TestCase
 from helion._testing import code_and_output
@@ -89,6 +90,8 @@ from helion._testing.cute_vloop_sink_kernels import col_weighted_mean_dynamic
 from helion._testing.cute_vloop_sink_kernels import col_weighted_mean_static
 from helion._testing.split_reduction_kernels import batched_column_sum
 from helion._testing.split_reduction_kernels import broadcast_sum_matmul
+from helion.autotuner import LFBOTreeSearch
+from helion.autotuner.aot_cache import AOTAutotuneCache
 import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
@@ -98,6 +101,7 @@ softmax = import_example("softmax").softmax
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from pathlib import Path
 
     from helion._compiler.generate_ast import GenerateAST
     from helion.autotuner.config_spec import ConfigSpec
@@ -2446,18 +2450,110 @@ def test_strided_reduction_seeds_keep_the_lines_of_inputs_read_again(
             assert not any(policies), (kernel.name, seed)
 
 
-def test_strided_reduction_heuristic_leaves_short_reductions_to_the_register_tile(
+def test_strided_reduction_heuristic_seeds_beside_the_register_tile(
     cpu_only: None,
 ) -> None:
     """512 rows fit the register tile's persistent layout, whose seeds beat
-    the strided ones on such column sums; 2048 rows do not."""
-    for rows, seeded, skipped in (
-        (512, "cute_register_tile", "cute_strided_reduction"),
-        (2048, "cute_strided_reduction", "cute_register_tile"),
+    the measured shapes of the strided ones on such column sums: only shapes of a
+    grid of few CTAs, or the one for a grid of many, join it.  128 rows are one chunk of
+    those, and none does.  2048 rows do not fit the register tile."""
+    fields = ("block_sizes", "num_threads", "reduction_loops", "cute_lane_unroll")
+    for x, register_tile, expected in (
+        (torch.empty(128, 65536), True, []),
+        (torch.empty(512, 65536), True, [([64], [16, 16], [128], 8)]),
+        # Rows that are only 4-byte aligned: packets of two elements, a full CTA.
+        (
+            torch.empty(256, 163842, dtype=torch.bfloat16)[:, :163840],
+            True,
+            [([128], [64, 16], [128], 8)],
+        ),
+        (
+            torch.empty(1024, 16384),
+            True,
+            [
+                ([16], [4, 32], [256], 8),
+                ([128], [32, 32], [256], 8),
+                ([64], [16, 32], [256], 8),
+            ],
+        ),
+        (torch.empty(2048, 1024), False, [([64], [16, 8], [128], 8)]),
     ):
-        x = torch.empty(rows, 1024, dtype=torch.bfloat16)
-        heuristics = cpu_bind(_column_sum, (x,)).config_spec.autotuner_heuristics
-        assert seeded in heuristics and skipped not in heuristics, (rows, heuristics)
+        spec = cpu_bind(_column_sum, (x,)).config_spec
+        heuristics = spec.autotuner_heuristics
+        assert ("cute_register_tile" in heuristics) == register_tile, x.shape
+        assert ("cute_strided_reduction" in heuristics) == bool(expected), x.shape
+        seeds = _sunk_seeds(spec, *fields)
+        if register_tile:
+            assert seeds == expected, x.shape
+        else:
+            assert seeds[0] == expected[0]
+
+
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    ignore_warnings=[helion.exc.TensorOperationInWrapper],
+)
+def _column_sum_of_a_placed_view(flat: torch.Tensor) -> torch.Tensor:
+    """``_column_sum`` of 512 rows that the wrapper places in the storage of ``flat``."""
+    x = flat.as_strided((512, 8224), (8226, 1), 5)
+    out = torch.empty([x.size(1)], dtype=torch.float32, device=x.device)
+    for tile_c in hl.tile(x.size(1)):
+        out[tile_c] = torch.sum(x[:, tile_c], 0)
+    return out
+
+
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    ignore_warnings=[helion.exc.TensorOperationInWrapper],
+)
+def _column_sum_of_a_placed_copy(flat: torch.Tensor) -> torch.Tensor:
+    """``_column_sum`` of 512 rows that the wrapper places in a copy of ``flat``."""
+    x = flat.clone().as_strided((512, 8224), (8226, 1), flat.storage_offset())
+    out = torch.empty([x.size(1)], dtype=torch.float32, device=x.device)
+    for tile_c in hl.tile(x.size(1)):
+        out[tile_c] = torch.sum(x[:, tile_c], 0)
+    return out
+
+
+@pytest.mark.parametrize(
+    "kernel", [_column_sum_of_a_placed_view, _column_sum_of_a_placed_copy]
+)
+def test_no_packet_seed_beside_the_register_tile_for_a_view_of_the_wrapper(
+    cpu_only: None, kernel: helion.Kernel
+) -> None:
+    """Where such a view starts is what codegen's proof can get wrong
+    (``KNOWN_GAPS.md``, cute-packet-base-proof-places-views-on-the-stand-in and
+    cute-packet-base-proof-reads-a-wrapper-offset-at-the-trace), and no other seed of
+    this kernel loads packets."""
+    flat = torch.empty(512 * 8226 + 16)[1:]
+    spec = cpu_bind(kernel, (flat,)).config_spec
+    assert "cute_register_tile" in spec.autotuner_heuristics
+    assert not _sunk_seeds(spec, "block_sizes")
+    x = torch.empty(512, 8226)[:, :8224]
+    assert _sunk_seeds(cpu_bind(_column_sum, (x,)).config_spec, "block_sizes")
+
+
+def test_no_packet_seed_beside_the_register_tile_in_an_aot_bundle(
+    cpu_only: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A bundle's code runs for inputs at any address.  A cache that takes the binding
+    after its seeds were ranked has them ranked again."""
+    args = (torch.empty(512, 8226)[:, :8224],)
+    bound = cpu_bind(_column_sum, args)
+    assert _sunk_seeds(bound.config_spec, "block_sizes")
+    monkeypatch.setenv("HELION_AOT_DATA_DIR", str(tmp_path / "aot"))
+    hardware = HardwareInfo("cuda", "NVIDIA B200", "13.0", "sm100")
+    with patch("helion.autotuner.aot_cache.get_hardware_info", return_value=hardware):
+        AOTAutotuneCache(LFBOTreeSearch(bound, args))
+    monkeypatch.setattr(_column_sum.settings, "autotune_cache", "AOTAutotuneCache")
+    bundled = cpu_bind(_column_sum, args).config_spec
+    assert bundled.unversioned_aot_bundle
+    assert not _sunk_seeds(bundled, "block_sizes")
+    assert bound.config_spec.compiler_seed_configs == bundled.compiler_seed_configs
 
 
 def _sunk_seeds(spec: ConfigSpec, *fields: str) -> list[tuple[Any, ...]]:
@@ -2523,6 +2619,32 @@ def test_strided_reduction_heuristic_widens_the_narrow_seed_on_a_tiny_grid(
     spec = bound.config_spec
     seeds = _sunk_seeds(spec, "block_sizes", "reduction_threads", "reduction_loops")
     assert ([4], threads, [chunk]) in seeds, seeds
+
+
+@pytest.mark.parametrize(
+    ("shape", "dtype", "blocks"),
+    [
+        ((4096, 4096), torch.float32, [([32], 128, [1024]), ([16], 128, [1024])]),
+        ((2048, 2048), torch.float32, [([16], 256, [2048]), ([8], 256, [2048])]),
+        ((8192, 8192), torch.bfloat16, [([64], 128, [1024]), ([32], 128, [1024])]),
+        # A CTA for each SM would take 256 columns, and takes 128.
+        ((2048, 32768), torch.float32, [([128], 32, [256]), ([64], 32, [256])]),
+        # The narrow tile is the block of 512 threads already.
+        ((8192, 512), torch.float32, [([4], 1024, [8192])]),
+    ],
+)
+def test_strided_reduction_heuristic_seeds_a_block_for_each_sm(
+    cpu_only: None,
+    shape: tuple[int, int],
+    dtype: torch.dtype,
+    blocks: list[tuple[list[int], int, list[int]]],
+) -> None:
+    """Beside a narrow tile: about one CTA of 1024 threads for each of the 148 SMs, and
+    CTAs of 512 threads on half the columns."""
+    spec = cpu_bind(_column_sum, (torch.empty(shape, dtype=dtype),)).config_spec
+    seeds = _sunk_seeds(spec, "block_sizes", "reduction_threads", "reduction_loops")
+    first = seeds.index(blocks[0])
+    assert seeds[first : first + len(blocks)] == blocks, seeds
 
 
 @pytest.mark.parametrize("channels", [64])
