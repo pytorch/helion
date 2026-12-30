@@ -24,6 +24,7 @@ from helion._testing import _get_backend
 from helion._testing import cpu_render_target
 from helion._testing import pairwise
 from helion._testing import skipIfRefEager
+from helion._testing import skipUnlessBackends
 from helion._testing.binding_observation import assert_scalar_addition
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.tunable_fragments import load_host_function
@@ -930,6 +931,59 @@ def test_an_argument_may_be_written_where_the_code_does_not_tell():
         assert bound.possibly_written_arg_indices(without_a_tensor) == {0, 1}
     external = _ExternalKernelAdapter(create_user_config_spec({}), Mock(), args)
     assert external.possibly_written_arg_indices(args) == {0, 1, 2}
+
+
+@helion.kernel(backend="triton", autotune_effort="none")
+def _wait_for_a_peer(x, peer):
+    for _ in hl.grid(1):
+        hl.remote_barrier(peer[0])
+        for tile in hl.tile(x.size(0)):
+            x[tile] = x[tile] + 1
+
+
+@helion.kernel(autotune_effort="none")
+def _load_through_a_pointer(x, pointers, like):
+    for row, tile in hl.tile([like.size(0), like.size(1)]):
+        tensors = hl.stacktensor_like(like, pointers[:])
+        x[row, tile] = tensors[row, tile].sum(0)
+
+
+@helion.kernel(autotune_effort="none")
+def _count_at_an_address(x, addresses, pure: hl.constexpr):
+    for tile in hl.tile(x.size(0)):
+        x[tile] = hl.inline_asm_elementwise(
+            "mov.f32 $0, $2;" if pure else "st.global.u32 [$1], 0; mov.f32 $0, $2;",
+            "=f,l,f",
+            [addresses[tile], x[tile]],
+            torch.float32,
+            pure,
+            1,
+        )
+
+
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+@skipUnlessBackends(["triton", "cute"])
+def test_which_kernels_reach_past_their_arguments():
+    through = (
+        torch.zeros(1, 4),
+        torch.zeros(1, dtype=torch.uint64),
+        torch.zeros(1, 4),
+    )
+    peer = torch.zeros(1, dtype=torch.int32)
+    addresses = torch.zeros(4, dtype=torch.int64)
+    with cpu_render_target():
+        for kernel, args, reaches in (
+            (_store_on_the_host, (_FOUR, _FOUR.clone(), _FOUR.clone()), False),
+            (_write_through_a_pointer, through, True),
+            (_load_through_a_pointer, through, False),
+            (_wait_for_a_peer, (_FOUR.clone(), peer), True),
+            (_count_at_an_address, (_FOUR.clone(), addresses, False), True),
+            (_count_at_an_address, (_FOUR.clone(), addresses, True), False),
+        ):
+            assert cpu_bind(kernel, args).reaches_past_its_arguments is reaches, kernel
+    external = _ExternalKernelAdapter(create_user_config_spec({}), Mock(), ())
+    assert external.reaches_past_its_arguments is False
+    assert external.takes_launcher is False
 
 
 def test_an_argument_that_cannot_be_compared_is_not_taken_as_unchanged(monkeypatch):

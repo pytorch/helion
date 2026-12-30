@@ -2385,6 +2385,7 @@ def _pool_provider(
         maybe_log_repro=lambda *args, **kwargs: None,
         written_arg_indices=lambda args: frozenset(),
         possibly_written_arg_indices=lambda args: frozenset(),
+        takes_launcher=True,
     )
     provider = LocalBenchmarkProvider(
         kernel=kernel,  # pyrefly: ignore[bad-argument-type]
@@ -3115,6 +3116,38 @@ def test_precompile_releases_cyclic_copies_before_shrink_and_run(
     # A fork clones per precompile, a spawn writes the arguments once.
     # The run's clone stays alive while taking the final snapshot.
     assert alive == ([0, 0, 0, 1] if mode == "fork" else [0, 0, 1])
+
+
+def test_the_compile_ahead_frees_its_copies_before_the_launch_makes_its_own(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Only the collector frees a record whose callback returns the record.
+    record = _Record(torch.zeros(4))
+    record.callback = lambda: record
+    config = helion.Config(block_sizes=[8])
+    provider, ran, _ = _pool_provider(
+        _Spec(config.config, config.config),
+        args=(record.tensor, record.callback),
+        autotune_precompile=None,
+    )
+    provider.mutated_arg_indices = [0]
+    monkeypatch.setattr(benchmark_provider_module.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(benchmark_provider_module, "synchronize_device", lambda: None)
+    compiles = iter([RuntimeError("PassManager::run failed"), None])
+    monkeypatch.setattr(
+        benchmark_provider_module, "_triton_compile", lambda *args: next(compiles)
+    )
+    monkeypatch.setattr(
+        provider, "_validate_against_baseline", lambda *args: False, raising=False
+    )
+    provider.settings.autotune_accuracy_check = True
+    fn = provider.kernel.compile_config(config)
+    ran.clear()
+    alive = _clones_alive_at_each_clone(
+        monkeypatch, lambda: [provider._benchmark_function(config, fn) for _ in "ab"]
+    )
+    # The step's for a config that fails to compile, then the step's and the launch's.
+    assert (ran, alive) == ([8], [0, 0, 0])
 
 
 def test_failed_spawn_save_releases_the_shape_matched_copy(tmp_path: Path) -> None:

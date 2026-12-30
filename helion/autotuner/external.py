@@ -224,6 +224,10 @@ class _ExternalKernelAdapter(_AutotunableKernel):
     def is_cacheable(self) -> bool:
         return False
 
+    @property
+    def takes_launcher(self) -> bool:
+        return False
+
 
 SETTINGS_KWARGS = {
     f.name for f in dataclasses.fields(Settings) if f.name.startswith("autotune_")
@@ -304,6 +308,10 @@ def autotune(
 
     Note:
         External kernels are not compatible with autotune cache wrappers.
+
+        After ``torch.distributed.init_process_group`` each rank searches by
+        itself, in its own process. The callables must not wait for another
+        rank there: it may time other configs, or one config fewer times.
 
     Returns:
         The best ``Config`` found.

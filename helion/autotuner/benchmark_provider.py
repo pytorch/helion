@@ -1515,6 +1515,26 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     "rotating input banks require an isolated benchmark worker; "
                     "distributed, MTIA, and unsupported worker contexts are not supported"
                 )
+        if (
+            dist.is_initialized()
+            and not self._compiles_ahead_of_launches()
+            and (
+                kernel.env.process_group_name is not None
+                or kernel.reaches_past_its_arguments
+            )
+        ):
+            # Ahead of the baseline below, which launches the kernel.  Each launch of
+            #     tensors[tile] += x[tile][None, :]
+            # adds to the caller's memory, where ``tensors`` is an
+            # ``hl.stacktensor_like``, and in ``hl.remote_barrier`` each rank would wait
+            # for the others, which do not search in step with it.
+            raise exc.NoConfigFound(
+                f": the '{config_spec.backend.name}' backend cannot compile a config on "
+                "all ranks before it launches the config. After "
+                "torch.distributed.init_process_group, the search needs that for a "
+                "kernel with a process group, and for one that waits for other ranks "
+                "or writes through device pointers. Pass a config to @helion.kernel."
+            )
         self._benchmark_prelude = active_prelude()
         self._prelude_path = None
         if self._benchmark_prelude is not None:
@@ -5898,8 +5918,6 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 "rotating input banks cannot fall back to in-process benchmarking"
             )
 
-        working_args = self.fresh_benchmark_args()
-
         # precompile in the current process for distributed kernels.
         # The reason we need this is due to some tricky distributed kernels
         # like https://gist.github.com/shunting314/81f13ce00f835b21ab6466e21454b7c5 .
@@ -5918,33 +5936,27 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         # This precompilation has overhead. Only do it if distributed is
         # initialized.
 
-        if dist.is_initialized():
-            # Trigger Triton JIT compilation before running the kernel
-            compile_error = _triton_compile(fn, working_args, config, self.kernel)
-            compile_success_all = all(
-                all_gather_object(
-                    compile_error is None,
-                    process_group_name=self.kernel.env.process_group_name,
-                )
-            )
-
-            if not compile_success_all:
-                if compile_error is not None:
-                    # Counted and dumped by the rank whose compile failed (a
-                    # peer reports its own), as a config the precompile pool
-                    # rejects is.  The autotune log writes on rank 0 only, so
-                    # a failure on another rank shows there as a peer's.
-                    self._record_compile_failure(config, compile_error)
-                    maybe_dump_triton_failure(self.kernel, config, compile_error)
-                    self.log.debug(
-                        lambda: f"Compiling {config!r} failed on this rank",
-                        exc_info=compile_error,
-                    )
-                else:
-                    self.log.debug(
-                        lambda: f"Compiling {config!r} failed on a peer rank"
-                    )
+        if dist.is_initialized() and self._compiles_ahead_of_launches():
+            # Trigger Triton JIT compilation before running the kernel. This runs the
+            # host code up to the launch, on other copies than those of the launch: with
+            # the same ones
+            #     x.add_(1)
+            # would add two.
+            compile_args, error = self._copies_to_run_on()
+            if error is None:
+                error = _triton_compile(fn, compile_args, config, self.kernel)
+            del compile_args
+            ready = self._ready_on_all_ranks(config, error)
+            if self.mutated_arg_indices and self._baseline_args_may_cycle:
+                # Free the step's copies before the launch, or the next config, makes
+                # its own.
+                gc.collect()
+            if not ready:
                 return inf
+
+        working_args, error = self._copies_to_run_on()
+        if not self._ready_on_all_ranks(config, error):
+            return inf
 
         # Defensive: if `capture_output().__enter__` itself raises, the except
         # handler below still needs `_captured_output` bound.
@@ -6064,6 +6076,15 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 if _backend is not None
                 else None
             ) or classify_triton_exception(e)
+            if (
+                action == "raise"
+                and dist.is_initialized()
+                and not self.kernel.takes_launcher
+            ):
+                # A callable given to ``helion.autotuner.autotune`` may raise any error
+                # for a config that it cannot run. The benchmark worker, which does not
+                # run with torch.distributed, skips the config then.
+                action = "warn"
             if self.settings.autotune_ignore_errors:
                 pass
             elif action == "raise":
@@ -6630,6 +6651,53 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             f"Benchmark worker could not load the generated wrapper; "
             f"falling back in-process: {error}"
         )
+
+    def _compiles_ahead_of_launches(self) -> bool:
+        """Whether ``_triton_compile`` compiles this kernel's configs. A CuTe kernel, or
+        a callable given to ``helion.autotuner.autotune``, compiles in its launch only."""
+        return (
+            self.kernel.takes_launcher
+            and self.config_spec.backend.supports_precompile()
+        )
+
+    def _copies_to_run_on(self) -> tuple[Sequence[object], Exception | None]:
+        """``fresh_benchmark_args``, or the error with which a copy failed on a rank of a
+        process group, which has to tell the others (``_ready_on_all_ranks``).  An error
+        that leaves the device unusable is raised, as any is without a group."""
+        try:
+            return self.fresh_benchmark_args(), None
+        except Exception as e:
+            if (
+                self.kernel.env.process_group_name is None
+                or match_unrecoverable_runtime_error(e)
+            ):
+                raise
+            return (), e
+
+    def _ready_on_all_ranks(self, config: Config, error: Exception | None) -> bool:
+        """Whether no rank failed to get ready for the launch of ``config``, this one with
+        ``error``.  A rank that launched alone could wait for the others on the device."""
+        if all(
+            all_gather_object(
+                error is None, process_group_name=self.kernel.env.process_group_name
+            )
+        ):
+            return True
+        if error is not None:
+            # Counted and dumped by the rank whose compile failed (a
+            # peer reports its own), as a config the precompile pool
+            # rejects is.  The autotune log writes on rank 0 only, so
+            # a failure on another rank shows there as a peer's.
+            self._record_compile_failure(config, error)
+            maybe_dump_triton_failure(self.kernel, config, error)
+            self.log.debug(
+                lambda: f"Compiling {config!r} failed on this rank", exc_info=error
+            )
+            # Its frames hold the copies, which the next config needs the memory of.
+            _detach_error(error, sys.exc_info()[1])
+        else:
+            self.log.debug(lambda: f"Compiling {config!r} failed on a peer rank")
+        return False
 
     def fresh_benchmark_args(self) -> Sequence[object]:
         if self.mutated_arg_indices:
