@@ -125,28 +125,20 @@ def _folded_reduces(code: str) -> list[ast.Call]:
 
 
 @pytest.mark.parametrize(
-    ("kernel", "args", "dtype", "init", "unfolded"),
+    ("kernel", "args", "dtype", "init"),
     [
-        (row_sums, (_FLOAT64,), "cutlass.Float64", "cutlass.Float64(0)", ()),
-        (row_square_sums, (_FLOAT64,), "cutlass.Float64", "cutlass.Float64(0)", ()),
-        (row_sums, (_INT64,), "cutlass.Int64", "cutlass.Int64(0)", ()),
-        (row_dots_int32, (_INT32, _INT32), "cutlass.Int32", "cutlass.Int32(0)", ()),
+        (row_sums, (_FLOAT64,), "cutlass.Float64", "cutlass.Float64(0)"),
+        (row_square_sums, (_FLOAT64,), "cutlass.Float64", "cutlass.Float64(0)"),
+        (row_sums, (_INT64,), "cutlass.Int64", "cutlass.Int64(0)"),
+        (row_dots_int32, (_INT32, _INT32), "cutlass.Int32", "cutlass.Int32(0)"),
         # Across warps the grouped reduce takes the product's conversion to
-        # int64, not a name: the hoist leaves that loop alone, and the lane
-        # fold rejects the two-packet layout for it.
-        (
-            row_dots_int64,
-            (_INT32, _INT32),
-            "cutlass.Int64",
-            "cutlass.Int64(0)",
-            ("two_warps", "two_warps_two_packets"),
-        ),
+        # int64, not a name.
+        (row_dots_int64, (_INT32, _INT32), "cutlass.Int64", "cutlass.Int64(0)"),
         (
             row_maxima,
             (_FLOAT64, float("-inf")),
             "cutlass.Float64",
             "cutlass.Float64(float('-inf'))",
-            (),
         ),
         # The maximum of an integer of at most 32 bits is held in a float
         # that holds it, from the integer's lowest value.
@@ -155,9 +147,8 @@ def _folded_reduces(code: str) -> list[ast.Call]:
             (_INT32, -(2**31)),
             "cutlass.Int32",
             "cutlass.Float64(-2147483648)",
-            (),
         ),
-        (row_maxima, (_UINT8, 0), "cutlass.Uint8", "cutlass.Float32(0)", ()),
+        (row_maxima, (_UINT8, 0), "cutlass.Uint8", "cutlass.Float32(0)"),
     ],
     ids=[
         "float64_sum",
@@ -175,34 +166,26 @@ def test_vector_lanes_fold_in_the_reductions_dtype(
     args: tuple[object, ...],
     dtype: str,
     init: str,
-    unfolded: tuple[str, ...],
 ) -> None:
     """One warp (a direct warp reduction) and two warps (a grouped reduce
     through shared memory), each with one packet per thread and with two
     (the lane loop's reduce is collapsed or folded across its lanes too)."""
     for layout in ("one_warp", "two_packets", "two_warps", "two_warps_two_packets"):
-        if layout == "two_warps_two_packets" and layout in unfolded:
-            with pytest.raises(exc.BackendUnsupported, match="cross-lane"):
-                _code(kernel, args, layout)
-            continue
         code = _code(kernel, args, layout)
         # Nothing in these folds is fp32 but the accumulator that carries the
         # uint8 maximum: no conversion of a lane's value, no identity.
-        assert ("cutlass.Float32" in _fold_lines(code)) == (
-            init.startswith("cutlass.Float32") and layout not in unfolded
+        assert ("cutlass.Float32" in _fold_lines(code)) == init.startswith(
+            "cutlass.Float32"
         ), layout
-        if layout in unfolded:
-            assert not _fold_inits(code), layout
-            continue
         assert _fold_inits(code) == [init], layout
         (reduce,) = _folded_reduces(code)
         # The reduce combines in the reduction's dtype: it reads the
         # accumulator, converted where a float holds an integer's extremum.
-        assert ast.unparse(reduce.args[0]) == (
-            "_helion_vfold_acc_0"
-            if init.startswith(f"{dtype}(")
-            else f"{dtype}(_helion_vfold_acc_0)"
-        ), layout
+        value = ast.unparse(reduce.args[0])
+        if not init.startswith(f"{dtype}("):
+            assert value.startswith(f"{dtype}("), layout
+            value = value[len(dtype) + 1 : -1]
+        assert re.fullmatch(r"_helion_vfold_acc_\d+", value), layout
         if isinstance(reduce.func, ast.Name):
             # A grouped helper: its identity keeps the reduction's dtype.
             assert layout.startswith("two_warps")
@@ -225,8 +208,7 @@ def test_integer_extrema_fold_across_the_lanes_of_a_packet_loop() -> None:
 
 
 def test_a_grouped_integer_minimum_folds_from_its_dtypes_highest_value() -> None:
-    """Across warps a minimum is a grouped reduce, which the hoist folds (the
-    direct one-warp minimum is a generic warp reduction it leaves alone), and
+    """Across warps a minimum is a grouped reduce, which the hoist folds, and
     with two packets per thread the lane fold combines the lanes first."""
     for layout in ("two_warps", "two_warps_two_packets"):
         code = _code(row_minima, (_INT16, 32767), layout)
@@ -268,14 +250,15 @@ def test_an_integer_extremum_of_at_most_32_bits_folds_in_a_float(
     bits, FP64 for 32), of each lane's integer converted, and the reduce
     takes the accumulator converted back.  A maximum on one warp (a direct
     warp reduction) and across two with two packets per thread (the lane fold
-    combines them); a minimum across two warps (the one-warp minimum is a
-    generic warp reduction, which is not folded)."""
+    combines them); a minimum on one warp (a generic warp reduction) and across
+    two."""
     dtype = f"cutlass.Int{bits}"
     prefix = "f" if carrier == "cutlass.Float32" else ""
     lowest, highest = -(2 ** (bits - 1)), 2 ** (bits - 1) - 1
     for kernel, start, layout in (
         (row_maxima_of_negated, lowest, "one_warp"),
         (row_maxima_of_negated, lowest, "two_warps_two_packets"),
+        (row_minima_of_negated, highest, "one_warp"),
         (row_minima_of_negated, highest, "two_warps"),
     ):
         code = _code(kernel, (x, start), layout)
@@ -286,8 +269,6 @@ def test_an_integer_extremum_of_at_most_32_bits_folds_in_a_float(
         assert addend.startswith(f"{carrier}({dtype}("), layout
         (reduce,) = _folded_reduces(code)
         assert ast.unparse(reduce.args[0]) == f"{dtype}(_helion_vfold_acc_0)", layout
-    code = _code(row_minima_of_negated, (x, highest), "one_warp")
-    assert not _fold_inits(code)
 
 
 def test_an_int64_extremum_folds_in_int64() -> None:

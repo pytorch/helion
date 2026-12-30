@@ -2015,28 +2015,16 @@ def tma_shifted_spec_for_shape(
     base_ptr_mod16: int,
     plain_row_major_tma_output: bool,
 ) -> TmaShiftedSpec | None:
-    """Return a :class:`TmaShiftedSpec` when ``(m_size, n_size, k_size)`` is
-    guaranteed to be planned by the default ``tma_shifted`` seed (even if
-    2-CTA normalization demotes to 1-CTA on small grids), or ``None`` so the
-    host pass keeps staging instead of dropping to scalar SIMT:
+    """Match a 16-bit A row that TMA can read from an aligned start.
 
-    - Case A (``row_group=1``): misaligned base (even ``base_ptr_mod16 != 0``)
-      with a 16-byte-aligned row stride, ``M == 64`` or ``M % 128 == 0``, and
-      ``N == 128`` or ``N % 256 == 0``.
-    - Case B (``row_group > 1``): 16-byte-aligned contiguous odd-K
-      (``stride0 == k_size``) with ``M % (g * 256) == 0``, ``N % 256 == 0``,
-      and a plain 2-D row-major TMA output.
+    The host copy and the device prologue must agree on admission. The
+    device matcher only considers static matrices with all axes at
+    least 64. A shifted row can use clipped output tiles. Packing several
+    odd-stride rows into one TMA row still needs whole tiles.
     """
-    if m_size < 64 or k_size < 64 or n_size < 128 or stride0 < k_size:
+    if min(m_size, n_size, k_size) < 64 or stride0 < k_size:
         return None
-    whole_default_n = n_size == 128 or n_size % 256 == 0
-    if (
-        (stride0 * 2) % 16 == 0
-        and base_ptr_mod16 != 0
-        and base_ptr_mod16 % 2 == 0
-        and (m_size == 64 or m_size % 128 == 0)
-        and whole_default_n
-    ):
+    if (stride0 * 2) % 16 == 0 and base_ptr_mod16 != 0 and base_ptr_mod16 % 2 == 0:
         return TmaShiftedSpec(
             row_group=1,
             k_extent=k_size,

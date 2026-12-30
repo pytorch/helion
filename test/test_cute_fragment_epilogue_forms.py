@@ -1,6 +1,6 @@
 """Ordinary source forms the thread-local tcgen05 epilogue planner admits.
 
-The kernels are batched BF16 GEMMs followed by an epilogue
+The kernels are batched BF16 or FP16 GEMMs followed by an epilogue
 (``helion._testing.cute_epilogue``); every test binds on CPU for a GB300 and
 inspects the generated source or the reason of a decline.
 """
@@ -10,6 +10,7 @@ from __future__ import annotations
 import functools
 import inspect
 import logging
+import random
 import re
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -32,7 +33,11 @@ from helion._compiler.cute.cute_mma_dag_codegen import ALIAS_KIND
 from helion._compiler.device_ir import IfGraphInfo
 from helion._compiler.device_ir import control_flow_child_graph_ids
 from helion._testing import cute_epilogue
+from helion._testing.cute_dense_tcgen05 import bind_bmm
 from helion._testing.cute_dense_tcgen05 import wrapper_plans
+from helion._testing.cute_population_contracts import checked_initial_population
+from helion.autotuner.effort_profile import get_effort_profile
+from helion.autotuner.surrogate_pattern_search import LFBOTreeSearch
 import helion.language as hl
 from helion.language import _tracing_ops
 from helion.runtime.cute.host_wrappers.mma_dag import mma_dag_alias_guard
@@ -2033,3 +2038,75 @@ def test_calls_that_the_bind_does_not_check_carry_the_launch_guard() -> None:
         guard.check(launch(out[0, :, 0], out))
     unguarded = SimpleNamespace(_helion_cute_wrapper_plans=own)
     assert mma_dag_alias_guard(unguarded, launch(scale, out)) is None
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="full")
+def batched_bias(
+    a: torch.Tensor,
+    w: torch.Tensor,
+    bias: torch.Tensor,
+    v: torch.Tensor | None,
+    out: torch.Tensor,
+) -> None:
+    for z, y, x in hl.tile([a.size(0), a.size(1), w.size(2)]):
+        acc = hl.zeros([z, y, x], dtype=torch.float32)
+        for r in hl.tile(a.size(2)):
+            acc = torch.baddbmm(acc, a[z, y, r], w[z, r, x])
+        if v is None:
+            col = (0.25 * bias[y].float()).reshape([y, 1])
+            out[z, y, x] = (col - 1.5 * acc).to(a.dtype)
+        else:
+            col = (0.5 * bias[y].float()).reshape([y, 1])
+            value = -2.0 * (col + v[x].float()) + 0.125 * acc.half().float()
+            out[z, y, x] = torch.relu(value).half()
+
+
+@pytest.mark.parametrize(
+    ("n", "k", "computed"), [(512, 96, False), (512, 96, True), (192, 80, False)]
+)
+def test_fragment_search_offers_only_whole_source_tiles(
+    n: int, k: int, computed: bool
+) -> None:
+    b, m = 4, 2304
+    dtype = torch.float16 if computed else torch.bfloat16
+    args = (
+        torch.empty((b, m, k), dtype=dtype),
+        torch.empty((b, k, n), dtype=dtype),
+        torch.empty(m, dtype=dtype),
+        torch.empty(n, dtype=dtype) if computed else None,
+        torch.empty((b, m, n), dtype=dtype),
+    )
+    bound = batched_bias._bind_isolated(args)
+    spec = bound.config_spec
+    # A 128x256 source has no fragment layout, and a 64-deep K
+    # tile leaves a partial tile at K=96.
+    allowed = {
+        (1, 128, width, depth)
+        for width in (64, 128)
+        for depth in (16, 32, 64)
+        if n % width == 0 and k % depth == 0
+    }
+    assert tuple(spec.default_config()["block_sizes"]) in allowed
+    state = random.getstate()
+    try:
+        random.seed(931904)
+        with bound.env:
+            kwargs = LFBOTreeSearch.get_kwargs_from_profile(
+                get_effort_profile("full"), bound.settings
+            )
+            search = LFBOTreeSearch(bound, args, **kwargs)
+            population = checked_initial_population(search)
+            tiles = {
+                tuple(search.config_gen.unflatten(row)["block_sizes"])
+                for row in population
+            }
+    finally:
+        random.setstate(state)
+    assert tiles <= allowed
+
+
+def test_plain_batched_store_keeps_its_narrow_seed() -> None:
+    # A 64-row seed normalizes to 128 rows. Dropping it leaves a
+    # 128x16 default that emits no cute.gemm.
+    bound = bind_bmm((2, 1536, 1131, 128), torch.bfloat16, b_k_major=True)
+    assert bound.config_spec.default_config()["block_sizes"] == [1, 128, 128, 64]

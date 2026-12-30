@@ -64,6 +64,32 @@ pytestmark = pytest.mark.cpu_only
 
 class TestCuteTcgen05OperandPrologueCPU(TestCase):
     @onlyBackends(["cute"])
+    def test_operand_prologue_peer_alignment(self) -> None:
+        x = torch.empty(128, 512, dtype=torch.bfloat16)
+        w = torch.empty(512, 128, dtype=x.dtype)
+        wt = w.T.contiguous()
+        odd = torch.empty(512, 129, dtype=x.dtype)[:, :128]
+        shifted = torch.empty(128, 520, dtype=x.dtype)[:, 1:513]
+        with gb300_target(), forbid_cuda_work():
+            for fn, args, aligned in (
+                (k_gelu_a, (x, odd), False),
+                (k_gelu_a, (x, w), True),
+                (k_b_gelu_nk_inplace, (shifted, wt), False),
+                (k_b_gelu_nk_inplace, (x, wt), True),
+                # 192 x 1003 on contiguous rows, and 63 of 64 columns.
+                (k_gelu_a, (x[:, :192], torch.empty(192, 1003, dtype=x.dtype)), False),
+                (k_b_gelu_nk_inplace, (shifted, wt[:63]), False),
+            ):
+                with self.subTest(kernel=fn, aligned=aligned):
+                    bk = cpu_bind(fn, args)
+                    self.assertTrue(bk.config_spec.tcgen05.prologue_active)
+                    code = bk.to_code(bk.config_spec.default_config())
+                    if aligned:
+                        self.assertIn("tcgen05_prologue_ready_mbar", code)
+                    else:
+                        self.assertIn("dot_acc = dot_acc +", code)
+
+    @onlyBackends(["cute"])
     def test_side_a_prologues_codegen(self) -> None:
         bf = torch.empty(512, 512, dtype=torch.bfloat16)
         f32 = torch.empty(512, 512, dtype=torch.float32)
@@ -136,6 +162,62 @@ class TestCuteTcgen05OperandPrologueCPU(TestCase):
                     ast.parse(code)
                     for marker in markers:
                         self.assertIn(marker, code)
+
+    @onlyBackends(["cute"])
+    def test_a_small_product_can_be_stored_through_a_view(self) -> None:
+        # Such a small product has no schedule on CTA pairs. One-CTA
+        # pipelines cannot store the reordered rows, or the heads of partial
+        # tiles, and with those schedules alone the reference config was
+        # refused as well.
+        @helion.kernel(static_shapes=True, backend="cute")
+        def stores(
+            x: torch.Tensor, w: torch.Tensor, out: torch.Tensor, heads: hl.constexpr
+        ) -> None:
+            m = x.size(0)
+            for tm, tn in hl.tile([m, w.size(1)]):
+                acc = hl.zeros([tm, tn], dtype=torch.float32)
+                for tk in hl.tile(x.size(1)):
+                    acc = torch.addmm(acc, torch.relu(x[tm, tk]), w[tk, tn])
+                if heads:
+                    rows = 64 * tm.index.reshape([tm, 1])
+                    start = rows + 64 * m * (tn.index // 64)
+                    out[start + tn.index % 64] = acc.to(out.dtype)
+                else:
+                    out[3 * (tm.index % 88) + tm.index // 88, tn] = acc.to(out.dtype)
+
+        bf = torch.bfloat16
+        with gb300_target(), forbid_cuda_work():
+            for heads, m, n in ((True, 264, 768), (True, 1024, 1024), (False, 264, 64)):
+                x, w = torch.empty(m, 1024, dtype=bf), torch.empty(1024, n, dtype=bf)
+                out = torch.empty(m * n if heads else (m, n), dtype=bf)
+                with self.subTest(heads=heads, m=m):
+                    bound = cpu_bind(stores, (x, w, out, heads))
+                    spec = bound.config_spec
+                    code = bound.to_code(spec.default_config())
+                    if m == 1024:  # whole tiles
+                        self.assertIn("cute.gemm(", code)
+                        continue
+                    if heads:
+                        self.assertIn("dot_acc = dot_acc +", code)
+                    else:  # the register MMA stores rows at computed indices
+                        self.assertIn("helion_mma_dag_tma", code)
+                    code = bound.to_code(spec.autotune_reference_config())
+                    self.assertIn("dot_acc = dot_acc +", code)
+
+    @onlyBackends(["cute"])
+    def test_one_cta_prologue_output_edges(self) -> None:
+        with gb300_target(), forbid_cuda_work():
+            for m, n in ((137, 512), (128, 544), (137, 544)):
+                x = torch.empty(m, 512, dtype=torch.bfloat16)
+                w = torch.empty(n, 512, dtype=torch.bfloat16)
+                for fn, rhs in ((k_gelu_a, w.T), (k_b_gelu_nk_inplace, w)):
+                    with self.subTest(m=m, n=n, fn=fn):
+                        bound = cpu_bind(fn, (x, rhs))
+                        default = bound.config_spec.default_config()
+                        code = bound.to_code(default)
+                        self.assertIn("tcgen05_prologue_ready_mbar", code)
+                        self.assertIn("cute.gemm(", code)
+                        self.assertNotIn("dot_acc = dot_acc +", code)
 
     @onlyBackends(["cute"])
     def test_side_b_prologues_codegen(self) -> None:
@@ -1581,7 +1663,9 @@ class TestCuteTcgen05OperandPrologueCPU(TestCase):
             sc = torch.empty((256,), dtype=torch.bfloat16)
             ex = torch.empty((256, 256), dtype=torch.bfloat16)
             bk_sh = cpu_bind(_shared_mn_two_loops, (a, b, sc, ex))
-            self.assertTrue(bk_sh.config_spec.tcgen05.prologue_active)
+            # The search does not offer it: no tcgen05 config has elements for
+            # red[tm, tk2] beside the matmul.
+            self.assertFalse(bk_sh.config_spec.tcgen05.search_enabled)
             dir_sh = bk_sh.host_function.device_ir
             with bk_sh._env, bk_sh.host_function:
                 addmms = [
@@ -2221,7 +2305,9 @@ class TestCuteTcgen05OperandPrologueCPU(TestCase):
             self.assertNotIn("prologue_raw_full_mbar", mr_code)
 
             # 6c. Single-root kernel with a rolled root reduction (two RootGraphInfo
-            # descriptors after build_codegen_graphs) keeps the operand prologue.
+            # descriptors after build_codegen_graphs) keeps the operand prologue of
+            # its candidate.  The search does not offer it: no tcgen05 config has
+            # rows for row_sum[tm] = rs beside the matmul.
             @helion.kernel(static_shapes=True, backend="cute")
             def _rolled_root_relu(
                 x: torch.Tensor, w: torch.Tensor, aux: torch.Tensor
@@ -2247,8 +2333,11 @@ class TestCuteTcgen05OperandPrologueCPU(TestCase):
                     torch.empty((512, 2048), dtype=bf),
                 ),
             )
-            self.assertTrue(bk_rr.config_spec.tcgen05.prologue_active)
+            self.assertFalse(bk_rr.config_spec.tcgen05.search_enabled)
             self.assertFalse(bk_rr.config_spec.tcgen05.multi_root_kernel)
+            self.assertNotIn(
+                "cute.gemm(", bk_rr.to_code(bk_rr.config_spec.default_config())
+            )
             with bk_rr.env, bk_rr.host_function:
                 rolled_graphs = bk_rr.host_function.device_ir.build_codegen_graphs(
                     helion.Config(

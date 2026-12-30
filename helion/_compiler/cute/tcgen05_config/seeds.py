@@ -111,6 +111,7 @@ from ..tcgen05_constants import TCGEN05_ONE_CTA_MAX_BLOCK_M
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MIN_BLOCK_M
 from ..tcgen05_constants import TCGEN05_ONE_CTA_ODD_ROW_BULK_BLOCK_NS
 from ..tcgen05_constants import TCGEN05_PLAIN_NARROW_SUBTILE_N
+from ..tcgen05_constants import TCGEN05_PROLOGUE_PRECOPY_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_PROLOGUE_SWAP_AB_MAX_M
 from ..tcgen05_constants import TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_CLC
@@ -4505,6 +4506,17 @@ def full_tile_direct_entry_seed_eligible(state: CuteTcgen05Config) -> bool:
         return False
     if not (bn_fragment.low <= TCGEN05_TWO_CTA_BLOCK_N <= bn_fragment.high):
         return False
+    # The pair's (128, 32) store boxes stay inside the runs of a head split
+    # of 512 tokens, not of one of 384, which its 256 rows straddle.
+    if state.matmul_radix_store is not None:
+        layout, element_bytes = state.matmul_radix_store
+        if not layout.renders(
+            TCGEN05_TWO_CTA_BLOCK_M,
+            TCGEN05_TWO_CTA_BLOCK_N,
+            two_cta=True,
+            element_bytes=element_bytes,
+        ):
+            return False
     bk = full_tile_direct_entry_seed_bk(state)
     if bk is None:
         return False
@@ -6022,7 +6034,7 @@ def _one_cta_cluster_split_k_seed_configs(state: CuteTcgen05Config) -> list[Conf
         or state.persistent_reserved_sms > 0
         or not state.matmul_inputs_tma_provable
         or state.split_k_reduction == "none"
-        or state.matmul_radix_store
+        or state.matmul_radix_store is not None
         or not surface.split_k_search_choices(state)
     ):
         return []
@@ -7216,6 +7228,10 @@ def prologue_seed_configs(state: CuteTcgen05Config) -> list[Config]:
         return []
     (m_lo, m_hi), (n_lo, n_hi), (k_lo, k_hi) = bounds
     base = dict(state.config_spec.default_config().config)
+    # A flat reference can copy A. These seeds read A through the
+    # prologue, so keep that copy on the separate precopied GEMM seed.
+    if TCGEN05_PROLOGUE_PRECOPY_CONFIG_KEY in base:
+        base[TCGEN05_PROLOGUE_PRECOPY_CONFIG_KEY] = False
     base_blocks = list(cast("list[int]", base.get("block_sizes", [])))
     axes = state.matmul_block_ids
     m_idx = facts._config_block_index(state, axes[0])
@@ -7901,6 +7917,47 @@ def prologue_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     if tmem_extra:
         out = [*out[:2], *tmem_extra, *out[2:]]
     return out
+
+
+def _precopied_gemm_seed(state: CuteTcgen05Config) -> Config | None:
+    """Spread the flat GEMM over the SMs after the one-time copy.
+
+    The shifted seed uses wide N tiles to amortize realignment. Reusing
+    them after the copy can leave most SMs idle: for a 765 x 172 output,
+    128 x 128 launches 12 CTAs, 128 x 8 launches 132. Try the narrowest
+    width that stays within one wave, with the widest K packet and an
+    AB ring that fits it. Flat CTAs only need one accumulator.
+    """
+    bounds = facts._matmul_search_bounds(state)
+    extents = state.matmul_compile_time_static_extents
+    if bounds is None or extents is None:
+        return None
+    m, n, _ = extents
+    if not isinstance(m, int) or not isinstance(n, int):
+        return None
+    (_, m_hi), (bn, n_hi), (_, bk) = bounds
+    bm = min(m_hi, TCGEN05_ONE_CTA_MAX_BLOCK_M)
+    while bn < n_hi and -(-m // bm) * -(-n // bn) > state.device_sm_count:
+        bn *= 2
+    blocks = facts._matmul_seed_block_sizes(state, bm=bm, bn=bn, bk=bk)
+    if blocks is None:
+        return None
+    stages = smem.max_ab_stages_that_fit(state, bm=bm, bn=bn, bk=bk, cluster_m=1)
+    copied: dict[str, object] = {
+        "block_sizes": blocks,
+        TCGEN05_PROLOGUE_PRECOPY_CONFIG_KEY: True,
+        "pid_type": "flat",
+        TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY: "non_persistent",
+        "tcgen05_cluster_m": 1,
+        "tcgen05_cluster_n": 1,
+        "tcgen05_acc_stages": 1,
+        "tcgen05_ab_stages": stages,
+    }
+    try:
+        state.config_spec.normalize(copied, _fix_invalid=True)
+    except InvalidConfig:
+        return None
+    return Config.from_dict(copied)
 
 
 def _dual_b_seed_configs(state: CuteTcgen05Config) -> list[Config]:
@@ -8874,6 +8931,18 @@ def size_row_stats_seeds(
 
 
 def autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
+    seeds = _autotune_seed_configs(state)
+    if not state.prologue_active and surface.prologue_precopy_enabled(state):
+        # The existing seeds may all split K and require TMA. Also
+        # measure the reference GEMM reading the original row strides.
+        if (copied := _precopied_gemm_seed(state)) is not None:
+            direct = state.config_spec.autotune_reference_config()
+            direct.config[TCGEN05_PROLOGUE_PRECOPY_CONFIG_KEY] = False
+            seeds[:0] = [copied, direct]
+    return seeds
+
+
+def _autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     if state.member_count > 1:
         # the other families' tiles are not a members loop's
         return _member_seed_configs(state)
@@ -8882,7 +8951,11 @@ def autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     if state.has_col_reduction_sink:
         return [*tf_seeds, *_col_reduction_seed_configs(state, search=True)]
     if state.prologue_active:
-        return [*prologue_seed_configs(state), *_simt_gemv_seed_configs(state)]
+        configs = prologue_seed_configs(state)
+        if surface.prologue_precopy_enabled(state):
+            if (copied := _precopied_gemm_seed(state)) is not None:
+                configs.insert(1, copied)
+        return [*configs, *_simt_gemv_seed_configs(state)]
     if state.dual_b_count > 1:
         seeds = _dual_b_seed_configs(state)
         if surface._pdl_searched(state):

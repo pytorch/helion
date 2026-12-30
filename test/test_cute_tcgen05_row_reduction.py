@@ -8,7 +8,8 @@ one walk over the accumulator's TMEM subtiles folds every sink into registers
 and writes one value per row and N tile (or emits one relaxed atomic per row),
 beside the tile stores or without one; a sink of a stored value rides that
 store's own loop instead, whatever epilogue inputs produced the value.
-The GPU side is ``test_cute_tcgen05_row_reduction_gpu``.
+The GPU side is ``test_cute_tcgen05_row_reduction_gpu``. The baselines that a
+search compares such partial sums with, those of columns too, are here as well.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from contextlib import contextmanager
 import math
 import re
 from typing import TYPE_CHECKING
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -36,6 +38,7 @@ from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import aligned_n_bf16_config
 from helion._testing.cute_dense_tcgen05 import bf16_mm_args
 from helion._testing.cute_dense_tcgen05 import cpu_codegen_target
+from helion._testing.cute_dense_tcgen05 import gb300_target
 from helion._testing.cute_row_reduction import bmm_xy_partials
 from helion._testing.cute_row_reduction import configured
 from helion._testing.cute_row_reduction import ln_args
@@ -242,8 +245,8 @@ def test_other_reductions_are_no_sinks(case: str) -> None:
             )
             == ()
         )
-    with pytest.raises(exc.BackendUnsupported):
-        bound.to_code(bound.config_spec.default_config())
+    assert not bound.config_spec.tcgen05.search_enabled
+    bound.to_code(bound.config_spec.default_config())
 
 
 # How the TMEM load spreads a CTA's rows over the epilogue threads: one row
@@ -485,12 +488,33 @@ def test_the_aligned_n_tile_takes_only_partials_of_its_physical_tiles() -> None:
     assert re.search(r"^_BLOCK_SIZE_\d+ = 192$", code, re.MULTILINE)
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def mm_colsum_into_its_own_partials(
+    x: torch.Tensor, w: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    _, n = w.size()
+    block_m = hl.register_block_size(m)
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    part = torch.empty(
+        [helion.cdiv(m, block_m), n], dtype=torch.float32, device=x.device
+    )
+    for tile_m, tile_n in hl.tile([m, n], block_size=[block_m, None]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], w[tile_k, tile_n])
+        v = acc.to(x.dtype)
+        out[tile_m, tile_n] = v
+        part[tile_m.id, tile_n] = torch.sum(v.to(torch.float32), 0)
+    return out, part
+
+
 @contextmanager
-def _rowsum_provider(
-    n: int, k: int
+def _partials_provider(
+    kernel: helion.Kernel[Any], m: int, n: int, k: int
 ) -> Iterator[tuple[BoundKernel, LocalBenchmarkProvider]]:
-    args = matmul_args(n, n, k, device=CPU_DEVICE)
-    bound = mm_rowsum_into_its_own_partials._bind_isolated(args)
+    args = matmul_args(m, n, k, device=CPU_DEVICE)
+    bound = kernel._bind_isolated(args)
     with skip_accuracy_baseline():
         provider = LocalBenchmarkProvider(
             bound,
@@ -507,7 +531,8 @@ def _rowsum_provider(
 
 
 def test_baseline_matches_the_physical_columns_of_the_returned_partials() -> None:
-    with _rowsum_provider(1024, 512) as (bound, provider):
+    kernel = mm_rowsum_into_its_own_partials
+    with _partials_provider(kernel, 1024, 1024, 512) as (bound, provider):
         # Both search blocks are 256. The host allocates four columns for
         # one and six for the other, using the physical width in cdiv.
         ordinary = aligned_n_bf16_config(tcgen05_tile_n=0, tcgen05_ab_stages=4)
@@ -524,7 +549,8 @@ def test_baseline_matches_the_physical_columns_of_the_returned_partials() -> Non
 
 
 def test_narrow_partials_when_the_reference_tile_cannot_be_resized() -> None:
-    with _rowsum_provider(4096, 4096) as (bound, provider):
+    kernel = mm_rowsum_into_its_own_partials
+    with _partials_provider(kernel, 4096, 4096, 4096) as (bound, provider):
         # Search repair maps the primary's two-CTA schedule back to 256x256.
         # The reference can still use a 128-row tile with a narrower N.
         provider._last_baseline_config = bound.config_spec.default_config()
@@ -538,6 +564,37 @@ def test_narrow_partials_when_the_reference_tile_cannot_be_resized() -> None:
             assert matched.block_sizes[-1] == 64
             assert provider._baseline_config_key(matched) not in seeds
             assert f"block_n = {width}\n" in bound.to_code(matched)
+
+
+@pytest.mark.parametrize("m", [7864, 7808])
+def test_column_partials_of_a_tile_that_takes_two_ctas(m: int) -> None:
+    kernel = mm_colsum_into_its_own_partials
+    with (
+        gb300_target(),
+        _partials_provider(kernel, m, 3072, 768) as (bound, provider),
+    ):
+        # The first baseline and the reference run on one CTA, which goes back
+        # to 128 rows a tile. For 7864 rows they return 62 partial sums, and a
+        # candidate with tiles of 256 rows, which take two CTAs, returns 31.
+        # One CTA is persistent at 7808 rows, 61 tiles of 128, and not at 7864.
+        spec = bound.config_spec
+        provider._last_baseline_config = default = spec.default_config()
+        assert provider._output_shape_key(default) == (128,)
+        targets = [
+            seed
+            for seed in spec.compiler_seed_configs
+            if provider._output_shape_key(seed) == (256,)
+        ]
+        assert targets
+        # A config of a user can leave out the number of CTAs.
+        targets.append(helion.Config(block_sizes=targets[0].block_sizes))
+        baselines = {}
+        for target in targets:
+            (matched,) = provider._shape_matched_baseline_templates(target)
+            assert provider._output_shape_key(matched) == (256,)
+            baselines[provider._baseline_config_key(matched)] = matched
+        (matched,) = baselines.values()
+        assert "block_m = 256\n" in bound.to_code(matched)
 
 
 def test_the_pair_hand_off_is_charged_on_the_128_row_pair_only() -> None:
@@ -973,30 +1030,25 @@ def _colvec_relu_epilogue(
     return out
 
 
-def test_atomic_row_reduction_refuses_non_relaxed_and_non_sum() -> None:
+def test_a_product_beside_an_atomic_that_no_epilogue_takes() -> None:
     """Non-relaxed atomics, non-sum reductions, narrowed casts, used results,
-    and in-place residual chains are declined as atomic sinks and keep
-    kernel_has_atomics=True so default_config stays valid."""
+    and in-place residual chains are declined as atomic sinks. Code generation
+    refuses them beside a tcgen05 pipeline, so the default is a scalar loop."""
     x = torch.empty((512, 256), dtype=torch.bfloat16)
     w = torch.empty((256, 512), dtype=torch.bfloat16)
     res = torch.empty((512, 512), dtype=torch.bfloat16)
-    assert _atomic_acq_rel_row_sum._bind_isolated(
-        (x, w)
-    ).config_spec.tcgen05.kernel_has_atomics
-    assert _atomic_amax_row._bind_isolated(
-        (x, w)
-    ).config_spec.tcgen05.kernel_has_atomics
-    assert _atomic_narrow_cast_row_sum._bind_isolated(
-        (x, w)
-    ).config_spec.tcgen05.kernel_has_atomics
-    assert _atomic_used_result_row_sum._bind_isolated(
-        (x, w)
-    ).config_spec.tcgen05.kernel_has_atomics
-    bound_inplace = _atomic_inplace_residual_row_sum._bind_isolated((x, w, res))
-    assert bound_inplace.config_spec.tcgen05.kernel_has_atomics
-    inplace_default = bound_inplace.config_spec.default_config().config
-    assert inplace_default.get("pid_type") == "flat"
-    assert inplace_default.get("tcgen05_cluster_m", 1) == 1
+    for kernel, args in (
+        (_atomic_acq_rel_row_sum, (x, w)),
+        (_atomic_amax_row, (x, w)),
+        (_atomic_narrow_cast_row_sum, (x, w)),
+        (_atomic_used_result_row_sum, (x, w)),
+        (_atomic_inplace_residual_row_sum, (x, w, res)),
+    ):
+        bound = kernel._bind_isolated(args)
+        assert bound.config_spec.tcgen05.kernel_has_atomics
+        code = bound.to_code(bound.config_spec.default_config())
+        assert "atomic_add" in code
+        assert "tcgen05_acc_pipeline" not in code
 
     # Column-major output destination prevents store riding (tcgen05_rides_embeddable),
     # so an auxiliary-load atomic sink is not owned and keeps kernel_has_atomics=True.

@@ -35,6 +35,8 @@ from torch.utils._python_dispatch import _disable_current_modes
 
 from ...language import tile_index
 from ..compile_environment import CompileEnvironment
+from .strategies import tcgen05_epilogue_subtile_m
+from .strategies import tcgen05_explicit_epilogue_tile_supported
 from .tcgen05_constants import TCGEN05_RADIX_STORE_BOX_N
 
 if TYPE_CHECKING:
@@ -124,21 +126,41 @@ class RadixStoreLayout:
             tile //= extent
         return tile == 1
 
-    def one_cta_tile(self, element_bytes: int) -> tuple[int, int] | None:
-        """The widest one-CTA ``bm x bn`` tile (``bm`` 128 or 64 rows, ``bn``
-        256, 128, 64 or 32 columns) whose CTA tiles partition the layout and
-        whose epilogue subtile stores ``(bm, 32)`` boxes inside its runs: the
-        tile a batched store's default takes (``_narrow_batched_default``),
-        or ``None``."""
-        for rows in (128, 64):
-            for cols in (256, 128, 64, 32):
-                if self.tiles(rows, cols) and self.tma_store_supported(
-                    rows_per_store=rows,
-                    cols_per_store=TCGEN05_RADIX_STORE_BOX_N,
-                    element_bytes=element_bytes,
-                ):
-                    return rows, cols
-        return None
+    def renders(
+        self,
+        bm: int,
+        bn: int,
+        *,
+        two_cta: bool,
+        element_bytes: int,
+        subtile: tuple[int | None, int | None] = (None, None),
+    ) -> bool:
+        """Whether a ``bm x bn`` MMA tile stores through the layout: its CTA
+        tiles partition the runs, and the epilogue subtile keeps its TMA box
+        inside them. A radix store takes 32-column subtiles as tall as the
+        CTA's rows where no config names one (``subtile``)."""
+        rows = subtile[0] or tcgen05_epilogue_subtile_m(bm=bm, is_two_cta=two_cta)
+        cols = subtile[1] or TCGEN05_RADIX_STORE_BOX_N
+        return (
+            tcgen05_explicit_epilogue_tile_supported(
+                is_two_cta=two_cta, bm=bm, bn=bn, tile_shape=(rows, cols, cols)
+            )
+            and self.tiles(bm, bn)
+            and self.tma_store_supported(
+                rows_per_store=rows, cols_per_store=cols, element_bytes=element_bytes
+            )
+        )
+
+    def one_cta_tiles(self, element_bytes: int) -> list[tuple[int, int]]:
+        """The one-CTA ``bm x bn`` tiles that ``renders`` the layout, the
+        widest first: 128 or 64 rows by 256, 128, 64 or 32 columns. No tile
+        does without one of them: a CTA pair's 256 rows are whole in 128."""
+        return [
+            (rows, cols)
+            for rows in (128, 64)
+            for cols in (256, 128, 64, 32)
+            if self.renders(rows, cols, two_cta=False, element_bytes=element_bytes)
+        ]
 
     def tiles(self, rows_per_tile: int, cols_per_tile: int) -> bool:
         """Whether ``cute.local_tile`` partitions the layout into
@@ -167,6 +189,31 @@ class RadixStoreLayout:
                 if stride != 1 and extent > 1
             )
         )
+
+
+def radix_tile_exists(
+    layout: RadixStoreLayout, depth: object, input_bytes: int, element_bytes: int
+) -> bool:
+    """Whether some tcgen05 tile of a matmul of ``depth`` K elements stores
+    through ``layout``.
+
+    The TMA store addresses a contiguous innermost column run, or a row run
+    under a batched store's column-major D tile. Its boxes stay inside the
+    runs: heads of 16 columns hold no 32-column box, and sequences of 77 rows
+    no 64-row one. The tiles are whole: K divides into the MMA's 32-byte
+    steps (16 elements of 16 bits, 32 of FP8, and at least the search's 16),
+    for most schedules store the tail of a K they do not divide without TMA.
+    The lowering proves the layout element by element, up to
+    ``_MAX_PROOF_ELEMENTS``.
+    """
+    modes = (*layout.rows, *layout.cols, *layout.batch)
+    return (
+        type(depth) is int
+        and math.prod(extent for extent, _stride in modes) <= _MAX_PROOF_ELEMENTS
+        and depth % max(32 // input_bytes, 16) == 0
+        and (layout.cols[0][1] == 1 or (layout.column_major and bool(layout.batch)))
+        and bool(layout.one_cta_tiles(element_bytes))
+    )
 
 
 def _mixed_radix(values: torch.Tensor) -> tuple[tuple[int, int], ...] | None:

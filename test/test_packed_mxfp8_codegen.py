@@ -19,6 +19,7 @@ from helion._testing.packed_mxfp8 import packed_mxfp8_cpu_codegen
 from helion._testing.packed_mxfp8 import packed_mxfp8_gemm
 from helion._testing.packed_mxfp8 import packed_mxfp8_inputs
 from helion._testing.packed_mxfp8 import two_output_packed_mxfp8_gemm
+from helion.autotuner import BooleanFragment
 from helion.autotuner import PowerOfTwoFragment
 import helion.language as hl
 
@@ -207,13 +208,20 @@ def _far_store_packed_mxfp8_gemm(
 
 @helion.kernel(autotune_effort="none", static_shapes=True)
 def _branch_store_packed_mxfp8_gemm(
-    x: torch.Tensor, x_scale: torch.Tensor, y: torch.Tensor, y_scale: torch.Tensor
+    x: torch.Tensor,
+    x_scale: torch.Tensor,
+    y: torch.Tensor,
+    y_scale: torch.Tensor,
+    is_flag: hl.constexpr,
 ) -> torch.Tensor:
-    """``packed_mxfp8_gemm`` storing its output, or for ``spill`` 2 an FP32
-    copy of it, as the pretuned split-K kernel picks its output."""
+    """``packed_mxfp8_gemm`` storing an FP32 copy of its output for ``spill``
+    2 (True), else the output, as the pretuned split-K kernel picks it."""
     m, k = x.size()
     n, _ = y.size()
-    spill = hl.register_tunable("spill", PowerOfTwoFragment(1, 2, 1))
+    if is_flag:
+        spills = hl.register_tunable("spill", BooleanFragment())
+    else:
+        spills = hl.register_tunable("spill", PowerOfTwoFragment(1, 2, 1)) == 2
     out = torch.empty([m, n], dtype=torch.bfloat16, device=x.device)
     flat_out = out.view(m * n)
     copy = torch.empty([m, n], dtype=torch.float32, device=x.device)
@@ -251,18 +259,18 @@ def _branch_store_packed_mxfp8_gemm(
             acc = hl.dot_scaled(
                 lhs, lhs_scale, "e4m3", rhs.T, rhs_scale, "e4m3", acc=acc
             )
-        if spill == 1:
-            hl.store(
-                flat_out,
-                [rows[:, None] * n + cols[None, :]],
-                acc.to(out.dtype),
-                extra_mask=(rows[:, None] < m) & (cols[None, :] < n),
-            )
-        else:
+        if spills:
             hl.store(
                 flat_copy,
                 [rows[:, None] * n + cols[None, :]],
                 acc,
+                extra_mask=(rows[:, None] < m) & (cols[None, :] < n),
+            )
+        else:
+            hl.store(
+                flat_out,
+                [rows[:, None] * n + cols[None, :]],
+                acc.to(out.dtype),
                 extra_mask=(rows[:, None] < m) & (cols[None, :] < n),
             )
     return out
@@ -649,20 +657,21 @@ def test_tma_store_needs_a_single_output() -> None:
 @skipUnlessBackends(["triton"])
 @skipIfTileIR(_TILEIR)
 @skipIfRefEager("Codegen inspection not applicable in ref eager mode")
-def test_tma_store_ignores_a_branch_the_config_rules_out() -> None:
-    """A store in a branch the config rules out (``if spill == 1``, as the
-    pretuned kernel's ``split_k``) writes nothing, so the output's store
-    keeps its TMA store."""
+@pytest.mark.parametrize("is_flag", [False, True])
+def test_tma_store_ignores_a_branch_the_config_rules_out(is_flag: bool) -> None:
+    """A store in a branch the config rules out (``if spill == 2``, as the
+    pretuned kernel's ``split_k``, or by a Boolean tunable) writes nothing, so
+    the output's store keeps its TMA store."""
     with packed_mxfp8_cpu_codegen():
         kernel = helion.kernel(
             _branch_store_packed_mxfp8_gemm.fn,
             autotune_effort="none",
             static_shapes=True,
         )
-        bound = kernel.bind(_inputs(256, 512, 1280))
+        bound = kernel.bind((*_inputs(256, 512, 1280), is_flag))
         seed = bound.config_spec.default_config()
         code = bound.to_triton_code(seed)
-    assert seed["spill"] == 1
+    assert seed["spill"] == (0 if is_flag else 1)
     assert "warp_specialize=True" in code
     assert "out_desc.store(" in code
 

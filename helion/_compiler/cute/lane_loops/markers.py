@@ -25,6 +25,7 @@ from ...ast_extension import create
 from ...ast_extension import expr_from_string
 from ...ast_extension import statement_from_string
 from ...ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
+from ..reduce_call import DIRECT_COMBINES
 from ..reduce_call import ReduceCall
 from ..reduce_call import ReduceScope
 
@@ -518,7 +519,8 @@ HELION_LANE_CARRY_ATTR = "_helion_lane_carry"
 # the interchange's restore): the names its reductions were finalized into,
 # lane by lane.  Each holds one lane's share of the reduction, which a carry
 # across the lanes adds up; ``placement.place_kept_lane_loops`` checks what
-# else the loop repeats.
+# else the loop repeats. An empty set marks an enclosing loop whose
+# reductions were all lowered by its children.
 HELION_LANE_KEPT_ATTR = "_helion_lane_kept"
 # The refusal of a marker inside another lane's loop
 # (``validate_lane_reduce_owners``, the two-pass split).  The passes that
@@ -897,12 +899,10 @@ def _warp_reduce_expr(reduction_type: str, acc: str, threads_in_group: int) -> s
         return f"cute.arch.warp_reduction_sum({acc}{tg})"
     if reduction_type == "max":
         return f"cute.arch.warp_reduction_max({acc}, op=_cute_nan_max{tg})"
-    if reduction_type == "min":
-        return f"cute.arch.warp_reduction(({acc}), _cute_nan_min{tg})"
-    if reduction_type == "prod":
-        return f"cute.arch.warp_reduction(({acc}), lambda a, b: (a * b){tg})"
-    if reduction_type == "any":
-        return f"cute.arch.warp_reduction(({acc}), lambda a, b: (a | b){tg})"
+    if reduction_type in DIRECT_COMBINES:
+        return (
+            f"cute.arch.warp_reduction(({acc}), {DIRECT_COMBINES[reduction_type]}{tg})"
+        )
     raise NotImplementedError(f"lane warp reduce {reduction_type!r}")
 
 

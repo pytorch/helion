@@ -314,14 +314,34 @@ def test_fp32_input_recipe_keeps_definite_transitive_narrowing() -> None:
 
 
 @pytest.mark.parametrize(
-    "value",
+    ("value", "dtype"),
     [
-        "cutlass.Float16(value)",
-        "cutlass.Float64(value)",
-        "cutlass.Float32(value + 1)",
-        "opaque(value)",
+        ("cutlass.Float16(value)", "cutlass.Float32"),
+        ("cutlass.Float64(value)", "cutlass.Float64"),
+        ("cutlass.Int64(value)", "cutlass.Int64"),
     ],
 )
+def test_a_converted_reduction_input_folds_with_its_conversion(
+    value: str, dtype: str
+) -> None:
+    loop = _loop(
+        f"""for lane in cutlass.range_constexpr(4):
+    value = cutlass.Float32(values[lane])
+    result = cute.arch.warp_reduction_sum({value}, threads_in_group=32)
+"""
+    )
+    transformed = _try_hoist_one_vloop(loop, 4, [0], set())
+    assert transformed is not None
+    init, fold, reduce = (ast.unparse(node) for node in transformed)
+    accumulator = init.split(" = ")[0]
+    assert init == f"{accumulator} = {dtype}(0)"
+    # fp32 holds each fp16 value, so the rounding stays and the sum is fp32.
+    addend = value if value.startswith(dtype) else f"{dtype}({value})"
+    assert f"{accumulator} = {accumulator} + {addend}" in fold
+    assert f"warp_reduction_sum({accumulator}, " in reduce
+
+
+@pytest.mark.parametrize("value", ["cutlass.Float32(value + 1)", "opaque(value)"])
 def test_unmodelled_reduction_input_expression_keeps_original_loop(value: str) -> None:
     loop = _loop(
         f"""

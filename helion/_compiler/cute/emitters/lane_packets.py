@@ -316,6 +316,10 @@ class CuteTileVecStoreSite:
     # a store of one element per lane.
     group: CuteComponentGroup | None = None
     tail_stmt: ast.stmt | None = None
+    # A row that an index picks or the kernel masks
+    # (``memory_ops._cute_picked_row_store_ctx``): the restored store is what such
+    # a body always had, so any later access restores it.
+    picked: bool = False
 
     def site_statements(self) -> list[ast.stmt]:
         """The statements standing in for this site's stores in the V-loop
@@ -443,7 +447,7 @@ class LanePacketEmitter:
     """Splices one vector transaction per lane group around a V-loop.
 
     ``hoist_load`` places a packet load above the context's V-loop once per
-    ``(tensor, base pointer, cache tag)`` and ``flush_store`` collects a
+    ``(tensor, base pointer, cache tag, width)`` and ``flush_store`` collects a
     per-lane store into a compile-time list flushed after it, keeping the
     flushes in source order; both read and record their state in the
     ``LaneLoopContext``.
@@ -489,6 +493,26 @@ class LanePacketEmitter:
         )
         return _cute_scalar_pointer_expr(tensor_name, base_exprs)
 
+    def coordinate(self, state: CodegenState, expression: str) -> str:
+        """The name of a lane coordinate that is computed above the V-loop, ahead of the
+        packets at it.
+
+        In ``p + 32 * (r // 30) + r % 30 if mask else p`` it would be computed in a
+        branch of its own for each packet, and the packets of one row could not share
+        the quotient: 520 instructions for a kernel that has 424 this way."""
+        context = self.context
+        lane_body = context.lane_body
+        assert lane_body is not None
+        name = context.coordinates.get(expression)
+        if name is None:
+            name = state.device_function.new_var("_packet_index", dce=False)
+            context.coordinates[expression] = name
+            lane_body.insert(
+                context.vloop_position(),
+                statement_from_string(f"{name} = {expression}"),
+            )
+        return name
+
     def hoist_load(
         self,
         state: CodegenState,
@@ -505,7 +529,9 @@ class LanePacketEmitter:
         predicated: bool = False,
     ) -> tuple[str, ast.stmt | None]:
         """Place the packet load of ``(tensor_name, base_ptr_expr, cache_tag)``
-        above the V-loop, or reuse the one already placed.
+        above the V-loop, or reuse the one already placed of this width: ``x[row +
+        r + 2]`` can take pairs where ``x[row + r + 4]`` takes packets of four, and
+        the second pair begins where a packet of four does.
 
         Returns the packet variable and the hoist statement (None when the
         packet was already placed).  The guard is built only for a new packet.
@@ -521,7 +547,7 @@ class LanePacketEmitter:
         context = self.context
         lane_body = context.lane_body
         assert lane_body is not None
-        cache_key = (tensor_name, base_ptr_expr, cache_tag)
+        cache_key = (tensor_name, base_ptr_expr, cache_tag, vec_width)
         cached = context.vec_loads.get(cache_key)
         if cached is not None:
             return cached[0], None
@@ -806,12 +832,14 @@ def _cute_register_tile_unroll_vec_store(
     packed_values: PackedStoreValue | None = None,
     flat_rows: FlatRowPacket | None = None,
     base_ptr_override: str | None = None,
+    picked: bool = False,
 ) -> ast.stmt | None:
     """Vector-store counterpart of ``_cute_register_tile_unroll_vec_hoist``.
 
     Caller must guarantee the per-element mask is uniform across the V
-    lanes (``numel % V == 0``, no extra_mask); the flush reuses the scalar
-    mask expression, whose per-element vars hold the last unrolled lane's
+    lanes (``numel % V == 0``, and an ``extra_mask`` only from
+    ``memory_ops._cute_picked_row_store_ctx``: ``picked``); the flush reuses the
+    scalar mask expression, whose per-element vars hold the last unrolled lane's
     (uniform) value after the V-loop.  ``scalar_stmt`` is the per-lane scalar
     store this site replaces; the site is recorded in ``context.vec_stores``
     so a later access of the tensor in the same lane loop can restore it.
@@ -829,7 +857,7 @@ def _cute_register_tile_unroll_vec_store(
     lane_pos = (
         lane_axis_pos if lane_axis_pos is not None else context.lane_axis(index_exprs)
     )
-    return emitter.flush_store(
+    body_stmt = emitter.flush_store(
         state,
         tensor_name=tensor_name,
         base_ptr_expr=(
@@ -846,6 +874,8 @@ def _cute_register_tile_unroll_vec_store(
         scalar_stmt=scalar_stmt,
         packed_values=packed_values,
     )
+    context.vec_stores[-1].picked = picked
+    return body_stmt
 
 
 def _cute_register_tile_component_store(
@@ -947,6 +977,7 @@ def _cute_register_reduction_unroll_vec_store(
     lane_axis_pos: int | None = None,
     scalar_stmt: ast.stmt,
     tail_stmt: ast.stmt | None = None,
+    picked: bool = False,
 ) -> ast.stmt | None:
     """Reduction-lane variant of ``_cute_register_tile_unroll_vec_store``.
 
@@ -999,6 +1030,7 @@ def _cute_register_reduction_unroll_vec_store(
         scalar_stmt=scalar_stmt,
     )
     context.vec_stores[-1].tail_stmt = tail_stmt
+    context.vec_stores[-1].picked = picked
     return body_stmt
 
 

@@ -7,10 +7,13 @@ renders nothing.
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import pytest
 import torch
 
 import helion
+from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.cute.epilogue_fanout import fanout_schedule
 from helion._compiler.cute.grouped_row_union import carrier_schedule
 from helion._compiler.cute.one_cta_pipeline import one_cta_pipeline_defaults
@@ -37,6 +40,8 @@ from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import cpu_codegen_target
 from helion._testing.cute_dense_tcgen05 import scaled_args
 from helion._testing.cute_dense_tcgen05 import scaled_mm
+from helion._testing.cute_mma_dag import _ordinary_gemm
+from helion.autotuner.config_fragment import BooleanFragment
 from helion.autotuner.config_fragment import EnumFragment
 from helion.autotuner.config_fragment import IntegerFragment
 from helion.autotuner.config_spec import BACKEND_SPECIFIC_KEYS
@@ -114,6 +119,7 @@ _FORMER_SURFACE = frozenset(
         "tcgen05_merge_roots",
         "tcgen05_num_epi_warps",
         "tcgen05_persistent_grid_cap",
+        "tcgen05_prologue_precopy",
         "tcgen05_prologue_xform_warps",
         "tcgen05_region_ab_stages",
         "tcgen05_region_c_stages",
@@ -206,6 +212,95 @@ def test_inert_search_axes_are_declared_once() -> None:
     assert set(TCGEN05_C_STAGES_SEARCH_CHOICES) < set(TCGEN05_C_STAGES_CHOICES)
     assert TCGEN05_L2_SWIZZLE_SEARCH_SIZES == (1, 2, 4, 8)
     assert set(TCGEN05_L2_SWIZZLE_SEARCH_SIZES) < set(TCGEN05_LEGAL_L2_SWIZZLE_SIZES)
+
+
+def test_autotune_multi_takes_operands_with_and_without_a_copy() -> None:
+    # Only the first operand of each pair can be copied. The second one has
+    # whole 16-byte rows, or packs several odd rows into a TMA row.
+    class ReachedSearch(Exception):
+        pass
+
+    def bf16(*size: int) -> torch.Tensor:
+        return torch.empty(size, dtype=torch.bfloat16)
+
+    kernel = helion.kernel(_ordinary_gemm, backend="cute", static_shapes=True)
+    copied = (
+        (bf16(96, 67), bf16(67, 64)),
+        (bf16(1024, 1008)[:, 1:1001], bf16(1000, 1024)),
+    )
+    direct = (bf16(96, 69)[:, :64], bf16(64, 64)), (bf16(2048, 513), bf16(513, 512))
+    with (
+        cpu_codegen_target(),
+        forbid_cuda_work(),
+        patch(
+            "helion.runtime.kernel._canonicalize_multi_shape_device",
+            return_value=torch.device("cuda", 0),
+        ),
+        patch("helion.runtime.kernel._current_device_index", return_value=0),
+        patch.object(CuteBackend, "autotune", side_effect=ReachedSearch),
+    ):
+        for pair in zip(copied, direct, strict=True):
+            copies = [bool(kernel.bind(a).config_spec.tcgen05.precopies) for a in pair]
+            assert copies == [True, False]
+            for cases in (pair, pair[::-1]):
+                with pytest.raises(ReachedSearch):
+                    kernel.autotune_multi(list(cases))
+
+
+def test_precopy_requires_a_stageable_shifted_operand() -> None:
+    key = "tcgen05_prologue_precopy"
+    storage = torch.empty((512, 1032), dtype=torch.bfloat16)
+    rhs = torch.empty((1024, 512), dtype=torch.bfloat16)
+    kernel = helion.kernel(_ordinary_gemm, backend="cute", static_shapes=True)
+    no_copy = helion.kernel(
+        _ordinary_gemm,
+        backend="cute",
+        static_shapes=True,
+        cute_stage_unaligned_operands=False,
+    )
+    with cpu_codegen_target(), forbid_cuda_work():
+        plain = kernel._bind_isolated((storage[:, :1024], rhs)).config_spec
+        shifted = kernel._bind_isolated((storage[:, 1:1025], rhs)).config_spec
+        unstaged = no_copy._bind_isolated((storage[:, 1:1025], rhs)).config_spec
+        assert shifted.default_config().get(key) is False
+        warp = kernel._bind_isolated((storage[:256, 1:1025], rhs[:, :128])).config_spec
+    tile = helion.Config(
+        block_sizes=[32, 32, 64], cute_matmul_family="warp_mma", cute_warp_mma_warps=4
+    )
+    warp.normalize(tile)
+    assert tile.get(key) is False
+    assert warp.normalized_config(tile) == tile
+    assert unstaged.tcgen05.prologue_raw_mode == "tma_shifted"
+    for spec in (plain, unstaged):
+        assert key not in surface.optional_fragments(spec.tcgen05, for_search=True)
+        disabled = helion.Config.from_dict({"block_sizes": [128, 128, 64], key: False})
+        spec.normalize(disabled)
+        assert key not in disabled
+    saved = helion.Config.from_dict({"block_sizes": [128, 128, 64], key: True})
+    plain.normalize(saved)
+    assert key not in saved
+    # A shifted prologue defaults to shifted TMA, so True requests a copy.
+    with pytest.raises(InvalidConfig, match=key):
+        unstaged.normalize(
+            helion.Config.from_dict({"block_sizes": [128, 128, 64], key: True})
+        )
+    with pytest.raises(InvalidConfig, match=key):
+        plain.normalize(
+            helion.Config.from_dict({"block_sizes": [128, 128, 64], key: 1})
+        )
+
+    fragment = surface.optional_fragments(shifted.tcgen05, for_search=True)[key]
+    assert isinstance(fragment, BooleanFragment)
+    assert fragment.default() is False
+    enabled = helion.Config.from_dict(
+        {"block_sizes": [128, 128, 64], "pid_type": "flat", key: True}
+    )
+    shifted.normalize(enabled)
+    assert enabled[key] is True
+    with pytest.raises(InvalidConfig, match=f"{key} must be a boolean"):
+        shifted.normalize(
+            helion.Config.from_dict({"block_sizes": [128, 128, 64], key: 1})
+        )
 
 
 @pytest.mark.parametrize("admitted", (False, True))

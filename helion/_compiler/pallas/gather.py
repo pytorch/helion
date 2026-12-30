@@ -462,18 +462,7 @@ def _scatter_lane_terms(
     """The masks of the index tensor's tiles, each laid out for its dim of a
     value of ``sizes`` whose dims from ``first_dim`` on are the index
     tensor's: the lanes of the store that name no row.
-
-    None where an active inner loop stages the target through a scratch or
-    a pipeline buffer.  The store keeps the block's content in the rows that
-    no lane names, and nothing fills such a scratch or buffer (KNOWN_GAPS.md,
-    pallas-index-tensor-store-in-an-inner-loop-loses-unnamed-rows): there a
-    row that only a masked lane names would go from that lane's 0 to the
-    scratch's content.
     """
-    tensor = state.proxy_arg(0)
-    assert isinstance(tensor, torch.Tensor)
-    if pallas_codegen._tensor_routed_to_dma_scratch(state, tensor):
-        return []
     return pallas_codegen.index_tensor_mask_terms(
         state, _scatter_index_tensor(state, plan), sizes, first_dim, "jnp.float32"
     )
@@ -528,8 +517,7 @@ def emit_scatter_store(
       - ``oh``: one-hot source-lane-to-target-row map, shape ``[M, V]``.  A
         lane whose row is outside ``[0, V)`` has no row and its value is 0
         (``_scatter_value_of_its_lanes``), and so has a lane that the index
-        tensor's tile masks, where no inner loop stages the target
-        (``_scatter_lane_terms``).
+        tensor's tile masks (``_scatter_lane_terms``).
       - ``same_output_row``/``is_lane_j_after_i``/``is_last_writer``: local duplicate
         detection. If two lanes in this program target the same row, only the
         last source lane is kept.
@@ -538,10 +526,8 @@ def emit_scatter_store(
       - ``mask``: rows touched by this program.
 
     The final expression is ``where(mask, updates, old_target_block)`` so
-    untouched rows keep their previous value.  It reads the block that it
-    stores into: where an inner loop stages the target, that block is a
-    scratch or a buffer that nothing filled (KNOWN_GAPS.md,
-    pallas-index-tensor-store-in-an-inner-loop-loses-unnamed-rows).
+    untouched rows keep their previous value. A staged target therefore
+    needs an input transfer, even when the source kernel only stores.
     Duplicate handling is local to this Pallas program; duplicate writes from
     different programs have the same unspecified winner semantics as regular
     parallel stores in other backends.

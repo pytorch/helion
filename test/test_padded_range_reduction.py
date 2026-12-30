@@ -346,6 +346,143 @@ def _running_max(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
     return torch.maximum(left, right)
 
 
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets the generated reduction loop")
+def test_rolled_reduction_selects_each_stack_row_once(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def product(x, out, shifted):
+        for tile in hl.tile(x.numel(), block_size=8):
+            v = x[tile] + 1
+            out[tile] = torch.stack((v, v + 1, v + 2)).prod(0)
+            shifted[tile] = (torch.stack((v, v, v), dim=-1) + 1).prod(-1)
+        return out, shifted
+
+    x = torch.arange(8, dtype=torch.float32)
+    args = (x, torch.empty_like(x), torch.empty_like(x))
+    with cpu_render_target():
+        bound = cpu_bind(product, args)
+        source = bound.to_code(
+            helion.Config(reduction_loops=[2]), output_origin_lines=False
+        )
+    assert "roffset" in source
+    # TileIR can ship the NVIDIA backend and ptxas without emitting TTGIR.
+    if _get_backend() != "tileir" and compiles_for_nvidia():
+        compile_ttgir(source, args, tmp_path / "native_stack.py")
+    result = interpret_triton_selection(
+        source, args, tmp_path / "stack.py", monkeypatch
+    )
+    assert isinstance(result, tuple)
+    torch.testing.assert_close(result[0], (x + 1) * (x + 2) * (x + 3))
+    torch.testing.assert_close(result[1], (x + 2) ** 3)
+
+
+def _single_product(left, right):
+    return (left[0] * right[0],)
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets the generated reverse scan")
+def test_scan_of_a_declared_block_uses_all_lanes(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def scan(x, out):
+        for tile in hl.tile(5, block_size=8):
+            v = hl.full([tile.block_size], 2, torch.int32)
+            (p,) = hl.associative_scan(_single_product, (v,), 0, reverse=True)
+            hl.store(out, [0, hl.arange(8)], p)
+            hl.store(out, [1, hl.arange(8)], hl.cumprod(v, 0, reverse=True))
+            # Reading block_size must leave the tile and its loads at five lanes.
+            values = x[tile]
+            a = hl.full([values.size(0)], 2, torch.int32)
+            b = hl.full(values.shape, 2, torch.int32)
+            c = hl.full([tile], 2, torch.int32)
+            out[2, tile] = hl.cumprod(a, 0, reverse=True)
+            (q,) = hl.associative_scan(_single_product, (b,), 0, reverse=True)
+            out[3, tile] = q
+            out[4, tile] = hl.cumprod(c, 0, reverse=True)
+        return out
+
+    x = torch.ones(5, dtype=torch.int32)
+    args = (x, torch.full((5, 8), -1, dtype=x.dtype))
+    with cpu_render_target():
+        bound = cpu_bind(scan, args)
+        source = bound.to_code(bound.config_spec.default_config())
+    result = interpret_triton_selection(
+        source, args, tmp_path / "block_scan.py", monkeypatch
+    )
+    expected = torch.full_like(args[1], -1)
+    expected[:2] = 2 ** torch.arange(8, 0, -1, dtype=x.dtype)
+    expected[2:, :5] = 2 ** torch.arange(5, 0, -1, dtype=x.dtype)
+    torch.testing.assert_close(result, expected)
+    reference = helion.kernel(scan.fn, ref_mode=helion.RefMode.EAGER)
+    torch.testing.assert_close(reference(x, torch.full_like(args[1], -1)), expected)
+
+
+def _product_and_two_sums(a, b, c, d, e, f):
+    return a * d, b + e, c + f
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets the generated reverse scan")
+@pytest.mark.parametrize(
+    "first",
+    ["factory", "range", "tile", "full_width", "full_width_first", "full_width_all"],
+)
+def test_tuple_scan_later_tile_extent(tmp_path, monkeypatch, first):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def scan(x, out, first: hl.constexpr):
+        for row in hl.grid(x.size(0)):
+            for i, j in hl.tile([5, 5], block_size=[8, 8]):
+                if first == "full_width_all":
+                    a = hl.full([i.block_size], 2, torch.int32)
+                    b = hl.full([i.block_size], 3, torch.int32)
+                    c = hl.full([j.block_size], 4, torch.int32)
+                elif first == "tile":
+                    a = hl.load(x, [row, hl.arange(5)]) + 1
+                    b = hl.full([i], 3, torch.int32)
+                    c = hl.full([j], 4, torch.int32)
+                elif first == "full_width_first":
+                    a = hl.full([i.block_size], 2, torch.int32)
+                    b = hl.full([8], 3, torch.int32)
+                    c = hl.full([j.block_size], 4, torch.int32)
+                elif first == "full_width":
+                    a = hl.full([8], 2, torch.int32)
+                    b = hl.full([i.block_size], 3, torch.int32)
+                    c = hl.full([j.block_size], 4, torch.int32)
+                else:
+                    if first == "factory":
+                        a = hl.full([5], 2, torch.int32)
+                    else:
+                        a = hl.load(x, [row, hl.arange(5)]) + 1
+                    b = x[row, i] + 2
+                    c = x[row, j] + 3
+                p, s, t = hl.associative_scan(
+                    _product_and_two_sums, (a, b, c), -1, reverse=True
+                )
+                hl.store(out, [row, 0, hl.arange(out.size(2))], p)
+                hl.store(out, [row, 1, hl.arange(out.size(2))], s)
+                hl.store(out, [row, 2, hl.arange(out.size(2))], t)
+        return out
+
+    width = 8 if first.startswith("full_width") else 5
+    x = torch.ones((2, 5), dtype=torch.int32)
+    args = (x, torch.empty((2, 3, width), dtype=x.dtype), first)
+    with cpu_render_target():
+        bound = cpu_bind(scan, args)
+        source = bound.to_code(
+            bound.config_spec.default_config(), output_origin_lines=False
+        )
+    if _get_backend() != "tileir" and compiles_for_nvidia():
+        compile_ttgir(source, args, tmp_path / "native_tuple.py")
+    result = interpret_triton_selection(
+        source, args, tmp_path / "tuple.py", monkeypatch
+    )
+    powers = torch.arange(width, 0, -1, dtype=x.dtype)
+    expected = torch.stack((2**powers, 3 * powers, 4 * powers))
+    torch.testing.assert_close(result, expected.expand_as(args[1]))
+    reference = helion.kernel(scan.fn, ref_mode=helion.RefMode.EAGER)
+    torch.testing.assert_close(reference(x, torch.empty_like(args[1]), first), result)
+
+
 def _reverse_scans_of_the_range(
     x: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1010,10 +1147,8 @@ def _capped_bfloat16_minimum(left, right):
     return torch.minimum(torch.minimum(left[0], right[0]), cap), cap
 
 
-# Without dtype asserts: they cast the reduction's fp32 slot to its bf16
-# eager dtype, and the Triton interpreter's fp32-to-bf16 cast flushes the
-# subnormal that compiled code keeps (on the GPU the kernel stores
-# 0x80400000 with or without them).
+# Keep the reduction's fp32 slot. Dtype asserts would insert a cast to
+# its eager bf16 dtype before the store.
 @helion.kernel(
     static_shapes=True,
     autotune_effort="none",
@@ -1149,7 +1284,7 @@ def test_interpreted_bfloat16_suffix_adds_values_instead_of_word_encodings(
     # constexpr helpers may construct vector results or resolve a builtin.
     rounders = [
         fn.name
-        for fn in ast.parse(source).body
+        for fn in ast.walk(ast.parse(source))
         if isinstance(fn, ast.FunctionDef)
         and [arg.arg for arg in fn.args.args] == ["left", "right", "multiply"]
         and any(
@@ -1277,6 +1412,48 @@ def _maximum_through_singletons(a, b):
     return torch.where(a.unsqueeze(0) > b, a, b).squeeze(0)
 
 
+def _where_greater(a, b):
+    return torch.where(a > b, a, b)
+
+
+def _add_and_increment(a, b):
+    return a + b + 1.0
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets the generated combines")
+def test_interpreted_bfloat16_custom_comparison_and_constant(tmp_path, monkeypatch):
+    from triton.runtime.interpreter import InterpreterBuilder
+    from triton.runtime.interpreter import interpreter_builder
+
+    @helion.kernel(static_shapes=True, autotune_effort="none", fast_math=False)
+    def combines(x, high, sums, maximum):
+        for tile in hl.tile(3, block_size=4):
+            high[tile] = hl.associative_scan(_where_greater, x[tile], 0, reverse=True)
+            sums[tile] = hl.associative_scan(
+                _add_and_increment, x[tile], 0, reverse=True
+            )
+        for tile in hl.tile(4, block_size=4):
+            maximum[tile] = hl.reduce(
+                _maximum_through_singletons, x[tile], dim=0, other=-float("inf")
+            )
+        return high, sums, maximum
+
+    x = torch.tensor([-1, -2, -3, -4], dtype=torch.bfloat16)
+    args = (x, torch.empty_like(x[:3]), torch.empty_like(x[:3]), torch.empty_like(x))
+    with cpu_render_target():
+        bound = cpu_bind(combines, args)
+        source = bound.to_code(bound.config_spec.default_config())
+    monkeypatch.delattr(InterpreterBuilder, "get_bf16", raising=False)
+    high, sums, maximum = interpret_triton_selection(
+        source, args, tmp_path / "combines.py", monkeypatch
+    )
+    assert not hasattr(interpreter_builder, "get_bf16")
+    assert high.tolist() == [-1, -2, -3]
+    assert sums.tolist() == [-4, -4, -3]
+    assert maximum.tolist() == [-1] * 4
+
+
 def _mixed_product_through_singletons(a, b):
     return (a.unsqueeze(0) * b.float()).squeeze(0).to(torch.bfloat16)
 
@@ -1353,6 +1530,56 @@ def _uniform_product(a, b):
     return (expanded * b + torch.zeros_like(b))[1, 0]
 
 
+def _weighted_product(a, b):
+    weights = torch.arange(1, 3, device=b.device).view(2, 1)
+    return (a.unsqueeze(0) * b * weights)[0, 0]
+
+
+def _difference_of_weights(a, b):
+    weights = torch.arange(1, 9, 2, device=b.device).view(2, 2)
+    scaled = a * b * weights.t()
+    return scaled[0, -1] - scaled[1, 0]
+
+
+def _slice_product(a, b):
+    return (a.unsqueeze(0) * b).squeeze(0)
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfTileIR("exercises Triton's interpreter")
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_scan_combine_varying_views(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def scan(x, y, products, totals, selected, rows):
+        for t in hl.tile(x.numel(), block_size=4):
+            products[t] = hl.associative_scan(_weighted_product, x[t], 0, reverse=True)
+            totals[t] = hl.reduce(_weighted_product, x[t], dim=0, other=1)
+            selected[t] = hl.associative_scan(_difference_of_weights, x[t], 0)
+        for i, j in hl.tile(y.size(), block_size=[2, 2]):
+            rows[i, j] = hl.associative_scan(_slice_product, y[i, j], 1)
+        return products, totals, selected, rows
+
+    x = torch.tensor([2.0, 3.0, 4.0])
+    y = torch.tensor([[2, 3], [4, 5]], dtype=torch.int32)
+    args = (x, y, *(torch.empty_like(x) for _ in range(3)), torch.empty_like(y))
+    with cpu_render_target():
+        bound = cpu_bind(scan, args)
+        source = bound.to_code(
+            bound.config_spec.default_config(), output_origin_lines=False
+        )
+    if compiles_for_nvidia():
+        compile_ttgir(source, args, tmp_path / "native_varying.py")
+    result = interpret_triton_selection(
+        source, args, tmp_path / "varying.py", monkeypatch
+    )
+    assert isinstance(result, tuple)
+    assert result[0].tolist() == [24.0, 12.0, 4.0]
+    assert result[1].tolist() == [24.0] * 3
+    # The selected weights are 5 and 3, so the combine is 2 * a * b.
+    assert result[2].tolist() == [2.0, 12.0, 96.0]
+    assert result[3].tolist() == [[2, 6], [4, 20]]
+
+
 def _signed_or(a, b):
     v = a.to(torch.int8).unsqueeze(0) | b.to(torch.int8)
     return torch.where(v < 0, v, v.squeeze().byte()).squeeze(0).int()
@@ -1426,8 +1653,13 @@ def test_scalar_combine_refusal_does_not_retry_a_vector() -> None:
 @onlyBackends(["triton"])
 @helion._testing.skipIfTileIR("exercises Triton's interpreter")
 @helion._testing.skipIfRefEager("interprets compiled Triton helpers")
-def test_scalar_combine_inputs_preserve_eager_promotion(tmp_path, monkeypatch):
-    @helion.kernel(static_shapes=True, autotune_effort="none")
+@pytest.mark.parametrize("asserts", [False, True])
+def test_scalar_combine_inputs_preserve_eager_promotion(
+    tmp_path, monkeypatch, asserts: bool
+) -> None:
+    @helion.kernel(
+        static_shapes=True, autotune_effort="none", debug_dtype_asserts=asserts
+    )
     def combine(x, y, reduced, scanned, legacy, wide, rows):
         for t in hl.tile(x.size(0), block_size=2):
             reduced[t] = hl.reduce(_where_with_dimensioned_byte, x[t], dim=0, other=0)

@@ -106,6 +106,7 @@ from .cute_mma_dag import swar_byte_ops
 from .cute_mma_dag_emitter_base import _RUNTIME
 from .cute_mma_dag_emitter_base import _TC
 from .cute_mma_dag_emitter_base import _TMA_SWIZZLE
+from .cute_mma_dag_emitter_base import PAIR_PACKS
 from .cute_mma_dag_emitter_base import SCALAR_STORES
 from .cute_mma_dag_emitter_base import Coords
 from .cute_mma_dag_emitter_base import MmaDagEmitterBase
@@ -210,10 +211,13 @@ def mma_dag_alias_plan(df: DeviceFunction, program: MmaDagProgram) -> dict[str, 
     the stores on that proof.  It is a proof over the fake tensors the
     kernel is compiled against, which have one storage per argument: a
     caller passing one tensor (or two views of one buffer) under two names
-    is only visible at launch, where the guard refuses it.
+    is only visible at launch, where the guard refuses it.  Views that share no
+    byte pass: apart by their spans, or as columns of one tensor that have the
+    sizes and strides that this kernel was compiled for (``column_layouts``).
     """
     names: list[str] = []
     stored: list[bool] = []
+    fakes: list[torch.Tensor] = []
     for access in program.accesses:
         name = df.tensor_arg(access.fake, prefer_name=access.name).name
         is_store = _is_call(access.node, memory_ops.store)
@@ -223,6 +227,7 @@ def mma_dag_alias_plan(df: DeviceFunction, program: MmaDagProgram) -> dict[str, 
             continue
         names.append(name)
         stored.append(is_store)
+        fakes.append(access.fake)
     for fake, prefer in program.side_tensors:
         # (The index tables and the scalar reductions' inputs are read
         # ahead of the stores as well.)
@@ -230,7 +235,27 @@ def mma_dag_alias_plan(df: DeviceFunction, program: MmaDagProgram) -> dict[str, 
         if name not in names:
             names.append(name)
             stored.append(False)
-    return {"kind": ALIAS_KIND, "tensor_names": names, "stored": stored}
+            fakes.append(fake)
+    plan: dict[str, object] = {
+        "kind": ALIAS_KIND,
+        "tensor_names": names,
+        "stored": stored,
+    }
+    # Views that the kernel's host code takes of one tensor, and views that it gets
+    # as arguments: torch.stack([a @ w, b @ w], -1) stores to out[..., 0] and
+    # out[..., 1].
+    storages = [fake.untyped_storage()._cdata for fake in fakes]
+    layouts = {}
+    for name, fake, storage in zip(names, fakes, storages, strict=True):
+        shape, strides = tuple(fake.shape), fake.stride()
+        if not all(isinstance(n, int) for n in (*shape, *strides)):
+            continue
+        span = 1 + sum((n - 1) * s for n, s in zip(shape, strides, strict=True))
+        if storages.count(storage) > 1 or span != math.prod(shape):
+            layouts[name] = (fake.element_size(), shape, strides)
+    if layouts:
+        plan["column_layouts"] = layouts
+    return plan
 
 
 class WarpMmaDagEmitter(MmaDagEmitterBase):
@@ -326,6 +351,7 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         # (``plan_tma_stores``; the maps ride ``tma_maps``).
         self.store_tma: dict[Node, TmaSpec] = {}
         self.name_depth: dict[str, int] = {}
+        self.gathered_once: dict[object, tuple[str, str | None]] = {}
         self.stored_storages = {
             _storage(store.access)
             for store in (*self.program.stores, *self.program.vec_stores)
@@ -604,6 +630,13 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
             limits = self.row_limits_guard(access, coord, self.issue_values)
             if limits is not None:
                 terms.append(limits)
+        if (
+            access.gather is not None
+            and access.tile_positions[tile_position] == access.gather[0]
+        ):
+            _index, mask = self.gathered(access, coord, self.issue_values)
+            if mask is not None:
+                terms.append(mask)
         return " and ".join(terms) if terms else None
 
     def packet_exists(
@@ -909,8 +942,11 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         is TMA's), a source ``async_tile_reason`` admits, no windowed dim
         (a window's rows at and past its runtime limit load as zero: the
         packets zero-fill them row by row, a box lands whole;
-        ``tma_tile_source``), and ring slots at the swizzle pattern's
-        period.  Other tiles keep their packets."""
+        ``tma_tile_source``), no dim whose loop ends inside the tile (the
+        packets zero the elements past the end, which the program's masks
+        count on; a dot's K is zeroed by ``emit_bound_tail_zero``), and ring
+        slots at the swizzle pattern's period.  Other tiles keep their
+        packets."""
         plan = self.plan
         if plan.compute != MMA_DAG_WARP or plan.loads != MMA_DAG_LOADS_TMA:
             return
@@ -920,6 +956,12 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         for loop in self.program.loops:
             if not loop.innermost:
                 continue
+            derived = {access.node for _value, access in plan.ring_derived(loop.index)}
+            bounded_k = {
+                operand.load.node: dot.k
+                for dot, operand in plan.ring_operands(loop.index)
+                if operand.load is not None and operand.load.node not in derived
+            }
             for tile, load, rows_pos in self.ring_items(loop.index):
                 if load.node in plan.load_hints:
                     # A hinted tile keeps its cp.async packets: the L2 policy
@@ -931,9 +973,16 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                     or len(load.tile_dims) != 2
                     or load.windows
                     or load.row_map is not None
+                    or load.gather is not None
                     or tile.rows > 256
                     or tile.cpr not in (1, 2, 4, 8)
                     or tile.slots != plan.stages
+                    or any(
+                        axis.kind == AXIS_LOOP
+                        and plan.ragged(axis)
+                        and axis is not bounded_k.get(load.node)
+                        for axis in load.tile_dims
+                    )
                     or async_tile_reason(self.env, load, 1 - rows_pos) is not None
                 ):
                     continue
@@ -991,9 +1040,9 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
             return
         from .cute_mma_dag_tcgen05 import ATOM_MAX_BYTES
         from .cute_mma_dag_tcgen05 import TMA_MAX_MAPS
-        from .cute_mma_dag_tcgen05 import TMA_MAX_RANK
         from .cute_mma_dag_tcgen05 import TmaSpec
         from .cute_mma_dag_tcgen05 import _tma_dims
+        from .cute_mma_dag_tcgen05 import fits_tensor_map
 
         for store in plan.staged_stores:
             if not self.program.loops[store.loop].innermost:
@@ -1011,6 +1060,7 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                 es != 2
                 or access.windows
                 or access.row_map is not None
+                or access.gather is not None
                 or plan.ragged(access.tile_dims[0])
                 or plan.ragged(access.tile_dims[1])
                 or tile.rows > 256
@@ -1023,7 +1073,7 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                 continue
             dims = _tma_dims(access)
             tile_dims = [access.subscript_index(p) for p in access.tile_positions]
-            if len(dims) > TMA_MAX_RANK or dims[0] != tile_dims[1]:
+            if not fits_tensor_map(access) or dims[0] != tile_dims[1]:
                 continue
             slab_elems = atom // es
             box = tuple(
@@ -1133,7 +1183,7 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
             ring = self.ring_items(index)
             result = (
                 loop.innermost
-                and loop.tile_end is None
+                and plan.whole_trips(loop)
                 and bool(ring)
                 and all(
                     not tile.is_raw and (tile.name, load.node) in self.tma_tiles
@@ -1345,6 +1395,11 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                     f"{gbase} + {self.row_offset(load, pk.prow, values, pred)}"
                     f" + cutlass.Int64({pk.pch} * 16)"
                 )
+            elif load.gather is not None:
+                if load.gather[0] != load.tile_positions[rows_pos]:
+                    raise _decline("a gathered tile is staged along its rows")
+                row, _mask = self.gathered(load, pk.prow, values)
+                src = f"{gbase} + {row} * {row_stride} + cutlass.Int64({pk.pch} * 16)"
             else:
                 src = f"{gbase} + cutlass.Int64({pk.pr}) * {row_stride} + cutlass.Int64({pk.pch} * 16){gofs}"
             guard = self.packet_exists(load, rows_pos, pk.prow, pk.pch)
@@ -1387,9 +1442,7 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         if loop.tile_end is None:
             return
         end = self.end_var(loop)
-        for dot, operand in plan.ring_pairs(
-            index, (ROUTE_DIRECT, ROUTE_INPLACE, ROUTE_CONVERT)
-        ):
+        for dot, operand in plan.ring_pairs(index, (ROUTE_DIRECT, ROUTE_INPLACE)):
             role = plan.bound_masks.get(dot.node)
             load = operand.load
             if role is None or role == operand.role or load is None:
@@ -1397,17 +1450,14 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
             if dot.k not in load.tile_dims:
                 continue
             tile = self.tiles[(dot.node, operand.role)]
-            source = tile.raw or tile
-            smem = source.base(
-                self.raw_stages.get(index, "0") if source.is_raw else stage
-            )
+            smem = tile.base(stage)
             base = self.axis_base(dot.k)
             k_rows = load.tile_dims.index(dot.k) == operand.rows_pos
             elems = 16 // load.dtype.itemsize
-            row_bytes = source.row_bytes
+            row_bytes = tile.row_bytes
 
             self.own_packets(
-                source,
+                tile,
                 functools.partial(
                     self.emit_tail_zero_packet,
                     smem,
@@ -1499,7 +1549,7 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         self.hoist_scalars(operand.value)
         if operand.dtype == torch.int8:
             swar = swar_byte_ops(operand)
-            if self.bound_mask_end(dot, operand) is not None:
+            if dot.node in self.plan.bound_masks:
                 swar = None
 
             def body8(pk: _Packet) -> None:
@@ -1531,7 +1581,7 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                     pair = self.evaluator.pair(operand.value, lanes)
                     self.evaluator.element = None
                     values.extend(
-                        self.masked(dot, operand, lane.coords, value)
+                        self.masked_tile(dot, operand, lane.coords, value)
                         for lane, value in zip(lanes, pair, strict=True)
                     )
                 packed = [self.pack_s8x4(values[4 * q : 4 * q + 4]) for q in range(4)]
@@ -1562,7 +1612,7 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                 values = self.evaluator.unrounded_pair(operand.value, lanes)
                 self.evaluator.element = None
                 values = [
-                    self.masked(dot, operand, lane.coords, value)
+                    self.masked_tile(dot, operand, lane.coords, value)
                     for lane, value in zip(lanes, values, strict=True)
                 ]
                 packed.append(self.pack(values[0], values[1], operand.dtype))
@@ -1621,7 +1671,7 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                         for bit in range(2)
                     )
                     values.extend(
-                        self.masked(dot, operand, lane.coords, value)
+                        self.masked_tile(dot, operand, lane.coords, value)
                         for lane, value in zip(
                             lanes,
                             self.evaluator.pair(operand.value, lanes),
@@ -1677,7 +1727,7 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                 pair = self.evaluator.unrounded_pair(operand.value, lanes)
                 self.evaluator.element = None
                 pair = tuple(
-                    self.masked(dot, operand, lane.coords, value)
+                    self.masked_tile(dot, operand, lane.coords, value)
                     for lane, value in zip(lanes, pair, strict=True)
                 )
                 packed.append(self.pack(pair[0], pair[1], operand.dtype))
@@ -1727,7 +1777,7 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                 pair = self.evaluator.pair(operand.value, lanes)
                 self.evaluator.element = None
                 values.extend(
-                    self.masked(dot, operand, lane.coords, value)
+                    self.masked_tile(dot, operand, lane.coords, value)
                     for lane, value in zip(lanes, pair, strict=True)
                 )
             dst = _swizzled_chunk(pk.srow, pch, cpr)
@@ -1747,6 +1797,10 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         tile = self.tiles[(dot.node, operand.role)]
         if operand.transposed_tile:
             raise _decline("a transposed tf32 operand tile needs an aligned source")
+        if load.gather is not None and (
+            load.gather[0] != load.tile_positions[operand.rows_pos]
+        ):
+            raise _decline("a gathered tile is staged along its rows")
         smem = tile.base(stage)
         pairs = tile.rows * tile.cols // 2
         cpp = tile.cols // 2
@@ -1764,8 +1818,11 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
             self.evaluator.push()
             prow = self.bind("md_pr", f"{idx} // {cpp}")
             pcol = self.bind("md_pc", f"{idx} % {cpp}")
+            row = f"cutlass.Int64({prow})"
+            if load.gather is not None:
+                row, _mask = self.gathered(load, prow)
             address = (
-                f"{self.iter_vars[load.node]} + cutlass.Int64({prow}) * {row_stride} "
+                f"{self.iter_vars[load.node]} + {row} * {row_stride} "
                 f"+ cutlass.Int64({pcol}) * {2 * load_es}"
             )
             row_guard = self.row_exists(load, operand.rows_pos, prow)
@@ -1821,14 +1878,8 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                 self.evaluator.element = half
                 col = f"(2 * {pcol} + {half})" if half else f"(2 * {pcol})"
                 coords = self.tile_coords(operand, prow, col)
-                values.append(
-                    self.masked(
-                        dot,
-                        operand,
-                        coords,
-                        self.evaluator.unrounded(operand.value, coords),
-                    )
-                )
+                value = self.evaluator.unrounded(operand.value, coords)
+                values.append(self.masked_tile(dot, operand, coords, value))
             self.evaluator.element = None
             es = operand.dtype.itemsize
             per_chunk = 16 // (2 * es)
@@ -2078,6 +2129,22 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         layout = self.slot_layouts[slot]
         es = operand.dtype.itemsize
         self.hoist_scalars(operand.value)
+        # The dots over this tile whose K loop ends inside its last trip: the
+        # elements past the bound are zero (``MmaDagPlan.bound_masks``), also where
+        # the pass of the other operand masks (``0 * x`` of an Inf made of the
+        # zeros past the bound is no zero).  Such a dot can read the tile in the
+        # other orientation (``p`` and ``p.T`` share one).
+        masking = next(
+            (
+                reader
+                for reader in self.program.dots
+                for other in (reader.a, reader.b)
+                if other.kind == "frag"
+                and other.chain_key == operand.chain_key
+                and reader.node in self.plan.bound_masks
+            ),
+            None,
+        )
         for am in range(layout.atoms_m):
             for an in range(layout.atoms_n):
                 for half in range(2):
@@ -2097,6 +2164,11 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                         for bit in range(2)
                     )
                     values = self.evaluator.unrounded_pair(operand.value, lanes)
+                    if masking is not None:
+                        values = tuple(
+                            self.below_bound(masking, operand, lane.coords, value)
+                            for lane, value in zip(lanes, values, strict=True)
+                        )
                     self.evaluator.reg = None
                     row, col = layout.row(am, half), layout.col(an)
                     if operand.transposed_tile:
@@ -2129,7 +2201,6 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         layout = self.slot_layouts[slot]
         es = store.access.dtype.itemsize
         base = tile.base(parity)
-        pack = "pack_f16x2" if store.access.dtype == torch.float16 else "pack_bf16x2"
         # A TMA-stored tile wider than one 128-byte atom is laid out as the
         # box layout of its slabs side by side: a slab's rows at a 128-byte
         # pitch, the atom's swizzle within (``plan_tma_stores``).
@@ -2153,8 +2224,9 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                     if store.access.dtype == torch.float32:
                         self.emit(f"{_RUNTIME}.sts_v2_f32({address}, {lo}, {hi})")
                     else:
+                        move = "sts_b16" if es == 1 else "sts_b32"
                         self.emit(
-                            f"{_RUNTIME}.sts_b32({address}, {_RUNTIME}.{pack}({lo}, {hi}))"
+                            f"{_RUNTIME}.{move}({address}, {_RUNTIME}.{PAIR_PACKS[store.access.dtype]}({lo}, {hi}))"
                         )
 
     def emit_stage_out(self, store: Store, parity: str) -> None:
@@ -2348,12 +2420,16 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                     if es == 4:
                         self.emit(f"{_RUNTIME}.sts_v2_f32({address}, {lo}, {hi})")
                     else:
+                        move = "sts_b16" if es == 1 else "sts_b32"
                         self.emit(
-                            f"{_RUNTIME}.sts_b32({address}, "
+                            f"{_RUNTIME}.{move}({address}, "
                             f"{self.pack(lo, hi, access.dtype)})"
                         )
         self.evaluator.leave_frag()
         self.emit(self.sync)
+        if es == 1:
+            self.emit_packet_copy(store)
+            return
         elements = tile.rows * tile.cols
         threads = self.plan.threads
         copy = "copy_s2g_b32" if es == 4 else "copy_s2g_b16"
@@ -2379,6 +2455,33 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                     self.bounds(access, tuple(coords)),
                     f"{_RUNTIME}.{copy}({self.address(access, tuple(coords))}, {source})",
                 )
+
+    def emit_packet_copy(self, store: Store) -> None:
+        """The staging tile of an fp8 ``element_store`` to global memory as
+        16-byte packets, every thread its round-robin share (``packet_store``)."""
+        access = store.access
+        tile = self.staging[access.node]
+        base = tile.base("0")
+        per_packet = 16 // access.dtype.itemsize
+        rows, cols = access.tile_positions
+
+        def body(pk: _Packet) -> None:
+            words = [self.df.new_var("md_w") for _ in range(4)]
+            self.emit(
+                f"{', '.join(words)} = {_RUNTIME}.lds_v4_b32("
+                f"{base} + {pk.prow} * {tile.row_bytes} + {pk.swz} * 16)"
+            )
+            # (A packet is wholly inside the row or wholly past it: its first
+            # element speaks for it.)
+            coords = ["0"] * len(access.dims)
+            coords[rows], coords[cols] = pk.prow, f"{pk.pch} * {per_packet}"
+            self.emit_guarded(
+                self.bounds(access, tuple(coords)),
+                f"{_RUNTIME}.stg_v4_b32({self.address(access, tuple(coords))}, "
+                f"{', '.join(words)})",
+            )
+
+        self.own_packets(tile, body)
 
     def emit_carry_init(self, loop: Loop) -> None:
         for carry in loop.carries:
@@ -2893,10 +2996,11 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                     ROUTE_INPLACE,
                     ROUTE_CONVERT,
                     ROUTE_SYNC,
+                    ROUTE_EXCHANGE,
                 ):
                     raise _decline(
                         "the operand masking the partial last trip of a"
-                        " varying-bound loop takes no pass route"
+                        " varying-bound loop is written by no pass"
                     )
         self.emit("md_tidx, _, _ = cute.arch.thread_idx()")
         self.name_depth["md_tidx"] = 0
@@ -2909,6 +3013,11 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         cprs = {tile.cpr for tile in self.tiles.values()}
         cprs |= {tile.raw.cpr for tile in self.tiles.values() if tile.raw is not None}
         cprs |= {tile.cpr for tile in self.derived_tiles.values()}
+        cprs |= {
+            self.staging[store.access.node].cpr
+            for store in self.plan.element_stores
+            if store.access.dtype.itemsize == 1
+        }
         # The derived passes walk eight-element groups of their source rows.
         cprs |= {
             self.pass_grid(operand)[1] // 8
@@ -3302,9 +3411,27 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
     def masked(self, dot: Dot, operand: Operand, coords: Coords, value: str) -> str:
         """``value`` (the operand element at ``coords`` of the operand value)
         zeroed where its K position is at or past the loop bound."""
-        end = self.bound_mask_end(dot, operand)
-        if end is None:
+        if self.bound_mask_end(dot, operand) is None:
             return value
+        return self.below_bound(dot, operand, coords, value)
+
+    def masked_tile(
+        self, dot: Dot, operand: Operand, coords: Coords, value: str
+    ) -> str:
+        """``masked`` for a pass that writes a tile of its own from the source: also
+        the operand whose partner masks is zeroed here.  ``emit_bound_tail_zero``
+        clears tiles that hold a tensor's rows, before the product reads them, and
+        would come to this one's source too late."""
+        if dot.node not in self.plan.bound_masks or dot.k not in operand.dims:
+            return value
+        return self.below_bound(dot, operand, coords, value)
+
+    def below_bound(
+        self, dot: Dot, operand: Operand, coords: Coords, value: str
+    ) -> str:
+        """``value``, the element of ``operand`` at its ``coords``, zeroed where it
+        lies at or past the bound of the loop over the K of ``dot``."""
+        end = self.end_var(self.program.loops[dot.k.loop])
         position = operand.dims.index(dot.k)
         k = f"({self.axis_base(dot.k)} + {coords[position]})"
         # Both branches of the DSL's conditional expression must share a type.
@@ -4385,6 +4512,8 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         access = step.access
         positions = access.tile_positions
         self.hoist_scalars(step.value)
+        # (What the block computes is visible in the block alone.)
+        self.evaluator.push()
         with self.nest(f"if {self.vec_owner(slot)}:"):
             for atom, half in self.vec_regs(slot):
                 self.evaluator.vec_reg = (atom, half)
@@ -4399,6 +4528,7 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                     self.bounds(access, tuple(element)),
                     f"{_RUNTIME}.{SCALAR_STORES[access.dtype]}({address}, {value})",
                 )
+        self.evaluator.pop()
 
     def emit_derived(self, step: Derived) -> None:
         """Materialize a derived fragment: evaluate its pointwise DAG per
@@ -4468,7 +4598,14 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                         self.set_tile_leaf(access, 1, hi)
                     lanes = tuple(
                         _Lane(
-                            self.frag_coords(step.node, layout, am, an, 2 * half + bit),
+                            self.frag_coords(
+                                step.node,
+                                layout,
+                                am,
+                                an,
+                                2 * half + bit,
+                                step.transposed,
+                            ),
                             bit,
                             (am, an, 2 * half + bit),
                         )

@@ -165,7 +165,6 @@ def test_column_vectors_that_do_not_cover_the_rows_are_not_admitted():
             torch.empty(1024, dtype=torch.bfloat16)[::2],
         ):
             bound = linear_t._bind_isolated(_args(bias))
-            with pytest.raises(
-                helion.exc.BackendUnsupported, match="non-whitelisted fused epilogues"
-            ):
+            assert not bound.config_spec.tcgen05.search_enabled
+            with pytest.raises(helion.exc.InvalidConfig, match="tcgen05-enabled"):
                 bound.to_code(_config(256, 2))

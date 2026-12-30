@@ -20,6 +20,7 @@ import time
 from typing import TYPE_CHECKING
 from typing import Callable
 from typing import TypeVar
+import weakref
 
 from .benchmark_prelude import PreludeFailed
 from .benchmarking import steady_graph_dispatch
@@ -28,14 +29,19 @@ from .logger import _remember_worker_message
 from .logger import match_device_out_of_memory
 from .logger import match_unrecoverable_runtime_error
 from .logger import runtime_error_message
-from .process_utils import signal_process_tree
-from .process_utils import start_isolated_process_group
+from .process_utils import SupervisedWorker
+from .process_utils import close_worker_pipe
+from .process_utils import pause_collection_for_fork
+from .process_utils import release_retired_supervisors
+from .process_utils import worker_pipe
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from multiprocessing.connection import Connection
 
     from .benchmark_provider import IsolatedBenchmarkTiming
+
+    _Process = SupervisedWorker | mp.process.BaseProcess
 
 _T = TypeVar("_T")
 
@@ -69,22 +75,23 @@ _SHUTDOWN_TIMEOUT_SECONDS = 5.0
 # after a shutdown. It ignores their devices, which callers leave unset
 # today: a worker killed on one device would make the workers on others wait
 # and rerun as well.
-_exiting: list[mp.process.BaseProcess] = []
+_exiting: list[_Process] = []
 _exiting_lock = threading.Lock()
 
 
-def _poll_until_reaped(process: mp.process.BaseProcess, deadline: float) -> None:
-    """Poll ``process`` every 10 ms until it is reaped (``is_alive`` reaps it
-    with ``WNOHANG``) or ``time.monotonic()`` reaches ``deadline``."""
-    while process.is_alive() and time.monotonic() < deadline:
-        time.sleep(0.01)
+def _reaped(process: _Process) -> bool:
+    if isinstance(process, SupervisedWorker):
+        if not process.wait():
+            return False
+        process.close()
+    return process.exitcode is not None
 
 
 def _prune_exiting() -> bool:
     """Forget the workers of ``_exiting`` that have been reaped; returns
     whether any remain."""
     with _exiting_lock:
-        _exiting[:] = [process for process in _exiting if process.exitcode is None]
+        _exiting[:] = [process for process in _exiting if not _reaped(process)]
         return bool(_exiting)
 
 
@@ -92,20 +99,26 @@ def _reap_exiting() -> bool:
     """Wait up to ``_REAP_TIMEOUT_SECONDS`` for the workers of ``_exiting``
     to be reaped, then forget them; returns whether one was still exiting by
     then.  Such a worker is stuck, and waiting for it again would stall every
-    later start and rerun as long.  Multiprocessing still joins it, without
-    a timeout, at interpreter exit: a teardown that never finishes blocks the
-    exit, outside any test timeout."""
+    later start and rerun as long. Closing a supervisor tells it to give
+    up too after a final bounded wait."""
     with _exiting_lock:
         exiting = list(_exiting)
     deadline = time.monotonic() + _REAP_TIMEOUT_SECONDS
-    for process in exiting:
-        _poll_until_reaped(process, deadline)
-    with _exiting_lock:
-        _exiting[:] = [process for process in _exiting if process not in exiting]
-    return any(process.exitcode is None for process in exiting)
+    # Other threads may also be pruning or waiting for these workers.
+    # Hold the lock only for nonblocking reads of the supervisor pipes.
+    while True:
+        with _exiting_lock:
+            remaining = [p for p in exiting if p in _exiting and not _reaped(p)]
+            if not remaining or time.monotonic() >= deadline:
+                _exiting[:] = [p for p in _exiting if p not in exiting]
+                for process in remaining:
+                    if isinstance(process, SupervisedWorker):
+                        process.close()
+                return bool(remaining)
+        time.sleep(0.01)
 
 
-def _wait_for_exit(process: mp.process.BaseProcess, timeout: float) -> bool:
+def _wait_for_exit(process: _Process, timeout: float) -> bool:
     """Wait up to ``timeout`` seconds for ``process`` to exit, reaping it once
     it has; returns whether it runs no more code by then.
 
@@ -115,11 +128,17 @@ def _wait_for_exit(process: mp.process.BaseProcess, timeout: float) -> bool:
     CUDA context on a loaded GPU held for over a minute.  This polls instead,
     so a process reaped while a descendant that inherited the sentinel holds
     it open returns at once too.  A process whose sentinel has closed by the
-    deadline is exiting and counts as exited (``_exiting``): multiprocessing
-    reaps it once the exit completes (at the next ``Process.start``, or at
-    interpreter exit, which then waits for it).
+    deadline is exiting and counts as exited (``_exiting``). On POSIX the
+    supervisor watches both the sentinel and the child's exit. With
+    waitid it retains the child's identity for the final group signal.
     """
-    _poll_until_reaped(process, time.monotonic() + timeout)
+    if isinstance(process, SupervisedWorker):
+        if process.wait(timeout):
+            return process.state != "lost"
+        return process.exiting
+    deadline = time.monotonic() + timeout
+    while process.is_alive() and time.monotonic() < deadline:
+        time.sleep(0.01)
     return process.exitcode is not None or bool(
         mp_connection.wait([process.sentinel], 0)
     )
@@ -136,8 +155,6 @@ def _set_pdeathsig() -> None:
 
 
 def _worker_loop(connection: Connection, device: int | None) -> None:
-    start_isolated_process_group()
-    _set_pdeathsig()
     if device is not None:
         os.environ["CUDA_VISIBLE_DEVICES"] = str(device)
     # The first job's graphs would otherwise be captured in the fast dispatch
@@ -370,7 +387,7 @@ class BenchmarkWorkerDied(BenchmarkSubprocessError):
 
 
 class BenchmarkWorkerUnkillable(BenchmarkSubprocessError):
-    """A worker remained alive after the bounded SIGKILL wait.
+    """The worker outlasted the SIGKILL wait or its supervisor was lost.
 
     ``fn_index`` is the position in the provider's batch of the candidate
     that worker last ran (set by ``benchmark_isolated`` and ``benchmark``),
@@ -390,6 +407,18 @@ class BenchmarkWorkerUnkillable(BenchmarkSubprocessError):
 
     fn_index: int | None = None
     batch_results: Sequence[IsolatedBenchmarkTiming] = ()
+
+
+def _abandon_worker(
+    owner: int, process: SupervisedWorker, connection: Connection
+) -> None:
+    # The fork registry holds the connections open. If the caller drops
+    # its worker without shutdown, explicitly let the supervisor go.
+    if os.getpid() == owner:
+        try:
+            close_worker_pipe(connection)
+        finally:
+            process.retire()
 
 
 class BenchmarkWorker:
@@ -416,7 +445,8 @@ class BenchmarkWorker:
         self.log = log
         # Seconds the most recent start took until the worker reported ready.
         self.last_start_seconds: float | None = None
-        self._process: mp.process.BaseProcess | None = None
+        self._process: _Process | None = None
+        self._finalizer: weakref.finalize | None = None
         self._parent_connection: Connection | None = None
         self._lock = threading.Lock()
         self._fatal_error: str | None = None
@@ -428,7 +458,11 @@ class BenchmarkWorker:
         self._retry_after_jobs = 1
 
     def alive(self) -> bool:
-        return self._process is not None and self._process.is_alive()
+        with self._lock:
+            process = self._process
+            if isinstance(process, SupervisedWorker):
+                return not process.wait()
+            return process is not None and process.is_alive()
 
     def run(
         self,
@@ -551,15 +585,14 @@ class BenchmarkWorker:
                 armed.start()
             return time.monotonic() + seconds
 
-        deadline = arm(compile_timeout if phased else timeout)
+        reply_received = False
         try:
+            deadline = arm(compile_timeout if phased else timeout)
             try:
                 connection.send(job)
             except (BrokenPipeError, OSError) as e:
                 if timed_out.is_set():
-                    self._kill_if_current(process, connection)
                     raise timeout_error() from e
-                self._kill_if_current(process, connection)
                 raise BenchmarkWorkerDied("failed to send job to worker") from e
 
             while True:
@@ -567,14 +600,11 @@ class BenchmarkWorker:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0 or not connection.poll(remaining):
                         timed_out.set()
-                        self._kill_if_current(process, connection)
                         raise timeout_error()
                     message = connection.recv()
                 except (EOFError, OSError) as e:
                     if timed_out.is_set():
-                        self._kill_if_current(process, connection)
                         raise timeout_error() from e
-                    self._kill_if_current(process, connection)
                     raise BenchmarkWorkerDied(
                         "worker pipe closed before sending result"
                         + (" during compile and first call" if compiling else "")
@@ -586,6 +616,7 @@ class BenchmarkWorker:
                         deadline = arm(timeout)
                     continue
                 result = message
+                reply_received = True
                 break
         finally:
             with completion_lock:
@@ -593,8 +624,14 @@ class BenchmarkWorker:
                 if timer is not None:
                     timer.cancel()
 
+            # The watchdog leaves the job pipe to this thread. Release it
+            # even when serialization or a signal raised during the job.
+            # An interrupted wait can leave a reply in the pipe that
+            # the next call would mistake for its own.
+            if not reply_received or timed_out.is_set():
+                self._kill_if_current(process, connection)
+
         if timed_out.is_set():
-            self._kill_if_current(process, connection)
             raise timeout_error()
 
         if isinstance(result, _WorkerFailure):
@@ -658,12 +695,84 @@ class BenchmarkWorker:
 
     def shutdown(self) -> None:
         process, connection = self._process, self._parent_connection
-        if process is not None and process.is_alive() and connection is not None:
+        if process is not None and self.alive() and connection is not None:
             with contextlib.suppress(Exception):
                 connection.send(None)
                 _wait_for_exit(process, _SHUTDOWN_TIMEOUT_SECONDS)
         self._kill()
         self._raise_if_unusable()
+
+    def _start_supervisor(self, deadline: float) -> None:
+        """Fork outside the main thread, where a Python signal handler
+        cannot interrupt multiprocessing before it records the pid.
+
+        The launcher owns both the supervisor and the job pipe until the
+        caller accepts them. An interrupt or deadline can abandon a start
+        even while a fork hook waits for a lock held by this thread.
+        """
+        complete = threading.Event()
+        decided = threading.Event()
+        accepted = False
+        result: list[tuple[SupervisedWorker, Connection]] = []
+        errors: list[BaseException] = []
+
+        def launch() -> None:
+            connection = None
+            process = None
+            try:
+                release_retired_supervisors(timeout=0.0)
+                with worker_pipe() as (connection, child):
+                    process = SupervisedWorker(
+                        "spawn", _worker_loop, (self.device,), job_pipe=child
+                    )
+                    if decided.is_set():
+                        return
+                    process.start(collection_paused=True)
+                result.append((process, connection))
+            except BaseException as error:
+                errors.append(error)
+            finally:
+                complete.set()
+                decided.wait()
+                if not accepted and process is not None:
+                    assert connection is not None
+                    close_worker_pipe(connection)
+                    process.close(timeout=1.0)
+
+        try:
+            with pause_collection_for_fork(deadline=deadline) as acquired:
+                if not acquired:
+                    raise self._start_timeout_error()
+                threading.Thread(target=launch, daemon=True).start()
+                if not complete.wait(max(0.0, deadline - time.monotonic())):
+                    raise self._start_timeout_error()
+            if errors:
+                raise errors[0]
+            process, connection = result[0]
+            self._finalizer = weakref.finalize(
+                self, _abandon_worker, os.getpid(), process, connection
+            )
+            self._process = process
+            self._parent_connection = connection
+            accepted = True
+        finally:
+            try:
+                if not accepted:
+                    # An interrupt may have installed only some of the
+                    # fields. The launcher still owns both resources.
+                    self._process = None
+                    self._parent_connection = None
+                    if self._finalizer is not None:
+                        self._finalizer.detach()
+                        self._finalizer = None
+            finally:
+                decided.set()
+
+    def _start_timeout_error(self) -> BenchmarkWorkerDied:
+        return BenchmarkWorkerDied(
+            f"benchmark worker did not start within {self.start_timeout:g}s "
+            "(HELION_AUTOTUNE_WORKER_START_TIMEOUT)"
+        )
 
     def _start(self) -> float:
         """Spawn the worker and wait for its ready report; returns the
@@ -677,41 +786,53 @@ class BenchmarkWorker:
         killed and raises ``BenchmarkWorkerDied``.
         """
         self._raise_if_unusable()
+        if self._process is not None:
+            # It died between calls. Release its supervisor and job pipe
+            # before replacing it, and refuse a replacement on lost contact.
+            self._kill()
+            self._raise_if_unusable()
         if _reap_exiting():
             (self._log_warning or self.log)(
                 "A killed benchmark worker is still exiting after "
                 f"{_REAP_TIMEOUT_SECONDS:g}s more; the next one starts beside "
                 "it, and the candidates it times may measure slow"
             )
-        context = mp.get_context("spawn")
-        parent_connection, child_connection = context.Pipe(duplex=True)
-        process = context.Process(
-            target=_worker_loop,
-            args=(child_connection, self.device),
-            daemon=True,
-        )
         started = time.monotonic()
-        process.start()
-        child_connection.close()
-        self._process = process
-        self._parent_connection = parent_connection
+        deadline = started + self.start_timeout
+        if os.name == "posix":
+            self._start_supervisor(deadline)
+        else:
+            with worker_pipe() as (parent_connection, child_connection):
+                process = mp.get_context("spawn").Process(
+                    target=_worker_loop,
+                    args=(child_connection, self.device),
+                    daemon=True,
+                )
+                process.start()
+                self._process = process
+                self._parent_connection = parent_connection
+        process = self._process
+        parent_connection = self._parent_connection
+        assert process is not None and parent_connection is not None
         self._jobs_succeeded = 0
-        if not parent_connection.poll(self.start_timeout):
-            self._kill()
-            self._raise_if_unusable()
-            raise BenchmarkWorkerDied(
-                f"benchmark worker did not start within {self.start_timeout:g}s "
-                "(HELION_AUTOTUNE_WORKER_START_TIMEOUT)"
-            )
         try:
+            if not parent_connection.poll(max(0.0, deadline - time.monotonic())):
+                raise self._start_timeout_error()
             report = parent_connection.recv()
-        except (EOFError, OSError) as e:
+            assert report == _PhaseReport(PHASE_READY), report
+        except BaseException as error:
             self._kill()
             self._raise_if_unusable()
-            raise BenchmarkWorkerDied(
-                "benchmark worker exited before it was ready"
-            ) from e
-        assert report == _PhaseReport(PHASE_READY), report
+            if isinstance(error, (EOFError, OSError)):
+                detail = (
+                    f": {process.start_error}"
+                    if isinstance(process, SupervisedWorker) and process.start_error
+                    else ""
+                )
+                raise BenchmarkWorkerDied(
+                    f"benchmark worker exited before it was ready{detail}"
+                ) from error
+            raise
         seconds = time.monotonic() - started
         self.last_start_seconds = seconds
         self.log(f"Benchmark worker ready in {seconds:.1f}s")
@@ -719,7 +840,7 @@ class BenchmarkWorker:
 
     def _kill_if_current(
         self,
-        process: mp.process.BaseProcess,
+        process: _Process,
         connection: Connection,
         *,
         raise_on_failure: bool = True,
@@ -736,7 +857,7 @@ class BenchmarkWorker:
             # waiting thread still owns this connection and must close it.
             if close_connection:
                 with contextlib.suppress(Exception):
-                    connection.close()
+                    close_worker_pipe(connection)
             fatal_error = self._fatal_error
         if raise_on_failure and fatal_error is not None:
             raise BenchmarkWorkerUnkillable(fatal_error)
@@ -751,11 +872,19 @@ class BenchmarkWorker:
         exited = True
         if process is not None:
             with contextlib.suppress(Exception):
-                signal_process_tree(process, signal.SIGKILL)
+                process.kill()
             exited = _wait_for_exit(process, _REAP_TIMEOUT_SECONDS)
         if close_connection and connection is not None:
             with contextlib.suppress(Exception):
-                connection.close()
+                close_worker_pipe(connection)
+        if isinstance(process, SupervisedWorker):
+            if not exited or process.state != "running":
+                process.close(timeout=1.0)
+            if process.state == "lost" and self._fatal_error is None:
+                self._fatal_error = (
+                    f"lost the supervisor of benchmark worker pid {process.pid}; "
+                    "refusing to launch another worker"
+                )
         if process is not None and not exited:
             if self._fatal_error is None:
                 self._fatal_error = (
@@ -764,8 +893,15 @@ class BenchmarkWorker:
                     "launch another worker"
                 )
             return
-        if process is not None and process.exitcode is None:
+        if process is not None and (
+            process.state == "running"
+            if isinstance(process, SupervisedWorker)
+            else process.exitcode is None
+        ):
             with _exiting_lock:
                 _exiting.append(process)
+        if self._finalizer is not None:
+            self._finalizer.detach()
+            self._finalizer = None
         self._process = None
         self._parent_connection = None

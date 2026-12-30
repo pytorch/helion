@@ -19,6 +19,7 @@ from helion._testing.cute_codegen import cuda_metadata_trace
 from helion._testing.cute_codegen import load_generated_module
 from helion._testing.row_iota_kernels import half_row_fill
 from helion._testing.row_iota_kernels import onehot_row_update
+from helion._testing.triton_codegen import descriptor_coordinates
 from helion._testing.triton_codegen import interpret_triton_kernel
 from helion._testing.triton_codegen import (
     skip_unless_interpreter_stores_through_descriptors,
@@ -111,6 +112,90 @@ def test_descriptor_block_of_a_row_beside_its_iota(
     assert len(descriptors) == count, descriptors
     for line in descriptors:
         assert line.endswith(f"[_BLOCK_SIZE_0, {block}])"), line
+
+
+def _first_row(code: str, op: str, descriptor: str) -> str:
+    """What the one access through ``descriptor`` computes for its box's first row."""
+    ((row, _),) = descriptor_coordinates(code, op, descriptor=descriptor)
+    name = re.search(r"index_\d+", row)
+    assert name is not None, row
+    value = re.search(rf"^ *{name[0]} = (.*)$", code, re.MULTILINE)
+    assert value is not None, code
+    return value[1]
+
+
+def test_a_long_rolled_loop_starts_its_boxes_in_the_ranges_dtype(
+    sm90_descriptors: None,
+) -> None:
+    # Such a loop counts in int64, where the int32 range of its rows wraps. Without the
+    # casts, row 16 reads row 2**32 of ``part`` instead of row 0, and row 2**32 + 5 reads
+    # nothing through the widened range, where it is row 0 of ``wide``. The box of a sum
+    # that is widened does not follow the loop yet, as the sum can wrap inside a chunk.
+    @helion.kernel(backend="triton", static_shapes=True)
+    def add_rows(row, part, wide, sums, total):
+        x = row.expand((1 << 32) + 8, -1)
+        for col in hl.tile(x.size(1), block_size=4):
+            rows = hl.arange(x[:, col].size(0), dtype=torch.int32)
+            moved = rows + 2147483640 + 2147483640
+            here = (moved >= 0) & (moved < 8)
+            y = hl.load(part, [moved, col], extra_mask=here[:, None])
+            here = (rows >= 5) & (rows < 13)
+            y = y + hl.load(sums, [(rows - 5).to(torch.int64), col], here[:, None])
+            rows = rows.to(torch.int64) - 5
+            y = y + hl.load(wide, [rows, col], extra_mask=here[:, None])
+            total[col] = (y + x[:, col]).sum(0)
+
+    args = (torch.zeros(1, 8), *(torch.zeros(8, 8) for _ in range(3)), torch.empty(8))
+    bound = cpu_bind(add_rows, args)
+    config = bound.config_spec.default_config().config
+    slots = len(config["indexing"])
+    config |= {"reduction_loops": [8], "indexing": ["tensor_descriptor"] * slots}
+    code = bound.to_code(helion.Config(**config))
+    start = "tl.cast(roffset_1, tl.int32)"
+    far = "tl.cast(2147483640, tl.int32)"
+    assert _first_row(code, "load", "part_desc") == f"{start} + {far} + {far}"
+    # The range wraps in int32 before it is widened.
+    assert _first_row(code, "load", "wide_desc") == f"{start} - tl.cast(5, tl.int64)"
+    assert _first_row(code, "load", "sums_desc") == "0 - 5"
+
+
+@pytest.mark.parametrize("start", [0, -16])
+def test_a_range_over_a_rolled_reduction_dim_starts_at_its_chunk(
+    sm90_descriptors: None, tmp_path: Path, start: int
+) -> None:
+    # Each iteration of the rolled loop reads its own rows of ``part`` and stores its own
+    # rows of ``out``. Without the loop's offset in the origins of the two descriptors,
+    # each one reads and stores the first rows again.
+    @helion.kernel(backend="triton", static_shapes=True)
+    def add_rows(x, part, out, total, start: hl.constexpr):
+        for col in hl.tile(x.size(1), block_size=4):
+            rows = hl.arange(x[:, col].size(0))
+            moved = rows + start
+            y = hl.load(part, [moved, col], extra_mask=(moved >= 0)[:, None])
+            y = y + x[:, col]
+            hl.store(out, [rows, col], y)
+            total[col] = y.sum(0)
+
+    x = torch.arange(48 * 8).reshape(48, 8).to(torch.float32)
+    part = 1000.0 + torch.arange(48 * 8).reshape(48, 8)
+    padded = torch.cat((torch.zeros(-start, 8), part))[:48]
+    out, total = torch.empty_like(x), torch.empty(8)
+    args = (x, part, out, total, start)
+    bound = cpu_bind(add_rows, args)
+    config = bound.config_spec.default_config().config | {"reduction_loops": [8]}
+    slots = len(config["indexing"])
+    code = bound.to_code(
+        helion.Config(**config | {"indexing": ["tensor_descriptor"] * slots})
+    )
+    assert "for roffset_1 in" in code
+    assert "part_desc.load([" in code
+    assert _first_row(code, "store", "out_desc") == "tl.cast(roffset_1, tl.int32)"
+    skip_unless_interpreter_stores_through_descriptors()
+    path = tmp_path / "add_rows.py"
+    path.write_text(code)
+    load_generated_module(path).add_rows(*args, _launcher=interpret_triton_kernel)
+    torch.testing.assert_close(out, x + padded, rtol=0, atol=0)
+    torch.testing.assert_close(total, (x + padded).sum(0), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("reduction_loop", [None, 64])

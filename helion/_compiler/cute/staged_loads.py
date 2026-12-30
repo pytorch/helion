@@ -18,17 +18,29 @@ issuing loads in waves before storing them into shared memory to overlap global
 memory latency, meets at one barrier, and each load reads its element from the
 image.
 
-Three choices make the image cheap to read:
+Four choices make the image cheap to read:
 
 * The index.  A load's address is a sum of ``index * stride`` terms; the
   terms whose stride is a multiple of S give the element's image row, the
   others its column, so the image index is a sum of the same indices with
-  other coefficients: no division per element.
+  other coefficients: no division per element.  A term that every thread
+  shares and whose stride is above S (a batch index) moves the box, not an
+  element in it: for masked and batch-loop loads it goes to the box's base,
+  one that starts inside a row only where every launch has all tensors at the
+  addresses of the trace, modulo a packet (``addresses_are_traced``).
+* The reads.  A thread whose loads are one aligned run of an image row, of
+  at most 64 bytes, in rows of 1, 2, 4, 8, ... packets (``_read_strip``),
+  reads them right after the barrier as 16-byte packets, and each load picks
+  its element from those registers by the variable of its loop.  That unrolls the
+  loop, and with it the shared memory of a reduction in it: where this does not fit
+  beside the images, the loads read the image value by value.
 * The swizzle.  For vector fills (4, 8, or 16 bytes), chunk ``c`` of row ``r``
   sits at ``c ^ ((r >> s) & (C - 1))`` (C chunks a row), with the shift ``s``
   (or none) under which the warp's reads of every load touch the fewest
-  shared-memory wavefronts.  For scalar fills (``width == 1``), a padded row
-  stride eliminates bank conflicts when the padded image fits the budget.
+  shared-memory wavefronts.  A strip read takes the ``s`` that spreads eight
+  packets of a warp over the banks.  For scalar fills (``width == 1``), a
+  padded row stride eliminates bank conflicts when the padded image fits the
+  budget.
 * The warp.  A kernel without warp-level collectives computes nothing that
   depends on which hardware thread holds which coordinates, so the pass may
   relabel the CTA's threads (a bijection of the linear thread id onto the
@@ -36,6 +48,32 @@ Three choices make the image cheap to read:
   thread axes under which the warp-level stores touch the fewest 128-byte
   lines, the store packets' axis fastest.  The fill then reads, and the
   stores write, whole lines per warp instruction.
+
+Beside a reduction (``reductions``).  In
+
+    for tile_y, tile_x in hl.tile([Y, X]):
+        product = a[tile_y, tile_x, :] * b[tile_y, tile_x, :]
+        out[tile_y, tile_x] = torch.sum(product, -1)
+
+with ``b`` contiguous along ``tile_x``, the loads of ``b`` read the image and
+those of ``a`` stay packets along the sum.  Five things differ from a copy:
+
+* The threads keep their coordinates.  ``warp_reduction_sum`` adds up the
+  threads that a warp holds: relabeled, it would mix two rows.
+* One limit serves the masks of all lanes (``_LaneBounds``).
+* The reads need no mask where the kernel puts a zero for a false one.  The
+  fill leaves zeros where it loads nothing, so
+
+      load = (b.iterator + ...).load() if mask_2 else cutlass.BFloat16(0)
+
+  becomes ``load = (image + ...).load()``.
+* Rows of 112 elements without a gap are no box to a tile of 128: its last 16
+  lanes would read the next row.  The box then holds what the lanes read under
+  their masks, and the reads keep the masks.
+* No image of a load is left out for speed.  The limits below for tiles of whole
+  rows (their length, a batch loop, a mask, another image ahead) were timed on
+  copies.  Beside a sum the loads that an image replaces step from row to row, and a
+  box of one row, a tensor that is not transposed, gets none.
 
 Soundness.  The pass replaces the loads of one or more tensors ``T`` — and
 optionally stages uncoalesced scalar stores of one or more disjoint output
@@ -57,7 +95,11 @@ only when it proves, for the generated body:
   no early ``return`` or other irregular control flow, no barrier, shared
   memory or warp collective, and every other call is a load, a store, one
   the relocation proofs call pure or a packed call of paired lanes
-  (``staged_stores.effect_free_call``).
+  (``staged_stores.effect_free_call``).  Beside a reduction it may also hold
+  the register arrays of a row that is read twice and the reductions of a CTA
+  (``_reduces_in_the_cta``).  Those with shared memory have it to themselves,
+  behind barriers that every thread reaches, and the image gets what they leave
+  of the budget.
 * Footprint and bounds.  The body is run symbolically over the thread block as
   ``cute_staged_store``'s proof runs it.  Every load's element offset must be
   the same combination of CTA-uniform symbols plus a per-thread number, and
@@ -67,9 +109,18 @@ only when it proves, for the generated body:
   mask item equivalent to an exact upper bound ``row < R_max`` or
   ``col < C_max`` (via ``_match_axis_bound`` or ``_match_const_bool_bound``),
   and the fill predicates every packet or element with those exact bounds so
-  the fill reads only elements the original kernel reads.  Every CTA's box
+  the fill reads only elements the original kernel reads.  Beside a reduction
+  ``_LaneBounds`` finds the bounds over all lanes, and the box may hold only
+  what the loads read under their masks, which then stay on them.  Every CTA's box
   starts on a ``fill_bytes`` boundary of ``T``, whose base is proven aligned;
   single-row boxes (``R == 1``) stage only with unmasked 16-byte packets.
+  A tile that is one contiguous run (whole rows of ``T``) is a box of those
+  rows, not a single row, where every launch has all tensors at the addresses of
+  the trace, modulo a packet, the rows are whole packets of more than 32 bytes
+  together (``_holds_rows``), and the image is not one for each trip of a
+  batch loop.  A mask may cut such a tile off where at most two threads of a
+  warp, on average, read from one cache line and, unless a thread reads its
+  values in packets, nothing but such tiles is staged.
 * Outer batch loop.  When every load of ``T`` sits inside a single static
   top-level ``for var in range(B):`` loop with ``CTA_count * B <= _MAX_BLOCKS``,
   the proof treats ``var`` as a CTA-uniform symbol over ``0 .. B - 1`` (while
@@ -84,17 +135,22 @@ only when it proves, for the generated body:
   remaining shared-memory budget, shares the same staging scope, thread axis
   order, and CTA order, and has its symbols defined before the earliest fill
   point stages together under one shared barrier, thread relabeling, and CTA
-  reordering.
+  reordering.  Behind another image, a tile of whole rows also needs a warp
+  whose threads read, on average, at most two to a cache line.
 * Index.  Each term of every load's address is ``index * stride`` with a
   proven stride, or a stride-1 index; the row part of the offset divides by
   S exactly, and for every thread of every load its row and column lie in the
-  box.  Every integer of the proof and of the staged code stays within signed
-  32 bits at every CTA (and batch iteration), as ``cute_staged_store`` requires.
+  box.  A load that picks its element from a packet reads that row and column
+  for every thread, under the values its loop variables hold there.  Every
+  integer of the proof and of the staged code stays within signed 32 bits at
+  every CTA (and batch iteration), as ``cute_staged_store`` requires.
 
 Anything else declines (dynamic shapes, unsupported masks, a footprint with
 holes, a tensor the kernel also writes), and the body is left as it was.  The
-staged kernel reads and writes the same values and computes the same results;
-only the instructions that read staged inputs or write staged outputs change.
+staged kernel reads and writes the same values and computes the same results but
+for FMA contraction (ptxas may fuse a product and a sum in one of the two forms
+only); a thread's packet reads of the image also move above its lane loop, which
+unrolls to index the resulting registers.
 """
 
 from __future__ import annotations
@@ -108,20 +164,26 @@ from typing import cast
 import numpy as np
 import torch
 
+from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ._ast_pass_utils import call_path_str
+from ._ast_pass_utils import is_cta_reduce_call
 from ._ast_pass_utils import is_name_assign
+from ._ast_pass_utils import loop_target_names
 from ._ast_pass_utils import names_stored_or_deleted
 from .cache_policy_loads import MASKED_PACKET_LOAD_HELPERS
 from .cache_policy_loads import element_packet_policy
 from .emitters.lane_packets import _CUTE_VECTOR_UNROLL_CARRIER
+from .emitters.lane_packets import _cute_unroll_vec_extract
 from .literal_offset_loads import _stride_reference
+from .literal_offset_loads import strip_int_cast
 from .packet_access import is_store_call
 from .packet_access import match_packet_access
 from .packet_access import render_masked_packet_load
 from .packet_access import render_packet_load
 from .packet_access import store_pointer
 from .packet_access import vector_type_source
+from .reduce_call import ReduceScope
 from .staged_stores import _INDEX_RANGE
 from .staged_stores import _LOOP_CALLS
 from .staged_stores import _PDL_CALLS
@@ -159,24 +221,38 @@ if TYPE_CHECKING:
 # Shared-memory banks and their width, and the lines the stores are counted in.
 _BANKS = 32
 _BANK_BYTES = 4
+_SECTOR_BYTES = 32
 _LINE_BYTES = 128
 _WARP = 32
 
 
 _BATCH_LOAD_BYTES = 64
 
+# The reductions over threads of one CTA that ``is_cta_reduce_call`` leaves out.
+# ``select_native_warp_reductions`` writes the last three, with ``redux.sync``.
+_MORE_CTA_REDUCES = frozenset(
+    {
+        ReduceScope.SHARED_COLUMNS.helper,
+        ReduceScope.SHARED_TWO_STAGE_FRAGMENT.helper,
+        "_cute_warp_reduce_max_redux",
+        "_cute_warp_reduce_min_redux",
+        "_cute_warp_reduce_or_redux",
+    }
+)
+
 
 @dataclasses.dataclass(frozen=True)
 class _Load:
     """One execution of a staged load or store statement by every thread: its
     terms (the index expression and stride of each, the stride 1 for a bare
-    index), the value of each term, and the evaluated mask (None when
-    unmasked)."""
+    index), the value of each term, the evaluated mask (None when unmasked)
+    and the counted loops it ran in, outermost first, each with its trip."""
 
     site: ast.Assign | ast.Expr
     terms: tuple[tuple[ast.expr, int], ...]
     values: tuple[_Affine, ...]
     mask: _Mask | None = None
+    loops: tuple[tuple[str, int], ...] = ()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -187,6 +263,46 @@ class _Store:
     offset: _Affine
     itemsize: int
     width: int
+
+
+def _trace_lists(body: Sequence[ast.stmt]) -> frozenset[str]:
+    """The names of ``body`` that are made as ``name = []`` and otherwise only
+    appended to and read by index, so that no other name holds the same list."""
+    made: set[str] = set()
+    uses: dict[str, int] = {}
+    known: dict[str, int] = {}
+    for node in ast.walk(ast.Module(body=list(body), type_ignores=[])):
+        name = None
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and isinstance(node.value, ast.List)
+            and not node.value.elts
+        ):
+            name = node.targets[0].id
+            made.add(name)
+        elif (
+            isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Call)
+            and isinstance(func := node.value.func, ast.Attribute)
+            and func.attr == "append"
+            and isinstance(func.value, ast.Name)
+            and len(node.value.args) == 1
+            and not node.value.keywords
+        ):
+            name = func.value.id
+        elif (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.ctx, ast.Load)
+            and isinstance(node.value, ast.Name)
+        ):
+            name = node.value.id
+        elif isinstance(node, ast.Name):
+            uses[node.id] = uses.get(node.id, 0) + 1
+        if name is not None:
+            known[name] = known.get(name, 0) + 1
+    return frozenset(name for name in made if uses[name] == known[name])
 
 
 class _LoadInterpreter(_Interpreter):
@@ -206,6 +322,7 @@ class _LoadInterpreter(_Interpreter):
         strides: Mapping[tuple[str, int], int],
         constexpr_values: Mapping[str, int],
         thread_block_dims: tuple[int, int, int],
+        reductions: bool = False,
     ) -> None:
         super().__init__(
             tensor=tensor,
@@ -228,11 +345,79 @@ class _LoadInterpreter(_Interpreter):
         # thread-delta terms in ``record_pointer_access`` for warp layout.
         self.uniform_names: set[str] = set()
         self._warp_eval_values: dict[str, _Affine] = {}
+        self.reductions = reductions
+        # The values of trace-time lists: a row that is swept twice computes its
+        # indices in the first sweep and hands them to the next,
+        #     stash = []
+        #     for lane in cutlass.range_constexpr(8):
+        #         stash.append(base + lane)
+        #     for lane in cutlass.range_constexpr(8):
+        #         index = stash[lane]
+        self.lists: dict[str, list[_Value]] = {}
+        self.trace_lists: frozenset[str] = frozenset()
+
+    def run(self, body: Sequence[ast.stmt]) -> None:
+        if self.reductions:
+            self.trace_lists = _trace_lists(body)
+        super().run(body)
+
+    def forget(self, statement: ast.AST) -> None:
+        super().forget(statement)
+        for node in ast.walk(statement):
+            if isinstance(node, ast.Name):
+                self.lists.pop(node.id, None)
+
+    def _fills_list(self, statement: ast.stmt) -> bool:
+        """Whether ``statement`` makes a trace-time list or appends to one."""
+        if isinstance(statement, ast.Assign) and isinstance(statement.value, ast.List):
+            target = statement.targets[0]
+            if isinstance(target, ast.Name) and target.id in self.trace_lists:
+                self.bind(target.id, None)
+                self.lists[target.id] = []
+                return True
+        if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call):
+            func = statement.value.func
+            if (
+                isinstance(func, ast.Attribute)
+                and isinstance(func.value, ast.Name)
+                and func.value.id in self.lists
+            ):
+                self.lists[func.value.id].append(self.eval(statement.value.args[0]))
+                return True
+        return False
+
+    def evaluate(self, node: ast.AST) -> _Value:
+        if (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.value, ast.Name)
+            and node.value.id in self.lists
+        ):
+            values = self.lists[node.value.id]
+            index = self.eval(node.slice)
+            if (
+                isinstance(index, _Affine)
+                and not index.symbols
+                and isinstance(index.const, int)
+                and 0 <= index.const < len(values)
+            ):
+                return values[index.const]
+            return None
+        if self.reductions and isinstance(node, ast.IfExp):
+            # A row read in chunks of 32 loads the first packet of a chunk one
+            # chunk ahead, and none after the last chunk of 128:
+            #     for offset in range(0, 128, 32):
+            #         base = ahead
+            #         ahead = offset + 32 + thread * 8 if offset + 32 < 128 else 0
+            taken = self.decided(self.eval(node.test))
+            if taken is None:
+                return None
+            return self.evaluate(node.body if taken else node.orelse)
+        return super().evaluate(node)
 
     def _record_site(
         self, statement: ast.Assign | ast.Expr, mask: _Mask | None
     ) -> None:
-        self.steps += 1
+        self.step()
         terms = self.site_terms[id(statement)]
         values = []
         for index, stride in terms:
@@ -243,7 +428,9 @@ class _LoadInterpreter(_Interpreter):
             if scaled is None:
                 raise _Decline
             values.append(scaled)
-        self.loads.append(_Load(statement, terms, tuple(values), mask))
+        self.loads.append(
+            _Load(statement, terms, tuple(values), mask, tuple(self.loops))
+        )
 
     def bind(self, name: str, value: _Value) -> None:
         self.uniform_names.discard(name)
@@ -281,6 +468,9 @@ class _LoadInterpreter(_Interpreter):
             if store is not None:
                 self.record_store(statement.value, store)
                 return
+        if self.reductions and self._fills_list(statement):
+            self.step()
+            return
         super().execute(statement)
         if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
             target = statement.targets[0]
@@ -477,9 +667,7 @@ def _term_parts(
     stride, or ``(term, 1)`` for a term without one."""
     if isinstance(term, ast.BinOp) and isinstance(term.op, ast.Mult):
         for index, stride in ((term.left, term.right), (term.right, term.left)):
-            node = stride
-            if isinstance(node, ast.Call) and len(node.args) == 1:
-                node = node.args[0]
+            node = strip_int_cast(stride)
             reference = _stride_reference(node)
             if reference is not None:
                 # ``x.layout.stride[1]`` the binding does not prove: no site.
@@ -641,6 +829,19 @@ def _sites(
     )
 
 
+def _reduces_in_the_cta(call: ast.Call) -> bool:
+    """Whether ``call`` combines a value over threads of one CTA: with shuffles, or
+    through shared memory of its own, which the image does not touch, behind
+    barriers that all threads reach."""
+    return is_cta_reduce_call(call) or call_path_str(call.func) in _MORE_CTA_REDUCES
+
+
+def _makes_registers(call: ast.Call) -> bool:
+    """Whether ``call`` makes the register array in which a thread keeps the
+    loads of a first sweep for the next one."""
+    return call_path_str(call.func) == "cute.make_rmem_tensor"
+
+
 def _effects_allow(
     body: Sequence[ast.stmt],
     tensor: str,
@@ -650,11 +851,13 @@ def _effects_allow(
     packets: frozenset[str] | None,
     *,
     store_mode: bool = False,
+    reductions: bool = False,
 ) -> bool:
     """No call but loads, the stores of other tensors, pure ones, the packed
     calls of paired lanes (``effect_free_call`` with the body's
-    ``lane_pair_packets``), trace-time list appends and dependent-launch
-    markers; ``tensor`` named only in its staged accesses' addresses."""
+    ``lane_pair_packets``), trace-time list appends, dependent-launch markers
+    and, with ``reductions``, the reductions of a CTA and register arrays;
+    ``tensor`` named only in its staged accesses' addresses."""
     if store_mode:
         access_calls = [
             cast("ast.Call", cast("ast.Expr", site).value) for site in sites
@@ -709,6 +912,8 @@ def _effects_allow(
                 # the relocation proofs do not clear (``side_effect()``) may.
                 if call_path_str(node.func) in _PDL_CALLS:
                     continue
+                if reductions and (_reduces_in_the_cta(node) or _makes_registers(node)):
+                    continue
                 if not effect_free_call(node, packets):
                     return False
             elif isinstance(node, ast.Name) and node.id == tensor:
@@ -758,6 +963,17 @@ class _Plan:
     # the kernel's order, fastest first) and the order to run them in.
     cta_radices: tuple[int, ...] = ()
     cta_order: tuple[int, ...] = ()
+    # A proven packet-aligned run per hardware thread (see _read_strip).
+    read_strip: tuple[ast.For, str, int] | None = None
+    # For a contiguous run (whole rows, or one row): whether a warp has more than two
+    # threads for each cache line that a load of it touches, which takes no image.
+    coalesced_run: bool = False
+    # The image holds zeros wherever the mask of a load is false: its packets
+    # were loaded under the same bounds, and a packet not loaded is zero.
+    zero_outside: bool = False
+    # The packets in a row of the image that the swizzle takes turns among, more
+    # than the row holds where a gap makes them a power of two.
+    swizzle_chunks: int = 1
 
 
 class _LoopGrid(_Grid):
@@ -819,6 +1035,63 @@ def _outer_batch_loop(
     if trips <= 1:
         return None
     return idx, loop, loop.target.id, trips
+
+
+def _picks_a_register(loop: ast.For) -> bool:
+    """Whether ``regs[i]`` in the body of ``loop``, with ``i`` its variable,
+    is the register of the loop's trip: nothing in the body binds ``i`` again,
+    neither a statement (``i = i + 1``) nor a nested loop."""
+    body = ast.Module(body=loop.body, type_ignores=[])
+    bound = names_stored_or_deleted(body)
+    bound.update(target.id for target in loop_target_names(body))
+    return isinstance(loop.target, ast.Name) and loop.target.id not in bound
+
+
+def _read_strip(
+    body: Sequence[ast.stmt],
+    sites: Sequence[ast.Assign | ast.Expr],
+    loads: Sequence[_Load],
+    constexpr_values: Mapping[str, int],
+    linear: np.ndarray,
+    rows: int,
+    length: int,
+    image_rows: Sequence[np.ndarray],
+    image_cols: Sequence[np.ndarray],
+    width: int,
+) -> tuple[ast.For, str, int] | None:
+    """One aligned strip of the staged input per thread, in lane order: the
+    lane loop, its variable and its trips.
+
+    With 32 threads along x and 2 along y, each computing 16 bf16 y's (8 of
+    fp32), out[y, x] = f(a[x, y]) can use two 16-byte shared loads per thread
+    instead of sixteen scalar loads. Check the *executed* addresses: a
+    strided lane loop can cover the same box with y = thread_y + 2*lane
+    rather than 16*thread_y + lane. Reading the same two packets for that
+    loop would give thread 0 y=1 instead of y=2 on its second iteration.
+    The code reads strip[lane // 8][lane % 8]: ``lane`` is the value of the
+    loop's variable at the load.  It reads the packets of every trip, also of
+    those that load nothing (``if i < 8:`` around the load), so the strips
+    together are the whole image and no more.
+    """
+    outer = _outer_batch_loop(body, sites, constexpr_values)
+    if outer is None:
+        return None
+    _, loop, lane, count = outer
+    if (
+        not _picks_a_register(loop)
+        or count % width
+        or count * (PACKET_BYTES // width) > _BATCH_LOAD_BYTES
+        or linear.size * count != rows * length
+    ):
+        return None
+    row = linear % rows
+    col = linear // rows * count
+    if not all(
+        np.array_equal(r, row) and np.array_equal(c, col + dict(load.loops)[lane])
+        for load, r, c in zip(loads, image_rows, image_cols, strict=True)
+    ):
+        return None
+    return loop, lane, count
 
 
 def _linear_ids(interpreter: _LoadInterpreter, order: Sequence[int]) -> np.ndarray:
@@ -1102,7 +1375,193 @@ def _extract_box_bounds(
     return first
 
 
-def _prove(
+def _holds_rows(loads: Sequence[_Load], length: int, itemsize: int) -> bool:
+    """Whether rows of ``length`` values are whole packets, longer than a sector, and
+    hold the columns of every load, which are the terms that do not step over rows."""
+    row_bytes = length * itemsize
+    if row_bytes % PACKET_BYTES or row_bytes <= _SECTOR_BYTES:
+        return False
+    columns = [
+        np.asarray(
+            sum(
+                value.const
+                for (_, stride), value in zip(load.terms, load.values, strict=True)
+                if stride % length
+            )
+        )
+        for load in loads
+    ]
+    first = min(int(column.min()) for column in columns)
+    return max(int(column.max()) for column in columns) - first < length
+
+
+def _lanes_that_read(load: _Load, shape: tuple[int, ...], grid: _Grid) -> np.ndarray:
+    """The threads whose mask of ``load`` holds in some CTA, as far as each part of
+    the mask alone tells."""
+    lanes = np.ones(shape, dtype=bool)
+    for item in load.mask or ():
+        if isinstance(item, _Bound):
+            added = grid.combination(item.value.symbols)
+            item = (
+                item.value.const + int(added.min()) < 0
+                if item.less
+                else item.value.const + int(added.max()) >= 0
+            )
+        lanes &= np.broadcast_to(np.asarray(item, dtype=bool), shape)
+    return lanes
+
+
+class _LaneBounds:
+    """The upper bounds of an image beside a sum, whose lanes have masks of their own.
+
+    Four lanes of 32 rows each cover r < 112 with
+        for lane in cutlass.range_constexpr(4):
+            base = thread * 8 + lane * 32
+            mask = base < 112
+    The masks of lanes 0 to 2 hold for every thread, only the one of lane 3 says
+    where r ends. And ``base`` is the first row of a packet: base < 112 is the same
+    as base + 5 < 112. So a mask allows every limit between the last coordinate that
+    is read under it and the first that is not, and one limit has to suit all loads.
+    The launch is static: look at every CTA and thread.
+    """
+
+    def __init__(self, grid: _Grid, shape: tuple[int, ...]) -> None:
+        self.grid = grid
+        self.shape = shape
+        self.ctas: dict[object, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+
+    def _over_ctas(
+        self, value: _Affine, part: _Affine
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """What the CTAs add to ``value``, each number once, and beside each the
+        most and the least that the CTAs with it add to ``part``."""
+        key = value.symbols, part.symbols
+        if key not in self.ctas:
+            added, moved = (self.grid.combination(symbols).ravel() for symbols in key)
+            order = np.argsort(added, kind="stable")
+            added, moved = added[order], moved[order]
+            starts = np.flatnonzero(np.r_[True, added[1:] != added[:-1]])
+            self.ctas[key] = (
+                added[starts],
+                np.maximum.reduceat(moved, starts),
+                np.minimum.reduceat(moved, starts),
+            )
+        return self.ctas[key]
+
+    def _span(
+        self, item: object, part: _Affine, lane: np.ndarray
+    ) -> tuple[int | None, int | None]:
+        """The last coordinate ``part`` that the threads ``lane`` read under
+        ``item`` and the first that they do not, None where there is none."""
+        if isinstance(item, _Bound):
+            if not item.less:
+                raise _Decline
+            test = item.value
+        else:
+            truth = np.broadcast_to(np.asarray(item, dtype=bool), self.shape)
+            test = _Affine(np.where(truth, -1, 0))
+        added, most, least = self._over_ctas(test, part)
+        values, places = (
+            np.broadcast_to(np.asarray(value.const), self.shape)[lane]
+            for value in (test, part)
+        )
+        order = np.argsort(values)
+        values, places = values[order], places[order]
+        # In a CTA that adds ``a`` the threads with a value below -a read.
+        count = np.searchsorted(values, -added)
+        some, all_ = count > 0, count == values.size
+        last = most[some] + np.maximum.accumulate(places)[count[some] - 1]
+        first = least[~all_] + np.minimum.accumulate(places[::-1])[::-1][count[~all_]]
+        return (
+            int(last.max()) if last.size else None,
+            int(first.min()) if first.size else None,
+        )
+
+    def limits(
+        self,
+        loads: Sequence[_Load],
+        lanes: Sequence[np.ndarray],
+        parts: Sequence[tuple[_Affine, _Affine]],
+    ) -> tuple[int | None, int | None]:
+        """The limits of the rows and of the columns (``parts`` of each load), or
+        ``_Decline`` where some mask is no such limit."""
+        if all(load.mask is None for load in loads):
+            return None, None
+        last: list[list[int]] = [[], []]
+        first: list[list[int]] = [[], []]
+        idle: list[tuple[tuple[_Affine, _Affine], np.ndarray]] = []
+        for load, lane, part in zip(loads, lanes, parts, strict=True):
+            if not lane.any():
+                continue
+            bounded = [False, False]
+            reads = True
+            found: list[tuple[int, int, int]] = []
+            for item in load.mask or ():
+                spans = [self._span(item, part[axis], lane) for axis in range(2)]
+                if spans[0][1] is None:
+                    # True on every lane.
+                    continue
+                if spans[0][0] is None:
+                    reads = False
+                    continue
+                for axis, (low, high) in enumerate(spans):
+                    if low is not None and high is not None and low < high:
+                        found.append((axis, low, high))
+                        break
+                else:
+                    raise _Decline
+            if not reads:
+                idle.append((part, lane))
+                continue
+            for axis, low, high in found:
+                bounded[axis] = True
+                last[axis].append(low)
+                first[axis].append(high)
+            for axis in range(2):
+                if not bounded[axis]:
+                    # Without a mask along this axis a load reads all of it.
+                    last[axis].append(self._span(True, part[axis], lane)[0] or 0)
+
+        limits: list[int | None] = [min(high) if high else None for high in first]
+        for part, lane in idle:
+            # A lane that never reads. The limits have to leave it out, or leave
+            # room for one that does.
+            starts = [self._span(False, part[axis], lane)[1] or 0 for axis in range(2)]
+            for axis in range(2):
+                limit = limits[axis]
+                if limit is not None and starts[axis] >= limit:
+                    break
+            else:
+                for axis in range(2):
+                    if limits[axis] is None and all(
+                        low < starts[axis] for low in last[axis]
+                    ):
+                        limits[axis] = starts[axis]
+                        break
+                else:
+                    raise _Decline
+        for limit, lows in zip(limits, last, strict=True):
+            if limit is not None and (
+                any(low >= limit for low in lows)
+                or not _INDEX_RANGE[0] <= limit < _INDEX_RANGE[1]
+            ):
+                raise _Decline
+        return limits[0], limits[1]
+
+
+@dataclasses.dataclass(frozen=True)
+class _Walk:
+    """The kernel body run once for every thread of a CTA: what the proof of a
+    tensor's staging reads of it, whichever box it then looks for."""
+
+    interpreter: _LoadInterpreter
+    grid: _Grid
+    cta_grid: _Grid
+    target_body: Sequence[ast.stmt]
+    loop_index: int | None
+
+
+def _walk(
     body: Sequence[ast.stmt],
     *,
     tensor: str,
@@ -1110,27 +1569,25 @@ def _prove(
     terms: Mapping[int, tuple[tuple[ast.expr, int], ...]],
     site_tests: Mapping[int, ast.expr | None],
     stores: Mapping[int, tuple[str, int, int]],
-    itemsize: int,
     strides: Mapping[tuple[str, int], int],
     constexpr_values: Mapping[str, int],
     thread_block_dims: tuple[int, int, int],
     block_grid_dims: tuple[int, int, int],
-    smem_budget: int,
-    loop_info: tuple[int, ast.For, str, int] | None = None,
-    store_mode: bool = False,
-    fixed_axis_order: tuple[int, ...] | None = None,
-    load_calls: Mapping[int, tuple[str, ast.expr, int, int]] | None = None,
-) -> _Plan:
+    loop_info: tuple[int, ast.For, str, int] | None,
+    load_calls: Mapping[int, tuple[str, ast.expr, int, int]] | None,
+    reductions: bool,
+) -> _Walk:
     interpreter = _LoadInterpreter(
         tensor=tensor,
         sites={id(site) for site in sites},
         terms=terms,
         site_tests=site_tests,
         stores=stores,
-        load_calls=load_calls if store_mode else None,
+        load_calls=load_calls,
         strides=strides,
         constexpr_values=constexpr_values,
         thread_block_dims=thread_block_dims,
+        reductions=reductions,
     )
     if loop_info is None:
         target_body: Sequence[ast.stmt] = body
@@ -1153,6 +1610,8 @@ def _prove(
             ast.Module(body=loop_stmt.body, type_ignores=[])
         ):
             interpreter.bind(name, None)
+        # A list may grow in the loop.
+        interpreter.lists.clear()
         # Every symbol defined before the batch loop is available at position 0
         # of loop.body.
         for name, sym in list(interpreter.symbols.items()):
@@ -1177,6 +1636,89 @@ def _prove(
             block_grid_dims,
         )
         loop_index = loop_idx
+    return _Walk(interpreter, grid, cta_grid, target_body, loop_index)
+
+
+def _prove(
+    body: Sequence[ast.stmt],
+    *,
+    tensor: str,
+    sites: Sequence[ast.Assign | ast.Expr],
+    terms: Mapping[int, tuple[tuple[ast.expr, int], ...]],
+    site_tests: Mapping[int, ast.expr | None],
+    stores: Mapping[int, tuple[str, int, int]],
+    itemsize: int,
+    strides: Mapping[tuple[str, int], int],
+    constexpr_values: Mapping[str, int],
+    thread_block_dims: tuple[int, int, int],
+    block_grid_dims: tuple[int, int, int],
+    smem_budget: int,
+    loop_info: tuple[int, ast.For, str, int] | None = None,
+    store_mode: bool = False,
+    addresses_are_traced: bool = False,
+    fixed_axis_order: tuple[int, ...] | None = None,
+    load_calls: Mapping[int, tuple[str, ast.expr, int, int]] | None = None,
+    reductions: bool = False,
+) -> _Plan:
+    walk = _walk(
+        body,
+        tensor=tensor,
+        sites=sites,
+        terms=terms,
+        site_tests=site_tests,
+        stores=stores,
+        strides=strides,
+        constexpr_values=constexpr_values,
+        thread_block_dims=thread_block_dims,
+        block_grid_dims=block_grid_dims,
+        loop_info=loop_info,
+        load_calls=load_calls if store_mode else None,
+        reductions=reductions,
+    )
+    masked = any(load.mask is not None for load in walk.interpreter.loads)
+    # Beside a sum first the box that the lanes would read without their masks,
+    # whose zeros stand for a false mask, then the box of what they do read.
+    for read_lanes_only in (False, True) if reductions and masked else (False,):
+        try:
+            return _plan(
+                walk,
+                body,
+                sites=sites,
+                itemsize=itemsize,
+                constexpr_values=constexpr_values,
+                thread_block_dims=thread_block_dims,
+                block_grid_dims=block_grid_dims,
+                smem_budget=smem_budget,
+                loop_info=loop_info,
+                store_mode=store_mode,
+                addresses_are_traced=addresses_are_traced,
+                fixed_axis_order=fixed_axis_order,
+                reductions=reductions,
+                read_lanes_only=read_lanes_only,
+            )
+        except _Decline:
+            continue
+    raise _Decline
+
+
+def _plan(
+    walk: _Walk,
+    body: Sequence[ast.stmt],
+    *,
+    sites: Sequence[ast.Assign | ast.Expr],
+    itemsize: int,
+    constexpr_values: Mapping[str, int],
+    thread_block_dims: tuple[int, int, int],
+    block_grid_dims: tuple[int, int, int],
+    smem_budget: int,
+    loop_info: tuple[int, ast.For, str, int] | None,
+    store_mode: bool,
+    addresses_are_traced: bool,
+    fixed_axis_order: tuple[int, ...] | None,
+    reductions: bool,
+    read_lanes_only: bool,
+) -> _Plan:
+    interpreter, grid, cta_grid = walk.interpreter, walk.grid, walk.cta_grid
     loads = interpreter.loads
     if not loads:
         raise _Decline
@@ -1193,6 +1735,15 @@ def _prove(
             raise _Decline
         offsets.append(np.broadcast_to(np.asarray(total.const), shape))
     assert symbols is not None
+    # With ``read_lanes_only`` the box holds what the kernel reads, not what its
+    # lanes would read without their masks. For rows of 112 elements without a gap
+    # the lanes 112 to 127 of a tile of 128 would read the next row.
+    lanes = [
+        _lanes_that_read(load, shape, grid)
+        if read_lanes_only
+        else np.ones(shape, dtype=bool)
+        for load in loads
+    ]
     for combination, (low, high) in interpreter.spans.items():
         values = grid.combination(combination)
         if not _in_range(
@@ -1204,7 +1755,11 @@ def _prove(
     # The box: R rows of L contiguous elements, S apart, accessed exactly.
     # For stores, require a bijection (every box element written by exactly one
     # thread/site, so the staged image is race-free and fully initialized).
-    raw_elements = np.concatenate([offset.ravel() for offset in offsets])
+    raw_elements = np.concatenate(
+        [offset[lane] for offset, lane in zip(offsets, lanes, strict=True)]
+    )
+    if not raw_elements.size:
+        raise _Decline
     elements = np.unique(raw_elements)
     if store_mode and raw_elements.size != elements.size:
         raise _Decline
@@ -1216,12 +1771,23 @@ def _prove(
     if elements.size % length:
         raise _Decline
     rows = elements.size // length
-    if store_mode and rows == 1:
+    if elements.size * itemsize > smem_budget:
+        raise _Decline
+    if rows == 1:
         # When a full contiguous inner axis is tiled in one CTA (e.g.
         # ``block_y == stride(tile_x) == 64``), the 2D transposed tile forms
         # one contiguous 1D span ``[0, R*L)``; recover its 2D ``(rows, length)``
         # from the smallest non-uniform row stride so XOR swizzling and 2D
-        # transposition checks still apply.
+        # transposition checks still apply.  An image of loads keeps the one row,
+        # and its 16-byte packets, unless rows of whole packets hold every load:
+        # rows of two bf16 would be filled in packets of 4 bytes, and a view whose
+        # rows overlap reads past the end of one.  With masks one row is not staged
+        # at all, which is right for rows of a sector (a warp reads 32 of them, that
+        # is 1 KB in one piece: 16 y by 64 x of bf16 took 22.9 us, and 30.0 from an
+        # image).  It is the same for an image that each trip of a loop over batches
+        # fills anew: one of rows is often faster but not always, 4 z of 32 y by 24 x
+        # of fp32 took 20% longer.  All this is for copies: beside a sum only an image
+        # of rows helps, as each thread adds up what it reads across them.
         non_uniform_strides = sorted(
             {
                 ts
@@ -1235,10 +1801,18 @@ def _prove(
                 )
             }
         )
+        if not store_mode and not reductions:
+            splits = addresses_are_traced and loop_info is None
+            non_uniform_strides = [
+                ts
+                for ts in non_uniform_strides
+                if splits and _holds_rows(loads, ts, itemsize)
+            ]
         if non_uniform_strides:
             length = non_uniform_strides[0]
             rows = elements.size // length
-    if store_mode and rows <= 1:
+    if (store_mode or reductions) and rows <= 1:
+        # Beside a sum a run of elements is a tensor that is not transposed.
         raise _Decline
     stride = int(elements[length]) - lo if rows > 1 else length
     relative = elements - lo
@@ -1248,15 +1822,23 @@ def _prove(
         or not np.array_equal(
             np.unique(relative // stride), np.arange(rows, dtype=relative.dtype)
         )
-        or rows * length * itemsize > smem_budget
     ):
         raise _Decline
 
     # Each load's row and column, from its terms: the image index.
-    # For masked or batch-loop staging, CTA-uniform outer batch terms (constant
-    # across all threads and stride a multiple of S, e.g.
-    # ``indices_0 * batch_stride``) contribute only to the CTA box base, so
-    # row/col match per-axis bounds without carrying unrelated batch symbols.
+    # CTA-uniform outer terms contribute to the base, not the box masks.
+    # For example, with z*B + x*S + y and a gap between batches (B % S != 0),
+    # treating z*B as part of the column would fail to match `y < end`.
+    # The proof below checks r*S+c against every original offset, and packet
+    # alignment still includes z*B at *every* CTA. Never round B down to a
+    # whole number of rows.
+    # A tensor that the wrapper places, ``buf.as_strided(size, stride, 5)``, may start
+    # elsewhere than the trace has it (KNOWN_GAPS.md,
+    # cute-packet-base-proof-places-views-on-the-stand-in and
+    # cute-packet-base-proof-reads-a-wrapper-offset-at-the-trace), and so may an
+    # argument of an unversioned AOT bundle.  ``addresses_are_traced`` keeps this and
+    # the rows above to kernels that have no such tensor, not even one that they store
+    # to: how the loads are staged also decides which stores are.
     drop_batch_terms = loop_info is not None or any(
         load.mask is not None for load in loads
     )
@@ -1275,8 +1857,8 @@ def _prove(
             if (
                 drop_batch_terms
                 and is_thread_uniform
-                and term_stride % stride == 0
                 and term_stride > stride
+                and (addresses_are_traced or term_stride % stride == 0)
             ):
                 roles.append("batch")
                 continue
@@ -1314,25 +1896,28 @@ def _prove(
         raise _Decline
     row_consts = [np.broadcast_to(np.asarray(part.const), shape) for part in row_parts]
     col_consts = [np.broadcast_to(np.asarray(part.const), shape) for part in col_parts]
-    row_lo = min(int(const.min()) for const in row_consts)
-    col_lo = min(int(const.min()) for const in col_consts)
+    reading = [k for k, lane in enumerate(lanes) if lane.any()]
+    row_lo = min(int(row_consts[k][lanes[k]].min()) for k in reading)
+    col_lo = min(int(col_consts[k][lanes[k]].min()) for k in reading)
     image_rows: list[np.ndarray] = []
     image_cols: list[np.ndarray] = []
-    for row_const, col_const, offset in zip(
-        row_consts, col_consts, offsets, strict=True
+    for row_const, col_const, offset, lane in zip(
+        row_consts, col_consts, offsets, lanes, strict=True
     ):
         r = row_const - row_lo
         c = col_const - col_lo
         if (
-            np.any(r < 0)
-            or np.any(r >= rows)
-            or np.any(c < 0)
-            or np.any(c >= length)
-            or not np.array_equal(r * stride + c, offset - lo)
+            np.any(r[lane] < 0)
+            or np.any(r[lane] >= rows)
+            or np.any(c[lane] < 0)
+            or np.any(c[lane] >= length)
+            or not np.array_equal((r * stride + c)[lane], (offset - lo)[lane])
         ):
             raise _Decline
-        image_rows.append(r)
-        image_cols.append(c)
+        # The lanes without a read keep their mask. Any place will do for them
+        # where the reads of a warp are counted below.
+        image_rows.append(np.clip(r, 0, rows - 1))
+        image_cols.append(np.clip(c, 0, length - 1))
     # The staged code computes the bases from the symbols and each row and
     # column as the sum of its terms: within signed 32 bits at every CTA.
     row_base_vals = row_lo + grid.combination(row_symbols)
@@ -1347,9 +1932,14 @@ def _prove(
             raise _Decline
 
     # Optional rectangular bounds for masked loads.
-    row_bound, col_bound = _extract_box_bounds(
-        loads, row_parts, col_parts, row_consts, col_consts, shape, grid
-    )
+    if reductions:
+        row_bound, col_bound = _LaneBounds(grid, shape).limits(
+            loads, lanes, list(zip(row_parts, col_parts, strict=True))
+        )
+    else:
+        row_bound, col_bound = _extract_box_bounds(
+            loads, row_parts, col_parts, row_consts, col_consts, shape, grid
+        )
     if row_bound is not None:
         if rows == 1 or bool(np.any(row_base_vals < 0)):
             raise _Decline
@@ -1402,6 +1992,14 @@ def _prove(
         pad = _BANK_BYTES // itemsize if itemsize < _BANK_BYTES else 1
         if rows * (length + pad) * itemsize <= smem_budget:
             smem_stride = length + pad
+    chunks = length // width
+    if reductions and width > 1 and chunks & (chunks - 1):
+        # The swizzle below takes a power of two of packets in a row. Rows of 112
+        # bf16 values, 14 packets, get a gap of two.
+        padded = width << chunks.bit_length()
+        if rows * padded * itemsize <= smem_budget:
+            smem_stride = padded
+            chunks = padded // width
     if rows * smem_stride * itemsize > smem_budget:
         raise _Decline
 
@@ -1427,7 +2025,9 @@ def _prove(
         dims = thread_block_dims
         axes = [axis for axis in range(3) if dims[axis] > 1]
         orders = [tuple(range(3))]
-        if _thread_index_subscripted_only(body):
+        # A warp reduction adds up the threads that the warp holds: another
+        # order of the threads would mix the sums of two rows.
+        if not reductions and _thread_index_subscripted_only(body):
             orders += [
                 tuple(order) + tuple(a for a in range(3) if a not in order)
                 for order in itertools.permutations(axes)
@@ -1439,7 +2039,22 @@ def _prove(
             lines = _store_lines(order_accesses, warps, shape)
             if best_lines is None or lines < best_lines:
                 best_order, best_lines = order, lines
-    warps = _linear_ids(interpreter, best_order) // _WARP
+    linear = _linear_ids(interpreter, best_order)
+    warps = linear // _WARP
+    coalesced_run = (
+        not store_mode
+        and not reductions
+        and stride == length
+        and any(
+            2 * np.unique(warps * 2**32 + (offset - lo) * itemsize // _LINE_BYTES).size
+            < warps.size
+            for offset in offsets
+        )
+    )
+    if coalesced_run and (row_bound, col_bound) != (None, None):
+        # An image of whole rows that a mask cuts off took up to 10% longer than such
+        # loads (64 y by 64 x of bf16 on one warp).
+        raise _Decline
     if store_mode:
         # Only stage a scalar store when it is genuinely transposed (uncoalesced)
         # under ``best_order``: skip stores whose fastest thread axis and inner
@@ -1455,12 +2070,37 @@ def _prove(
         if thread_same_row and inner_same_row:
             raise _Decline
 
+    # A thread's reads as whole packets of the image, where the proof finds
+    # them.  They and the scalar reads swizzle by XOR, over a power of two of
+    # chunks.
+    swizzles = chunks & (chunks - 1) == 0
+    read_strip = None
+    if not store_mode and loop_info is None and swizzles and fill_bytes == PACKET_BYTES:
+        read_strip = _read_strip(
+            body,
+            sites,
+            loads,
+            constexpr_values,
+            linear,
+            rows,
+            length,
+            image_rows,
+            image_cols,
+            width,
+        )
+
     # The swizzle: the shift whose reads take the fewest wavefronts (vector
     # fills use XOR swizzling over power-of-two chunk counts; scalar fills use
     # padded row strides above).
-    chunks = length // width
     candidates: list[int | None] = [None]
-    if width > 1 and chunks > 1 and chunks & (chunks - 1) == 0:
+    if read_strip is not None:
+        # The score is that of scalar reads.  A 128-byte shared transaction reads
+        # eight whole packets of a strip, not 32 scalars: for four packets a row,
+        # r*4 + (c ^ (r//2)) visits all eight banks of packets in each group of
+        # eight rows.
+        packets = _BANKS * _BANK_BYTES // fill_bytes
+        candidates = [max(0, packets.bit_length() - chunks.bit_length())]
+    elif width > 1 and chunks > 1 and swizzles:
         candidates += list(range(max(1, rows).bit_length()))
 
     def image(r: np.ndarray, c: np.ndarray, shift: int | None) -> np.ndarray:
@@ -1488,10 +2128,10 @@ def _prove(
     tied = [shift for shift in candidates if fronts[shift] == fewest]
     best_shift = None if None in tied else max(cast("list[int]", tied))
     swizzle_coordinate = None
-    if best_shift is not None:
-        # Every load of a thread in the same swizzled chunk column (35b8's
-        # copy: the 8 rows of a thread's vector lane share their bits 3-5):
-        # the value is one thread coordinate's bits, computed once.
+    if best_shift is not None and read_strip is None:
+        # With 8 aligned rows per thread, bits 3-5 of each row are the
+        # same. If the swizzle uses just those bits, compute the XOR
+        # mask once from the thread coordinate, outside the lane loop.
         mask = chunks - 1
         values = [(r >> best_shift) & mask for r in image_rows]
         if all(np.array_equal(value, values[0]) for value in values[1:]):
@@ -1518,7 +2158,7 @@ def _prove(
     staged = {id(site) for site in sites}
     site_positions = [
         position
-        for position, statement in enumerate(target_body)
+        for position, statement in enumerate(walk.target_body)
         if any(id(node) in staged for node in ast.walk(statement))
     ]
     first_site = min(site_positions)
@@ -1554,9 +2194,13 @@ def _prove(
         first_site=first_site,
         last_site=last_site,
         max_symbol_position=max_sym_pos,
-        loop_index=loop_index,
+        loop_index=walk.loop_index,
         cta_radices=cta_radices,
         cta_order=cta_order,
+        read_strip=read_strip,
+        coalesced_run=coalesced_run,
+        zero_outside=reductions and width > 1 and not read_lanes_only,
+        swizzle_chunks=chunks,
     )
 
 
@@ -1662,6 +2306,7 @@ def stage_cta_loads(
     tensors: Mapping[str, torch.Tensor],
     parameters: Collection[str],
     base_aligned: Callable[[torch.Tensor], bool],
+    addresses_are_traced: bool,
     proven_disjoint_tensor_pairs: Collection[frozenset[str]],
     proven_tensor_stride_values: Mapping[tuple[str, int], int],
     constexpr_values: Mapping[str, int],
@@ -1672,6 +2317,8 @@ def stage_cta_loads(
     smem_budget: int,
     new_var: Callable[[str], str],
     packet_policies: Mapping[str, CachePolicy | None],
+    reductions: bool = False,
+    reduction_smem: Callable[[], int | None] = lambda: 0,
 ) -> bool:
     """Stage the loads (and any eligible uncoalesced scalar stores) of one or
     more tensors of the kernel ``body`` (in place) when the proofs of the
@@ -1679,13 +2326,21 @@ def stage_cta_loads(
     nor stores are staged.  The arguments are ``stage_cta_stores``'s, and
     ``packet_policies``, the kernel's ``element_packet_policies`` under the
     names of ``tensors``: the image's packet fills take the hint the loads they
-    replace name (``element_packet_policy``)."""
+    replace name (``element_packet_policy``); and ``addresses_are_traced``, whether
+    every launch has all of ``tensors`` at the addresses of the trace, modulo a packet
+    (``promote_output_axis.traced_base_test``).  ``reduction_smem`` counts the bytes of
+    shared memory that the reductions of the kernel take as it is now, None if it
+    cannot: they come out of ``smem_budget``."""
     # The proofs walk every thread of an exact launch and every CTA of a
     # bounded grid.
     if thread_block_dims is None or block_grid_dims is None:
         return False
     if not grid_admitted(int(np.prod(block_grid_dims))):
         return False
+    reductions_take = reduction_smem()
+    if reductions_take is None:
+        return False
+    smem_budget -= reductions_take
     try:
         (
             loads,
@@ -1701,6 +2356,13 @@ def stage_cta_loads(
         return False
     packets = lane_pair_packets(body, parameters)
     plans: list[tuple[str, _Plan]] = []
+    # Whole rows that a mask cuts off and that a thread reads value by value: staged
+    # where nothing but such tiles is.  Beside an image of the stores, that of 32 y by
+    # 64 x of fp32 made a copy take 13% longer.  Read in packets such an image is worth
+    # it: a copy of 64 y by 32 x of bf16 took 8.7 us with both and 28.0 with the stores'
+    # alone.
+    cut_runs: list[tuple[str, _Plan]] = []
+    cut_runs_smem = smem_budget
     lead_loop_info: tuple[int, ast.For, str, int] | None = None
     remaining_smem = smem_budget
     for tensor, sites in loads.items():
@@ -1713,7 +2375,9 @@ def stage_cta_loads(
                 frozenset((tensor, other)) not in proven_disjoint_tensor_pairs
                 for other in written
             )
-            or not _effects_allow(body, tensor, sites, stores, tensors, packets)
+            or not _effects_allow(
+                body, tensor, sites, stores, tensors, packets, reductions=reductions
+            )
         ):
             continue
         plan: _Plan | None = None
@@ -1738,6 +2402,8 @@ def stage_cta_loads(
                     block_grid_dims=block_grid_dims,
                     smem_budget=remaining_smem,
                     loop_info=cand_loop,
+                    addresses_are_traced=addresses_are_traced,
+                    reductions=reductions,
                 )
                 matched_loop_info = cand_loop
                 break
@@ -1745,25 +2411,41 @@ def stage_cta_loads(
                 continue
         if plan is None:
             continue
+        # The first image may be of a contiguous run however its loads go: the gradient
+        # of a ReLU behind a batch norm took 15% longer without that of the 64 weights,
+        # beside a transposed tile of 4 z by 64 y by 32 x.  Behind another image, a run
+        # gets one only where at most two threads of a warp, on average, read from one
+        # cache line.  With four, that kernel took 5% longer (64 y by 32 x of bf16).
+        # (Timed on copies.  Beside a sum each image stays: the loads that it replaces
+        # step from row to row.)
+        run = plan.stride == plan.length and not reductions
+        if plans and run and (plan.rows == 1 or plan.coalesced_run):
+            continue
+        cut = plan.row_bound is not None or plan.col_bound is not None
+        staged = cut_runs if run and cut and plan.read_strip is None else plans
         # Only stage secondary tensors when they share the same staging scope,
         # agree on thread/CTA layout, and have all their symbols defined before
         # the earliest fill insertion point.
-        if plans and (
-            plan.rows == 1
-            or plan.loop_index != plans[0][1].loop_index
-            or plan.axis_order != plans[0][1].axis_order
-            or plan.cta_order != plans[0][1].cta_order
+        if staged and (
+            plan.loop_index != staged[0][1].loop_index
+            or plan.axis_order != staged[0][1].axis_order
+            or plan.cta_order != staged[0][1].cta_order
         ):
             continue
         insert_pos = min(
-            [plan.first_site, *(existing.first_site for _, existing in plans)]
+            [plan.first_site, *(existing.first_site for _, existing in staged)]
         )
         if plan.max_symbol_position >= insert_pos or any(
-            existing.max_symbol_position >= insert_pos for _, existing in plans
+            existing.max_symbol_position >= insert_pos for _, existing in staged
         ):
             continue
-        image_bytes = plan.rows * plan.smem_stride * dtype.itemsize
-        remaining_smem -= (image_bytes + 15) & ~15
+        image_bytes = (plan.rows * plan.smem_stride * dtype.itemsize + 15) & ~15
+        if staged is cut_runs:
+            if image_bytes <= cut_runs_smem:
+                cut_runs_smem -= image_bytes
+                cut_runs.append((tensor, plan))
+            continue
+        remaining_smem -= image_bytes
         if not plans:
             lead_loop_info = matched_loop_info
         plans.append((tensor, plan))
@@ -1784,18 +2466,28 @@ def stage_cta_loads(
                 if other != tensor
             )
             or not _effects_allow(
-                body, tensor, s_sites, stores, tensors, packets, store_mode=True
+                body,
+                tensor,
+                s_sites,
+                stores,
+                tensors,
+                packets,
+                store_mode=True,
+                reductions=reductions,
             )
         ):
             continue
         splan: _Plan | None = None
         existing_plans = [*plans, *store_plans]
+        s_loop_info = _outer_batch_loop(body, s_sites, constexpr_values)
         if existing_plans:
+            if lead_loop_info not in (None, s_loop_info):
+                # A store ahead of the loop whose trips fill the image.
+                continue
             cand_loops: list[tuple[int, ast.For, str, int] | None] = [lead_loop_info]
             fixed_order: tuple[int, ...] | None = existing_plans[0][1].axis_order
         else:
             cand_loops = [None]
-            s_loop_info = _outer_batch_loop(body, s_sites, constexpr_values)
             if s_loop_info is not None:
                 cand_loops.append(s_loop_info)
             fixed_order = None
@@ -1819,6 +2511,7 @@ def stage_cta_loads(
                     store_mode=True,
                     fixed_axis_order=fixed_order,
                     load_calls=load_assigns,
+                    reductions=reductions,
                 )
                 matched_s_loop = cand_loop
                 break
@@ -1845,7 +2538,17 @@ def stage_cta_loads(
         store_plans.append((tensor, splan))
 
     if not plans and not store_plans:
+        plans = cut_runs
+    if not plans and not store_plans:
         return False
+    strips = [plan.read_strip for _, plan in plans if plan.read_strip is not None]
+    if reductions and strips:
+        take = _reductions_beside_strips(strips, reduction_smem)
+        if take is None or take - reductions_take > remaining_smem:
+            plans = [
+                (tensor, dataclasses.replace(plan, read_strip=None))
+                for tensor, plan in plans
+            ]
     _emit(
         body,
         plans,
@@ -1860,6 +2563,59 @@ def stage_cta_loads(
         packet_policies=packet_policies,
     )
     return True
+
+
+def _reductions_beside_strips(
+    strips: Sequence[tuple[ast.For, str, int]], reduction_smem: Callable[[], int | None]
+) -> int | None:
+    """``reduction_smem`` with the loops unrolled whose loads pick from ``strips``.  A
+    sum in such a loop then has its partials once for each trip:
+
+        for x in cutlass.range_constexpr(16):
+            partials = cute.arch.alloc_smem(cutlass.Float32, 20)
+    """
+    ranges = [loop.iter for loop, _, _ in strips]
+    for loop, _, count in strips:
+        loop.iter = _unrolled(count)
+    try:
+        return reduction_smem()
+    finally:
+        for (loop, _, _), iterable in zip(strips, ranges, strict=True):
+            loop.iter = iterable
+
+
+def _unrolled(count: int) -> ast.expr:
+    return cast("ast.expr", expr_from_string(f"cutlass.range_constexpr({count})"))
+
+
+def _is_zero(node: ast.expr) -> bool:
+    """Whether ``node`` is a literal zero, as in ``cutlass.BFloat16(0)``."""
+    if (
+        isinstance(node, ast.Call)
+        and (call_path_str(node.func) or "").startswith("cutlass.")
+        and len(node.args) == 1
+        and not node.keywords
+    ):
+        node = node.args[0]
+    return (
+        isinstance(node, ast.Constant) and type(node.value) is int and node.value == 0
+    )
+
+
+def _replace_load(
+    site: ast.Assign | ast.Expr, value: str, *, zero_outside: bool = False
+) -> None:
+    """``name = value`` for ``name = load()``, and ``name = value if mask else
+    fill`` for ``name = load() if mask else fill``: the mask stays, unless the
+    fill is a zero that the image holds as well."""
+    assert isinstance(site, ast.Assign)
+    expression = cast("ast.expr", expr_from_string(value))
+    if isinstance(site.value, ast.IfExp) and not (
+        zero_outside and _is_zero(site.value.orelse)
+    ):
+        site.value.body = expression
+    else:
+        site.value = expression
 
 
 def _emit(
@@ -1905,6 +2661,7 @@ def _emit(
     insert_at = min(plan.first_site for _, plan in (*plans, *store_plans))
     pre_loop_statements: list[ast.stmt] = []
     statements: list[ast.stmt] = []
+    after_barrier: list[ast.stmt] = []
     for tensor, plan in plans:
         dtype = tensors[tensor].dtype
         policy = element_packet_policy(packet_policies, tensor)
@@ -1925,7 +2682,7 @@ def _emit(
             chunk: str,
             *,
             _plan: _Plan = plan,
-            _chunks: int = chunks,
+            _chunks: int = plan.swizzle_chunks,
             _swizzle_name: str | None = swizzle_name,
             per_thread: bool = False,
         ) -> str:
@@ -1935,8 +2692,33 @@ def _emit(
                 return f"(({chunk}) ^ {_swizzle_name})"
             return f"(({chunk}) ^ ((({row}) >> {_plan.swizzle}) & {_chunks - 1}))"
 
-        # Each staged load reads its element from the image.
+        # With a strip per thread the original lane loop reads e.g.
+        #     packet = cute.arch.load(image + ..., vector8)
+        #     for i in cutlass.range_constexpr(8):
+        #         v = cutlass.Uint16(packet[i]).bitcast(cutlass.BFloat16)
+        # in place of eight (image + ...).load() calls. The original mask
+        # still selects the fill, and all threads reach the same barrier.
+        picked = None
+        if plan.read_strip is not None:
+            loop, lane, count = plan.read_strip
+            strip = new_var("_cta_strip")
+            after_barrier.append(statement_from_string(f"{strip} = []"))
+            row = f"({tid} % {plan.rows})"
+            for i in range(count // width):
+                chunk = f"({tid} // {plan.rows} * {count // width} + {i})"
+                address = (
+                    f"{row} * {plan.smem_stride} + {swizzled(row, chunk)} * {width}"
+                )
+                packet = render_packet_load(f"{stage} + ({address})", width, carrier)
+                after_barrier.append(statement_from_string(f"{strip}.append({packet})"))
+            loop.iter = _unrolled(count)
+            picked = _cute_unroll_vec_extract(
+                f"{strip}[{lane} // {width}]", f"{lane} % {width}", dtype, width
+            )
         for site in plan.sites:
+            if picked is not None:
+                _replace_load(site, picked)
+                continue
             row_terms: list[str] = []
             col_terms: list[str] = []
             for (index, term_stride), role in zip(
@@ -1966,18 +2748,11 @@ def _emit(
                     f"{swizzled(row, f'({col} >> {log_width})', per_thread=True)} * {width} + "
                     f"({col} & {width - 1})"
                 )
-            load_expr = cast(
-                "ast.expr",
-                cast(
-                    "ast.Expr",
-                    statement_from_string(f"({stage} + ({index_expr})).load()"),
-                ).value,
+            _replace_load(
+                site,
+                f"({stage} + ({index_expr})).load()",
+                zero_outside=plan.zero_outside,
             )
-            assert isinstance(site, ast.Assign)
-            if isinstance(site.value, ast.IfExp):
-                site.value.body = load_expr
-            else:
-                site.value = load_expr
 
         alloc_lines = [
             (
@@ -1996,7 +2771,10 @@ def _emit(
             coordinate = coordinates.get(
                 axis, f"cutlass.Int32(cute.arch.thread_idx()[{axis}])"
             )
-            swizzle_line = f"{swizzle_name} = ({coordinate} >> {shift}) & {chunks - 1}"
+            swizzle_line = (
+                f"{swizzle_name} = ({coordinate} >> {shift}) & "
+                f"{plan.swizzle_chunks - 1}"
+            )
             if lead.loop_index is not None:
                 alloc_lines.append(swizzle_line)
             else:
@@ -2113,6 +2891,7 @@ def _emit(
 
     if plans:
         statements.append(statement_from_string("cute.arch.sync_threads()"))
+        statements.extend(after_barrier)
 
     flush_statements: list[ast.stmt] = []
     if store_plans:
@@ -2136,7 +2915,7 @@ def _emit(
             chunk: str,
             *,
             _plan: _Plan = plan,
-            _chunks: int = chunks,
+            _chunks: int = plan.swizzle_chunks,
             _swizzle_name: str | None = swizzle_name,
             per_thread: bool = False,
         ) -> str:
@@ -2205,7 +2984,10 @@ def _emit(
             coordinate = coordinates.get(
                 axis, f"cutlass.Int32(cute.arch.thread_idx()[{axis}])"
             )
-            swizzle_line = f"{swizzle_name} = ({coordinate} >> {shift}) & {chunks - 1}"
+            swizzle_line = (
+                f"{swizzle_name} = ({coordinate} >> {shift}) & "
+                f"{plan.swizzle_chunks - 1}"
+            )
             if lead.loop_index is not None:
                 alloc_lines.append(swizzle_line)
             else:
@@ -2442,6 +3224,104 @@ def transposed_load_sites(env: CompileEnvironment, device_ir: DeviceIR) -> bool:
         ):
             return True
     return False
+
+
+def transposed_sum_sites(
+    env: CompileEnvironment, device_ir: DeviceIR, reduced: Collection[int]
+) -> bool:
+    """Whether a sum over a slice, or another reduction of one (``reduced`` holds the
+    blocks of these slices), has tensors that are contiguous along different axes.
+    For y of stride 1 along the tile,
+        for tile_x in hl.tile(X):
+            total = torch.sum(x[tile_x, :] * y[tile_x, :], -1)
+    a thread can load a packet of x or of y, not of both, and one of them has a
+    dtype that the image takes. Weights w[:] or w[tile_z, :] beside y are no such
+    case: they have no ``tile_x``, and a packet of y needs one of them. Only static
+    strides are read.
+
+    False in a kernel of several root loops, each a branch of the body, in which the
+    pass stages nothing, in one with an atomic, which writes through a pointer that the
+    pass cannot follow, and in one that accesses a tensor which a call of the binding
+    can have elsewhere than the trace: the packets that fill the image rely on its
+    place.  Only arguments, new tensors and views of these count, if the host code ahead
+    of the loop makes them of literals and of the arguments' layouts, which the key of a
+    binding holds (``pointer_preserving_views``).  (KNOWN_GAPS.md has four entries on
+    other tensors:
+    cute-packet-base-proof-places-views-on-the-stand-in,
+    cute-packet-base-proof-reads-a-wrapper-offset-at-the-trace,
+    cute-view-proof-follows-slice-bounds-the-key-does-not-hold and
+    dispatch-does-not-key-guarded-values.)"""
+    from ...language import memory_ops
+    from ...language.atomic_ops import ATOMIC_OPS
+    from .analysis.match_common import node_tensor
+    from .flat_gather_lane import _block_id_of_size
+    from .flat_gather_lane import _scalar
+    from .input_view_layout import pointer_preserving_views
+    from .promote_output_axis import traced_base_test
+
+    if not reduced or len(device_ir.root_ids) != 1:
+        return False
+    views = pointer_preserving_views(require_keyed_geometry=True)
+    if views is None:
+        return False
+    stays = traced_base_test(env)
+    # Of each access its dims, those of stride 1, whether it is a load, and whether
+    # the image takes the dtype.
+    accesses: set[tuple[frozenset[int], frozenset[int], bool, bool]] = set()
+    for graph_info in device_ir.graphs:
+        for node in graph_info.graph.nodes:
+            if node.target in ATOMIC_OPS:
+                return False
+            if node.op != "call_function" or node.target not in (
+                memory_ops.load,
+                memory_ops.store,
+            ):
+                continue
+            is_load = node.target is memory_ops.load
+            tensor = node_tensor(node.args[0])
+            value = node_tensor(node if is_load else node.args[2])
+            subscript = node.args[1]
+            if tensor is None:
+                return False
+            base = tensor
+            while base in views:
+                base = views[base]
+            if not stays(base):
+                return False
+            if (
+                value is None
+                or tensor.ndim < 2
+                or value.ndim != tensor.ndim
+                or not isinstance(subscript, (list, tuple))
+                or len(subscript) != tensor.ndim
+                or not all(type(stride) is int for stride in tensor.stride())
+            ):
+                continue
+            blocks = [
+                _block_id_of_size(
+                    env, size if isinstance(index, slice) else _scalar(index)
+                )
+                for index, size in zip(subscript, value.shape, strict=True)
+            ]
+            dims = frozenset(block for block in blocks if block is not None)
+            unit = frozenset(
+                block
+                for block, stride in zip(blocks, tensor.stride(), strict=True)
+                if stride == 1 and block is not None
+            )
+            if unit:
+                taken = tensor.dtype in _CUTE_VECTOR_UNROLL_CARRIER
+                accesses.add((dims, unit, is_load, taken))
+    return any(
+        is_load
+        and (taken or other_taken)
+        and unit != other_unit
+        and unit <= other_dims
+        and other_unit <= dims
+        and not (dims & other_dims).isdisjoint(reduced)
+        for dims, unit, is_load, taken in accesses
+        for other_dims, other_unit, _, other_taken in accesses
+    )
 
 
 def _reorder_ctas(

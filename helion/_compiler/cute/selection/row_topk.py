@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import operator
 from typing import TYPE_CHECKING
+from typing import cast
 
 import torch
 from torch.fx import Node
@@ -20,8 +21,12 @@ from ...device_ir import ReductionLoopGraphInfo
 from ...device_ir import RootGraphInfo
 from ..row_fragment import row_fragment_logical_extent
 from ..row_fragment import supports_row_fragment_node
+from .ordered_selection import FULL_PRECISION_DTYPES
+from .ordered_selection import INTEGER_SELECTION_DTYPES
+from .ordered_selection import integer_selection_fits
 from .ordered_selection import is_ordered_selection
 from .ordered_selection import selection_args
+from .ordered_selection import selection_values_only
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -45,6 +50,9 @@ class RowTopKGraph:
     read_tensors: tuple[torch.Tensor, ...]
     write_tensors: tuple[torch.Tensor, ...]
     stable_ties: bool = False
+    # ``torch.gather`` nodes that read a value of the row at the selected
+    # indices (the scores of a mixture's experts, chosen by score plus bias).
+    gathers: tuple[Node, ...] = ()
 
     @property
     def tensors(self) -> tuple[torch.Tensor, ...]:
@@ -252,7 +260,10 @@ def match_row_topk(
     if (
         source_tensor is None
         or source_tensor.ndim != 2
-        or source_tensor.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        or source_tensor.dtype
+        not in (torch.float16, torch.bfloat16, *FULL_PRECISION_DTYPES)
+        # (An int64 value leaves its key no bits for a column.)
+        or (source_tensor.dtype == torch.int64 and not selection_values_only(selection))
     ):
         return None
     n = _extent(source_tensor.size(1))
@@ -303,7 +314,7 @@ def match_row_topk(
             return 0, divisor - 1
         return None
 
-    anchor: torch.Tensor | None = None
+    anchors: list[tuple[Node, torch.Tensor]] = []
     for node in loads:
         if len(node.args) != 4 or node.args[2:] != (None, None) or node.kwargs:
             return None
@@ -330,9 +341,9 @@ def match_row_topk(
             if tensor.size(1) == n and tensor.dtype in (
                 torch.float16,
                 torch.bfloat16,
-                torch.float32,
+                *FULL_PRECISION_DTYPES,
             ):
-                anchor = tensor if anchor is None else anchor
+                anchors.append((node, tensor))
         elif tensor.ndim == 1:
             column_load = (
                 subscript == [slice(None)]
@@ -353,7 +364,20 @@ def match_row_topk(
                 return None
         else:
             return None
-    if anchor is None:
+    if not anchors:
+        return None
+    # The row selected itself, or the first row of numbers of the selection's kind.
+    anchor = min(
+        anchors,
+        key=lambda item: (
+            item[0] is not source,
+            item[1].is_floating_point() != source_tensor.is_floating_point(),
+        ),
+    )[1]
+    if (
+        anchor.dtype in INTEGER_SELECTION_DTYPES
+        or source_tensor.dtype in INTEGER_SELECTION_DTYPES
+    ) and not integer_selection_fits(n, k):
         return None
 
     for node in stores:
@@ -431,7 +455,47 @@ def match_row_topk(
             )
         )
 
+    gathers: list[Node] = []
+
+    def selected_gather(node: Node) -> bool:
+        """Whether ``node`` reads a value of the row, made without the
+        selection, at the selected indices: ``torch.gather(s, 1, at)``."""
+        if (
+            node.target is not torch.ops.aten.gather.default
+            or node.kwargs
+            or len(node.args) not in (3, 4)
+            or node.args[1] not in (1, -1)
+            or (len(node.args) == 4 and node.args[3] is not False)
+        ):
+            return False
+        value, index = node.args[0], node.args[2]
+        assert isinstance(value, Node) and isinstance(index, Node)
+        index = resolve(index)
+        while index.target is torch.ops.prims.convert_element_type.default:
+            if index.args[1] not in (torch.int32, torch.int64) or index.kwargs:
+                return False
+            index = resolve(cast("Node", index.args[0]))
+        read = _tensor(resolve(value))
+        made = _tensor(node)
+        return (
+            index.target is operator.getitem
+            and index.args == (selection, 1)
+            and read is not None
+            and made is not None
+            and read.ndim == 2
+            and made.ndim == 2
+            and all(
+                env.get_block_id(tensor.size(0)) == row_block_id
+                for tensor in (read, made)
+            )
+            and _extent(read.size(1)) == n
+            and _extent(made.size(1)) == k
+        )
+
     for node in nodes:
+        if selected_gather(node):
+            gathers.append(node)
+            continue
         if (
             node.target in (load, store, _host_tensor, _get_symnode)
             or node is selection
@@ -496,7 +560,13 @@ def match_row_topk(
             if _tensor(resolve(argument)) is not None
         )
 
-    if not recoverable_source(source):
+    # (A gathered value is evaluated again at the selected columns, as the
+    # selected values themselves are: neither it nor what it is made of may
+    # depend on the selection, which no pointwise producer reaches.)
+    if not all(
+        recoverable_source(value)
+        for value in (source, *(cast("Node", node.args[0]) for node in gathers))
+    ):
         return None
     # No output may alias an input or another output even through distinct
     # views. Separate StorageImpls still need the final runtime span proof.
@@ -525,4 +595,5 @@ def match_row_topk(
         read_tensors,
         write_tensors,
         stable_ties,
+        tuple(gathers),
     )

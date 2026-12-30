@@ -4,12 +4,14 @@ import contextlib
 import copy
 import csv
 import functools
+import itertools
 import json
 import logging
 import math
 import operator
 import os
 from pathlib import Path
+import random
 import tempfile
 import time
 from types import SimpleNamespace
@@ -53,6 +55,7 @@ from helion.autotuner.benchmark_provider import MultiShapeBenchmarkProvider
 from helion.autotuner.benchmark_provider import _compile_config_failure_source_hash
 from helion.autotuner.benchmark_provider import _MultiShapeAutotuneArgs
 from helion.autotuner.finite_search import FiniteSearch
+from helion.autotuner.heuristic_search import HeuristicSearch
 from helion.autotuner.local_cache import LocalAutotuneCache
 from helion.autotuner.local_cache import StrictLocalAutotuneCache
 from helion.autotuner.logger import AutotuningLogger
@@ -63,11 +66,14 @@ from helion.autotuner.precompile_future import PrecompileFuture
 from helion.autotuner.render_pool import RenderFuture
 from helion.autotuner.search_space_logger import canonical_config_id
 import helion.language as hl
+from helion.runtime.config_cache import ConfigSet
 from helion.runtime.settings import Settings
 from helion.runtime.settings import _get_backend
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
     from collections.abc import Iterator
+    from collections.abc import Sequence
 
 
 class TestWorkerStartTimeoutSetting(TestCase):
@@ -199,6 +205,15 @@ class _WorkerRenders:
                     start_time=None if status == "cached" else 0.0,
                 )
             )
+
+    def completion_order(
+        self, stop: Callable[[], bool], last: Collection[int] = ()
+    ) -> Iterator[int]:
+        waiting = list(range(len(self.futures)))
+        while waiting:
+            wanted = [index for index in waiting if index in last]
+            waiting.remove(index := wanted[0] if wanted and stop() else waiting[0])
+            yield index
 
     def take(self, index: int) -> RenderFuture:
         future = self.futures[index]
@@ -976,6 +991,132 @@ class TestAutotuneBudget(TestCase):
 
         provider._render_ahead = render_ahead  # type: ignore[method-assign]
         return provider, events, pools
+
+    @pytest.mark.cpu_only
+    def test_a_failure_that_comes_last_in_the_batch_and_first_in_time(self) -> None:
+        """The configs start in the order in which their workers finish.  A failure
+        of the batch's last config is no failure of the batch when others follow it,
+        and the rows that a search must have are counted from the front."""
+        provider, _events, _pools = self._rendering_provider(
+            {1: "a", 2: "b", 3: "c"},
+            statuses={},
+            clock=[0.0],
+            elapsed=dict.fromkeys((1, 2, 3), 1.0),
+            render_seconds={},
+        )
+        compile_config = provider.kernel.compile_config
+
+        def compile_all_but_the_last(
+            config: helion.Config, allow_print: bool
+        ) -> object:
+            if config.block_sizes[0] == 3:
+                raise exc.InvalidConfig("refused")
+            return compile_config(config, allow_print)
+
+        provider.kernel.compile_config = compile_all_but_the_last
+        leading = []
+
+        def time_candidate(*args: object, **kwargs: object) -> float:
+            leading.append(provider.batch_leading_configs_started)
+            return 1.0
+
+        provider._benchmark_function.side_effect = time_candidate
+        with patch.object(
+            _WorkerRenders,
+            "completion_order",
+            lambda self, stop, last: iter(reversed(range(len(self.futures)))),
+        ):
+            results = provider.benchmark(
+                [helion.Config(block_sizes=[size]) for size in (1, 2, 3)]
+            )
+        self.assertEqual([r.status for r in results], ["ok", "ok", "error"])
+        self.assertIsNone(provider._no_viable_config_error)
+        self.assertEqual(leading, [0, 3])
+
+    @pytest.mark.cpu_only
+    def test_a_spent_budget_leaves_one_attempt_at_the_untuned_config(self) -> None:
+        sizes = [*range(1, 21), 17]
+        for last_answer in (2, 3):
+            with self.subTest(last_answer=last_answer):
+                provider, events, _pools = self._rendering_provider(
+                    {size: str(size) for size in sizes},
+                    statuses={},
+                    clock=[0.0],
+                    elapsed=dict.fromkeys(sizes, 1.0),
+                    render_seconds={},
+                )
+                provider._benchmark_function.side_effect = None
+                provider._benchmark_function.return_value = 1.0
+                answers = itertools.count()
+                # The budget ends as a config is picked, or between that and its
+                # compile (the hook is asked at both); the 17th is the untuned
+                # kernel's, and is there twice.
+                provider.set_budget_exceeded_fn(
+                    lambda answers=answers, end=last_answer: next(answers) > end
+                )
+                provider.last_attempts = [helion.Config(block_sizes=[17])]
+                results = provider.benchmark(
+                    [helion.Config(block_sizes=[size]) for size in sizes]
+                )
+                timed = [r.config.block_sizes[0] for r in results if r.status == "ok"]
+                self.assertEqual(timed[-1], 17)
+                self.assertEqual(timed.count(17), 1)
+                self.assertLessEqual(len(timed), 3)
+                loaded = [size for kind, size in events if kind == "load"]
+                self.assertEqual(sorted(loaded), timed)
+                self.assertEqual(results[-1].status, "skipped")
+
+    @pytest.mark.cpu_only
+    def test_a_last_attempt_is_at_the_very_config(self) -> None:
+        """Python takes 0.0 and -0.0 for equal; they can be two kernels."""
+        provider, _events, _pools = self._rendering_provider(
+            {17: "a"},
+            statuses={},
+            clock=[0.0],
+            elapsed={17: 1.0},
+            render_seconds={},
+        )
+        provider._benchmark_function.side_effect = None
+        provider._benchmark_function.return_value = 1.0
+        batch = [
+            helion.Config(block_sizes=[17], selected=selected)
+            for selected in (0.0, -0.0)
+        ]
+        provider.last_attempts = batch[1:]
+        provider.set_budget_exceeded_fn(lambda: True)
+        # (With nothing measured, a spent budget allows a few attempts by itself.)
+        provider._autotune_metrics.num_successful_candidate_measurements = 1
+        results = provider.benchmark(batch)
+        self.assertEqual([r.status for r in results], ["skipped", "ok"])
+
+    @pytest.mark.cpu_only
+    def test_a_render_here_moves_the_deadline_that_picks_the_next_config(self) -> None:
+        """A worker past the old deadline and not past the new one must not be
+        picked: the consumer would wait for it by the new one."""
+        provider, _events, _pools = self._rendering_provider(
+            {1: "a", 2: "b"},
+            statuses={1: "error"},
+            clock=(clock := [0.0]),
+            elapsed={2: 1.0},
+            render_seconds={1: 10.0},
+        )
+        provider._benchmark_function.side_effect = None
+        provider._benchmark_function.return_value = 1.0
+        longest = []
+
+        def completion_order(
+            pool: _WorkerRenders, stop: Callable[[], bool], last: Collection[int]
+        ) -> Iterator[int]:
+            for index in range(len(pool.futures)):
+                longest.append(pool.longest_render)
+                yield index
+
+        with (
+            patch("time.perf_counter", lambda: clock[0]),
+            patch.object(_WorkerRenders, "completion_order", completion_order),
+        ):
+            provider.benchmark([helion.Config(block_sizes=[size]) for size in (1, 2)])
+        self.assertEqual(longest, [0.0, 10.5])
 
     @pytest.mark.cpu_only
     def test_renders_set_the_render_workers_deadline(self) -> None:
@@ -3287,6 +3428,8 @@ class TestBudgetedInitialPopulation(TestCase):
         clock: _StubClock,
         *,
         compile_fails: Callable[[helion.Config], bool] | None = None,
+        worker_start_seconds: float = 0.0,
+        preparation_seconds: float = 0.0,
     ) -> SimpleNamespace:
         compiled: list[helion.Config] = []
         benchmarked: list[helion.Config] = []
@@ -3306,11 +3449,18 @@ class TestBudgetedInitialPopulation(TestCase):
         ) -> float:
             # The real one counts every attempt first.
             search._autotune_metrics.num_configs_tested += 1
+            if not benchmarked:
+                clock.offset += worker_start_seconds
             clock.offset += self.BENCHMARK_SECONDS
             benchmarked.append(config)
             return self._perf(config)
 
         real_benchmark_batch = search.benchmark_batch
+        real_setup = LocalBenchmarkProvider.setup
+
+        def setup(provider: LocalBenchmarkProvider) -> None:
+            clock.offset += preparation_seconds
+            real_setup(provider)
 
         def benchmark_batch(
             configs: list[helion.Config], **kwargs: object
@@ -3331,6 +3481,7 @@ class TestBudgetedInitialPopulation(TestCase):
                 side_effect=benchmark_function,
             ),
             patch.object(search, "benchmark_batch", benchmark_batch),
+            patch.object(LocalBenchmarkProvider, "setup", setup),
             patch.object(search, "rebenchmark", lambda *args, **kwargs: None),
             # The stubbed timings land a few tenths of a percent apart as
             # often as not, and the backend's preference among finalists it
@@ -3383,8 +3534,8 @@ class TestBudgetedInitialPopulation(TestCase):
                 self.assertEqual(len(initial_configs), 12)
                 measured = [r for r in initial_results if math.isfinite(r.perf)]
                 skipped = [r for r in initial_results if r.status == "skipped"]
-                # Half the budget pays for 4 configs of 12 s; the rest of the
-                # population is never compiled.
+                # Half of what the first config leaves pays for 3 more of 12 s; the
+                # rest of the population is never compiled.
                 self.assertEqual(len(measured), 4)
                 self.assertEqual(len(measured) + len(skipped), 12)
                 self.assertEqual(initial_results[:4], measured)
@@ -3417,12 +3568,34 @@ class TestBudgetedInitialPopulation(TestCase):
                 self.assertEqual(len(exceeded), 1)
                 self.assertIn("returning best-so-far", exceeded[0])
 
+    def test_the_configs_of_an_untuned_kernel_are_the_last_attempts(self) -> None:
+        bound, args = self._make_bound(autotune_budget_seconds=100)
+        search = PatternSearch(bound, args, initial_population=2)
+        search._prepare()
+        provider = search.benchmark_provider
+        search._autotune_budget_start = time.perf_counter()
+        default = search.config_gen.unflatten(search.config_gen.default_flat())
+        size = default.config["block_sizes"][0]
+        promoted = helion.Config(**{**default.config, "block_sizes": [size // 2]})
+        with (
+            patch.object(search.config_spec, "default_config", return_value=promoted),
+            search._initial_population_budget([Mock()] * 12),
+        ):
+            self.assertEqual(
+                [config.config["block_sizes"] for config in provider.last_attempts],
+                [[size], [size // 2]],
+            )
+        self.assertEqual(provider.last_attempts, ())
+        provider.cleanup()
+
     def test_initial_population_is_sized_to_the_measured_per_config_cost(
         self,
     ) -> None:
         for budget, population in ((400, 100), (1000, 100), (1000, 30)):
             bound, args = self._make_bound(autotune_budget_seconds=budget)
-            affordable = int(0.5 * budget // self.PER_CONFIG_SECONDS)
+            # The first config, and half of what it leaves.
+            left = budget - self.PER_CONFIG_SECONDS
+            affordable = 1 + int(0.5 * left // self.PER_CONFIG_SECONDS)
             expected = min(population, affordable)
             for search in self._searches(bound, args, initial_population=population):
                 with self.subTest(
@@ -3438,6 +3611,123 @@ class TestBudgetedInitialPopulation(TestCase):
                         if m.startswith("Initial population cut")
                     ]
                     self.assertEqual(len(cut), int(expected < population))
+
+    def test_the_start_of_the_worker_is_no_cost_of_a_config(self) -> None:
+        bound, args = self._make_bound(autotune_budget_seconds=200)
+        for search in self._searches(bound, args, initial_population=12):
+            with self.subTest(search=type(search).__name__):
+                run = self._run(search, bound, _StubClock(), worker_start_seconds=50)
+                measured = [r for r in run.batches[0][1] if math.isfinite(r.perf)]
+                # The first is done after 62 s, and 69 s are half of the rest.  (37 s
+                # per config, the average of the first two, would end it there.)
+                self.assertEqual(len(measured), 1 + 69 // 12)
+        # What came before the population leaves it half of the rest as well.
+        for search in self._searches(bound, args, initial_population=12):
+            with self.subTest(search=type(search).__name__, prepared=True):
+                run = self._run(search, bound, _StubClock(), preparation_seconds=100)
+                measured = [r for r in run.batches[0][1] if math.isfinite(r.perf)]
+                self.assertEqual(len(measured), 1 + 44 // 12)
+
+    @staticmethod
+    def _drawn(
+        search: PopulationBasedSearch, count: int, but: Sequence[helion.Config]
+    ) -> list[helion.Config]:
+        """``count`` random configs of ``search`` that are not among ``but``."""
+        random.seed(3)
+        drawn = ConfigSet()
+        for _ in range(100 * count):
+            config = search.config_gen.random_config()
+            if config not in but:
+                drawn.add(config)
+            if len(drawn) == count:
+                return list(drawn)
+        found = f"{len(drawn)} of {count} configs in {100 * count} draws"
+        raise AssertionError(f"found {found}")
+
+    @staticmethod
+    def _attempts(run: SimpleNamespace) -> list[int]:
+        """How many configs of each batch were attempted."""
+        return [
+            sum(result.status != "skipped" for result in results)
+            for _configs, results in run.batches
+        ]
+
+    def test_earlier_winners_leave_the_first_batch_its_time(self) -> None:
+        """They are timed behind it, the newest alone and the others in a share of
+        what is left.  No floor of the surface holds for them."""
+        population = {"initial_population": 12, "copies": 1, "max_generations": 1}
+        for cls, limits, budget, floor, attempts in (
+            (PatternSearch, population, 100, 0, [4, 1, 2]),
+            (PatternSearch, population, 400, 0, [12, 1, 7]),
+            (PatternSearch, population, 200, 7, [8, 1, 4]),
+            (LFBOTreeSearch, population, 200, 7, [8, 1, 4]),
+            (DifferentialEvolutionSearch, {"population_size": 6}, 100, 0, [4, 1, 2]),
+            (HeuristicSearch, {"max_trials": 12}, 100, 0, [None, 1, None]),
+        ):
+            bound, args = self._make_bound(autotune_budget_seconds=budget)
+            with (
+                self.subTest(search=cls.__name__, budget=budget, floor=floor),
+                patch.object(cls, "_initial_population_floor", return_value=floor),
+            ):
+                alone = self._run(cls(bound, args, **limits), bound, _StubClock())
+                first = alone.batches[0][0]
+                search = cls(bound, args, **limits)
+                winners = self._drawn(search, 8, but=first)
+                search._earlier_winners = winners
+                timed = search._time_earlier_winners
+                given: list[PopulationMember] = []
+
+                def time_winners(*args, timed=timed, given=given):
+                    result = timed(*args)
+                    given.extend(member for group in result for member, _asked in group)
+                    return result
+
+                with patch.object(search, "_time_earlier_winners", time_winners):
+                    beside = self._run(search, bound, _StubClock())
+                self.assertEqual(
+                    [configs for configs, _results in beside.batches[:3]],
+                    [first, winners[:1], winners[1:]],
+                )
+                self.assertEqual(self._attempts(beside)[0], self._attempts(alone)[0])
+                for count, expected in zip(
+                    self._attempts(beside), attempts, strict=False
+                ):
+                    self.assertIn(expected, (None, count))
+                # One that was never attempted is no failure of the search.
+                self.assertTrue(given)
+                self.assertFalse([m for m in given if m.status == "skipped"])
+
+    def test_a_spent_budget_leaves_an_attempt_at_the_newest_winner(self) -> None:
+        """It takes none of the attempts that a search has while nothing is measured,
+        and is what the search returns where none of these runs."""
+        bound, args = self._make_bound(autotune_budget_seconds=50)
+
+        def run(
+            winners: list[helion.Config], runs: helion.Config | None = None
+        ) -> SimpleNamespace:
+            search = PatternSearch(
+                bound, args, initial_population=12, copies=1, max_generations=1
+            )
+            search._earlier_winners = winners
+            return self._run(
+                search,
+                bound,
+                _StubClock(),
+                preparation_seconds=60,
+                compile_fails=lambda config: runs is not None and config != runs,
+            )
+
+        alone = run([])
+        first = alone.batches[0][0]
+        winners = self._drawn(PatternSearch(bound, args), 3, but=first)
+        self.assertEqual(self._attempts(alone), [1])
+        self.assertEqual(self._attempts(run(winners)), [1, 1])
+        for runs in (first[2], winners[0]):
+            beside = run(winners, runs)
+            self.assertEqual(self._attempts(beside), [3, 1])
+            self.assertEqual(beside.best, runs)
+        with self.assertRaisesRegex(exc.BackendUnsupported, "config unsupported"):
+            run(winners, winners[1])
 
     def test_an_ample_budget_keeps_the_search_trajectory(self) -> None:
         for budget in (None, 10**6):
@@ -3505,7 +3795,7 @@ class TestBudgetedInitialPopulation(TestCase):
         # The quick profile's seed-only population: every seed fails to
         # compile under a budget, so the random fallback has to survive the
         # batch, get its own share of the budget, and lead the search.
-        bound, args = self._make_bound(autotune_budget_seconds=200)
+        bound, args = self._make_bound(autotune_budget_seconds=220)
         search = DifferentialEvolutionSearch(
             bound,
             args,
@@ -3538,16 +3828,45 @@ class TestBudgetedInitialPopulation(TestCase):
             "Backend 'test' does not support: config unsupported)",
             summaries[0],
         )
-        # Half of the 200 s budget counted from the fallback's own start (the
-        # seeds' 10 s compiles are not charged to it) pays for eight 12 s
-        # configs; the fallback is cut there, not after two configs.
+        # The seeds' compiles take 10 s each, and half of what the first config behind
+        # them leaves of the budget pays for more of 12 s.
+        first = self.COMPILE_SECONDS * len(seeds) + self.PER_CONFIG_SECONDS
+        count = 1 + int(0.5 * (220 - first) // self.PER_CONFIG_SECONDS)
         self.assertIn(
-            "Random fallback population: 8 of 8 configs measured", summaries[1]
+            f"Random fallback population: {count} of {count} configs measured",
+            summaries[1],
         )
 
+    def test_a_batch_behind_a_measured_config_starts_its_own_count(self) -> None:
+        bound, args = self._make_bound(autotune_budget_seconds=200)
+        (search, *_rest) = self._searches(bound, args, initial_population=12)
+        search.final_selection = None
+        provider = Mock(spec=LocalBenchmarkProvider, compiles_ahead=False)
+        provider.budget_exceeded_fn = None
+        search.benchmark_provider = provider
+        search._autotune_metrics = AutotuneMetrics(
+            num_successful_candidate_measurements=1
+        )
+        clock = _StubClock()
+        with patch("time.perf_counter", clock.now):
+            search._autotune_budget_start = clock.now()
+            clock.offset += 60
+            with search._initial_population_budget([Mock()] * 12):
+                exceeded = provider.set_budget_exceeded_fn.call_args.args[0]
+                attempted = 0
+                while True:
+                    provider.batch_configs_started = attempted
+                    provider.batch_leading_configs_started = attempted
+                    if exceeded():
+                        break
+                    # The first waits 20 s for a worker, which is no config's cost.
+                    clock.offset += 12 if attempted else 32
+                    attempted += 1
+        self.assertEqual(attempted, 1 + int(0.5 * (200 - 92) // 12))
+
     def test_differential_evolution_random_population_is_cut(self) -> None:
-        # Half of 112 s pays for four 12 s configs (48 s) and not five (60 s).
-        bound, args = self._make_bound(autotune_budget_seconds=112)
+        # Behind the first config, half of 95 s pays for three of 12 s and not four.
+        bound, args = self._make_bound(autotune_budget_seconds=107)
         search = DifferentialEvolutionSearch(
             bound,
             args,

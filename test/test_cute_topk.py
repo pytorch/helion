@@ -32,6 +32,7 @@ from helion._compiler.cute.autotune.heuristics.cute import CuteTopKHeuristic
 from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.cute.row_fragment import RowFragment
 from helion._compiler.cute.row_fragment import RowFragmentLayout
+from helion._compiler.cute.selection import row_topk
 from helion._compiler.cute.selection import selection_coarse
 from helion._compiler.cute.selection.selection_coarse import trace_coarse_rank_selection
 from helion._compiler.cute.selection.selection_network import selection_network
@@ -4645,7 +4646,8 @@ def test_topk_float_bit_seeds_retain_strided_encoder_fallback() -> None:
         (torch.bfloat16, 2, True),
         (torch.float32, 1, True),
         (torch.float64, 1, False),
-        (torch.int32, 1, False),
+        (torch.int32, 1, True),
+        (torch.int16, 1, False),
     ],
 )
 def test_topk_seeds_follow_root_capabilities(
@@ -4667,7 +4669,7 @@ def test_topk_seeds_follow_root_capabilities(
         seed for seed in seeds if seed["cute_topk_key_dtype"] == "float32_bits"
     ]
     assert bool(float_bit_seeds) == (dtype in (torch.float16, torch.bfloat16))
-    if dtype == torch.float32:
+    if dtype in (torch.float32, torch.int32):
         assert all(seed["cute_topk_key_dtype"] == "int64" for seed in seeds)
     if supported:
         for seed in seeds:
@@ -5271,7 +5273,8 @@ def test_topk_softmax_codegen(layout: str, k: int, lanes: int, vector: int) -> N
         rank_mode="ordinal",
     )
     assert "import softmax_topk_values as" not in code
-    assert "row_known_maximum" in code
+    # (One selected value is its own maximum, held by every lane.)
+    assert ("row_known_maximum" in code) == (k > 1)
     assert "sort_rank" not in code
     assert code.count("@cute.kernel") == 1
 
@@ -8410,7 +8413,12 @@ def _fragment_masked_computed_row_topk(x, bias, k: hl.constexpr, largest: hl.con
 @pytest.mark.parametrize("width,k", [(17, 3), (65, 8)])
 @pytest.mark.parametrize("largest", [False, True])
 @pytest.mark.parametrize("tile", [1, 4])
-def test_fragment_single_computed_topk_fallback_values(width, k, largest, tile):
+def test_fragment_single_computed_topk_fallback_values(
+    width, k, largest, tile, monkeypatch
+):
+    # The whole-row owner reads the gathered values too: without it the kernel
+    # takes the fallback, which selects any other computed row.
+    monkeypatch.setattr(row_topk, "match_row_topk", lambda *args, **kwargs: None)
     storage = ((torch.arange(5 * width * 2).reshape(5, -1) * 3) % 11).float()
     x = storage[:, ::2]
     x[0] = 2
@@ -8475,16 +8483,25 @@ def test_fragment_single_topk_preserves_optimized_owner(kind):
 @skipUnlessCuteAvailable("requires CuTe DSL")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("width,k", [(17, 3), (65, 8)])
-def test_fragment_single_computed_topk_fallback_native(width, k):
+@pytest.mark.parametrize("fallback", [True, False])
+@skipIfRefEager("reads generated code")
+def test_fragment_single_computed_topk_native(width, k, fallback, monkeypatch):
+    if fallback:
+        # (Otherwise the whole-row owner takes the kernel, ties and NaNs included.)
+        monkeypatch.setattr(row_topk, "match_row_topk", lambda *args, **kwargs: None)
     x = ((torch.arange(5 * width, device=DEVICE).reshape(5, width) * 3) % 11).float()
     x[0] = 2
     x[1] = float("nan")
     bias = torch.zeros(width, device=DEVICE)
     before = x.clone()
     for largest in (False, True):
-        _, (values, indices) = code_and_output(
-            _fragment_masked_computed_row_topk, (x, bias, k, largest), block_sizes=[4]
+        kernel = helion.kernel(
+            _fragment_masked_computed_row_topk.fn, backend="cute", static_shapes=True
         )
+        code, (values, indices) = code_and_output(
+            kernel, (x, bias, k, largest), block_sizes=[4]
+        )
+        assert ("fragment_topk_previous_rank" in code) == fallback
         valid = torch.isfinite(x)
         ranked = torch.where(valid, x + bias, -torch.inf if largest else torch.inf)
         expected = torch.argsort(ranked, dim=-1, descending=largest, stable=True)[:, :k]

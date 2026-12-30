@@ -67,8 +67,25 @@ def _copy_node(node: _AST) -> _AST:
     return result
 
 
-def _single_write_bindings(body: list[ast.stmt]) -> frozenset[str] | None:
+# A chain of more terms than this is paired as well where several statements
+# write one of its names. Seven terms are 4^6 copies of the first. Pairs of
+# the guards of a gather take longer than the flat chain does,
+#     x[i].load() if v_3 and mask_0 and mask_2 and i < 15426257 else 0.0
+# 5.7 against 3.9 ms for a sum over [77, 200341] on GB300, so a chain that
+# compiles in time stays flat.
+_FLAT_TERMS = 6
+
+
+def _stable_bindings(
+    body: list[ast.stmt],
+) -> tuple[frozenset[str], frozenset[str]] | None:
+    """Names that hold values of one type: those written once, and with them
+    those whose writes are all Boolean guards. Each lane loop over a tile
+    writes such a name,
+        mask_2 = indices_2 < 97
+    """
     writes: Counter[str] = Counter()
+    boolean_writes: Counter[str] = Counter()
     has_flat_conjunction = False
     remaining = _ANALYSIS_BUDGET
     for visited, node in enumerate(ast.walk(ast.Module(body=body, type_ignores=[]))):
@@ -90,14 +107,25 @@ def _single_write_bindings(body: list[ast.stmt]) -> frozenset[str] | None:
                 target = target.value
             if isinstance(target, ast.Name):
                 writes[target.id] += 1
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and _pure_boolean_guard(node.value)
+        ):
+            boolean_writes[node.targets[0].id] += 1
     if not has_flat_conjunction:
         return None
-    return frozenset(name for name, count in writes.items() if count == 1)
+    once = frozenset(name for name, count in writes.items() if count == 1)
+    return once, once | {
+        name for name, count in writes.items() if count == boolean_writes[name]
+    }
 
 
 class _Reassociate(ast.NodeTransformer):
-    def __init__(self, boolean_names: frozenset[str]) -> None:
+    def __init__(self, boolean_names: frozenset[str], once: frozenset[str]) -> None:
         self.boolean_names = boolean_names
+        self.once = once
 
     def visit(self, node: _AST) -> _AST:
         # Generated ASTs can share nodes across scopes. Own the node and its
@@ -113,12 +141,14 @@ class _Reassociate(ast.NodeTransformer):
 
     def visit_BoolOp(self, node: ast.BoolOp) -> ast.expr:
         self.generic_visit(node)
+        names = self.boolean_names
+        if len(node.values) <= _FLAT_TERMS:
+            names &= self.once
         if not (
             isinstance(node.op, (ast.And, ast.Or))
             and len(node.values) > 2
             and all(
-                _pure_boolean_guard(value, boolean_names=self.boolean_names)
-                for value in node.values
+                _pure_boolean_guard(value, boolean_names=names) for value in node.values
             )
         ):
             return node
@@ -135,31 +165,32 @@ class _Reassociate(ast.NodeTransformer):
 
 
 def reassociate_boolean_guards(body: list[ast.stmt]) -> list[ast.stmt]:
-    """Use definite, single-write Boolean values without expanding definitions.
+    """Use definite Boolean values without expanding definitions.
 
     Each branch/loop receives its dominating facts, then learns its own local
     definitions in statement order. New facts never escape a conditional or
     potentially zero-trip loop. Counting every syntactic write first excludes
-    all rebindings, including conditional/loop-carried and through-value writes.
-    Lambdas remain opaque and unchanged; other binding scopes and oversized
-    inputs decline before any mutation.
+    rebindings to another type, including conditional/loop-carried and
+    through-value writes. Lambdas remain opaque and unchanged; other binding
+    scopes and oversized inputs decline before any mutation.
     """
-    single_write = _single_write_bindings(body)
-    if single_write is None:
+    bindings = _stable_bindings(body)
+    if bindings is None:
         return body
+    once, stable = bindings
 
     def visit(statements: list[ast.stmt], incoming: frozenset[str]) -> None:
         boolean_names = set(incoming)
         for index, original in enumerate(statements):
             statement = _copy_node(original)
             statements[index] = statement
-            rewriter = _Reassociate(frozenset(boolean_names))
+            rewriter = _Reassociate(frozenset(boolean_names), once)
             if isinstance(statement, ast.Assign):
                 statement.value = rewriter.visit(statement.value)
                 if (
                     len(statement.targets) == 1
                     and isinstance(statement.targets[0], ast.Name)
-                    and statement.targets[0].id in single_write
+                    and statement.targets[0].id in stable
                     and _pure_boolean_guard(
                         statement.value, boolean_names=frozenset(boolean_names)
                     )

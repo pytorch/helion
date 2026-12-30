@@ -418,6 +418,39 @@ def checked_predicate_wide(ctx: FragmentContext, expr: sympy.Basic) -> bool:
     )
 
 
+def _coordinate_bounds(
+    ctx: FragmentContext, index: object
+) -> dict[Node, tuple[int, int]]:
+    """The least and the largest value of each ``tile.index`` and ``hl.arange(n)`` that
+    ``index`` is made of.  The lanes of a last tile behind the end of its loop take no
+    part in a read; a range has as many as the fragment gives its dim."""
+    result: dict[Node, tuple[int, int]] = {}
+    pending, seen = [index], set()
+    while pending:
+        node = pending.pop()
+        if not isinstance(node, Node) or node in seen:
+            continue
+        seen.add(node)
+        if node.target is tile_ops.tile_index:
+            tile = cast("Node", node.args[0]).meta.get("val")
+            block = ctx.env.resolve_block_id(tile)
+            offset = None if block is None else ctx.offsets[block]
+            if offset is not None and (domain := ctx.checked_domains.get(offset)):
+                result[node] = domain.start, domain.stop - 1
+        elif node.target is torch.ops.prims.iota.default:
+            length = node.args[0]
+            count = ctx.static_extent(
+                length.meta["val"] if isinstance(length, Node) else length
+            )
+            start, step = node.kwargs.get("start", 0), node.kwargs.get("step", 1)
+            if count and isinstance(start, int) and isinstance(step, int):
+                ends = start, start + (count - 1) * step
+                result[node] = min(ends), max(ends)
+        else:
+            pending.extend(node.all_input_nodes)
+    return result
+
+
 def check_host_subscripts(
     ctx: FragmentContext,
     indices: list[object],
@@ -487,7 +520,7 @@ def check_host_subscripts(
             if unmasked_read:
                 bounds = integer_bounds(
                     index,
-                    captured_bounds={},
+                    captured_bounds=_coordinate_bounds(ctx, index),
                     symint_bounds=lambda n: checked_i32_grid_bounds(ctx, n),
                 )
                 if (

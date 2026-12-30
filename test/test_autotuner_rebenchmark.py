@@ -2057,11 +2057,134 @@ def test_trial_faults_share_aliases_without_retaining_callables() -> None:
     assert ref() is None
 
 
+class _SlottedKernel:
+    __slots__ = ("allocation",)
+
+    def __init__(self) -> None:
+        self.allocation = torch.empty(1, device=torch.device("cpu"))
+
+    def __call__(self) -> helion.Config:
+        return helion.Config(block_sizes=[32])
+
+
+@pytest.mark.cpu_only
+def test_slotted_fault_with_source_releases_the_kernel_between_trials() -> None:
+    shared = _FaultedKernels()
+    backend = SimpleNamespace(generated_source_hash=lambda fn: "shared")
+    fn = _SlottedKernel()
+    allocation = weakref.ref(fn.allocation)
+    shared.next_stage().remember(fn, backend)
+    del fn
+    assert allocation() is None
+    assert shared.next_stage().matches(helion.Config(), _SlottedKernel(), backend)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("run", ["hybrid", "best_of_k", "nested"])
+@pytest.mark.parametrize("abort", [False, True])
+def test_slotted_fault_is_shared_only_until_the_outer_search_exits(
+    run: str, abort: bool
+) -> None:
+    settings = Settings(autotune_best_of_k=2, autotune_log_level=logging.CRITICAL)
+    compiled = [_SlottedKernel()]
+    allocation = weakref.ref(compiled[0].allocation)
+    good = helion.Config(block_sizes=[512])
+    seed, later, trial, rebench = [_bare_search() for _ in range(4)]
+    hybrid = object.__new__(LLMSeededSearch)
+    hybrid.hybrid_stage_breakdown = None
+    for search in (seed, hybrid, trial, rebench):
+        search.settings = settings
+        search.log = AutotuningLogger(settings)
+        search.best_perf_so_far = 1.0
+
+    def fault(**kwargs):
+        def job(fn, **kwargs):
+            raise _sticky_cuda_error()
+
+        seed.benchmark_provider = _batch_provider(job)
+        seed.kernel = SimpleNamespace(env=SimpleNamespace(process_group_name=None))
+        seed.config_spec = SimpleNamespace(
+            backend=SimpleNamespace(generated_source_hash=lambda fn: None)
+        )
+        fn = compiled[0]
+        member = PopulationMember(fn, [0.5], (), fn())
+        seed.rebenchmark([member], allow_single=True)
+        assert member.status == "error"
+        return good
+
+    def check_alias(search, block):
+        job = Mock(return_value=0.5)
+        provider = _shape_provider(job)
+        provider._faulted = search._faulted
+        provider.config_spec.backend.generated_source_hash = lambda fn: None
+        provider.kernel.compile_config = lambda config, allow_print: compiled[0]
+        alias = helion.Config(block_sizes=[block])
+        (result,) = provider.benchmark([alias])
+        job.assert_not_called()
+        assert result.status == "source_rejected"
+        assert alias in search._faulted.configs
+        assert not search._faulted.matches(
+            good, _SlottedKernel(), provider.config_spec.backend
+        )
+
+    def finish():
+        # Drop the compiler's reference. The shared record must still keep
+        # the id from being reused until the outer run unwinds.
+        compiled.clear()
+        assert allocation() is not None
+        if abort:
+            raise RuntimeError("stopped")
+
+    def stages(**kwargs):
+        hybrid._share_stage_faults(seed)
+        seed.autotune()
+        hybrid._share_stage_faults(later)
+        check_alias(later, 64)
+        if run == "hybrid":
+            finish()
+        return good
+
+    def next_trial(**kwargs):
+        check_alias(trial, 128)
+        return good
+
+    def measure(configs, **kwargs):
+        check_alias(rebench, 256)
+        finish()
+        return [BenchmarkResult(c, lambda: None, 1.0, "ok", None) for c in configs]
+
+    seed._autotune_and_log = fault
+    hybrid._autotune_and_log = stages
+    trial._autotune_and_log = next_trial
+    rebench._prepare = Mock()
+    rebench.benchmark_provider = Mock()
+    rebench.benchmark_batch = measure
+    cache = LocalAutotuneCache.__new__(LocalAutotuneCache)
+    cache.args = ()
+    cache.autotuner = SimpleNamespace(settings=settings, log=Mock())
+    cache._release_trial_state = Mock()
+    cache._autotuner_factory = Mock(
+        side_effect=[seed if run == "best_of_k" else hybrid, trial, rebench]
+    )
+    tune = hybrid.autotune if run == "hybrid" else cache._run_autotune_trials
+    if abort:
+        with pytest.raises(RuntimeError, match="stopped"):
+            tune()
+    else:
+        assert tune() == good
+    # Keep even the child searches alive. No fault record may own the kernel.
+    gc.collect()
+    assert allocation() is None
+
+
 @pytest.mark.cpu_only
 def test_best_of_k_excludes_faults_in_other_trials_and_rebench() -> None:
     bad, good, alias = [helion.Config(block_sizes=[n]) for n in (32, 64, 128)]
     settings = helion.Settings(
-        autotune_best_of_k=2, autotune_random_seed=10, autotune_log_level=0
+        autotune_best_of_k=2,
+        autotune_random_seed=10,
+        autotune_log_level=0,
+        autotune_best_available_max_configs=0,
     )
     cache = LocalAutotuneCache.__new__(LocalAutotuneCache)
     cache.args = ()

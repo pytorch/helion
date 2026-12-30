@@ -408,18 +408,33 @@ class CompiledCuteLauncher:
             if compiled is None and self._cache_key is not None:
                 compiled = self._reload_from_disk()
             if compiled is None:
-                compiled = compile_with_options(
-                    self._jit_func, args, self._compile_options
-                )
-                _disable_mlir_multithreading(getattr(compiled, "ir_module", None))
-                if self._sass_checks:
-                    from .sass_check import verify_compiled
-
-                    verify_compiled(compiled, self._sass_checks, self._kernel_name)
-                if self._cache_key is not None:
-                    self._persist_to_disk(compiled)
+                compiled = self._compile_and_persist(args)
             self._compiled = compiled
         return compiled
+
+    def _compile_and_persist(self, args: Sequence[object]) -> object:
+        """Compile the wrapper for a launch with ``args`` and write the module to
+        the disk cache.  Of ``args`` the compile reads the types and layouts."""
+        compiled = compile_with_options(self._jit_func, args, self._compile_options)
+        _disable_mlir_multithreading(getattr(compiled, "ir_module", None))
+        if self._sass_checks:
+            from .sass_check import verify_compiled
+
+            verify_compiled(compiled, self._sass_checks, self._kernel_name)
+        if self._cache_key is not None:
+            self._persist_to_disk(compiled)
+        return compiled
+
+    def compile_to_disk(self, args: Sequence[object]) -> None:
+        """Compile for a launch with ``args`` where the disk cache lacks the
+        module, and launch nothing, in a process that must not call the driver
+        (``compile_ahead``).  The process that launches the kernel then loads the
+        module (``_reload_from_disk``)."""
+        if self._cache_key is None:
+            return
+        _cache_dir, mlir, meta = self._cache_file_paths()
+        if not (os.path.exists(mlir) and os.path.exists(meta)):
+            self._compile_and_persist(args)
 
     def __call__(self, *args: object) -> object:
         compiled = self._compiled

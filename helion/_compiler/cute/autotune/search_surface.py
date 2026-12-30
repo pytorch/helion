@@ -130,6 +130,8 @@ from ..cute_register_subblocks import MASK_KEY as RSB_MASK_KEY
 from ..cute_register_subblocks import PREFETCH_KEY as RSB_PREFETCH_KEY
 from ..cute_register_subblocks import ROLL_KEY as RSB_ROLL_KEY
 from ..cute_register_subblocks import WARPS_KEY as RSB_WARPS_KEY
+from ..cute_warp_mma_gemm import MATMUL_FAMILY_TCGEN05
+from ..cute_warp_mma_gemm import WARP_MMA_FAMILY_KEY
 from ..cutedsl_compat import fixed_l2_evict_last_store_policy_supported
 from ..cutedsl_compat import readonly_packet_load_supported
 from ..direct_affine_plan import DIRECT_AFFINE_ORDINARY_SCHEDULE
@@ -146,6 +148,7 @@ from ..gathered_panel_layout import RING_STAGES
 from ..gathered_panel_layout import STAGED_VALUE_WIDTHS
 from ..nvfp4_attention_config import NVFP4_ATTENTION_CHOICES
 from ..nvfp4_attention_config import normalize_nvfp4_attention_config
+from ..packet_scans import plan_packet_scan
 from ..packet_store_policy import store_policy_reaches_a_packet
 from ..paged_attention_page_order import MMA_DAG_CLIPPED_PAGE_LEAD_KEY
 from ..paged_attention_page_order import MMA_DAG_PAGE_ORDER_KEY
@@ -203,6 +206,8 @@ from ..row_lookahead_config import row_lookahead_config_refusal
 from ..scalar_store_policy import DESCRIPTOR_POLICIES as SCALAR_DESCRIPTOR_POLICIES
 from ..scalar_store_policy import SCALAR_STORE_POLICIES
 from ..scalar_store_policy import SCALAR_STORE_POLICY_KEY
+from ..selection.ordered_selection import FULL_PRECISION_DTYPES
+from ..selection.ordered_selection import INTEGER_SELECTION_DTYPES
 from ..selection.radix_selection_config import ALGORITHM_KEY as RADIX_ALGORITHM_KEY
 from ..selection.radix_selection_config import ALGORITHMS as RADIX_ALGORITHMS
 from ..selection.radix_selection_config import BOOLEAN_KEYS as RADIX_BOOLEAN_KEYS
@@ -233,6 +238,7 @@ from ..split_k_workspace_config import WORKSPACE_KEY as SPLIT_K_WORKSPACE_KEY
 from ..split_k_workspace_config import normalize_workspace_config
 from ..split_k_workspace_config import workspace_search_fields
 from ..split_k_workspace_config import workspace_tile_n_choices_of
+from ..strategies import TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY
 from ..target_facts import widest_packet_bytes
 from ..tcgen05_config import CuteTcgen05Config
 from ..tcgen05_config import repair
@@ -241,6 +247,7 @@ from ..tcgen05_config import surface
 from ..tcgen05_config.knobs import GROUPED_SPECIALIZED_INT
 from ..tcgen05_constants import TCGEN05_GROUPED_MODE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_MODE_WORKLIST_NM
+from ..tcgen05_constants import TCGEN05_PROLOGUE_PRECOPY_CONFIG_KEY
 from ..tcgen05_flat_grouped_config import CONVERTER_WARPS as GROUPED_RNA_WARPS
 from ..tcgen05_flat_grouped_config import K_KEY as GROUPED_RNA_K_KEY
 from ..tcgen05_flat_grouped_config import PREFIX_SCAN_KEY as GROUPED_PREFIX_SCAN_KEY
@@ -438,6 +445,7 @@ _CUTE_MXFP8_ROOT_LOWERING_KEYS = frozenset(
         "cute_gathered_mma_stages",
         "cute_register_chain",
         "cute_simt_mma",
+        "cute_simt_mma_k_groups",
         "cute_simt_mma_layout",
         FRAGMENT_MMA_KEY,
         RING_MMA_KEY,
@@ -449,6 +457,7 @@ _CUTE_MXFP8_ROOT_LOWERING_KEYS = frozenset(
         "cute_pdl_spread",
         "cute_min_blocks_per_mp",
         "cute_tiles_per_block",
+        "cute_end_idle_blocks",
         "epilogue_subtile",
     }
 )
@@ -512,7 +521,7 @@ _FRAGMENT_OPTIONS: dict[str, _FragmentOption] = {
     ),
     "cute_fragment_producer_cache": _FragmentOption(
         lambda spec, config: spec.cute_fragment_producer_cache_root_ids,
-        "repeated pure fragment producers",
+        "a costly pure value that several consumers or many elements read",
     ),
     "cute_parallel_split_merge": _FragmentOption(
         split_merge_admitted,
@@ -1018,8 +1027,8 @@ def enable_cute_topk_search(
 ) -> None:
     """Expose the independent row, lane, and vector geometry of top-k."""
     config_spec.cute_topk_search_enabled = True
-    if selection_dtype == torch.float32:
-        # A full FP32 value plus an index cannot fit any 32-bit key.
+    if selection_dtype in FULL_PRECISION_DTYPES:
+        # A full 32-bit value plus an index cannot fit any 32-bit key.
         # The 16-bit packed encoders are not legal for this representation.
         config_spec.cute_topk_choices = {
             **CUTE_TOPK_CHOICES,
@@ -1027,6 +1036,11 @@ def enable_cute_topk_search(
             "cute_topk_key_encoder": ("dsl",),
             "cute_topk_defer_value_gathers": (False,),
         }
+    if selection_dtype in INTEGER_SELECTION_DTYPES:
+        # The key is the value itself: no rank orders it, and nothing is read again.
+        config_spec.cute_topk_choices.update(
+            cute_topk_value_mode=("decode",), cute_topk_rank_mode=("signed",)
+        )
     # The root emitter supplies its own tiling. Ordinary block sizes do
     # not change its code; retain valid defaults for shared compiler
     # bookkeeping without searching duplicate generated kernels.
@@ -1722,14 +1736,19 @@ def _normalize_cute_reduction_schedule(
     key = "cute_reduction_schedule"
     group_key = "cute_reduction_group_rows"
     depth_key = "cute_reduction_pipeline_depth"
+    values_key = "cute_reduction_row_values"
+    loads_key = "cute_reduction_repeated_loads"
     if not config_spec.cute_resident_reduction_blocks:
-        if any(k in config for k in (key, group_key, depth_key)) and not fix_invalid:
+        keys = (key, group_key, depth_key, values_key, loads_key)
+        if any(k in config for k in keys) and not fix_invalid:
             raise InvalidConfig(
                 "resident CuTe reductions require static serial-row sums"
             )
         config.pop(key, None)
         config.pop(group_key, None)
         config.pop(depth_key, None)
+        config.pop(values_key, None)
+        config.pop(loads_key, None)
         return
     value = config.setdefault(key, "scalar")
     if value not in ("scalar", "resident", "pipelined"):
@@ -1759,6 +1778,48 @@ def _normalize_cute_reduction_schedule(
         else:
             raise InvalidConfig(
                 "CuTe reduction pipeline depth 4 requires the pipelined schedule"
+            )
+    # (an omitted one, the stage, adds no key either)
+    values = config.get(values_key, "stage")
+    if values_key in config and not config_spec.cute_resident_row_values:
+        if not fix_invalid:
+            raise InvalidConfig(
+                "cute_reduction_row_values requires a row loop that loads a "
+                "value of the row's own"
+            )
+        config.pop(values_key)
+    elif values not in ("stage", "register"):
+        if fix_invalid:
+            config.pop(values_key)
+        else:
+            raise InvalidConfig(f"unsupported CuTe reduction row values: {values!r}")
+    elif values == "register" and config[key] != "pipelined":
+        if fix_invalid:
+            config.pop(values_key)
+        else:
+            raise InvalidConfig(
+                "CuTe reduction row values in registers require the pipelined schedule"
+            )
+    loads = config.get(loads_key, "row")
+    if loads_key in config and not config_spec.cute_resident_repeated_loads:
+        if not fix_invalid:
+            raise InvalidConfig(
+                "cute_reduction_repeated_loads requires a row loop that loads "
+                "something for each row alike"
+            )
+        config.pop(loads_key)
+    elif loads not in ("row", "block"):
+        if fix_invalid:
+            config.pop(loads_key)
+        else:
+            raise InvalidConfig(f"unsupported CuTe reduction repeated loads: {loads!r}")
+    elif loads == "block" and config[key] == "scalar":
+        if fix_invalid:
+            config.pop(loads_key)
+        else:
+            raise InvalidConfig(
+                "CuTe reduction repeated loads once per block require a resident "
+                "or pipelined schedule"
             )
 
 
@@ -4690,7 +4751,9 @@ def _normalize_cute_lane_knobs(
     _normalize_cute_register_runs(config_spec, config)
     _normalize_cute_carry_row_tile_vector(config_spec, config)
     unroll = config.get("cute_lane_unroll", 1)
-    if unroll != 1 and not config.get("cute_vloop_sink"):
+    if _normalize_cute_packet_scan(config_spec, config):
+        pass
+    elif unroll != 1 and not config.get("cute_vloop_sink"):
         if not _cute_config_forms_lane_loop(config_spec, config):
             config["cute_lane_unroll"] = 1
         elif type(unroll) is int:
@@ -4717,6 +4780,26 @@ def _normalize_cute_lane_knobs(
         config_spec, _as_sequence(config.get("cute_vector_widths"))
     ):
         config["cute_store_policy"] = "default"
+
+
+def _normalize_cute_packet_scan(
+    config_spec: ConfigSpec, config: dict[str, object]
+) -> bool:
+    """Whether the config scans a row in packets (``cute/packet_scans.py``).  It then
+    names the packet as the row's vector width, and the packets that a thread takes in a
+    round as ``cute_lane_unroll``.  (The threads stay: where the lowering refuses the
+    layout, the lanes of the other scans run on all of them.)"""
+    if not config_spec.cute_packet_scan_block_ids:
+        return False
+    widths = config_spec.cute_vector_widths
+    for plan in _cute_reduction_plans(config_spec, config):
+        if plan.scan_packets:
+            vectors = _as_sequence(config.get("cute_vector_widths"))
+            vectors[widths.block_id_to_index(plan.block_id)] = plan.row_width
+            config["cute_vector_widths"] = vectors
+            config["cute_lane_unroll"] = plan.scan_packets
+            return True
+    return False
 
 
 def _normalize_cute_register_runs(
@@ -4986,6 +5069,9 @@ class _CuteReductionPlan(NamedTuple):
     # unpadded or not, or several), 1 for scalar lanes and for a row with a
     # slot, rolled or not.
     row_width: int
+    # The packets that a thread takes in a round of a row that is scanned in packets
+    # (``plan_packet_scan``), 0 for every other reduction.
+    scan_packets: int
 
 
 def _cute_reduction_plans(
@@ -5088,9 +5174,17 @@ def _cute_reduction_plans(
         lane_loop = False
         rolled_width = 1
         row_width = vec if unpadded else 1
+        scan_packets = 0
+        packets = config.get("cute_lane_unroll", 1)
         if chunk is not None:
             lanes, rolled_width = looped_reduction_lanes(chunk, threads, vec)
             lane_loop = _unrollable_lanes(lanes)
+        elif not unpadded and (
+            scan := plan_packet_scan(
+                config_spec, block_id, threads, vec, cast("int", packets)
+            )
+        ):
+            threads, row_width, scan_packets, _rounds = scan
         elif (
             not unpadded
             and threads == requested
@@ -5192,6 +5286,7 @@ def _cute_reduction_plans(
                 rolled_width,
                 threads,
                 1 if block_id in rolled else row_width,
+                scan_packets,
             )
         )
         others *= threads
@@ -5245,7 +5340,9 @@ def _normalize_cute_register_chain(
 def _normalize_cute_simt_mma(
     config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
-    from ..simt_gemm import SIMT_MMA_LAYOUTS
+    from ..simt_gemm import SIMT_MMA_K_GROUPS
+    from ..simt_gemm import SIMT_MMA_K_GROUPS_KEY
+    from ..simt_gemm import simt_mma_layouts
 
     key = "cute_simt_mma"
     if key in config:
@@ -5260,16 +5357,19 @@ def _normalize_cute_simt_mma(
     # The layout is inert while the GEMM is off (a flat field keeps its
     # default there, and the strict coverage round trip must stay the
     # identity); only an unknown value is invalid.
-    layout_key = "cute_simt_mma_layout"
-    if layout_key not in config:
-        return
-    if config[layout_key] not in SIMT_MMA_LAYOUTS:
-        if fix_invalid:
-            config[layout_key] = SIMT_MMA_LAYOUTS[0]
-        else:
-            raise InvalidConfig(
-                f"cute_simt_mma_layout must be one of {SIMT_MMA_LAYOUTS}"
-            )
+    for option, choices in (
+        (
+            "cute_simt_mma_layout",
+            simt_mma_layouts(config_spec.target_device_capability),
+        ),
+        (SIMT_MMA_K_GROUPS_KEY, SIMT_MMA_K_GROUPS),
+    ):
+        # (By type as well: 2.0 and True are equal to choices.)
+        value = config.get(option, choices[0])
+        if type(value) is not type(choices[0]) or value not in choices:
+            if not fix_invalid:
+                raise InvalidConfig(f"{option} must be one of {choices}")
+            config[option] = choices[0]
 
 
 def _normalize_cute_proven_bounds(
@@ -5970,6 +6070,19 @@ def normalize_knobs(
     )
     _normalize_gated_boolean(
         config,
+        "cute_end_idle_blocks",
+        enabled=config_spec.cute_idle_block_sites,
+        requirement=(
+            "a loop with stores alone, all of them under masks that a block can "
+            "tell to be false for its whole tile"
+        ),
+        fix_invalid=fix_invalid,
+        fill=False,
+        # On where a config leaves it out (``idle_blocks.may_end_idle_blocks``).
+        default=True,
+    )
+    _normalize_gated_boolean(
+        config,
         "cute_share_invariant_operands",
         enabled=config_spec.cute_share_invariant_operand_sites,
         requirement=(
@@ -6046,15 +6159,15 @@ def normalize_knobs(
     _normalize_gated_boolean(
         config,
         "cute_staged_load",
-        enabled=config_spec.cute_transposed_load_sites,
-        requirement=(
-            "a load contiguous along another hl.tile than a store of the same "
-            "loop, the loaded tensor bf16, fp16, fp32, int16 or int32, in a "
-            "kernel with static shapes and without a matmul"
-        ),
+        enabled=config_spec.cute_staged_load_accepted,
+        requirement="a kernel with static shapes and without a matmul",
         fix_invalid=fix_invalid,
         fill=False,
     )
+    # A binding that has no use for the option takes the config of another binding of
+    # its kernel (``autotune_multi``) without it.
+    if "cute_staged_load" in config and not staged_load_offered(config_spec):
+        del config["cute_staged_load"]
     _normalize_gated_boolean(
         config,
         "cute_staged_store",
@@ -6078,6 +6191,19 @@ def normalize_knobs(
         requirement=(
             "a load through a computed or gathered coordinate or with an "
             "extra_mask, in a kernel without a matmul"
+        ),
+        fix_invalid=fix_invalid,
+        fill=False,
+    )
+    _normalize_gated_boolean(
+        config,
+        "cute_indexed_packets",
+        # Structure only: whether an index steps by one over a vector's lanes
+        # depends on the config's widths.
+        enabled=config_spec.cute_indexed_row_sites,
+        requirement=(
+            "a load along a reduced or copied row through an index tensor or, "
+            "in a row that reduction_loops can roll, with an extra_mask"
         ),
         fix_invalid=fix_invalid,
         fill=False,
@@ -7328,9 +7454,43 @@ def normalize_recurrence_families(
         )
 
 
+def _prefers_precopy(config_spec: ConfigSpec, config: Mapping[str, object]) -> bool:
+    # A persistent shifted kernel can realign A in the producer. A flat
+    # tile (e.g. a registered 16-wide K tile) needs the copy for TMA.
+    family = config.get(WARP_MMA_FAMILY_KEY, MATMUL_FAMILY_TCGEN05)
+    return family == MATMUL_FAMILY_TCGEN05 and (
+        not config_spec.tcgen05.prologue_active or config.get("pid_type") == "flat"
+    )
+
+
 def normalize_pre_pid_type(
     config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
+    precopy = surface.prologue_precopy_enabled(config_spec.tcgen05)
+    if precopy and _prefers_precopy(config_spec, config):
+        config.setdefault(TCGEN05_PROLOGUE_PRECOPY_CONFIG_KEY, True)
+    _normalize_gated_boolean(
+        config,
+        TCGEN05_PROLOGUE_PRECOPY_CONFIG_KEY,
+        enabled=precopy,
+        requirement="a GEMM operand that can be staged on the host",
+        fix_invalid=fix_invalid,
+        # A plain GEMM saved on unaligned rows spells out True. Its
+        # tile can still run without a copy on aligned or aliased inputs.
+        default=(
+            surface.plain_gemm_precopy_supported(config_spec.tcgen05)
+            and not config_spec.has_explicit_pdl
+            and config.get(WARP_MMA_FAMILY_KEY, MATMUL_FAMILY_TCGEN05)
+            == MATMUL_FAMILY_TCGEN05
+        ),
+    )
+    if (
+        config_spec.tcgen05.prologue_active
+        and config.get(TCGEN05_PROLOGUE_PRECOPY_CONFIG_KEY) is True
+        and "pid_type" not in config
+    ):
+        config["pid_type"] = "flat"
+        config[TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY] = "non_persistent"
     repair.normalize_pre_pid_type(
         config_spec.tcgen05,
         config,
@@ -7578,6 +7738,13 @@ def _fragment_register_fields(config_spec: ConfigSpec) -> dict[str, ConfigSpecFr
     if config_spec.cute_fragment_register_warp_sums_search_enabled:
         fields["cute_fragment_register_warp_sums"] = BooleanFragment()
     return fields
+
+
+def staged_load_offered(spec: ConfigSpec) -> bool:
+    """Whether a tensor is contiguous along another axis than what the kernel stores
+    or sums with it. The strides decide, and bindings of one kernel can differ
+    (``CuteSearchSurface.multi_shape_optional_fields``)."""
+    return spec.cute_transposed_load_sites or spec.cute_transposed_sum_sites
 
 
 def cute_flat_fields(
@@ -8102,6 +8269,14 @@ def cute_flat_fields(
             ):
                 fields["cute_reduction_pack_output"] = BooleanFragment()
             fields["cute_reduction_pipeline_depth"] = EnumFragment(choices=(2, 4))
+            if config_spec.cute_resident_row_values:
+                fields["cute_reduction_row_values"] = EnumFragment(
+                    choices=("stage", "register")
+                )
+            if config_spec.cute_resident_repeated_loads:
+                fields["cute_reduction_repeated_loads"] = EnumFragment(
+                    choices=("row", "block")
+                )
         # Cache policy of the full 16-byte global packet flushes:
         # ``streaming`` (``st.global.cs``, evict-first) keeps an
         # output written once from displacing re-read inputs;
@@ -8125,15 +8300,17 @@ def cute_flat_fields(
             # packet and no proven predicate, a shared-memory reduce in a loop
             # with a partial tile) the loop stays whole (``peel_vector_tails``).
             fields["cute_tail_peel"] = BooleanFragment()
-        if config_spec.cute_transposed_load_sites:
+        if staged_load_offered(config_spec):
             # A CTA's loads of one tensor read from a shared-memory image of
             # its footprint, which the CTA fills with 16-byte packets; the
             # values loaded are unchanged.  Offered where a load runs along
             # another tile than a store (``transposed_load_sites``), the
-            # layouts where packet stores leave the loads scattered, in a
-            # kernel with static shapes.  Where the generated kernel is not
-            # proven to read a box of rows per block (a masked load, a
-            # gather) the code stays as it is (``staged_loads``).
+            # layouts where packet stores leave the loads scattered, or along
+            # another dim than another tensor of a reduction
+            # (``transposed_sum_sites``), in a kernel with static shapes.
+            # Where the generated kernel is not proven to read a box of rows
+            # per block (a masked load, a gather) the code stays as it is
+            # (``staged_loads``).
             fields["cute_staged_load"] = BooleanFragment()
         if (
             config_spec.cute_lane_gather_store_sites
@@ -8163,6 +8340,10 @@ def cute_flat_fields(
             # extent) the pass leaves the code as it is (``guard_lanes``);
             # a padded packet still loads predicated.
             fields["cute_guarded_lanes"] = BooleanFragment()
+        if config_spec.cute_indexed_row_sites:
+            # Packets through an index, or under a mask, that is proven one
+            # packet's; the same elements and values.
+            fields["cute_indexed_packets"] = BooleanFragment()
         if fmnmx_extrema_offered(config_spec):
             # An fp32 maximum / minimum as one FMNMX.NaN instead of two
             # compares and a select; the same values but for the sign of a
@@ -8227,6 +8408,11 @@ def cute_flat_fields(
             # leaves the knob out (``register_pair_lane_math_coverage`` has
             # the measurements).
             fields["cute_pair_lane_math"] = EnumFragment(choices=(True, False))
+        if config_spec.cute_idle_block_sites:
+            # A block past the end of its list ends at once, for a wait on the
+            # list's length in every block that has work. On unless a config says
+            # otherwise (``register_idle_blocks_coverage`` has the measurements).
+            fields["cute_end_idle_blocks"] = EnumFragment(choices=(True, False))
         if config_spec.cute_pipeline_row_packet_sites:
             # A looped sweep's other row packets issued a trip ahead beside
             # its first (``pipeline_inner_loads._other_packets``); bitwise
@@ -8551,7 +8737,9 @@ def cute_flat_fields(
             # lanes loads, computes and stores them one after the other, and
             # the unroll issues every lane's loads first.  (Plain tile loads
             # on rows without packets form the same lane loops; the
-            # predicate says why their search stays closed.)
+            # predicate says why their search stays closed.)  And so does a
+            # row scanned in packets: the knob is the packets of a round
+            # (``cute/packet_scans.py``), at the extents without a packet too.
             fields["cute_lane_unroll"] = EnumFragment(
                 _CUTE_LANE_UNROLL_CHOICES,
                 search_choices=_CUTE_LANE_UNROLL_CHOICES
@@ -8560,6 +8748,7 @@ def cute_flat_fields(
                 or cute_lone_row_reduction(config_spec) is not None
                 or carry_row
                 or pointwise_guarded_lane_sites(config_spec)
+                or config_spec.cute_packet_scan_block_ids
                 else (1,),
             )
         # A launch attribute plus one wait, live on every kernel of
@@ -8584,10 +8773,16 @@ def cute_flat_fields(
                 else (False,),
             )
         if config_spec.cute_simt_mma_enabled:
-            from ..simt_gemm import SIMT_MMA_LAYOUTS
+            from ..simt_gemm import SIMT_MMA_K_GROUPS
+            from ..simt_gemm import SIMT_MMA_K_GROUPS_KEY
+            from ..simt_gemm import SIMT_MMA_PACKED
+            from ..simt_gemm import simt_mma_layouts
 
+            layouts = simt_mma_layouts(capability)
             fields["cute_simt_mma"] = EnumFragment((False, True))
-            fields["cute_simt_mma_layout"] = EnumFragment(SIMT_MMA_LAYOUTS)
+            fields["cute_simt_mma_layout"] = EnumFragment(layouts)
+            if SIMT_MMA_PACKED in layouts:
+                fields[SIMT_MMA_K_GROUPS_KEY] = EnumFragment(SIMT_MMA_K_GROUPS)
         # CuTe's SIMT search normally has no pid_type coordinate.  A
         # metadata-specialized compiler seed may nevertheless prove one
         # exact 3-D ``xyz`` launch safe after the earlier, deliberately
@@ -9085,6 +9280,10 @@ def flatten_missing_field_default(
 
 
 def trim_reference_config(config_spec: ConfigSpec, config: Config) -> None:
+    if surface.prologue_precopy_enabled(config_spec.tcgen05) and _prefers_precopy(
+        config_spec, config.config
+    ):
+        config.config[TCGEN05_PROLOGUE_PRECOPY_CONFIG_KEY] = True
     # The additive finalizer choice must not change existing seed configs.
     config.config.pop(SPLIT_K_FINALIZER_KEY, None)
     if config.get(RADIX_ALGORITHM_KEY, "legacy") == "legacy":
@@ -9641,10 +9840,14 @@ class CuteSearchSurface(BackendSearchSurface):
 
     def heuristic_search_policy(self, config_spec: ConfigSpec) -> HeuristicPolicy:
         # The measured policy, with this kernel's loops for the geometry
-        # steps.
+        # steps and what its own seeds need changed together.
+        from .heuristics.cute_transposed_sum_seeds import sums_without_an_image
+
+        policy = cute_heuristic_policy(bursts=times_replay_bursts())
         return dataclasses.replace(
-            cute_heuristic_policy(bursts=times_replay_bursts()),
+            policy,
             axes=cute_loop_axes(config_spec),
+            bundles=(*sums_without_an_image(config_spec), *policy.bundles),
         )
 
     def eviction_policy_search_choices(
@@ -9677,6 +9880,17 @@ class CuteSearchSurface(BackendSearchSurface):
         self, config_spec: ConfigSpec, *, flash_pipeline_family: str | None = None
     ) -> dict[str, BlockIdSequence[Any] | ConfigSpecFragment] | None:
         return cute_flat_fields(config_spec, flash_pipeline_family)
+
+    def multi_shape_optional_fields(self, config_spec: ConfigSpec) -> frozenset[str]:
+        # Only some bindings can copy an unaligned operand, or have a tensor that
+        # is contiguous along another axis. The others drop the choice from the
+        # config of the anchor.
+        fields: set[str] = set()
+        if surface.prologue_precopy_enabled(config_spec.tcgen05):
+            fields.add(TCGEN05_PROLOGUE_PRECOPY_CONFIG_KEY)
+        if config_spec.cute_staged_load_accepted:
+            fields.add("cute_staged_load")
+        return frozenset(fields)
 
     def normalize_entry(
         self, config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool

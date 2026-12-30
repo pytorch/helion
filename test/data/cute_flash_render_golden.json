@@ -17,7 +17,7 @@
   "fa4_causal_hd128_fast_math_resident": {"sha256": "284534f106d43b22de6b171dbf54fa3325d19d768b8786d03dbc77fe91c2fa24", "lines": 599},
   "fa4_causal_hd64_flat": {"sha256": "6d329b2e179273b63e9b1895b0a5a7a5c361cc94999e0b2b1b6287ff532ef59e", "lines": 510},
   "fa4_cga2_local_tma_4d": {"sha256": "e874217a441f008462bad9ffff87a817aa01c3da2914502a1de547a80dd9faca", "lines": 510},
-  "fa4_clc_local_tma_4d": {"sha256": "de3c54aa54b97ede31f17dfe0392e0683a768e63d5c75e369c5ad74caea06081", "lines": 533},
+  "fa4_clc_local_tma_4d": {"sha256": "0b936bdf92544c7c0b54467d615a8857c7e63a2f221df5cce0551dc0440f1659", "lines": 534},
   "fa4_deep_1cta_hd64": {"sha256": "6b7d1b83676c88f782e157601308dbc24dc9383a7bbfbf03701a80f75da88065", "lines": 507},
   "fa4_dense_hd128_persistent_counted": {"sha256": "6fa752979f9d243d88e0ab9248e728ffd270a686f88ba9d4d21709a7f018ff61", "lines": 538},
   "fa4_dense_hd128_persistent_recompute": {"sha256": "8ad4bdc2a5c5e0f794650da27d4693694d1787b6e99979685490d021a4f8f3f1", "lines": 508},

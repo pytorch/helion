@@ -24,6 +24,7 @@ from __future__ import annotations
 import ast
 from concurrent.futures import ThreadPoolExecutor
 import functools
+import math
 import re
 from typing import TYPE_CHECKING
 
@@ -341,9 +342,7 @@ def test_the_copies_read_no_name_that_a_kernel_can_take(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A kernel named like a builtin defines its host function under that
-    name in the module that holds the copies (KNOWN_GAPS.md,
-    kernel-named-like-a-builtin-breaks-its-generated-code): the copies read
+    """A kernel named like a builtin keeps its public name. The copies read
     no builtin that the kernel can take (their test for an interpreter
     tensor is ``interpreter_hasattr``'s, which reserves another name where
     ``hasattr`` is taken), so the persistent argmax of a kernel named
@@ -365,3 +364,43 @@ def test_the_copies_read_no_name_that_a_kernel_can_take(
     assert "_helion_argreduce_max_with_index(" in code
     got = run_on_cpu("triton", code, (x,), tmp_path, monkeypatch)
     assert got.tolist() == torch.argmax(x, -1).tolist()
+
+
+def test_rolled_argmax_named_like_the_device_helpers(
+    cpu_codegen: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    x = _rows(torch.float32)
+    bound = bind_on_cpu("triton", helion_triton_helpers, (x,))
+    config = helion.Config(
+        **{**bound.config_spec.default_config().config, "reduction_loops": [8]}
+    )
+    for deps in (True, False):
+        code = bound.to_code(
+            config, options=helion.OutputCodeOptions(allow_helion_deps=deps)
+        )
+        assert "helion_triton_helpers.integer_full(" in code
+        directory = tmp_path / str(deps)
+        directory.mkdir()
+        got = run_on_cpu("triton", code, (x,), directory, monkeypatch)
+        assert got.tolist() == torch.argmax(x, -1).tolist()
+
+
+def test_reduction_identity_reads_builtin_float(
+    cpu_codegen: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def float(x: torch.Tensor) -> torch.Tensor:  # noqa: A001
+        m, n = x.size()
+        out = torch.empty([m], dtype=x.dtype, device=x.device)
+        for rows in hl.tile(m):
+            acc = hl.full([rows], -math.inf, dtype=x.dtype)
+            for cols in hl.tile(n):
+                acc = torch.maximum(acc, x[rows, cols].amax(-1))
+            out[rows] = acc
+        return out
+
+    x = -torch.arange(96, dtype=torch.float32).view(8, 12)
+    bound = bind_on_cpu("triton", float, (x,))
+    code = bound.to_code(helion.Config(block_sizes=[4, 8]))
+    assert "float('-inf')" in code
+    got = run_on_cpu("triton", code, (x,), tmp_path, monkeypatch)
+    torch.testing.assert_close(got, x.amax(-1))

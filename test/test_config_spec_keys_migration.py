@@ -119,7 +119,7 @@ _BASE_VALID_KEYS = """
     cute_grid_lane_jam
     cute_grouped_ab_stages cute_grouped_ctas_per_sm cute_grouped_descriptor_policy
     cute_grouped_prefix_scan cute_grouped_rna_block_k cute_grouped_rna_warps
-    cute_guarded_lanes
+    cute_guarded_lanes cute_indexed_packets
     cute_host_paired_sum cute_independent_reduction cute_integer_loop_reduction
     cute_lane_layouts cute_lane_unroll cute_masked_packets
     cute_materialized_operand_schedule
@@ -143,7 +143,7 @@ _BASE_VALID_KEYS = """
     cute_mma_dag_value_metadata_read_overlap
     cute_mma_dag_store cute_mma_dag_v_lag
     cute_mma_dag_warps
-    cute_cached_gathers cute_early_sweep_loads cute_mma_f32_conversion cute_narrow_load_hints cute_packet_prefetch cute_pair_lane_math cute_pdl cute_pdl_capture_overlap cute_pdl_release
+    cute_cached_gathers cute_early_sweep_loads cute_end_idle_blocks cute_mma_f32_conversion cute_narrow_load_hints cute_packet_prefetch cute_pair_lane_math cute_pdl cute_pdl_capture_overlap cute_pdl_release
     cute_pipeline_row_packets cute_pointer_packets cute_pointwise_pid_type cute_predicated_element_loads cute_proven_bounds cute_radix_boundary_early_exit
     cute_radix_cached_payload_inverse cute_radix_candidate_capacity
     cute_radix_candidate_key_cache cute_radix_cluster_ctas cute_radix_defer_output
@@ -156,6 +156,7 @@ _BASE_VALID_KEYS = """
     cute_ragged_k_store_stages
     cute_reduction_group_rows cute_reduction_local_tree cute_reduction_pack_output
     cute_reduction_pipeline_depth cute_reduction_reloads cute_reduction_row_schedule
+    cute_reduction_repeated_loads cute_reduction_row_values
     cute_reduction_schedule cute_reduction_sequence cute_register_chain
     cute_register_row cute_register_row_tensor_copy cute_register_subblocks
     cute_register_subblocks_colside cute_register_subblocks_mask
@@ -179,7 +180,7 @@ _BASE_VALID_KEYS = """
     cute_scaled_stages cute_scaled_swap_ab cute_scaled_tile_k cute_scaled_tile_m
     cute_scaled_tile_n cute_scaled_tma_output cute_scaled_warp_route cute_scan_warp_totals cute_scratch_forwarding cute_share_invariant_operands
     cute_selection_algorithm cute_signed_bitfield_bf16
-    cute_simt_mma cute_simt_mma_layout cute_sm120_raster_m cute_sm120_swizzle
+    cute_simt_mma cute_simt_mma_k_groups cute_simt_mma_layout cute_sm120_raster_m cute_sm120_swizzle
     cute_split_k_finalizer_warps
     cute_split_k_cluster_n cute_split_k_partitions cute_split_k_schedule
     cute_split_k_stages cute_split_k_tile_n cute_split_k_workspace
@@ -244,7 +245,8 @@ _BASE_VALID_KEYS = """
     tcgen05_materialized_pdl tcgen05_member_major tcgen05_merge_roots
     tcgen05_num_epi_warps
     tcgen05_persistence_model
-    tcgen05_persistent_grid_cap tcgen05_prologue_xform_warps tcgen05_region_ab_stages tcgen05_region_c_stages
+    tcgen05_persistent_grid_cap tcgen05_prologue_precopy tcgen05_prologue_xform_warps
+    tcgen05_region_ab_stages tcgen05_region_c_stages
     tcgen05_region_pid_types tcgen05_region_split_k
     tcgen05_sched_consumer_wait_mode
     tcgen05_sched_stage_count tcgen05_split_k tcgen05_split_k_cluster
@@ -349,7 +351,7 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     cute_grid_lane_jam
     cute_grouped_ab_stages cute_grouped_ctas_per_sm cute_grouped_descriptor_policy
     cute_grouped_prefix_scan cute_grouped_rna_block_k cute_grouped_rna_warps
-    cute_guarded_lanes
+    cute_guarded_lanes cute_indexed_packets
     cute_host_paired_sum cute_independent_reduction cute_integer_loop_reduction
     cute_lane_layouts cute_lane_unroll cute_masked_packets
     cute_materialized_operand_schedule
@@ -373,7 +375,7 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     cute_mma_dag_value_metadata_read_overlap
     cute_mma_dag_store cute_mma_dag_v_lag
     cute_mma_dag_warps
-    cute_cached_gathers cute_early_sweep_loads cute_mma_f32_conversion cute_narrow_load_hints cute_packet_prefetch cute_pair_lane_math cute_pdl cute_pdl_capture_overlap cute_pdl_release
+    cute_cached_gathers cute_early_sweep_loads cute_end_idle_blocks cute_mma_f32_conversion cute_narrow_load_hints cute_packet_prefetch cute_pair_lane_math cute_pdl cute_pdl_capture_overlap cute_pdl_release
     cute_pipeline_row_packets cute_pointer_packets cute_pointwise_pid_type cute_predicated_element_loads cute_proven_bounds cute_radix_boundary_early_exit
     cute_radix_cached_payload_inverse cute_radix_candidate_capacity
     cute_radix_candidate_key_cache cute_radix_cluster_ctas cute_radix_defer_output
@@ -386,6 +388,7 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     cute_ragged_k_store_stages
     cute_reduction_group_rows cute_reduction_local_tree cute_reduction_pack_output
     cute_reduction_pipeline_depth cute_reduction_reloads cute_reduction_row_schedule
+    cute_reduction_repeated_loads cute_reduction_row_values
     cute_reduction_schedule cute_reduction_sequence cute_register_chain
     cute_register_row cute_register_row_tensor_copy cute_register_subblocks
     cute_register_subblocks_colside cute_register_subblocks_mask
@@ -409,7 +412,7 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     cute_scaled_stages cute_scaled_swap_ab cute_scaled_tile_k cute_scaled_tile_m
     cute_scaled_tile_n cute_scaled_tma_output cute_scaled_warp_route cute_scan_warp_totals cute_scratch_forwarding cute_share_invariant_operands
     cute_selection_algorithm cute_signed_bitfield_bf16
-    cute_simt_mma cute_simt_mma_layout cute_sm120_raster_m cute_sm120_swizzle
+    cute_simt_mma cute_simt_mma_k_groups cute_simt_mma_layout cute_sm120_raster_m cute_sm120_swizzle
     cute_split_k_finalizer_warps
     cute_split_k_cluster_n cute_split_k_partitions cute_split_k_schedule
     cute_split_k_stages cute_split_k_tile_n cute_split_k_workspace
@@ -470,7 +473,8 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     tcgen05_materialized_pdl tcgen05_member_major tcgen05_merge_roots
     tcgen05_num_epi_warps
     tcgen05_persistence_model
-    tcgen05_persistent_grid_cap tcgen05_prologue_xform_warps tcgen05_region_ab_stages tcgen05_region_c_stages
+    tcgen05_persistent_grid_cap tcgen05_prologue_precopy tcgen05_prologue_xform_warps
+    tcgen05_region_ab_stages tcgen05_region_c_stages
     tcgen05_region_pid_types tcgen05_region_split_k
     tcgen05_sched_consumer_wait_mode
     tcgen05_sched_stage_count tcgen05_split_k tcgen05_split_k_cluster
@@ -525,12 +529,12 @@ _BASE_CUTE_IMPLICIT_DEFAULT_KEYS = """
     cute_fragment_warp_producer_regions cute_fragment_warp_results
     cute_fragment_warp_scan cute_gathered_mma_n cute_gathered_mma_stages
     cute_grid_lane_jam
-    cute_guarded_lanes
+    cute_guarded_lanes cute_indexed_packets
     cute_host_paired_sum cute_independent_reduction cute_integer_loop_reduction
     cute_lane_unroll cute_masked_packets
     cute_materialized_operand_schedule cute_materialized_schedule
     cute_mixed_tile_order
-    cute_cached_gathers cute_early_sweep_loads cute_narrow_load_hints cute_packet_prefetch cute_pair_lane_math cute_pdl cute_pdl_capture_overlap cute_pdl_release cute_pipeline_row_packets cute_pointer_packets cute_pointwise_pid_type
+    cute_cached_gathers cute_early_sweep_loads cute_end_idle_blocks cute_narrow_load_hints cute_packet_prefetch cute_pair_lane_math cute_pdl cute_pdl_capture_overlap cute_pdl_release cute_pipeline_row_packets cute_pointer_packets cute_pointwise_pid_type
     cute_predicated_element_loads cute_proven_bounds cute_radix_boundary_early_exit
     cute_radix_cached_payload_inverse cute_radix_candidate_capacity
     cute_radix_candidate_key_cache cute_radix_cluster_ctas cute_radix_defer_output
@@ -543,6 +547,7 @@ _BASE_CUTE_IMPLICIT_DEFAULT_KEYS = """
     cute_ragged_k_store_stages
     cute_reduction_group_rows cute_reduction_local_tree cute_reduction_pack_output
     cute_reduction_pipeline_depth cute_reduction_row_schedule
+    cute_reduction_repeated_loads cute_reduction_row_values
     cute_reduction_schedule cute_reduction_sequence cute_register_chain
     cute_register_row cute_register_row_tensor_copy
     cute_register_tile_cooperative_fold cute_register_tile_store_first
@@ -563,7 +568,7 @@ _BASE_CUTE_IMPLICIT_DEFAULT_KEYS = """
     cute_scaled_stages cute_scaled_swap_ab cute_scaled_tile_k cute_scaled_tile_m
     cute_scaled_tile_n cute_scaled_tma_output cute_scaled_warp_route cute_scan_warp_totals cute_scratch_forwarding cute_share_invariant_operands
     cute_selection_algorithm cute_signed_bitfield_bf16
-    cute_simt_mma cute_simt_mma_layout cute_sm120_raster_m cute_sm120_swizzle
+    cute_simt_mma cute_simt_mma_k_groups cute_simt_mma_layout cute_sm120_raster_m cute_sm120_swizzle
     cute_split_k_finalizer_warps
     cute_split_k_cluster_n cute_split_k_partitions cute_split_k_schedule
     cute_split_k_stages cute_split_k_tile_n cute_split_k_workspace
@@ -661,7 +666,7 @@ _BASE_CUTE_ACCEPTED = """
     cute_grid_lane_jam
     cute_grouped_ab_stages cute_grouped_ctas_per_sm cute_grouped_descriptor_policy
     cute_grouped_prefix_scan cute_grouped_rna_block_k cute_grouped_rna_warps
-    cute_guarded_lanes
+    cute_guarded_lanes cute_indexed_packets
     cute_host_paired_sum cute_independent_reduction cute_integer_loop_reduction
     cute_lane_layouts cute_lane_unroll cute_masked_packets
     cute_materialized_operand_schedule
@@ -685,7 +690,7 @@ _BASE_CUTE_ACCEPTED = """
     cute_mma_dag_value_metadata_read_overlap
     cute_mma_dag_store cute_mma_dag_v_lag
     cute_mma_dag_warps
-    cute_cached_gathers cute_early_sweep_loads cute_mma_f32_conversion cute_narrow_load_hints cute_packet_prefetch cute_pair_lane_math cute_pdl cute_pdl_capture_overlap cute_pdl_release
+    cute_cached_gathers cute_early_sweep_loads cute_end_idle_blocks cute_mma_f32_conversion cute_narrow_load_hints cute_packet_prefetch cute_pair_lane_math cute_pdl cute_pdl_capture_overlap cute_pdl_release
     cute_pipeline_row_packets cute_pointer_packets cute_pointwise_pid_type cute_predicated_element_loads cute_proven_bounds cute_radix_boundary_early_exit
     cute_radix_cached_payload_inverse cute_radix_candidate_capacity
     cute_radix_candidate_key_cache cute_radix_cluster_ctas cute_radix_defer_output
@@ -698,6 +703,7 @@ _BASE_CUTE_ACCEPTED = """
     cute_ragged_k_store_stages
     cute_reduction_group_rows cute_reduction_local_tree cute_reduction_pack_output
     cute_reduction_pipeline_depth cute_reduction_reloads cute_reduction_row_schedule
+    cute_reduction_repeated_loads cute_reduction_row_values
     cute_reduction_schedule cute_reduction_sequence cute_register_chain
     cute_register_row cute_register_row_tensor_copy cute_register_subblocks
     cute_register_subblocks_colside cute_register_subblocks_mask
@@ -721,7 +727,7 @@ _BASE_CUTE_ACCEPTED = """
     cute_scaled_stages cute_scaled_swap_ab cute_scaled_tile_k cute_scaled_tile_m
     cute_scaled_tile_n cute_scaled_tma_output cute_scaled_warp_route cute_scan_warp_totals cute_scratch_forwarding cute_share_invariant_operands
     cute_selection_algorithm cute_signed_bitfield_bf16
-    cute_simt_mma cute_simt_mma_layout cute_sm120_raster_m cute_sm120_swizzle
+    cute_simt_mma cute_simt_mma_k_groups cute_simt_mma_layout cute_sm120_raster_m cute_sm120_swizzle
     cute_split_k_finalizer_warps
     cute_split_k_cluster_n cute_split_k_partitions cute_split_k_schedule
     cute_split_k_stages cute_split_k_tile_n cute_split_k_workspace
@@ -773,7 +779,8 @@ _BASE_CUTE_ACCEPTED = """
     tcgen05_materialized_pdl tcgen05_member_major tcgen05_merge_roots
     tcgen05_num_epi_warps
     tcgen05_persistence_model
-    tcgen05_persistent_grid_cap tcgen05_prologue_xform_warps tcgen05_region_ab_stages tcgen05_region_c_stages
+    tcgen05_persistent_grid_cap tcgen05_prologue_precopy tcgen05_prologue_xform_warps
+    tcgen05_region_ab_stages tcgen05_region_c_stages
     tcgen05_region_pid_types tcgen05_region_split_k
     tcgen05_sched_consumer_wait_mode
     tcgen05_sched_stage_count tcgen05_split_k tcgen05_split_k_cluster

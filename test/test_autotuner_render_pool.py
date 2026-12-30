@@ -67,6 +67,7 @@ from helion.runtime.settings import Settings
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from contextlib import AbstractContextManager
     from typing_extensions import Self
 
     from helion.autotuner.render_pool import RenderFuture
@@ -297,12 +298,22 @@ def _join(process: mp.process.BaseProcess, timeout: float) -> None:
         process.join()
 
 
+def _in_the_order_of_the_candidates() -> AbstractContextManager[object]:
+    """Time the configs of a batch in its order, not in that of their workers."""
+    return patch.object(
+        RenderAhead,
+        "completion_order",
+        lambda self, stop, last: iter(range(len(self.futures))),
+    )
+
+
 def _fail_in_child(
     kernel: object,
     config: helion.Config,
     facts: object,
     result_path: str,
     shape_state: object = None,
+    launch_args: object = None,
 ) -> None:
     """Fork target standing in for a render that fails in the worker only."""
     render_pool._write_result_file(
@@ -322,6 +333,7 @@ def _sleep_in_child(
     facts: object,
     result_path: str,
     shape_state: object = None,
+    launch_args: object = None,
 ) -> None:
     """Fork target standing in for a worker that does not finish."""
     time.sleep(600)
@@ -334,6 +346,7 @@ def _leave_a_deaf_sleeper(
     facts: object,
     result_path: str,
     shape_state: object = None,
+    launch_args: object = None,
 ) -> None:
     """Fork target standing in for a worker whose code generation started a
     process that ignores SIGTERM."""
@@ -385,6 +398,7 @@ def _leave_malformed_result(
     facts: object,
     result_path: str,
     shape_state: object = None,
+    launch_args: object = None,
 ) -> None:
     """Fork target standing in for a worker whose result loads and is not
     what a render leaves: a source without its record and time."""
@@ -1408,10 +1422,13 @@ class TestRenderPool(TestCase):
             facts: object,
             result_path: str,
             shape_state: object = None,
+            launch_args: object = None,
         ) -> None:
             if config == slow:
                 time.sleep(3600)
-            real_render(kernel, config, facts, result_path, shape_state)  # pyrefly: ignore[bad-argument-type]
+            real_render(  # pyrefly: ignore[bad-argument-type]
+                kernel, config, facts, result_path, shape_state, launch_args
+            )
 
         parent_renders = Mock(wraps=bound.to_triton_code)  # pyrefly: ignore[missing-attribute]
         log = Mock(wraps=provider.log)
@@ -1472,11 +1489,10 @@ class TestRenderPool(TestCase):
         # the rest directly once the workers were given up.
         self.assertEqual(parent_renders.call_count, 6)
         (pool,) = pools.created
-        self.assertEqual([f.status for f in pool.futures[:3]], ["error"] * 3)
-        self.assertTrue(
-            all(f.status in ("cancelled", "unavailable") for f in pool.futures[3:]),
-            [f.status for f in pool.futures],
-        )
+        # (The configs are taken as their workers finish: any three of them.)
+        statuses = [f.status for f in pool.futures]
+        self.assertEqual(statuses.count("error"), 3, statuses)
+        self.assertLessEqual(set(statuses), {"error", "cancelled", "unavailable"})
         self.assertFalse(provider._render_pool_enabled())
         warnings = [str(call.args[0]) for call in log.warning.call_args_list]
         streak = [m for m in warnings if m.startswith("Render workers fail")]
@@ -1498,6 +1514,7 @@ class TestRenderPool(TestCase):
             facts: object,
             result_path: str,
             shape_state: object = None,
+            launch_args: object = None,
         ) -> None:
             # A result with a record of the backend that the searching
             # process cannot unpickle: its class is not importable there.
@@ -1568,8 +1585,9 @@ class TestRenderPool(TestCase):
         # object, as it was written.
         for index in range(4):
             self.assertIs(futures[index].config, configs[index])
-            self.assertIs(timed[index], configs[index])
             self.assertIs(results[index].config, configs[index])
+        # (They are timed in the order in which their workers finish.)
+        self.assertEqual(sorted(map(id, timed)), sorted(map(id, configs)))
         for config in partial:
             self.assertNotIn("scale", config.config)
 
@@ -1590,6 +1608,8 @@ class TestRenderPool(TestCase):
         with (
             patch.object(render_pool, "_render_in_child", _fail_in_child),
             pools,
+            # (A config without a worker is done first in the workers' order.)
+            _in_the_order_of_the_candidates(),
             patch.object(
                 LocalBenchmarkProvider, "_benchmark_function", return_value=1.0
             ),
@@ -1780,13 +1800,16 @@ class TestRenderPool(TestCase):
             ),
         ):
             results = provider.benchmark(configs)
-        self.assertEqual([r.status for r in results], ["ok"] + ["skipped"] * 7)
+        # (The first whose worker finished, which any of them can be.)
+        measured = [i for i, r in enumerate(results) if r.status == "ok"]
+        self.assertEqual(len(measured), 1)
+        self.assertEqual([r.status for r in results].count("skipped"), 7)
         (pool,) = pools.created
         self.assertTrue(pool.closed)
         self.assertEqual(pool.group.running(), 0)
-        self.assertEqual(pool.futures[0].status, "ok")
+        self.assertEqual(pool.futures[measured[0]].status, "ok")
         self.assertTrue(
-            all(f.status in ("cancelled", "ok") for f in pool.futures[1:]),
+            all(f.status in ("cancelled", "ok") for f in pool.futures),
             [f.status for f in pool.futures],
         )
 
@@ -1859,6 +1882,12 @@ class TestRenderPool(TestCase):
         assert pool is not None
         self.assertEqual(pool.jobs, 1)
         pool.close()
+        # One config alone has a worker where the search asks for it.
+        self.assertIsNone(provider._render_ahead(configs[:1]))
+        provider.renders_one_in_worker = True
+        pool = provider._render_ahead(configs[:1])
+        assert pool is not None
+        pool.close()
 
     def test_adaptive_timeout_and_cache_key_ignore_the_workers(self) -> None:
         bound, args = _make_bound(
@@ -1929,6 +1958,10 @@ class TestRenderPool(TestCase):
                 # source aliases renders once more after it, in this process,
                 # for the config it returns (it has its own tests).
                 patch.object(search, "_simplified_selected_config", lambda best: best),
+                # In the order of the candidates.  In that of the workers another
+                # one of several configs with one source can be the one that is
+                # timed for all of them, and the times here are the configs' own.
+                _in_the_order_of_the_candidates(),
             ):
                 best = search.autotune()
             trajectories[mode] = (compiled, benchmarked, repr(best))
@@ -2216,6 +2249,7 @@ class TestRenderPoolTriton(TestCase):
             facts: object,
             result_path: str,
             shape_state: object = None,
+            launch_args: object = None,
         ) -> None:
             """Fork target: every other config fails in the worker; the ones
             between render there to a state the parent does not have."""

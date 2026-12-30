@@ -532,6 +532,43 @@ def rank2_staged_load_stores(
     return found
 
 
+def flat_row_store(
+    env: CompileEnvironment, node: torch.fx.Node
+) -> tuple[torch.Tensor, int, int] | None:
+    """Of a store into a 1-D tensor at a flat index,
+    ``out[tile_x.index + 96 * tile_y.index[:, None] + ...]``: the tensor, the block that
+    is contiguous there (that of ``tile_x``) and the greatest common divisor of the
+    other factors."""
+    if (
+        node.op != "call_function"
+        or node.target is not memory_ops.store
+        or not isinstance(node.args[0], torch.fx.Node)
+        or not isinstance(node.args[1], (list, tuple))
+    ):
+        return None
+    tensor = node.args[0].meta.get("val")
+    items = [item for item in node.args[1] if item is not None]
+    if (
+        not isinstance(tensor, torch.Tensor)
+        or tensor.ndim != 1
+        or len(items) != 1
+        or tensor.stride(0) != 1
+    ):
+        return None
+    flat_match = match_cute_flat_row_tile_index(env, items[0])
+    if flat_match is None:
+        return None
+    tile_node, factors = flat_match
+    block_id = _tile_index_block_id(env, tile_node)
+    if (
+        block_id is None
+        or not factors
+        or not all(type(factor) is int and factor != 0 for factor in factors)
+    ):
+        return None
+    return tensor, block_id, math.gcd(*(abs(cast("int", f)) for f in factors))
+
+
 def batched_layout_stores(
     env: CompileEnvironment, device_ir: DeviceIR
 ) -> list[BatchedLayoutStore]:
@@ -559,37 +596,9 @@ def batched_layout_stores(
                 dims = _batched_tile_dims(fact)
                 if dims is not None:
                     accesses.append((fact, dims, node))
-            if (
-                node.op == "call_function"
-                and node.target is memory_ops.store
-                and isinstance(node.args[0], torch.fx.Node)
-                and isinstance(node.args[1], (list, tuple))
-            ):
-                tensor = node.args[0].meta.get("val")
-                items = [item for item in node.args[1] if item is not None]
-                if (
-                    isinstance(tensor, torch.Tensor)
-                    and tensor.ndim == 1
-                    and len(items) == 1
-                    and tensor.stride(0) == 1
-                ):
-                    flat_match = match_cute_flat_row_tile_index(env, items[0])
-                    if flat_match is not None:
-                        tile_node, factors = flat_match
-                        bid = _tile_index_block_id(env, tile_node)
-                        if (
-                            bid is not None
-                            and factors
-                            and all(type(f) is int and f != 0 for f in factors)
-                        ):
-                            flat_stores.append(
-                                (
-                                    node,
-                                    tensor,
-                                    bid,
-                                    math.gcd(*(abs(cast("int", f)) for f in factors)),
-                                )
-                            )
+            flat = flat_row_store(env, node)
+            if flat is not None:
+                flat_stores.append((node, *flat))
         for fact, (lane_dim, blocks), node in accesses:
             if fact.kind != "store":
                 continue

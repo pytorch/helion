@@ -171,10 +171,24 @@ def record_host_structural_facts(
     )
     # ``tcgen05_split_k`` guards only the tcgen05 tile store with its
     # last-arriver check; the knob needs a body whose only side effect is
-    # that store.
-    config_spec.tcgen05.split_k_plain_body = host_function_has_plain_store_body(
-        host_function,
-        allowed_stores=config_spec.tcgen05.dual_b_allowed_stores,
+    # that store.  In a loop of the tile loop, a CTA that is done with a pass
+    # would write the next partial sum over one that is not added up yet.
+    # A staged epilogue stores outside the check. For
+    # ``acc - acc.mean(-1)[:, None]`` a CTA with only its part of the K sum
+    # would store, too:
+    #     tcgen05_st_p2 = tcgen05_st_acc2 - tcgen05_st_r0
+    #     cute.copy(tcgen05_tma_store_atom, ...)
+    # The values are wrong. With pid_type="flat" the launch never finishes:
+    # every CTA but the last releases its accumulator twice, after it has
+    # shared its part and in the epilogue:
+    #     tcgen05_acc_pipeline.consumer_release(tcgen05_acc_consumer_state)
+    tc = config_spec.tcgen05
+    tc.split_k_plain_body = (
+        not tc.staged_epilogue
+        and not tc.product_in_a_loop
+        and host_function_has_plain_store_body(
+            host_function, allowed_stores=tc.dual_b_allowed_stores
+        )
     )
     # Split K's partial tiles store through the flat-edge TMA path only
     # (``split_k_tiles_supported``).
@@ -296,6 +310,21 @@ def record_host_structural_facts(
                     ).default()
                 block_spec.min_size = min_sz
                 block_spec.autotuner_min = min(block_spec.autotuner_min, min_sz)
+    _narrow_prologue_pid_types(host_function, config_spec)
+    if (
+        config_spec.tcgen05.has_col_reduction_sink
+        and config_spec.tcgen05.matmul_fixed_block_sizes[0] == 128
+    ):
+        config_spec.tcgen05.cluster_m2_search_constraints = None
+
+
+def _narrow_prologue_pid_types(
+    host_function: HostFunction,
+    config_spec: ConfigSpec,
+    *,
+    inputs_aligned: bool = False,
+) -> None:
+    tc_pro = config_spec.tcgen05
     if (
         tc_pro.prologue_active
         and not (tc_pro.prologue_raw_mode == "tma_shifted" and tc_pro.warp_mma_admitted)
@@ -303,12 +332,19 @@ def record_host_structural_facts(
         and not tc_pro.kernel_has_atomics
         and not tc_pro.has_col_reduction_sink
         and not tc_pro.contraction_under_device_if
-        and any(
-            pid_type.startswith("persistent")
-            for pid_type in config_spec.allowed_pid_types
-        )
         and tcgen05_facts.prologue_tile_bounds_admit_persistent(tc_pro)
     ):
+        if not any(pid.startswith("persistent") for pid in tc_pro.allowed_pid_types):
+            # On a small grid the pair schedule may be absent. Once the
+            # input TensorMaps are proven, one CTA can clip the same boxes.
+            # With only flat left, relu(a) @ b emits dot_acc = dot_acc + ...
+            # for each k instead of cute.gemm(...).
+            if not inputs_aligned or not tcgen05_facts.one_cta_prologue_edges(tc_pro):
+                return
+            restored = tcgen05_facts._two_cta_restorable_persistent_pids(tc_pro)
+            if not restored:
+                return
+            tcgen05_facts._apply_restored_pid_types(tc_pro, restored)
         # Unified operand prologues and side K-reductions lower through
         # tcgen05 only on persistent schedules; disallowing flat (after
         # multi-root, atomic, and block-bound checks) keeps the autotuner's
@@ -325,11 +361,6 @@ def record_host_structural_facts(
             "xyz",
             reason=tcgen05_facts.PROLOGUE_PERSISTENT_PID_REASON,
         )
-    if (
-        config_spec.tcgen05.has_col_reduction_sink
-        and config_spec.tcgen05.matmul_fixed_block_sizes[0] == 128
-    ):
-        config_spec.tcgen05.cluster_m2_search_constraints = None
 
 
 def begin_codegen(bound: BoundKernel[Any]) -> None:

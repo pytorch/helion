@@ -188,6 +188,7 @@ class Junit:
     outcomes: dict[str, str]  # node id -> passed | failed | error | skipped
     # Modules that failed to import or collect: nothing in them ran.
     collection_errors: list[str] = field(default_factory=list)
+    internal_error: bool = False
 
     @property
     def failed(self) -> list[str]:
@@ -214,13 +215,24 @@ class JobResult:
     @property
     def crashed(self) -> bool:
         # 0: passed, 1: failures (listed in the junit), 5: nothing collected.
+        if self.junit is not None and self.junit.internal_error:
+            return True
         return self.returncode not in (0, 1, 5) or (
-            self.returncode == 1 and not self.failed
+            self.returncode == 1
+            and not self.failed
+            and not (self.junit and self.junit.collection_errors)
         )
 
     def describe(self) -> str:
         if self.crashed:
-            return f"crashed (exit {self.returncode}), see {self.job.log.name}"
+            reason = (
+                "pytest internal error, "
+                if self.junit is not None and self.junit.internal_error
+                else ""
+            )
+            return f"crashed ({reason}exit {self.returncode}), see {self.job.log.name}"
+        if self.junit is not None and self.junit.collection_errors and not self.tests:
+            return f"{len(self.junit.collection_errors)} collection errors"
         if self.returncode == 5 or self.junit is None or self.tests == 0:
             return "no tests collected"
         counts = self.junit.counts
@@ -419,6 +431,7 @@ def read_junit(path: Path, root: Path = REPO_ROOT) -> Junit:
     counts = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0}
     outcomes: dict[str, str] = {}
     collection_errors: list[str] = []
+    internal_error = False
     severity = {"passed": 0, "skipped": 1, "failed": 2, "error": 2}
     for case in ET.parse(path).getroot().iter("testcase"):
         classname = case.get("classname", "")
@@ -428,11 +441,28 @@ def read_junit(path: Path, root: Path = REPO_ROOT) -> Junit:
             for prop in case.findall("properties/property")
         }
         has_identity = "helion_run_tests_path" in properties
-        if not classname and not has_identity:
+        if (
+            not has_identity
+            and classname == "pytest"
+            and case.get("name") == "internal"
+            and case.find("error[@message='internal error']") is not None
+        ):
+            # pytest's session traceback has no node id to run in isolation.
+            internal_error = True
+            continue
+        if not has_identity and (
+            not classname
+            or case.find("error[@message='collection failure']") is not None
+            or case.find("skipped[@message='collection skipped']") is not None
+        ):
             # A collection error (the module did not import) or a
-            # session-level entry.
+            # session-level entry. --junitprefix gives even a collection
+            # report a classname, but it never has an item identity.
             if tags & {"error", "failure"}:
-                collection_errors.append(case.get("name", "?"))
+                name = case.get("name", "?")
+                if classname and _module_of(classname, root) is not None:
+                    name = f"{classname}.{name}"
+                collection_errors.append(name)
             continue
         counts["tests"] += 1
         if "failure" in tags:
@@ -461,7 +491,7 @@ def read_junit(path: Path, root: Path = REPO_ROOT) -> Junit:
             nodeid = node_id(classname, case.get("name", ""), root)
         if severity[outcome] >= severity.get(outcomes.get(nodeid, "passed"), 0):
             outcomes[nodeid] = outcome
-    return Junit(counts, outcomes, collection_errors)
+    return Junit(counts, outcomes, collection_errors, internal_error)
 
 
 # ---------------------------------------------------------------------------

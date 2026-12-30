@@ -1,0 +1,29 @@
+(version 1)
+; Fail closed. No entitlement for the user's home, other builds, credentials,
+; network sockets, Launch Services, Apple events or arbitrary XPC services.
+(deny default (with no-log))
+(import "dyld-support.sb")
+(deny network*)
+(allow sysctl-read)
+(allow process-fork)
+; Only the test worker exercises nested process-group cleanup. Its signals
+; must not reach the host supervisor or any other sandbox.
+(if (string=? (param "MODE") "tests") (allow signal (target same-sandbox)))
+(allow process-exec (literal (param "PYTHON")) (literal (param "GIT")))
+(allow file-read-metadata)
+(allow file-read* file-map-executable
+  (subpath "/System") (subpath "/usr/lib") (subpath "/usr/share")
+  (subpath (param "PYHOME")) (subpath (param "VENV"))
+  (subpath (param "TOOLCHAIN")) (subpath (param "SRC"))
+  (subpath (param "CODE")) (subpath (param "ASSETS"))
+  (subpath (param "WORK")) (literal (param "BOOT"))
+  (literal "/dev/urandom") (literal "/dev/random") (literal "/dev/null")
+  (literal "/private/etc/localtime") (subpath "/private/var/db/timezone"))
+(allow file-write* (subpath (param "WORK")) (literal "/dev/null"))
+(allow mach-lookup
+  (global-name "com.apple.MTLCompilerService")
+  (global-name "com.apple.MTLCompilerService.xpc")
+  (global-name "com.apple.MetalCompilerService")
+  (global-name "com.apple.IOSurfaceRoot")
+  (global-name "com.apple.system.notification_center"))
+(allow iokit-open)

@@ -93,6 +93,7 @@ def test_inline_templates_keep_unique_wrapper_names(
             f"_BLOCK_SIZE_0 = {i}\n"
             f"def _helion_k(): return _BLOCK_SIZE_0, 'triton_'\n"
             f"def k(): return _helion_k()\n"
+            f"k.launch_count = {i}\n"
         )
         template = HelionTemplateBuffer.__new__(HelionTemplateBuffer)
         template._helion_kernel = SimpleNamespace(name="k")  # type: ignore[assignment]
@@ -167,6 +168,7 @@ def test_inline_templates_keep_unique_wrapper_names(
     code = header.getvalue()
     assert code.count("# prefix") == code.count("# suffix") == 2
     module = PyCodeCache.load(code)
+    assert [getattr(module, call).launch_count for call in calls] == [1, 2]
     assert [getattr(module, call)() for call in calls] == [
         (1, "triton_"),
         (2, "triton_"),

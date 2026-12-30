@@ -68,6 +68,10 @@ class CodegenInterface(ABC):
         """Index of the rolled reduction loop over the dim of extent ``size``."""
         return None
 
+    def range_reduction_block(self, length: object) -> int | None:
+        """The reduction dim whose positions a range of ``length`` elements holds."""
+        return None
+
 
 def extract_helper_function(helper_fn: object) -> types.FunctionType:
     """Extract the actual function from a Kernel object or return as-is.
@@ -195,6 +199,21 @@ def trace_combine_graph(
         ):
             return scalar
     return trace((1,))
+
+
+def traced_on_vectors(graph: torch.fx.Graph) -> bool:
+    """Whether the inputs of a combine are ``[1]`` tensors (``trace_combine_graph``).
+
+    In a scan over several dims each stands in for a slice, whose length the trace
+    does not know. Where it is not 1 a ``squeeze`` drops no dim, and eager can give
+    the values after it another dtype than they have in the trace. In a reduction or
+    a 1-D scan that is not traced on scalars it is one element. The two are not told
+    apart.
+    """
+    return any(
+        isinstance(value := node.meta.get("val"), torch.Tensor) and value.ndim > 0
+        for node in graph.find_nodes(op="placeholder")
+    )
 
 
 class HelperCodegen(CodegenInterface):

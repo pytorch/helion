@@ -100,6 +100,7 @@ def host_load_is_readonly(
     env: CompileEnvironment,
     graphs: Sequence[GraphInfo],
     *,
+    exempt: Collection[Node] = (),
     allow_unbound: bool = False,
 ) -> bool:
     """Removing the load barrier must not reorder a possibly aliased write.
@@ -109,6 +110,7 @@ def host_load_is_readonly(
     DAG. This deliberately declines even same-index writes: shape equality is
     not an address or cross-lane ordering proof. Local shared atomics cannot
     alias a host storage; their normal initialization/update barriers remain.
+    The caller answers for the order of the writes in ``exempt``.
     """
     from ..device_ir import reachable_graphs
 
@@ -124,11 +126,14 @@ def host_load_is_readonly(
     if not any(node.graph is graph.graph for graph in graphs):
         return False
     return all(
-        target is not None
-        and not host_storages_may_alias(
-            env, source, target, allow_unbound=allow_unbound
+        effect in exempt
+        or (
+            target is not None
+            and not host_storages_may_alias(
+                env, source, target, allow_unbound=allow_unbound
+            )
         )
-        for _effect, target in _host_memory_effects(graphs, loads=False)
+        for effect, target in _host_memory_effects(graphs, loads=False)
     )
 
 
@@ -171,6 +176,39 @@ def _host_memory_effects(
                 and isinstance(target, torch.Tensor)
                 else None,
             )
+
+
+def storages_never_written(
+    env: CompileEnvironment, graphs: Sequence[GraphInfo]
+) -> frozenset[torch.UntypedStorage]:
+    """The storages that the kernel loads from and that no store or atomic of it may
+    write, whichever load asks (``host_load_is_readonly``).  None in a distributed
+    kernel, where a peer may write any."""
+    from ..device_ir import reachable_graphs
+    from ..runtime_tensor_guards import storage_query
+
+    if env.process_group_name is not None or has_opaque_inline_asm(graphs):
+        return frozenset()
+    loaded: dict[torch.UntypedStorage, torch.Tensor] = {}
+    written: dict[torch.UntypedStorage, torch.Tensor] = {}
+    for effect, target in _host_memory_effects(
+        reachable_graphs(list(graphs)), loads=True
+    ):
+        if effect.target is not memory_ops.load:
+            if target is None:
+                return frozenset()
+            written.setdefault(target.untyped_storage(), target)
+        elif target is not None:
+            loaded.setdefault(target.untyped_storage(), target)
+    with storage_query(env, allow_unbound=False):
+        return frozenset(
+            storage
+            for storage, tensor in loaded.items()
+            if not any(
+                host_storages_may_alias(env, tensor, target)
+                for target in written.values()
+            )
+        )
 
 
 def host_storages_may_alias(

@@ -153,10 +153,14 @@ class GlobalScope(Scope):
 class LocalScope(Scope):
     parent: Scope
     variables: dict[str, TypeInfo] = dataclasses.field(default_factory=dict)
+    # Only a function boundary hides a name before its first assignment.
+    local_names: frozenset[str] = frozenset()
 
     def get(self, name: str) -> TypeInfo:
         if name in self.variables:
             return self.variables[name]
+        if name in self.local_names:
+            raise exc.UndefinedVariable(name)
         return self.parent.get(name)
 
     def maybe_get(self, name: str) -> TypeInfo | None:
@@ -202,7 +206,7 @@ class LocalScope(Scope):
         self.variables.update(other.variables)
 
     def clone(self) -> LocalScope:
-        return LocalScope(parent=self.parent, variables=dict(self.variables))
+        return LocalScope(self.parent, dict(self.variables), self.local_names)
 
     def extract_locals(self) -> dict[str, TypeInfo]:
         if isinstance(self.parent, LocalScope):
@@ -300,6 +304,9 @@ class TypePropagation(ast.NodeVisitor):
         super().__init__()
         self.func = func
         self.scope = scope
+        scope.local_names = func.definition.function_locals.get(
+            (func.name, func.location.lineno or 0), frozenset()
+        )
         self.device_loop_depth = 0
         # The target of the assignment of a number that is being typed.
         self._number_assignment_target: ast.Subscript | None = None
@@ -1031,10 +1038,45 @@ class TypePropagation(ast.NodeVisitor):
             f"{type(node.op).__name__} not supported on {left!s} and {right!s}"
         )
 
+    def _type_skipped_expression(self, node: ast.expr) -> None:
+        # A later static iteration might reach this expression. Keep
+        # its annotations, but let neither a walrus nor an unbound read
+        # in a skipped expression affect the current path.
+        with (
+            self.swap_scope(self.scope.clone()),
+            contextlib.suppress(exc.UndefinedVariable),
+        ):
+            self.visit(node)
+
     def visit_BoolOp(self, node: ast.BoolOp) -> TypeInfo:
         values = [self.visit(node.values[0])]
-        for value in node.values[1:]:
-            # Everything after first node is conditionally executed
+        for i, value in enumerate(node.values[1:], 1):
+            try:
+                stop = values[-1].truth_value() == isinstance(node.op, ast.Or)
+            except NotImplementedError:
+                stop = False
+            if stop:
+                # A later static iteration may reach this entire suffix.
+                # Keep the normal per-operand joins in the copy: if a
+                # mutable global changes, any operand may be the last
+                # one executed, even when two writes cancel each other.
+                skipped = self.scope.clone()
+                with (
+                    self.swap_scope(skipped),
+                    contextlib.suppress(exc.UndefinedVariable),
+                ):
+                    for tail in node.values[i:]:
+                        self.push_scope()
+                        self.visit(tail)
+                        self.pop_scope_merge()
+                # Only bindings that already existed can reach the host
+                # via this skipped path, including enclosing block locals.
+                if not self.device_loop_depth:
+                    prior = self.scope.extract_locals()
+                    for name, info in skipped.variables.items():
+                        if name in prior and self.scope.maybe_get(name) is not None:
+                            self.scope.set(name, info)
+                break
             self.push_scope()
             values.append(self.visit(value))
             self.pop_scope_merge()
@@ -1409,6 +1451,10 @@ class TypePropagation(ast.NodeVisitor):
             )
         effective_return = func.find_effective_return()
         self.push_scope()
+        assert isinstance(func_node, ExtendedAST)
+        self.scope.local_names = self.func.definition.function_locals.get(
+            (func_node.name, func_node._location.lineno or 0), frozenset()
+        )
         for param, arg_type in zip(params.args, args, strict=True):
             self.scope.set(param.arg, arg_type)
         try:
@@ -1430,16 +1476,17 @@ class TypePropagation(ast.NodeVisitor):
 
     def visit_IfExp(self, node: ast.IfExp) -> TypeInfo:
         test = self.visit(node.test)
-        body = self.visit(node.body)
-        orelse = self.visit(node.orelse)
         try:
-            truth_val = test.truth_value()
-            if truth_val:
-                return body
-            return orelse
+            truth = test.truth_value()
         except NotImplementedError:
-            pass
-        return body.merge(orelse)
+            return self.visit(node.body).merge(self.visit(node.orelse))
+        # Registration order determines the positions in saved configs.
+        if truth:
+            body = self.visit(node.body)
+            self._type_skipped_expression(node.orelse)
+            return body
+        self._type_skipped_expression(node.body)
+        return self.visit(node.orelse)
 
     def visit_Attribute(self, node: ast.Attribute) -> TypeInfo:
         value = self.visit(node.value)

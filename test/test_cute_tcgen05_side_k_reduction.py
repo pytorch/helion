@@ -18,6 +18,7 @@ from helion._testing import DEVICE
 from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfNotCUDA
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import mock_cuda_unavailable
 from helion._testing.cute_dense_tcgen05 import gb300_target
 from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
@@ -229,6 +230,22 @@ def _qkv_preceding_with_rstd_store_mm(
             acc = torch.addmm(acc, x[tm, tk2], wt[tk2, tn])
         out[tm, tn] = (acc * rstd[:, None]).to(x.dtype)
     return out, rstd_out
+
+
+def test_side_reduction_keeps_staging_before_planning() -> None:
+    # The tile xk feeds both a sum of squares and the product. The
+    # RMS reduction needs the padded stride before choosing a tile.
+    x = torch.empty((1024, 1025), dtype=torch.bfloat16)
+    wt = torch.empty((1025, 1024), dtype=x.dtype)
+    with gb300_target(), mock_cuda_unavailable():
+        bound = cpu_bind(_rms_fold_mm, (x, wt))
+        assert not bound.config_spec.tcgen05.precopies
+        host = bound.host_function
+        assert host is not None
+        assert (
+            ast.unparse(host.body[0])
+            == "x = torch.constant_pad_nd(x, [0, 63])[:, :1025]"
+        )
 
 
 def test_side_k_reduction_same_loop_fold_and_reordered() -> None:
@@ -702,6 +719,7 @@ def test_side_k_reduction_declines_and_envelope_guards() -> None:
             "cute_pdl": False,
         }
         b_ln_sc.config_spec.normalize(cfg_ln_clc, _fix_invalid=True)
+        assert cfg_ln_clc["tcgen05_persistence_model"] == "static_persistent"
         src_ln_clc = b_ln_sc.to_code(helion.Config(**cfg_ln_clc))
         assert "'helion_tcgen05_side_k_stats'" in src_ln_clc
         assert "_helion_cute_disable_bake_tensor_shapes" not in src_ln_clc
@@ -717,22 +735,6 @@ def test_side_k_reduction_declines_and_envelope_guards() -> None:
         assert "'helion_tcgen05_side_k_stats'" not in b_ln_sc.to_code(
             helion.Config(**cfg_ln_nosc)
         )
-        # Hoisted griddepcontrol_wait sits inside the xform role prelude BEFORE
-        # the persistent while loop (zero per-tile waits).
-        xform_if = next(
-            node
-            for node in ast.walk(ast.parse(src_ln_clc))
-            if isinstance(node, ast.If)
-            and "_cute_ld_acquire_gpu_u32" in ast.unparse(node)
-        )
-        while_idx = next(
-            i for i, st in enumerate(xform_if.body) if isinstance(st, ast.While)
-        )
-        assert any(
-            "griddepcontrol_wait()" in ast.unparse(st)
-            for st in xform_if.body[:while_idx]
-        )
-        assert "griddepcontrol_wait()" not in ast.unparse(xform_if.body[while_idx])
         b_ln_4k = cpu_bind(
             _layernorm_fold_mm,
             (
@@ -763,6 +765,22 @@ def test_side_k_reduction_declines_and_envelope_guards() -> None:
         assert "_helion_cute_disable_bake_tensor_shapes" not in src_ln_cn2
         assert "is_preferred_cluster((2, 2, 1))" in src_ln_cn2
         assert "tcgen05_fallback_cluster: cutlass.Constexpr" in src_ln_cn2
+        # Cluster launch control starts the kernel early even if cute_pdl is
+        # off. The xform warps wait once, BEFORE the persistent while loop.
+        xform_if = next(
+            node
+            for node in ast.walk(ast.parse(src_ln_cn2))
+            if isinstance(node, ast.If)
+            and "_cute_ld_acquire_gpu_u32" in ast.unparse(node)
+        )
+        while_idx = next(
+            i for i, st in enumerate(xform_if.body) if isinstance(st, ast.While)
+        )
+        assert any(
+            "griddepcontrol_wait()" in ast.unparse(st)
+            for st in xform_if.body[:while_idx]
+        )
+        assert "griddepcontrol_wait()" not in ast.unparse(xform_if.body[while_idx])
         # Strict refusal & repair on TMEM-A, single N-tile, and prologue-attached.
         cfg_tmem_sc = dict(cfg_ln_clc) | {"tcgen05_a_source": "tmem"}
         with pytest.raises(helion.exc.InvalidConfig):

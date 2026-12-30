@@ -133,6 +133,7 @@ def test_default_off_and_searchable_seed_siblings():
             bound.config_spec.normalize(invalid)
     invalid = deepcopy(tree)
     invalid.config["cute_reduction_schedule"] = "scalar"
+    invalid.config.pop("cute_reduction_row_values")
     with pytest.raises(InvalidConfig, match=KEY):
         bound.config_spec.normalize(invalid)
     bound.config_spec.normalize(invalid, _fix_invalid=True)

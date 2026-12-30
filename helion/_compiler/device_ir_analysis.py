@@ -1020,7 +1020,10 @@ def _spans_several(
 
 
 def _numel_at_unit_tiles(
-    env: CompileEnvironment, sizes: Sequence[int | torch.SymInt]
+    env: CompileEnvironment,
+    sizes: Sequence[int | torch.SymInt],
+    *,
+    use_defaults: bool = False,
 ) -> int | None:
     """The numel of a region of ``sizes`` for one element of the tunable tiles:
     every tunable block size set to one, every other block at its loop's extent,
@@ -1031,8 +1034,8 @@ def _numel_at_unit_tiles(
     * it is not linear in a tunable block size: ``tile // 2`` has no value at a
       tile of one element, and ``tile * tile`` (two index tensors over one
       tile) grows with the tile;
-    * it depends on an unbacked value that is not a block size, such as a
-      registered tunable, which has no value before a config picks one.
+    * it depends on an unbacked value that has no default. For registered
+      integer tunables the compiler seed uses the declared default.
     """
     tunable = {spec.block_id for spec in env.config_spec.block_sizes}
     unit_tiles: dict[sympy.Basic, sympy.Basic] = {
@@ -1048,7 +1051,7 @@ def _numel_at_unit_tiles(
     # needs a block without one extent is not counted.
     numel = numel.xreplace({**_block_extents(env), **unit_tiles})
     if _has_unbacked(numel):
-        return None
+        return env.tunable_default_hint(numel, minimum=1) if use_defaults else None
     return shape_env_size_hint(env.shape_env, numel)
 
 
@@ -2203,6 +2206,7 @@ class DeviceIRAnalysis:
             subscript_affine_block_ids: tuple[int | None, ...] = ()
             subscript_extents: tuple[int, ...] = ()
             gather_numel: int | None = None
+            default_gather_numel: int | None = None
             row_gather: bool | None = None
             loaded_index_block_ids: tuple[int | None, ...] = ()
             subscript_is_scalar: tuple[bool, ...] = ()
@@ -2219,7 +2223,18 @@ class DeviceIRAnalysis:
                         accessed_numel *= env.size_hint(dim_size)
                 index_list = node.args[1] if len(node.args) >= 2 else None
                 if isinstance(index_list, (list, tuple)):
-                    indexed = fact_subscripts(fake.ndim, index_list)
+                    # A rolled or nested loop receives outer expressions as
+                    # placeholders. Use the same resolved indices for axis,
+                    # scale and footprint inference as for gather detection.
+                    indexed = [
+                        (
+                            dim,
+                            resolve(index)
+                            if isinstance(index, torch.fx.Node)
+                            else index,
+                        )
+                        for dim, index in fact_subscripts(fake.ndim, index_list)
+                    ]
                     new_axes = sum(subscript is None for subscript in index_list)
                     indexed_block_ids = tuple(
                         env.resolve_block_id(fake.shape[dim]) for dim, _ in indexed
@@ -2267,9 +2282,12 @@ class DeviceIRAnalysis:
                         env, node, fake, index_list, subscripts
                     )
                     if any(_is_gather_subscript(env, k) for k in subscripts):
-                        gather_numel = _numel_at_unit_tiles(
-                            env, _indexed_region_sizes(env, fake, index_list)
-                        )
+                        region = _indexed_region_sizes(env, fake, index_list)
+                        gather_numel = _numel_at_unit_tiles(env, region)
+                        if gather_numel is None and env.tunable_symbols:
+                            default_gather_numel = _numel_at_unit_tiles(
+                                env, region, use_defaults=True
+                            )
                     # An address that waits on another load. It takes rows
                     # of what the loaded index picks when the other
                     # subscripts span more than one element and no loaded
@@ -2329,6 +2347,7 @@ class DeviceIRAnalysis:
                         subscript_extents=subscript_extents,
                         accessed_numel=accessed_numel,
                         gather_numel=gather_numel,
+                        default_gather_numel=default_gather_numel,
                         row_gather=row_gather,
                         loaded_index_block_ids=loaded_index_block_ids,
                         new_axes=new_axes,
@@ -2818,7 +2837,7 @@ class DeviceIRAnalysis:
                     base = getattr(node.target, "__name__", str(node.target)).split(
                         "."
                     )[0]
-                    if base in sfu_ops:
+                    if base in sfu_ops and not graph.is_reduction_loop:
                         sfu_op_count += 1
         if compute_itemsize == 1:
             compute_itemsize = max(1, data_path_buffer_width)
@@ -2861,15 +2880,12 @@ class DeviceIRAnalysis:
         row_load = False
         row_block_ids: set[int | None] = set()
         element_block_ids: list[int | None] = []
-        # The rolled alternative of a full slice's loop lists every op a second
-        # time, and a config runs one of the two. The copy reads a subscript
-        # computed outside the loop as a placeholder (KNOWN_GAPS.md,
-        # rolled-graph-subscripts-unresolved), so the widest op is the widest of
-        # the ops outside it.
-        rolled_graph_ids = {
-            graph.graph_id for graph in self.graphs if graph.is_reduction_loop
-        }
+        # A rolled copy is an alternative to the original operations.
+        # Keep both graphs' memory facts for lowering, but charge one set
+        # of instructions and bytes to the pointwise seed.
         for memory_fact in spec.memory_op_facts:
+            if self.by_id[memory_fact.graph_id].is_reduction_loop:
+                continue
             if memory_fact.kind == "load" and memory_fact.row_gather is not None:
                 if memory_fact.row_gather:
                     row_load = True
@@ -2890,17 +2906,41 @@ class DeviceIRAnalysis:
                 op_slab = memory_fact.gather_numel
                 slab_numel += op_slab
             else:
-                slab_numel += memory_fact.accessed_numel // total_numel
+                # Untuned grid axes distribute the tensor across programs.
+                # They do not increase the traffic of one inner tile.
+                traffic = memory_fact.accessed_numel
                 op_slab = 1
-                for block_id, extent in zip(
+                for block_id, extent, scalar, axis, stride in zip(
                     memory_fact.subscript_affine_block_ids,
                     memory_fact.subscript_extents,
+                    memory_fact.subscript_is_scalar,
+                    memory_fact.indexed_block_ids,
+                    memory_fact.subscript_strides,
                     strict=True,
                 ):
-                    if block_id is None or block_id not in tiled_ids:
-                        op_slab *= max(1, extent)
-            if memory_fact.graph_id not in rolled_graph_ids:
-                max_op_slab_numel = max(max_op_slab_numel, op_slab)
+                    # A program reads one coordinate of a grid axis.
+                    # accessed_numel already drops broadcast dimensions.
+                    if (
+                        scalar
+                        and stride != 0
+                        and block_id in spec.grid_block_ids
+                        and block_id not in tiled_ids
+                    ):
+                        traffic //= max(1, extent)
+                    if scalar or block_id in tiled_ids:
+                        continue
+                    # Slicing a local index (e.g. tile.index[:, None])
+                    # does not put the entire tile behind each lane.
+                    if memory_fact.tensor_name is None and axis in tiled_ids:
+                        continue
+                    op_slab *= max(1, extent)
+                slab_numel += max(1, traffic // total_numel)
+                # A width chosen by the search needs the conservative
+                # register budget above. Only the initial launch's warp
+                # count can assume the fragment's default.
+                if memory_fact.default_gather_numel is not None:
+                    op_slab = memory_fact.default_gather_numel
+            max_op_slab_numel = max(max_op_slab_numel, op_slab)
             storage_itemsize = max(storage_itemsize, memory_fact.dtype.itemsize)
             for block_id, stride in zip(
                 memory_fact.subscript_block_ids,
@@ -2909,7 +2949,7 @@ class DeviceIRAnalysis:
             ):
                 if block_id is not None and stride == 1 and block_id in tiled_ids:
                     contiguous_block_ids.add(block_id)
-            if op_slab > 1 and memory_fact.graph_id not in rolled_graph_ids:
+            if op_slab > 1:
                 untiled_runs.append(
                     next(
                         (

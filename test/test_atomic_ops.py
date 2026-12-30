@@ -1462,7 +1462,7 @@ class TestAtomicOperations(RefEagerTestBase, TestCase):
             # kernel's atomic may change (it aliases ``count``) is refused.
             aliased = torch.zeros(1, device=DEVICE, dtype=torch.int32)
             with self.assertRaisesRegex(
-                helion.exc.BackendUnsupported, "inside a branch or while loop"
+                helion.exc.BackendUnsupported, "that some threads may skip"
             ):
                 code_and_output(
                     release_in_branch,
@@ -9609,6 +9609,7 @@ class TestFragmentThreadCoverageCompatibilityCPU(unittest.TestCase):
         from test.cute_population_contracts import checked_initial_population
 
         from helion._compiler.cute.autotune.heuristics import cute_fragment_threads
+        from helion._compiler.cute.autotune.heuristics import cute_fragment_wide_cta
         from helion.autotuner.pattern_search import InitialPopulationStrategy
         from helion.autotuner.pattern_search import PatternSearch
 
@@ -9633,6 +9634,14 @@ class TestFragmentThreadCoverageCompatibilityCPU(unittest.TestCase):
 
         def capture(kernel, args, key, legacy):
             with ExitStack() as stack:
+                # (Its seeds name 1024 threads, which the previous domain lacks.)
+                stack.enter_context(
+                    patch.object(
+                        cute_fragment_wide_cta.CuteFragmentWideCtaHeuristic,
+                        "is_eligible",
+                        return_value=False,
+                    )
+                )
                 if legacy:
                     # The knob table reads the worker domain through the
                     # threads module at call time.

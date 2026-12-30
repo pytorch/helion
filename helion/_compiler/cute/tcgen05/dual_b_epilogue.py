@@ -18,6 +18,7 @@ before TMA-storing the ``source_bn``-wide output and optional pre-activation
 from __future__ import annotations
 
 import ast
+import textwrap
 from typing import TYPE_CHECKING
 from typing import cast
 
@@ -28,6 +29,7 @@ from ...ast_extension import expr_from_string
 from ...ast_extension import statement_from_string
 from ...compile_environment import CompileEnvironment
 from ..state import cute_codegen_state
+from ..tcgen05_constants import tcgen05_tma_store_extent
 from ..tile_ops import cute_tile_begin_expr
 
 if TYPE_CHECKING:
@@ -489,9 +491,17 @@ def emit_tcgen05_dual_b_epilogue(
     tensor_name = ""
     tma_d_atom = ""
     tma_d_tensor = ""
+    prefix = tail = 0
     if has_combined:
         assert dual_match.combined_tensor is not None
-        tensor_name = df.tensor_arg(dual_match.combined_tensor).name
+        output = dual_match.combined_tensor
+        tensor_name = df.tensor_arg(output).name
+        # A padded BF16 row of 133 columns can use TMA for 128. The last
+        # packet has only five values, even when the row stride is aligned.
+        m_dim, n_dim = (1, 0) if dual_match.shared_rhs else (0, 1)
+        width = int(output.shape[n_dim])
+        prefix = tcgen05_tma_store_extent(width, output.element_size())
+        tail = width - prefix
         df.placeholder_args.add(tensor_name)
         tma_d_atom = tcgen05_value.tma_store_atom
         tma_d_tensor = tcgen05_value.tma_store_tensor
@@ -505,12 +515,12 @@ def emit_tcgen05_dual_b_epilogue(
                     {
                         "d_flat_view": {
                             "rank": 2,
-                            "shape": [int(tensor.shape[1]), int(tensor.shape[0])],
-                            "stride_dims": [1, 0],
-                            "min_sizes": list(tensor.shape),
+                            "shape": [int(output.shape[m_dim]), prefix or width],
+                            "stride_dims": [m_dim, n_dim],
+                            "min_sizes": list(output.shape),
                         }
                     }
-                    if dual_match.shared_rhs
+                    if dual_match.shared_rhs or tail
                     else {}
                 ),
                 "bm": tcgen05_value.bm,
@@ -532,9 +542,27 @@ def emit_tcgen05_dual_b_epilogue(
     tma_pre1_atom = ""
     tma_pre1_tensor = ""
     pre_dtype = target_dtype
+    pre_prefix = pre_tail = 0
+    pre_tensor_name = ""
     if inter is not None:
         pre_tensor_name = df.tensor_arg(inter.tensor).name
+        # A column is a pair for [M, I, 2], one element per map for [M, 2, I].
+        elements = 1 if is_chunk_pre else 2
+        width = int(inter.tensor.shape[-1 if is_chunk_pre else -2])
+        pre_prefix = tcgen05_tma_store_extent(
+            width, elements * inter.tensor.element_size()
+        )
+        pre_tail = width - pre_prefix
         df.placeholder_args.add(pre_tensor_name)
+        pre_bounds = (
+            {"d_extents": [int(inter.tensor.shape[0]), pre_prefix * elements]}
+            if pre_tail and pre_prefix
+            else {}
+        )
+        if pre_tail:
+            # The map can stop at 132 columns while direct stores write
+            # column 132. Validate the full destination at launch.
+            pre_bounds["d_pair_min_sizes"] = list(inter.tensor.shape)
         if has_combined:
             from ..cute_mma import _add_alias_plan
 
@@ -572,6 +600,7 @@ def emit_tcgen05_dual_b_epilogue(
                         "epi_tile_n": epi_n,
                         "d_store_box_n": epi_n,
                         "d_chunk_slot": slot_idx,
+                        **pre_bounds,
                         "kernel_args": [atom_v, tensor_v],
                     }
                 )
@@ -587,6 +616,7 @@ def emit_tcgen05_dual_b_epilogue(
             pre_plan: dict[str, object] = {
                 "kind": "tcgen05_d_tma",
                 "d_name": pre_tensor_name,
+                **pre_bounds,
                 "bm": tcgen05_value.bm,
                 "bn": 2 * source_bn,
                 "c_stage_count": c_stages,
@@ -1472,6 +1502,28 @@ def emit_tcgen05_dual_b_epilogue(
     comb_r2s_src = ""
     comb_tma_src = ""
     tma_indent = "                " if partial_m_two_cta else "            "
+
+    def store_tile(transfer: str, whole: int, remaining: int, stores: list[str]) -> str:
+        # TMA stores a complete 16-byte packet even at the tensor edge.
+        # For N=138 BF16, clip its map to 136. Only the subtile containing
+        # columns 136:138 copies them from the same staged tile by hand.
+        if not remaining:
+            return textwrap.indent(transfer, tma_indent)
+        body = "".join(f"            {store}\n" for store in stores)
+        return textwrap.indent(
+            f"_dual_start = cutlass.Int32({n_index}) + cutlass.Int32(_dual_s * {epi_n})\n"
+            f"if _dual_start < cutlass.Int32({whole}):\n"
+            + textwrap.indent(transfer, "    ")
+            + f"if _dual_start == cutlass.Int32({whole // epi_n * epi_n}):\n"
+            f"    for _dual_i in cutlass.range(cute.arch.lane_idx(), {epi_m * remaining}, 32, unroll=1):\n"
+            f"        _dual_r = _dual_i // cutlass.Int32({remaining})\n"
+            f"        _dual_c = _dual_i % cutlass.Int32({remaining})\n"
+            f"        _dual_row = cutlass.Int32({m_row_base_expr}) + _dual_r\n"
+            f"        _dual_col = cutlass.Int32({whole}) + _dual_c\n"
+            f"        if _dual_row < cutlass.Int32({out_m}):\n" + body,
+            tma_indent,
+        )
+
     if has_combined:
         assert dual_match.combined_chain is not None
         comb_prelude, comb_expr = _emit_chain_value(
@@ -1498,9 +1550,17 @@ def emit_tcgen05_dual_b_epilogue(
             )
         else:
             comb_r2s_src = f"{ci}cute.copy({r2s}, {trs_rd}, {trs_sd}[(None, None, None, {c_buf})])\n"
-        comb_tma_src = (
-            f"{tma_indent}cute.copy({tma_d_atom}, {bsg_sd}[(None, {c_buf})], "
-            f"{bsg_gd}[(None, cutlass.Int32(0), cutlass.Int32(_dual_s))])\n"
+        index = (
+            "_dual_col, _dual_row" if dual_match.shared_rhs else "_dual_row, _dual_col"
+        )
+        comb_tma_src = store_tile(
+            f"cute.copy({tma_d_atom}, {bsg_sd}[(None, {c_buf})], "
+            f"{bsg_gd}[(None, cutlass.Int32(0), cutlass.Int32(_dual_s))])\n",
+            prefix,
+            tail,
+            [
+                f"{tensor_name}[{index}] = {smem_d}[_dual_r, cutlass.Int32({prefix % epi_n}) + _dual_c, {c_buf}]"
+            ],
         )
 
     pre_compute_src = ""
@@ -1554,14 +1614,6 @@ def emit_tcgen05_dual_b_epilogue(
                     f"{ci}cute.copy({r2s_pre}, {trs_rpre1}, "
                     f"{trs_spre1}[(None, None, None, {c_buf})])\n"
                 )
-            pre_tma_src = (
-                f"{tma_indent}cute.copy({tma_pre_atom}, "
-                f"{bsg_spre}[(None, {c_buf})], "
-                f"{bsg_gpre}[(None, cutlass.Int32(0), cutlass.Int32(_dual_s))])\n"
-                f"{tma_indent}cute.copy({tma_pre1_atom}, "
-                f"{bsg_spre1}[(None, {c_buf})], "
-                f"{bsg_gpre1}[(None, cutlass.Int32(0), cutlass.Int32(_dual_s))])\n"
-            )
         elif use_4warp_m128:
             pre_compute_src += (
                 f"{comp_ci}for _dual_k in cutlass.range_constexpr({half_n}):\n"
@@ -1573,11 +1625,6 @@ def emit_tcgen05_dual_b_epilogue(
                 f"cute.flat_divide({smem_pre}[(None, None, {c_buf})], (64, {2 * half_n}))"
                 f"[({row4_var}, None, 0, {half4_var})])\n"
             )
-            pre_tma_src = (
-                f"{tma_indent}cute.copy({tma_pre_atom}, "
-                f"{bsg_spre}[(None, {c_buf})], "
-                f"{bsg_gpre}[(None, cutlass.Int32(0), cutlass.Int32(_dual_s))])\n"
-            )
         elif use_vec_pre_r2s:
             pre_compute_src += (
                 f"{comp_ci}for _dual_k in cutlass.range_constexpr({epi_n}):\n"
@@ -1587,11 +1634,6 @@ def emit_tcgen05_dual_b_epilogue(
             pre_r2s_src = (
                 f"{ci}cute.copy({r2s_pre}, {trs_rpre}, "
                 f"{trs_spre}[(None, None, None, {c_buf})])\n"
-            )
-            pre_tma_src = (
-                f"{tma_indent}cute.copy({tma_pre_atom}, "
-                f"{bsg_spre}[(None, {c_buf})], "
-                f"{bsg_gpre}[(None, cutlass.Int32(0), cutlass.Int32(_dual_s))])\n"
             )
         else:
             # bm == 64 1-CTA (dp=16): write directly to sPre at exact
@@ -1603,11 +1645,28 @@ def emit_tcgen05_dual_b_epilogue(
                 f"{ci}    {smem_pre}[_dual_rc[0], _dual_rc[1] * 2, {c_buf}] = {p0_val}[_dual_k]\n"
                 f"{ci}    {smem_pre}[_dual_rc[0], _dual_rc[1] * 2 + 1, {c_buf}] = {p1_val}[_dual_k]\n"
             )
-            pre_tma_src = (
-                f"{tma_indent}cute.copy({tma_pre_atom}, "
-                f"{bsg_spre}[(None, {c_buf})], "
-                f"{bsg_gpre}[(None, cutlass.Int32(0), cutlass.Int32(_dual_s))])\n"
+
+        transfer = (
+            f"cute.copy({tma_pre_atom}, {bsg_spre}[(None, {c_buf})], "
+            f"{bsg_gpre}[(None, cutlass.Int32(0), cutlass.Int32(_dual_s))])\n"
+        )
+        col = f"(cutlass.Int32({pre_prefix % epi_n}) + _dual_c)"
+        if is_chunk_pre:
+            transfer += (
+                f"cute.copy({tma_pre1_atom}, {bsg_spre1}[(None, {c_buf})], "
+                f"{bsg_gpre1}[(None, cutlass.Int32(0), cutlass.Int32(_dual_s))])\n"
             )
+            stores = [
+                f"{pre_tensor_name}[_dual_row, {slot}, _dual_col] = {tile}[_dual_r, {col}, {c_buf}]"
+                for slot, tile in enumerate((smem_pre, smem_pre1))
+            ]
+        else:
+            batch = f"{batch_index}, " if inter.batched else ""
+            stores = [
+                f"{pre_tensor_name}[_dual_row, {batch}_dual_col, {slot}] = {smem_pre}[_dual_r, 2 * {col} + {slot}, {c_buf}]"
+                for slot in (0, 1)
+            ]
+        pre_tma_src = store_tile(transfer, pre_prefix, pre_tail, stores)
 
     if use_4warp_m128:
         # 4-warp parallel split-N epilogue: warps 0-1 compute cols 0..half_n-1

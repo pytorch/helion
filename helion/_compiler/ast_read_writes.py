@@ -492,12 +492,48 @@ class _DeleteDeadLaneLoops(ast.NodeTransformer):
             or node.target.id != lane_var
         ):
             return node
-        if lane_var in ReadWrites.from_list(node.body).reads or _carries_a_value(
-            node.body, self.rename_groups
+        if (
+            lane_var in ReadWrites.from_list(node.body).reads
+            or _carries_a_value(node.body, self.rename_groups)
+            or _fills_a_list(node.body)
         ):
             return node
         self.changed = True
         return node.body
+
+
+def _fills_a_list(body: list[ast.stmt]) -> bool:
+    """Whether ``body`` appends to a list that it does not make itself.
+
+    ``y[:, tile] = weight[:, None]`` with packets of four columns collects one
+    value per lane::
+
+        vals = []
+        for vec_lane in cutlass.range_constexpr(4):
+            vals.append(cutlass.Float32(load).bitcast(cutlass.Uint32))
+        _cute_store_u32_vec(ptr, vals)
+
+    One append in place of the loop leaves one value in ``vals``, and the store
+    writes one column of the four.
+    """
+    nodes = [node for stmt in body for node in ast.walk(stmt)]
+    made = {
+        target.id
+        for node in nodes
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.List)
+        for target in node.targets
+        if isinstance(target, ast.Name)
+    }
+    return any(
+        # (``shape = cute.append(rows, 4)`` fills none)
+        isinstance(node, ast.Expr)
+        and isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Attribute)
+        and node.value.func.attr == "append"
+        and isinstance(node.value.func.value, ast.Name)
+        and node.value.func.value.id not in made
+        for node in nodes
+    )
 
 
 def _carries_a_value(body: list[ast.stmt], rename_groups: Mapping[str, str]) -> bool:
@@ -592,7 +628,8 @@ def dead_lane_loop_elimination(
     A loop whose body carries a variable from one iteration to the next
     repeats no identical effect and stays: the per-lane accumulation of a
     reduction whose input ignores the lane (``hl.full(...).sum()``) counts
-    every lane.
+    every lane.  So does the list that a packet takes a value of each lane from
+    (``_fills_a_list``).
     """
     transformer = _DeleteDeadLaneLoops(rename_groups or {})
     new_body: list[ast.AST] = []

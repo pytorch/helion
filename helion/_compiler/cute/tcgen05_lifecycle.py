@@ -93,6 +93,9 @@ class Tcgen05LifecycleContext:
     tmem_xform_active: str = ""
     acc_overlap_cols: int = 0
     acc_total_cols: int = 0
+    # The call that ends a pass where a loop of the tile loop runs the product
+    # (``runtime.end_pass``): each pass sets up the pipelines again.
+    end_of_pass: str = ""
 
     def _allocator_with_columns_line(self) -> str:
         return (
@@ -128,6 +131,10 @@ class Tcgen05LifecycleContext:
     ) -> list[str]:
         """Return post-loop store/TMEM cleanup owned by the lifecycle context."""
 
+        lines = self._teardown_lines(tma_store_pipeline_tail)
+        return [*lines, self.end_of_pass] if self.end_of_pass else lines
+
+    def _teardown_lines(self, tma_store_pipeline_tail: str) -> list[str]:
         post_loop_lines: list[str] = []
         short_teardown = self.use_merged_pipeline_init and not self.is_two_cta
         # The store warp's ``cp.async.bulk.wait_group 0`` is independent of

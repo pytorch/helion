@@ -12,6 +12,8 @@ from helion._testing import TestCase
 from helion._testing import code_and_output
 from helion._testing import onlyBackends
 from helion._testing import skipIfPallas
+from helion._testing import skipIfPallasInterpret
+from helion._testing import skipIfPallasTpu
 from helion._testing import skipUnlessPallas
 from helion._testing import xfailIfPallasInterpret
 import helion.language as hl
@@ -252,7 +254,7 @@ class TestPallasJaggedCarrySimple(TestCase):
         torch.testing.assert_close(o2, jagged + 2.0)
 
     @parametrize("dtype", [torch.float32, torch.bfloat16])
-    @parametrize("loop_type", _LOOP_TYPES_XFAIL_INTERPRET)
+    @parametrize("loop_type", _LOOP_TYPES)
     def test_carry_scalar_branch_store(
         self, dtype: torch.dtype, loop_type: str
     ) -> None:
@@ -1469,10 +1471,8 @@ class TestPallasVmemScalarLoad(TestCase):
             self.assertIn("-(i % 65) % 128", code)
             torch.testing.assert_close(result, source[:, index].float().to(DEVICE))
 
-    def test_a_zero_dim_index_tensor_keeps_the_roll_alone(self) -> None:
-        """The element of a 0-d index tensor, one that the host holds or one
-        that the body loads, is an index tensor's element and no integer of
-        the program: the roll does not count it from the end of its dim."""
+    def test_negative_scalar_tensor_indexes_the_unpadded_lane_dimension(self) -> None:
+        """Host scalars and loaded elements count from the last real column."""
 
         @helion.kernel(backend="pallas", static_shapes=True)
         def column_at_a_host_tensor(x: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
@@ -1494,16 +1494,679 @@ class TestPallasVmemScalarLoad(TestCase):
             return out
 
         source = (torch.arange(17 * 65) % 53).reshape(17, 65).to(torch.float32)
-        for kernel, index in (
-            (column_at_a_host_tensor, torch.tensor(64, dtype=torch.int32)),
-            (column_at_a_loaded_element, torch.tensor([64], dtype=torch.int32)),
+        for kernel, shape in (
+            (column_at_a_host_tensor, ()),
+            (column_at_a_loaded_element, (1,)),
         ):
-            code, result = code_and_output(
-                kernel, (source.to(DEVICE), index.to(DEVICE))
+            for index in (-1, -65, 64):
+                with self.subTest(kernel=kernel, index=index):
+                    scalar = torch.full(shape, index, dtype=torch.int32, device=DEVICE)
+                    code, result = code_and_output(kernel, (source.to(DEVICE), scalar))
+                    self.assertIn("pltpu.roll", code)
+                    torch.testing.assert_close(result, source[:, index].to(DEVICE))
+
+        # A full lane dimension already wraps at the right boundary.
+        aligned = torch.arange(17 * 128, dtype=torch.float32).reshape(17, 128)
+        code, result = code_and_output(
+            column_at_a_host_tensor,
+            (aligned.to(DEVICE), torch.tensor(-1, dtype=torch.int32, device=DEVICE)),
+        )
+        self.assertNotIn("% 128) % 128", code)
+        torch.testing.assert_close(result, aligned[:, -1].to(DEVICE))
+
+    def test_masked_scalar_tensor_outside_the_lane_dimension_reads_zero(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def masked(x: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+            rows, cols = x.shape
+            out = torch.empty(rows, dtype=torch.float32, device=x.device)
+            for tile in hl.tile(rows):
+                out[tile] = hl.load(x, [tile, s], extra_mask=tile.index < rows - 1)
+            return out
+
+        source = torch.arange(1, 17 * 65 + 1, dtype=torch.float32).reshape(17, 65)
+        # -65 and 128 would roll real columns into lane zero.
+        for index in (-65, 128, 64):
+            with self.subTest(index=index):
+                scalar = torch.tensor(index, dtype=torch.int32, device=DEVICE)
+                _, result = code_and_output(
+                    masked, (source.to(DEVICE), scalar), block_sizes=[32]
+                )
+                expected = torch.zeros(17, dtype=torch.float32)
+                if index == 64:
+                    expected[:-1] = source[:-1, index]
+                torch.testing.assert_close(result, expected.to(DEVICE))
+
+        with self.assertRaisesRegex(exc.BackendUnsupported, "integer"):
+            code_and_output(
+                masked,
+                (source.to(DEVICE), torch.tensor(1.5, device=DEVICE)),
+                block_sizes=[32],
             )
-            self.assertIn("pltpu.roll", code)
-            self.assertNotIn("% 65", code)
-            torch.testing.assert_close(result, source[:, 64].to(DEVICE))
+
+    def test_scalar_load_as_a_masked_dma_address(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def panels(
+            table: torch.Tensor, ids: torch.Tensor, keep: torch.Tensor
+        ) -> torch.Tensor:
+            rows, cols = table.shape[1:]
+            out = torch.empty((rows, cols), dtype=table.dtype, device=table.device)
+            for _g in hl.grid(1):
+                for t in hl.tile(rows):
+                    panel = hl.load(ids, [t.begin], extra_mask=keep[t.begin])
+                    out[t, :] = table[panel, t, :]
+            return out
+
+        table = torch.arange(2 * 32 * 128, dtype=torch.float32).reshape(2, 32, 128)
+        ids = torch.ones(32, dtype=torch.int32)
+        keep = torch.arange(32) >= 16
+        code, result = code_and_output(
+            panels,
+            (table.to(DEVICE), ids.to(DEVICE), keep.to(DEVICE)),
+            block_sizes=[16],
+            pallas_loop_type="fori_loop",
+        )
+        self.assertIn("fori_loop", code)
+        torch.testing.assert_close(
+            result, torch.cat((table[0, :16], table[1, 16:])).to(DEVICE)
+        )
+
+    def test_scalar_tensor_in_a_leading_masked_dimension(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def masked(x: torch.Tensor, b: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+            rows = x.size(1)
+            out = torch.empty(rows, dtype=x.dtype, device=x.device)
+            for tile in hl.tile(rows):
+                out[tile] = hl.load(x, [b, tile, s], extra_mask=tile.index < 16)
+            return out
+
+        source = torch.arange(3 * 17 * 65, dtype=torch.float32).reshape(3, 17, 65)
+        for batch in (-1, 2):
+            args = (
+                source.to(DEVICE),
+                torch.tensor(batch, dtype=torch.int32, device=DEVICE),
+                torch.tensor(64, dtype=torch.int32, device=DEVICE),
+            )
+            _, result = code_and_output(masked, args, block_sizes=[32])
+            expected = torch.zeros(17, dtype=torch.float32)
+            if batch == 2:
+                expected[:16] = source[batch, :16, 64]
+            torch.testing.assert_close(result, expected.to(DEVICE))
+
+    def test_masked_scalar_offset_into_a_vector(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def masked(
+            table: torch.Tensor, s: torch.Tensor, x: torch.Tensor
+        ) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile] + hl.load(table, [s], extra_mask=True)
+            return out
+
+        table = torch.arange(1, 5, dtype=torch.float32, device=DEVICE)
+        x = torch.zeros(128, device=DEVICE)
+        for index in (7, 2):
+            _, result = code_and_output(
+                masked,
+                (table, torch.tensor(index, dtype=torch.int32, device=DEVICE), x),
+            )
+            torch.testing.assert_close(result, x + (0 if index == 7 else 3))
+
+    def test_unpadded_roll_widens_a_narrow_index(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def column(x: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+            rows = x.size(0)
+            out = torch.empty(rows, dtype=x.dtype, device=x.device)
+            for tile in hl.tile(rows):
+                out[tile] = x[tile, s]
+            return out
+
+        source = torch.arange(32 * 256, dtype=torch.float32).reshape(32, 256)
+        _, result = code_and_output(
+            column,
+            (source.to(DEVICE), torch.tensor(-1, dtype=torch.int8, device=DEVICE)),
+        )
+        torch.testing.assert_close(result, source[:, -1].to(DEVICE))
+
+    def test_negative_sublane_index(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def row(x: torch.Tensor, i: torch.Tensor) -> torch.Tensor:
+            cols = x.size(1)
+            out = torch.empty(cols, dtype=x.dtype, device=x.device)
+            for tile in hl.tile(cols):
+                out[tile] = x[i, tile]
+            return out
+
+        source = torch.arange(17 * 128, dtype=torch.float32).reshape(17, 128)
+        for index in (-1, -17):
+            code, result = code_and_output(
+                row,
+                (
+                    source.to(DEVICE),
+                    torch.tensor(index, dtype=torch.int32, device=DEVICE),
+                ),
+            )
+            # The JAX interpreter counts negative indices itself. Mosaic
+            # needs the normalization on the direct load as well.
+            self.assertIn("jnp.where(", code)
+            torch.testing.assert_close(result, source[index].to(DEVICE))
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def int_row(x: torch.Tensor, i: int) -> torch.Tensor:
+            out = torch.empty(x.size(1), dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(1)):
+                out[tile] = x[i, tile]
+            return out
+
+        for index in (-1, -17):
+            code, result = code_and_output(int_row, (source.to(DEVICE), index))
+            self.assertIn("% 17", code)
+            torch.testing.assert_close(result, source[index].to(DEVICE))
+
+    def test_negative_index_on_a_padded_leading_axis(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def add_row(x: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+            out = torch.empty((32, 8, 128), dtype=x.dtype, device=x.device)
+            for t in hl.tile(out.size(0)):
+                out[t, :, :] = x[t, :, :] + x[s, :, :]
+            return out
+
+        x = torch.arange(17 * 8 * 128, dtype=torch.float32).reshape(17, 8, 128)
+        _, result = code_and_output(
+            add_row,
+            (x.to(DEVICE), torch.tensor(-1, dtype=torch.int32, device=DEVICE)),
+            block_sizes=[16],
+            pallas_loop_type="unroll",
+        )
+        torch.testing.assert_close(result[:17], (x + x[-1]).to(DEVICE))
+
+    def test_masked_grid_panel_metadata(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def panels(
+            table: torch.Tensor, ids: torch.Tensor, keep: torch.Tensor
+        ) -> torch.Tensor:
+            out = torch.empty(
+                (ids.size(0), table.size(1), table.size(2)),
+                dtype=table.dtype,
+                device=table.device,
+            )
+            for work in hl.grid(ids.size(0)):
+                panel = hl.load(ids, [work], extra_mask=keep[work])
+                out[work, :, :] = table[panel, :, :] + 1.0
+            return out
+
+        x = torch.arange(2 * 8 * 128, dtype=torch.float32).reshape(2, 8, 128)
+        ids = torch.ones(2, dtype=torch.int32, device=DEVICE)
+        keep = torch.tensor([False, True], device=DEVICE)
+        _, result = code_and_output(
+            panels, (x.to(DEVICE), ids, keep), block_sizes=[], pallas_loop_type="unroll"
+        )
+        torch.testing.assert_close(result, (x + 1).to(DEVICE))
+
+    def test_negative_grid_panel_metadata(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def panels(table: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+            out = torch.empty(
+                (ids.size(0), 8, 128), dtype=table.dtype, device=table.device
+            )
+            for work in hl.grid(ids.size(0)):
+                out[work, :, :] = table[ids[work], :, :]
+            return out
+
+        x = torch.arange(2 * 8 * 128, dtype=torch.float32).reshape(2, 8, 128)
+        ids = torch.tensor([-2, -1], dtype=torch.int32, device=DEVICE)
+        _, result = code_and_output(
+            panels, (x.to(DEVICE), ids), block_sizes=[], pallas_loop_type="unroll"
+        )
+        torch.testing.assert_close(result, x.to(DEVICE))
+
+    def test_masked_dma_address_singleton_predicate(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def panels(
+            table: torch.Tensor, ids: torch.Tensor, keep: torch.Tensor
+        ) -> torch.Tensor:
+            rows, cols = table.shape[1:]
+            out = torch.empty((rows, cols), dtype=table.dtype, device=table.device)
+            for _g in hl.grid(1):
+                flag = keep[:1]
+                for t in hl.tile(rows):
+                    panel = hl.load(ids, [t.begin], extra_mask=flag)
+                    out[t, :] = table[panel, t, :]
+            return out
+
+        table = torch.arange(2 * 32 * 128, dtype=torch.float32).reshape(2, 32, 128)
+        ids = torch.ones(32, dtype=torch.int32, device=DEVICE)
+        keep = torch.zeros(32, dtype=torch.bool, device=DEVICE)
+        _, result = code_and_output(
+            panels,
+            (table.to(DEVICE), ids, keep),
+            block_sizes=[16],
+            pallas_loop_type="fori_loop",
+        )
+        torch.testing.assert_close(result, table[0].to(DEVICE))
+
+    @skipIfPallasTpu("Mosaic does not support scalar VMEM scratch for a loop carry")
+    def test_masked_dma_address_carried_predicate(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def panels(
+            table: torch.Tensor, ids: torch.Tensor, keep: torch.Tensor
+        ) -> torch.Tensor:
+            rows, cols = table.shape[1:]
+            out = torch.empty((rows, cols), dtype=table.dtype, device=table.device)
+            for _g in hl.grid(1):
+                flag = keep[16]
+                for t in hl.tile(rows):
+                    panel = hl.load(ids, [t.begin], extra_mask=flag)
+                    out[t, :] = table[panel, t, :]
+                    flag = keep[t.begin]
+            return out
+
+        table = torch.arange(2 * 32 * 128, dtype=torch.float32).reshape(2, 32, 128)
+        ids = torch.ones(32, dtype=torch.int32, device=DEVICE)
+        keep = torch.arange(32, device=DEVICE) >= 16
+        _, result = code_and_output(
+            panels,
+            (table.to(DEVICE), ids, keep),
+            block_sizes=[16],
+            pallas_loop_type="fori_loop",
+        )
+        torch.testing.assert_close(
+            result, torch.cat((table[1, :16], table[0, 16:])).to(DEVICE)
+        )
+
+        with self.assertRaisesRegex(exc.InvalidConfig, "loop-carried DMA address"):
+            code_and_output(
+                panels,
+                (table.to(DEVICE), ids, keep),
+                block_sizes=[16],
+                pallas_loop_type="fori_loop",
+                pallas_load_buffer_count=[2, 1, 1],
+            )
+
+    def test_unavailable_scalar_dma_offset_is_declined(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def panels(table: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+            rows, cols = table.shape[1:]
+            out = torch.empty((rows, cols), dtype=table.dtype, device=table.device)
+            for _g in hl.grid(1):
+                for t in hl.tile(rows):
+                    out[t, :] = table[s, t, :]
+            return out
+
+        with self.assertRaisesRegex(exc.InvalidConfig, "scalar tensor DMA offset"):
+            code_and_output(
+                panels,
+                (
+                    torch.zeros((2, 32, 128), device=DEVICE),
+                    torch.tensor(1, dtype=torch.int32, device=DEVICE),
+                ),
+                block_sizes=[16],
+                pallas_loop_type="fori_loop",
+            )
+
+    def test_roll_on_an_already_padded_lane_dimension(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def add_col(x: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+            out = torch.empty((8, 128), dtype=x.dtype, device=x.device)
+            for t in hl.tile(out.size(1)):
+                out[:, t] = x[:, t] + x[:, s][:, None]
+            return out
+
+        x = torch.arange(8 * 65, dtype=torch.float32).reshape(8, 65)
+        for col in (-1, 1):
+            _, result = code_and_output(
+                add_col,
+                (x.to(DEVICE), torch.tensor(col, dtype=torch.int32, device=DEVICE)),
+                block_sizes=[128],
+                pallas_loop_type="unroll",
+            )
+            torch.testing.assert_close(result[:, :65], (x + x[:, col, None]).to(DEVICE))
+
+    def test_explicit_mask_bounds_a_scalar_store(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def update(x: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+            for t in hl.tile(128):
+                v = hl.load(x, [s, t], extra_mask=True)
+                hl.store(x, [s, t], v + 1, extra_mask=True)
+            return x
+
+        for row in (-1, 1, 8):
+            x = torch.full((8, 128), 7.0, device=DEVICE)
+            expected = x.cpu().clone()
+            if row == 1:
+                expected[1] += 1
+            _, result = code_and_output(
+                update,
+                (x, torch.tensor(row, dtype=torch.int8, device=DEVICE)),
+                block_sizes=[128],
+            )
+            torch.testing.assert_close(result.cpu(), expected)
+
+    def test_masked_store_only_panel_preserves_skipped_rows(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def write(
+            x: torch.Tensor, ids: torch.Tensor, src: torch.Tensor
+        ) -> torch.Tensor:
+            for _ in hl.grid(1):
+                for t in hl.tile(src.size(0)):
+                    hl.store(
+                        x, [ids[t.begin], t, slice(None)], src[t, :], extra_mask=True
+                    )
+            return x
+
+        ids = torch.full((32,), -1, dtype=torch.int32, device=DEVICE)
+        ids[16:] = 1
+        x = torch.full((2, 32, 128), 7.0, device=DEVICE)
+        src = torch.ones((32, 128), device=DEVICE)
+        expected = x.cpu().clone()
+        expected[1, 16:, :] = 1
+        _, result = code_and_output(
+            write, (x, ids, src), block_sizes=[16], pallas_loop_type="fori_loop"
+        )
+        torch.testing.assert_close(result.cpu(), expected)
+
+    def test_masked_scalar_store_clamps_a_partial_dma_tile(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def update(x: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+            for _ in hl.grid(1):
+                for t in hl.tile(5):
+                    panel = ids[t.begin]
+                    v = x[panel, t, :, :]
+                    hl.store(
+                        x, [panel, t, slice(None), slice(None)], v + 1, extra_mask=True
+                    )
+            return x
+
+        x = torch.full((2, 8, 8, 128), 7.0)
+        expected = x.clone()
+        expected[1, :5] += 1
+        _, result = code_and_output(
+            update,
+            (x.to(DEVICE), torch.ones(8, dtype=torch.int32, device=DEVICE)),
+            block_sizes=[4],
+            pallas_loop_type="unroll",
+            pallas_load_buffer_count=[2, 1],
+        )
+        torch.testing.assert_close(result.cpu(), expected)
+
+    def test_negative_row_store(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def write(x: torch.Tensor, s: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+            for t in hl.tile(v.size(0)):
+                x[s, t] = v[t]
+            return x
+
+        x = torch.zeros(17, 128, device=DEVICE)
+        v = torch.arange(128, dtype=torch.float32, device=DEVICE)
+        code, result = code_and_output(
+            write,
+            (x, torch.tensor(-1, dtype=torch.int32, device=DEVICE), v),
+            block_sizes=[128],
+        )
+        self.assertIn("jnp.int32(17)", code)
+        torch.testing.assert_close(result[-1], v)
+
+    def test_negative_dma_panel_from_a_masked_index(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def panels(
+            table: torch.Tensor, ids: torch.Tensor, keep: torch.Tensor
+        ) -> torch.Tensor:
+            rows, cols = table.shape[1:]
+            out = torch.empty((rows, cols), dtype=table.dtype, device=table.device)
+            for _g in hl.grid(1):
+                for t in hl.tile(rows):
+                    panel = hl.load(ids, [t.begin], extra_mask=keep[t.begin]) - 1
+                    out[t, :] = table[panel, t, :]
+            return out
+
+        x = torch.arange(17 * 32 * 128, dtype=torch.float32).reshape(17, 32, 128)
+        ids = torch.full((32,), 17, dtype=torch.int32, device=DEVICE)
+        keep = torch.zeros(32, dtype=torch.bool, device=DEVICE)
+        code, result = code_and_output(
+            panels,
+            (x.to(DEVICE), ids, keep),
+            block_sizes=[16],
+            pallas_loop_type="fori_loop",
+        )
+        self.assertIn("jnp.int32(17)", code)
+        torch.testing.assert_close(result, x[-1].to(DEVICE))
+
+    @skipIfPallasTpu("Mosaic does not support scalar VMEM scratch for a loop carry")
+    def test_carried_dma_store_uses_the_current_panel(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def update(table: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+            rows = table.size(1)
+            for _g in hl.grid(1):
+                panel = ids[0]
+                for t in hl.tile(rows):
+                    table[panel, t, :] = table[panel, t, :] + 1
+                    panel = ids[t.begin + 1]
+            return table
+
+        x = torch.zeros(2, 32, 128, device=DEVICE)
+        ids = torch.zeros(32, dtype=torch.int32, device=DEVICE)
+        ids[17] = 1
+        _, result = code_and_output(
+            update, (x, ids), block_sizes=[16], pallas_loop_type="fori_loop"
+        )
+        torch.testing.assert_close(result[0], torch.ones_like(result[0]))
+        torch.testing.assert_close(result[1], torch.zeros_like(result[1]))
+
+    def test_negative_row_atomic(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def update(x: torch.Tensor, s: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+            for t in hl.tile(v.size(0)):
+                hl.atomic_add(x, [s, t], v[t])
+            return x
+
+        x = torch.zeros(17, 128, device=DEVICE)
+        v = torch.arange(128, dtype=torch.float32, device=DEVICE)
+        code, result = code_and_output(
+            update,
+            (x, torch.tensor(-1, dtype=torch.int32, device=DEVICE), v),
+            block_sizes=[128],
+        )
+        self.assertIn("jnp.int32(17)", code)
+        torch.testing.assert_close(result[-1], v)
+
+    def test_masked_panel_preserves_original_scalar_offset(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def from_grid(
+            table: torch.Tensor, ids: torch.Tensor, keep: torch.Tensor
+        ) -> torch.Tensor:
+            out = torch.empty_like(table)
+            for g in hl.grid(ids.size(0)):
+                out[g, :, :] = hl.load(
+                    table, [ids[g], slice(None), slice(None)], extra_mask=keep[g]
+                )
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def from_loop(
+            table: torch.Tensor, ids: torch.Tensor, keep: torch.Tensor
+        ) -> torch.Tensor:
+            rows, cols = table.shape[1:]
+            out = torch.empty((rows, cols), dtype=table.dtype, device=table.device)
+            for _g in hl.grid(1):
+                for t in hl.tile(rows):
+                    out[t, :] = hl.load(
+                        table, [ids[t.begin], t, slice(None)], extra_mask=keep[t.begin]
+                    )
+            return out
+
+        table = torch.arange(2 * 32 * 128, dtype=torch.float32).reshape(2, 32, 128)
+        ids = torch.tensor([-1, 1], dtype=torch.int32, device=DEVICE)
+        keep = torch.ones(2, dtype=torch.bool, device=DEVICE)
+        grid_code, grid = code_and_output(
+            from_grid,
+            (table.to(DEVICE), ids, keep),
+            block_sizes=[],
+            pallas_loop_type="unroll",
+        )
+        self.assertIn("_grid_scalar_prefetch_arg_indices=", grid_code)
+        expected = table.clone()
+        expected[0].zero_()
+        torch.testing.assert_close(grid, expected.to(DEVICE))
+
+        loop_code, loop = code_and_output(
+            from_loop,
+            (table.to(DEVICE), ids.repeat_interleave(16), keep.repeat_interleave(16)),
+            block_sizes=[16],
+            pallas_loop_type="fori_loop",
+        )
+        self.assertIn("table.at[pl.ds(", loop_code)
+        torch.testing.assert_close(
+            loop, torch.cat((expected[0, :16], expected[1, 16:])).to(DEVICE)
+        )
+
+    def test_masked_scalar_offset_into_empty_columns(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def empty(x: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+            out = torch.empty(x.size(0), dtype=x.dtype, device=x.device)
+            for t in hl.tile(x.size(0)):
+                out[t] = hl.load(x, [t, s], extra_mask=t.index >= 0)
+            return out
+
+        x = torch.empty((17, 0), dtype=torch.float32, device=DEVICE)
+        _, result = code_and_output(
+            empty,
+            (x, torch.tensor(0, dtype=torch.int32, device=DEVICE)),
+            block_sizes=[32],
+        )
+        torch.testing.assert_close(result, torch.zeros(17, device=DEVICE))
+
+    def test_negative_dynamic_padded_axis(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=False)
+        def add_row(x: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+            out = torch.empty((32, 8, 128), dtype=x.dtype, device=x.device)
+            for t in hl.tile(out.size(0)):
+                out[t, :, :] = x[t, :, :] + x[s, :, :]
+            return out
+
+        x = torch.arange(17 * 8 * 128, dtype=torch.float32).reshape(17, 8, 128)
+        _, result = code_and_output(
+            add_row,
+            (x.to(DEVICE), torch.tensor(-1, dtype=torch.int32, device=DEVICE)),
+            block_sizes=[16],
+            pallas_loop_type="unroll",
+        )
+        torch.testing.assert_close(result[:17], (x + x[-1]).to(DEVICE))
+
+    def test_grid_selector_with_nonzero_start(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def select(table: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+            out = torch.empty((1, 8, 128), dtype=table.dtype, device=table.device)
+            for g in hl.grid(1, 2):
+                out[g - 1, :, :] = table[ids[g], :, :]
+            return out
+
+        table = torch.arange(2 * 8 * 128, dtype=torch.float32).reshape(2, 8, 128)
+        ids = torch.tensor([0, 1], dtype=torch.int32, device=DEVICE)
+        _, result = code_and_output(
+            select, (table.to(DEVICE), ids), block_sizes=[], pallas_loop_type="unroll"
+        )
+        torch.testing.assert_close(result, table[1:].to(DEVICE))
+
+    @parametrize("block_size", [1, 8])
+    def test_grid_selector_uses_tile_begin(self, block_size: int) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def select(
+            table: torch.Tensor, ids: torch.Tensor, size: hl.constexpr
+        ) -> torch.Tensor:
+            out = torch.empty((16, 8, 128), dtype=table.dtype, device=table.device)
+            for t in hl.tile(16, block_size=size):
+                panel = ids[t.begin]
+                out[t, :, :] = table[panel, :, :][None, :, :] + hl.zeros(
+                    [t, 8, 128], dtype=table.dtype
+                )
+            return out
+
+        table = torch.arange(2 * 8 * 128, dtype=torch.float32).reshape(2, 8, 128)
+        ids = (torch.arange(16) // 8).to(torch.int32)
+        code, result = code_and_output(
+            select,
+            (table.to(DEVICE), ids.to(DEVICE), block_size),
+            block_sizes=[],
+            pallas_loop_type="unroll",
+        )
+        self.assertEqual("_grid_scalar_prefetch_arg_indices=" in code, block_size == 1)
+        torch.testing.assert_close(result, table.index_select(0, ids).to(DEVICE))
+
+    @skipIfPallasInterpret("dynamic HBM DMA offsets require a real TPU")
+    def test_masked_metadata_for_aligned_dynamic_window(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def windows(
+            table: torch.Tensor, starts: torch.Tensor, keep: torch.Tensor
+        ) -> torch.Tensor:
+            out = torch.empty(
+                (starts.size(0), 8, 128), dtype=table.dtype, device=table.device
+            )
+            for _g in hl.grid(1):
+                for t in hl.tile(starts.size(0), block_size=1):
+                    begin = hl.load(starts, [t.begin], extra_mask=keep[t.begin]) * 128
+                    out[t, :, :] = table[:, begin + hl.arange(128)][None, :, :]
+            return out
+
+        table = torch.arange(8 * 256, dtype=torch.float32).reshape(8, 256)
+        starts = torch.ones(2, dtype=torch.int32, device=DEVICE)
+        keep = torch.tensor([False, True], device=DEVICE)
+        _, result = code_and_output(
+            windows,
+            (table.to(DEVICE), starts, keep),
+            pallas_load_buffer_count=[2, 1, 1],
+            pallas_loop_type="fori_loop",
+        )
+        torch.testing.assert_close(
+            result, torch.stack(table.chunk(2, dim=1)).to(DEVICE)
+        )
+
+    def test_dma_writeback_reuses_masked_metadata(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def update(
+            table: torch.Tensor, ids: torch.Tensor, keep: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            for _g in hl.grid(1):
+                for t in hl.tile(table.size(1)):
+                    panel = hl.load(ids, [t.begin], extra_mask=keep[t.begin])
+                    table[panel, t, :] = table[panel, t, :] + 1
+                    keep[t.begin] = False
+            return table, keep
+
+        table = torch.zeros((2, 32, 128), device=DEVICE)
+        ids = torch.ones(32, dtype=torch.int32, device=DEVICE)
+        keep = torch.ones(32, dtype=torch.bool, device=DEVICE)
+        _, (updated, _) = code_and_output(
+            update, (table, ids, keep), block_sizes=[16], pallas_loop_type="fori_loop"
+        )
+        torch.testing.assert_close(updated[1], torch.ones_like(updated[1]))
+        torch.testing.assert_close(updated[0], torch.zeros_like(updated[0]))
+
+    def test_panel_load_observes_preceding_predicate_store(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def update(
+            table: torch.Tensor,
+            ids: torch.Tensor,
+            keep: torch.Tensor,
+            flag: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            for _g in hl.grid(1):
+                for t in hl.tile(table.size(1)):
+                    if flag[0] > 0:
+                        keep[t.begin] = True
+                    panel = hl.load(ids, [t.begin], extra_mask=keep[t.begin])
+                    table[panel, t, :] = table[panel, t, :] + 1
+            return table, keep
+
+        table = torch.zeros((2, 32, 128), device=DEVICE)
+        ids = torch.ones(32, dtype=torch.int32, device=DEVICE)
+        keep = torch.zeros(32, dtype=torch.bool, device=DEVICE)
+        _, (updated, _) = code_and_output(
+            update,
+            (table, ids, keep, torch.tensor([1], dtype=torch.int32, device=DEVICE)),
+            block_sizes=[16],
+            pallas_loop_type="fori_loop",
+        )
+        torch.testing.assert_close(updated[1], torch.ones_like(updated[1]))
+        torch.testing.assert_close(updated[0], torch.zeros_like(updated[0]))
 
     def test_runtime_lane_index_rank_one(self) -> None:
         @helion.kernel(backend="pallas", static_shapes=True)

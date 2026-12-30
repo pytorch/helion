@@ -1155,6 +1155,10 @@ class MetalBackend(Backend):
         return FloorDivision.EAGER
 
     @property
+    def masks_dots_after_planning(self) -> bool:
+        return True
+
+    @property
     def lowers_mask_select(self) -> bool:
         return True
 
@@ -2178,6 +2182,7 @@ class MetalBackend(Backend):
         from ..compile_environment import CompileEnvironment
         from ..device_function import DeviceFunction
         from ..host_function import HostFunction
+        from ..node_masking import mask_bare_dot_operands
         from .fragment_lines import MPP_LINES
         from .fragment_lines import has_row_reductions
         from .fragment_mma import FragmentLowering
@@ -2189,6 +2194,7 @@ class MetalBackend(Backend):
         from .mpp_matmul import metal_unsupported
         from .mpp_matmul import nibble_stageable
         from .mpp_matmul import plan_mpp_matmuls
+        from .mpp_matmul import planned
         from .mpp_matmul import reads_narrowed_views
         from .mpp_registers import REGISTER_LOWERING
         from .mpp_registers import register_split
@@ -2373,6 +2379,9 @@ class MetalBackend(Backend):
         check_free_lanes(
             self.free_arange_plan, self.mpp_plan, graphs, self._fragment_tiles
         )
+        # An MPP op reads its K tile up to the live length, and a fragment grid
+        # takes 0 past it. Only the scalar contraction needs the masks.
+        mask_bare_dot_operands(graphs, reads_live_k=planned)
         self._mask_elision = not self.free_arange_plan
         self._elided_masks = []
         self._uniform_extent = self._uniform_thread_extent(tile_strategy)

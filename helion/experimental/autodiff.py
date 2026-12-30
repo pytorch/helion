@@ -7223,7 +7223,8 @@ def backward(
     tensor_inputs = tuple(t for t in inputs if isinstance(t, torch.Tensor))
     bound = kernel.bind(inputs)
     if bound._config is None:
-        bound._config = bound._unsearched_default_config()
+        # A default, and not a config that the application set.
+        bound._config_in_place = bound._unsearched_default_config(), False
 
     if autotune_effort is None:
         autotune_effort = "quick" if autotune else "none"

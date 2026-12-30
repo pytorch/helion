@@ -56,6 +56,7 @@ from .dtypes import cute_unsigned_read
 from .iota_utils import ATOMIC_RANGE_COPIES
 from .iota_utils import range_is_exact_in
 from .thread_budget import MAX_THREADS_PER_BLOCK
+from .thread_budget import refuse_row_of_ranks
 from .warp_atomic import warp_atomic_candidate
 
 if TYPE_CHECKING:
@@ -222,10 +223,10 @@ def _codegen_common_cute(
     # thread reaches it: the atomics' guards wrap single accesses, never the
     # statement structure, and lane loops run the same trip counts on every
     # thread (the lane-loop placement moves the barrier with the atomic,
-    # ``HELION_FENCE_BARRIER_ATTR``).  A branch or while loop may not: its
-    # condition can differ between SIMT threads.  Warp-specialized tcgen05
-    # bodies, whose roles no CTA barrier may separate, refuse such atomics
-    # (``reject_atomics_beside_warp_roles``).
+    # ``HELION_FENCE_BARRIER_ATTR``).  A branch or a loop may not: its condition
+    # or its length (``loop_lengths.py``) can differ between SIMT threads.
+    # Warp-specialized tcgen05 bodies, whose roles no CTA barrier may separate,
+    # refuse such atomics (``reject_atomics_beside_warp_roles``).
     if cute_func == "atomic_add":
         from .tcgen05.store_epilogue import codegen_grouped_scatter_add
 
@@ -245,7 +246,7 @@ def _codegen_common_cute(
     if state.codegen.divergent_control_flow_depth > 0:
         raise exc.BackendUnsupported(
             "cute",
-            f"a {sem} {cute_func} inside a branch or while loop: the "
+            f"a {sem} {cute_func} inside a branch or loop that some threads may skip: the "
             "block-wide barrier ordering the other threads' accesses around "
             "it cannot be placed where a thread may skip it",
         )
@@ -364,6 +365,9 @@ def _codegen_cute_atomic_rmw(
     # value right-aligned to the index as ``tl.atomic_*`` receives it) would
     # need another thread's element; the per-thread RMW has no exchange.
     indexed_block_ids = _cute_atomic_indexed_blocks(state, index)
+    for block_id in indexed_block_ids or ():
+        if loops := state.codegen.active_device_loops.get(block_id):
+            refuse_row_of_ranks(state.codegen, loops[-1].strategy, cute_func)
     for position in range(2, len(state.ast_args) - 2):
         operand = state.proxy_arg(position)
         if not isinstance(operand, torch.Tensor) or operand.ndim == 0:
@@ -1060,7 +1064,9 @@ def _guard_cute_atomic_expr(
         )
     )
     if broadcast:
-        _cute_broadcast_leader_value(state, result_var, target_dtype, leader_axes)
+        result_var = _cute_broadcast_leader_value(
+            state, result_var, target_dtype, leader_axes
+        )
     return expr_from_string(result_var)
 
 
@@ -1068,14 +1074,14 @@ def _cute_leader_broadcast_hazard(state: CodegenState) -> str | None:
     """Why the leader's atomic result cannot be broadcast here, or None.
 
     The broadcast (``_cute_broadcast_leader_value``) needs block-wide
-    barriers next to the atomic.  A branch or while loop may skip them on
-    some threads (its condition can differ between SIMT threads), and the
+    barriers next to the atomic.  A branch or a loop may skip them on some
+    threads (its condition or length can differ between SIMT threads), and the
     lane-loop placement (``cute/lane_loops/placement.py``) pins a barrier
     inside every lane loop while it moves a lane-invariant atomic out of
     them, which would split the broadcast from its atomic.
     """
     if state.codegen.divergent_control_flow_depth > 0:
-        return "inside a branch or while loop"
+        return "inside a branch or loop that some threads may skip"
     if cute_lane_loops_active(state.codegen):
         return "inside a lane loop"
     return None
@@ -1083,8 +1089,11 @@ def _cute_leader_broadcast_hazard(state: CodegenState) -> str | None:
 
 def _cute_broadcast_leader_value(
     state: CodegenState, value_var: str, dtype: str, leader_axes: set[int]
-) -> None:
-    """Give every thread the ``value_var`` of its leader along ``leader_axes``.
+) -> str:
+    """The name that holds, on every thread, the ``value_var`` of its leader along ``leader_axes``.
+
+    It is a new one: ``value_var`` is also assigned under a test of the thread, by which
+    the barrier pass takes it for a value of each thread's own.
 
     The leader writes the value into a shared-memory slot indexed by its
     linear thread id (its own coordinates, zero along the leader axes), a
@@ -1102,16 +1111,18 @@ def _cute_broadcast_leader_value(
         stride += f" * cutlass.Int32(cute.arch.block_dim()[{axis}])"
     slot = " + ".join(terms) or "cutlass.Int32(0)"
     buffer = state.device_function.new_var("_atomic_prev_smem")
+    result = state.device_function.new_var("_atomic_prev", dce=True)
     leader = _cute_leader_predicate(leader_axes)
     size = MAX_THREADS_PER_BLOCK
     for statement in (
         f"{buffer} = cute.make_tensor(cute.arch.alloc_smem({dtype}, {size}), ({size},))",
         f"if {leader}:\n    {buffer}[{slot}] = {value_var}",
         _CUTE_BLOCK_BARRIER,
-        f"{value_var} = {cute_unsigned_buffer_read(f'{buffer}[{slot}]', dtype)}",
+        f"{result} = {cute_unsigned_buffer_read(f'{buffer}[{slot}]', dtype)}",
         _CUTE_BLOCK_BARRIER,
     ):
         state.codegen.add_statement(statement_from_string(statement))
+    return result
 
 
 def _cute_tensor_index_leader_predicate(

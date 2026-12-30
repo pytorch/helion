@@ -67,6 +67,21 @@ def test_the_m_paired_tile_issues_the_clipped_n_tile() -> None:
     ) in code
 
 
+@pytest.mark.parametrize("n", [1000, 1004])
+def test_a_clipped_tile_stores_whole_packets(n: int) -> None:
+    # TMA writes 16-byte packets. In a 1024-wide buffer it may store the last
+    # tile of 1000 BF16 columns. With 1004 columns it would also write
+    # buffer[:, 1004:1008], so the threads store just columns 1000..1003.
+    with gb300_target(), forbid_cuda_work():
+        a, b, buffer = bf16_mm_args(4096, 1024, 256)
+        bound = plain_mm_into._bind_isolated((a, b[:, :n], buffer[:, :n]))
+        code = bound.to_code(bound.config_spec.default_config())
+    assert "cute.copy(tcgen05_tma_store_atom" in code
+    assert "tcgen05_full_tile = " not in code
+    assert ("'d_tma_extents': [4096, 1000]" in code) == (n == 1004)
+    assert ("_coord[1] >= 1000" in code) == (n == 1004)
+
+
 def test_an_n_edge_seeds_the_m_paired_tile_on_one_pair_per_cluster() -> None:
     # 512x30528x32768 (the weight gradient of a 30528-row vocabulary
     # projection): 119.25 tiles of 256 columns.

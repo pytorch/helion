@@ -130,6 +130,54 @@ class TestCuteTcgen05OperandPrologueGPU(TestCase):
                     )
 
     @onlyBackends(["cute"])
+    def test_one_cta_prologue_output_edges_sm100(self) -> None:
+        torch.manual_seed(0)
+        for m, n in ((137, 512), (128, 544), (137, 544)):
+            x = torch.randn(m, 512, dtype=torch.bfloat16, device=DEVICE) * 0.5
+            w = torch.randn(n, 512, dtype=torch.bfloat16, device=DEVICE) * 0.5
+            for fn, rhs, ref in (
+                (k_gelu_a, w.T, F.gelu(x.float()).to(x.dtype) @ w.T),
+                (k_b_gelu_nk_inplace, w, x @ F.gelu(w.float()).to(w.dtype).T),
+            ):
+                with self.subTest(m=m, n=n, fn=fn):
+                    bound = fn.bind((x, rhs))
+                    run = bound.compile_config(bound.config_spec.default_config())
+                    torch.testing.assert_close(run(x, rhs), ref, rtol=1.5e-2, atol=5e-2)
+
+    @onlyBackends(["cute"])
+    def test_vector_along_the_other_tile_axis_sm100(self) -> None:
+        # The tiles are square, so r[i][None, :] scales column p of the tile
+        # by r[i.begin + p]. The value of row i for all columns is r[i][:, None].
+        @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+        def scaled(
+            x: torch.Tensor, w: torch.Tensor, r: torch.Tensor, side: hl.constexpr
+        ) -> torch.Tensor:
+            m, k = x.size()
+            out = torch.empty((m, w.size(1)), device=x.device, dtype=torch.float32)
+            for i, j in hl.tile([m, w.size(1)], block_size=[128, 128]):
+                acc = hl.zeros([i, j], dtype=torch.float32)
+                for t in hl.tile(k, block_size=128):
+                    a = x[i, t]
+                    b = w[t, j]
+                    if side == "a":
+                        a = (a.float() * r[i][None, :]).to(x.dtype)
+                    else:
+                        b = (b.float() * r[j][:, None]).to(x.dtype)
+                    acc = torch.addmm(acc, a, b)
+                out[i, j] = acc
+            return out
+
+        torch.manual_seed(0)
+        x = torch.randint(-3, 4, (128, 128), device=DEVICE).bfloat16()
+        w = torch.randint(-3, 4, (128, 128), device=DEVICE).bfloat16()
+        r = torch.randint(1, 5, (128,), device=DEVICE).float()
+        for side in ("a", "b"):
+            with self.subTest(side=side):
+                a = x.float() * r[None, :] if side == "a" else x.float()
+                b = w.float() * r[:, None] if side == "b" else w.float()
+                torch.testing.assert_close(scaled(x, w, r, side), a @ b)
+
+    @onlyBackends(["cute"])
     def test_side_b_int8_fp8_pointwise_sm100(self) -> None:
         torch.manual_seed(1)
         m, n, k = 512, 512, 256

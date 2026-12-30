@@ -1248,6 +1248,21 @@ class TestIterCacheEntries(unittest.TestCase):
             entries = list(iter_cache_entries(Path(cache_dir), max_scan=2))
             self.assertEqual(len(entries), 2)
 
+    def test_holding_parses_only_the_files_with_the_text(self):
+        with tempfile.TemporaryDirectory() as cache_dir:
+            for size in (32, 64):
+                self._write_cache_file(
+                    cache_dir,
+                    f"{size}.best_config",
+                    "HW",
+                    f"spec of {size}",
+                    {"block_sizes": [size]},
+                )
+            Path(cache_dir, "corrupt.best_config").write_text("not valid json {{{")
+            with self.assertNoLogs("helion.autotuner.local_cache"):
+                (entry,) = iter_cache_entries(Path(cache_dir), holding="spec of 64")
+            self.assertEqual(entry.config.config["block_sizes"], [64])
+
     def test_nonexistent_directory(self):
         """Test that a nonexistent directory yields nothing."""
         entries = list(iter_cache_entries(Path("/nonexistent/path")))

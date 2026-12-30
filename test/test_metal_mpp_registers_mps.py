@@ -106,6 +106,7 @@ class TestMppRegisters(unittest.TestCase):
             out.cpu().double(), ref.double(), atol=tol * scale, rtol=tol
         )
 
+    @pytest.mark.m5
     def test_probe(self) -> None:
         """The probed layout holds every element of each cooperative tensor
         on exactly one lane, factors, and is the M4's on an M4; a device
@@ -135,6 +136,7 @@ class TestMppRegisters(unittest.TestCase):
             if "M4" in torch.backends.mps.get_name():  # pyrefly: ignore[missing-attribute]
                 self.assertEqual(probed, coop_layout.blocked_layout(atom))
 
+    @pytest.mark.m5
     def test_affine(self) -> None:
         """4-, 5- and 6-bit affine weights at 4 to 32 rows against float64,
         with and without the affine split."""
@@ -164,6 +166,7 @@ class TestMppRegisters(unittest.TestCase):
         elif "M4" in torch.backends.mps.get_name():  # pyrefly: ignore[missing-attribute]
             self.assertFalse(view)
 
+    @pytest.mark.m5
     def test_code_windows(self) -> None:
         """Packed codes read from windows of words (``bit_windows``, on an
         M5's layout) give the elementwise reads' outputs exactly, and
@@ -197,6 +200,7 @@ class TestMppRegisters(unittest.TestCase):
                 self.assertTrue(torch.equal(out, cast("torch.Tensor", plain)))
                 self._close(out, affine_reference(args, torch.float16))
 
+    @pytest.mark.m5
     def test_word_windows(self) -> None:
         """Windows over 8-bit words and over 16-bit words a row holds one more
         of (the next word read unclamped) give the elements' reads' outputs
@@ -222,6 +226,7 @@ class TestMppRegisters(unittest.TestCase):
                 self.assertTrue(torch.equal(out, cast("torch.Tensor", plain)))
                 self._close(out, affine_reference(args, torch.float16))
 
+    @pytest.mark.m5
     def test_split(self) -> None:
         """K loops split over 2 to 16 SIMD groups, with x in registers or
         read as a device view and a K tail, and with the affine split,

@@ -707,14 +707,18 @@ PTX_ROW_EXPORTS: dict[str, tuple[str, ...]] = {
         "mma_s8",
         "mma_tf32",
         "movmatrix_trans",
+        "pack_e4m3x2",
+        "pack_e4m3x4",
         "pack_s8x4",
         "round_bf16_f32",
         "shfl_down_add_f32",
         "shfl_up_add_f32",
         "stg_b32",
         "stg_bf16",
+        "stg_e4m3",
         "stg_f16",
         "stg_f32",
+        "stg_lo_b16",
         "stg_v2_f32",
         "stg_v4_b32",
         "sts_b16",
@@ -726,6 +730,14 @@ PTX_ROW_EXPORTS: dict[str, tuple[str, ...]] = {
         "sts_v4_f32",
         "tf32_split",
         "unpack_f16x2",
+    ),
+    "_simt_gemm_runtime": (
+        "cp_async_16",
+        "cp_async_16_zfill",
+        "cp_async_4",
+        "cp_async_4_zfill",
+        "lds_v4_f32",
+        "sts_v4_f32",
     ),
     "_mma_dag_tcgen05_runtime": (
         "atom_add_release_gpu_u32",
@@ -780,6 +792,7 @@ PTX_ROW_EXPORTS: dict[str, tuple[str, ...]] = {
     # (``sm120_block_scaled_entry``).
     "device.ptx": (
         "bf16x4_to_f32x4",
+        "end_thread",
         "exact_div_fast_f32x2",
         "exp_f32x2_parts",
         "fp16x4_to_f32x4",
@@ -979,6 +992,14 @@ PTX_ROW_FINGERPRINTS: dict[str, _Fingerprint] = {
         None,
         None,
     ),
+    "cp_async_4_zfill": (
+        "cp.async.ca.shared.global [$0], [$1], 4, $2;",
+        "r,l,r,~{memory}",
+        True,
+        ("i32", "i64", "i32"),
+        None,
+        None,
+    ),
     "cp_bulk_global_to_shared": (
         "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [$0], [$1], $2, [$3];",
         "r,l,r,r,~{memory}",
@@ -987,6 +1008,7 @@ PTX_ROW_FINGERPRINTS: dict[str, _Fingerprint] = {
         None,
         None,
     ),
+    "end_thread": ("exit;", "", True, (), None, None),
     "exact_div_fast_f32x2": (
         (
             "{.reg .f32 nb; .reg .b64 a, yy, nbb, q, e, r;"
@@ -1402,6 +1424,22 @@ PTX_ROW_FINGERPRINTS: dict[str, _Fingerprint] = {
         "i32",
         "Uint32",
     ),
+    "pack_e4m3x2": (
+        "{ .reg .b16 h; cvt.rn.satfinite.e4m3x2.f32 h, $2, $1; cvt.u32.u16 $0, h; }",
+        "=r,f,f",
+        False,
+        ("f32", "f32"),
+        "i32",
+        "Uint32",
+    ),
+    "pack_e4m3x4": (
+        "{ .reg .b16 l, h; cvt.rn.satfinite.e4m3x2.f32 l, $2, $1; cvt.rn.satfinite.e4m3x2.f32 h, $4, $3; mov.b32 $0, {l, h}; }",
+        "=r,f,f,f,f",
+        False,
+        ("f32", "f32", "f32", "f32"),
+        "i32",
+        "Uint32",
+    ),
     "tf32_split": (
         "{ .reg .b32 h; .reg .f32 r; cvt.rna.tf32.f32 h, $2; sub.f32 r, $2, h; mov.b32 $0, h; mov.b32 $1, r; }",
         "=r,=r,r",
@@ -1601,6 +1639,14 @@ PTX_ROW_FINGERPRINTS: dict[str, _Fingerprint] = {
         "l,r,~{memory}",
         True,
         ("i64", "i32"),
+        None,
+        None,
+    ),
+    "stg_e4m3": (
+        "{ .reg .b16 h; cvt.rn.satfinite.e4m3x2.f32 h, $1, $1; st.global.b8 [$0], h; }",
+        "l,f,~{memory}",
+        True,
+        ("i64", "f32"),
         None,
         None,
     ),

@@ -178,6 +178,26 @@ class TestPipelineRowPackets(TestCase):
         self.assertEqual(out.count("cute.arch.load(w.iterator"), 1, out)
         self.assertIn("_vec_2 = cute.arch.load(w.iterator", out)
 
+    def test_a_predicated_packet_rides_where_nothing_writes_its_tensor(self) -> None:
+        # The same sweep over a padded row under ``cute_guarded_lanes``: every packet
+        # loads predicated.  The weight's address is the lane's alone also beside the
+        # name of the helper, which is no row index.
+        sweep = _ROW_SWEEP.format(second="res").replace(
+            ", ir.VectorType", ", lane_base_2 < 190, ir.VectorType"
+        )
+        sweep = sweep.replace("cute.arch.load(", "_cute_load_v16b_if(")
+        for only_loaded, rides in (({"x", "res", "w"}, 2), ({"x", "w"}, 1), (set(), 1)):
+            body = pipeline_inner_loads(
+                ast.parse(sweep).body,
+                tensor_names={"x", "res", "w", "out"},
+                disjoint_pairs=_DISJOINT,
+                predicated=only_loaded,
+            )
+            out = ast.unparse(ast.Module(body=body, type_ignores=[]))
+            assert out.count("_cute_load_v16b_if(res.iterator") == rides, out
+            assert out.count("_cute_load_v16b_if(w.iterator") == 1, out
+            assert out.count("_cute_load_v16b_if(x.iterator") == 1 + bool(only_loaded)
+
     def test_without_the_tensors_only_the_first_packet_rides(self) -> None:
         # ``cute_pipeline_row_packets`` off: the pass gets no tensor names.
         out = _row_sweep()
@@ -196,6 +216,138 @@ class TestPipelineRowPackets(TestCase):
             disjoint_pairs=_DISJOINT - {frozenset(("res", "out"))},
         )
         self.assertEqual(out.count("cute.arch.load(res.iterator"), 1, out)
+
+
+# What a trip runs behind its packet, and whether the next trip's packet may load
+# ahead of it.
+_BETWEEN = {
+    "nothing": ("pass", True),
+    "a name of the mask": ("keep = operator.not_(keep)", False),
+    "a name that becomes one of the mask": ("keep_1 = operator.not_(keep)", False),
+    "a name of the row": ("row = row + 1", False),
+    "another name": ("total = total + 1", True),
+    "an element of a list": ("rows[0] = row", True),
+    "an element of the list that holds the row": ("alias[0] = row", False),
+    # The loop itself, which has no offset ahead of its first trip.
+    "the tile's offset in the mask": ("pass", False),
+}
+
+
+@pytest.mark.parametrize("between", _BETWEEN)
+def test_a_packet_waits_for_what_its_mask_and_its_row_read(between: str) -> None:
+    # Loaded under this trip's mask, the next trip's packet holds zeros for elements
+    # that are live there.
+    statement, ahead = _BETWEEN[between]
+    row = "rows[0]" if "holds" in between else "row"
+    mask = "tile_offset_2 < 192" if "offset" in between else "keep"
+    sweep = f"""
+for tile_offset_2 in range(0, 192, 32):
+    for lane_2 in range(1):
+        lane_base_2 = tile_offset_2 + cutlass.Int32(cute.arch.thread_idx()[0]) * 8
+        _vec_0 = _cute_load_v16b_if(x.iterator + cutlass.Int32({row}) * 256 + cutlass.Int32(lane_base_2), {mask} and lane_base_2 < 192, ir.VectorType.get([8], cutlass.Uint16.mlir_type))
+        for vec_lane_2 in cutlass.range_constexpr(8):
+            acc = acc + cutlass.Float32(_vec_0[vec_lane_2])
+        {statement}
+"""
+    body = pipeline_inner_loads(
+        ast.parse(sweep).body, rename_groups={"keep_1": "keep"}, predicated={"x"}
+    )
+    out = ast.unparse(ast.Module(body=body, type_ignores=[]))
+    assert ("_pipe_load_0 = " in out) is ahead, out
+
+
+@pytest.mark.parametrize(
+    ("mask", "bounded"),
+    [
+        ("lane_base_2 < 192", True),
+        ("lane_base_2 + 7 < 192", True),
+        ("operator.lt(lane_base_2, 128)", True),
+        ("operator.lt(lane_base_2, 256)", False),
+        ("operator.ge(lane_base_2, 128)", False),
+        ("keep", False),
+    ],
+)
+def test_a_packet_past_the_loop_loads_only_where_its_mask_ends(
+    mask: str, bounded: bool
+) -> None:
+    # The last trip loads for none after it: past the loop, where the mask says so, or
+    # its own columns again.
+    sweep = f"""
+for tile_offset_2 in range(0, 192, 32):
+    for lane_2 in range(1):
+        lane_base_2 = tile_offset_2 + cutlass.Int32(cute.arch.thread_idx()[0]) * 8
+        _vec_0 = _cute_load_v16b_if(x.iterator + cutlass.Int32(lane_base_2), keep and {mask}, ir.VectorType.get([8], cutlass.Uint16.mlir_type))
+        acc = acc + cutlass.Float32(_vec_0[0])
+"""
+    body = pipeline_inner_loads(ast.parse(sweep).body, predicated={"x"})
+    out = ast.unparse(ast.Module(body=body, type_ignores=[]))
+    assert "_pipe_load_0 = " in out
+    assert ("else lane_base_2" not in out) is bounded, out
+
+
+def _mask_that_flips(x: torch.Tensor, idx: torch.Tensor, out: torch.Tensor) -> None:
+    rows, cols = hl.register_block_size(4), hl.register_block_size(256)
+    for ty in hl.tile(4, block_size=rows):
+        total = hl.zeros([ty])
+        keep = idx[ty] > 1
+        for tx in hl.tile(256, block_size=cols):
+            total = total + hl.load(x, [ty, tx], extra_mask=keep[:, None]).sum(1)
+            keep = ~keep
+        out[ty] = total
+
+
+def _row_that_moves(x: torch.Tensor, idx: torch.Tensor, out: torch.Tensor) -> None:
+    rows, cols = hl.register_block_size(4), hl.register_block_size(256)
+    for ty in hl.tile(4, block_size=rows):
+        total = hl.zeros([ty])
+        row = idx[ty]
+        for tx in hl.tile(256, block_size=cols):
+            total = total + x[row[:, None], tx.index[None, :]].sum(1)
+            row = row + 1
+        out[ty] = total
+
+
+def _rows_by_an_index(x: torch.Tensor, idx: torch.Tensor, out: torch.Tensor) -> None:
+    # The bound of a row's packets reads the offset of the tile, which was no name
+    # yet where the first packet loaded: a NameError.
+    rows, cols = hl.register_block_size(4), hl.register_block_size(256)
+    for ty in hl.tile(4, block_size=rows):
+        total = hl.zeros([ty])
+        for tx in hl.tile(256, block_size=cols):
+            total = total + x[ty.index[:, None], tx.index[None, :]].sum(1)
+        out[ty] = total
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize("guarded", [False, True])
+@pytest.mark.parametrize("case", ["mask", "row", "rows by an index"])
+def test_cuda_a_trip_loads_under_its_own_mask_and_row(case: str, guarded: bool) -> None:
+    # Four rows in tiles of 64 columns, against the same trips in PyTorch.
+    x = (torch.arange(8 * 256) * 7 % 13).view(8, 256).to(torch.float32)
+    idx = torch.tensor([3, 1, 0, 2], dtype=torch.int32)
+    ty, want = torch.arange(4), torch.zeros(4)
+    for trip, cols in enumerate(torch.arange(256).split(64)):
+        if case == "mask":
+            v = x[ty[:, None], cols] * ((idx > 1) ^ (trip % 2 == 1))[:, None]
+        else:
+            v = x[idx[:, None] + trip if case == "row" else ty[:, None], cols]
+        want += v.sum(1)
+    kernel = {
+        "mask": _mask_that_flips,
+        "row": _row_that_moves,
+        "rows by an index": _rows_by_an_index,
+    }[case]
+    args = (x.to(DEVICE), idx.to(DEVICE), torch.zeros(4, device=DEVICE))
+    bound = helion.kernel(kernel, backend="cute", static_shapes=True).bind(args)
+    config = helion.Config(
+        block_sizes=[1, 64],
+        num_threads=[1, 16],
+        cute_vector_widths=[1, 4],
+        cute_guarded_lanes=guarded,
+    )
+    bound.compile_config(config)(*args)
+    assert torch.equal(args[2].cpu(), want)
 
 
 def _add_norm(x: torch.Tensor, res: torch.Tensor) -> torch.Tensor:

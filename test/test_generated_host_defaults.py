@@ -279,8 +279,32 @@ def test_logged_repro_script_passes_the_given_values():
         logged.append, (tensor, 1.5, (2, "x")), bound.config_spec.default_config()
     )
     (script,) = logged
-    assert "struct" not in script
+    assert "struct" not in script and "set_default_dtype" not in script
     assert "    float = 1.5\n    _float_unpack = (2, 'x')\n" in script
+
+
+@pytest.mark.parametrize("mode", ["evaluate", "compile"])
+def test_logged_repro_script_sets_the_default_dtype_of_the_call(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    monkeypatch.setenv("HELION_AOT_MODE", mode)
+    kernel = helion.kernel(
+        _return_named_like_the_script.fn, autotune_effort="none", print_repro=True
+    )
+    arguments = (torch.ones(8, dtype=torch.float32), 1.0, 2.0)
+    default_dtype = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.float64)
+        with cpu_render_target():
+            bound = cpu_bind(kernel, arguments)
+    finally:
+        torch.set_default_dtype(default_dtype)
+    logged: list[str] = []
+    bound.maybe_log_repro(logged.append, arguments, bound.config_spec.default_config())
+    (script,) = logged
+    assert script.index("\ntorch.set_default_dtype(torch.float64)\n") < script.index(
+        "@helion.kernel("
+    )
 
 
 @helion.kernel(autotune_effort="none", print_repro=True)

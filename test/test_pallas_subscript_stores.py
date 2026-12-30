@@ -88,7 +88,6 @@ def store_none_in_an_inner_loop(x: torch.Tensor) -> torch.Tensor:
 
 @helion.kernel(backend="pallas", static_shapes=True)
 def store_none_ahead_of_a_loop_on_the_tensor(x: torch.Tensor) -> torch.Tensor:
-    # both loops stage ``out``
     m, n = x.size()
     out = torch.empty_like(x)
     for _ in hl.grid(1):
@@ -113,7 +112,6 @@ def store_none_inside_a_loop_on_the_tensor(x: torch.Tensor) -> torch.Tensor:
 
 @helion.kernel(backend="pallas", static_shapes=True)
 def store_none_beside_loops_on_the_tensor(x: torch.Tensor) -> torch.Tensor:
-    # the store's own loop stages ``out`` once; the two loops after it do
     m, n = x.size()
     out = torch.empty_like(x)
     for _ in hl.grid(1):
@@ -346,30 +344,22 @@ class TestPallasSubscriptStores(TestCase):
                 (torch.zeros(3, 8, 8, device=DEVICE), rows, y),
                 block_sizes=[4],
             )
-        # Two nested loops that each stage the stored tensor compute a
-        # wrong result (KNOWN_GAPS.md,
-        # pallas-nested-dma-scratch-binds-outer): a store with a new axis
-        # into such a tensor is declined, in the outer loop, in the inner and
-        # in a loop of its own beside the two.
+        # An outer row and its nested column windows share one reference,
+        # including when a store inserts a new axis in either scope.
         wide = torch.randn(128, 256, device=DEVICE)
         for kernel, loops in (
             (store_none_ahead_of_a_loop_on_the_tensor, 2),
             (store_none_inside_a_loop_on_the_tensor, 2),
             (store_none_beside_loops_on_the_tensor, 3),
         ):
-            with (
-                self.subTest(kernel=kernel.name),
-                self.assertRaisesRegex(
-                    helion.exc.BackendUnsupported,
-                    "new axis .* into a tensor that two nested loops stage",
-                ),
-            ):
-                code_and_output(
+            with self.subTest(kernel=kernel.name):
+                _, result = code_and_output(
                     kernel,
                     (wide,),
                     block_sizes=[128] * loops,
                     pallas_loop_type="fori_loop",
                 )
+                torch.testing.assert_close(result, wide + 3)
 
     @xfailIfPallasTpu(
         "Mosaic E2003: a block of the last dim at the tile's offset 4 is not "
@@ -453,12 +443,7 @@ class TestPallasSubscriptStores(TestCase):
         torch.testing.assert_close(result, x * 2.0 + 1.0)
 
     def test_new_axis_store_in_an_inner_loop_with_a_branch(self) -> None:
-        """An inner loop stages what its own statements load and store, and
-        not what only an ``if`` in its body does (KNOWN_GAPS.md,
-        pallas-inner-loop-staging-misses-branch-accesses): a store with a new
-        axis in such a loop is declined, in the loop's statements and in the
-        branch.  It is lowered in a loop without an ``if`` and under
-        ``unroll``, and a new axis in a load is no store."""
+        """A branch sees the same tensor as statements in the loop body."""
         x = torch.randn(128, 256, device=DEVICE)
         # The written tensors are made anew from host values for each launch,
         # and the expected values from those: on a TPU a launch donates them,
@@ -470,21 +455,20 @@ class TestPallasSubscriptStores(TestCase):
 
         for kernel in (store_none_beside_a_branch, store_none_in_a_branch):
             for loop_type in ("fori_loop", "emit_pipeline"):
-                with (
-                    self.subTest(kernel=kernel.name, loop_type=loop_type),
-                    self.assertRaisesRegex(
-                        helion.exc.BackendUnsupported,
-                        "new axis .* of a store in an inner loop whose body "
-                        "holds an if",
-                    ),
-                ):
+                with self.subTest(kernel=kernel.name, loop_type=loop_type):
                     first, second = written()
-                    code_and_output(
+                    _, (result, saved) = code_and_output(
                         kernel,
                         (first, x, second, 1),
                         block_sizes=[128, 128],
                         pallas_loop_type=loop_type,
                     )
+                    if kernel is store_none_beside_a_branch:
+                        torch.testing.assert_close(result, x)
+                        torch.testing.assert_close(saved.cpu(), out * 2)
+                    else:
+                        torch.testing.assert_close(saved.cpu(), out + x.cpu())
+                        torch.testing.assert_close(result.cpu(), out + x.cpu() + 1)
         first, second = written()
         _, (result, doubled) = code_and_output(
             store_none_without_a_branch,

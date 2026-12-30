@@ -85,6 +85,8 @@ if TYPE_CHECKING:
 
     import sympy
 
+    from ..radix_store import RadixStoreLayout
+
 
 def _cuda_num_sms_or_zero(device: torch.device) -> int:
     """Return the device SM count, or 0 on devices ``get_num_sm`` does not support.
@@ -406,8 +408,8 @@ def tcgen05_transposes_skinny_product(
     ``cp.async`` beside a.T's TMA loads where its producer takes them
     (``tcgen05_cp_async_a_strided_layout``: rows an even count of elements
     apart over an even n), while as written TMA loads neither operand over
-    them (the scalar producers run, or the CuTe backend first copies a b of
-    ``STAGING_MIN_ELEMENTS`` elements or more): such rows do not keep the
+    them (the scalar producers run, or the CuTe backend can copy b into
+    aligned rows first): such rows do not keep the
     product as written in the slab clauses (unmeasured; the pair clause
     above keeps them), the others do. The warp-MMA admission
     reads the real strides, as the planner's does: over b's rows sliced
@@ -531,11 +533,10 @@ def _operands_tma_aligned(
     of bf16 512x20008x128 loads neither operand through TMA over a's rows
     sliced from [512, 129] (258 bytes apart) or over an overlapping a of
     strides (1, 1), and both over a contiguous a. The CuTe backend copies
-    such an operand of ``STAGING_MIN_ELEMENTS`` elements or more first
-    (``stage_aligned_operands``), row-major, which makes a.T (transposed)
-    and a K-major b (as written) N-major, layouts these rules did not
-    measure; helion.inductor copies a 16-bit one, K-major still, before it
-    asks them (``HelionChoices.stage_matmul_operand``)."""
+    such an operand to aligned rows (``stage_aligned_operands``): a large
+    one, and a small one beside it, before it plans the kernel, another one
+    as a choice of the search. These rules judge the layout they are given and
+    assume no later copy."""
     return _tma_strides_aligned(a_strides, itemsize) and _tma_strides_aligned(
         b_strides, itemsize
     )
@@ -814,7 +815,7 @@ def tcgen05_transposes_misaligned_a_rows(
     behind a host guard that refuses every launch, where over b's rows from
     [360, 640] the transposed pair loads both operands through TMA, and the
     product transposes there and over rows from [360, 648]. The CuTe
-    backend first copies a b of ``STAGING_MIN_ELEMENTS`` elements or more
+    backend can copy b into aligned rows
     (``stage_aligned_operands``), row-major, which makes the transposed
     product's b.T K-major, unless it leaves b.T to the flat one-CTA
     kernel's ``cp.async`` (beside an a.T at most ``CP_ASYNC_MAX_N`` wide):
@@ -1705,6 +1706,8 @@ class CuteTcgen05SearchPlan:
     max_search_k: int
     min_search_m: int
     min_search_n: int
+    # The source layout's floors apply only to defaults and search.
+    fragment_tile_min: tuple[int, int] | None = None
     # The register-MMA GEMM family (``cute_matmul_family="warp_mma"``) is
     # searched only on static, latency-bound problems with the operand
     # layouts its ldmatrix paths move (see ``warp_mma_admission_reason``).
@@ -1763,6 +1766,15 @@ class _CuteTcgen05SearchPlanningResult:
     plan: CuteTcgen05SearchPlan | None
     required_specialized_vars: frozenset[sympy.Symbol]
     guards_complete: bool
+
+
+def tcgen05_tf32_layout_supported(lhs: str | None, rhs: str | None) -> bool:
+    # The TMA AB pipeline recasts Float32 to TFloat32 with K-major A.
+    # For an M-major A, e.g. a.T @ b.T, search the other MMA paths.
+    # Narrowing to tcgen05 would emit only scalar
+    #     dot_acc = dot_acc + dot_product_0
+    # or reject a split-K choice that needs the TMA pipeline.
+    return lhs == "row" and rhs in ("row", "col")
 
 
 def _plan_cute_tcgen05_search_candidate(
@@ -2480,6 +2492,10 @@ def _plan_cute_tcgen05_search_candidate(
 
     lhs_logical_major = _logical_major(lhs_source_major, lhs_permuted)
     rhs_logical_major = _logical_major(rhs_source_major, rhs_permuted)
+    if is_tf32 and not tcgen05_tf32_layout_supported(
+        lhs_logical_major, rhs_logical_major
+    ):
+        return reject()
     swap_n_granularity = min(TCGEN05_SWAP_AB_BLOCK_NKS)
     swap_k_granularity = min(tcgen05_swap_ab_block_ks(is_fp8))
     dense_swap_ab_eligible = (
@@ -2613,10 +2629,11 @@ def enable_cute_tcgen05_search(
     warp_mma_plain_kernel: bool = True,
     dense_swap_ab_plain_kernel: bool = False,
     simt_gemv_plain_kernel: bool = False,
+    flat_only: bool = False,
     output_dtype_bytes: int | None = None,
     output_stores: int = 1,
     plain_epilogue: bool = False,
-    radix_store: bool = False,
+    radix_store: tuple[RadixStoreLayout, int] | None = None,
     operands_tma_aligned: bool = True,
     member_count: int = 1,
     member_b_k_major: bool = True,
@@ -2657,12 +2674,16 @@ def enable_cute_tcgen05_search(
 ) -> None:
     """Apply one preflighted tcgen05 search plan to the shared config.
 
+    ``flat_only``: a store beside the pipeline keeps the persistent pid types,
+    and with them the CTA pairs, out of the search
+    (``search_surface._stores_beside_the_epilogue``);
     ``output_dtype_bytes`` / ``output_stores`` size the TMA-store rings the
     AB-stage fit estimate charges (``None``: AB-only estimate);
     ``plain_epilogue``: the epilogue stores the tile once and reads no other
-    tensor (the 128-row pairs' plain GEMMs); ``radix_store``: it stores
-    through a hierarchical (view/permute) destination layout
-    (``radix_store``), which the 128-row pairs do not render;
+    tensor (the 128-row pairs' plain GEMMs); ``radix_store``: the
+    hierarchical (view/permute) destination layout that it stores through
+    and the element size (``radix_store``), which the 128-row pairs do not
+    render;
     ``member_count``: a members loop stacking that many B tiles into one MMA
     (``CuteTcgen05Config.member_count``); ``member_major``: on member-major
     tiles instead, ``member_major_offered``: either, by the
@@ -2670,6 +2691,15 @@ def enable_cute_tcgen05_search(
     """
     env = CompileEnvironment.current()
     spec = env.config_spec
+    if flat_only:
+        # These admit families of persistent tiles.
+        plain_epilogue = dense_swap_ab_plain_kernel = False
+    if radix_store is not None:
+        # Sequences of 64 tokens are runs of 64 rows, which the 128-row
+        # floor of a tall search would cross.
+        layout, element_bytes = radix_store
+        tallest, _ = layout.one_cta_tiles(element_bytes)[0]
+        plan = dataclasses.replace(plan, min_search_m=min(plan.min_search_m, tallest))
     spec.tcgen05.member_count = member_count
     spec.tcgen05.member_b_k_major = member_b_k_major
     spec.tcgen05.member_major = member_major
@@ -2722,11 +2752,13 @@ def enable_cute_tcgen05_search(
     # epilogues: an auxiliary epilogue below one full N tile keeps the SIMT
     # edge store (``cute_mma``'s ``tcgen05_use_output_edge_tma_store_for_full_tiles``),
     # and a head merge's hierarchical store renders from one-CTA tiles only.
-    batched_pair128 = plan.batched_pair128_matrix and plain_epilogue and not radix_store
+    batched_pair128 = (
+        plan.batched_pair128_matrix and plain_epilogue and radix_store is None
+    )
     batched_one_cta_ragged = (
         plan.batched_one_cta_ragged_persistent
         and plain_epilogue
-        and not radix_store
+        and radix_store is None
         and not plan.contraction_under_device_if
         and not batched_pair128
         and not plan.batched_pair_matrix
@@ -2811,20 +2843,24 @@ def enable_cute_tcgen05_search(
             max_search_k = min(max_search_k, 128)
     if dual_b_count > 1:
         max_search_n = min(max_search_n, TCGEN05_TWO_CTA_BLOCK_N // dual_b_count)
-        if (
-            static_m is not None
-            and static_m < 128
-            and static_k is not None
-            and static_k >= 128
-            and _n_block_admits(env, lhs.shape[-2], 128)
-        ):
-            # Dual-B decode/small-M kernels (M < 128) run bm=128 CtaGroup.TWO
-            # (64 rows per CTA, 1 B TMA per CTA), matching QuACK/qk 128x{64,128}c2x1.
-            max_search_m = max(max_search_m, 128)
-            with contextlib.suppress(KeyError):
-                m_block_spec = spec.block_sizes.block_id_lookup(m_block_id)
-                m_block_spec.allow_overshoot(128)
-                m_block_spec.pads_unit_extent = True
+    if (
+        static_m is not None
+        and static_m < TCGEN05_ONE_CTA_MAX_BLOCK_M
+        and (
+            (spec.tcgen05.staged_epilogue and fixed_n_width is None)
+            or (dual_b_count > 1 and static_k is not None and static_k >= 128)
+        )
+        and _n_block_admits(env, lhs.shape[-2], TCGEN05_ONE_CTA_MAX_BLOCK_M)
+    ):
+        # Dual-B decode uses 128 rows across a CTA pair. A staged epilogue
+        # on one CTA also needs 128 rows: the 64-row default assigns two
+        # lanes per row and fails the staged epilogue ownership check.
+        # A full-width wt[t, :] operand has a working 64-row scalar path.
+        max_search_m = max(max_search_m, TCGEN05_ONE_CTA_MAX_BLOCK_M)
+        with contextlib.suppress(KeyError):
+            m_block_spec = spec.block_sizes.block_id_lookup(m_block_id)
+            m_block_spec.allow_overshoot(TCGEN05_ONE_CTA_MAX_BLOCK_M)
+            m_block_spec.pads_unit_extent = True
     if static_m is not None and static_m < plan.min_search_m:
         # The frontend left the M search ceiling at the extent; the tcgen05
         # tile needs ``min_search_m`` rows (TMA zero-fills the rows past M
@@ -2939,7 +2975,7 @@ def enable_cute_tcgen05_search(
             and operands_tma_aligned
             and input_dtype.itemsize == 2
             and plain_epilogue
-            and not radix_store
+            and radix_store is None
             and plan.max_tcgen05_m == TCGEN05_TWO_CTA_EDGE_PAIR128_BLOCK
             and plan.max_tcgen05_n == narrow_pair_width
             and max_search_n == narrow_pair_width
@@ -3016,7 +3052,7 @@ def enable_cute_tcgen05_search(
         and fixed_n_tile in TCGEN05_FIXED_N_TWO_CTA_TILES
         else None
     )
-    if static_m is None or static_n is None or static_k is None:
+    if flat_only or static_m is None or static_n is None or static_k is None:
         allow_whole_k_persistent_pid_types = False
         allow_small_n_persistent_pid_types = False
         allow_k_tail_persistent_pid_types = False
@@ -3211,7 +3247,7 @@ def enable_cute_tcgen05_search(
     spec._cute_tcgen05_config.simt_gemv_admitted = (
         plan.simt_gemv_admitted
         and simt_gemv_plain_kernel
-        and not radix_store
+        and radix_store is None
         and member_count == 1
         and output_stores == 1
         and not spec._cute_tcgen05_config.staged_epilogue
@@ -3425,6 +3461,7 @@ def enable_cute_tcgen05_search(
             or batched_one_cta_ragged
             or dense_swap_ab_admitted
             or plan.swapped_prologue_narrow_n
+            or prologue_raw_mode == "tma_shifted"
         ),
         enable_cluster_m2_search=allow_cluster_m2_search,
         cluster_m2_static_k=static_k if allow_cluster_m2_search else None,
@@ -3498,6 +3535,13 @@ def enable_cute_tcgen05_search(
             floor = plan.min_search_n
             min_size = min(WARP_MMA_MIN_BN, floor) if warp_mma_admitted else floor
         env.block_sizes[block_idx].update_min_block(min_size, allow_flattened=True)
+        if plan.fragment_tile_min is not None and axis_name in ("m", "n"):
+            # Raising min_size would also resize an explicit [16, 16, 16]
+            # to a 128x64 store instead of reporting its missing layout.
+            with contextlib.suppress(KeyError):
+                block_spec = spec.block_sizes.block_id_lookup(block_idx)
+                minimum = plan.fragment_tile_min[0 if axis_name == "m" else 1]
+                block_spec.autotuner_min = max(block_spec.autotuner_min, minimum)
         if axis_name == "k":
             surface.cap_k_search(
                 spec._cute_tcgen05_config, env.block_sizes[block_idx], max_size

@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING
 from typing import ClassVar
 from typing import cast
 
+import sympy
 import torch
 from torch.fx import Node
 
@@ -47,9 +48,15 @@ from ....language import _tracing_ops
 from ....language import memory_ops
 from ....language import scan_ops
 from ....runtime.config import Config
+from ....runtime.config import same_config_values
 from ...autotuner_heuristics.registry import AutotunerHeuristic
+from ...compile_environment import FixedBlockSizeSource
 from ..fragment_dot_support import fragment_half_dot_supported
 from ..fragment_launch import fragment_option_fits_shared_block
+from ..fragment_storage import configured_fragment_expr
+from ..producer_cache import producer_cache_candidates
+from ..producer_cache import pure_producer
+from ..producer_cache import shares_row_values
 from ..state import cute_env_state
 from .config_keys import CUTE_FRAGMENT_KEYS
 from .heuristics import cute_fragment_bounded_gather
@@ -76,6 +83,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Collection
     from collections.abc import Iterable
+    from collections.abc import Sequence
 
     from torch.fx import Graph
 
@@ -683,11 +691,11 @@ def _widest_inner_tile(spec: ConfigSpec, carrier: Config) -> Config | None:
             _, normalized = generation.strict_config_pair(Config.from_dict(candidate))
         except InvalidConfig:
             break
+        others = (set(normalized.config) | set(carrier.config)) - {"block_sizes"}
         if (
-            any(
-                normalized.config.get(key) != carrier.config.get(key)
-                for key in set(normalized.config) | set(carrier.config)
-                if key != "block_sizes"
+            not same_config_values(
+                {key: normalized.config.get(key) for key in others},
+                {key: carrier.config.get(key) for key in others},
             )
             or cast("list[int]", normalized.config["block_sizes"])[-1] != size
         ):
@@ -886,12 +894,39 @@ def _has_lane_private_load(env: CompileEnvironment, region: FragmentRegion) -> b
     )
 
 
-def _has_producer_cache_candidates(
-    env: CompileEnvironment, region: FragmentRegion
-) -> bool:
-    from ..producer_cache import producer_cache_candidates
+def _has_row_values(env: CompileEnvironment, graphs: Sequence[GraphInfo]) -> bool:
+    """Whether some costly value of a root is read by many elements, at the largest
+    blocks that a config can choose (``producer_cache_candidates``).  A block size that
+    the kernel computes from a tunable counts as one element."""
 
-    return bool(producer_cache_candidates(region.root_graph))
+    def largest(block_id: int) -> int | torch.SymInt | None:
+        source = env.block_sizes[block_id].block_size_source
+        if isinstance(source, FixedBlockSizeSource):
+            return source.value
+        specs = env.config_spec.block_sizes
+        if block_id not in specs.valid_block_ids():
+            return None
+        return specs.block_id_lookup(block_id).max_size
+
+    def extent(size: object) -> int:
+        if isinstance(size, int):
+            return size
+        expression = size._sympy_() if isinstance(size, torch.SymInt) else size
+        resolved = env.specialize_expr(
+            sympy.sympify(
+                configured_fragment_expr(env, cast("sympy.Basic", expression), largest)
+            )
+        )
+        # (An extent of the launch, or one computed from a tunable: as if one element.)
+        return int(resolved) if resolved.is_number else 1
+
+    def shape(sizes: object) -> tuple[int, ...]:
+        return tuple(extent(size) for size in cast("Iterable[object]", sizes))
+
+    return shares_row_values(graphs) and any(
+        producer_cache_candidates(info.graph, shape, several=False, row_values=True)
+        for info in graphs
+    )
 
 
 def _private_int32_updates(
@@ -1092,9 +1127,22 @@ def _kernel_has_warp_reduction(env: CompileEnvironment, ir: DeviceIR) -> bool:
 def _kernel_has_producer_cache_candidates(
     env: CompileEnvironment, ir: DeviceIR
 ) -> bool:
-    from ..producer_cache import producer_cache_candidates
-
     return any(producer_cache_candidates(info.graph) for info in ir.graphs)
+
+
+def _producer_cache_roots(env: CompileEnvironment, ir: DeviceIR) -> RootFacts:
+    return RootFacts(
+        frozenset(
+            region.root
+            for region in fragment_regions(ir)
+            if fragment_supported(env, region)
+            and (
+                producer_cache_candidates(region.root_graph)
+                or _has_row_values(env, region.graphs)
+            )
+        ),
+        specialized=_kernel_has_producer_cache_candidates(env, ir),
+    )
 
 
 # --------------------------------------------------------------------------
@@ -1482,7 +1530,7 @@ def _topk_network_roots(env: CompileEnvironment, ir: DeviceIR) -> RootFacts:
     from ..selection.ordered_selection import is_ordered_selection
     from ..selection.ordered_selection import ordered_selection_args
     from ..selection.ordered_selection import selection_values_only
-    from ..selection.topk import match_topk_root
+    from ..selection.topk import register_topk_owns_root
 
     roots = set()
     cta_roots = set()
@@ -1497,12 +1545,10 @@ def _topk_network_roots(env: CompileEnvironment, ir: DeviceIR) -> RootFacts:
     for region in regions:
         # Preserve the native row owner, including its late layout and alias
         # guards. This coordinate belongs only to fragment roots.
-        if (
-            match_topk_root(
-                region.graphs,
-                noncanonical_block_ids=ir.noncanonical_task_origin_block_ids,
-            )
-            is not None
+        if register_topk_owns_root(
+            env,
+            region.graphs,
+            noncanonical_block_ids=ir.noncanonical_task_origin_block_ids,
         ):
             continue
         # A complete intrinsic owner keeps the existing in-place contract.
@@ -1558,7 +1604,6 @@ def _topk_network_roots(env: CompileEnvironment, ir: DeviceIR) -> RootFacts:
 
 def _register_producer_roots(env: CompileEnvironment, ir: DeviceIR) -> RootFacts:
     """Snapshot roots with a costly pure producer feeding several consumers."""
-    from ..producer_cache import pure_producer
     from ..register_snapshots import snapshot_chains
 
     roots = set()
@@ -1700,8 +1745,7 @@ PRODUCER_CACHE = FragmentKnob(
     "cute_fragment_producer_cache",
     "producer_cache",
     66,
-    (fragment_supported, _has_producer_cache_candidates),
-    precheck=_kernel_has_producer_cache_candidates,
+    roots=_producer_cache_roots,
     coverage=KnobCoverage(rollback=False, resource_override=_producer_cache_resource),
 )
 WARP_SCAN = FragmentKnob(

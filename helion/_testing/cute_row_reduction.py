@@ -12,6 +12,7 @@ that stored value (its auxiliary loads ride along). Each partial is
 ``part[tile_m, tile_n.id]``: one value per row and N tile, which the caller
 folds over the N tiles (``reference_partials`` computes them in torch).
 ``staged_rounded_row_sum`` stores a rounded sum and uses it in the matrix output.
+``staged_row_sum_into`` subtracts a row sum and stores into a matrix view.
 ``staged_pair_config`` exercises the reduction across paired CTAs. ``full_width_store``
 writes the complete sum to a vector with an optional matrix output.
 ``bmm_xy_partials`` stores the rounded matrix and reduces the same tile
@@ -22,6 +23,7 @@ from __future__ import annotations
 
 import math
 from typing import TYPE_CHECKING
+from typing import Any
 
 import torch
 
@@ -224,6 +226,74 @@ def staged_rounded_row_sum(
     return y
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def staged_row_sum_into(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
+    for i in hl.tile(x.size(0)):
+        acc = hl.zeros([i, w.size(0)], dtype=torch.float32)
+        for t in hl.tile(x.size(1)):
+            acc = torch.addmm(acc, x[i, t], w[:, t].T)
+        y = acc.to(out.dtype).float()
+        out[i, :] = (y - y.sum(1)[:, None]).to(out.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def packed_signs(
+    x: torch.Tensor, w: torch.Tensor, out: torch.Tensor, scale: torch.Tensor
+) -> None:
+    """Two 4-bit codes in each byte of out, and one scale for 16 columns."""
+    m, k = x.size()
+    for i, j in hl.tile([m, w.size(1)], block_size=[None, 128]):
+        acc = hl.zeros([i, j], dtype=torch.float32)
+        for t in hl.tile(k):
+            acc = torch.addmm(acc, x[i, t], w[t, j])
+        groups = j.block_size // 16
+        # pyrefly: ignore [bad-argument-type]
+        y = acc.reshape(i, groups, 16)
+        peak = torch.amax(torch.abs(y), -1)
+        # pyrefly: ignore [bad-argument-type]
+        code = torch.where((y / (peak[:, :, None] + 1e-6)).reshape(i, j) > 0.0, 3, 1)
+        # pyrefly: ignore [bad-argument-type]
+        pairs = code.reshape(i, j.block_size // 2, 2)
+        packed = torch.sum(pairs << (hl.arange(0, 2) * 4)[None, None, :], -1)
+        columns = j.begin // 2 + hl.arange(0, j.block_size // 2)
+        out[i, columns] = packed.to(torch.uint8)
+        scale[i, j.begin // 16 + hl.arange(0, groups)] = peak
+
+
+def e2m1_code(v: torch.Tensor) -> torch.Tensor:
+    """The 4-bit code of ``v`` in FP4 (E2M1), rounded half to even."""
+    a = torch.abs(v)
+    code = (a > 0.25).to(torch.int32)
+    code = code + (a >= 0.75).to(torch.int32)
+    code = code + (a > 1.25).to(torch.int32)
+    code = code + (a >= 1.75).to(torch.int32)
+    code = code + (a > 2.5).to(torch.int32)
+    code = code + (a >= 3.5).to(torch.int32)
+    code = code + (a > 5.0).to(torch.int32)
+    return code | (((v < 0.0) & (code > 0)).to(torch.int32) << 3)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def packed_fp4_pairs(
+    x: torch.Tensor, w: torch.Tensor, out: torch.Tensor, peaks: torch.Tensor
+) -> None:
+    """Half of x @ w[pair, 0].T and of x @ w[pair, 1].T in FP4, one byte per pair."""
+    m, k = x.size()
+    for i, j in hl.tile([m, w.size(0)], block_size=[None, 8]):
+        even = hl.zeros([i, j], dtype=torch.float32)
+        odd = hl.zeros([i, j], dtype=torch.float32)
+        for t in hl.tile(k):
+            row = x[i, t]
+            even = torch.addmm(even, row, w[j, 0, t].T)
+            odd = torch.addmm(odd, row, w[j, 1, t].T)
+        peak = torch.maximum(even.abs().amax(1), odd.abs().amax(1))
+        peaks[i, j.id] = peak
+        # Real codes divide by the peak. These need it, but stay exact.
+        scale = (0.5 + peak * 0.0)[:, None]
+        pair = e2m1_code(even * scale) | (e2m1_code(odd * scale) << 4)
+        out[i, j] = pair.to(torch.uint8)
+
+
 def staged_pair_config() -> helion.Config:
     return helion.Config(
         block_sizes=[128, 64],
@@ -286,3 +356,83 @@ def bmm_xy_partials(
             s = v.sum(0)
             y[z.begin, i.id, j] = s.relu() if post == "relu" else s
     return out, x, y
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def scale_by_row_sum(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
+    m, k = x.size()
+    n = w.size(0)
+    for i in hl.tile(m):
+        acc = hl.zeros([i, n], dtype=torch.float32)
+        for t in hl.tile(k):
+            acc = torch.addmm(acc, x[i, t], w[:, t].T)
+        y = acc.to(x.dtype).float()
+        out[i, :] = (y * y.sum(1)[:, None]).to(x.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def grouped_rotary(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    """Every group's pairs of columns, normalized and rotated by an angle per row.
+
+    w[group, pair, 2, k] and out[m, group, pair, 2] keep a pair together."""
+    m, k = x.size()
+    pairs = w.size(1)
+    for group, i in hl.tile([w.size(0), m], block_size=[1, None]):
+        even = hl.zeros([i, pairs], dtype=torch.float32)
+        odd = hl.zeros([i, pairs], dtype=torch.float32)
+        for t in hl.tile(k):
+            row = x[i, t]
+            even = torch.addmm(even, row, w[group.begin, :, 0, t].T)
+            odd = torch.addmm(odd, row, w[group.begin, :, 1, t].T)
+        square = torch.sum(even * even, -1) + torch.sum(odd * odd, -1)
+        # pyrefly: ignore [no-matching-overload]
+        scale = torch.rsqrt(square / (2 * pairs) + 1e-5).reshape([i, 1])
+        a, b = even * scale, odd * scale
+        c, s = cos[i, :].to(torch.float32), sin[i, :].to(torch.float32)
+        out[i, group.begin, :, 0] = (c * a - s * b).to(out.dtype)
+        out[i, group.begin, :, 1] = (s * a + c * b).to(out.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def paired_unit_rows(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
+    """Rows of x @ w[pair, 0:2].T divided by their largest entry."""
+    m, k = x.size()
+    pairs = w.size(0)
+    for i in hl.tile(m):
+        even = hl.zeros([i, pairs], dtype=torch.float32)
+        odd = hl.zeros([i, pairs], dtype=torch.float32)
+        for t in hl.tile(k):
+            row = x[i, t]
+            even = torch.addmm(even, row, w[:, 0, t].T)
+            odd = torch.addmm(odd, row, w[:, 1, t].T)
+        peak = torch.maximum(even.abs().amax(1), odd.abs().amax(1))[:, None]
+        out[i, :, 0] = (even / peak).to(out.dtype)
+        out[i, :, 1] = (odd / peak).to(out.dtype)
+
+
+def grouped_config(
+    block_m: int, factor: int, *, ab_stages: int | None = None
+) -> helion.Config:
+    """One CTA of 128 rows or a pair of 256, over ``factor`` groups of columns."""
+    paired = block_m == 256
+    stages: dict[str, Any] = (
+        {} if ab_stages is None else {"tcgen05_ab_stages": ab_stages}
+    )
+    return helion.Config(
+        block_sizes=[block_m, 64],
+        tcgen05_tile_factor=factor,
+        pid_type="persistent_blocked",
+        tcgen05_persistence_model="static_persistent",
+        tcgen05_strategy="role_local_monolithic",
+        tcgen05_layout_strategy="default",
+        tcgen05_cta_group="two" if paired else "auto",
+        tcgen05_cluster_m=2 if paired else 1,
+        tcgen05_c_stages=2,
+        **stages,
+    )

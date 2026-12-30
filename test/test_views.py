@@ -19,6 +19,7 @@ from helion._testing import RefEagerTestBase
 from helion._testing import TestCase
 from helion._testing import code_and_output
 from helion._testing import onlyBackends
+from helion._testing import output_only
 from helion._testing import skipIfCute
 from helion._testing import skipIfPallas
 from helion._testing import skipIfPallasTpu
@@ -1463,6 +1464,24 @@ class TestViews(RefEagerTestBase, TestCase):
             (-t).view(dtype=torch.int16).to(torch.int32).sum(-1, dtype=torch.int32)
         )
         torch.testing.assert_close(result, expected, atol=0, rtol=0)
+
+    @onlyBackends(["cute"])
+    @skipIfRefEager("sets a config that eager does not take")
+    def test_view_dtype_of_bytes_as_bools(self):
+        @helion.kernel(static_shapes=True)
+        def nonzero(raw: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            true = torch.empty(raw.shape, dtype=torch.bool, device=raw.device)
+            signed = torch.empty_like(true)
+            for i, j in hl.tile([raw.size(0), raw.size(1)], block_size=[1, 64]):
+                true[i, j] = raw[i, j].view(torch.bool)
+                signed[i, j] = raw[i, j].view(torch.int8).view(torch.bool)
+            return true, signed
+
+        # Every byte, 2 and 128 among them.
+        raw = torch.arange(512, device=DEVICE).view(8, 64).to(torch.uint8)
+        for tiles in (1, 4):
+            for result in output_only(nonzero, (raw,), cute_tiles_per_block=tiles):
+                self.assertTrue(torch.equal(result, raw != 0))
 
     @onlyBackends(["cute"])
     @skipIfRefEager("checks generated numeric bitcasts")

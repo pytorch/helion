@@ -161,6 +161,8 @@ from helion._dist_utils import sync_object
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Collection
+    from collections.abc import Iterable
     from collections.abc import Iterator
     from collections.abc import Mapping
     from collections.abc import MutableMapping
@@ -421,7 +423,7 @@ def _raised_by_host_code(error: Exception, compiled: object) -> bool:
 
 
 class _BaselineAttemptError(Exception):
-    """A baseline attempt that failed before its run. An earlier worker
+    """A baseline attempt that failed before or in its run. An earlier worker
     retired this config or its compiled kernel, or its precompile
     subprocess did not live to report -- killed past
     ``autotune_compile_timeout`` (``timed_out``) rather than compiled
@@ -444,7 +446,7 @@ class _BaselineAttemptError(Exception):
 
 
 class _BaselineAttemptFailure(NamedTuple):
-    """How a baseline attempt failed on one rank before its run, as the
+    """How a baseline attempt failed on one rank, before or in its run, as the
     ranks of a distributed search share it (``_shared_baseline_failure``)."""
 
     reason: str
@@ -462,7 +464,9 @@ class _BaselineAttemptFailure(NamedTuple):
     ) -> _BaselineAttemptFailure:
         own = isinstance(error, _BaselineAttemptError)
         return _BaselineAttemptFailure(
-            reason=str(error) if own else f"{type(error).__name__}: {error}",
+            reason=str(error)
+            if own
+            else f"{type(error).__name__}: {runtime_error_message(error)}",
             back_off=back_off,
             timed_out=own and error.timed_out,
             reported=reported,
@@ -1014,6 +1018,14 @@ class BenchmarkProvider(abc.ABC):
     # not tell them from other failures, and for a kernel of a process
     # group, whose ranks must count alike and need not decline alike.
     batch_declined_configs: Sequence[Config] = ()
+    # The configs of the batch in progress that are attempted, once each, when the
+    # hook above has said that the budget is spent and they still wait for a turn
+    # because others compiled sooner.
+    last_attempts: Sequence[Config] = ()
+    # Whether a batch of one config renders in a worker, as a longer one does.  A
+    # render in this process can change the code of the configs timed before it
+    # (``LocalBenchmarkProvider._render_ahead``).
+    renders_one_in_worker: bool = False
 
     @abc.abstractmethod
     def __init__(
@@ -1242,36 +1254,58 @@ class _FaultedKernels:
     configs: ConfigSet = dataclasses.field(default_factory=ConfigSet)
     functions: dict[int, object] = dataclasses.field(default_factory=dict)
     sources: set[str] = dataclasses.field(default_factory=set)
-    # Trials must release their callables and device allocations. Only
-    # reference a function weakly from the shared record of a larger run.
+    # Trials must release their callables and device allocations. Share
+    # functions weakly except when neither a weakref nor a source exists.
     shared_functions: weakref.WeakValueDictionary[int, object] = dataclasses.field(
         default_factory=weakref.WeakValueDictionary
     )
+    _opaque_functions: dict[int, object] = dataclasses.field(default_factory=dict)
+    _is_stage: bool = False
 
     def next_stage(self) -> _FaultedKernels:
-        """Share config and source identities, with fresh local strong refs."""
+        """Share fault identities with a trial or a nested search stage."""
         return _FaultedKernels(
             configs=self.configs,
             sources=self.sources,
             shared_functions=self.shared_functions,
+            _opaque_functions=self._opaque_functions,
+            _is_stage=True,
         )
 
+    def release_opaque_functions(self) -> None:
+        """Only the outer search can release identities needed by later stages."""
+        if self._is_stage or not self._opaque_functions:
+            return
+        # Handoff confirmation runs fresh providers even after an early stop.
+        if (session := _active_handoff.get()) is not None:
+            session.fault_cleanup.callback(self._opaque_functions.clear)
+        else:
+            self._opaque_functions.clear()
+
     def remember(self, fn: object, backend: Backend) -> None:
-        self.functions[id(fn)] = fn
+        key = id(fn)
         source = backend.generated_source_hash(fn)
         if source is not None:
             self.sources.add(source)
-        # Some callable objects have no weak-reference slot.
-        with contextlib.suppress(TypeError):
-            self.shared_functions[id(fn)] = fn
+        try:
+            self.shared_functions[key] = fn
+        except TypeError:
+            if source is None:
+                # An id alone can be reused. Keep this reference only in
+                # the shared table so one clear releases it for every stage.
+                self._opaque_functions[key] = fn
+                return
+        self.functions[key] = fn
 
     def matches(self, config: Config, fn: object, backend: Backend) -> bool:
         """Check an identity and remember any newly recognized config alias."""
         if config in self.configs:
             return True
+        key = id(fn)
         if (
-            id(fn) in self.functions
-            or (fn is not None and self.shared_functions.get(id(fn)) is fn)
+            key in self.functions
+            or key in self._opaque_functions
+            or (fn is not None and self.shared_functions.get(key) is fn)
             or (self.sources and backend.generated_source_hash(fn) in self.sources)
         ):
             # This alias can also appear in a later config-only fallback.
@@ -1481,6 +1515,26 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     "rotating input banks require an isolated benchmark worker; "
                     "distributed, MTIA, and unsupported worker contexts are not supported"
                 )
+        if (
+            dist.is_initialized()
+            and not self._compiles_ahead_of_launches()
+            and (
+                kernel.env.process_group_name is not None
+                or kernel.reaches_past_its_arguments
+            )
+        ):
+            # Ahead of the baseline below, which launches the kernel.  Each launch of
+            #     tensors[tile] += x[tile][None, :]
+            # adds to the caller's memory, where ``tensors`` is an
+            # ``hl.stacktensor_like``, and in ``hl.remote_barrier`` each rank would wait
+            # for the others, which do not search in step with it.
+            raise exc.NoConfigFound(
+                f": the '{config_spec.backend.name}' backend cannot compile a config on "
+                "all ranks before it launches the config. After "
+                "torch.distributed.init_process_group, the search needs that for a "
+                "kernel with a process group, and for one that waits for other ranks "
+                "or writes through device pointers. Pass a config to @helion.kernel."
+            )
         self._benchmark_prelude = active_prelude()
         self._prelude_path = None
         if self._benchmark_prelude is not None:
@@ -1519,6 +1573,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         # the budget hook ``PopulationBasedSearch._initial_population_budget``
         # installs to price the initial population.
         self.batch_configs_started: int = 0
+        # Of those, how many lead the batch with none before them left out: the
+        # configs start in the order in which their render workers finish.
+        self.batch_leading_configs_started: int = 0
         # With a pool, whether a config of the batch in progress has compiled
         # on every rank, as its budget steps learn it (``_budget_step_synced``).
         self._batch_compiled_on_every_rank: bool = False
@@ -2927,7 +2984,12 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     counters = _leaf_versions(new_args)
                 except Exception as e:
                     self._baseline_out_of_memory |= _baseline_failure_is_oom(e)
+                    self._peer_run_failure(e)
                     raise
+                # A rank that launched alone could wait for its peers on the device.
+                if (no_copy := self._peer_run_failure(None)) is not None:
+                    raise exc.AutotuneError(str(no_copy))
+            shared = False
             try:
                 if isinstance(compiled, Exception):
                     raise compiled
@@ -2944,16 +3006,27 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     )
                     if before != after
                 )
+                shared = True
+                if (peer := self._peer_run_failure(None)) is not None:
+                    raise peer
             except Exception as e:
-                failures.append(e)
                 self._baseline_out_of_memory |= _baseline_failure_is_oom(e)
                 # Read from the traceback, which the fallbacks drop.
                 if self._kernel_errors is not None and _raised_by_host_code(
                     e, compiled
                 ):
                     self._kernel_errors.append(e)
+                if (
+                    e is not compiled
+                    and not shared
+                    and (peer := self._peer_run_failure(e)) is not None
+                ):
+                    # Every rank goes on with the same failure.
+                    _detach_error(e, outer)
+                    e = peer
+                failures.append(e)
                 if not shrink and not match_unrecoverable_runtime_error(e):
-                    raise
+                    raise e
                 if not self._can_back_off_baseline(e):
                     # A smaller config cannot fix this; report it as is, with
                     # its traceback.
@@ -2974,7 +3047,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     or _launch_has_too_many_programs(e)
                 ):
                     break
-                smaller = self.config_spec.shrink_block_sizes_once(config)
+                smaller = self._smaller_baseline_config(config, e)
                 if smaller is None:
                     break
                 self.log.warning(
@@ -3130,6 +3203,31 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             shared = self._shared_baseline_failure(reported, reported=True)
         return compiled if shared is None else shared
 
+    def _peer_run_failure(self, error: Exception | None) -> Exception | None:
+        """The failure of another rank with which a baseline attempt fails on every rank
+        (``_shared_baseline_failure``), after the copy of the arguments or the launch.
+        ``error`` is this rank's own, or None. The result is None if no rank failed, or
+        if this rank goes on with its own error.
+
+        Only a distributed search with a precompile pool asks. There, a rank that tried
+        a smaller config alone would share its compile while the others, done with the
+        baseline, share what it wrote (``_with_symmetric_memory_of_other_ranks``), and
+        each would get the other's data. An unrecoverable error is not shared, as for a
+        compile."""
+        if (
+            self.kernel.env.process_group_name is None
+            or not self._precompile_pool_enabled()
+            or (error is not None and match_unrecoverable_runtime_error(error))
+        ):
+            return None
+        if error is not None:
+            # Said now, as another rank can keep this one waiting.
+            self.log.warning(
+                f"A baseline config failed on this rank ({runtime_error_message(error)})"
+            )
+        shared = self._shared_baseline_failure(error)
+        return None if shared is error else shared
+
     def _shared_baseline_failure(
         self, error: Exception | None, *, reported: bool = False
     ) -> Exception | None:
@@ -3269,6 +3367,21 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             self._baseline_precompile_args = None
             with contextlib.suppress(FileNotFoundError):
                 os.remove(path)
+
+    def _smaller_baseline_config(
+        self, config: Config, error: Exception
+    ) -> Config | None:
+        """The config to try after ``config`` failed with ``error``: its largest
+        block size halved, or None where every block size is at its minimum.
+
+        A compile past the deadline costs the whole deadline, and how long one takes
+        depends on how many elements the tile has. So after such a compile every block
+        size is halved: a start at [32, 32] goes on with [16, 16], [8, 8] and [4, 4]
+        instead of [16, 32], [16, 16] and [8, 16]."""
+        smaller = None
+        if isinstance(error, _BaselineAttemptError) and error.timed_out:
+            smaller = self.config_spec.halve_block_sizes(config)
+        return smaller or self.config_spec.shrink_block_sizes_once(config)
 
     def _can_back_off_baseline(self, error: Exception) -> bool:
         """Whether a smaller config might avoid *error* from a baseline attempt.
@@ -3970,26 +4083,17 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         reference = self.config_spec.autotune_reference_config()
         raw_templates.append(reference)
 
-        candidates: list[Config] = []
-        seen_cfg_keys: set[object] = set()
-        for tmpl in raw_templates:
-            ref_cfg = self._config_with_output_block_sizes(tmpl, config)
-            if ref_cfg is None:
-                continue
-            cfg_key = self._baseline_config_key(ref_cfg)
-            if cfg_key in seen_cfg_keys:
-                continue
-            seen_cfg_keys.add(cfg_key)
-            candidates.append(ref_cfg)
-        if not candidates:
-            template = self.config_spec.backend.unpin_reference_tiles(
-                self.config_spec, reference
-            )
-            if template is not None:
+        def resized(templates: Sequence[Config]) -> list[Config]:
+            found: dict[object, Config] = {}
+            for template in templates:
                 ref_cfg = self._config_with_output_block_sizes(template, config)
                 if ref_cfg is not None:
-                    candidates.append(ref_cfg)
-        return candidates
+                    found.setdefault(self._baseline_config_key(ref_cfg), ref_cfg)
+            return list(found.values())
+
+        return resized(raw_templates) or resized(
+            self.config_spec.backend.unpin_reference_tiles(self.config_spec, reference)
+        )
 
     def _record_shape_matched_baseline_failure(
         self, key: tuple[int, ...], *, saw_oom: bool
@@ -4482,7 +4586,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
 
         Returns ``(exceeded, stop)``. ``exceeded`` is whether any rank's hook
         reports the budget exhausted; ``stop`` is whether this step stops for
-        it. A ``protected`` step runs past an exhausted budget: it is one of
+        it. A ``protected`` step runs past an exhausted budget: it is an attempt at
+        one of ``last_attempts``, or one of
         the few attempts the batch still makes while the search has no
         successful measurement (see :meth:`benchmark`), so a budget that runs
         out inside the first batch still yields a measured config instead of
@@ -4614,7 +4719,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
     def _render_ahead(self, configs: list[Config]) -> RenderAhead | None:
         """Start rendering ``configs`` in forked workers, or None for inline.
 
-        Inline for a single config. Inline for a single worker too, where
+        Inline for a single config, unless the search asks for a worker
+        (``renders_one_in_worker``). Inline for a single worker too, where
         the state check below is on: one worker renders nothing concurrently
         (the parent waits for each config in turn), and with the check its
         sources are those of the parent's renders in turn, so it would only
@@ -4623,7 +4729,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         which a batch rendered in the parent would move, so the sources
         timed must not depend on the number of workers.
         """
-        if len(configs) < 2 or not self._render_pool_enabled():
+        fewest = 1 if self.renders_one_in_worker else 2
+        if len(configs) < fewest or not self._render_pool_enabled():
             return None
         # Where the kernel loaded from a worker's source is the one that
         # runs, only the source the parent would render now is taken. Where
@@ -4652,6 +4759,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             ],
             shape_state=shape_env_state if keeps_loaded_kernels else None,
             longest_render=self._longest_render_seconds,
+            launch_args=self.args,
         )
 
     def comparison_render_jobs(self) -> int:
@@ -4782,6 +4890,17 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         else:
             self.log.warning(message)
 
+    def _units_as_workers_finish(
+        self, renders: RenderAhead, last: Collection[int]
+    ) -> Iterator[list[int]]:
+        """The batch's configs, one at a time, as the workers of ``renders`` are done
+        with them; those of ``last`` next once the budget is spent."""
+        for index in renders.completion_order(lambda: self.budget_exceeded_fn(), last):
+            yield [index]
+            # What this process rendered meanwhile, the config or an accuracy
+            # baseline, moves the workers' deadline before the next one is picked.
+            renders.note_render(self._longest_render_seconds)
+
     def render_state(self) -> object:
         """The kernel's shape state now (``render_pool.shape_env_state``): a
         source :meth:`render_for_comparison` handed out is the one this
@@ -4801,14 +4920,16 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         With a precompile pool (``autotune_precompile`` set on a backend that
         supports it) the whole batch is generated first, precompiled in
         parallel, then timed. Without one (CuTe, or precompile disabled)
-        nothing is gained by compiling ahead, so each config is compiled and
-        timed in turn ("streaming"): results exist as soon as the first
+        the configs are compiled and timed one at a time ("streaming"):
+        results exist as soon as the first
         config finishes, and a budget that runs out mid-batch leaves at most
-        one compiled-but-untimed config. A backend whose code generation is
+        one config untimed that this process has compiled or loaded. A backend whose code generation is
         fork-safe (``supports_parallel_render``: CuTe, Triton) renders the
         configs in forked workers ahead of their turn in fork mode (see
         :mod:`helion.autotuner.render_pool`); the parent then only loads the
-        source (and, streaming, JIT-compiles at first call and times). With a
+        source (and, streaming, times it, in the order in which the workers
+        finish outside a process group; a CuTe worker has also compiled it,
+        and what it could not is compiled at the first call here). With a
         pool the batch's precompiles start once every source is loaded.
         Whatever a worker's outcome (source, error, timeout past its
         deadline, no worker at all) the parent compiles the config
@@ -4828,8 +4949,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         check. Once the hook says stop, no further config is compiled or
         timed, and the configs the batch never got to come back as
         ``perf=inf, status="skipped"`` in positional order, so the caller
-        still receives one ``BenchmarkResult`` per input config. The one
-        exception: while the search has no successful measurement, the
+        still receives one ``BenchmarkResult`` per input config. There are two
+        exceptions. Each of ``last_attempts`` that still waits because others
+        compiled sooner is attempted, whatever has been measured. And while the search has no successful measurement, the
         batch still attempts up to ``_BUDGET_EXEMPT_CANDIDATES`` more
         candidates (compiles; with a pool also that many timings of already
         compiled configs, and no further compile once something in the batch
@@ -4875,6 +4997,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         """
         self._no_viable_config_error = None
         self.batch_configs_started = 0
+        self.batch_leading_configs_started = 0
+        started: set[int] = set()
         self._batch_compiled_on_every_rank = False
         self.batch_first_compile_error = None
         declined: list[Config] = []
@@ -4920,13 +5044,25 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         invalid_sources = self._invalid_effective_source_hashes
 
         streaming = not self._precompile_pool_enabled()
-        units: list[list[int]] = (
+        units: Iterable[list[int]] = (
             [[i] for i in range(len(all_configs))]
             if streaming
             else [list(range(len(all_configs)))]
         )
         # Forked workers render the configs ahead of their compile.
         renders = self._render_ahead(all_configs)
+        # The ``last_attempts`` that have not started, by index, the first of each.
+        last: set[int] = set()
+        if streaming and renders is not None and not dist.is_initialized():
+            # Each config is timed when its worker is done with it: a slow compile
+            # does not hold up the ones behind it.  (The ranks of a process group
+            # pair their collectives config by config, in one order.)
+            waiting = ConfigSet(self.last_attempts)
+            for i, config in enumerate(all_configs):
+                if config in waiting:
+                    waiting.discard(config)
+                    last.add(i)
+            units = self._units_as_workers_finish(renders, last)
 
         def record_final_result(
             index: int,
@@ -5027,8 +5163,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 # the search has no successful measurement (streaming times
                 # each at once; with a pool, only while nothing in the batch
                 # has compiled on every rank yet, since compiled configs are
-                # timed first).
-                protected = (
+                # timed first). And so do ``last_attempts``, whatever was measured.
+                protected = i in last or (
                     metrics.num_successful_candidate_measurements == 0
                     and exemptions["compile"] < _BUDGET_EXEMPT_CANDIDATES
                 )
@@ -5040,10 +5176,14 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 )
                 if stop:
                     return False
-                if exceeded:
+                if exceeded and i not in last:
                     exemptions["compile"] += 1
+                last.discard(i)
                 attempted.append(i)
                 self.batch_configs_started += 1
+                started.add(i)
+                while self.batch_leading_configs_started in started:
+                    self.batch_leading_configs_started += 1
                 config = all_configs[i]
                 # Whatever the worker's outcome, the config is compiled here
                 # (its source loaded when the worker produced one, generated
@@ -5154,7 +5294,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     results[i] = results[i]._replace(completed_at=time.perf_counter())
                     no_viable_config = (
                         not compiled
-                        and i == len(all_configs) - 1
+                        and self.batch_configs_started == len(all_configs)
                         and metrics.num_successful_candidate_measurements == 0
                     )
                     self._record_compile_failure(config, e)
@@ -5593,7 +5733,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         # ends.
         unit_progress = iter_with_progress(
             units,
-            total=len(units),
+            total=len(all_configs) if streaming else 1,
             description=f"{desc} exploring neighbors",
             enabled=self.settings.autotune_progress_bar and streaming,
         )
@@ -5605,6 +5745,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     renders.close()
                 benchmark_unit(deduplicate_unit(unit))
                 if streaming and not any(results[i].completed_at is None for i in unit):
+                    continue
+                if last:
+                    # The budget ended as this config was picked; those come next.
                     continue
                 # The budget stopped this unit short (nothing is compiled
                 # ahead when streaming, so the rest of the batch is skipped
@@ -5775,8 +5918,6 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 "rotating input banks cannot fall back to in-process benchmarking"
             )
 
-        working_args = self.fresh_benchmark_args()
-
         # precompile in the current process for distributed kernels.
         # The reason we need this is due to some tricky distributed kernels
         # like https://gist.github.com/shunting314/81f13ce00f835b21ab6466e21454b7c5 .
@@ -5795,33 +5936,27 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         # This precompilation has overhead. Only do it if distributed is
         # initialized.
 
-        if dist.is_initialized():
-            # Trigger Triton JIT compilation before running the kernel
-            compile_error = _triton_compile(fn, working_args, config, self.kernel)
-            compile_success_all = all(
-                all_gather_object(
-                    compile_error is None,
-                    process_group_name=self.kernel.env.process_group_name,
-                )
-            )
-
-            if not compile_success_all:
-                if compile_error is not None:
-                    # Counted and dumped by the rank whose compile failed (a
-                    # peer reports its own), as a config the precompile pool
-                    # rejects is.  The autotune log writes on rank 0 only, so
-                    # a failure on another rank shows there as a peer's.
-                    self._record_compile_failure(config, compile_error)
-                    maybe_dump_triton_failure(self.kernel, config, compile_error)
-                    self.log.debug(
-                        lambda: f"Compiling {config!r} failed on this rank",
-                        exc_info=compile_error,
-                    )
-                else:
-                    self.log.debug(
-                        lambda: f"Compiling {config!r} failed on a peer rank"
-                    )
+        if dist.is_initialized() and self._compiles_ahead_of_launches():
+            # Trigger Triton JIT compilation before running the kernel. This runs the
+            # host code up to the launch, on other copies than those of the launch: with
+            # the same ones
+            #     x.add_(1)
+            # would add two.
+            compile_args, error = self._copies_to_run_on()
+            if error is None:
+                error = _triton_compile(fn, compile_args, config, self.kernel)
+            del compile_args
+            ready = self._ready_on_all_ranks(config, error)
+            if self.mutated_arg_indices and self._baseline_args_may_cycle:
+                # Free the step's copies before the launch, or the next config, makes
+                # its own.
+                gc.collect()
+            if not ready:
                 return inf
+
+        working_args, error = self._copies_to_run_on()
+        if not self._ready_on_all_ranks(config, error):
+            return inf
 
         # Defensive: if `capture_output().__enter__` itself raises, the except
         # handler below still needs `_captured_output` bound.
@@ -5941,6 +6076,15 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 if _backend is not None
                 else None
             ) or classify_triton_exception(e)
+            if (
+                action == "raise"
+                and dist.is_initialized()
+                and not self.kernel.takes_launcher
+            ):
+                # A callable given to ``helion.autotuner.autotune`` may raise any error
+                # for a config that it cannot run. The benchmark worker, which does not
+                # run with torch.distributed, skips the config then.
+                action = "warn"
             if self.settings.autotune_ignore_errors:
                 pass
             elif action == "raise":
@@ -6507,6 +6651,53 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             f"Benchmark worker could not load the generated wrapper; "
             f"falling back in-process: {error}"
         )
+
+    def _compiles_ahead_of_launches(self) -> bool:
+        """Whether ``_triton_compile`` compiles this kernel's configs. A CuTe kernel, or
+        a callable given to ``helion.autotuner.autotune``, compiles in its launch only."""
+        return (
+            self.kernel.takes_launcher
+            and self.config_spec.backend.supports_precompile()
+        )
+
+    def _copies_to_run_on(self) -> tuple[Sequence[object], Exception | None]:
+        """``fresh_benchmark_args``, or the error with which a copy failed on a rank of a
+        process group, which has to tell the others (``_ready_on_all_ranks``).  An error
+        that leaves the device unusable is raised, as any is without a group."""
+        try:
+            return self.fresh_benchmark_args(), None
+        except Exception as e:
+            if (
+                self.kernel.env.process_group_name is None
+                or match_unrecoverable_runtime_error(e)
+            ):
+                raise
+            return (), e
+
+    def _ready_on_all_ranks(self, config: Config, error: Exception | None) -> bool:
+        """Whether no rank failed to get ready for the launch of ``config``, this one with
+        ``error``.  A rank that launched alone could wait for the others on the device."""
+        if all(
+            all_gather_object(
+                error is None, process_group_name=self.kernel.env.process_group_name
+            )
+        ):
+            return True
+        if error is not None:
+            # Counted and dumped by the rank whose compile failed (a
+            # peer reports its own), as a config the precompile pool
+            # rejects is.  The autotune log writes on rank 0 only, so
+            # a failure on another rank shows there as a peer's.
+            self._record_compile_failure(config, error)
+            maybe_dump_triton_failure(self.kernel, config, error)
+            self.log.debug(
+                lambda: f"Compiling {config!r} failed on this rank", exc_info=error
+            )
+            # Its frames hold the copies, which the next config needs the memory of.
+            _detach_error(error, sys.exc_info()[1])
+        else:
+            self.log.debug(lambda: f"Compiling {config!r} failed on a peer rank")
+        return False
 
     def fresh_benchmark_args(self) -> Sequence[object]:
         if self.mutated_arg_indices:
@@ -7492,6 +7683,7 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
         case_index: int,
         raise_if_no_viable_config: bool = True,
     ) -> list[BenchmarkResult]:
+        child.renders_one_in_worker = self.renders_one_in_worker
         try:
             return child.benchmark(
                 configs,

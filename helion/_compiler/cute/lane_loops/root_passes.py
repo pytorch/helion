@@ -2,12 +2,12 @@
 
 Role: device-body pass (the root-exit pipeline).  ``GenerateAST`` leaves a root loop with the rendered
 body in ``codegen.device_function.body``; this runs, in order, the resident
-materializations, the pruned-owner resolution, the lane-loop sinking into
-uniform branches, the nested-reduction normalization, the owner validation,
+materializations, the lifting of row copies, the pruned-owner resolution, the
+lane-loop sinking into uniform branches, the nested-reduction normalization, the owner validation,
 the lane / serial-loop interchange, the two-pass lane split, the marker
 restore, the chunk-recurrence hoist and the grid vector-loop sink; a lane
-loop that the interchange or the split keeps whole is checked and placed
-right after either (``place_kept_lane_loops``).  The
+loop kept whole by the interchange or split, including a loop around a
+nested reduction, is checked right after it (``place_kept_lane_loops``).  The
 order is a compatibility invariant (each pass recognizes the shapes the
 previous ones leave behind); the pipeline replaces the
 ``backend.name == "cute"`` block ``GenerateAST.visit_For`` used to hold.
@@ -29,6 +29,8 @@ from ...ast_read_writes import dead_assignment_elimination
 from ...ast_read_writes import dead_expression_elimination
 from ...compile_environment import CompileEnvironment
 from ...tile_strategy import _rename_groups
+from .. import target_facts
+from .._ast_pass_utils import helpers_trusted
 from ..passes.hoist_chunk_recurrence import hoist_lane_invariant_chunk_recurrence
 from ..passes.pipeline import _reload_modes
 from ..register_tile_admission import RegisterTileOptions
@@ -37,8 +39,14 @@ from .defer_tile_reductions import defer_tile_reductions
 from .markers import has_lane_reduce_markers
 from .markers import restore_unprocessed_lane_reduce_markers
 from .markers import validate_lane_reduce_owners
+from .nest_check import thread_axis_sizes
+from .nest_check import waits_for_threads
 from .owner_guards import _scalar_uniform_names
 from .placement import place_kept_lane_loops
+from .placement import place_register_tile_accesses
+from .row_copies import check_row_copies
+from .row_copies import lift_row_copies
+from .row_copies import with_copies_apart
 from .split import interchange_lane_outside_serial_reductions
 from .split import sink_lane_loops_into_uniform_branches
 from .split import split_lane_loop_reductions
@@ -86,27 +94,36 @@ def run_root_lane_passes(codegen: GenerateAST) -> None:
             from ..resident_reductions import materialize_resident_reductions
             from ..thread_budget import shared_memory_budget_bytes
 
+            modes = _reload_modes(fn, CompileEnvironment.current())
             options = dataclasses.replace(
                 ResidentReductionOptions.from_config(fn.config),
                 reload_blocks=frozenset(
+                    block_id for block_id, mode in modes.items() if mode == "gmem"
+                ),
+                stage_once_blocks=frozenset(
                     block_id
-                    for block_id, mode in _reload_modes(
-                        fn, CompileEnvironment.current()
-                    ).items()
-                    if mode == "gmem"
+                    for block_id, mode in modes.items()
+                    if mode in ("auto", "gmem")
                 ),
             )
             if options.pipelined:
-                options = dataclasses.replace(
-                    options, shared_memory_budget=shared_memory_budget_bytes()
+                capability = (
+                    CompileEnvironment.current().config_spec.target_device_capability
                 )
-            fn.body = materialize_resident_reductions(
-                list(fn.body),
-                layouts=fn.cute_state.lanes.resident_reduction_layouts,
-                context=resident_context.with_reduction_facts(fn),
-                options=options,
-                require_proof=True,
-            )
+                options = dataclasses.replace(
+                    options,
+                    shared_memory_budget=shared_memory_budget_bytes(),
+                    static_memory_limit=target_facts.static_smem_limit(capability),
+                )
+            # It runs no lane past a row.
+            with helpers_trusted():
+                fn.body = materialize_resident_reductions(
+                    list(fn.body),
+                    layouts=fn.cute_state.lanes.resident_reduction_layouts,
+                    context=resident_context.with_reduction_facts(fn),
+                    options=options,
+                    require_proof=True,
+                )
     from ..nested_lane_reductions import normalize_nested_lane_reductions
     from ..nested_lane_reductions import resolve_pruned_lane_owners
 
@@ -131,6 +148,11 @@ def run_root_lane_passes(codegen: GenerateAST) -> None:
     # any unchanged: scan for them once instead of in each.
     lane_markers = has_lane_reduce_markers(codegen.device_function.body)
     if lane_markers:
+        codegen.device_function.body = lift_row_copies(
+            codegen.device_function,
+            _rename_groups(codegen.device_function),
+            proven_disjoint_pairs,
+        )
         resolve_pruned_lane_owners(
             list(codegen.device_function.body),
             codegen.device_function.cute_state.lanes.reshape_lane_fallbacks,
@@ -231,12 +253,17 @@ def run_root_lane_passes(codegen: GenerateAST) -> None:
         codegen.device_function.body = restore_unprocessed_lane_reduce_markers(
             list(codegen.device_function.body)
         )
-        # The split proves the readers of a reduction it keeps in its lane
-        # loop; what else that loop repeats is checked here.
+        # Check what else a loop kept by the split repeats, including
+        # loops around reductions the split lowered in an inner loop.
         codegen.device_function.body = place_kept_lane_loops(
             list(codegen.device_function.body),
             rename_groups=_rename_groups(codegen.device_function),
             masks=tile_masks,
+            proven_disjoint_tensor_pairs=with_copies_apart(
+                list(codegen.device_function.body),
+                _rename_groups(codegen.device_function),
+                proven_disjoint_pairs,
+            ),
         )
         if knobs.get("cute_defer_tile_reduce") is True:
             # Combine a carried tile sum across the threads once, after its
@@ -247,6 +274,16 @@ def run_root_lane_passes(codegen: GenerateAST) -> None:
                 constexpr_values=static_constexpr_values(codegen),
                 new_var=codegen.device_function.new_var,
             )
+    check_row_copies(list(fn.body), _rename_groups(fn))
+    if slices := fn.cute_state.lanes.full_slice_lanes:
+        fn.body = place_register_tile_accesses(
+            list(fn.body),
+            slices.keys(),
+            _rename_groups(fn),
+            proven_disjoint_pairs,
+            thread_axis_sizes(fn),
+            waits=waits_for_threads(),
+        )
     # Restructure chunked-recurrence ``for chunk: for lane:``
     # nests whose matmul ``dot_acc`` running-sum needs the
     # lane-invariant rescale / chunk-entry stores / final combine

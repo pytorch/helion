@@ -10,14 +10,18 @@ import helion
 from helion import Config
 from helion import _compat
 from helion._testing import DEVICE
+from helion._testing import HALF_DTYPE
 from helion._testing import RefEagerTestBase
 from helion._testing import TestCase
 from helion._testing import code_and_output
 from helion._testing import import_path
+from helion._testing import in_ref_eager_mode
 from helion._testing import onlyBackends
+from helion._testing import output_only
 from helion._testing import skipIfNotTriton
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfTileIR
+from helion._testing import skipIfXPU
 from helion._testing import skipUnlessBlockPtr
 from helion._testing import skipUnlessTensorDescriptor
 import helion.language as hl
@@ -493,7 +497,9 @@ class TestMatmul(RefEagerTestBase, TestCase):
                 C[tile_m, tile_n] = acc
 
         M, K, N = 32, 70, 32
-        A = torch.randn(M, K, device=DEVICE, dtype=torch.float32)
+        # The last tile of K reads behind the last row of A, for lanes where packed is
+        # 0. An inf or a NaN there would make the row NaN, so a finite row follows.
+        A = torch.randn(M + 1, K, device=DEVICE, dtype=torch.float32)[:M]
         B = torch.randn(K // 2, N, device=DEVICE, dtype=torch.float32)
         C = torch.empty(M, N, device=DEVICE, dtype=torch.float32)
         code, _ = code_and_output(matmul_with_packed_b, (A, B, C))
@@ -582,6 +588,107 @@ class TestMatmul(RefEagerTestBase, TestCase):
         torch.testing.assert_close(
             result, torch.matmul(a.float(), b.float()), rtol=1e-2, atol=1e-2
         )
+
+    @skipIfXPU("min_dot_size pads the column, and _pad_tensor takes no batch")
+    @onlyBackends(["triton"])
+    def test_a_batch_of_matrices_by_a_column(self):
+        """Triton 3.9 mixes the results up where a warp holds several matrices."""
+
+        def column(a, b, out):
+            for h in hl.tile(a.size(0)):
+                out[h, :, :] = torch.bmm(a[h, :, :], b[h, :, :])
+
+        def tiled_columns(a, b, out):
+            for h, i, j in hl.tile([a.size(0), a.size(1), b.size(2)]):
+                acc = hl.zeros([h, i, j], dtype=torch.float32)
+                for k in hl.tile(a.size(2)):
+                    acc = hl.dot(a[h, i, k], b[h, k, j], acc=acc)
+                out[h, i, j] = acc
+
+        def product_of_rows(a, b, out):
+            for h, i in hl.tile([a.size(0), a.size(1)]):
+                rows = a[h, i, :]
+                out[h, i, 0] = torch.einsum("abk,abk->ab", rows, rows)
+
+        def squares(a, b):
+            return (a * a).sum(-1, keepdim=True)
+
+        for kernel, dtype, n, blocks, eager in (
+            (column, torch.float32, 1, [16], torch.bmm),
+            (column, torch.float64, 1, [16], torch.bmm),
+            (tiled_columns, torch.float32, 3, [16, 16, 1, 16], torch.bmm),
+            (tiled_columns, HALF_DTYPE, 3, [16, 16, 1, 16], torch.bmm),
+            (product_of_rows, torch.float32, 1, [16, 1], squares),
+            (product_of_rows, torch.float64, 1, [16, 1], squares),
+        ):
+            with self.subTest(kernel=kernel.__name__, dtype=dtype):
+                a = torch.randint(-3, 4, (16, 16, 32), device=DEVICE).to(dtype)
+                b = torch.randint(-3, 4, (16, 32, n), device=DEVICE).to(dtype)
+                out = torch.full((16, 16, n), -1.0, device=DEVICE, dtype=dtype)
+                bound = helion.kernel(static_shapes=True)(kernel)
+                output_only(bound, (a, b, out), block_sizes=blocks)
+                self.assertTrue(torch.equal(out, eager(a, b)))
+
+    @skipIfXPU("min_dot_size pads the column, and _pad_tensor takes no batch")
+    @onlyBackends(["triton"])
+    def test_a_column_in_a_flattened_tile(self):
+        """Its batch and its rows both have 16 elements in the code, for blocks of 2
+        and 8."""
+
+        def rows_by_a_column(a, b, zeros, out):
+            for i in hl.tile(zeros.size(0)):
+                zeros[i] = 0
+            for h, i in hl.tile([a.size(0), a.size(1)]):
+                out[h, i, :] = torch.matmul(a[h, i, :], b[:, :])
+
+        a = torch.randint(-3, 4, (32, 16, 32), device=DEVICE).float()
+        b = torch.randint(-3, 4, (32, 1), device=DEVICE).float()
+        zeros = torch.ones(32, device=DEVICE)
+        out = torch.full((32, 16, 32), -1.0, device=DEVICE)
+        output_only(
+            helion.kernel(static_shapes=True)(rows_by_a_column),
+            (a, b, zeros, out),
+            block_sizes=[1, 2, 8],
+            flatten_loops=[True],
+            num_warps=4,
+        )
+        self.assertTrue(torch.equal(out, (a @ b).expand(32, 16, 32)))
+
+    @skipIfXPU("min_dot_size pads the column, and _pad_tensor takes no batch")
+    @onlyBackends(["triton"])
+    def test_a_column_that_only_a_launch_knows(self):
+        """One code serves all sizes, with one column and with several."""
+
+        def columns_of_a_slice(a, b, out):
+            for i in hl.tile(a.size(1)):
+                product = torch.baddbmm(out[:, i, :], a[:, i, :], b[:, :, :])
+                out[:, i, :] = product
+
+        def columns_of_a_fixed_tile(a, b, out):
+            for h, i, j in hl.tile(
+                [a.size(0), a.size(1), b.size(2)],
+                block_size=[None, None, (b.size(2) + 3) // 4],
+            ):
+                out[h, i, j] = torch.baddbmm(out[h, i, j], a[h, i, :], b[h, :, j])
+
+        one = [(16, 32, 1), (16, 64, 1), (4, 32, 1)]
+        for fn, blocks, sizes in (
+            (columns_of_a_slice, [16], [(4, 32, 3), *one, (16, 32, 8)]),
+            # (A tile of one element in the first call would fix the size of the grid.)
+            (columns_of_a_fixed_tile, [16, 16], [(16, 32, 8), *one, (4, 32, 3)]),
+        ):
+            config = helion.Config(block_sizes=blocks, num_warps=4)
+            kernel = helion.kernel(static_shapes=False, config=config)(fn)
+            for size in sizes:
+                with self.subTest(kernel=fn.__name__, size=size):
+                    h, k, n = size
+                    a = torch.randint(-3, 4, (h, 16, k), device=DEVICE).float()
+                    b = torch.randint(-3, 4, (h, k, n), device=DEVICE).float()
+                    out = torch.ones(h, 16, n, device=DEVICE)
+                    kernel(a, b, out)
+                    self.assertTrue(torch.equal(out, 1 + a @ b))
+                    if fn is columns_of_a_slice and not in_ref_eager_mode():
+                        self.assertEqual(len(kernel._bound_kernels), 1)
 
 
 if __name__ == "__main__":

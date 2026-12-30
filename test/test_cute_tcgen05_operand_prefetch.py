@@ -24,6 +24,7 @@ from __future__ import annotations
 import ast
 import functools
 import types
+from typing import TYPE_CHECKING
 from unittest import mock
 
 import pytest
@@ -47,6 +48,9 @@ import helion.language as hl
 from helion.runtime.cute.host_wrappers.context import HostWrapperContext
 from helion.runtime.cute.host_wrappers.tcgen05 import emit_d_tma
 from helion.runtime.cute.launch_descriptor import wrapper_plan_bakes_tensor_shapes
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
 
@@ -808,6 +812,216 @@ def test_a_k_major_operand_transposed_inside_the_kernel_warms_its_source_rows() 
     ) in code
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _merged_heads_mm_into(o: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
+    """The heads of an attention output times the rows of ``w``, which hold one
+    part per head: ``o.transpose(0, 1).flatten(1) @ w.T``."""
+    h, m, d = o.shape
+    n = w.shape[0]
+    h = hl.specialize(h)
+    parts = w.view(n, h, d)
+    for rows, cols in hl.tile((m, n)):
+        acc = hl.zeros((rows, cols), dtype=torch.float32)
+        for head in hl.grid(h):
+            for inner in hl.tile(d):
+                acc = torch.addmm(acc, o[head, rows, inner], parts[cols, head, inner].T)
+        out[rows, cols] = acc.to(out.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _one_matrix_mm_into(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
+    _, m, k = x.shape
+    n = w.shape[0]
+    for rows, cols in hl.tile((m, n)):
+        acc = hl.zeros((rows, cols), dtype=torch.float32)
+        for inner in hl.tile(k):
+            acc = torch.addmm(acc, x[0, rows, inner], w[cols, inner].T)
+        out[rows, cols] = acc.to(out.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _head_rows_mm_into(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
+    """``x @ w.flatten(0, 1).T`` per head, less the mean of each head."""
+    m, k = x.shape
+    h, d, _ = w.shape
+    for rows, head in hl.tile((m, h), block_size=[None, 1]):
+        acc = hl.zeros([rows, d], dtype=torch.float32)
+        for inner in hl.tile(k):
+            acc = torch.addmm(acc, x[rows, inner], w[head.begin, :, inner].T)
+        out[rows, head.begin, :] = (acc - acc.mean(-1)[:, None]).to(out.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _row_mean_mm_into(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
+    m, k = x.shape
+    for rows in hl.tile(m):
+        acc = hl.zeros([rows, w.shape[0]], dtype=torch.float32)
+        for inner in hl.tile(k):
+            acc = torch.addmm(acc, x[rows, inner], w[:, inner].T)
+        out[rows, :] = (acc - acc.mean(-1)[:, None]).to(out.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _two_slots_mm_into(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
+    m, k = x.shape
+    n, _, _ = w.shape
+    for rows, cols in hl.tile((m, n)):
+        first = hl.zeros((rows, cols), dtype=torch.float32)
+        second = hl.zeros((rows, cols), dtype=torch.float32)
+        for inner in hl.tile(k):
+            part = x[rows, inner]
+            first = torch.addmm(first, part, w[cols, 0, inner].T)
+            second = torch.addmm(second, part, w[cols, 1, inner].T)
+        out[rows, cols] = (first * torch.sigmoid(second)).to(out.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _relu_mm_into(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
+    m, k = x.shape
+    n = w.shape[1]
+    for rows, cols in hl.tile((m, n)):
+        acc = hl.zeros((rows, cols), dtype=torch.float32)
+        for inner in hl.tile(k):
+            acc = torch.addmm(acc, x[rows, inner], torch.relu(w[inner, cols]))
+        out[rows, cols] = acc.to(out.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _relu_transposed_mm_into(
+    x: torch.Tensor, w: torch.Tensor, out: torch.Tensor
+) -> None:
+    m, k = x.shape
+    n = w.shape[0]
+    for rows, cols in hl.tile((m, n)):
+        acc = hl.zeros((rows, cols), dtype=torch.float32)
+        for inner in hl.tile(k):
+            acc = torch.addmm(acc, x[rows, inner], torch.relu(w[cols, inner]).T)
+        out[rows, cols] = acc.to(out.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _batched_grads_into(dy: torch.Tensor, x: torch.Tensor, out: torch.Tensor) -> None:
+    """The rows of K are ``dy[0, 0]``, ``dy[1, 0]``, ..., ``dy[0, 1]``, ..."""
+    s, b, n = dy.shape
+    b = hl.specialize(b)
+    for rows, cols in hl.tile((n, x.size(2))):
+        acc = hl.zeros((rows, cols), dtype=torch.float32)
+        for batch in hl.grid(b):
+            for inner in hl.tile(s):
+                part = x[inner, batch, cols]
+                acc = torch.addmm(acc, dy[inner, batch, rows].T, part)
+        out[rows, cols] = acc.to(out.dtype)
+
+
+def _prefetches(
+    kernel: Callable[..., object], *shapes: tuple[int, ...], seed: int | None = None
+) -> str:
+    """The prefetches of ``kernel``, their row indices and the turns of the tiles
+    that share rows, at its default config or at a seed."""
+    with gb300_target(), forbid_cuda_work():
+        bound = kernel._bind_isolated(
+            tuple(torch.empty(shape, dtype=torch.bfloat16) for shape in shapes)
+        )
+        spec = bound.config_spec
+        code = bound.to_code(
+            spec.default_config() if seed is None else spec.compiler_seed_configs[seed]
+        )
+    return "\n".join(
+        line
+        for line in code.splitlines()
+        if "arch.prefetch((" in line
+        or "tcgen05_l2_pf_index" in line
+        or "tcgen05_l2_tma_pf_first" in line
+    )
+
+
+def test_a_slice_prefetches_its_own_rows() -> None:
+    """The rows of ``o[head, rows, inner]`` step stride 1. With stride 0, that of
+    the heads, the prefetch addressed up to 0.5 GB past ``o`` of [12, 2048, 64].
+    Times 768 rows it took 119 us on GB300 instead of 4.1."""
+    # The first CTAs warm the rows. A head holds one line of each.
+    code = _prefetches(_merged_heads_mm_into, (12, 2048, 64), (768, 768), (2048, 768))
+    line = "cutlass.Int32(tcgen05_l2_warm_line)"
+    for row, rows, heads in (
+        ("o.iterator + tcgen05_l2_warm_row", 1, 0),
+        ("parts.iterator + (tcgen05_l2_warm_row - cutlass.Int32(2048))", 0, 1),
+    ):
+        tensor = row.split(".", 1)[0]
+        assert (
+            f"{row} * cutlass.Int64({tensor}.layout.stride[{rows}]) + "
+            f"cutlass.Int64({tensor}.layout.stride[{heads}]) * "
+            f"_helion_tc_pro.floordiv_nonneg({line}, 1) + "
+            f"cutlass.Int32(64) * _helion_tc_pro.mod_nonneg({line}, 1))"
+        ) in code
+
+    # Each tile prefetches its rows. A head holds two lines of each.
+    code = _prefetches(_merged_heads_mm_into, (4, 1024, 128), (512, 512), (1024, 512))
+    assert (
+        "tcgen05_l2_pf_index * cutlass.Int64(o.layout.stride[1]) + "
+        "cutlass.Int64(o.layout.stride[0]) * "
+        "_helion_tc_pro.floordiv_nonneg(tcgen05_l2_pf_k, 2) + "
+        "cutlass.Int32(64) * _helion_tc_pro.mod_nonneg(tcgen05_l2_pf_k, 2))"
+    ) in code
+
+    # Lines of 64 values straddle heads of 40.
+    assert not _prefetches(_merged_heads_mm_into, (8, 512, 40), (256, 320), (512, 256))
+
+    code = _prefetches(_one_matrix_mm_into, (1, 4096, 1024), (768, 1024), (4096, 768))
+    assert "tcgen05_l2_warm_row * cutlass.Int64(x.layout.stride[1])" in code
+
+
+def test_a_slice_of_w_prefetches_the_rows_of_its_tile() -> None:
+    # Head 1 of [8, 128, 256] starts at row 128. The tile offset counts heads.
+    shapes = ((512, 256), (8, 128, 256), (512, 8, 128))
+    code = _prefetches(_head_rows_mm_into, *shapes, seed=2)
+    assert "w.iterator + tcgen05_l2_pf_index_1 * cutlass.Int64(w.layout.stride[1])" in (
+        code
+    )
+    assert (
+        "tcgen05_l2_pf_index_1 = tile_offset_1 * cutlass.Int32(128) + "
+        "tcgen05_l2_pf_rank * cutlass.Int32(128) + tcgen05_l2_pf_row_1"
+    ) in code
+
+    # The 16 tiles that share rows of ``x`` prefetch every fourth k-block each.
+    # (With the head's number for the row, all 16 took the same ones.)
+    shapes = ((2048, 1024), (16, 64, 1024), (2048, 16, 64))
+    code = _prefetches(_head_rows_mm_into, *shapes, seed=1)
+    assert (
+        "tcgen05_l2_tma_pf_first = _helion_tc_pro.mod_nonneg("
+        "_helion_tc_pro.floordiv_nonneg(tile_offset_1 * cutlass.Int32(64), 64), 4)"
+    ) in code
+
+    # ``w[:, inner].T`` steps its rows by stride 0, not by that of K.
+    code = _prefetches(_row_mean_mm_into, (512, 256), (128, 256), (512, 128), seed=0)
+    assert " * cutlass.Int64(w.layout.stride[0]) + cutlass.Int32(64)" in code
+    assert "w.layout.stride[1]" not in code
+
+    # ``w[cols, 0, inner].T`` and ``w[cols, 1, inner].T``
+    shapes = ((512, 512), (256, 2, 512), (512, 256))
+    code = _prefetches(_two_slots_mm_into, *shapes, seed=0)
+    assert " * cutlass.Int64(w.layout.stride[0]) + cutlass.Int32(64)" in code
+    assert "w.layout.stride[1]" not in code
+
+
+def test_rows_of_k_in_several_batches_have_no_prefetch() -> None:
+    # Row 65 of the product's K is dy[0, 1], and no one stride leads there.
+    for shape in ((64, 4, 512), (80, 2, 512)):
+        assert not _prefetches(_batched_grads_into, shape, shape, (512, 512), seed=0)
+
+
+def test_a_computed_operand_prefetches_only_contiguous_rows() -> None:
+    # The kernel writes the tile of relu(w) by rows of K, but w is stored by
+    # rows of N. Its address stepped N as if it were K.
+    shapes = ((512, 512), (512, 512), (512, 512))
+    assert not _prefetches(_relu_mm_into, *shapes)
+    assert _prefetches(plain_mm_into, *shapes)
+    # The rows of w[cols, inner] step stride 0. A step of stride 1, that of K,
+    # fetched the head of w for every tile.
+    code = _prefetches(_relu_transposed_mm_into, *shapes)
+    assert "w.layout.stride[0]" in code
+    assert "w.layout.stride[1]" not in code
+
+
 def _warmup_plan(
     m: int,
     n: int,
@@ -830,6 +1044,7 @@ def _warmup_plan(
         k_total_size=k,
         m_size=m,
         n_size=n,
+        analysis=None,
     )
 
 
@@ -1390,6 +1605,7 @@ def test_tma_clipped_n_edge_and_m_paired_tma_l2_prefetch() -> None:
         n_offset_var="tile_offset_1",
         tcgen05_cluster_m=4,
         tcgen05_is_two_cta=True,
+        rhs_operand=types.SimpleNamespace(rhs_fixed_n=None),
     )
     fake_args = _InitialPrefetchTmaArgs(
         tma_warp="tma_warp",
@@ -1658,6 +1874,11 @@ def test_tma_clipped_edges_excludes_size_one_extents_and_dynamic_d_extents() -> 
     for d_extents, extra, expected_layout in (
         ([1, 256], {}, "cute.make_layout((cutlass.Int32(1), 256),"),
         ([256, 1], {}, "cute.make_layout((256, cutlass.Int32(1)),"),
+        (
+            [1, 128],
+            {"d_flat_view": {"shape": [1, 128], "stride_dims": [0, 1]}},
+            "cute.make_layout((cutlass.Int32(1), 128),",
+        ),
         (
             [1, 256],
             {"d_leading_passthrough": True},

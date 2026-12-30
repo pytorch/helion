@@ -70,7 +70,9 @@ from ..strategies import TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY
 from ..strategies import TCGEN05_WARP_SPEC_STORE_WARPS_KEY
 from ..strategies import Tcgen05LayoutStrategy
 from ..strategies import Tcgen05PersistenceModel
+from ..strategies import layout_overrides_from_config
 from ..strategies import tcgen05_explicit_epilogue_tile_supported
+from ..tcgen05.knobs import epi_subtile_n_knob
 from ..tcgen05_constants import TCGEN05_ACC_WAIT_PLACEMENT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_ACC_WAIT_PLACEMENT_SUBTILE_LOOP
 from ..tcgen05_constants import TCGEN05_ALIGNED_N_CLIPPED_MIN_GAIN
@@ -824,7 +826,8 @@ def region_has_ring_aux(state: CuteTcgen05Config, region: int) -> bool:
 def producer_ring_aux_mask_only(state: CuteTcgen05Config) -> bool:
     """Whether the kernel's exact-shape operands are all excluded from the
     producer-warp ``tma`` ring (``stages_through_smem_ring``, which excludes
-    boolean masks and rank-3 tensors even though ``epi_tma`` stages them)."""
+    boolean masks and rank-3 tensors even though ``epi_tma`` stages them, or
+    ``aux_tensor.one_store_reads``)."""
     rowvec = state.rowvec_aux_facts
     return (
         rowvec is not None
@@ -2908,7 +2911,53 @@ def _config_is_two_cta_mma(
     )
 
 
+def radix_store_renders(state: CuteTcgen05Config, config: dict[str, object]) -> bool:
+    """Whether ``config``'s tile stores through the product's view/permute
+    (``RadixStoreLayout.renders``) over whole k-blocks; True without one."""
+    tiles = _matmul_config_tiles(state, config)
+    extents = state.matmul_compile_time_static_extents
+    if state.matmul_radix_store is None or tiles is None or extents is None:
+        return True
+    layout, element_bytes = state.matmul_radix_store
+    bm, bn, bk = cast("tuple[int, int, int]", tiles)
+    overrides = layout_overrides_from_config(config)
+    return cast("int", extents[2]) % bk == 0 and layout.renders(
+        bm,
+        cast("int", config.get(TILE_N_KEY) or bn),
+        two_cta=_config_is_two_cta_mma(
+            state,
+            config,
+            bm=bm,
+            cluster_m=cast("int", config.get("tcgen05_cluster_m", 1)),
+        ),
+        element_bytes=element_bytes,
+        subtile=(
+            overrides.epi_tile_m,
+            overrides.epi_tile_n or epi_subtile_n_knob(config),
+        ),
+    )
+
+
 PROLOGUE_PERSISTENT_PID_REASON = "operand prologues lower on persistent schedules"
+
+
+def one_cta_prologue_edges(state: CuteTcgen05Config) -> bool:
+    """The transform stays in the input TMA box and has no separate stores, and
+    the epilogue stores its tile in place."""
+    return (
+        state.prologue_active
+        and state.matmul_stores_tiles
+        and state.prologue_side in ("A", "B")
+        and state.prologue_raw_mode == "inplace"
+        and not state.prologue_is_batched
+        and not state.prologue_paired_k
+        and not state.prologue_has_side_store
+        and not state.prologue_side_2d_modes
+        and not state.a_side_k_reduction
+        and not state.swap_ab
+        and not state.has_reduction_sink
+        and not state.aux_kernel_detected
+    )
 
 
 def prologue_tile_bounds_admit_persistent(state: CuteTcgen05Config) -> bool:

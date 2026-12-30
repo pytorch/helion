@@ -225,6 +225,9 @@ class PatternSearch(PopulationBasedSearch):
         if initial_population_strategy is None:
             initial_population_strategy = InitialPopulationStrategy.FROM_RANDOM
         self.initial_population_strategy = initial_population_strategy
+        self.starts_from_earlier_winners: bool = (
+            initial_population_strategy == InitialPopulationStrategy.FROM_RANDOM
+        )
         self.best_available_pad_random = best_available_pad_random
         self.copies = copies
         self.max_generations = max_generations
@@ -518,11 +521,7 @@ class PatternSearch(PopulationBasedSearch):
         # pruning into the final-pick verification candidate pool.
         self.capture_compiler_seed_members(self.population)
         self.population.sort(key=performance)
-        starting_points = []
-        # One path per kernel: an initial population keeps its source aliases.
-        for member in self._one_member_per_kernel(self.population)[: self.copies]:
-            if math.isfinite(member.perf):  # filter failed compiles
-                starting_points.append(member)
+        starting_points = self._starting_members()
         self.log(
             f"Initial random population of {len(self.population)}, {len(starting_points)} starting points:",
             self.statistics,
@@ -573,6 +572,43 @@ class PatternSearch(PopulationBasedSearch):
 
         # Final verification, finishing phase, and (TPU-only) final-pick re-rank.
         return self._finalize()
+
+    def _hold_earlier_winners(
+        self, winners: Sequence[Config], members: Sequence[PopulationMember]
+    ) -> None:
+        # Pinned as the seeds are, but not with them: a pin takes time for the final
+        # selection, and would take it from the first batch.
+        pinned = ConfigSet(winners)
+        self.pin_finalist_configs(winners)
+        # (that batch recorded those that it held without a pin)
+        self._settle_benchmarked_members(
+            [member for member in members if member.config in pinned], members
+        )
+
+    def _starting_members(self) -> list[PopulationMember]:
+        """The members of the sorted population that a search path starts from.
+
+        They are the ``copies`` fastest of the search's own, one for each kernel (an
+        initial population keeps its source aliases), and then the fastest of those
+        that only an earlier search gave it. With ``copies=2``::
+
+            3.1 us  an earlier winner   starts a path
+            3.2 us  another one
+            3.4 us  a seed              starts a path
+            3.5 us  a random config     starts a path
+
+        With the two fastest alone the search would go on from where earlier ones
+        ended, and from nowhere else."""
+        given = {id(member) for member in self._given_by_earlier_searches}
+        own = [member for member in self.population if id(member) not in given]
+        starts = self._one_member_per_kernel(own)[: self.copies]
+        winner = next((m for m in self.population if id(m) in given), None)
+        if winner is not None:
+            # (none where another start holds its code)
+            kernels = self._one_member_per_kernel([*starts, winner])
+            if len(kernels) > len(starts):
+                starts.append(winner)
+        return [member for member in starts if math.isfinite(member.perf)]
 
     def _pattern_search_from(
         self, current: PopulationMember, visited: MutableSet[Config]

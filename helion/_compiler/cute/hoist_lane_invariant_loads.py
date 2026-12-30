@@ -133,12 +133,15 @@ and only integers move, so the results are unchanged bit for bit.
 from __future__ import annotations
 
 import ast
+from functools import partial
 from typing import TYPE_CHECKING
 from typing import TypeGuard
 
 from ..ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
+from ..ast_read_writes import binding_names
 from ..ast_read_writes import binding_targets
 from ._ast_pass_utils import _FOLD_DOT_HELPER
+from ._ast_pass_utils import COMPARISON_CALLS
 from ._ast_pass_utils import _is_proven_relocatable_call
 from ._ast_pass_utils import call_path_str
 from ._ast_pass_utils import deep_clone
@@ -151,6 +154,7 @@ from ._ast_pass_utils import resolve_alias
 from ._ast_pass_utils import tensor_roots_may_alias
 from .address_maps import _LOOP_CALLS
 from .cache_policy_loads import PACKET_LOAD_HELPERS
+from .chunk_lanes import loads_integer
 from .dtypes import CUTLASS_INTEGER_TYPE_NAMES
 from .fuse_two_pass_loads import _is_store_call
 from .fuse_two_pass_loads import _tensor_arg_roots
@@ -158,6 +162,7 @@ from .hoist_lane_invariant_reductions import _is_atomic_call
 from .hoist_lane_invariant_reductions import _is_private_store_staging_append
 from .hoist_lane_invariant_reductions import _mutation_roots
 from .hoist_lane_invariant_reductions import _rmem_declaration
+from .packet_access import PERSISTENT_BRANCH_VEC_LOAD
 from .packet_access import call_write_roots
 from .packet_access import match_packet_access
 from .packet_access import store_pointer
@@ -217,14 +222,20 @@ class _Context:
         rmem_names: set[str],
         integer_names: Collection[str],
         float_names: Collection[str],
+        indexed_lanes: Collection[str] | None,
+        only_loaded: Collection[str],
     ) -> None:
         self.body = body
+        # The lanes whose loops give up loads; None for all.
+        self.indexed_lanes = indexed_lanes
         self.tensor_names = set(tensor_dtypes)
-        # The integer and boolean tensors, the only ones whose loads move.
+        # The integer and boolean tensors, the only ones whose loads move, with
+        # ``indexed_lanes`` those that the kernel never writes.
         self.integer_tensors = {
             name
             for name, dtype in tensor_dtypes.items()
             if dtype in CUTLASS_INTEGER_TYPE_NAMES
+            and (indexed_lanes is None or name in only_loaded)
         }
         self.disjoint = set(proven_disjoint_tensor_pairs)
         self.rename_groups = rename_groups
@@ -243,6 +254,12 @@ class _Context:
     def canonical(self, names: set[str]) -> set[str]:
         return {resolve_alias(name, self.rename_groups) for name in names}
 
+    def takes(self, loop: ast.For) -> bool:
+        """Whether the lane loop ``loop`` may give up loads."""
+        return self.indexed_lanes is None or (
+            isinstance(loop.target, ast.Name) and loop.target.id in self.indexed_lanes
+        )
+
     def integral_names(self) -> set[str]:
         """``integral_bound_names`` of the kernel body, computed on first use."""
         if self._integral_names is None:
@@ -253,8 +270,18 @@ class _Context:
                 integer_tensors=self.integer_tensors,
                 rename_groups=self.rename_groups,
                 integer_tables=self.integer_tables,
+                comparisons=self.indexed_lanes is not None,
             )
         return self._integral_names
+
+    def integral(self, node: ast.expr, known: set[str]) -> bool:
+        """``_integral`` with the names ``known``, for the lanes of this pass."""
+        return _integral(
+            node,
+            known,
+            self.integer_tensors,
+            comparisons=self.indexed_lanes is not None,
+        )
 
     def trace_lists(self) -> set[str]:
         """``_trace_lists`` of the kernel body and the statements moved out of
@@ -280,6 +307,7 @@ def integral_bound_names(
     integer_tables: Collection[str] = (),
     integer_value: Callable[[ast.expr, set[str], set[str]], bool] | None = None,
     nodes: Collection[ast.AST] | None = None,
+    comparisons: bool = False,
 ) -> set[str]:
     """The names that hold an integer or a boolean wherever the kernel reads
     them: the constexprs and integer parameters (``integer_names``) it does
@@ -287,8 +315,9 @@ def integral_bound_names(
     group's included, is integral or a loop over a ``range``.  A name bound
     any other way (a tuple target, a loop over anything else) or sharing a
     rename group with a float parameter is not. With ``nodes``, inspect only
-    those bindings, which lets callers analyze one Python scope."""
-    is_integer = _integral if integer_value is None else integer_value
+    those bindings, which lets callers analyze one Python scope.  ``comparisons``
+    is ``_integral``'s."""
+    is_integer = integer_value or partial(_integral, comparisons=comparisons)
     module = ast.Module(body=body, type_ignores=[])
     values: dict[str, list[ast.expr]] = {}
     bound: set[int] = set()
@@ -459,6 +488,7 @@ def _loop_admits_hoisting(
                 or (tables and _policy_load(node) is not None)
                 or _is_private_store_staging_append(node)
                 or path in _LOOP_CALLS
+                or path == PERSISTENT_BRANCH_VEC_LOAD
                 or _trace_list_append(node, lists) is not None
             ):
                 return None
@@ -506,6 +536,7 @@ def _hoist_from_loop(loop: ast.For, ctx: _Context) -> list[ast.stmt]:
     if (
         getattr(loop, HELION_LANE_LOOP_VAR_ATTR, None) is None
         or loop_extent(loop, minimum=2) is None
+        or not ctx.takes(loop)
     ):
         return [loop]
     store_roots = _loop_admits_hoisting(loop, ctx)
@@ -599,11 +630,7 @@ def _only_integers_become_invariant(
                 else node.target
             )
             node = ast.BinOp(left=target, op=node.op, right=node.value)
-        if (
-            _rounds(node)
-            and made_invariant(node)
-            and not _integral(node, integral, ctx.integer_tensors)
-        ):
+        if _rounds(node) and made_invariant(node) and not ctx.integral(node, integral):
             return False
     return True
 
@@ -897,13 +924,25 @@ def _memory_subscript(node: ast.AST) -> TypeGuard[ast.Subscript]:
     )
 
 
-def _integral(node: ast.expr, integral: set[str], integer_tensors: set[str]) -> bool:
+def _integral(
+    node: ast.expr,
+    integral: set[str],
+    integer_tensors: set[str],
+    *,
+    comparisons: bool = False,
+) -> bool:
     """Whether ``node`` yields an integer or a boolean: an ``integral`` name,
     an integer literal, an integer or boolean conversion (whatever it
     converts: arithmetic inside it is checked as its own operation), a load
     of ``integer_tensors`` or a scalar ``cute.arch.load`` of an integer
     carrier, an address, or integer arithmetic (an operator or a call that
-    computes one, ``_binary``), comparisons and selects over such values."""
+    computes one, ``_binary``), comparisons (with ``comparisons``
+    ``operator.lt(n, 0)`` too, how a mask or ``torch.where`` spells one, and loads
+    with a cache policy) and selects over such values."""
+
+    def whole(value: ast.expr) -> bool:
+        return _integral(value, integral, integer_tensors, comparisons=comparisons)
+
     if isinstance(node, ast.Constant):
         return type(node.value) in (int, bool)
     if isinstance(node, ast.Name):
@@ -917,32 +956,31 @@ def _integral(node: ast.expr, integral: set[str], integer_tensors: set[str]) -> 
     if access is not None and access.kind == "arch_load":
         # A scalar ``cute.arch.load`` yields the carrier type it names.
         return access.carrier in CUTLASS_INTEGER_TYPE_NAMES
+    if comparisons and isinstance(node, ast.Call):
+        if call_path_str(node.func) in COMPARISON_CALLS:
+            return all(map(whole, node.args))
+        if loads_integer(node, integer_tensors):
+            return True
     if (binary := _binary(node)) is not None:
         op, left, right = binary
         if isinstance(op, (ast.Add, ast.Sub)) and _is_pointer(
             left, integral, integer_tensors
         ):
             # An address: a tensor's iterator plus integer offsets.
-            return _integral(right, integral, integer_tensors)
+            return whole(right)
         return isinstance(op, _INTEGER_OPERATORS) and all(
-            _integral(side, integral, integer_tensors) for side in (left, right)
+            whole(side) for side in (left, right)
         )
     if isinstance(node, ast.UnaryOp):
         return isinstance(node.op, (ast.Not, ast.Invert, ast.USub, ast.UAdd)) and (
-            _integral(node.operand, integral, integer_tensors)
+            whole(node.operand)
         )
     if isinstance(node, ast.Compare):
-        return all(
-            _integral(operand, integral, integer_tensors)
-            for operand in (node.left, *node.comparators)
-        )
+        return all(whole(operand) for operand in (node.left, *node.comparators))
     if isinstance(node, ast.BoolOp):
-        return all(_integral(value, integral, integer_tensors) for value in node.values)
+        return all(whole(value) for value in node.values)
     if isinstance(node, ast.IfExp):
-        return all(
-            _integral(part, integral, integer_tensors)
-            for part in (node.test, node.body, node.orelse)
-        )
+        return all(whole(part) for part in (node.test, node.body, node.orelse))
     # Launch coordinates, layout strides and loads of integer tensors.
     return _integer_expression(node, "", integral, integer_tensors=integer_tensors)
 
@@ -1062,8 +1100,8 @@ def _table_integral(value: ast.expr, known: set[str], ctx: _Context) -> bool:
         and len(value.args) == 2
         and not value.keywords
     ):
-        return all(_integral(arg, known, ctx.integer_tensors) for arg in value.args)
-    return _integral(value, known, ctx.integer_tensors)
+        return all(ctx.integral(arg, known) for arg in value.args)
+    return ctx.integral(value, known)
 
 
 def _trace_lists(body: list[ast.stmt]) -> set[str]:
@@ -1105,15 +1143,9 @@ def _integer_arithmetic(
         not _float_valued(value)
         and not any(_memory_subscript(node) for node in ast.walk(value))
         and (
-            _table_integral(value, known, ctx)
-            if tables
-            else _integral(value, known, ctx.integer_tensors)
+            _table_integral(value, known, ctx) if tables else ctx.integral(value, known)
         )
-        and all(
-            _integral(node, known, ctx.integer_tensors)
-            for node in ast.walk(value)
-            if _rounds(node)
-        )
+        and all(ctx.integral(node, known) for node in ast.walk(value) if _rounds(node))
     )
 
 
@@ -1280,6 +1312,7 @@ def _tabulate_inner_loads(outer: ast.For, ctx: _Context) -> list[ast.stmt]:
             and isinstance(stmt.target, ast.Name)
             and (lane_extent := loop_extent(stmt, kinds=("constexpr",), minimum=1))
             is not None
+            and ctx.takes(stmt)
         ):
             continue
         lane = stmt.target.id
@@ -1453,6 +1486,60 @@ def _tabulate_inner_loads(outer: ast.For, ctx: _Context) -> list[ast.stmt]:
     return [*used, *tables, outer]
 
 
+def _drop_repeated_loads(body: list[ast.stmt], ctx: _Context) -> list[ast.stmt]:
+    """``body`` without the scalar integer loads it makes again: each sweep of
+    a row gives up the same base::
+
+        base = (idx.iterator + ...).load()
+        for synthetic_lane_1 in range_constexpr(8):
+            ...  # the mean
+        base = (idx.iterator + ...).load()  # dropped
+        for synthetic_lane_1 in range_constexpr(8):
+            ...  # the variance
+
+    The kernel never writes the loaded tensors (``ctx.integer_tensors``), and no
+    statement in between writes the name or a name of the address, so ``base``
+    holds the value.  An address that reads an element of a name (``offsets[0]``)
+    is not followed: another name may write it."""
+
+    def read_only(pointer: ast.AST) -> bool:
+        roots = _address_roots(pointer, ctx.tensor_names)
+        return (
+            not any(
+                isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)
+                for node in ast.walk(pointer)
+            )
+            and roots is not None
+            and roots <= ctx.integer_tensors
+        )
+
+    # Each name a load assigned: the value's text, and the names it reads.
+    held: dict[str, tuple[str, set[str]]] = {}
+    kept: list[ast.stmt] = []
+    for stmt in body:
+        loaded = None
+        if (assignment := name_assignment(stmt)) is not None:
+            name, value = assignment
+            pointer = _scalar_load_pointer(value)
+            if pointer is not None and read_only(pointer):
+                reads = ctx.canonical(names_read(value))
+                if resolve_alias(name, ctx.rename_groups) not in reads:
+                    loaded = name, ast.unparse(value), reads
+                    if held.get(name, ("",))[0] == loaded[1]:
+                        continue
+        writes = ctx.canonical(binding_names(stmt) | _mutation_roots(stmt))
+        held = {
+            name: (text, reads)
+            for name, (text, reads) in held.items()
+            if resolve_alias(name, ctx.rename_groups) not in writes
+            and not reads & writes
+        }
+        if loaded is not None:
+            held[loaded[0]] = loaded[1:]
+        kept.append(stmt)
+    return kept
+
+
 def _rewrite(body: list[ast.stmt], ctx: _Context) -> list[ast.stmt]:
     result: list[ast.stmt] = []
     for stmt in body:
@@ -1481,11 +1568,16 @@ def hoist_lane_invariant_loads(
     rename_groups: Mapping[str, str] | None = None,
     integer_names: Collection[str] = (),
     float_names: Collection[str] = (),
+    indexed_lanes: Collection[str] | None = None,
+    only_loaded: Collection[str] = (),
 ) -> list[ast.stmt]:
     """Move lane-invariant integer loads in front of their lane loops (see
-    the module docstring).  ``integer_names`` and ``float_names`` are the
-    kernel's integer and float names that ``body`` reads without assigning
-    them: constexprs and parameters."""
+    the module docstring).  With ``indexed_lanes``, only the loops over these
+    give up loads, those of the tensors ``only_loaded``, which the kernel never
+    writes, and one load of each base is kept (``_drop_repeated_loads``).
+    ``integer_names`` and ``float_names`` are the kernel's integer and float
+    names that ``body`` reads without assigning them: constexprs and
+    parameters."""
     rmem_names = {
         declaration[0]
         for node in ast.walk(ast.Module(body=body, type_ignores=[]))
@@ -1500,5 +1592,8 @@ def hoist_lane_invariant_loads(
         rmem_names,
         integer_names,
         float_names,
+        indexed_lanes,
+        only_loaded,
     )
-    return _rewrite(body, ctx)
+    result = _rewrite(body, ctx)
+    return result if indexed_lanes is None else _drop_repeated_loads(result, ctx)

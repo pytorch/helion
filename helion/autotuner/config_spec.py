@@ -717,7 +717,7 @@ class MemoryOpFact(NamedTuple):
     # ``table[ids[tile], :]``, k for k ids per token. Such an op is addressed once per index
     # element, however long the gathered axis is, so its footprint is this, not
     # ``subscript_extents`` or ``accessed_numel``. A scalar subscript selects one element, a
-    # grid index included (``subscript_extents`` charges other ops a grid index's whole axis).
+    # grid index included.
     # ``None`` for any other op, and for a region without such a numel: one that is not linear
     # in a tunable block size (a size of ``tile // 2``, or two index tensors over one tile), or
     # one that depends on a registered tunable.
@@ -773,6 +773,9 @@ class MemoryOpFact(NamedTuple):
     #   store-value-of-a-tiles-block-over-a-whole-dim). An operand's dim of
     #   one element broadcasts, and is no such dim.
     relied_block_ids: tuple[int, ...] = ()
+    # For a region sized by registered tunables, the initial width for
+    # warp selection. Other widths must still fit the register budget.
+    default_gather_numel: int | None = None
 
 
 class AccumulatorFact(NamedTuple):
@@ -1302,6 +1305,9 @@ class CompilerSeeds:
     # default; no other search reads them. They are part of the
     # persistent cache identity (``cache_fingerprint_hash``).
     autotuner_lead_seeds: list[helion.Config] = dataclasses.field(default_factory=list)
+    # Seeds that a heuristic leaves to the backend's postprocessing, which plants them
+    # behind those of every other family.
+    later_seeds: list[helion.Config] = dataclasses.field(default_factory=list)
     # Set by the CuTe seed postprocessing when the compiler seeds held
     # seeds of the gathered pipeline (``cute_collective_compute``
     # ``"tma_gather"``), whether or not it kept them: the pipeline's knobs
@@ -1437,6 +1443,9 @@ class ConfigSpec:
         # another dim, so any number of threads can take it, on an axis of its own or
         # on that of another one of them (``plan_axis_partner``).
         self.cute_packed_slices: frozenset[int] = frozenset()
+        # CuTe: the full slices that a kernel scans, where threads can hold runs of
+        # their elements (``cute.packet_scans``).
+        self.cute_packet_scan_block_ids: frozenset[int] = frozenset()
         # Non-reduction tiles that execute simultaneously. Sibling loops and
         # separate roots reuse physical axes during CuTe launch planning.
         # Their paths (``cute_tile_loop_paths``), each with the reduction
@@ -1561,6 +1570,12 @@ class ConfigSpec:
         # Device-IR facts enable this only for plausible in-place 16-bit state
         # updates. Generated-AST matching is stricter and remains authoritative.
         self.cute_resident_reduction_blocks: set[int] = set()
+        # Whether such a row loop loads a value of the row's own, which
+        # ``cute_reduction_row_values`` keeps in the stage or in registers.
+        self.cute_resident_row_values = False
+        # Whether it loads something for each row alike, which
+        # ``cute_reduction_repeated_loads`` loads once per row or per block.
+        self.cute_resident_repeated_loads = False
         self.cute_sequence_reduction_blocks: set[int] = set()
         # Persistent reduction blocks whose device IR admits the register-tile
         # lane nesting and whose extent is static (``DeviceIR`` fills this in;
@@ -1689,6 +1704,10 @@ class ConfigSpec:
         # ``cute_vloop_sink`` and ``cute_lane_unroll`` (the gather's packet
         # loads) at every extent (``lane_gather_stores``).
         self.cute_lane_gather_store_sites = False
+        # Set by DeviceIR analysis: static shapes and no matmul.  A config of such
+        # a kernel may have ``cute_staged_load``.  A binding that has no use for it
+        # drops it.
+        self.cute_staged_load_accepted = False
         # Set by DeviceIR analysis: a load of a tensor whose stride-1
         # dimension a tile indexes other than the tile on the stride-1
         # dimension of a store of the same graph (a transposing copy), the
@@ -1696,6 +1715,11 @@ class ConfigSpec:
         # static shapes and without a matmul: ``cute_staged_load`` is tunable
         # (``transposed_load_sites``).
         self.cute_transposed_load_sites = False
+        # Set by DeviceIR analysis: a reduction over a slice of tensors that are
+        # contiguous along different axes, in a kernel with static shapes, without
+        # a matmul and without the sites above: ``cute_staged_load`` is tunable
+        # (``transposed_sum_sites``).
+        self.cute_transposed_sum_sites = False
         # Set by DeviceIR analysis: a store of rank 3 or more, every dim a
         # tile's, into the kernel's only stored tensor (which no access
         # loads), of a dtype with 16-byte packets, beside a load over the
@@ -1715,11 +1739,20 @@ class ConfigSpec:
         # ``cute_exact_div_form`` is tunable.
         self.cute_exact_division_sites = False
         self.cute_pair_lane_math_sites = False
+        # Set by DeviceIR analysis: a loop whose stores a block can tell to be
+        # masked off, all of them (``idle_blocks.has_idle_blocks``), so
+        # ``cute_end_idle_blocks`` is tunable.
+        self.cute_idle_block_sites = False
         # Set by DeviceIR analysis: a load through a computed or gathered
         # coordinate or with an ``extra_mask``
         # (``guarded_lanes.has_guarded_lane_sites``), so
         # ``cute_guarded_lanes`` is tunable at every extent.
         self.cute_guarded_lane_sites = False
+        # Set by DeviceIR analysis: a load along a reduced or copied row through an
+        # index tensor or, in a row that ``reduction_loops`` can roll, under a mask
+        # (``reduction_coordinates.loads_rows_by_index``), so
+        # ``cute_indexed_packets`` is tunable.
+        self.cute_indexed_row_sites = False
         # Set by DeviceIR analysis: an fp32 ``torch.maximum`` / ``minimum``
         # of two tensors (``handler_ops.has_fp32_extrema``), so
         # ``cute_fmnmx_extrema`` is tunable.
@@ -1928,9 +1961,17 @@ class ConfigSpec:
         # (``Cache[Search]``, a direct construction).  Searches that exist
         # have laid the fields out, so nothing that decides which fields are
         # offered may read this flag (``unversioned_aot_bundle`` is theirs):
-        # it acts on the code that is generated and on what a config
-        # normalizes to.
+        # it acts on the code that is generated, on what a config
+        # normalizes to and on the seeds of the next flag.
         self.unversioned_aot_owner: bool = False
+        # Whether a heuristic planted seeds that it keeps out of an unversioned
+        # bundle, because they are only right with the inputs at the addresses,
+        # modulo a packet, that the binding has them at.  An AOT cache that takes
+        # the binding later has the seeds ranked again
+        # (``_rank_compiler_seeds_again``).  Other seeds with packets of an input
+        # do not set it and stay in a bundle (KNOWN_GAPS.md,
+        # aot-export-serves-other-input-classes).
+        self.seeds_rest_on_addresses: bool = False
         # A private initialization may replace only a local cooperative join.
         self.cute_local_grid_init_available: bool = False
         # Set only for a single native paired-attention root. The selected
@@ -2532,6 +2573,11 @@ class ConfigSpec:
     @property
     def compiler_coverage_groups(self) -> tuple[CompilerCoverageGroup, ...]:
         return self._compiler_coverage_groups
+
+    def forget_compiler_coverage_groups(self) -> None:
+        """Take back the coverage of seeds that are about to be ranked again."""
+        self._compiler_coverage_groups = ()
+        self._compiler_coverage_fields = ()
 
     def register_compiler_coverage_group(self, group: CompilerCoverageGroup) -> None:
         """Register ranked coverage after ordinary facts/defaults/seeds are built.
@@ -4471,9 +4517,10 @@ class ConfigSpec:
         the kernel, a cache hit and a seed do not come through here. The
         first two reach no search: the kernel compiles the config as written
         and takes the hit from the cache as saved. A seed is transferred
-        onto the flat fields (``ConfigGeneration.flatten``), and a cached
-        config that seeds a search reaches it as the flat config its entry
-        holds."""
+        onto the flat fields (``ConfigGeneration.flatten``), as is a config
+        that an earlier search of the kernel returned. The cached configs of a
+        ``from_best_available`` population reach the search as the flat
+        configs that their entries hold."""
         options = {
             key: _copy_config_structure(value) for key, value in config.config.items()
         }
@@ -4782,7 +4829,9 @@ class ConfigSpec:
         return self._base_default_config()
 
     def default_config(self) -> helion.Config:
-        """Return the config used for execution when autotuning is disabled."""
+        """Return the spec default. For execution without tuning a backend
+        may select another config in ``Backend.unsearched_default_config``.
+        """
         if self.compiler_default_config is None:
             return self.autotune_reference_config()
         # A promoted seed only specifies the knobs it cares about (e.g. block_sizes); layer it over
@@ -4880,13 +4929,37 @@ class ConfigSpec:
                 return None
             shrunk = [*block_sizes]
             shrunk[best_idx] //= 2
-            new_config = helion.Config.from_dict(
-                {**config.config, "block_sizes": shrunk}
-            )
-            self.normalize(new_config, _fix_invalid=True)
-            if new_config.config.get("block_sizes") != block_sizes:
+            new_config = self._with_smaller_blocks(config, shrunk)
+            if new_config is not None:
                 return new_config
             restored.add(best_idx)
+
+    def _with_smaller_blocks(
+        self, config: helion.Config, block_sizes: list[object]
+    ) -> helion.Config | None:
+        """Return a normalized copy of *config* with *block_sizes*, or ``None``
+        where normalization restores the sizes that it has."""
+        smaller = helion.Config.from_dict({**config.config, "block_sizes": block_sizes})
+        self.normalize(smaller, _fix_invalid=True)
+        if smaller.config.get("block_sizes") == config.config.get("block_sizes"):
+            return None
+        return smaller
+
+    def halve_block_sizes(self, config: helion.Config) -> helion.Config | None:
+        """Return a copy of *config* with each block size halved that is above
+        its minimum, or ``None`` where none is or normalization restores them."""
+        block_sizes = config.config.get("block_sizes")
+        if not isinstance(block_sizes, list):
+            return None
+        halved = [
+            size // 2
+            if isinstance(size, int)
+            and (minimum := spec.shrink_minimum) is not None
+            and size // 2 >= minimum
+            else size
+            for size, spec in zip(block_sizes, self.block_sizes, strict=True)
+        ]
+        return self._with_smaller_blocks(config, halved)
 
     def iter_search_dimensions(
         self, value_limit: int = 100
@@ -5840,7 +5913,8 @@ class ReductionLoopSpec(_PowerOfTwoBlockIdItem):
         self.allow_non_power_of_two = allow_non_power_of_two
         self.allow_full_extent = allow_full_extent
         # Why the dim stays persistent, for one that keeps its slot without a
-        # loop: an effectful replay, or a dim older versions offered a loop
+        # loop: an effectful replay, a store or an atomic along the dim that no
+        # loop can run, or a dim older versions offered a loop
         # (``DeviceIR.register_rollable_reductions``).  The slot stays, so
         # the configs they saved line up with this version's by position,
         # but its value is pinned to None and the search space leaves it out.
@@ -6131,20 +6205,30 @@ class CuteReductionReloadSpec(_BlockIdItem):
     reduction.
 
     The resident reduction schedules (``cute_reduction_schedule``
-    ``"resident"`` and ``"pipelined"``) hold a row's values in a register
-    fragment whatever the mode, but for ``"gmem"``: the row's second pass
-    then computes the first pass's values of each feature again, on the
-    row's loads, which come from the stage under ``"pipelined"`` and from
-    global memory otherwise.  Three rows keep their registers under
-    ``"gmem"`` as well: a row of the deferred serial row schedule, a row whose
-    second pass reads a value computed from a carry, and a row whose
-    reloading pass fails a proof that the holding pass passes (a row group
-    runs a row's own statements again for each of its rows, which it proves
-    for statements that load nothing and compute an integer or a boolean or
-    assign a floating-point literal: a group that would run an FP16 value of
-    the row again keeps its registers).  A row that the holding pass refuses
-    can compile under ``"gmem"``: that pass keeps FP32 values only, and the
-    reloading one computes a boolean of the feature again.
+    ``"resident"`` and ``"pipelined"``) sweep a row's features once more than
+    they have sums that depend on each other, and hold the floating-point
+    values that a later sweep reads in register fragments whatever the mode,
+    but for ``"gmem"`` (a mask or an integer is computed again in every mode,
+    its load included):
+    each sweep then computes the values of the earlier ones that it reads
+    again, on the row's loads, which come from the stage under
+    ``"pipelined"``, as far as the shared memory holds the row, and from global
+    memory otherwise.  Three rows keep their
+    registers under ``"gmem"`` as well: a row of the deferred serial row
+    schedule, a row whose later sweep reads a value computed from a carry,
+    and a row whose reloading sweeps fail a proof that the holding ones pass
+    (a row group runs a row's own statements again for each of its rows,
+    which it proves for statements that load nothing and compute an integer
+    or a boolean or assign a floating-point literal: a group that would run
+    an FP16 value of the row again keeps its registers).
+
+    The mode also places what every row reads alike (RMSNorm's weight) under
+    ``cute_reduction_repeated_loads`` ``"block"``; without it each row loads
+    it again.  ``"register"`` loads it once per block into a register fragment.
+    ``"pipelined"`` stages it once, for all rows of the block, under
+    ``"auto"`` and ``"gmem"``, if it fits beside the rows; else each row loads
+    it.  ``"resident"``, which stages nothing, takes
+    ``"auto"`` for ``"register"`` and loads it for each row under ``"gmem"``.
     """
 
     def __init__(self, *, block_id: int) -> None:

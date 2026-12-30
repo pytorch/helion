@@ -655,7 +655,7 @@ def test_dense_swap_ab_codegen_structure() -> None:
         assert "'m_size': 4096, 'n_size': 1" in code
         assert "'lhs_tma_order': (1, 0), 'rhs_tma_order': (0, 1)" in code
         assert "'lhs_idx': 0, 'rhs_idx': 1" in code
-        assert "), b, x, out, bias, block=(32, 6, 1))" in code
+        assert "), b, x, out, bias, block=(32, 6, 1), " in code
         assert "block=(32, 6, 1)" in code
         assert "cute.select(out.layout, mode=[1, 0])" in code
         assert "stride=(1, 0)" in code

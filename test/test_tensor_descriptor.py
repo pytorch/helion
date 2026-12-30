@@ -3038,6 +3038,53 @@ class TestTensorDescriptor(RefEagerTestBase, TestCase):
                 )
                 self.assertIn("[_BLOCK_SIZE_0, _REDUCTION_BLOCK_1])", code)
 
+    @skipUnlessTensorDescriptor("Tensor descriptor support is required")
+    @skipIfRefEager("asserts the generated code")
+    def test_a_box_starts_at_the_chunk_of_a_rolled_loop(self):
+        """Each iteration reads the rows of its own chunk."""
+
+        @helion.kernel(autotune_effort="none", static_shapes=True)
+        def add_rows(x, part, out, total, there: hl.constexpr):
+            for col in hl.tile(x.size(1)):
+                rows = hl.arange(x[:, col].size(0), dtype=torch.int32)
+                # With 2**31 - 8 this adds 2**32, which is 0 in int32.
+                y = hl.load(part, [rows + there + there + 16, col])
+                out[:, col] = y + x[:, col]
+                total[col] = x[:, col].sum(0)
+
+        @helion.kernel(autotune_effort="none", static_shapes=True)
+        def add_none(x, part, out, total, there: hl.constexpr):
+            for col in hl.tile(x.size(1)):
+                rows = hl.arange(x[:, col].size(0), dtype=torch.int32)
+                # Below 0 in each row: the sum wraps before it is widened, behind the
+                # first chunk with 2**31 - 8 and inside the second with 2**31 - 12.
+                rows = (rows + there).to(torch.int64) - 2147483648
+                y = hl.load(part, [rows, col], extra_mask=(rows < 48)[:, None])
+                out[:, col] = y + x[:, col]
+                total[col] = x[:, col].sum(0)
+
+        x = torch.randn(48, 64, device=DEVICE)
+        part = torch.randn(48, 64, device=DEVICE)
+        for kernel, there, expected in (
+            (add_rows, -8, x + part),
+            (add_rows, 2**31 - 8, x + part),
+            (add_none, 2**31 - 8, x),
+            (add_none, 2**31 - 12, x),
+        ):
+            with self.subTest(kernel=kernel.name, there=there):
+                out = torch.zeros_like(x)
+                total = torch.zeros(64, device=DEVICE)
+                code, _ = code_and_output(
+                    kernel,
+                    (x, part, out, total, there),
+                    block_sizes=[16],
+                    reduction_loops=[8],
+                    indexing="tensor_descriptor",
+                )
+                self.assertIn("for roffset_1 in", code)
+                self.assertIn("part_desc.load([", code)
+                torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
     @skipUnlessHostTensorDescriptor("Host tensor descriptor support is required")
     @skipIfTileIR("tileir does not take host_tensor_descriptors")
     @skipIfRefEager("checks generated code")

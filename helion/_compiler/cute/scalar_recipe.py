@@ -48,6 +48,7 @@ _NUMERIC_TYPES = frozenset(
 )
 _MATH_CALLS = frozenset(
     {
+        "abs",
         "absf",
         "acos",
         "acosh",
@@ -62,8 +63,10 @@ _MATH_CALLS = frozenset(
         "cosh",
         "div",
         "erf",
+        "erfc",
         "exp",
         "exp2",
+        "expm1",
         "fabs",
         "floor",
         "fma",
@@ -75,6 +78,7 @@ _MATH_CALLS = frozenset(
         "isnan",
         "ldexp",
         "log",
+        "log1p",
         "log2",
         "log10",
         "max",
@@ -143,21 +147,42 @@ PURE_DECODE_HELPERS = frozenset(
         "_cute_fp8e4m3fn_x2_to_float32",
     }
 )
+# Those whose value has the type that their operands share: torch.fmax and
+# torch.fmin (``_cute_numeric_extremum``) among them.
+OPERAND_TYPED_HELPERS = frozenset(
+    {
+        "_cute_copysign",
+        "_cute_gelu_erf_exact_f32x2",
+        "_cute_hypot",
+        "_cute_numeric_extremum",
+        "_cute_python_mod",
+    }
+)
 # Every pure helper generated code may call: the decode helpers, Python's
 # modulo, the trace-time numeric conversion at a dynamic if-join
 # (``join_cast.py``) and the bitwise copysign (``copysign.py``).  Shared with
 # ``tile_strategy``'s relocation proofs.
-PURE_HELPERS = PURE_DECODE_HELPERS | {
-    "_cute_copysign",
-    "_cute_hypot",
-    "_cute_join_cast",
-    "_cute_python_mod",
+PURE_HELPERS = PURE_DECODE_HELPERS | OPERAND_TYPED_HELPERS | {"_cute_join_cast"}
+# Those of torch.fmax and torch.fmin of FP32 and of the exact GELU: a generation of a
+# kernel can take them for calls of unknown effects (``CuteRegeneration.run``).
+DOUBTED_HELPERS = frozenset({"_cute_gelu_erf_exact_f32x2", "_cute_numeric_extremum"})
+# Pure functions of FP32 scalars as well: the forms of torch.erf() and others in
+# ``epilogue_helpers.py``.
+_RECIPE_HELPERS = PURE_HELPERS | {
+    "_cute_bf16_roundtrip_f32x2",
+    "_cute_erf_exact_f32x2",
+    "_cute_exp_exact_f32x2",
+    "_cute_gelu_tanh_exact_f32x2",
+    "_cute_log1p_exact_f32x2",
+    "_cute_sigmoid_approx_ftz_f32",
+    "_cute_silu_exact_f32x2",
+    "_cute_tanh_exact_f32x2",
 }
 # ``_cute_inline_asm_elementwise`` enters a recipe only as one of the explicitly
 # rounded products ``is_rounded_multiply`` recognizes (``_PureExpression.visit_Call``).
 _GLOBALS = (
     _BUILTINS
-    | PURE_HELPERS
+    | _RECIPE_HELPERS
     | {"cutlass", "cute", "math", "operator", "_cute_inline_asm_elementwise"}
 )
 _METADATA = frozenset({"iterator", "layout", "shape", "stride", "element_type"})
@@ -268,8 +293,11 @@ class _PureExpression(ast.NodeVisitor):
         if node.attr in _METADATA or cutlass_scalar_type(node) in _NUMERIC_TYPES:
             self.visit(node.value)
             return
-        if call_path(node) in {("math", "inf"), ("math", "nan"), ("math", "pi")}:
+        path = call_path(node)
+        if path in {("math", "inf"), ("math", "nan"), ("math", "pi")}:
             self.visit(node.value)
+            return
+        if path is not None and path[:3] == ("cute", "math", "RoundingMode"):
             return
         raise _NotRecipe
 
@@ -327,7 +355,7 @@ class _PureExpression(ast.NodeVisitor):
         path = call_path(node.func)
         pure_global = path is not None and (
             len(path) == 1
-            and path[0] in _BUILTINS | PURE_HELPERS
+            and path[0] in _BUILTINS | _RECIPE_HELPERS
             or len(path) == 2
             and path[0] == "cutlass"
             and path[1] in _NUMERIC_TYPES | {"min", "max"}

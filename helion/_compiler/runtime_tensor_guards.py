@@ -21,6 +21,9 @@ from torch._dynamo.source import TensorProperty
 from torch._dynamo.source import TensorPropertySource
 from torch._inductor.codegen.wrapper import pexpr
 from torch._subclasses import FakeTensor
+from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
+from torch.fx.experimental.symbolic_shapes import guard_bool
+from torch.fx.experimental.symbolic_shapes import guard_int
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 
 from .._utils import exec_guard_source
@@ -216,13 +219,20 @@ def _canonical_contiguous_layout(values: Sequence[object]) -> bool:
 
 
 def _layout_extent_class(value: int | torch.SymInt) -> int | None:
-    # Symbolic outer-tracer metadata must prove its class without new guards.
+    # Symbolic outer-tracer metadata proves its class where it can.  A backed
+    # size that the outer ShapeEnv cannot class (a compound one, such as
+    # s // 2 from another kernel's result) is guarded there: capture binds it
+    # as a literal at 0 or 1 (``CompileEnvironment._maybe_recreate_symint``),
+    # as that ShapeEnv binds its own sizes, so the guard recompiles only where
+    # the size reaches 0 or 1.
     if statically_known_true(value == 0):
         return 0
     if statically_known_true(value == 1):
         return 1
     if statically_known_true(value > 1):
         return 2
+    if isinstance(value, torch.SymInt) and not free_unbacked_symbols(value.node.expr):
+        return 2 if guard_bool(value > 1) else guard_int(value)
     return None
 
 
@@ -415,9 +425,7 @@ def _guard_canonical_layout(
         if expression is None:
             return None
         expressions.append(expression)
-    # A foreign input can have a compound size such as s0 - 1. Its source
-    # names that complete size; the recreated s0 deliberately has no input
-    # projection. Prefer the whole metadata expression before symbol leaves.
+    # Prefer a size property of the whole expression before symbol leaves.
     whole_properties: dict[sympy.Expr, list[TensorPropertySource]] = {}
     for input_tensor, input_source in env.input_sources.items():
         if not _is_supported_tensor_input_source(input_source):
@@ -625,6 +633,25 @@ def runtime_tensor_sources_are_proven_disjoint(
     # itertools.combinations emits rows of length n-1, n-2, ... .
     offset = i * (2 * len(indices) - i - 1) // 2
     return facts[offset + j - i - 1] is True
+
+
+def runtime_arguments_overlap(
+    env: CompileEnvironment, left: torch.Tensor, right: torch.Tensor
+) -> bool:
+    """Whether the arguments behind two tensors shared bytes at the call.
+
+    False also where ``register_tensor_alias_specializations`` recorded
+    nothing. Unlike the proofs above this holds for the arguments alone, not
+    for what the host code did with them since.
+    """
+    matrix = _storage_query(env, allow_unbound=True).matrix
+    first = env.tensor_storage_input_source(left)
+    second = env.tensor_storage_input_source(right)
+    if matrix is None or first is None or second is None or first == second:
+        return False
+    indices, facts = matrix
+    pairs = dict(zip(itertools.combinations(indices, 2), facts, strict=True))
+    return pairs.get((first, second), pairs.get((second, first))) is False
 
 
 @dataclasses.dataclass

@@ -880,6 +880,18 @@ def test_bad_model_and_unrelocatable_user_key_do_not_replace_export(
         assert path.read_text() == "prior artifact"
 
 
+def test_structural_dispatch_uses_builtin_index_type(tmp_path: Path) -> None:
+    policy = CuteStructuralPolicy()
+    path = generate_standalone_file(
+        "int",
+        ["def int(x): return x + 1"],
+        _one_config_model("int", helion.Config(), policy),
+        tmp_path,
+        structural_policy=policy,
+    )
+    assert _module(path).int(x=4) == 5
+
+
 def test_a_rewritten_structural_file_is_imported_as_written(tmp_path: Path) -> None:
     # The structural writer removes the bytecode of the file it replaces, as
     # the plain one does: a file of the same size, written within the second
@@ -2040,7 +2052,18 @@ def test_export_classifier_identity_and_input_projection_match_bound_kernel(
         )
     )
     assert observed == expected
-    assert {guard[5] for guard in guards} == {("data_ptr",), ("storage_span",)}
+    assert {guard[5] for guard in guards} == {
+        ("data_ptr", "storage_span"),
+        ("storage_span",),
+    }
+    x = torch.empty(38)[1:]
+    storage = x.untyped_storage()[x.element_size() :]
+    other = x.new_empty(0).set_(storage, 0, x.shape, x.stride())
+    assert x.data_ptr() == other.data_ptr()
+    classifiers = _export_classifiers(guards)
+    with_prefix = _export_guard_key((x, *args[1:]), guards, classifiers)
+    no_prefix = _export_guard_key((other, *args[1:]), guards, classifiers)
+    assert with_prefix != no_prefix
     broken = list(guards)
     fields = list(broken[0])
     fields[3] = "0" * 64

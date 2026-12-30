@@ -88,6 +88,8 @@ from .local_atomic import prove_local_atomics
 from .matmul_utils import SHAPE_QUERY_TARGETS
 from .matmul_utils import cute_static_k_invariant_extent
 from .native_s2f6_contract import native_s2f6_asm_matches
+from .producer_cache import producer_cache_candidates
+from .producer_cache import shares_row_values
 from .pure_producer_regions import pure_producer_plan
 from .reduction_coordinates import captured_reduction_coordinates
 from .reduction_coordinates import free_iota_reductions
@@ -330,30 +332,17 @@ class FragmentCompiler(
         fake = cast("torch.Tensor", node.meta["val"])
         ranges = self.shape(lowering.buffer.data.ranges)
         result_shape = self.shape(fake.shape)
-        # Inductor's iteration ranges usually differ from the fake shape only
-        # by singleton dimensions: pass the live coordinates through instead
-        # of a flatten/unflatten round trip the compiler cannot fold.
-        range_live = [i for i, size in enumerate(ranges) if size != 1]
-        result_live = [i for i, size in enumerate(result_shape) if size != 1]
-        structural_ranges = [ranges[i] for i in range_live] == [
-            result_shape[i] for i in result_live
-        ]
 
         def element(
             coords: tuple[str, ...], reduction_coords: tuple[str, ...] = ()
         ) -> str:
             if ranges != result_shape:
-                if structural_ranges:
-                    mapped = ["0"] * len(ranges)
-                    for range_dim, result_dim in zip(
-                        range_live, result_live, strict=True
-                    ):
-                        mapped[range_dim] = coords[result_dim]
-                    coords = tuple(mapped)
-                else:
-                    coords = self.coordinate_locals(
-                        self.coordinates(self.flatten(coords, result_shape), ranges)
-                    )
+                # Inductor's ranges usually differ from the fake shape by dims of
+                # one alone.
+                mapped = self.source_coordinates(coords, result_shape, ranges)
+                if any(index not in ("0", *coords) for index in mapped):
+                    mapped = self.coordinate_locals(mapped)
+                coords = mapped
             prior = self.sym_indices
             self.sym_indices = {
                 sympy.Symbol(f"i{i}"): coord
@@ -717,8 +706,6 @@ class FragmentCompiler(
         private_loop_outputs: dict[int, tuple[Node, Fragment]] | None = None,
         allow_direct_store: bool = True,
     ) -> object:
-        from .producer_cache import producer_cache_candidates
-
         if (
             allow_direct_store
             and output_indices == frozenset()
@@ -739,9 +726,13 @@ class FragmentCompiler(
             private_loop_outputs.clear()
 
         cache_nodes = (
-            producer_cache_candidates(graph, self.shape)
+            producer_cache_candidates(
+                graph,
+                self.shape,
+                several=not self.scopes,
+                row_values=self.row_values,
+            )
             if self.df.config.get("cute_fragment_producer_cache", False)
-            and not self.scopes
             else frozenset()
         )
         previous_opaque = self.lazy_opaque_producers
@@ -1384,27 +1375,17 @@ class FragmentCompiler(
                 shape[i] for i in target_live
             ]
 
-            def view_coordinates(coords: tuple[str, ...]) -> tuple[str, ...]:
-                if structural:
-                    # The view only inserts or drops singleton dimensions:
-                    # each live coordinate passes through unchanged, with no
-                    # flatten/unflatten round trip for the compiler to fold.
-                    mapped = ["0"] * len(source.shape)
-                    for source_dim, target_dim in zip(
-                        source_live, target_live, strict=True
-                    ):
-                        mapped[source_dim] = coords[target_dim]
-                    return tuple(mapped)
-                return self.coordinates(self.flatten(coords, shape), source.shape)
-
             def view_domain(coords: tuple[str, ...]) -> tuple[OwnershipMask, ...]:
-                if structural:
-                    return source.domain(view_coordinates(coords))
+                domain = source.domain(
+                    self.source_coordinates(coords, shape, source.shape)
+                )
+                if math.prod(shape) == math.prod(source.shape):
+                    return domain
                 # Indexing may pad a singleton view without preserving numel.
                 # Bound the flat coordinate before unflattening can wrap it.
                 return (
                     f"({self.flatten(coords, shape)}) < ({math.prod(source.shape)})",
-                    *source.domain(view_coordinates(coords)),
+                    *domain,
                 )
 
             # A singleton-only view of a staged tile (or of a cheap view of
@@ -1422,7 +1403,9 @@ class FragmentCompiler(
                 shape,
                 fake.dtype,
                 lambda coords: source.read(
-                    self.coordinate_locals(view_coordinates(coords))
+                    self.coordinate_locals(
+                        self.source_coordinates(coords, shape, source.shape)
+                    )
                 ),
                 source.resident,
                 (source,),
@@ -1722,18 +1705,17 @@ def computed_fragment_supported(
                 or not computed(source_node)
             ):
                 return False
-            from .selection.topk import match_topk_root
+            from .selection.topk import register_topk_owns_root
 
             # A computed row may lack the scalar sortable-load recipe while
             # still having complete static coordinates. Preserve the existing
             # optimized owner's structural match, including its later alias
-            # and layout checks; only an unmatched root needs this fallback.
-            return (
-                match_topk_root(
-                    graphs,
-                    noncanonical_block_ids=HostFunction.current().device_ir.noncanonical_task_origin_block_ids,
-                )
-                is None
+            # and layout checks; an unmatched root needs this fallback, and so does
+            # a computed ranking or a gather without the storage proof.
+            return not register_topk_owns_root(
+                env,
+                graphs,
+                noncanonical_block_ids=HostFunction.current().device_ir.noncanonical_task_origin_block_ids,
             )
         if node in local_allocations or node in coordinates:
             return True
@@ -2570,6 +2552,9 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
                 "direct affine schedules cannot share a computed fragment root"
             )
         return False
+    if state.lanes.packet_scan_rows and not fragment_schedule_required:
+        # The threads hold the scanned row in packets: its lanes compute what they scan.
+        return False
     if cg.device_function.config.get("cute_reduction_schedule", "scalar") != "scalar":
         # An explicit resident schedule owns its rectangular carries and
         # performs its own complete proof during materialization. Replacing
@@ -2763,6 +2748,7 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
         and not requires_assertion_owner()
         else None
     ) or FragmentCompiler(cg, graphs)
+    compiler.row_values = shares_row_values(region_graphs)
     compiler.whole_tile_products = (
         root.graph_id not in cute_env_state(env).scalar_whole_tile_roots
     )

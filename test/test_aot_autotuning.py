@@ -1443,7 +1443,9 @@ def test_an_aot_hold_drops_compiled_code_only_where_the_backend_reads_it(
     code would only be compiled again."""
     bound = SimpleNamespace(
         config_spec=SimpleNamespace(
-            unversioned_aot_code=False, unversioned_aot_owner=False
+            unversioned_aot_code=False,
+            unversioned_aot_owner=False,
+            seeds_rest_on_addresses=False,
         ),
         settings=SimpleNamespace(static_shapes=False),
         env=SimpleNamespace(
@@ -1833,6 +1835,84 @@ def test_standalone_constexpr_observes_the_bound_literal(
         with pytest.raises(ValueError, match="specialized input value"):
             run(out, other, _launcher=hold)
     hold.assert_not_called()
+
+
+@skipIfRefEager("generates code, which ref mode does not build")
+@onlyBackends(["triton"])
+def test_kernel_names_do_not_capture_device_or_dispatcher_globals(
+    tmp_path: Path,
+) -> None:
+    def tl_math(x):
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            out[tile] = torch.sin(x[tile])
+        return out
+
+    def getattr(x):  # noqa: A001 - shadow a builtin read by a user snippet
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            value = x[tile]
+            out[tile] = hl.inline_triton(
+                "{0}.to(getattr({0}, 'dtype'))", [value], value
+            )
+        return out
+
+    def tuple(x):  # noqa: A001 - shadow the dispatcher's builtin
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            out[tile] = x[tile] + 1
+        return out
+
+    def tensor_descriptor(x):
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            out[tile] = x[tile] - 1
+        return out
+
+    x = torch.linspace(-1, 1, 64)
+    for fn, expected in (
+        (tl_math, x.sin()),
+        (getattr, x),
+        (tuple, x + 1),
+        (tensor_descriptor, x - 1),
+    ):
+        name = fn.__name__
+        with cpu_render_target():
+            bound = cpu_bind(helion.kernel(fn, static_shapes=True), (x,))
+            config = bound.config_spec.default_config()
+            ordinary = bound.to_code(config)
+            if fn is tl_math:
+                assert "tl_math.sin(" in ordinary
+                other = bound.to_code(Config(block_sizes=[32]))
+                dynamic = generate_standalone_file(
+                    name, [ordinary, other], "def key_tl_math(x): return 1\n", tmp_path
+                )
+                dispatch = load_generated_module(dynamic).tl_math
+                torch.testing.assert_close(
+                    dispatch(x=x, _launcher=interpret_triton_kernel), expected
+                )
+            standalone = bound.to_code(
+                config, options=helion.OutputCodeOptions(allow_helion_deps=False)
+            )
+        aot = generate_standalone_file(
+            name, [ordinary], "", tmp_path, dispatch_keys=[_standalone_call_key((x,))]
+        )
+        for kind, source in (
+            ("ordinary", ordinary),
+            ("standalone", standalone),
+            ("aot", aot.read_text()),
+        ):
+            path = tmp_path / f"{name}_{kind}.py"
+            path.write_text(source)
+            module = load_generated_module(path)
+            entry = vars(module)[name]
+            assert entry.__name__ == name
+            if kind != "aot":
+                device = vars(module)[f"_helion_{name}"]
+                assert device is entry.__globals__[f"_helion_{name}"]
+                assert "x" in inspect.signature(entry).parameters
+            actual = entry(x=x, _launcher=interpret_triton_kernel)
+            torch.testing.assert_close(actual, expected)
 
 
 @skipIfRefEager("generates code, which ref mode does not build")
@@ -3460,6 +3540,42 @@ def test_static_miss_does_not_normalize_other_shapes(tmp_path: Path) -> None:
         miss=True,
     )
     assert not (tmp_path / "source_demo_standalone.py").exists()
+
+
+@skipIfRefEager("generates code, which ref mode does not build")
+@onlyBackends(["triton"])
+def test_static_export_of_a_binding_from_another_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Its key holds the default dtype, and the key of a call that may export does not.
+    path = tmp_path / "table.py"
+    path.write_text("def autotune_demo(x): return {'block_sizes': [16]}\n")
+    kernel = helion.kernel(
+        _target_kernel(tmp_path).fn,
+        static_shapes=True,
+        autotune_cache="AOTAutotuneCache",
+        autotune_effort="quick",
+    )
+    args = (torch.empty(64, dtype=torch.float32),)
+    monkeypatch.setenv("HELION_AOT_MODE", "evaluate")
+    default_dtype = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.float64)
+        with (
+            cpu_render_target(),
+            patch(
+                "helion.autotuner.aot_cache.get_hardware_info",
+                return_value=HardwareInfo("cuda", "CPU proof", "13.0", "sm100"),
+            ),
+        ):
+            bound = cpu_bind(kernel, args)
+            monkeypatch.setenv("HELION_AOT_MODE", "compile")
+            cache = AOTAutotuneCache(BaseSearch(bound, args))
+            with patch.object(cache, "_find_heuristic_file", return_value=path):
+                assert cache.get() == Config(block_sizes=[16])
+    finally:
+        torch.set_default_dtype(default_dtype)
+    assert (tmp_path / "source_demo_standalone.py").exists()
 
 
 @skipIfRefEager("generates code, which ref mode does not build")

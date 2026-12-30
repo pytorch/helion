@@ -27,11 +27,13 @@ import torch
 import helion
 from helion._compiler.ast_extension import statement_from_string
 from helion._compiler.ast_read_writes import HELION_BLOCK_UNIFORM_ATTR
+from helion._compiler.cute.lane_loops import barriers
 from helion._compiler.cute.lane_loops.barriers import HELION_BARRIER_BEFORE_ATTR
 from helion._compiler.cute.lane_loops.barriers import _Block
 from helion._compiler.cute.lane_loops.barriers import _defer_past_lane_reduces
 from helion._compiler.cute.lane_loops.barriers import insert_deferred_barriers
 from helion._compiler.cute.lane_loops.markers import _HELION_LANE_REDUCE_MARKER
+from helion._compiler.cute.lane_loops.statements import HELION_BY_NEWER_RULES_ATTR
 from helion._compiler.cute.lane_loops.statements import LanePlacement
 from helion._compiler.cute.lane_loops.statements import LaneScope
 from helion._testing import DEVICE
@@ -436,6 +438,46 @@ def test_a_marked_compound_statement_waits_at_a_barrier_before_it() -> None:
         insert_deferred_barriers([guard])
 
 
+def test_the_older_rules_keep_their_barrier_behind_one_of_the_newer_rules() -> None:
+    """``a`` needs a barrier by the newer rules alone, and ``b`` by the older ones: the
+    one ahead of the store to ``a`` would do for both, but ``a`` and ``b`` may be one
+    tensor."""
+    first, second = (
+        statement_from_string(f"({tensor}.iterator + 0).store(total)")
+        for tensor in "ab"
+    )
+    for node in (first, second):
+        setattr(node, HELION_BARRIER_BEFORE_ATTR, True)
+    texts = [ast.unparse(node) for node in insert_deferred_barriers([first, second])]
+    sync = "cute.arch.sync_threads()"
+    assert texts == [sync, ast.unparse(first), ast.unparse(second)]
+    setattr(first, HELION_BY_NEWER_RULES_ATTR, True)
+    texts = [ast.unparse(node) for node in insert_deferred_barriers([first, second])]
+    assert texts == [sync, ast.unparse(first), sync, ast.unparse(second)]
+
+
+@pytest.mark.parametrize("reduces", [False, True])
+def test_a_long_branch_is_searched_for_a_reduction_once(reduces: bool) -> None:
+    """Each of its statements asks whether the branch that ends a nest has a lane
+    reduction in it. A walk through the branch each time made a bind take minutes."""
+    lines = [f"v_{i} = u_{i} + 1" for i in range(50)]
+    if reduces:
+        reduction = (
+            f"{_HELION_LANE_REDUCE_MARKER}(v_0, 'sum', 0.0, threads_in_group=32)"
+        )
+        lines.append(f"total = {reduction}")
+    branch = statement_from_string("if flag:\n" + "\n".join(f"    {s}" for s in lines))
+    assert isinstance(branch, ast.If)
+    leaves: list[barriers._Leaf] = []
+    barriers._leaves([branch], {}, {}, (), [], leaves, divergent=False)
+    find = barriers._find_lane_reduce_call
+    with patch.object(barriers, "_find_lane_reduce_call", wraps=find) as search:
+        found = [barriers._split_statement(leaf) for leaf in leaves]
+    assert len(leaves) == len(lines)
+    assert found == (branch.body if reduces else [branch] * len(lines))
+    assert search.call_count == 1
+
+
 def test_a_pair_from_a_deferred_statement_keeps_the_refusal() -> None:
     """Every thread reads an element after the reductions and its owner then
     overwrites it: the barrier before the read would serve the overwrite
@@ -455,12 +497,209 @@ def test_a_pair_from_a_deferred_statement_keeps_the_refusal() -> None:
         scope = LaneScope("synthetic_lane_1", frozenset())
         assert (
             _defer_past_lane_reduces(
-                [placement], [scope], [block], {_HELION_LANE_REDUCE_MARKER}
+                [placement], [scope], [block], {_HELION_LANE_REDUCE_MARKER}, {}
             )
             is defers
         )
         marked = [getattr(node, HELION_BARRIER_BEFORE_ATTR, False) for node in body]
         assert marked == [False, False, defers, defers]
+
+
+@pytest.mark.parametrize(
+    ("start", "defers"), [("0", True), ("synthetic_lane_1", False)]
+)
+def test_a_store_that_the_split_runs_per_lane_is_not_deferred(
+    start: str, defers: bool
+) -> None:
+    """The loop leaves its last ``j_1`` in ``j``, so the store at ``j`` runs once per
+    lane where the loop starts at the lane: a barrier ahead of it would be in the lane
+    loop."""
+    lines = (
+        "load_0 = (t.iterator + indices_0).load()",
+        "j = 0",
+        f"for tile_offset_2 in range(0, 1, 1):\n    j_1 = j + {start}",
+        "s = _helion_lane_reduce(v, 'sum', 0.0, threads_in_group=32)",
+        "(t.iterator + j).store(s)",
+    )
+    body = [statement_from_string(line) for line in lines]
+    block = _Block(divergent=False, items=list(body), requests=[(0, 4)])
+    assert block.items is not None
+    placement = LanePlacement("synthetic_lane_1", block.items)
+    scope = LaneScope("synthetic_lane_1", frozenset())
+    markers = {_HELION_LANE_REDUCE_MARKER}
+    assert (
+        _defer_past_lane_reduces([placement], [scope], [block], markers, {"j_1": "j"})
+        is defers
+    )
+    assert getattr(body[-1], HELION_BARRIER_BEFORE_ATTR, False) is defers
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _reversed_columns_beside_a_sum(x: torch.Tensor, y: torch.Tensor) -> None:
+    for r, c in hl.tile([y.size(0), 64]):
+        total = x[r, c].sum(-1)
+        y[r.index[:, None], (63 - c.index)[None, :]] = 1.0
+        y[r, c] = total[:, None].expand(r, c)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _load_of_another_column_beside_a_sum(x: torch.Tensor, y: torch.Tensor) -> None:
+    for r, c in hl.tile([y.size(0), 64]):
+        total = x[r, c].sum(-1)
+        y[r, c] = 2.0
+        near = y[r.index[:, None], (63 - c.index)[None, :]]
+        y[r, c] = near + total[:, None]
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _own_columns_beside_a_sum(x: torch.Tensor, y: torch.Tensor) -> None:
+    for r, c in hl.tile([y.size(0), 64]):
+        total = x[r, c].sum(-1)
+        y[r, c] = x[r, c]
+        y[r, c] = y[r, c] / total[:, None]
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _gather_from_the_columns_beside_a_sum(x: torch.Tensor, y: torch.Tensor) -> None:
+    for r, c in hl.tile([y.size(0), 64]):
+        picked = torch.gather(y[r, c], -1, x[r, c].to(torch.int64))
+        y[r, c] = picked / picked.sum(-1)[:, None]
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _gather_from_another_tensor_beside_a_sum(x: torch.Tensor, y: torch.Tensor) -> None:
+    for r, c in hl.tile([y.size(0), 64]):
+        picked = torch.gather(x[r, c], -1, x[r, c].to(torch.int64))
+        y[r, c] = picked / picked.sum(-1)[:, None]
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _load_in_a_branch_beside_a_sum(x: torch.Tensor, y: torch.Tensor) -> None:
+    for r, c in hl.tile([y.size(0), 64]):
+        total = x[r, c].sum(-1)
+        near = y[r, c]
+        if x[0, 0] > 0:
+            near = y[r.index[:, None], (63 - c.index)[None, :]]
+        y[r, c] = near + total[:, None]
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _sum_on_the_other_side_of_a_branch(x: torch.Tensor, y: torch.Tensor) -> None:
+    for r, c in hl.tile([y.size(0), 64]):
+        near = y[r.index[:, None], (63 - c.index)[None, :]]
+        if x[0, 0] > 0:
+            y[r, 0] = near.sum(-1)
+        else:
+            y[r, c] = near
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _sum_of_a_value_that_the_other_side_rebinds(
+    x: torch.Tensor, y: torch.Tensor
+) -> None:
+    for r, c in hl.tile([y.size(0), 64]):
+        near = y[r.index[:, None], (63 - c.index)[None, :]]
+        v = x[r, c]
+        if r.begin == 0:
+            v = near + 1.0
+            x[r, c] = v
+        else:
+            y[r, c] = near + v.sum(-1)[:, None]
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _gather_for_a_sum_alone(x: torch.Tensor, y: torch.Tensor) -> None:
+    for r, c in hl.tile([y.size(0), 64]):
+        picked = torch.gather(y[r, c], -1, x[r, c].to(torch.int64))
+        y[r, c] = picked.sum(-1)[:, None].expand(r, c)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _stores_on_both_sides_of_a_branch(x: torch.Tensor, y: torch.Tensor) -> None:
+    for r, c in hl.tile([y.size(0), 64]):
+        if x[0, 0] > 0:
+            y[r, c] = x[r, c] + x[r, c].sum(-1)[:, None]
+        else:
+            y[r.index[:, None], (63 - c.index)[None, :]] = x[r, c]
+
+
+@pytest.mark.parametrize(
+    ("kernel", "accepted"),
+    [
+        (_reversed_columns_beside_a_sum, False),
+        (_load_of_another_column_beside_a_sum, False),
+        (_own_columns_beside_a_sum, True),
+        (_gather_from_the_columns_beside_a_sum, False),
+        (_gather_for_a_sum_alone, False),
+        (_gather_from_another_tensor_beside_a_sum, True),
+        (_load_in_a_branch_beside_a_sum, False),
+        # The loads of all lanes run ahead of the sum, but not on the other side.
+        (_sum_on_the_other_side_of_a_branch, False),
+        (_sum_of_a_value_that_the_other_side_rebinds, False),
+        (_stores_on_both_sides_of_a_branch, True),
+    ],
+)
+def test_the_lanes_beside_a_reduction_run_in_order(
+    cpu_only: None, kernel: helion.Kernel, accepted: bool
+) -> None:
+    # One thread has all columns.  Behind the sum it runs all statements for a column
+    # before it goes to the next one.  Each of the ten kernels is another way in which
+    # the split places a statement.  Only their code is generated.
+    args = (torch.empty(4, 64), torch.empty(4, 64))
+    config = {
+        "block_sizes": [1, 64],
+        "num_threads": [1, 1],
+        "cute_vector_widths": [1, 1],
+    }
+    if accepted:
+        _code(kernel, args, config)
+        return
+    with pytest.raises(helion.exc.BackendUnsupported, match="across the lanes"):
+        _code(kernel, args, config)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _mirrored_parts_beside_a_sum_of_sums(
+    x: torch.Tensor, y: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row, col, part in hl.tile(x.shape[:3], block_size=[32, 32, 8]):
+        inner = x[row, col, part, :].sum(-1)
+        out[row, col] = inner.sum(-1)
+        y[row, col, part] = 1.0
+        rows, cols = row.index[:, None, None], col.index[None, :, None]
+        y[rows, cols, (6 - part.index)[None, None, :]] = inner
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _own_parts_beside_a_sum_of_sums(
+    x: torch.Tensor, y: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row, col, part in hl.tile(x.shape[:3], block_size=[32, 32, 8]):
+        inner = x[row, col, part, :].sum(-1)
+        out[row, col] = inner.sum(-1)
+        y[row, col, part] = 1.0
+        y[row, col, part] = inner
+
+
+@pytest.mark.parametrize(
+    ("kernel", "accepted"),
+    [
+        (_mirrored_parts_beside_a_sum_of_sums, False),
+        (_own_parts_beside_a_sum_of_sums, True),
+    ],
+)
+def test_the_lanes_beside_a_sum_of_sums_run_in_order(
+    cpu_only: None, kernel: helion.Kernel, accepted: bool
+) -> None:
+    """The seven parts and the last axis get a lane loop each.  The inner sum leaves
+    the stores in the loop of the parts, which runs both for a part before it goes to
+    the next one."""
+    args = (torch.empty(33, 24, 7, 4), torch.empty(33, 24, 7), torch.empty(33, 24))
+    if accepted:
+        _code(kernel, args, {})
+        return
+    with pytest.raises(helion.exc.BackendUnsupported, match="across the lanes"):
+        _code(kernel, args, {})
 
 
 def test_a_dropout_comparison_leaves_the_barrier_in_place(cpu_only: None) -> None:

@@ -108,6 +108,9 @@ class _EvaluateCase:
     progress_path: str | None = None
     # Bundles written before the mode was recorded carry the bitwise 0/0 rule.
     fp8_accuracy: str = "bitwise"
+    # The name in ``torch`` of the default dtype that the case was confirmed
+    # under; bundles written before it was recorded have none.
+    default_dtype: str | None = None
 
     def __call__(self) -> _CaseOutcome:
         # Each measured call receives its original inputs; implicit graph
@@ -115,10 +118,12 @@ class _EvaluateCase:
         # Restore it afterwards: a case may run in the caller's process (the
         # tests do), whose later do_bench calls keep their own setting.
         previous = os.environ.get("HELION_BENCHMARK_CUDAGRAPH")
+        default_dtype = torch.get_default_dtype()
         os.environ["HELION_BENCHMARK_CUDAGRAPH"] = "0"
         try:
             return self._evaluate()
         finally:
+            torch.set_default_dtype(default_dtype)
             if previous is None:
                 del os.environ["HELION_BENCHMARK_CUDAGRAPH"]
             else:
@@ -177,6 +182,8 @@ class _EvaluateCase:
                         self.fp8_accuracy,
                     )
 
+                if self.default_dtype is not None:
+                    torch.set_default_dtype(getattr(torch, self.default_dtype))
                 with _device_context(inputs), torch.no_grad():
                     fn = _load_compiled_fn(
                         SerializedCompiledFunction(
@@ -579,6 +586,7 @@ def evaluate_handoff(
                             case.get("alias_signature"),
                             str(progress_path),
                             fp8_accuracy=case.get("fp8_accuracy", "bitwise"),
+                            default_dtype=case.get("default_dtype"),
                         ),
                         timeout=remaining,
                     )

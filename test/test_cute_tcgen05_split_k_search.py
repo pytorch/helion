@@ -13,6 +13,7 @@ per tile are checked on the GB300 stand-in (152 SMs).
 from __future__ import annotations
 
 import random
+from typing import TYPE_CHECKING
 
 import pytest
 import torch
@@ -35,6 +36,9 @@ from helion._testing.cute_dense_tcgen05 import split_k_gemm as _gemm
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.exc import InvalidConfig
 import helion.language as hl
+
+if TYPE_CHECKING:
+    from helion.runtime.kernel import BoundKernel
 
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
 
@@ -245,6 +249,58 @@ def test_a_tile_body_with_another_side_effect_cannot_split() -> None:
         )
         plain = _bind(512, 512, 65536)
         assert plain.config_spec.tcgen05.split_k_plain_body
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _centered_rows(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
+    m, k = x.size()
+    n, _ = w.size()
+    for rows in hl.tile(m):
+        acc = hl.zeros([rows, n], dtype=torch.float32)
+        for inner in hl.tile(k):
+            acc = torch.addmm(acc, x[rows, inner], w[:, inner].T)
+        out[rows, :] = (acc - acc.mean(-1)[:, None]).to(out.dtype)
+
+
+def _bind_centered_rows(m: int, k: int, n: int) -> BoundKernel[None]:
+    x = torch.empty(m, k, dtype=torch.bfloat16)
+    w = torch.empty(n, k, dtype=x.dtype)
+    bound = _centered_rows._bind_isolated((x, w, torch.empty(m, n, dtype=x.dtype)))
+    assert bound.config_spec.tcgen05.staged_epilogue
+    return bound
+
+
+def test_a_staged_epilogue_cannot_split() -> None:
+    # Each CTA would take the mean of its own part of the K sum, and store it.
+    with gb300_target():
+        bound = _bind_centered_rows(1024, 1024, 128)
+        spec = bound.config_spec
+        assert surface.split_k_search_choices(spec._cute_tcgen05_config) == ()
+        assert not any(
+            seed.get("tcgen05_split_k", 1) > 1 for seed in spec.compiler_seed_configs
+        )
+        for pid_type, cluster, reason in (
+            ("flat", False, "over a plain rank-2 GEMM"),
+            ("persistent_blocked", False, "only effect is the tile store"),
+            ("persistent_interleaved", True, "only effect is the tile store"),
+        ):
+            config = helion.Config(
+                block_sizes=[128, 64],
+                pid_type=pid_type,
+                tcgen05_split_k=2,
+                tcgen05_split_k_cluster=cluster,
+            )
+            with pytest.raises(InvalidConfig, match=reason):
+                bound.to_code(config)
+            bound.to_code(helion.Config(block_sizes=[128, 64], pid_type=pid_type))
+
+
+def test_a_staged_epilogue_has_no_odd_row_seeds() -> None:
+    # Rows of 127 bf16 columns take 254 bytes. The seeds for such rows gather a tile of
+    # the product and store it by threads. A staged epilogue has a store of its own.
+    with gb300_target():
+        spec = _bind_centered_rows(20480, 1024, 127).config_spec
+        assert not seeds.odd_row_tall_seed_configs(spec._cute_tcgen05_config)
 
 
 @helion.kernel(backend="cute", static_shapes=True)

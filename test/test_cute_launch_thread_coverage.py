@@ -16,6 +16,7 @@ from helion._testing.cute_codegen import cpu_target
 from helion._testing.cute_collective import collective_config
 from helion._testing.cute_collective import collective_kernel
 from helion._testing.cute_collective import jagged_inputs
+from helion._testing.cute_sibling_roots import BATCHED_PRODUCTS
 from helion._testing.cute_sibling_roots import two_transposed_gemm_roots
 from helion._testing.cute_thread_model import execute_thread_program
 import helion.language as hl
@@ -27,6 +28,8 @@ CPU_DEVICE = "cpu"
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Iterator
+
+    from helion.runtime.kernel import BoundKernel
 
 
 @pytest.fixture(autouse=True)
@@ -807,6 +810,110 @@ def test_mma_sibling_cannot_drop_a_k_split_dots_lanes() -> None:
         match=r"groups of 4096 lanes but the launch block \(16, 16, 1\) runs 256",
     ):
         bound.to_code(config)
+
+
+def _two_products(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    c: torch.Tensor,
+    d: torch.Tensor,
+    ab: torch.Tensor,
+    cd: torch.Tensor,
+) -> None:
+    """Two loops of one launch: the outputs are arguments, which may overlap."""
+    for tile_m, tile_n in hl.tile(ab.shape):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(a.size(1)):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        ab[tile_m, tile_n] = acc
+    for tile_m, tile_n in hl.tile(cd.shape):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(c.size(1)):
+            acc = torch.addmm(acc, c[tile_m, tile_k], d[tile_k, tile_n])
+        cd[tile_m, tile_n] = acc
+
+
+def _bind_two_products(
+    first: tuple[int, int, int], second: tuple[int, int, int]
+) -> BoundKernel:
+    kernel = helion.kernel(
+        _two_products, backend="cute", static_shapes=True, autotune_effort="none"
+    )
+    sizes = [size for m, n, k in (first, second) for size in ((m, k), (k, n))]
+    outputs = [(m, n) for m, n, _k in (first, second)]
+    return kernel._bind_isolated(
+        (
+            *(torch.empty(size, dtype=torch.bfloat16) for size in sizes),
+            *(torch.empty(size) for size in outputs),
+        )
+    )
+
+
+def test_a_loop_beside_an_mma_keeps_its_threads() -> None:
+    # The first product runs on the MMA and launched block=(2, 64, 1). The
+    # second one reads its 32 columns from the threads of axis 0,
+    #     indices_4 = tile_offset_4 + thread_idx()[0]
+    # so two threads left 30 of every 32 columns unwritten. The guard that
+    # refuses this was off in a kernel with a cute.gemm.
+    bound = _bind_two_products((96, 80, 1), (1000, 1008, 1024))
+    config = helion.Config(
+        block_sizes=[128, 64, 16, 32, 32, 512],
+        num_threads=[2, 64, 1, 4, 32, 1],
+        loop_orders=[[0, 1], [1, 0]],
+    )
+    with pytest.raises(
+        helion.exc.BackendUnsupported,
+        match=r"launch block \(2, 64, 1\) drops threads of a root tile that reads 32",
+    ):
+        bound.to_code(config)
+
+
+def test_a_sum_over_k_beside_an_mma_keeps_its_threads() -> None:
+    # The first product splits the sum over K among 32 threads,
+    #     acc = base + warp_reduction_sum(dot_acc, threads_in_group=32)
+    # and the second one launched block=(16, 16, 1). Two rows of 16 threads
+    # added the same half of the products.
+    bound = _bind_two_products((64, 64, 64), (64, 64, 64))
+    config = helion.Config(
+        block_sizes=[1, 1, 64, 16, 16, 16], num_threads=[1, 1, 32, 16, 16, 16]
+    )
+    with pytest.raises(
+        helion.exc.BackendUnsupported,
+        match=r"32 threads on axis 0 share the sum .* \(16, 16, 1\) runs 16 there",
+    ):
+        bound.to_code(config)
+
+
+@pytest.mark.parametrize("case", BATCHED_PRODUCTS)
+def test_a_batched_product_takes_the_pipeline_in_its_own_launch_alone(
+    case: str,
+) -> None:
+    # The tcgen05 pipeline gives each of six warps a role and launches
+    # block=(32, 6, 1). Three kernels put it into a launch of another shape:
+    # with explicit thread counts, beside another loop, and with a batch tile
+    # that an argument sizes. They launched block=(4, 6, 1) or (16, 6, 1), one
+    # or three warps, whose epilogue waited forever for those of the MMA and of
+    # the TMA loads.
+    fn, settings, launch = BATCHED_PRODUCTS[case]
+    bound = helion.kernel(
+        fn, backend="cute", static_shapes=True, autotune_effort="none"
+    )._bind_isolated(
+        (
+            torch.empty(4, 512, 256, dtype=torch.bfloat16),
+            torch.empty(4, 256, 512, dtype=torch.bfloat16),
+            torch.empty(4, 512, 512),
+            torch.empty(4096),
+            1,
+        )
+    )
+    if case == "narrow rows":
+        own = bound.to_code(helion.Config(block_sizes=[1, 128, 32, 32]))
+        assert "PipelineTmaUmma.create" in own
+        assert _launch_shape(own) == (32, 6, 1)
+    config = helion.Config(**settings) if settings else None
+    code = bound.to_code(config or bound.config_spec.default_config())
+    assert "nvgpu.tcgen05" not in code
+    assert _launch_shape(code) == launch
 
 
 @pytest.mark.parametrize(

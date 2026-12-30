@@ -131,8 +131,12 @@ from ...reduction_lanes import slice_packet_rounds
 from ...reduction_lanes import takes_slice_packets
 from ...reduction_lanes import walks_live_lanes
 from ...register_tile_admission import register_tile_reduction_levels
+from ...selection.ordered_selection import FULL_PRECISION_DTYPES
+from ...selection.ordered_selection import INTEGER_SELECTION_DTYPES
+from ...selection.ordered_selection import integer_selection_fits
 from ...staged_stores import INDEX_LIMIT
 from ...staged_stores import PACKET_BYTES
+from ...state import cute_env_state
 from ...strategies import TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY
 from ...strategies import TCGEN05_LAYOUT_OVERRIDES_D_STORE_BOX_N_KEY
 from ...strategies import TCGEN05_LAYOUT_OVERRIDES_EPI_TILE_M_KEY
@@ -153,6 +157,7 @@ from ...tcgen05_config import facts
 from ...tcgen05_config import repair
 from ...tcgen05_config import seeds
 from ...tcgen05_config import smem
+from ...tcgen05_constants import COLLECTIVE_SEED_TILES
 from ...tcgen05_constants import TCGEN05_C_STORE_MODE_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_C_STORE_MODE_DIRECT
 from ...tcgen05_constants import TCGEN05_CLC_SEARCH_SCHED_STAGE_COUNT
@@ -260,6 +265,7 @@ from ..search_surface import loads_gather_along
 from ..search_surface import loads_take_packets
 from ..search_surface import packet_tile_storage_order
 from ..search_surface import predicated_element_loads_offered
+from .cute_nest_storage import addresses_are_traced
 
 log = logging.getLogger(__name__)
 
@@ -281,6 +287,7 @@ if TYPE_CHECKING:
     from ...cute_mma import Tcgen05GroupedWorklistAnalysis
     from ...gdn_recurrence import GdnRecurrenceGeometry
     from ...grouped_worklist_policy import GroupedWorklistTargetPolicy
+    from ...selection.topk import CuteTopKPlan
 
 
 def _seq_config_list(
@@ -3778,6 +3785,9 @@ class CuteCollectiveMatmulHeuristic(AutotunerHeuristic):
     name = "cute_collective_matmul"
     backend = "cute"
     priority = 15
+    promote_seed_to_default = True
+    # The seeds serve other GPUs too, but only these were measured as a default.
+    PROMOTE_TARGETS = (("cuda", "sm100"), ("cuda", "sm103"))
     CACHE_SPECIALIZATION_FACTS = frozenset({"input_tensor_metadata"})
 
     @classmethod
@@ -3786,10 +3796,17 @@ class CuteCollectiveMatmulHeuristic(AutotunerHeuristic):
     ) -> frozenset[CompilerHeuristicSpecializationFact]:
         # Copy legality needs guarded strides even when heuristic seeds are
         # disabled and the caller explicitly selects a collective config.
-        if cls._axes(env, device_ir):
-            enable_cute_proven_bounds(env.config_spec)
-            return cls.CACHE_SPECIALIZATION_FACTS
-        return frozenset()
+        if not cls._axes(env, device_ir):
+            return frozenset()
+        enable_cute_proven_bounds(env.config_spec)
+        facts = cls.CACHE_SPECIALIZATION_FACTS
+        if any(f.lhs_dtype == torch.float32 for f in env.config_spec.matmul_facts):
+            # The number of SMs decides the default (should_promote).
+            sm_count: frozenset[CompilerHeuristicSpecializationFact] = frozenset(
+                {"device_num_sm"}
+            )
+            facts = facts | sm_count
+        return facts
 
     @classmethod
     def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
@@ -3814,6 +3831,43 @@ class CuteCollectiveMatmulHeuristic(AutotunerHeuristic):
     ) -> Config | None:
         seeds = cls.get_seed_configs(env, device_ir)
         return seeds[0] if seeds else None
+
+    @classmethod
+    def should_promote(cls, env: CompileEnvironment) -> bool:
+        # TF32 has no TMA pipeline for a.T @ b. The ordinary default would
+        # multiply in tiles of 16 rows without tensor cores:
+        #     dot_acc = dot_acc + dot_product_0
+        # The first seed copies tiles of 64 x 32 to shared memory instead:
+        #     cute.gemm(collective_mma, acc, a_smem, b_smem, acc)
+        # On a small grid such as [96, 968] it reaches 62 of the 152 SMs of
+        # a GB300. The scalar tiles fill them all and take less time.
+        # A K block of 128 starts from tiles of 128 x 64, which reach fewer.
+        # Under dot_precision="ieee" these tiles would have no MMA either.
+        spec = env.config_spec
+        seed = cute_env_state(env).collective_seed
+        if (
+            seed is None
+            or not super().should_promote(env)
+            or not cute_fp32_dot_uses_tf32()
+            or spec.tcgen05.search_enabled
+            or spec.seeds.compiler_default_config is not None
+        ):
+            return False
+        tiles = 0
+        for fact in spec.matmul_facts:
+            m, n = fact.static_m, fact.static_n
+            if fact.lhs_dtype != torch.float32 or fact.lhs_ndim != 2 or not (m and n):
+                return False
+            blocks = fact.m_block_id, fact.n_block_id
+            bm, bn = (
+                None if b is None else env.block_sizes[b].from_config(seed)
+                for b in blocks
+            )
+            if not (isinstance(bm, int) and isinstance(bn, int)):
+                return False
+            tiles += -(-m // bm) * -(-n // bn)
+        num_sm = _device_num_sm(env)
+        return num_sm is not None and tiles >= num_sm
 
     @staticmethod
     def _axes(
@@ -4239,18 +4293,7 @@ class CuteCollectiveMatmulHeuristic(AutotunerHeuristic):
         non_matmul_defaults = {
             block_id: fragments[block_id].default() for block_id in non_matmul_axes
         }
-        for bm, bn, bk in (
-            (64, 32, 64),
-            (64, 64, 64),
-            (32, 32, 64),
-            (32, 32, 32),
-            (128, 32, 64),
-            (64, 32, 32),
-            (128, 64, 128),
-            (64, 64, 128),
-            (32, 64, 32),
-            (32, 64, 64),
-        ):
+        for bm, bn, bk in COLLECTIVE_SEED_TILES:
             if any(bk % factor for _, _, _, factor in axes):
                 continue
             values = {
@@ -4476,9 +4519,83 @@ class CuteCollectiveMatmulHeuristic(AutotunerHeuristic):
                     for epilogue in ("vector_unrolled", "vector")
                 ]
             )
-        return cls._interleave_bounded_k_seeds(
+        seeds = cls._interleave_bounded_k_seeds(
             spec, dedupe_configs(result), bounded_parameters
         )
+        # Seeds may be refused in a search, a default may not.
+        cute_env_state(env).collective_seed = (
+            seeds[0] if seeds and _takes_collective_mma(device_ir) else None
+        )
+        return seeds
+
+
+def _takes_collective_mma(device_ir: DeviceIR) -> bool:
+    """Whether the collective MMA can compute the products of a kernel.
+
+    It stages their operands across the computation of the outputs, so it
+    refuses threads that wait for each other there, as for
+        even, odd = hl.split(acc.view(tile_m.block_size, tile_n.block_size // 2, 2))
+        acc - acc.sum(-1, keepdim=True)
+    or for a tile that reads what it stored:
+        h[tile_m, tile_n] = acc
+        out[tile_m, tile_n] = h[tile_m, tile_n] * 2
+    with "unclassified effects in the row-loop region". Loops on both sides of
+    an hl.barrier() run under conditions that it cannot prove uniform."""
+    # (the heuristics register while helion is still importing)
+    from .....language import _tracing_ops
+    from .....language import creation_ops
+    from .....language import memory_ops
+    from .....language import tile_ops
+    from ....device_ir import RootGraphInfo
+    from ...cute_mma_dag import _is_pointwise
+    from ...cute_mma_dag import added_dims
+
+    others = (
+        operator.getitem,
+        _tracing_ops._for_loop,
+        _tracing_ops._get_symnode,
+        _tracing_ops._host_tensor,
+        _tracing_ops._mask_to,
+        _tracing_ops._new_var,
+        _tracing_ops._phi,
+        creation_ops.full,
+        memory_ops.load,
+        memory_ops.store,
+        tile_ops.tile_index,
+        torch.ops.aten.expand.default,
+        torch.ops.aten.permute.default,
+    )
+    return (
+        len(device_ir.phases) == 1
+        and all(
+            node.op != "call_function"
+            or node.target in others
+            or _is_pointwise(node)
+            or added_dims(node) is not None
+            for info in device_ir.graphs
+            if isinstance(info, RootGraphInfo)
+            for node in info.graph.nodes
+        )
+        and not _loads_what_it_stored(device_ir)
+    )
+
+
+def _loads_what_it_stored(device_ir: DeviceIR) -> bool:
+    """Whether a tile loads a tensor again after a store to it."""
+    from .....language import memory_ops
+    from ....device_ir import RootGraphInfo
+
+    graphs = device_ir.graphs
+    stored: set[int] = set()
+    # The graphs of its loops come before that of the tile.
+    for info in reversed(graphs):
+        for node in info.graph.nodes:
+            if node.target is memory_ops.load:
+                if stored & _storage_ids(graphs, info.graph_id, node.args[0]):
+                    return True
+            elif node.target is memory_ops.store and isinstance(info, RootGraphInfo):
+                stored |= _storage_ids(graphs, info.graph_id, node.args[0])
+    return False
 
 
 def _half_atomic_output(device_ir: DeviceIR) -> bool:
@@ -5881,6 +5998,8 @@ class _CuteColumnSeedHeuristic(AutotunerHeuristic):
     CACHE_SPECIALIZATION_FACTS = frozenset({"input_tensor_metadata"})
     # The input dtypes the seeds load as one 16-byte vector per thread.
     SEED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+    # The rows of a thread that a pass over the row lanes unrolls.
+    LANE_UNROLL = 8
 
     @classmethod
     def _shape_seeds(
@@ -6047,8 +6166,8 @@ class _CuteColumnSeedHeuristic(AutotunerHeuristic):
     ) -> Config:
         """A coalesced seed: ``block_sizes`` and ``num_threads`` by block id,
         the vector width ``vec`` on the column block, a strided lane layout on
-        the reduced one, ``cute_vloop_sink`` and the row lane loop unrolled 8
-        deep, and the other ``knobs``."""
+        the reduced one, ``cute_vloop_sink`` and the row lane loop unrolled
+        ``LANE_UNROLL`` deep, and the other ``knobs``."""
         return Config.from_dict(
             {
                 "block_sizes": _seq_config_list(spec.block_sizes, block_sizes),
@@ -6060,7 +6179,7 @@ class _CuteColumnSeedHeuristic(AutotunerHeuristic):
                     spec.cute_lane_layouts, {reduced_block_id: "strided"}
                 ),
                 "cute_vloop_sink": True,
-                "cute_lane_unroll": 8,
+                "cute_lane_unroll": _CuteColumnSeedHeuristic.LANE_UNROLL,
                 **knobs,
             }
         )
@@ -7020,22 +7139,25 @@ class CuteGatheredSplitColumnHeuristic(_CuteColumnSeedHeuristic):
     a seed the search is a draw: on GB300 two of eight cold searches of the
     2f4a2365eba8 kernel above ended at 8.0 and 11.1 us, against 5.3-6.9 for
     the others, all on scalar lanes (the search floors the split axis at 4
-    splits per CTA, ``raise_grid_block_minimums``). Seed one split per CTA,
-    the column tile as 8 threads of 16-byte packets (64 bf16 columns),
-    ``ROW_THREADS`` row threads with a strided lane layout over the split's
-    rows (up to ``ROWS`` per chunk), sinking on and the row lane loop
-    unrolled 8 deep, as the column seeds do: 6.34 us for that kernel
-    (trace timer, kernel alone), against 7.50 for its best past search
-    config and 7.3-8.6 for the split column heuristic's shapes (the commit
-    that added it has the other kernels).
+    splits per CTA, ``raise_grid_block_minimums``).
+
+    Seed one split and one row of the other grid axes per CTA, sinking on, and
+    let the extents and the device size the rest:
+
+    - the column tile is a cache line of packets, a thread each, or the columns
+      where they are fewer, and halves while the grid leaves SMs idle;
+    - the row threads, a strided lane layout, are as many as the rows feed while
+      every CTA of the grid is resident at once: more leave CTAs to a second
+      wave;
+    - a chunk is the rows that the lane loop unrolls, ``LANE_UNROLL`` for each
+      row thread, and the carried sum combines once, after the row loop.
     """
 
     name = "cute_gathered_split_column"
     # After the others (a seed only).
     priority = 107
-    COLUMN_THREADS = 8
-    ROW_THREADS = 16
-    ROWS = 128
+    # The row threads follow from the SM count.
+    CACHE_SPECIALIZATION_FACTS = frozenset({"input_tensor_metadata", "device_num_sm"})
 
     @classmethod
     def _match(
@@ -7119,7 +7241,11 @@ class CuteGatheredSplitColumnHeuristic(_CuteColumnSeedHeuristic):
         column_block_id, reduced_block_id, source = match
         vec = _cute_tile_seed_vec_width_for_dtype(source.dtype)
         sunk = flat_gather_lane.flat_gather_sink_vec_width(
-            env, device_ir, {column_block_id}, {reduced_block_id}
+            env,
+            device_ir,
+            {column_block_id},
+            {reduced_block_id},
+            lane_invariant_loads=True,
         )
         # The sink proves one packet width for every gather of the loop (16
         # bytes of the widest dtype): a seed of other packets would not sink.
@@ -7130,16 +7256,70 @@ class CuteGatheredSplitColumnHeuristic(_CuteColumnSeedHeuristic):
         return match
 
     @classmethod
+    def register_facts(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> frozenset[CompilerHeuristicSpecializationFact]:
+        """The shared hook's facts and, for every kernel ``_match`` takes, the SM
+        count, which can decide whether the heuristic fires at all: 128 CTAs of 64
+        bf16 columns, under blocks of at most 32, get no seed on 114 SMs, and one
+        of 32 columns on 132.  ``CACHE_SPECIALIZATION_FACTS`` does not key a
+        binding that the heuristic did not fire for."""
+        facts = super().register_facts(env, device_ir)
+        if (
+            env.settings.disable_autotuner_heuristics
+            or cls._match(env, device_ir) is None
+        ):
+            return facts
+        sm_count: frozenset[CompilerHeuristicSpecializationFact] = frozenset(
+            {"device_num_sm"}
+        )
+        return facts | sm_count
+
+    @classmethod
     def get_seed_configs(
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> list[Config]:
         plan = cls._plan(env, device_ir)
         if plan is None:
             return []
+        spec = env.config_spec
+        column_block_id, reduced_block_id, source = plan
+        blocks = {item.block_id: item for item in spec.block_sizes}
+        vec = _cute_tile_seed_vec_width_for_dtype(source.dtype)
+        columns = max(1, blocks[column_block_id].size_hint)
+        rows = next_power_of_2(max(1, blocks[reduced_block_id].size_hint))
+        others = math.prod(
+            -(-max(1, item.size_hint) // item.min_size)
+            for item in spec.block_sizes
+            if item.block_id not in (column_block_id, reduced_block_id)
+        )
+        num_sm = _device_num_sm(env)
+        # (The column tile rounds up: 48 columns of bf16 hold a tile of 64.)
+        line = CuteStridedReductionHeuristic.STREAM_LINE_BYTES // PACKET_BYTES
+        column_threads = max(1, min(line, next_power_of_2(columns) // vec))
+        ctas = others * -(-columns // (column_threads * vec))
+        while num_sm is not None and ctas < num_sm and column_threads > 1:
+            column_threads //= 2
+            ctas = others * -(-columns // (column_threads * vec))
+        threads = column_threads * max(1, rows // cls.LANE_UNROLL)
+        while threads > column_threads and (
+            threads > MAX_THREADS_PER_BLOCK
+            or num_sm is not None
+            and num_sm * resident_ctas_per_sm(threads, 0) < ctas
+            and resident_ctas_per_sm(threads // 2, 0) > resident_ctas_per_sm(threads, 0)
+        ):
+            threads //= 2
+        row_threads = threads // column_threads
+        knobs: dict[str, object] = {}
+        if reduced_block_id in spec.cute_carried_tile_sum_blocks:
+            knobs["cute_defer_tile_reduce"] = True
         return cls._shape_seeds(
-            env.config_spec,
+            spec,
             plan,
-            ((cls.COLUMN_THREADS, cls.ROW_THREADS, cls.ROWS),),
+            ((column_threads, row_threads, row_threads * cls.LANE_UNROLL),),
+            vec=vec,
+            blocks=None,
+            **knobs,
         )
 
 
@@ -7566,7 +7746,8 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
     ``WHOLE_CHUNK_ROWS`` rows also gets a seed that covers it in one chunk,
     and a seed whose chunk is longer than the reduction runs it in one pass
     of a clamped chunk; a grid of too few CTAs gets a narrower tile with up
-    to 1024 threads per CTA (``_narrow_tile_shape``).  A 16-bit input whose
+    to 1024 threads per CTA (``_narrow_tile_shape``), and one of about a CTA
+    for each SM (``_wide_block_shapes``).  A 16-bit input whose
     rows start on L2 lines also gets line-per-warp twins: a warp along the
     tile at the packet that makes it read one line of a row
     (``_line_warp_shapes``).  The input is the matched load's
@@ -7577,9 +7758,11 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
     this one seeds the rolled chunks of a reduction the register tile does
     not take and leaves a reduction the register tile seeds to it (its
     persistent layout beat these seeds 1.6-3.9x on B200 column sums of 128
-    to 1024 bf16 rows).  A narrow fp32 column sum of either one also gets
-    the one-CTA-per-SM seeds of ``CuteColumnPerSmHeuristic``, appended after
-    every other seed.  A reduction whose body stores its slab transposed
+    to 1024 bf16 rows).  Past ``CHUNK_ROWS`` rows such a reduction gets some
+    shapes here too: those of a grid of too few CTAs, and on a grid of enough
+    the one of ``FULL_GRID_CHUNK``.  A narrow fp32 column sum of either one
+    also gets the one-CTA-per-SM seeds of ``CuteColumnPerSmHeuristic``,
+    appended after every other seed.  A reduction whose body stores its slab transposed
     (``copy_t[tile, :]``, which the packets of these seeds store an element
     at a time) also gets the thread-per-column seed of
     ``CuteTransposedSlabReductionHeuristic``, where a warp of columns per
@@ -7600,6 +7783,19 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
     NARROW_MIN_CTAS_PER_SM = 4
     NARROW_CTA_THREADS = 128
     NARROW_UNROLL = 8
+    # The threads of the CTAs of ``_wide_block_shapes``, and the most columns of one.
+    WIDE_BLOCK_THREADS = (1024, 512)
+    WIDE_BLOCK_COLUMNS = 128
+    # The longest chunk of the measured shapes.  A reduction that it covers gets no
+    # wide block and no shape beside the register tile's: no such one was measured
+    # ahead (an fp32 sum of 128 rows and 65536 columns: 7.4 us against 6.9).
+    CHUNK_ROWS = 128
+    # (Reduction threads, rows per chunk, lane unroll) of the one shape beside the
+    # seeds of ``CuteRegisterTileHeuristic`` on a grid that fills the device.  fp32
+    # sums of 65536 columns on a GB300 (us, a graph of 8 launches), against the best
+    # seed of the persistent layout and torch.compile: 11.5, 12.0 and 12.2 over 256
+    # rows, 20.7, 22.5 and 20.9 over 512, 39.2, 44.6 and 39.9 over 1024.
+    FULL_GRID_CHUNK = (16, CHUNK_ROWS, 8)
     # A reduction longer than the first seed's chunk and at most this many
     # rows also gets a seed that covers it in one chunk with the deepest lane
     # unroll.
@@ -7695,6 +7891,91 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
             reduction_threads * cls.NARROW_UNROLL,
             cls.NARROW_UNROLL,
         )
+
+    @classmethod
+    def _wide_block_shapes(
+        cls, num_sm: int, other_ctas: int, extent: int, vec: int, rows: int
+    ) -> list[tuple[int, int, int, int]]:
+        """Shapes, as those of ``_narrow_tile_shape``, for a grid that has about one CTA
+        for each SM: blocks of ``WIDE_BLOCK_THREADS``, each on half the columns of the
+        one before it.  ``extent`` columns, ``other_ctas`` CTAs on every tile of them.
+
+        The narrow tile's many small CTAs load a few columns each, and every CTA beside
+        them loads the same L2 lines for its own.  A CTA of 32 or 16 columns with the
+        threads of eight or four of them has as many loads in flight and a quarter or
+        half a line to itself.  Measured on a GB300 on fp32 columns (us, a graph of 8
+        launches; the best of a sweep of 33 tiles and thread counts is one of these two):
+
+            4096 x 4096        1024 threads   512 threads   narrow tile   torch.compile
+            sum                        11.8          11.8          17.7            13.0
+            amax                       12.0          11.9          17.5            12.9
+            log_softmax                32.2          36.3          81.0            43.9
+            (x - mean) / std           30.2          34.3          81.3            53.1
+        """
+        # (A fifth of the SMs may go without a CTA for a tile of a power of two.)
+        columns = min(
+            prev_power_of_2(max(vec, extent * other_ctas * 5 // (4 * num_sm))),
+            cls.WIDE_BLOCK_COLUMNS,
+        )
+        shapes = []
+        for threads in cls.WIDE_BLOCK_THREADS:
+            tile_threads = columns // vec
+            if not tile_threads:
+                break
+            reduction_threads = min(
+                threads // tile_threads, prev_power_of_2(rows // cls.NARROW_UNROLL)
+            )
+            if reduction_threads * tile_threads >= WARP_THREADS:
+                chunk = reduction_threads * cls.NARROW_UNROLL
+                shapes.append(
+                    (tile_threads, reduction_threads, chunk, cls.NARROW_UNROLL)
+                )
+            columns //= 2
+        return shapes
+
+    @classmethod
+    def _shapes_by_the_grid(
+        cls,
+        env: CompileEnvironment,
+        device_ir: DeviceIR,
+        tile_block_id: int,
+        vec: int,
+        base: tuple[int, int, int, int],
+        narrow: tuple[int, int, int, int] | None,
+        register_tile: bool,
+    ) -> list[tuple[int, int, int, int]]:
+        """More shapes for a reduction longer than the chunks of the measured ones
+        (``base``, the one of 128-row chunks): for a grid of too few CTAs, which has a
+        ``narrow`` tile, those of ``_wide_block_shapes``.  A kernel whose reduction
+        ``CuteRegisterTileHeuristic`` seeds has none of the others: it gets the narrow
+        tile too, and for a grid of enough CTAs the one of ``FULL_GRID_CHUNK``.  None
+        where the grid's size or the SM count is not known, and none where a launch may
+        have a tensor at another address than the trace (``addresses_are_traced``: one
+        that the wrapper places, an unversioned AOT bundle): codegen's proof of a packet's
+        base does not hold there, and the kernel may have no other seed with packets."""
+        spec = env.config_spec
+        rows = cast("ReductionLoopSpec", spec.reduction_loops[0]).size_hint
+        num_sm = _device_num_sm(env)
+        other_ctas = _other_block_ctas(env, device_ir, tile_block_id)
+        if not num_sm or not other_ctas or rows <= cls.CHUNK_ROWS:
+            return []
+        host_function = device_ir.host_function
+        assert host_function is not None
+        with host_function:
+            if not addresses_are_traced(env, device_ir):
+                return []
+        extent = spec.block_sizes.block_id_lookup(tile_block_id).size_hint
+        ctas = other_ctas * -(-extent // (base[0] * vec))
+        shapes: list[tuple[int, int, int, int]] = []
+        if narrow is not None:
+            shapes = cls._wide_block_shapes(num_sm, other_ctas, extent, vec, rows)
+            if register_tile:
+                shapes.insert(0, narrow)
+        elif register_tile and ctas >= cls.NARROW_MIN_CTAS_PER_SM * num_sm:
+            shapes = [(base[0], *cls.FULL_GRID_CHUNK)]
+        if shapes:
+            spec.seeds_rest_on_addresses = True
+        return shapes
 
     @staticmethod
     def _strides_multiple_of(
@@ -8048,7 +8329,7 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
         of 30522 bf16 elements are only 4-byte aligned: two elements).
         Whether codegen loads packets of a seed's width is asked of each
         seed (``get_seed_configs``, ``_loads_packets``)."""
-        match = cls._match(env, device_ir)
+        match = cls.strided_reduction(env, device_ir)
         if match is None:
             return None
         tile_block_id, _reduction_block_id, source = match
@@ -8186,14 +8467,20 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
         )
         if one_chunk is not None:
             shapes.append((base[0], *one_chunk))
+        if register_tile := CuteRegisterTileHeuristic.is_eligible(env, device_ir):
+            # Its persistent layout beats every shape above.
+            shapes = []
+        shapes += cls._shapes_by_the_grid(
+            env, device_ir, tile_block_id, vec, base, narrow, register_tile
+        )
         row_lane_choices = (
             spec.cute_vector_widths.block_id_lookup(reduction_block_id)
             ._fragment(spec)
             .choices
         )
-        packet_shapes = [
-            *((*shape, vec, 1) for shape in shapes),
-            *cls._line_warp_shapes(
+        packet_shapes = [(*shape, vec, 1) for shape in shapes]
+        if not register_tile:
+            packet_shapes += cls._line_warp_shapes(
                 env,
                 source,
                 vec,
@@ -8201,8 +8488,7 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
                 one_chunk,
                 whole,
                 row_lane_choices,
-            ),
-        ]
+            )
         # When even the narrow 1-thread-per-column seed maxes out threads per
         # CTA (MAX_THREADS_PER_BLOCK) and still underfills half the device's
         # SMs (e.g. C=116 bf16 at vec=4 -> 29 CTAs of 1024 threads on 152 SMs),
@@ -15028,6 +15314,12 @@ class CuteTopKHeuristic(AutotunerHeuristic):
         # finite Float32 values, leaving zero below every real key for padding.
         return 0x40000000 + min_key >= 0x00800000 and 0x40000000 + max_key <= 0x7F7FFFFF
 
+    @staticmethod
+    def _is_of_integers(plan: CuteTopKPlan) -> bool:
+        """Whether ``integer_selection_fits`` bounded the match."""
+        dtypes = {plan.selection_dtype, plan.x.dtype}
+        return not dtypes.isdisjoint(INTEGER_SELECTION_DTYPES)
+
     @classmethod
     def register_facts(
         cls, env: CompileEnvironment, device_ir: DeviceIR
@@ -15053,6 +15345,20 @@ class CuteTopKHeuristic(AutotunerHeuristic):
                 register_tensor_alias_specializations(env)
                 if topk_tensors_are_proven_disjoint(plan, env, allow_unbound=True):
                     enable_cute_topk_search(env.config_spec, plan.selection_dtype)
+                    if cls._is_of_integers(plan):
+                        # The bound of the match, which is for the default count.
+                        choices = env.config_spec.cute_topk_choices
+                        lanes = tuple(
+                            count
+                            for count in choices["cute_topk_lanes_per_row"]
+                            if integer_selection_fits(
+                                plan.n, plan.k, cast("int", count)
+                            )
+                        )
+                        env.config_spec.cute_topk_choices = {
+                            **choices,
+                            "cute_topk_lanes_per_row": lanes,
+                        }
                     env.config_spec.cute_topk_coarse_keys_available = (
                         plan.selection_dtype == torch.float32
                         and 1 < plan.n <= (1 << 23)
@@ -15081,11 +15387,33 @@ class CuteTopKHeuristic(AutotunerHeuristic):
             )
             # A structural candidate can still fail the final runtime alias
             # proof. Do not seed its specialized schedule without that proof.
-            if plan is None or not topk_tensors_are_proven_disjoint(plan, env):
+            # (The seeds are made before the facts of the arguments are bound.  For
+            # the rows whose counts of lanes are limited, the live storage says the
+            # same, as in ``register_facts``.)
+            if plan is None or not topk_tensors_are_proven_disjoint(
+                plan, env, allow_unbound=cls._is_of_integers(plan)
+            ):
                 return None
-        full_precision = plan.selection_dtype == torch.float32
+        full_precision = plan.selection_dtype in FULL_PRECISION_DTYPES
         integer_key = "int64" if full_precision else "int32"
         padded_k = 1 << (plan.k - 1).bit_length()
+        lane_choices = [
+            cast("int", count)
+            for count in env.config_spec.cute_topk_choices["cute_topk_lanes_per_row"]
+        ]
+
+        def offered(configs: list[Config]) -> list[Config]:
+            """``configs`` with the next count of lanes that the search has."""
+            for config in configs:
+                lanes = cast("int", config.config["cute_topk_lanes_per_row"])
+                fitted = min(count for count in lane_choices if count >= lanes)
+                rows = cast("int", config.config["cute_topk_rows_per_block"])
+                config.config.update(
+                    cute_topk_lanes_per_row=fitted,
+                    cute_topk_rows_per_block=max(1, rows * lanes // fitted),
+                )
+            return configs
+
         seeds = []
         small_row_seed = None
         per_warp_lane = (plan.n + 31) // 32
@@ -15202,7 +15530,15 @@ class CuteTopKHeuristic(AutotunerHeuristic):
                     seeds.append(config)
             if small_row_seed is not None:
                 seeds.append(small_row_seed)
-            return dedupe_configs(seeds)
+            if plan.selection_dtype in INTEGER_SELECTION_DTYPES:
+                for config in seeds:
+                    # One form of the choices that a rank decides.
+                    config.config.update(
+                        (key, values[0])
+                        for key, values in env.config_spec.cute_topk_choices.items()
+                        if len(values) == 1
+                    )
+            return dedupe_configs(offered(seeds))
         # Replicated ordinal decoding can avoid irregular value gathers. Add
         # all encoder implementations at two bounded register-fragment sizes;
         # these remain unpromoted search hints with the ordinary merge default.
@@ -15360,7 +15696,7 @@ class CuteTopKHeuristic(AutotunerHeuristic):
                 seeds.append(config)
         if small_row_seed is not None:
             seeds.append(small_row_seed)
-        return dedupe_configs(seeds)
+        return dedupe_configs(offered(seeds))
 
     @classmethod
     def get_seed_config(
@@ -18440,6 +18776,7 @@ class CuteTcgen05ClusterM2FfiHeuristic(CuteTcgen05ClusterM2Heuristic):
         from ...cute_mma import host_function_matmul_operands_tma_provable
         from ...cute_mma import host_function_matmul_output_matches_extents
         from ...cute_mma import host_function_matmul_output_staging
+        from ...cute_mma import host_function_matmul_stores_tiles
         from ...cute_mma import host_function_prologue_tma_store_provable
 
         # Codegen proves a pointer-preserving host view operand through its
@@ -18484,6 +18821,15 @@ class CuteTcgen05ClusterM2FfiHeuristic(CuteTcgen05ClusterM2Heuristic):
         tcgen05_state.matmul_inputs_tma_provable = inputs_provable
         if tcgen05_state.prologue_active:
             tcgen05_state.prologue_tma_store_available = prologue_tma_store
+            tcgen05_state.matmul_stores_tiles = host_function_matmul_stores_tiles(
+                env, host_function
+            )
+            if inputs_provable and "flat" in tcgen05_state.allowed_pid_types:
+                from ...runtime_hooks import _narrow_prologue_pid_types
+
+                _narrow_prologue_pid_types(
+                    host_function, env.config_spec, inputs_aligned=True
+                )
         if tcgen05_state.unbatched_pair128_m_edge and not provable:
             # The bound base-pointer proof declined TMA (e.g. a zero-offset
             # tensor whose data_ptr() is not 16-byte aligned). Restore the

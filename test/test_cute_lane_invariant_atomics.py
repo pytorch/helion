@@ -86,10 +86,16 @@ def _parents(function: ast.FunctionDef) -> dict[ast.AST, ast.AST]:
 
 
 def _the_atomic(function: ast.FunctionDef) -> ast.Call:
+    """The one atomic call, of a lane or of a packet of lanes."""
     (call,) = [
         node
         for node in ast.walk(function)
-        if isinstance(node, ast.Call) and _is_atomic_call(node)
+        if isinstance(node, ast.Call)
+        and (
+            _is_atomic_call(node)
+            or isinstance(node.func, ast.Name)
+            and node.func.id.startswith("_cute_red_add_")
+        )
     ]
     return call
 
@@ -810,7 +816,7 @@ def test_per_element_fence_in_a_divergent_branch_rejects_the_config() -> None:
     # The branch reads the tensor the atomic writes, so threads may disagree
     # on it and some would skip the barrier its release needs.
     args = (torch.empty((8, 256)), torch.zeros((8, 256), dtype=torch.int32))
-    with pytest.raises(exc.BackendUnsupported, match="inside a branch or while loop"):
+    with pytest.raises(exc.BackendUnsupported, match="that some threads may skip"):
         _generate(_copy_then_flagged_release_elements, args, **_NESTED_SCALAR)
 
 
@@ -965,13 +971,14 @@ _PINNED_CASES = [
         id="row_packet",
     ),
     # A literal-valued per-column count nested the same way, on a full tile
-    # (every statement is placed in every loop) ...
+    # (every statement is placed in every loop, and the vector lanes add in one
+    # packet behind theirs) ...
     pytest.param(
         _col_count_then_copy,
         _NESTED,
         (8, 256),
-        ["vec_lane_1", "lane_1", "lane_0"],
-        {"vec_lane_1", "lane_1"},
+        ["lane_1", "lane_0"],
+        {"lane_1"},
         id="column_count",
     ),
     # ... on a partial tile (the column loop would need two instances) ...
@@ -989,8 +996,8 @@ _PINNED_CASES = [
         _flag_col_count_copy,
         _NESTED,
         (8, 256),
-        ["vec_lane_1", "lane_1", "lane_0"],
-        {"vec_lane_1", "lane_1"},
+        ["lane_1", "lane_0"],
+        {"lane_1"},
         id="column_count-placed",
     ),
 ]

@@ -625,9 +625,18 @@ def test_c_stages_gate_charges_every_output_store_ring() -> None:
     assert projected([64, 64, 128], 6, 4) == (6, 4)
 
 
-@pytest.mark.parametrize("fn", (aliased_outputs, output_reload))
-def test_unproved_alias_and_reload_decline(fn: Callable[..., object]) -> None:
-    bound = bind(fn)
+def test_a_reload_of_the_first_output_keeps_the_thread_loops() -> None:
+    # The epilogue has not stored ``first`` when ``second`` loads it. Beside a
+    # collective matmul no code can load it, and every tcgen05 config was
+    # refused, the default among them.
+    bound = bind(output_reload)
+    assert not bound.config_spec.tcgen05.search_enabled
+    code = bound.to_code(bound.config_spec.default_config())
+    assert "cute.gemm(" not in code
+
+
+def test_unproved_alias_declines() -> None:
+    bound = bind(aliased_outputs)
     assert not bound.config_spec._cute_tcgen05_config.epilogue_fanout_plans
     with pytest.raises(InvalidConfig, match=FANOUT_CONFIG_KEY):
         config(bound)

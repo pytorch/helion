@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 from typing import NamedTuple
 from unittest.mock import Mock
 
+from benchmarks.cute.better_benchmark import bench
 import pytest
 import torch
 from torch.profiler import ProfilerActivity
@@ -2298,6 +2299,263 @@ def test_kernel_timer_falls_back_to_events(monkeypatch, caplog) -> None:
     assert reading < math.inf
     assert benchmarking._flush_trace == 0
     assert caplog.text.count("timing per-call flushed with CUDA events") == 1
+
+
+def _drop_trace_events(
+    monkeypatch: pytest.MonkeyPatch, *drops: int | None
+) -> list[int]:
+    """Drop the indexed event in each session, returning the recorded sizes."""
+    collect = benchmarking._cuda_kernel_events
+    indices = iter(drops)
+    counts: list[int] = []
+
+    def traced(run: Callable[[], None]) -> list[benchmarking._TraceEvent]:
+        events = collect(run)
+        index = next(indices, None)
+        if index is not None:
+            events.pop(index)
+        counts.append(len(events))
+        return events
+
+    monkeypatch.setattr(benchmarking, "_cuda_kernel_events", traced)
+    return counts
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("drops", "sessions", "expected"),
+    [
+        ([], [4], 1),
+        ([0], [3, 4], 1),
+        ([1], [3, 4], 1),
+        ([2], [3, 4], 1),
+        ([3], [3, 4], 1),
+        ([1, 0], [3, 3], 0),
+    ],
+)
+def test_kernel_timer_retries_one_missing_flush_event_before_caching(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    drops: list[int],
+    sessions: list[int],
+    expected: int,
+) -> None:
+    trace = stand_in_trace(monkeypatch)
+    counts = _drop_trace_events(monkeypatch, *drops)
+    for _ in range(2):
+        assert benchmarking._learn_flush_trace(trace.flush, trace.device) == expected
+    assert counts == sessions
+    assert caplog.text.count("3 events for two flushed markers") == (expected == 0)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("drops", [[0], [101], [202], [399], [399, 0]])
+def test_kernel_timer_retries_a_short_cold_graph_trace(
+    monkeypatch: pytest.MonkeyPatch, drops: list[int]
+) -> None:
+    """The cold timer's [flush, sweep, marker, replay] x 100, losing a
+    flush, sweep, marker or replay. Only the fresh session contributes."""
+    trace = stand_in_trace(monkeypatch)
+    # Lose a sweep in calibration, recover it, then lose a timed activity.
+    sessions = _drop_trace_events(monkeypatch, 1, None, *drops)
+
+    class Graph:
+        def replay(self) -> None:
+            trace.launch("add", 7_000 if len(sessions) == 3 else 1_000)()
+
+    class Sweep:
+        def run(self) -> None:
+            trace.launch("helion_l2_sweep_evict_last", 50_000)()
+
+    sweep = Sweep()
+
+    def clear() -> None:
+        trace.flush()
+        sweep.run()
+
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", Graph)
+
+    def window() -> object:
+        return benchmarking._do_bench_kernel_durations(
+            Graph().replay,
+            clear,
+            trace.device,
+            warmup=0,
+            rep=1,
+            quantiles=None,
+            return_mode="all",
+            fixed_repetitions=100,
+            unreadable_reads_infinite=False,
+            prelude=sweep,
+        )
+
+    if len(drops) == 2:
+        with pytest.raises(
+            benchmarking.KernelTraceUnreadable, match="399 trace events"
+        ):
+            window()
+        assert sessions == [5, 6, 399, 399]
+    else:
+        assert window() == pytest.approx([0.007] * 100)
+        assert sessions == [5, 6, 399, 400]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "drops", [[], [0], [126], [252], [3], [499], [499, 499], [2, 499]]
+)
+def test_cold_trace_round_checks_both_kernels_of_each_replay(
+    monkeypatch: pytest.MonkeyPatch, drops: list[int]
+) -> None:
+    """A lost flush, sweep, marker or either kernel of a two-kernel graph.
+    Losing the final kernel still leaves 100 nonempty calls, even on retry.
+    Parallel kernels need not start in the same order on each replay.
+    """
+    trace = stand_in_trace(monkeypatch)
+    sessions = _drop_trace_events(monkeypatch, None, *drops)
+    driver = SimpleNamespace(
+        get_device_interface=lambda: trace.device,
+        get_empty_cache_for_benchmark=lambda: "buffer",
+        clear_cache=lambda buffer: trace.flush(),
+    )
+    monkeypatch.setattr(pytest.importorskip("triton.runtime").driver, "_active", driver)
+
+    def release(buffer: object) -> None:
+        trace.launch(benchmarking._TRACE_SWEEP, 50_000)()
+
+    monkeypatch.setattr(bench, "_release_l2_pins", release)
+    monkeypatch.setattr(benchmarking, "_release_l2_pins", release)
+
+    class Graph:
+        calls = 0
+
+        def replay(self) -> None:
+            self.calls += 1
+            add = trace.launch("add", 7_000 if len(sessions) == 2 else 1_000)
+            mul = trace.launch("mul", 2_000)
+            for launch in (add, mul) if self.calls % 2 else (mul, add):
+                launch()
+
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", Graph)
+    graph = Graph()
+    prelude = bench.ReleaseL2Pins()
+    if len(drops) == 2:
+        with pytest.raises(
+            benchmarking.KernelTraceUnreadable, match="499 trace events"
+        ):
+            bench.cold_trace_round([graph.replay], prelude)
+        assert sessions == [6, 499, 499]
+    else:
+        reading = bench.cold_trace_round([graph.replay], prelude)
+        # Both kernels and the 10 ns gap, from the complete session only.
+        assert reading == pytest.approx([0.00901 if drops else 0.00301])
+        assert sessions == ([6, 499, 500] if drops else [6, 500])
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("fixed", [True, False])
+def test_ordinary_calls_can_launch_fewer_kernels_on_the_last_call(
+    monkeypatch: pytest.MonkeyPatch, fixed: bool
+) -> None:
+    trace = stand_in_trace(monkeypatch)
+    sessions = _drop_trace_events(monkeypatch)
+
+    class Sweep:
+        def run(self) -> None:
+            trace.launch(benchmarking._TRACE_SWEEP, 50_000)()
+
+    sweep = Sweep()
+
+    def clear() -> None:
+        trace.flush()
+        sweep.run()
+
+    class Work:
+        calls = 0
+
+        def replay(self) -> None:
+            self.calls += 1
+            trace.launch("add", 1_000)()
+            if self.calls % 5:
+                trace.launch("mul", 2_000)()
+
+    readings = benchmarking._do_bench_kernel_durations(
+        Work().replay,
+        clear,
+        trace.device,
+        warmup=0,
+        rep=1,
+        quantiles=None,
+        return_mode="all",
+        fixed_repetitions=5 if fixed else None,
+        unreadable_reads_infinite=False,
+        prelude=sweep,
+    )
+    assert readings == pytest.approx([0.00301] * 4 + [0.001])
+    assert sessions == [6, 24]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("failure", "sessions"),
+    [
+        ("transient", 2),
+        ("persistent", 2),
+        ("different-retry", 2),
+        ("foreign", 1),
+        ("two-missing", 1),
+        ("fixed", 1),
+        ("probe", 1),
+        ("profiler", 1),
+    ],
+)
+def test_kernel_timer_bounds_retries_of_short_windows(
+    monkeypatch: pytest.MonkeyPatch, failure: str, sessions: int
+) -> None:
+    trace = stand_in_trace(monkeypatch)
+    monkeypatch.setattr(benchmarking, "_flush_trace", 1)
+    collect = benchmarking._cuda_kernel_events
+    counts: list[int] = []
+
+    def traced(run: Callable[[], None]) -> list[benchmarking._TraceEvent]:
+        events = collect(run)
+        counts.append(len(events))
+        if len(counts) == 1 or failure == "persistent":
+            events.pop(1)
+        if failure == "foreign" or (failure == "different-retry" and len(counts) == 2):
+            events[-1] = events[-1]._replace(name="other")
+        if failure == "two-missing":
+            events.pop()
+        if failure == "profiler":
+            monkeypatch.setattr(
+                benchmarking, "_kernel_timer_preconditions", lambda group: False
+            )
+        return events
+
+    monkeypatch.setattr(benchmarking, "_cuda_kernel_events", traced)
+
+    def window() -> object:
+        return benchmarking._do_bench_kernel_durations(
+            trace.launch("candidate", 7_000),
+            trace.flush,
+            trace.device,
+            warmup=0,
+            rep=1,
+            quantiles=None,
+            return_mode="median",
+            fixed_repetitions=5 if failure == "fixed" else None,
+            probe_long_kernel=failure == "probe",
+            unreadable_reads_infinite=failure == "persistent",
+        )
+
+    if failure == "transient":
+        assert window() == pytest.approx(0.007)
+    elif failure == "persistent":
+        assert window() == math.inf
+    else:
+        with pytest.raises(benchmarking.KernelTraceUnreadable, match="could not split"):
+            window()
+    assert counts == ([3] if failure == "probe" else [15] * sessions)
 
 
 @pytest.mark.cpu_only

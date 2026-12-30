@@ -10,8 +10,10 @@ import torch
 
 import helion
 from helion._compiler.cute import cute_mma_dag as dag
+from helion._testing import DEVICE
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
+from helion._testing.cute_dense_tcgen05 import require_blackwell_tcgen05_runtime
 import helion.language as hl
 
 if TYPE_CHECKING:
@@ -39,6 +41,23 @@ def _maxima(
         if scalar:
             scalar_out[0] = torch.amax(maximum, dim=0)
     return out, scalar_out
+
+
+def _minima(
+    a: torch.Tensor, b: torch.Tensor, axis: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``_maxima`` with the least value along ``axis`` and the least of those."""
+    m, n = a.size(0), hl.specialize(b.size(1))
+    out = torch.empty([m, n], dtype=torch.float32, device=a.device)
+    least = torch.empty([1], dtype=torch.float32, device=a.device)
+    for tm in hl.tile(m):
+        value = hl.zeros([tm, n], dtype=torch.float32)
+        for tk in hl.tile(a.size(1)):
+            value = hl.dot(a[tm, tk], b[tk, :], acc=value)
+        minimum = torch.amin(value - 7.0, dim=axis)
+        out[tm, :] = value - (minimum[None, :] if axis == 0 else minimum[:, None])
+        least[0] = torch.amin(minimum, dim=0)
+    return out, least
 
 
 def _row_sum(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -138,6 +157,35 @@ def test_fragment_and_vector_maxima(
         assert (".octet_max(" if axis == 0 else ".lane_group_max(") in source
     elif axis == 0 or scalar:
         assert ".lane_group_max(" in source
+
+
+# (Along the columns in tensor memory half of the lanes hold no column: they keep the
+# identity of the minimum.)
+@pytest.mark.cuda
+@pytest.mark.parametrize("mode", ["warp", "tcgen05"])
+@pytest.mark.parametrize("axis", [0, 1])
+def test_minima_have_the_references_values(mode: str, axis: int) -> None:
+    if mode == "tcgen05":
+        require_blackwell_tcgen05_runtime()
+    gen = torch.Generator(DEVICE).manual_seed(0)
+    a, b = (
+        torch.randn(shape, generator=gen, device=DEVICE, dtype=torch.bfloat16)
+        for shape in ((128, 64), (64, 64))
+    )
+    args = a, b, hl.constexpr(axis)
+    want = helion.kernel(_minima, ref_mode=helion.RefMode.EAGER)(*args)
+    bound = helion.kernel(_minima, backend="cute", static_shapes=True).bind(args)
+    config = helion.Config(
+        block_sizes=[128, 32],
+        cute_mma_dag=mode,
+        cute_mma_dag_warps=4,
+        cute_mma_dag_stages=2,
+    )
+    config = bound.config_spec.normalized_config(config)
+    assert config["cute_mma_dag"] == mode
+    got = bound.compile_config(config)(*args)
+    for mine, reference in zip(got, want, strict=True):
+        torch.testing.assert_close(mine, reference, rtol=3e-2, atol=5e-2)
 
 
 @pytest.mark.parametrize("mode", ["warp", "tcgen05"])

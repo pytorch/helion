@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+from copy import deepcopy
 import dataclasses
 import functools
 import hashlib
@@ -71,6 +72,7 @@ from .analysis.specialized_mma import _kernel_specialized_mma_plan
 from .analysis.specialized_mma import _specialized_mma_root_mn_block_ids
 from .attention_plan import flash_head_dims_supported
 from .cache_policy_loads import PACKET_LOAD_HELPERS
+from .compile_options import TCGEN05_PERSISTENT_PTXAS_OPTIONS
 from .compile_options import config_compile_options
 from .direct_affine_plan import DIRECT_AFFINE_ORDINARY_SCHEDULE
 from .dtypes import cute_cast_text
@@ -90,6 +92,7 @@ from .pdl_release import CUTE_PDL_SPREAD_KEY
 from .pdl_release import generic_release_rendered
 from .pdl_release import loader_tail_release_rendered
 from .pdl_release import spread_rendered
+from .reduce_call import DIRECT_COMBINES
 from .reduce_call import GROUPED_SHARED_REDUCES
 from .reduce_call import ReduceScope
 from .reduce_call import int_keyword
@@ -104,6 +107,7 @@ from .state import new_codegen_state
 from .state import new_device_state
 from .state import new_env_state
 from .target_facts import validate_grid_yz
+from .tcgen05.knobs import CLUSTER_M_KEY
 from .tcgen05.knobs import launch_epi_warp_groups_knob
 from .tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_TILE_FACTOR_CONFIG_KEY
@@ -119,6 +123,7 @@ from .thread_budget import thread_idx_axis
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Collection
     from collections.abc import Generator
     from collections.abc import Mapping
     from collections.abc import Sequence
@@ -334,7 +339,9 @@ _CUTE_CROSS_THREAD_ENTRY_POINTS = frozenset(
 _CUTE_CROSS_THREAD_ENTRY_PREFIXES = ("make_tiled_copy",)
 
 
-def _cross_thread_constructs(statements: Sequence[ast.AST]) -> list[str]:
+def _cross_thread_constructs(
+    statements: Sequence[ast.AST], *, waits: bool = False
+) -> list[str]:
     """The constructs of a kernel body that reach other threads or hand a tile to a collective.
 
     Each was emitted for the static launch shape: the lanes a warp reduction
@@ -344,7 +351,10 @@ def _cross_thread_constructs(statements: Sequence[ast.AST]) -> list[str]:
     axis has more than one thread (a warp reduction over 32 column threads
     beside eight row threads sums across rows).  Fail closed: every
     ``cute.arch`` call outside ``_CUTE_ARCH_PER_THREAD_CALLS`` and every
-    ``_cute_`` helper outside ``_CUTE_PER_THREAD_HELPERS`` counts.
+    ``_cute_`` helper outside ``_CUTE_PER_THREAD_HELPERS`` counts.  Only the
+    barrier of the CTA does not: it waits for all threads, however many the
+    launch has.  With ``waits`` it counts, too: the threads may wait for one
+    another (``waits_for_threads``), and more of them at a barrier can hang.
     """
     found: set[str] = set()
     for statement in statements:
@@ -373,6 +383,7 @@ def _cross_thread_constructs(statements: Sequence[ast.AST]) -> list[str]:
                 and owner.value.id == "cute"
                 and owner.attr == "arch"
                 and node.attr not in _CUTE_ARCH_PER_THREAD_CALLS
+                and (waits or node.attr != "sync_threads")
                 and not node.attr.startswith("atomic_")
             ):
                 found.add(f"cute.arch.{node.attr}")
@@ -446,6 +457,31 @@ def _reject_dropped_root_threads(
             f"launch block {tuple(dims)} drops threads of a root tile that "
             f"reads {live} threads on axis {axis}",
         )
+
+
+def _reject_launch_unfit_for_matmul_sums(
+    sums: Sequence[tuple[int, int]], dims: Sequence[int]
+) -> None:
+    """Refuse a launch without the threads that share a product's sum.
+
+    With eight threads for K, the scalar dot emits
+
+        k = tile_k + thread_idx()[0] * 32 + lane
+        dot_acc = dot_acc + a[k] * b[k]
+        acc = base + warp_reduction_sum(dot_acc, threads_in_group=8)
+
+    Under a launch of (4, 64, 1) two rows of four threads add the same half of
+    the products. Under a wider launch, which loops can share, other groups
+    add products of the next tile and store them to the same element.
+    """
+    for axis, threads in sums:
+        launched = dims[axis] if axis < len(dims) else 1
+        if launched != threads:
+            raise exc.BackendUnsupported(
+                "cute",
+                f"{threads} threads on axis {axis} share the sum of a product "
+                f"but the launch {tuple(dims)} runs {launched} there",
+            )
 
 
 def _reject_launch_unfit_for_shared_reductions(
@@ -1003,6 +1039,7 @@ def _detect_specialized_mma_loop(
     from .cute_mma import ensure_tcgen05_fragment_epilogue_plan
     from .mma_support import cute_fp32_dot_uses_tf32
     from .simt_gemm import simt_gemm_root_layout_supported
+    from .simt_gemm import simt_mma_layout
     from .simt_gemm import simt_mma_requested
 
     if _detect_grouped_rank3_specialized_mma_loop(
@@ -1258,6 +1295,7 @@ def _detect_specialized_mma_loop(
                 root_n_threads=root_n_threads,
                 root_m_threads_explicit=root_m_threads_explicit,
                 root_n_threads_explicit=root_n_threads_explicit,
+                layout=simt_mma_layout(config),
             )
         ):
             # The exact fp32 SIMT GEMM owns the K loop (no K lanes); the
@@ -2068,7 +2106,7 @@ class CuteBackend(Backend):
 
     def unpin_reference_tiles(
         self, spec: ConfigSpec, reference: Config
-    ) -> Config | None:
+    ) -> list[Config]:
         from .tcgen05_config.knobs import CUTE_TCGEN05_OPTION_KEYS
 
         # Repair can turn block_n=64 back into block_n=256. Then
@@ -2077,14 +2115,17 @@ class CuteBackend(Backend):
         # schedule for the resized blocks, keeping the reference's other
         # settings, including user tunables.
         if not spec.tcgen05.search_enabled:
-            return None
-        return type(reference).from_dict(
-            {
-                k: v
-                for k, v in reference.config.items()
-                if k not in CUTE_TCGEN05_OPTION_KEYS
-            }
-        )
+            return []
+        values = {
+            k: v
+            for k, v in reference.config.items()
+            if k not in CUTE_TCGEN05_OPTION_KEYS
+        }
+        # A tile of 256 rows takes two CTAs. For the column sums of x @ w,
+        #     part = torch.empty([cdiv(7864, block_m), n])
+        # one CTA goes back to 128 rows a tile and returns 62 rows, not 31.
+        pair = values | {CLUSTER_M_KEY: 2}
+        return [type(reference).from_dict(t) for t in (values, pair)]
 
     # Bump when config_value_priors() changes its candidate distribution.
     config_value_priors_version = 4
@@ -2177,6 +2218,10 @@ class CuteBackend(Backend):
 
     @property
     def takes_stack_tensor_store_calls(self) -> bool:
+        return True
+
+    @property
+    def masks_dots_after_planning(self) -> bool:
         return True
 
     @property
@@ -2805,6 +2850,10 @@ class CuteBackend(Backend):
             capture_pointwise(interp, node)
         return NotImplemented
 
+    @property
+    def lowers_device_assertions(self) -> bool:
+        return True
+
     def pre_inductor_lowering(self, node: torch.fx.Node) -> Lowering | None:
         from ..aten_lowering import sort_lowering
         from ..inductor_lowering_extra import float_power_by_a_scalar_of_both_arms
@@ -2878,11 +2927,20 @@ class CuteBackend(Backend):
         return completed_matmul_sum_input(ctx, node)
 
     def reduction_active_block_id(
-        self, state: CodegenState, node: torch.fx.Node, size: object
+        self, state: CodegenState, node: torch.fx.Node, dim: int, size: object
     ) -> int | None:
+        from ..compile_environment import CompileEnvironment
+        from ..inductor_lowering import ReductionLowering
         from .active_blocks import match_active_reduction_block_id
+        from .literal_dims import reduced_tile_block
 
-        return match_active_reduction_block_id(state, node, size)
+        lowering = node.meta["lowering"]
+        assert isinstance(lowering, ReductionLowering)
+        block_id = reduced_tile_block(node, dim)
+        block = CompileEnvironment.current().block_sizes[lowering.block_index]
+        if block_id is None and not block.reduction:
+            block_id = match_active_reduction_block_id(state, node, size)
+        return block_id
 
     def handler_op_overrides(self) -> HandlerOpOverrides:
         from .handler_ops import CuteHandlerOpOverrides
@@ -2965,8 +3023,10 @@ class CuteBackend(Backend):
         # Local imports: at module level, cute.repeated_block_ids ->
         # completed_matmul_sum -> device_ir -> ``from helion import Config``
         # fails while helion/__init__ is still importing.
+        from ..compile_environment import CompileEnvironment
         from ..inductor_lowering import PointwiseLowering
         from ..rebound_dims import REBOUND_CHECK_TARGETS
+        from ..rebound_dims import renamed_tile_dims
         from .cute_reshape import check_pointwise_rebound_block_ids
         from .repeated_block_ids import check_repeated_block_ids
         from .view_subtile import check_view_coord_consumers
@@ -2976,6 +3036,9 @@ class CuteBackend(Backend):
         if (
             isinstance(node.meta["lowering"], PointwiseLowering)
             or node.target in REBOUND_CHECK_TARGETS
+            or renamed_tile_dims(
+                CompileEnvironment.current(), node, cg.device_function.config
+            )
         ):
             return check_pointwise_rebound_block_ids(cg, node, operand_env=operand_env)
         return {}
@@ -3397,6 +3460,7 @@ class CuteBackend(Backend):
         from ..compile_environment import CompileEnvironment
         from ..device_function import DeviceFunction
         from ..device_ir import RootGraphInfo
+        from ..node_masking import mask_bare_dot_operands
         from ..packed_values import refuse_packed_operations
         from .block_scaled_mma import plan_block_scaled
         from .chunk_prepare import plan_chunk_prepare
@@ -3459,6 +3523,7 @@ class CuteBackend(Backend):
                 raise self.unsupported(
                     "direct affine scan requires one compatible single-root region",
                 )
+            mask_bare_dot_operands(graphs)
             annotate_view_subtiles(graphs, config)
             annotate_literal_dims(graphs, config)
             plan_execution(graphs, tile_strategy)
@@ -3531,6 +3596,7 @@ class CuteBackend(Backend):
         plan_fixed_token_rank1_recurrence(graphs, tile_strategy)
         if device_function.cute_state.root_plans.fixed_token_rank1_plan is not None:
             return
+        mask_bare_dot_operands(graphs)
         device_function.cute_state.split_store_owners = annotate_view_subtiles(
             graphs, config, generic=config.get("tcgen05_grouped_mode") is None
         )
@@ -3556,6 +3622,7 @@ class CuteBackend(Backend):
         # while ``compile_environment`` is still initializing.
         from ..compile_environment import CompileEnvironment
         from .cooperative_grid_init import initialize_grid_counter
+        from .idle_blocks import insert_idle_tests
         from .passes import pdl
         from .passes.pipeline import run_device_body_passes
 
@@ -3564,6 +3631,7 @@ class CuteBackend(Backend):
         body, extra_args = run_device_body_passes(body, ctx)
         if late is not None:
             body = pdl.place_late_wait(body, late)
+        insert_idle_tests(fn, body)
         initialize_grid_counter(body, fn, CompileEnvironment.current().config_spec)
         return body, extra_args
 
@@ -3722,6 +3790,13 @@ class CuteBackend(Backend):
 
         return CUTE_HEURISTICS
 
+    @property
+    def falls_back_from_refused_default(self) -> bool:
+        # The reference config is the one whose results a search checks every
+        # other config against, and no seed put its lanes, packets or native
+        # products into it. So it can stand in for a refused seed.
+        return True
+
     def seed_fact_heuristics(self) -> tuple[AutotunerHeuristicType, ...]:
         from .autotune.heuristics import CUTE_SEED_FACT_HEURISTICS
 
@@ -3731,8 +3806,13 @@ class CuteBackend(Backend):
         self, env: CompileEnvironment, device_ir: DeviceIR
     ) -> frozenset[CompilerHeuristicSpecializationFact]:
         from .autotune.heuristics import register_seed_facts
+        from .state import cute_env_state
 
-        return register_seed_facts(env, device_ir)
+        facts = register_seed_facts(env, device_ir)
+        num_sm: frozenset[CompilerHeuristicSpecializationFact] = frozenset(
+            {"config_num_sm"}
+        )
+        return facts | num_sm if cute_env_state(env).stages_by_num_sm else facts
 
     def postprocess_seed_configs(
         self, env: CompileEnvironment, device_ir: DeviceIR, configs: list[Config]
@@ -3740,6 +3820,7 @@ class CuteBackend(Backend):
         from .autotune.heuristics import CuteCollectiveMatmulHeuristic
         from .autotune.heuristics import postprocess_seed_configs
         from .autotune.heuristics.cute_matmul_lead_seeds import mark_matmul_lead_seeds
+        from .autotune.heuristics.cute_registered_ranges import keep_registered_ranges
         from .pdl_ops import config_conflicts_with_required_owner
         from .scalar_fragment_assertion import requires_assertion_owner
 
@@ -3773,14 +3854,14 @@ class CuteBackend(Backend):
         configs = CuteCollectiveMatmulHeuristic.withhold_unproved_gathered_seeds(
             env, device_ir, configs
         )
-        # The list and the promoted default are final here (the filters above
-        # can drop seeds and the default, and the grouped offset pair's tag
-        # replaces the seeds it marks): which of the matmul lists' seeds
-        # lead.  (A seed that the heuristics' postprocessing names as it
-        # appends it, the two-group GELU seed, was named ahead of the
-        # filters.)
+        # No later step filters out a seed or the promoted default (those above
+        # can, and the grouped offset pair's tag replaces the seeds it marks):
+        # which of the matmul lists' seeds lead.  (A seed that the heuristics'
+        # postprocessing names as it appends it, the two-group GELU seed, was
+        # named ahead of the filters.)
         mark_matmul_lead_seeds(env, device_ir, configs)
-        return configs
+        # This one shortens blocks, those of the lead seeds and the default, too.
+        return keep_registered_ranges(spec, configs)
 
     def register_coverage_groups(
         self, env: CompileEnvironment, device_ir: DeviceIR
@@ -3803,6 +3884,36 @@ class CuteBackend(Backend):
 
         remember_the_bind(bound)
         runtime_hooks.plan_bound_kernel(bound, args, rewrite_ast=rewrite_ast)
+
+    def unsearched_default_config(self, bound: BoundKernel[Any]) -> Config:
+        from .autotune.heuristics.cute_launch_bounds import unsearched_gather_default
+
+        if bound.host_function is None:
+            return super().unsearched_default_config(bound)
+        env = bound.env
+        state = cute_env_state(env)
+        if state.unsearched_seed is None:
+            config = unsearched_gather_default(env, bound.host_function.device_ir)
+            if config is not None:
+                # A template, for instance, emits the chosen config directly:
+                # no call to _set_implicit_config to retry a refused lowering.
+                # Try the render once, and take any error for a refusal: the
+                # user did not ask for this config. Compilation renders again
+                # to record its own shape guards, not those of the trial.
+                facts = env.codegen_facts()
+                try:
+                    bound.to_code(config)
+                except exc.Base as error:
+                    log.warning("Refused gather config (%s); using the default", error)
+                    log.debug("Where the render failed", exc_info=True)
+                    config = None
+                finally:
+                    env.restore_codegen_facts(facts)
+            state.unsearched_seed = (config,)
+        (seed,) = state.unsearched_seed
+        if seed is not None:
+            return deepcopy(seed)
+        return super().unsearched_default_config(bound)
 
     def after_bind(self, bound: BoundKernel[Any], args: tuple[object, ...]) -> None:
         from .q4_kv_attention import check_q4_views_follow_their_storage
@@ -4011,10 +4122,26 @@ class CuteBackend(Backend):
     def supports_parallel_render(self) -> bool:
         # Code generation only reads the device facts the render pool
         # captures (the MMA-support probe's current device, device properties
-        # for shared-memory and SM budgets); the DSL JIT runs at first call in
-        # the parent. A forked worker renders the source the parent would at
+        # for shared-memory and SM budgets). The DSL's compile runs in the worker
+        # too (``compile_in_render_worker``), else at the first call in the
+        # parent. A forked worker renders the source the parent would at
         # the moment of the fork.
         return True
+
+    def compile_in_render_worker(
+        self,
+        bound: BoundKernel[Any],
+        config: Config,
+        code: str,
+        args: Sequence[object],
+    ) -> None:
+        # The DSL compile (tracing, NVVM, ptxas) is most of a candidate's time in a
+        # search, and it is serial in the process that times the candidates. Here
+        # it goes to the disk cache that process looks in first.
+        from ...runtime.cute.compile_ahead import compile_launches
+
+        bound.prime_rendered_code(config, code)
+        compile_launches(bound.compile_config(config, allow_print=False), args)
 
     def setup_compile_cache_dir(self, device_index: int) -> None:
         if "CUTE_DSL_CACHE_DIR" not in os.environ:
@@ -4464,6 +4591,7 @@ class CuteBackend(Backend):
             "_cute_constant_bits": "from helion._compiler.cute.dtypes import constant_bits as _cute_constant_bits",
             "_next_power_of_2": "from helion._utils import next_power_of_2 as _next_power_of_2",
             "_cute_argreduce_index": "from helion._compiler.cute.reduce_helpers import _cute_argreduce_index",
+            "_cute_end_block": "from helion._compiler.cute.device.ptx import end_thread as _cute_end_block",
             "_cute_nan_max": "from helion._compiler.cute.reduce_helpers import _cute_nan_max",
             "_cute_nan_min": "from helion._compiler.cute.reduce_helpers import _cute_nan_min",
             "_cute_warp_reduce_max_redux": (
@@ -4656,6 +4784,7 @@ class CuteBackend(Backend):
             "_cute_inline_asm_elementwise": "from helion._compiler.cute.inline_asm_helpers import inline_asm_elementwise as _cute_inline_asm_elementwise",
             "_cute_fp8e4m3fn_to_float32": "from helion._compiler.cute.quantized_helpers import fp8e4m3fn_to_float32 as _cute_fp8e4m3fn_to_float32",
             "_cute_fp8e4m3fn_x2_to_float32": "from helion._compiler.cute.quantized_helpers import fp8e4m3fn_x2_to_float32 as _cute_fp8e4m3fn_x2_to_float32",
+            "_cute_simt_gemm_runtime": "import helion._compiler.cute._simt_gemm_runtime as _cute_simt_gemm_runtime",
             "_cute_fold_dot": "from helion._compiler.cute.fold_helpers import fold_dot as _cute_fold_dot",
             "_cute_float4_e2m1fn_x2_to_float32": "from helion._compiler.cute.quantized_helpers import float4_e2m1fn_x2_to_float32 as _cute_float4_e2m1fn_x2_to_float32",
             "_cute_float4_e2m1fn_x16_to_float16": "from helion._compiler.cute.quantized_helpers import float4_e2m1fn_x16_to_float16 as _cute_float4_e2m1fn_x16_to_float16",
@@ -6088,6 +6217,9 @@ class CuteBackend(Backend):
     def max_reduction_threads(self) -> int | None:
         return 1024
 
+    def runs_rolled_stores_by_lane(self) -> bool:
+        return True
+
     def prefers_persistent_padded_reduction(
         self, extent: int, *, masked: bool, late_reads: int = 0, run: int = 0
     ) -> bool:
@@ -6453,12 +6585,9 @@ class CuteBackend(Backend):
             # max torch.amax has; the call stays a ``warp_reduction_max`` for
             # the passes that recognize it.
             return f"cute.arch.warp_reduction_max({input_name}, op=_cute_nan_max{tg})"
-        if reduction_type == "min":
-            return f"cute.arch.warp_reduction({input_name}, _cute_nan_min{tg})"
-        if reduction_type == "prod":
-            return f"cute.arch.warp_reduction({input_name}, lambda a, b: (a * b){tg})"
-        if reduction_type == "any":
-            return f"cute.arch.warp_reduction({input_name}, lambda a, b: (a | b){tg})"
+        if reduction_type in DIRECT_COMBINES:
+            combine = DIRECT_COMBINES[reduction_type]
+            return f"cute.arch.warp_reduction({input_name}, {combine}{tg})"
         raise exc.BackendUnsupported(self.name, f"reduction {reduction_type!r}")
 
     def thread_linear_index_expr(self, axis_sizes: dict[int, int]) -> str | None:
@@ -6557,9 +6686,11 @@ class CuteBackend(Backend):
         from ..device_function import ConstExprArg
         from ..device_function import DeviceFunction
         from ..host_function import HostFunction
+        from ..program_id import L2GroupingProgramIDs
         from ..reduction_strategy import ReductionStrategy
         from .autotune.config_keys import CUTE_CHUNK_RECURRENCE_REGISTER_CAP_KEY
         from .autotune.config_keys import _cute_chunk_recurrence_config_is_safe
+        from .tcgen05.scheduler_pids import Tcgen05PersistentProgramIDs
 
         device_function = DeviceFunction.current()
         codegen = device_function.codegen
@@ -6638,6 +6769,11 @@ class CuteBackend(Backend):
             # One --ptxas-options flag carries them all (a second would
             # replace the first).
             ptxas_options: list[str] = []
+            pid = device_function.pid
+            if isinstance(pid, L2GroupingProgramIDs):
+                pid = pid.parent_strategy  # Grouping only reorders its tiles.
+            if isinstance(pid, Tcgen05PersistentProgramIDs):
+                ptxas_options.append(TCGEN05_PERSISTENT_PTXAS_OPTIONS)
             recurrence_register_cap = config.get(CUTE_CHUNK_RECURRENCE_REGISTER_CAP_KEY)
             if recurrence_register_cap is not None:
                 recurrence_plan = (
@@ -7228,12 +7364,17 @@ class CuteBackend(Backend):
             and not kernel_has_mma
         ):
             _reject_multi_root_reduction_surplus(device_function, dims)
-        if (
-            tcgen05_compact_dims is None
-            and not specialized_root_tcgen05
-            and not kernel_has_mma
-        ):
+        if tcgen05_compact_dims is None and not specialized_root_tcgen05:
+            # This holds beside a cute.gemm, too. The loops of a kernel share
+            # one launch. With num_threads=[2, 64, 1, 4, 32, 1] a product on
+            # the MMA launched block=(2, 64, 1). The next loop reads 32 threads
+            # on axis 0,
+            #     indices_4 = tile_offset_4 + thread_idx()[0]
+            # and left 30 of every 32 columns of its output unwritten.
             _reject_dropped_root_threads(dims, root_read_axes)
+            _reject_launch_unfit_for_matmul_sums(
+                device_function.cute_state.lanes.matmul_sum_threads, dims
+            )
         if tcgen05_compact_dims is not None and any(
             launched < planned
             for launched, planned in zip(dims, tcgen05_compact_dims, strict=True)
@@ -7297,6 +7438,8 @@ class CuteBackend(Backend):
         wrong; the reduction over the symbolic dim itself is declined by
         ``BlockReductionStrategy.codegen_reduction``.
         """
+        from .lane_loops.nest_check import waits_for_threads
+
         read_axes = _thread_axes_read_outside_leader_guards(statements)
         live_axes = {
             axis: expr for axis, expr in symbolic_axes.items() if axis in read_axes
@@ -7311,7 +7454,7 @@ class CuteBackend(Backend):
                     f"{live_axes[axis]} but static tracking claims {dims[axis]} "
                     "threads on it",
                 )
-        cross_thread = _cross_thread_constructs(statements)
+        cross_thread = _cross_thread_constructs(statements, waits=waits_for_threads())
         if cross_thread:
             raise exc.BackendUnsupported(
                 self.name,
@@ -7408,6 +7551,18 @@ class CuteBackend(Backend):
             return f"({result} * {item_group})"
         return result
 
+    def end_root_loop(
+        self, codegen: GenerateAST, root: GraphInfo, owner: RootEmitter | None
+    ) -> None:
+        from .emitters import MMA_DAG_ROOT
+        from .idle_blocks import plan_idle_test
+
+        if refused := cute_codegen_state(codegen).unordered_row_copies:
+            # No scan of the root has turned the lanes such that the copy is not needed.
+            raise refused[0]
+        if owner is None or owner is MMA_DAG_ROOT:
+            plan_idle_test(codegen, root)
+
     def rewrite_lowered_root(
         self, codegen: GenerateAST, grid_state: DeviceGridState, body: list[ast.AST]
     ) -> bool:
@@ -7449,13 +7604,17 @@ class CuteBackend(Backend):
         tile's ``RegisterTileUnsupported``, the planned layout's
         ``VloopSinkLayoutRefused``, ...) is not a refusal: ``generate_ast``
         generates the kernel again without what raised it, so it passes
-        through unchanged, decline or not.
+        through unchanged, decline or not.  A refusal of a kernel with a row that is
+        scanned in packets becomes one (``PacketScanRefused``).
         """
         from .kernel_generators import CuteRegeneration
+        from .packet_scans import PacketScanRefused
 
         if isinstance(error, CuteRegeneration.signals):
             return error
         plans = codegen.device_function.cute_state.root_plans
+        if plans.packet_scan:
+            return PacketScanRefused("cute", str(error))
         if plans.fragment_packed_decline:
             return exc.InvalidConfig(
                 "packed grid tiles cannot share a complete fragment CTA, "
@@ -7623,6 +7782,18 @@ class CuteBackend(Backend):
             statements = [guard, *statements]
         return statements, [*metadata, *fill_kernels, *copy_kernels]
 
+    def host_attribute_statements(
+        self, host: HostFunction, host_def: ast.stmt
+    ) -> list[ast.stmt]:
+        from .stage_aligned_operands import staged_copy_launches
+
+        launches = staged_copy_launches(host_def)
+        if not launches:
+            return []
+        return [
+            statement_from_string(f"{host.name}._helion_cute_launches = {launches}")
+        ]
+
     def canonicalizes_reduction_loop_blocks(self) -> bool:
         return True
 
@@ -7645,6 +7816,11 @@ class CuteBackend(Backend):
                 for value, expr in zip(values, exprs, strict=True)
             ]
         return args
+
+    def divergent_loops(self, codegen: GenerateAST) -> Collection[torch.fx.Node]:
+        from .loop_lengths import divergent_loops
+
+        return divergent_loops(codegen)
 
     def prepare_device_loop(
         self,

@@ -29,19 +29,17 @@ def bounded_gather_roots(
     """
     from ...bounded_gather import prove_gather
     from ...computed_fragment import computed_fragment_supported
-    from ...selection.topk import match_topk_root
+    from ...selection.topk import register_topk_owns_root
 
     roots = set()
     host = device_ir.host_function
     assert host is not None
     with host:
         for root, graphs in fragment_root_regions(device_ir):
-            if (
-                match_topk_root(
-                    graphs,
-                    noncanonical_block_ids=device_ir.noncanonical_task_origin_block_ids,
-                )
-                is not None
+            if register_topk_owns_root(
+                env,
+                graphs,
+                noncanonical_block_ids=device_ir.noncanonical_task_origin_block_ids,
             ):
                 continue
             if not any(

@@ -4,8 +4,10 @@ import copy
 import dataclasses
 import itertools
 import json
+import math
 import os
 import pickle
+import struct
 
 import pytest
 import torch
@@ -14,9 +16,11 @@ import helion
 from helion._compiler.compile_environment import CompileEnvironment
 from helion._testing import cpu_render_target
 from helion._testing import skipIfRefEager
+from helion.autotuner import EnumFragment
 from helion.autotuner.local_cache import _search_policy_json_value
 from helion.autotuner.local_cache import _UncacheableSearchPolicy
 import helion.language as hl
+from helion.runtime.config import same_config_values
 from helion.runtime.cute.structural_policy import CUTE_STRUCTURAL_SETTINGS
 from helion.runtime.cute.structural_policy import CuteStructuralOrigins
 from helion.runtime.cute.structural_policy import CuteStructuralPolicy
@@ -324,6 +328,102 @@ def test_policy_envelope_is_not_a_flattened_config():
         CuteStructuralPolicy.from_dict(config.config)
     with pytest.raises(ValueError, match="envelope"):
         CuteStructuralPolicy.from_dict(dataclasses.asdict(policy))
+
+
+# The bits of two NaNs, which are two kernels, and of the infinities.
+_NO_JSON_NUMBER = (
+    "7ff8000000000001",
+    "fff8000000000002",
+    "7ff0000000000000",
+    "fff0000000000000",
+)
+
+
+@pytest.mark.parametrize("bits", _NO_JSON_NUMBER)
+def test_an_envelope_keeps_a_float_without_a_json_number(bits: str) -> None:
+    value = struct.unpack("!d", bytes.fromhex(bits))[0]
+    config = helion.Config(block_sizes=[32], factor=value, parts={"a": [1.0, value]})
+    envelope = helion.CuteStructuralConfig(config, CuteStructuralPolicy())
+    for copied in (
+        envelope,
+        helion.CuteStructuralConfig.from_json(envelope.to_json()),
+        helion.CuteStructuralConfig.from_dict(envelope.to_dict()),
+    ):
+        assert struct.pack("!d", copied.config["factor"]).hex() == bits
+        assert struct.pack("!d", copied.config["parts"]["a"][1]).hex() == bits
+        assert copied.config["block_sizes"] == [32]
+        assert copied.identity() == envelope.identity()
+
+
+def test_an_option_may_have_the_name_of_the_bits() -> None:
+    bits = "7ff0000000000000"
+    for options in (
+        {"float64 bits": 1.0},
+        {"factor": {"float64 bits": bits}},
+        {"factor": {"float64 bits": {"float64 bits": float("inf")}}},
+    ):
+        envelope = helion.CuteStructuralConfig(options, CuteStructuralPolicy())
+        assert envelope.config.config == options
+        copied = helion.CuteStructuralConfig.from_json(envelope.to_json())
+        assert copied.config.config == options
+
+
+def test_two_configs_are_the_same_by_the_bits_of_a_nan() -> None:
+    def config(bits: str) -> dict[str, object]:
+        # (A NaN of its own each time.)
+        return {"factor": struct.unpack("!d", bytes.fromhex(bits))[0], "one": 1}
+
+    nan, negative = "7ff8000000000001", "fff8000000000002"
+    assert same_config_values(config(nan), config(nan))
+    assert not same_config_values(config(nan), config(negative))
+    assert not same_config_values(config(nan), config(nan) | {"one": 2})
+    # The other values compare as ``==`` does.
+    assert same_config_values(config(nan), config(nan) | {"one": 1.0})
+
+
+@pytest.mark.parametrize("bits", _NO_JSON_NUMBER)
+def test_a_printed_config_can_be_pasted(bits: str) -> None:
+    # (Of a NaN the text has the sign, but not the other bits.)
+    value = struct.unpack("!d", bytes.fromhex(bits))[0]
+    config = helion.Config(block_sizes=[32], factor=value)
+    for printed in (
+        repr(config),
+        repr(helion.CuteStructuralConfig(config, CuteStructuralPolicy())),
+    ):
+        pasted = eval(printed, {"helion": helion}).config["factor"]
+        assert math.isnan(pasted) is math.isnan(value)
+        assert math.isinf(pasted) is math.isinf(value)
+        assert math.copysign(1.0, pasted) == math.copysign(1.0, value)
+
+
+def test_a_printed_config_can_have_any_option() -> None:
+    inf = float("inf")
+    for options in (
+        {"parts": [inf, (inf,), (1, -inf), {"a": inf}, ()]},
+        # Neither of these is the name of an argument.
+        {"lambda": 1, "factor": inf},
+        {"float64 bits": 1.0},
+    ):
+        config = helion.Config.from_dict(options)
+        assert eval(repr(config), {"helion": helion}).config == options
+    assert repr(helion.Config(b=(1,), a=["x"])) == "helion.Config(a=['x'], b=(1,))"
+
+
+@skipIfRefEager("reads the structural policy, which ref mode does not select")
+def test_the_decorator_of_a_winner_names_a_nan() -> None:
+    # A search prints it at its end.
+    @helion.kernel(backend="cute", autotune_effort="quick")
+    def scaled(x: torch.Tensor, factors: hl.constexpr) -> torch.Tensor:
+        factor = hl.register_tunable("factor", factors)
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            out[tile] = x[tile] * factor
+        return out
+
+    bound = scaled.bind((torch.empty(37), EnumFragment((float("nan"), 1.0))))
+    winner = bound.config_spec.default_config()
+    decorator = bound.format_kernel_decorator(winner, bound.settings)
+    assert "'factor': float('nan')" in decorator
 
 
 def test_all_policies_have_stable_independent_serialization_and_identity():
