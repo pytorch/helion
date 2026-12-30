@@ -163,12 +163,19 @@ class CutePersistentReductionStrategy(PersistentReductionStrategy):
         self, state: CodegenState, block_size_var: str, numel: sympy.Expr
     ) -> None:
         current_grid = state.codegen.current_grid_state
-        if self._synthetic_cute_lane_var is None or current_grid is None:
-            super()._codegen_index(state, block_size_var, numel)
-            return
         emitter = self.emitter
         assert isinstance(emitter, CutePersistentReductionEmitter), type(emitter)
-        emitter.emit_synthetic_lane_preamble(state, current_grid, numel, block_size_var)
+        guard = thread_budget.row_thread_guard(state.codegen, self)
+        if guard is not None:
+            emitter.ensure_row_mask()
+        if self._synthetic_cute_lane_var is None or current_grid is None:
+            # With one element per thread, index < numel is already
+            # the thread bound. No separate predicate is needed.
+            super()._codegen_index(state, block_size_var, numel)
+            return
+        emitter.emit_synthetic_lane_preamble(
+            state, current_grid, numel, block_size_var, f"{guard} and " if guard else ""
+        )
 
 
 def reduction_emitter_for(strategy: ReductionStrategy) -> ReductionEmitter[Any]:
@@ -564,6 +571,21 @@ class CuteReductionEmitter(ReductionEmitter[S]):
     Constructed for a bare ``ReductionStrategy``; the three strategy-kind
     emitters below extend it.
     """
+
+    def ensure_row_mask(self) -> None:
+        """Keep a full slice's mask when a sibling root widens its axis.
+
+        For a 16-column row on 32 threads, even a full trip needs a
+        predicate: thread 16 would store column zero of the next row.
+        With several trips or lanes, index < numel alone lets thread 16
+        write thread zero's next element. Bound the thread before adding
+        the offset, for scalar and whole-vector accesses alike.
+        """
+        strategy = self.strategy
+        if strategy._mask_var is None:
+            strategy._mask_var = strategy.fn.new_var(
+                f"mask_{strategy.block_index}", dce=True
+            )
 
     def claims_thread_axis(self) -> bool:
         # A reduction left with a single live thread claims no axis (see
@@ -2041,6 +2063,7 @@ class CutePersistentReductionEmitter(
         current_grid: DeviceGridState,
         numel: sympy.Expr,
         block_size_var: str,
+        guard: str,
     ) -> None:
         strategy = self.strategy
         env = CompileEnvironment.current()
@@ -2206,7 +2229,7 @@ class CutePersistentReductionEmitter(
                     )
             current_grid.lane_setup_statements.append(
                 statement_from_string(
-                    f"{mask_var} = {masked_index} < {strategy.fn.sympy_expr(numel)}"
+                    f"{mask_var} = {guard}{masked_index} < {strategy.fn.sympy_expr(numel)}"
                 )
             )
 
@@ -3473,11 +3496,19 @@ class CuteLoopedReductionEmitter(
                 inner_body[0] = statement_from_string(
                     f"{index_var} = {offset_var} + {strategy._index_init_expr(f'({block_size_var})', env.index_type(), block_index)} + cutlass.Int32({reduction_lane_var}) * {strategy._thread_count}"
                 )
+        guard = ""
+        if (
+            bound := thread_budget.row_thread_guard(state.codegen, strategy)
+        ) is not None:
+            self.ensure_row_mask()
+            guard = f"{bound} and " if bound else ""
+            if consume_unroll:
+                self.plan_chunk_mask(block_index, strategy._mask_var)
         chunk_mask_stmts: list[ast.AST] = []
         if (mask_var := strategy._mask_var) is not None:
             numel_expr = state.sympy_expr(numel)
             if consume_unroll and context.base_index_var is not None:
-                chunk_in_bounds = strategy.cute_chunk_in_bounds_expr(state)
+                chunk_in_bounds = guard + strategy.cute_chunk_in_bounds_expr(state)
                 if strategy._cute_reduction_chunk_uniform_mask:
                     # ``numel % V == 0``: the chunk base decides every lane of
                     # the chunk, so the mask is defined once above the V-loop
@@ -3503,7 +3534,9 @@ class CuteLoopedReductionEmitter(
                     )
             if not strategy._cute_reduction_chunk_uniform_mask or not chunk_mask_stmts:
                 inner_body.append(
-                    statement_from_string(f"{mask_var} = {index_var} < {numel_expr}")
+                    statement_from_string(
+                        f"{mask_var} = {guard}{index_var} < {numel_expr}"
+                    )
                 )
         body: list[ast.AST] = inner_body
         if reduction_lane_var is not None:

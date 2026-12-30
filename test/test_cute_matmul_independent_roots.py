@@ -23,6 +23,8 @@ from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfRefEager
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.cute_sibling_roots import ROW_MAXIMA_CONFIG
+from helion._testing.cute_sibling_roots import row_maxima_beside_a_matmul
 from helion._testing.cute_sibling_roots import two_transposed_gemm_roots
 import helion.language as hl
 from helion.language import _tracing_ops
@@ -299,6 +301,18 @@ def test_sibling_reduction_does_not_receive_unlaunchable_seeds() -> None:
         assert not CuteCollectiveMatmulHeuristic.get_seed_configs(
             bound.env, bound.host_function.device_ir
         )
+
+
+@skipIfNotCUDA()
+@skipIfRefEager("runs a collective matmul")
+def test_a_sibling_loop_reduces_whole_rows() -> None:
+    a = torch.randint(-2, 3, (513, 8), device=DEVICE).to(torch.float16)
+    b = torch.randint(-2, 3, (8, 15), device=DEVICE).to(torch.float16)
+    x = torch.randn(32, 31, device=DEVICE)
+    bound = row_maxima_beside_a_matmul.bind((a, b, x))
+    out, maxima = bound.compile_config(ROW_MAXIMA_CONFIG)(a, b, x)
+    assert torch.equal(out, a.float() @ b.float())
+    assert torch.equal(maxima, x.amax(-1))
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")

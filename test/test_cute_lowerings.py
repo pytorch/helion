@@ -856,11 +856,18 @@ class _FakeGenerateAST:
         current_grid_state: object | None = None,
     ) -> None:
         self.device_function = _FakeDeviceFunction()
+        sizes = getattr(current_grid_state, "root_axis_sizes", {})
+        self.active_thread_axis_sizes = sizes.copy
+        self.launch_thread_axis_sizes = sizes.copy
+        self.device_function.tile_strategy = SimpleNamespace(
+            thread_block_dims=lambda: tuple(sizes.get(i, 1) for i in range(3))
+        )
         self._type_witnesses: dict[str | ast.AST, ast.AST] = {}
         self.active_device_loops = {
             block_id: [
                 SimpleNamespace(
                     strategy=_FakeLoopStrategy([block_id]),
+                    thread_axis_sizes=sizes,
                     block_thread_axes={block_id: block_id},
                 )
             ]
@@ -13572,6 +13579,7 @@ class TestCuteLowerings(unittest.TestCase):
             _elements_per_thread_for_block=lambda block_id: 2,
         )
         grid_state = SimpleNamespace(
+            root_axis_sizes={0: 2, 1: 4},
             block_thread_axes={0: 0, 1: 1},
             has_lane_loops=lambda: True,
             lane_loops=[("lane_0", 2), ("lane_1", 2)],
@@ -13615,6 +13623,7 @@ class TestCuteLowerings(unittest.TestCase):
             _elements_per_thread_for_block=lambda block_id: 4,
         )
         grid_state = SimpleNamespace(
+            root_axis_sizes={0: 1, 1: 2},
             block_thread_axes={0: 0, 1: 1},
             has_lane_loops=lambda: True,
             lane_loops=[("lane_0", 4), ("lane_1", 4)],
@@ -14490,6 +14499,7 @@ class TestCuteLowerings(unittest.TestCase):
             _index_init_expr=lambda block_size_var, dtype, block_idx: "base_idx",
             fn=SimpleNamespace(sympy_expr=lambda expr: str(expr)),
         )
+        fake_strategy.fn.tile_strategy = SimpleNamespace(strategies=[fake_strategy])
         # ``PersistentReductionStrategy._codegen_index`` is the per-backend
         # seam: CuTe's strategy subclass routes a synthetic lane to the CuTe
         # emitter's preamble (a real strategy resolves the emitter through
@@ -14499,7 +14509,11 @@ class TestCuteLowerings(unittest.TestCase):
             CutePersistentReductionStrategy._codegen_index, fake_strategy
         )
 
-        with patch.object(CompileEnvironment, "current", return_value=fake_env):
+        fake_host_fn = SimpleNamespace(device_ir=SimpleNamespace(grid_block_ids=[[0]]))
+        with (
+            patch.object(CompileEnvironment, "current", return_value=fake_env),
+            patch.object(HostFunction, "current", return_value=fake_host_fn),
+        ):
             PersistentReductionStrategy.codegen_preamble(fake_strategy, state)
 
         self.assertIn(0, current_grid.lane_loop_blocks)

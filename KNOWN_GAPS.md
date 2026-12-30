@@ -249,74 +249,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   range compile to, in
   `test/test_cute_selection_network.py::test_topk_store_keeps_its_code_where_no_thread_has_an_unplaced_flag`.
 
-## cute-surplus-threads-on-a-narrower-root-row
-
-- Area: CuTe backend, several root loops, an unreduced full slice on a
-  thread axis that another root makes wider, static shapes.
-- What is wrong: root loops share one launch, the per-axis maximum of
-  their thread shapes. A full slice lays its row on T threads of one axis
-  and indexes it `thread_idx()[axis] + lane * T`. Where another root makes
-  that axis wider, the threads from T on run the row's statements too,
-  each from its own thread index, and nothing holds them off. A tile keeps
-  its thread mask under a wider launch; a reduction strategy does not: the
-  persistent one elides the mask of a static power-of-two extent, the
-  rolled one that of a multiple of its trip, and the launch check
-  (`_reject_multi_root_reduction_surplus`,
-  `helion/_compiler/cute/backend.py`) refuses only the rows that a
-  reduction reduces. With `x`, `first` of 10 x 32, `y`, `second` of
-  64 x 16, static shapes and the default config:
-
-  ```python
-  for r in hl.tile(x.size(0)):
-      first[r, :] = x[r, :] * 2
-  for s in hl.tile(y.size(0)):
-      second[s, :] = y[s, :] * 2
-  ```
-
-  the launch is `block=(32, 1, 1)`, and the second root indexes its row by
-  `indices_3 = cutlass.Int32(cute.arch.thread_idx()[0])` without a mask.
-  Threads 16 to 31 load and store columns 16 to 31 of a 16-column row: the
-  next row's elements, with that row's own values, so that `second` is
-  eager's, and behind the last row 16 elements outside `y` and outside
-  `second`. On a CPU model of the launch (every thread of every block
-  runs the generated code, the tensors in sentinel buffers) 1,024 loads
-  and 1,024 stores have a column past the row, 16 of each are no element
-  of their tensor, and 16 sentinel elements behind `second` are
-  overwritten. A store into part of a wider output is wrong as well: with
-  `x`, `first` of 2 x 32, `y` of 3 x 16, `second` of 3 x 24 and
-  `second[s, 4 : y.size(1) + 4] = y[s, :] * 2` in the second loop, 20 of
-  the 72 elements of `second` differ from eager's on that model, in
-  columns that the statement does not name.
-
-  On that model, at the commit that adds this entry, over kernels of two
-  and three root loops with such rows
-  (shapes, block sizes, thread counts, rolled rows, vector widths,
-  atomics, statements of other kinds, values with a literal dim; 20,135
-  cases, 16,266 of which compile): 3,385 have an access with a coordinate
-  outside its dim, each of them an access outside its tensor, 2,830 a
-  store outside it; 2,887 of them store eager's values and 498 do not.
-  The model runs the blocks, and the threads of a block, in a fixed
-  order. In 367 of the 2,887 (and in 188 of the 498) an element of an
-  output is stored by several threads with unequal values, and the
-  value that stays is the one this order leaves, eager's in the 367; on
-  a device the order of the stores would decide such an element.
-  `cute-free-range-load-stored-along-a-symbolic-slice` has one such
-  kernel with its stores. None of these kernels was run on a device:
-  each has an access outside its tensor.
-  Over `torch.topk` stores under an `extra_mask` beside another root
-  (2,900 cases, 1,431 of which compile): 270, each with an access outside
-  its tensor, 33 with a store outside it, 7 with other values than
-  eager's. Every one of these cases has static shapes and is out of
-  bounds on `main` as well. The counts are those of the commit that adds
-  this entry; `main` has 3,642 and 284 such cases, and the others are
-  refused at that commit.
-- Since: on `main` when this entry was added.
-- Why deferred: Holding the threads off needs the kernel generated,
-  judged by the launch check and generated again with a mask. The mask is
-  right only under some statement kinds, so working kernels get other
-  code and some right ones are refused.
-- Pinned by: none.
-
 ## cute-two-rows-of-one-root-on-one-thread-axis
 
 - Area: CuTe backend, several root loops, one root with two full slices
@@ -356,13 +288,12 @@ inputs with two seeds, six element layouts and three loop layouts.
   `hl.full([tile, 16, 4], 0.5).sum(-1) + w[tile, :]` in that kernel
   stores eager's values.
 
-  On that model, over kernels of two and three root loops (the 20,135
-  cases of `cute-surplus-threads-on-a-narrower-root-row`), 997 cases that
-  compile store other values than eager's for this reason, on `main` and
-  on the stack that adds this entry: 609 in bounds (198 with static and
-  411 with symbolic shapes) and 388 with static shapes that also have an
-  access outside their tensor, the threads past a narrower row of that
-  entry.
+  On that model, over 20,135 kernels of two and three root loops with
+  full slices of different lengths, 997 cases that compile store other
+  values than eager's for this reason, on `main` and on the stack that
+  adds this entry: 609 in bounds (198 with static and 411 with symbolic
+  shapes) and 388 with static shapes that also had an access outside
+  their tensor at that commit, from threads past a narrower row.
 - Since: on `main` when this entry was added.
 - Why deferred: Rows that meet only in a value constant along both are
   right and must keep compiling, so a refusal needs a dataflow analysis

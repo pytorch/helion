@@ -37,6 +37,7 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass
 import math
+from textwrap import indent
 from typing import TYPE_CHECKING
 from typing import cast
 
@@ -53,6 +54,8 @@ from .simt_gemm_packed import packed_gemm
 from .simt_gemm_packed import packed_program
 from .simt_gemm_packed import reserve_prefix
 from .state import cute_codegen_state
+from .thread_budget import CUTE_REGISTER_TILE_MAX_LIVE_VALUES
+from .thread_budget import MAX_REGISTERS_PER_THREAD
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -613,7 +616,9 @@ def _is_loop_over(statement: ast.stmt, names: Sequence[str]) -> bool:
     )
 
 
-def _program(site: SimtGemmSite, k_iter: ast.expr) -> list[ast.stmt]:
+def _program(
+    site: SimtGemmSite, k_iter: ast.expr, *, multiple_gemms: bool
+) -> list[ast.stmt]:
     """The whole GEMM: allocations, the staged K loop, the parked tile.
 
     Shared tiles are ``(bk, extent + pad)``: the staged tile is read one K
@@ -627,7 +632,7 @@ def _program(site: SimtGemmSite, k_iter: ast.expr) -> list[ast.stmt]:
     contiguous operand is staged M/N-fastest, which is coalesced and
     conflict-free as is.
 
-    The staging is software pipelined through registers: each thread loads
+    If the tiles fit, staging is software pipelined through registers: each thread loads
     its share of the next K step's tiles right after the barrier that
     publishes the current step, so the global latency overlaps the current
     step's FMAs; the loads past the loop's end are masked to zero like any
@@ -693,6 +698,21 @@ def _program(site: SimtGemmSite, k_iter: ast.expr) -> list[ast.stmt]:
     def per_thread(extent: int) -> int:
         return -(-(extent * bk) // total)
 
+    # An unrolled prefetch can keep a 64-bit address live per FP32 load.
+    # At 32x32x64 over 8x4 threads, the 172 data words fit, but up to
+    # 128 addresses add 256 words. On SM103 ptxas 13.4 -O3 then used an
+    # uninitialized register for threadIdx.y in the first A and B loads.
+    # Keep the tighter tile budget for multiple GEMMs: spills there also
+    # corrupted the thread index of a simt_sC store. A single 32x32x128
+    # tile over 16x8 threads can still prefetch (206 words).
+    budget = (
+        CUTE_REGISTER_TILE_MAX_LIVE_VALUES
+        if multiple_gemms
+        else MAX_REGISTERS_PER_THREAD
+    )
+    live = rm * rn + rm + rn + 3 * (per_thread(bm) + per_thread(bn))
+    prefetch = live <= budget
+
     def coordinates(extent: int, k_fastest: bool) -> str:
         if k_fastest:
             return (
@@ -704,45 +724,44 @@ def _program(site: SimtGemmSite, k_iter: ast.expr) -> list[ast.stmt]:
             f"    _simt_k = _simt_idx // cutlass.Int32({extent})\n"
         )
 
-    def stage_load(
+    def copy_tile(
         frag: str,
+        tile: str,
         extent: int,
         row_tests: tuple[str, ...],
         offset_var: str,
         access: Callable[[str, str], str],
         k_fastest: bool,
-        k_expr: str,
+        k_expr: str | None,
     ) -> str:
-        """Each thread's share of one operand tile, from global to registers."""
+        """Copy global to registers or shared, or publish a prefetched tile."""
         count = extent * bk
-        guards = [
-            f"_simt_gk < cutlass.Int32({site.k_end_expr})",
-            *(f"_simt_gk {test}" for test in site.k_tests),
-            *(f"_simt_g {test}" for test in row_tests),
-        ]
+        shared = f"{tile}[_simt_k, _simt_i]"
+        reg = f"{frag}[_simt_e]"
+        if k_expr is None:
+            copy = f"{shared} = {reg}"
+        else:
+            guards = [
+                f"_simt_gk < cutlass.Int32({site.k_end_expr})",
+                *(f"_simt_gk {test}" for test in site.k_tests),
+                *(f"_simt_g {test}" for test in row_tests),
+            ]
+            dest = reg if prefetch else shared
+            copy = (
+                f"_simt_g = {offset_var} + _simt_i\n"
+                f"_simt_gk = ({k_expr}) + _simt_k\n"
+                f"{dest} = ({access('_simt_g', '_simt_gk')} "
+                f"if {' and '.join(guards)} else {dtype}(0.0))"
+            )
         if count % total:
-            guards.append(f"_simt_idx < cutlass.Int32({count})")
+            copy = f"if _simt_idx < cutlass.Int32({count}):\n" + indent(copy, "    ")
+        loop = "cutlass.range_constexpr" if prefetch else "cutlass.range"
         return (
-            f"for _simt_e in cutlass.range_constexpr({per_thread(extent)}):\n"
+            f"for _simt_e in {loop}({per_thread(extent)}):\n"
             f"    _simt_idx = {site.tid_var} + cutlass.Int32(_simt_e * {total})\n"
             + coordinates(extent, k_fastest)
-            + f"    _simt_g = {offset_var} + _simt_i\n"
-            f"    _simt_gk = ({k_expr}) + _simt_k\n"
-            f"    {frag}[_simt_e] = ({access('_simt_g', '_simt_gk')} "
-            f"if {' and '.join(guards)} else {dtype}(0.0))\n"
-        )
-
-    def stage_store(frag: str, s_tile: str, extent: int, k_fastest: bool) -> str:
-        """The registers of ``stage_load`` into the shared tile."""
-        count = extent * bk
-        store = f"{s_tile}[_simt_k, _simt_i] = {frag}[_simt_e]"
-        if count % total:
-            store = f"if _simt_idx < cutlass.Int32({count}):\n        {store}"
-        return (
-            f"for _simt_e in cutlass.range_constexpr({per_thread(extent)}):\n"
-            f"    _simt_idx = {site.tid_var} + cutlass.Int32(_simt_e * {total})\n"
-            + coordinates(extent, k_fastest)
-            + f"    {store}\n"
+            + indent(copy, "    ")
+            + "\n"
         )
 
     rhs_access = _transposed(site.rhs_access)
@@ -766,6 +785,10 @@ def _program(site: SimtGemmSite, k_iter: ast.expr) -> list[ast.stmt]:
             site.rhs_k_contiguous,
         ),
     )
+
+    def copy_tiles(k_expr: str | None) -> str:
+        return "".join(copy_tile(*operand, k_expr) for operand in operands)
+
     setup = _statements(
         f"{site.smem_a} = cute.arch.alloc_smem({dtype}, {bk * (bm + pad)}, alignment=128)\n"
         f"{site.s_a} = cute.make_tensor({site.smem_a}, cute.make_layout(({bk}, {bm}), stride=({bm + pad}, 1)))\n"
@@ -779,33 +802,23 @@ def _program(site: SimtGemmSite, k_iter: ast.expr) -> list[ast.stmt]:
         f"    {site.acc}[_simt_i] = {dtype}(0.0)\n"
         f"{site.frag_a} = cute.make_rmem_tensor({rm}, {dtype})\n"
         f"{site.frag_b} = cute.make_rmem_tensor({rn}, {dtype})\n"
-        f"{site.stage_a} = cute.make_rmem_tensor({per_thread(bm)}, {dtype})\n"
-        f"{site.stage_b} = cute.make_rmem_tensor({per_thread(bn)}, {dtype})\n"
         f"{site.base_a} = cutlass.Int32({site.smem_a}.toint())\n"
         f"{site.base_b} = cutlass.Int32({site.smem_b}.toint())\n"
-        + "".join(
-            stage_load(frag, extent, tests, offset, access, k_fastest, k_begin)
-            for frag, _tile, extent, tests, offset, access, k_fastest in operands
+    )
+    if prefetch:
+        setup += _statements(
+            f"{site.stage_a} = cute.make_rmem_tensor({per_thread(bm)}, {dtype})\n"
+            f"{site.stage_b} = cute.make_rmem_tensor({per_thread(bn)}, {dtype})\n"
+            + copy_tiles(k_begin)
         )
+    publish = copy_tiles(None if prefetch else site.k_offset_var)
+    load_next = (
+        copy_tiles(f"{site.k_offset_var} + cutlass.Int32({bk})") if prefetch else ""
     )
     k_body = _statements(
-        "".join(
-            stage_store(frag, tile, extent, k_fastest)
-            for frag, tile, extent, _tests, _offset, _access, k_fastest in operands
-        )
+        publish
         + "cute.arch.sync_threads()\n"
-        + "".join(
-            stage_load(
-                frag,
-                extent,
-                tests,
-                offset,
-                access,
-                k_fastest,
-                f"{site.k_offset_var} + cutlass.Int32({bk})",
-            )
-            for frag, _tile, extent, tests, offset, access, k_fastest in operands
-        )
+        + load_next
         + f"for _simt_kk in cutlass.range_constexpr({bk}):\n"
         + fragment_reads(site.frag_a, site.s_a, site.base_a, bm, rm, site.tm_id)
         + fragment_reads(site.frag_b, site.s_b, site.base_b, bn, rn, site.tn_id)
@@ -921,7 +934,7 @@ def lower_simt_gemm(
             )
         else:
             finished = f"{site.s_c}[{site.m_local}, {site.n_local}]"
-            program = _program(site, original.iter)
+            program = _program(site, original.iter, multiple_gemms=len(sites) > 1)
         assignment.value = cast("ast.expr", expr_from_string(finished))
         inner = next(
             i

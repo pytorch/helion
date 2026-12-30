@@ -39,26 +39,35 @@ if TYPE_CHECKING:
     from ..device_ir import DeviceIR
     from ..device_ir import GraphInfo
     from ..generate_ast import GenerateAST
+    from ..reduction_strategy import ReductionStrategy
     from ..tile_strategy import DeviceGridState
+    from ..tile_strategy import TileStrategy
 
 __all__ = [
     "CUTE_REGISTER_TILE_MAX_ELEMENTS",
     "CUTE_REGISTER_TILE_MAX_LIVE_VALUES",
+    "MAX_REGISTERS_PER_THREAD",
     "MAX_THREADS_PER_BLOCK",
     "MAX_THREAD_BLOCK_DIMS",
     "TileAxis",
     "check_thread_block_dims",
     "check_thread_limit",
     "checked_thread_block_dims",
+    "launch_axis_extents",
     "linear_thread_index",
     "record_root_read_axes",
+    "refuse_row_of_ranks",
     "register_tile_shape",
+    "row_of_ranks_guard",
+    "row_thread_guard",
     "shared_memory_budget_bytes",
     "thread_idx_axis",
     "tile_level_axes",
     "tile_loop_thread_count",
 ]
 
+# A CUDA thread can address up to 255 32-bit registers.
+MAX_REGISTERS_PER_THREAD = 255
 # CUDA's per-axis limits on a thread block: 1024 along x and y, 64 along z.
 MAX_THREAD_BLOCK_DIMS = (1024, 1024, 64)
 # Largest per-thread register tile (reduction lanes x vector elements) that a
@@ -76,6 +85,120 @@ CUTE_REGISTER_TILE_MAX_ELEMENTS = 64
 # full tiles already approach the 255-register file; wider tiles reject the
 # config instead of spilling.
 CUTE_REGISTER_TILE_MAX_LIVE_VALUES = 3 * CUTE_REGISTER_TILE_MAX_ELEMENTS
+
+
+def launch_axis_extents(cg: GenerateAST) -> tuple[int, ...]:
+    """Include both emitted thread axes and later roots' planned axes.
+
+    A later root can place the same reduction block on a different axis.
+    The current root's reservations alone do not see that launch width.
+    """
+    launch = cg.launch_thread_axis_sizes()
+    planned = cg.device_function.tile_strategy.thread_block_dims()
+    return tuple(max(launch.get(axis, 1), size) for axis, size in enumerate(planned))
+
+
+def row_thread_guard(cg: GenerateAST, strategy: ReductionStrategy) -> str | None:
+    """Which threads own a full slice beside a wider sibling root.
+
+    ``None`` if no root widens the row. The empty string if one does and the
+    row's own bound is enough, since it holds the results of a top-k. With
+
+        values, indices = torch.topk(y[s, :], 24)  # 32 columns
+        out[s, :] = values
+
+    and 32 threads, thread 9 holds ``values[9]`` and stores ``out[s, 9]``,
+    although a row of 24 uses 8 threads. It must pass ``indices_3 < 24`` only.
+    """
+    bound = _own_threads(cg, strategy)
+    if bound is not None and _holds_selected_ranks(cg, strategy.block_index):
+        return ""
+    return bound
+
+
+def row_of_ranks_guard(cg: GenerateAST, strategy: TileStrategy) -> str | None:
+    """Which threads store anything but the ranks along a row that holds them.
+
+        values, indices = torch.topk(y[s, :], 24)  # 32 columns
+        out[s, :] = values
+        prefix[s, :] = torch.cumsum(z[s, :], -1)  # 24 columns
+
+    The 8 threads of a row of 24 hold each prefix. Thread 8 adds up elements
+    of its own from ``z[s, 8]`` on, and would store that over ``prefix[s, 8]``
+    of thread 0.
+    """
+    from ..reduction_strategy import ReductionStrategy
+
+    if isinstance(strategy, ReductionStrategy) and row_thread_guard(cg, strategy) == "":
+        return _own_threads(cg, strategy)
+    return None
+
+
+def _own_threads(cg: GenerateAST, strategy: ReductionStrategy) -> str | None:
+    """The bound of a row's own threads, or None if a launch has no others."""
+    from ..host_function import HostFunction
+
+    count = strategy._reduction_thread_count()
+    if count <= 1 or len(HostFunction.current().device_ir.grid_block_ids) <= 1:
+        return None
+    axis = strategy._get_thread_axis()
+    launch = launch_axis_extents(cg)
+    if launch[axis] <= count:
+        return None
+    return f"cutlass.Int32(cute.arch.thread_idx()[{axis}]) < {count}"
+
+
+def _holds_selected_ranks(cg: GenerateAST, block_id: int) -> bool:
+    """Whether a top-k of the current root puts its ``k`` results along this row.
+    A row of the same length in another root keeps its guard."""
+    from ..aten_lowering import topk_args
+    from ..compile_environment import CompileEnvironment
+    from ..host_function import HostFunction
+    from ..tile_dependency import owner_roots_by_graph_id
+
+    env = CompileEnvironment.current()
+    device_ir = HostFunction.current().device_ir
+    size = env.block_sizes[block_id].size
+    root = cg.current_root_graph_info
+    results = [
+        (info.graph_id, topk_args(node)[1])
+        for info in device_ir.graphs
+        for node in info.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.topk.default
+        )
+    ]
+    if root is None or not results:
+        return False
+    owners = owner_roots_by_graph_id(device_ir)
+    return any(
+        device_ir.root_ids.index(root.graph_id) in owners[graph_id] and size == k
+        for graph_id, k in results
+    )
+
+
+def refuse_row_of_ranks(cg: GenerateAST, strategy: TileStrategy, what: str) -> None:
+    """Refuse an operation that needs the thread bound of a row of ranks.
+
+        values, indices = torch.topk(y[s, :], 24)  # 32 columns
+        out[s, :] = values
+        flags[s, :] = (z[s, :] > 0).view(torch.uint8)  # 24 columns
+
+    The view exchanges bytes between the 8 threads of a row of 24. Threads 8
+    to 23, which hold ranks, would store a zero over the flag of thread 0. An
+    atomic would add an element once for each thread that repeats it. Loads
+    and pointwise operations give the same value on each of them, and stores
+    of a scan leave them out (``row_of_ranks_guard``).
+    ``_reject_multi_root_reduction_surplus`` refuses reductions over the row in
+    a kernel without an MMA.
+    """
+    from ..reduction_strategy import ReductionStrategy
+
+    if isinstance(strategy, ReductionStrategy) and row_thread_guard(cg, strategy) == "":
+        raise exc.BackendUnsupported(
+            "cute",
+            f"{what} on a row that also holds the results of a top-k, in a "
+            "launch that another loop makes wider than the row",
+        )
 
 
 def thread_idx_axis(node: ast.AST) -> int | None:

@@ -1550,13 +1550,16 @@ class TestRoleLocalRenders(RenderPins):
                     "tcgen05_scheduler_warp_work_tile": work,
                     "min": min,
                 }
+                # Column 18 must stay in the fringe phase with column 19
+                # if the two multicast A. Both rows of the pair vote alike.
+                full_n = 19 if cluster_n == 1 else 18
                 with np.errstate(over="raise", divide="raise"):
                     for m in range(20):
                         for n in range(20):
                             work.tile_idx = [np.int32(2 * m), np.int32(n), np.int32(0)]
                             self.assertEqual(
                                 eval(check, {"__builtins__": {}}, scope),
-                                (m + 1) * 256 <= 5000 and (n + 1) * 256 <= 5000,
+                                (m + 1) * 256 <= 5000 and n < full_n,
                             )
 
     def test_scheduler_and_mailbox_use_the_same_wide_pid(self) -> None:

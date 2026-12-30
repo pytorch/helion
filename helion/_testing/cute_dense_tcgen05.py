@@ -504,6 +504,23 @@ def bf16_mm_args(
     return a, b, torch.empty((m, n), dtype=torch.bfloat16, device=device)
 
 
+def clustered_edge_config(grouping: int) -> helion.Config:
+    """A static scheduler publishing full tiles before fringe tiles in 2x2 clusters."""
+    return helion.Config(
+        block_sizes=[256, 256, 128],
+        l2_groupings=[grouping],
+        pid_type="persistent_interleaved",
+        tcgen05_persistence_model="static_persistent",
+        tcgen05_cluster_m=2,
+        tcgen05_cluster_n=2,
+        tcgen05_ab_stages=2,
+        tcgen05_acc_stages=1,
+        tcgen05_strategy="role_local_with_scheduler",
+        tcgen05_warp_spec_scheduler_warps=1,
+        tcgen05_warp_spec_c_input_warps=1,
+    )
+
+
 def clc_fringe_config(**changes: object) -> helion.Config:
     """The CLC 256x256 CTA pair (hardware multicast CLC delivering responses
     directly to both CTAs' local response slots), the CuTe default of a bf16
@@ -538,6 +555,20 @@ def aligned_n_bf16_config(**changes: object) -> helion.Config:
             "tcgen05_c_stages": 2,
         }
         | changes
+    )
+
+
+def paired_m_hybrid_store_config() -> helion.Config:
+    """Two 256-row TMA stores per work tile, SIMT stores on the N fringe."""
+    return aligned_n_bf16_config(
+        block_sizes=[512, 128, 64],
+        pid_type="persistent_interleaved",
+        tcgen05_tile_n=96,
+        l2_groupings=[32],
+        tcgen05_ab_stages=4,
+        tcgen05_c_stages=4,
+        tcgen05_aux_load_mode="simt",
+        tcgen05_aux_load_placement="pre_acc_wait",
     )
 
 
