@@ -78,9 +78,10 @@ inputs of the first call.
 
 A false predicate triggers a CUDA device assertion at execution, which may
 first be reported at the next synchronization. The assertion only tests
-its predicate: CuTe must prove that unmasked reads in the checked fragment
-stay in bounds, but stores keep their normal upper-bound mask. Skipping an
-out-of-bounds store lane does not itself trigger a device assertion.
+its predicate: CuTe must prove that an unmasked read stays in bounds if the
+predicate may be computed from its value, but stores keep their normal
+upper-bound mask. Skipping an out-of-bounds store lane does not itself trigger
+a device assertion, nor does a read that gives 0 for an index out of range.
 When a checked scalar expression depends on a runtime Python float, CuTe
 declines it because the launcher passes that argument at Float32 precision.
 A Float64 tensor input retains its precision.

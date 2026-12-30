@@ -1185,6 +1185,77 @@ def test_checked_indirect_memory_requires_bounds_only_for_unmasked_reads(access)
             assert "call __assertfail" in bound.to_code(config)
 
 
+@helion.kernel(
+    backend="cute", static_shapes=True, config=helion.Config(block_sizes=[8])
+)
+def _checked_classes(
+    ids: torch.Tensor, scores: torch.Tensor, out: torch.Tensor, use: hl.constexpr
+) -> None:
+    for tile in hl.tile(ids.size(0)):
+        index = ids[tile]
+        valid = torch.all((index >= 0) & (index < scores.size(0)))
+        picked = scores[index]
+        if use == "stored in a loop":
+            for _ in hl.grid(1):
+                out[tile] = scores[index]
+            torch._assert_async(torch.all(out[tile] >= 0), "class out of range")
+        if use == "index of a load":
+            picked = out[picked.long()]
+        if use == "checked first":
+            torch._assert_async(valid, "class out of range")
+        out[tile] = picked
+        if use == "checked":
+            valid = torch.all(picked >= 0)
+        elif use == "checked through memory":
+            valid = torch.all(out[tile] >= 0)
+        elif use == "checked in a loop":
+            for _ in hl.grid(1):
+                torch._assert_async(torch.all(out[tile] >= 0), "class out of range")
+        elif use == "checked in a branch":
+            if tile.begin >= 0:
+                torch._assert_async(torch.all(out[tile] >= 0), "class out of range")
+        elif use == "read back by a loop":
+            total = hl.zeros([tile])
+            for _ in hl.grid(1):
+                total = total + out[tile]
+            valid = torch.all(total >= 0)
+        if use == "another load behind the store":
+            out[tile] = scores[index] + ids[tile].to(torch.float32)
+        if use != "checked first":
+            torch._assert_async(valid, "class out of range")
+
+
+# (each case is another way in which a value can reach an assertion, or cannot)
+@pytest.mark.parametrize(
+    ("use", "proof"),
+    [
+        ("stored", False),
+        ("checked first", False),
+        ("checked", True),
+        ("checked through memory", True),
+        ("checked in a loop", True),
+        ("checked in a branch", True),
+        ("read back by a loop", True),
+        ("index of a load", False),
+        ("stored in a loop", True),
+        ("another load behind the store", False),
+    ],
+)
+def test_a_value_that_no_assertion_checks_needs_no_proof_of_its_index(
+    use: str, proof: bool
+) -> None:
+    """``F.one_hot(y, 1000)`` checks the classes that ``c.gather(1, y)`` reads by. The
+    read value is only stored, and a class of 1000 or more reads 0:
+        load = (scores.iterator + ...).load() if index < 1000 else cutlass.Float32(0)
+    """
+    args = (torch.zeros(16, dtype=torch.int64), torch.zeros(1000), torch.zeros(16))
+    if proof:
+        with pytest.raises(exc.BackendUnsupported, match="unmasked tensor index"):
+            _source(_checked_classes, *args, use)
+    else:
+        assert _source(_checked_classes, *args, use).count("call __assertfail") == 1
+
+
 @pytest.mark.parametrize(
     ("index_dtype", "scale", "narrow_tensor"),
     [
