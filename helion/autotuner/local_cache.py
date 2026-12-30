@@ -203,6 +203,15 @@ def _explicit_aot_policy(autotuner: BaseSearch) -> dict[str, object]:
     }
 
 
+def _callback_partition(settings: Settings) -> str:
+    """Which of the callbacks that decide what a search returns ``settings`` has. Empty
+    for none, whose keys stay as they were. (Only that there is one, not which:
+    KNOWN_GAPS.md, two-filters-share-a-search-result.)"""
+    names = ("autotune_config_filter", "autotune_benchmark_fn")
+    given = [name for name in names if getattr(settings, name) is not None]
+    return f"helion.callbacks.v1:{given!r}" if given else ""
+
+
 def _search_policy_hash(
     autotuner: BaseSearch,
     *,
@@ -214,7 +223,10 @@ def _search_policy_hash(
     ranks hinted candidates without the L2 lines their earlier calls pinned,
     so its winners get keys of their own, which neither a search without the
     sweep reads nor it reads theirs. The sweep leaves the identifiers of
-    explicit AOT artifacts unchanged.
+    explicit AOT artifacts unchanged. The winners of a search with a filter or
+    a benchmark function of the user's (``_callback_partition``) have keys and
+    identifiers of their own as well: another search's winner can be a config
+    that the filter drops.
     """
     digest = _search_and_timing_policy_hash(
         autotuner,
@@ -225,6 +237,8 @@ def _search_policy_hash(
     # The policy of a flash search names its accuracy check.
     if partition and not cute_flash_search_enabled:
         digest = _hash_search_policy(f"{partition}\0".encode() + digest.encode())
+    if callbacks := _callback_partition(autotuner.settings):
+        digest = _hash_search_policy(f"{callbacks}\0".encode() + digest.encode())
     if explicit_aot or not autotuner.settings.autotune_l2_flush_sweep:
         return digest
     return _hash_search_policy(b"helion.l2_flush_sweep.v1\0" + digest.encode())

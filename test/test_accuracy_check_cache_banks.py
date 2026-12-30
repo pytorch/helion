@@ -113,6 +113,30 @@ def test_default_key_excludes_explicit_tolerances_and_custom_baselines(explicit_
         assert key(**other) == key(autotune_fp8_accuracy="bitwise", **other)
 
 
+def test_a_filter_and_a_benchmark_function_have_keys_of_their_own(monkeypatch):
+    """Another search's winner can be a config that the filter drops."""
+    search = _search(None, banks=1)
+    # A filter leaves a flash search without a policy.
+    monkeypatch.setattr(search, "cache_policy", lambda: None)
+    settings = search.settings
+    filters = {"autotune_config_filter": lambda config: None}
+    timers = {"autotune_benchmark_fn": lambda *args, **kwargs: [1.0]}
+
+    def key(explicit_aot=False, flash=False, **overrides):
+        search.settings = settings.copy(**overrides)
+        return _search_policy_hash(
+            search, cute_flash_search_enabled=flash, explicit_aot=explicit_aot
+        )
+
+    # An AOT identifier is that of a tuning result as well, a flash search's included.
+    for kind in ((False, False), (True, False), (True, True)):
+        given = ({}, filters, timers, {**filters, **timers})
+        keys = [key(*kind, **callbacks) for callbacks in given]
+        assert len(set(keys)) == 4
+        # What it does is not in the key.
+        assert key(*kind, autotune_config_filter=lambda config: config) == keys[1]
+
+
 def test_an_artifact_of_an_unnamed_flash_policy_excludes_custom_checks(monkeypatch):
     # A config filter leaves a flash search without a policy to name its check.
     search = _search(None, banks=1)
