@@ -16,6 +16,7 @@ from helion._testing import _get_backend
 from helion._testing import code_and_output
 from helion._testing import cpu_render_target
 from helion._testing import onlyBackends
+from helion._testing import skipIfCudaCapabilityLessThan
 import helion.language as hl
 
 
@@ -332,6 +333,25 @@ class TestStackTensor(RefEagerTestDisabled, TestCase):
         torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
     @onlyBackends(["cute"])
+    def test_packed_fp4_member_bytes(self):
+        @helion.kernel(static_shapes=True, autotune_effort="none")
+        def kernel(raw, ptrs, copied):
+            for tile in hl.tile(raw.numel(), block_size=32):
+                copied[tile] = hl.stacktensor_like(raw, ptrs[0])[tile]
+
+        bits = torch.arange(256, device=DEVICE).to(torch.uint8)
+        raw = bits.view(torch.float4_e2m1fn_x2)
+        ptrs = torch.tensor([raw.data_ptr()], device=DEVICE, dtype=torch.uint64)
+        copy = torch.full((258,), 165, dtype=torch.uint8, device=DEVICE)
+        kernel(raw, ptrs, copy[1:-1].view(raw.dtype))
+        expected = torch.full_like(copy, 165)
+        expected[1:-1] = bits
+        torch.testing.assert_close(copy, expected, rtol=0, atol=0)
+
+    @onlyBackends(["cute"])
+    @skipIfCudaCapabilityLessThan(
+        (10, 0), reason="FP4 conversion instructions require Blackwell"
+    )
     def test_packed_fp4_member_bytes_and_both_nibbles(self):
         @helion.kernel(static_shapes=True, autotune_effort="none")
         def kernel(raw, ptrs, copied, lo, hi):
