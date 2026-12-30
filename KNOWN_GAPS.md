@@ -7114,12 +7114,17 @@ inputs with two seeds, six element layouts and three loop layouts.
 
 ## cute-gather-rereads-loaded-tiles
 
-- Area: CuTe `torch.gather` after a write through an alias of the source.
+- Area: CuTe `torch.gather`, where a store between its two operands changes
+  the first one's tensor and the second one has to stay behind it. It is
+  computed there from more than loads and pure ATen or tile operations (the
+  value of a loop, a branch or an atomic, `hl.full`, `hl.dot`), or loads
+  behind an operation that may write its tensor: a store into that tensor or
+  one that may share its memory (a kernel bound under a `torch.compile` trace
+  cannot tell), or any other effect.
 - What is wrong: The gather reads the source buffer again instead of the
-  tile that the kernel already loaded. If another argument shares that
-  storage, an intervening store replaces the loaded value, even with one
-  thread. The kernel below should return the saved tile's value and
-  returns the stored zero.
+  tile that the kernel already loaded. It runs where memory holds what it
+  loads (`order_gathers.py`), and here is no such place. The kernel below
+  should return the saved tile's value 1 and returns the stored 0.
 
   ```python
   import torch
@@ -7129,27 +7134,26 @@ inputs with two seeds, six element layouts and three loop layouts.
   @helion.kernel(
       backend="cute", static_shapes=True, config=helion.Config(block_sizes=[1, 1])
   )
-  def gather_after_write(x, alias, ids):
+  def gather_after_write(x):
       out = torch.empty_like(x)
-      for m, n in hl.tile(ids.shape):
+      for m, n in hl.tile(x.shape):
           saved = x[m, n]
-          alias[m, n] = 0
-          out[m, n] = torch.gather(saved, 0, ids[m, n])
+          x[m, n] = saved - 1
+          out[m, n] = torch.gather(saved, 0, x[m, n])
       return out
 
-  x = torch.ones((1, 1), device="cuda")
-  ids = torch.zeros_like(x, dtype=torch.int64)
-  print(gather_after_write(x, x.view_as(x), ids))
+  x = torch.ones((1, 1), device="cuda", dtype=torch.int64)
+  print(gather_after_write(x))
   ```
-- Since: On main at `4ca0e2699`, this kernel compiled for SM100a. CPU
-  replay of the generated code returned `[[0.0]]`; the saved tile held
-  `[[1.0]]`, so the gather should return `[[1.0]]`.
-- Why deferred: Reusing the saved tile may require moving values
-  between threads. A reread needs proof that no intervening store
-  aliases the source. In eager PyTorch, save `snapshot = x.clone()`
-  before the write and gather from it outside the kernel. For tile-local
-  indices, [gather each tile separately](docs/backends.md#cute-dsl).
-- Pinned by: none.
+- Since: The kernel above returns `[[0]]` in the CPU model
+  (`helion/_testing/cute_thread_model.py`), on `18fd45b6e` and with
+  `order_gathers.py`.
+- Why deferred: Reusing the saved tile may require moving values between
+  threads. In eager PyTorch, save `snapshot = x.clone()` before the write
+  and gather from it outside the kernel. For tile-local indices,
+  [gather each tile separately](docs/backends.md#cute-dsl).
+- Pinned by: `test_no_load_passes_an_assembly` in
+  `test/test_cute_gathers_ahead_of_stores.py` (the order of the operations).
 
 ## linear-attention-delta-rule-bf16-backward
 

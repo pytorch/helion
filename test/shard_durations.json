@@ -199,6 +199,7 @@
  "test/test_cute_fuse_two_pass_loads.py": 1.8,
  "test/test_cute_gathered_mma.py": 29.2,
  "test/test_cute_gathered_vector_loads.py": 0.5,
+ "test/test_cute_gathers_ahead_of_stores.py": 4.6,
  "test/test_cute_gdn_recurrence.py": 68.2,
  "test/test_cute_gemma4_pretuned.py": 14.8,
  "test/test_cute_graph_cse.py": 6.4,
