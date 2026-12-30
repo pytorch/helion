@@ -4548,7 +4548,7 @@ class CuteBackend(Backend):
         refuse_an_unheld_search(bound_kernel, args)
         # Ahead of the budget below: a start that raises leaves the settings
         # as they are.
-        runtime_hooks.begin_search(bound_kernel)
+        runtime_hooks.begin_search(bound_kernel, args)
         original_budget = bound_kernel.settings.autotune_budget_seconds
         # "full" should mean the search algorithms run to completion unless the
         # caller explicitly provides a budget. Keep the defensive default budget

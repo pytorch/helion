@@ -8682,11 +8682,17 @@ def cute_flat_fields(
         if len(config_spec.cute_lane_layouts) > 0 and (
             not config_spec.matmul_facts or _cute_fragment_mma_valid(config_spec)
         ):
+            # The seeds that sink a reduction of integers open neither knob
+            # (``cute_strided_integer_sites``).  Such a kernel can have two more
+            # kinds of sunk seeds, the staged ones and those by the strides below,
+            # which open none either: the others are for kernels with a serial loop
+            # or without a reduction.
+            integers = config_spec.cute_strided_integer_sites
             # A batched layout change whose stores can be staged sinks on the
             # kernel's structure (below): its staged seed opens no knob by
             # being planted, and not the unroll that a sunk seed brings. Nor
             # does a layout by the strides (``cute_tile_packets``).
-            sink_seeded = any(
+            sink_seeded = not integers and any(
                 seed.config.get("cute_vloop_sink") is True
                 and seed not in config_spec.cute_tile_packet_seeds
                 and not (
@@ -8697,6 +8703,7 @@ def cute_flat_fields(
             )
             unroll_seeded = any(
                 cast("int", seed.config.get("cute_lane_unroll", 1)) > 1
+                and not (integers and seed.config.get("cute_vloop_sink"))
                 for seed in config_spec.compiler_seed_configs
             )
             # A reduction over a strided full slice opens both knobs at every

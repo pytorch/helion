@@ -268,6 +268,7 @@ from ..search_surface import loads_gather_along
 from ..search_surface import loads_take_packets
 from ..search_surface import packet_tile_storage_order
 from ..search_surface import predicated_element_loads_offered
+from .cute_nest_storage import accesses_traced_tensors
 from .cute_nest_storage import addresses_are_traced
 from .cute_nest_storage import proven_apart
 
@@ -8111,7 +8112,7 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
     rows start on L2 lines also gets line-per-warp twins: a warp along the
     tile at the packet that makes it read one line of a row
     (``_line_warp_shapes``).  The input is the matched load's
-    (``strided_reduction``): the first one, where a kernel reduces several.
+    (``strided_reduction``): the first of a float, where a kernel reduces several.
 
     Disjoint from ``CuteColumnReductionHeuristic`` (a serial device-loop
     reduction, no reduction loops) and from ``CuteRegisterTileHeuristic``:
@@ -8384,12 +8385,13 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
           layout above.  A rule from that geometry, not a measured loss: no
           such input was timed with a twin.
 
-        Both read ``source`` alone, the input of the first load the reduction
+        Both read ``source`` alone, the input of the one load the reduction
         matches (``strided_reduction``), as the seeds' packet width does
-        (``_plan``).  So the order of a kernel's loads counts: one that
-        streams a second input whose rows start inside a line keeps its
-        twins, without a hint on that input (below), and gets none when that
-        input's load comes first.
+        (``_plan``).  So the order of a kernel's loads of floats counts, and
+        that of integers where no float matches: one that streams a second
+        input whose rows start inside a line keeps its twins, without a hint
+        on that input (below), and gets none when that input's load comes
+        first.
 
         A reduction too short for a 16-thread twin's rows gets none of those:
         ``whole``, the power of two the chunk is clamped to, holds fewer rows
@@ -8478,11 +8480,19 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
         """``(tile_block_id, reduction_block_id, source)`` when a load of the
         16/32-bit input ``source`` addresses its stride-1 dim with a
         zero-origin tile of the kernel's single grid loop and a strided dim
-        with the full slice the kernel's one reduction loop reduces.  The
-        kernel's structure decides, never its extents: ``cute_vloop_sink`` and
-        ``cute_lane_unroll`` open on it (``cute_strided_reduction_sites``), so
-        the search space is the same at every extent, though the seeds fit
-        only some."""
+        with the full slice the kernel's one reduction loop reduces: the first
+        such load of a float, else the first of an integer, which may be an
+        index or a mask beside a float.
+
+        For a float the kernel's structure decides, never its extents:
+        ``cute_vloop_sink`` and ``cute_lane_unroll`` open on it
+        (``cute_strided_reduction_sites``), so the search space is the same at
+        every extent, though the seeds fit only some.  An integer counts only
+        where every launch has the tensors of the kernel with the layout and
+        the type of the trace (``accesses_traced_tensors``): the seeds can load,
+        store and update any of them in packets, which are wrong for another
+        type or at another address.  It opens no knob
+        (``cute_strided_integer_sites``)."""
         spec = env.config_spec
         if spec.matmul_facts or len(spec.reduction_loops) != 1:
             return None
@@ -8496,6 +8506,7 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
             for block_id in grid_blocks
         }
         reduction_extent = env.block_sizes[rl_spec.block_id].numel
+        integer: tuple[int, int, torch.Tensor] | None = None
         for sequence in (spec.num_threads, spec.cute_vector_widths):
             if not (grid_blocks | {rl_spec.block_id}) <= set(
                 sequence.valid_block_ids()
@@ -8509,11 +8520,8 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
                 if not (
                     tensor is not None
                     and isinstance(subscript, (list, tuple))
-                    and tensor.dtype in (torch.float16, torch.bfloat16, torch.float32)
+                    and tensor.dtype in _CUTE_VECTOR_UNROLL_DTYPES
                 ):
-                    continue
-                vec = _cute_tile_seed_vec_width_for_dtype(tensor.dtype)
-                if vec < 2 or vec * tensor.dtype.itemsize > _CUTE_VECTOR_MAX_BYTES:
                     continue
                 # Only static strides and structural extent matches: comparing
                 # a dynamic size or stride would guard (specialize) it.
@@ -8553,8 +8561,16 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
                     and contiguous in grid_blocks
                     and contiguous not in device_ir.noncanonical_task_origin_block_ids
                 ):
-                    return cast("int", contiguous), rl_spec.block_id, tensor
-        return None
+                    found = cast("int", contiguous), rl_spec.block_id, tensor
+                    if tensor.dtype.is_floating_point:
+                        return found
+                    integer = integer or found
+        if integer is None:
+            return None
+        host_function = device_ir.host_function
+        assert host_function is not None
+        with host_function:
+            return integer if accesses_traced_tensors(env, device_ir) else None
 
     @staticmethod
     def _tile_slab_loads(
@@ -8693,10 +8709,14 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
         if match is None:
             return None
         tile_block_id, _reduction_block_id, source = match
-        full = _cute_tile_seed_vec_width_for_dtype(source.dtype)
+        tile = env.block_sizes[tile_block_id]
+        if not isinstance(tile.size, (int, torch.SymInt)):
+            # Grid loops of different lengths on one registered block size.
+            return None
+        full = _CUTE_VECTOR_MAX_BYTES // source.dtype.itemsize
         vec = full
         while vec >= 2 and not (
-            env.specialized_multiple(env.block_sizes[tile_block_id].numel, vec)
+            env.specialized_multiple(tile.numel, vec)
             and cls._strides_multiple_of(env, source, vec)
         ):
             vec //= 2
@@ -8721,16 +8741,17 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
         device of the same capability where it does.
 
         So this returns the count wherever the kernel has the structure
-        (``cute_strided_reduction_sites``, which the search surface
-        records), for more kernels than the count decides for: the seeds'
-        own gates are not asked, since a gate that raised here would fail
-        the bind where the ranked pass skips the heuristic.  It is the one
-        fact this heuristic registers; no input shape is specialized.  With
-        the heuristics disabled nothing seeds, and nothing is returned.
+        (``cute_strided_reduction_sites`` or ``cute_strided_integer_sites``,
+        which the search surface records), for more kernels than the count
+        decides for: the seeds' own gates are not asked, since a gate that
+        raised here would fail the bind where the ranked pass skips the
+        heuristic.  It is the one fact this heuristic registers; no input
+        shape is specialized.  With the heuristics disabled nothing seeds,
+        and nothing is returned.
         """
-        if (
-            env.settings.disable_autotuner_heuristics
-            or not env.config_spec.cute_strided_reduction_sites
+        spec = env.config_spec
+        if env.settings.disable_autotuner_heuristics or not (
+            spec.cute_strided_reduction_sites or spec.cute_strided_integer_sites
         ):
             return frozenset()
         return frozenset({"device_num_sm"})
@@ -8755,6 +8776,9 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
             return []
         tile_block_id, reduction_block_id, source, vec, full = plan
         spec = env.config_spec
+        integers = not source.dtype.is_floating_point
+        if integers and cute_env_state(env).joint_search:
+            return []
         block_specs = {item.block_id: item for item in spec.block_sizes}
         tile_fragment = block_specs[tile_block_id]._fragment(spec)
         rl_spec = cast("ReductionLoopSpec", spec.reduction_loops[0])
@@ -8959,6 +8983,8 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
                 if any(policies):
                     values["load_eviction_policies"] = policies
             seeds.append(Config.from_dict(values))
+        if seeds and integers:
+            spec.seeds_rest_on_addresses = True
         return dedupe_configs(seeds)
 
 

@@ -660,6 +660,8 @@ def test_a_second_grid_loop_on_the_block_size_gets_no_seed(elements: int) -> Non
     assert len(spec.cute_tile_loop_paths) == 1
     with bound.env:
         assert CuteStridedReductionHeuristic.strided_reduction(bound.env, device_ir)
+        seeds = CuteStridedReductionHeuristic.get_seed_configs(bound.env, device_ir)
+    assert bool(seeds) == (elements == 768)
     _check_no_seed(bound)
 
 

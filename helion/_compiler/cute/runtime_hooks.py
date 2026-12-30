@@ -37,6 +37,7 @@ from torch._dynamo.source import TensorPropertySource
 
 from ..._utils import next_power_of_2
 from ...autotuner.benchmark_provider import _SEARCHING_CANDIDATES
+from ...autotuner.benchmark_provider import _MultiShapeAutotuneArgs
 from ...language.atomic_ops import ATOMIC_OPS
 from ...runtime.cute.structural_policy import CuteStructuralPolicy
 from ...runtime.kernel import PreparedMetadataSpecializationExtractor
@@ -384,10 +385,23 @@ def register_compiled(bound: BoundKernel[Any], config: Config) -> None:
     register_reduction_extent_specializations(bound, config)
 
 
-def begin_search(bound: BoundKernel[Any]) -> None:
+def begin_search(bound: BoundKernel[Any], args: Sequence[object]) -> None:
     """A search starts on ``bound``: forget the configs of the last one
-    (``register_outgrown_reduction_extents``)."""
-    cute_env_state(bound.env).searched_reduction_extents.clear()
+    (``register_outgrown_reduction_extents``).
+
+    A search over several inputs starts from the seeds of the first one, and
+    launches them on every other.  The seeds of a reduction of integers are known to
+    be right only for an input that matches
+    (``CuteStridedReductionHeuristic.strided_reduction``): such a search ranks the
+    seeds again without them, and the next search of ``bound`` alone with them."""
+    state = cute_env_state(bound.env)
+    state.searched_reduction_extents.clear()
+    first = args.cases[0][1] if isinstance(args, _MultiShapeAutotuneArgs) else None
+    if state.joint_search == (first is not None):
+        return
+    state.joint_search = first is not None
+    if bound.config_spec.cute_strided_integer_sites:
+        bound._rank_compiler_seeds_again(args if first is None else first)
 
 
 def render_record(bound: BoundKernel[Any], config: Config) -> object:
