@@ -2750,21 +2750,9 @@ class TestIndependentMatmul(TestCase):
 
 class TestPaddedFactoryRdim(TestCase):
     @skipUnlessCuteAvailable("prefers_persistent_padded_reduction() is CuTe's")
-    def test_a_broadcast_rdim_keeps_its_loop(self):
-        # A sum or amax of a value broadcast over a padded rdim of 3000 that
-        # no load indexes (x.expand(64, 3000)) loops over it
-        # (HelionScheduling.rolls_factory_rdim()): one block of it is the form
-        # of KNOWN_GAPS.md's reduction-over-a-broadcast-rdim.  A flipped rdim
-        # of 3000, which the kernel loads along, stays one block.
-        def broadcast(reduce):
-            return lambda x: reduce(x.expand(64, 3000), -1)
-
-        for reduce in (torch.sum, torch.amax):
-            (source,) = helion_sources(
-                broadcast(reduce), cuda_tensor(64, 1), split_reductions=False
-            )
-            self.assertIn("for tile_r in hl.tile(3000):", source)
-            self.assertNotIn("rdim = ", source)
+    def test_a_flipped_rdim_stays_one_block(self):
+        # The kernel loads along this padded rdim of 3000
+        # (HelionScheduling.rolls_factory_rdim()).
         (source,) = helion_sources(
             lambda x: x.flip(-1).sum(-1), cuda_tensor(64, 3000), split_reductions=False
         )
@@ -2830,6 +2818,197 @@ class TestPaddedFactoryRdim(TestCase):
             fn, *args, autotune_effort="full", split_reductions=False
         )
         self.assertIn("rdim = hl.zeros([tile_x, 512]).size(1)\n", source)
+
+
+class TestOneValueRdim(TestCase):
+    """Reductions of an rdim that holds one value n times
+    (HelionKernel.reduce_one_value())."""
+
+    def test_no_reduction_is_left(self):
+        def reductions(x):
+            return (
+                x.sum(-1),
+                x.amax(-1),
+                x.amin(-1),
+                x.prod(-1),
+                (x > 0).any(-1),
+                x.argmax(-1),
+                x.var(-1),
+                x.softmax(-1),
+            )
+
+        def used_twice(x):
+            y = x.expand(64, 128)
+            y = y * y.sum(-1, keepdim=True)
+            return y.sum(-1)
+
+        def the_same_in_each_row(n, reduce):
+            # r + n * x < 16 * n as x < 16
+            def fn(x, y):
+                index = torch.arange(64 * n, device=x.device).view(64, n)
+                return reduce(torch.where(index < 16 * n, x, y))
+
+            return fn
+
+        one = cuda_tensor(64, 1)
+        # One block holds the rdims of 128 and 8. The kernels for 4096 loop over
+        # them, whose reductions have code of their own. Both backends, as their
+        # kernels take other rdims in one block.
+        cases = [
+            (lambda x: reductions(x.expand(64, 128)), (one,)),
+            (lambda x: reductions(x.expand(64, 4096)), (one,)),
+            (used_twice, (one,)),
+            (the_same_in_each_row(8, lambda x: x.sum(-1)), (one, one)),
+            (the_same_in_each_row(4096, reductions), (one, one)),
+        ]
+        for backend in ("cute", "triton"):
+            for i, (fn, args) in enumerate(cases):
+                with self.subTest(backend=backend, case=i):
+                    sources = helion_sources(fn, *args, backend=backend)
+                    self.assertTrue(sources)
+                    for source in sources:
+                        self.assertNotRegex(
+                            source,
+                            r"torch\.(sum|prod|amax|amin|any)\("
+                            r"|\.expand\(.*(rdim|tile_r)",
+                        )
+
+    def test_a_scattered_row_keeps_its_reduction(self):
+        # out1[hl.arange(rdim) + 512*tmp5.reshape([tile_x, 1])]: only the reduction
+        # gives the CuTe backend the lanes of the range.
+        def scattered(x, i, out, _y):
+            rows = x.expand(2048, 512)
+            out.index_copy_(0, i, rows * rows.sum(-1, keepdim=True))
+            return rows.amax(-1)
+
+        def by_index(x, i, out, _y):
+            index = torch.arange(2048 * 512, device=x.device).view(2048, 512)
+            rows = torch.where(index < 512 * 16, x, x + 1)
+            out.index_copy_(0, i, rows * rows.sum(-1, keepdim=True))
+
+        # The reductions name y, but the condition holds for each element.
+        def always(x, i, out, y):
+            rows = torch.where(torch.arange(512, device=x.device) < 512, x, y)
+            total = rows.sum(-1, keepdim=True)
+            out.index_copy_(0, i, x.expand(2048, 512) * total)
+            return rows.amax(-1)
+
+        def flipped(x, _i, out, _y):
+            rows = x.expand(2048, 512)
+            index = torch.arange(512, device=x.device).flip(0)
+            out.index_copy_(1, index, rows * rows.sum(-1, keepdim=True))
+
+        # A segment for each part of the cat: hl.atomic_add(out0, [hl.arange(rdim) +
+        # 512*tmp17.reshape([tile_x, 1])], ...). The CuTe backend refuses this without
+        # a reduction.
+        def segments(x, i, out, _y):
+            rows = x.expand(2048, 512)
+            index = torch.cat((i[1024:], i[:1024]))
+            total = rows.sum(-1, keepdim=True)
+            out.index_put_((index,), rows * total, accumulate=True)
+
+        def in_place(x, _i, out, _y):
+            rows = x.expand(2048, 512)
+            out.copy_(out * rows.sum(-1, keepdim=True))
+
+        # torch.amax(y) gives the range its lanes.
+        def beside(x, i, out, y):
+            rows = x.expand(2048, 512)
+            total = rows.sum(-1, keepdim=True) + y.amax(-1, keepdim=True)
+            out.index_copy_(0, i, rows * total)
+
+        args = (
+            cuda_tensor(2048, 1),
+            cuda_tensor(2048, dtype=torch.int64),
+            cuda_tensor(2048, 512),
+            cuda_tensor(2048, 512),
+        )
+        # Each case comes to the rule in another way, or stays out of it. The rule is
+        # CuTe's, so one case is enough for Triton.
+        kept = (scattered, by_index, always, flipped, segments)
+        cases = [(fn, "cute") for fn in (*kept, in_place, beside)]
+        for fn, backend in (*cases, (scattered, "triton")):
+            with self.subTest(backend=backend, fn=fn.__name__):
+                (source,) = helion_sources(
+                    fn, *args, backend=backend, assert_indirect_indexing=False
+                )
+                self.assertEqual(
+                    "torch.sum(" in source, backend == "cute" and fn in kept
+                )
+
+        # Beside a sum over x, in one loop.
+        def mixed(x, out, y):
+            rows = x.expand(16384, 384)
+            index = torch.arange(384, device=x.device).flip(0)
+            out.index_copy_(1, index, rows * y)
+            return rows.sum(-1), (rows * y).sum(0)
+
+        source = helion_sources(
+            mixed,
+            cuda_tensor(16384, 1),
+            cuda_tensor(16384, 384),
+            cuda_tensor(16384, 384),
+            backend="cute",
+            assert_indirect_indexing=False,
+        )[0]
+        self.assertIn("part0 = part0 + torch.sum(", source)
+        self.assertRegex(source, r"= torch\.sum\(\w+, -1\)")
+
+    def test_a_loop_that_reduces_over_x_keeps_its_reductions(self):
+        # CuTe would add v to m once for each of the 384 elements of a row.
+        def fn(x, y, s, m, over_x):
+            v = s.expand_as(x).sum(-1, keepdim=True)
+            m.copy_(m + v)
+            return v, x + (y * s).sum(-1, keepdim=True), over_x(x, 0)
+
+        args = [cuda_tensor(16384, n) for n in (384, 384, 1, 1)]
+        for over_x, part in (
+            (torch.sum, "part0 = part0 + torch.sum("),
+            (torch.prod, "part0 = part0 * torch.prod("),
+        ):
+            for backend, sums in (("cute", 2), ("triton", 1)):
+                with self.subTest(over_x=over_x.__name__, backend=backend):
+                    source = helion_sources(
+                        functools.partial(fn, over_x=over_x), *args, backend=backend
+                    )[0]
+                    self.assertIn(part, source)
+                    self.assertEqual(
+                        source.count("torch.sum("), sums + (over_x is torch.sum)
+                    )
+
+    def test_over_runs(self):
+        # Four runs of 128 elements, in a tile of their own. Each run holds one
+        # value 128 times, or all of them hold one value 512 times.
+        def by_run(x):
+            return x.expand(48, 4, 128).sum((1, 2))
+
+        def over_all(x, y):
+            x = x.expand(4, 48, 128)
+            return (x * y).sum((0, 2)), x.sum((0, 2)), x.amax((0, 2))
+
+        for fn, args, count, sums in (
+            (by_run, (cuda_tensor(48, 4, 1),), "128.0", 1),
+            (over_all, (cuda_tensor(48, 1), cuda_tensor(4, 48, 128)), "512.0", 2),
+        ):
+            (source,) = helion_sources(fn, *args, backend="triton")
+            self.assertIn("tile_q", source)
+            self.assertIn(f" = {count}\n", source)
+            self.assertEqual(source.count("torch.sum("), sums)
+
+    def test_beside_a_reduction_of_the_row(self):
+        # x * y has another value at each r, and its sum stays one.
+        def fn(x, y):
+            x = x.expand(64, 128)
+            return (x * y).sum(-1), x.sum(-1) + y.sum(-1)
+
+        for backend in ("cute", "triton"):
+            with self.subTest(backend=backend):
+                sources = helion_sources(
+                    fn, cuda_tensor(64, 1), cuda_tensor(64, 128), backend=backend
+                )
+                self.assertEqual(sum(s.count("torch.sum(") for s in sources), 2)
+                self.assertTrue(any("128.0" in source for source in sources))
+                self.assertFalse(any(".expand(" in source for source in sources))
 
 
 @skipUnlessBackends(["cute"])

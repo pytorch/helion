@@ -30,7 +30,6 @@ from torch._inductor.ir import ComputedBuffer
 from torch._inductor.ir import ConcatKernel
 from torch._inductor.ir import Reduction
 from torch._inductor.ir import Subgraph
-from torch._inductor.loop_body import MemoryUsageType
 from torch._inductor.ops_handler import OpsHandler
 from torch._inductor.scheduler import BaseSchedulerNode
 from torch._inductor.scheduler import ForeachKernelSchedulerNode
@@ -1191,6 +1190,54 @@ class HelionScheduling(SIMDScheduling):
         kernel_args: list[Any],
         kernel_kwargs: dict[str, Any],
     ) -> Sequence[SIMDKernel[Any]]:
+        cute = helion_config.backend == "cute"
+        if cute and kernel_kwargs.get("mix_order_reduction"):
+            # A loop that reduces over r and over x. There CuTe can run what needs no
+            # reduction over r once for each lane of r. So the sum of a row of one value
+            # stays a reduction, for an update in place that waits for it. As a product,
+            #     tmp4 = tmp2 + tmp3  # tmp0 * 80.0 + 0.0
+            #     in3[tile_y, tile_x] = tmp12 + tmp4
+            # adds the sum 80 times, without an error. The rows that the loop reduces
+            # over x give the reduction its threads.
+            kernel_kwargs = {**kernel_kwargs, "keeps_reductions": True}
+        (kernel,) = self.choose_kernel(kernel_features, kernel_args, kernel_kwargs)
+        if (
+            not cute
+            or kernel.mix_order_reduction
+            or all(
+                node.is_reduction() or write.is_contiguous()
+                for node in kernel_features.scheduler_nodes()
+                for write in node.read_writes.writes
+            )
+        ):
+            return [kernel]
+        self.probe(kernel_features, kernel)
+        if kernel.scatters_rdim and not kernel.reduces_rdim:
+            # The sum of a row of one value, and a store of that row at a loaded index:
+            #     rdim = hl.zeros([tile_x, 512]).size(1)
+            #     tmp4 = tmp2 + tmp3  # tmp0 * 512.0 + 0.0
+            #     out1[hl.arange(rdim) + 512*tmp5.reshape([tile_x, 1])] = ...
+            # Without a reduction, the CuTe backend has no threads for hl.arange(512) in
+            # a store. For a tile_x of 1024 rows it takes the range for
+            # tile_x.index // 2, and each row stores one element (KNOWN_GAPS.md,
+            # cute-free-range-matched-to-a-tile-by-size). It refuses an hl.atomic_add()
+            # at such an index. So the sum stays a reduction, and comparisons keep the r
+            # that gives it threads.
+            kernel_kwargs = {
+                **kernel_kwargs,
+                "keeps_reductions": True,
+                "keeps_carries": True,
+            }
+        return self.choose_kernel(kernel_features, kernel_args, kernel_kwargs)
+
+    def choose_kernel(
+        self,
+        kernel_features: SIMDKernelFeatures,
+        kernel_args: list[Any],
+        kernel_kwargs: dict[str, Any],
+    ) -> list[HelionKernel]:
+        """The kernel for create_kernel_choices(), in a list. What it needs of its rdim
+        and axes shows in kernels that are emitted only to tell (probe())."""
         (tiling,) = kernel_args
         if not HelionKernel.supports_tiling(tiling):
             raise Unsupported(f"tiling {tiling}")
@@ -1263,33 +1310,15 @@ class HelionScheduling(SIMDScheduling):
         )
         group, earlier = self.trailing_nodes(kernel_features.node_schedule)
         cuttable = any(node._body.subblocks for node in group)
-        probed = long_rdim or short_rdim or masked
-        if not probed and (
-            kernel.keeps_carries or not self.compares_indices(kernel_features)
-        ):
+        if not (long_rdim or short_rdim or masked):
             return [kernel]
         self.probe(kernel_features, kernel)
-        if not kernel.keeps_carries and (
-            (kernel.lost_carries and kernel.reduces_broadcast)
-            or kernel.pointwise_segments() is not None
-        ):
-            # torch.where(torch.arange(384).view(48, 8) < 128, a, b).sum(-1), a and
-            # b [48, 1]: with r + 8*x < 128 as x < 16 the value to sum is the same
-            # on all lanes of its rdim,
-            #     tmp4 = tmp2 < tmp3
-            #     tmp7 = torch.where(tmp4, tmp5, tmp6)
-            #     tmp9 = torch.sum(tmp7.reshape([tile_x, 1]).expand(tile_x, rdim), -1)
-            # which the CuTe backend launches without threads for the rdim, so that
-            # each sum takes its neighbors' values (KNOWN_GAPS.md,
-            # reduction-over-a-broadcast-rdim). In a segment of x more comparisons
-            # lose their r: where a cat cuts x at 64, 128*(x // 3) + x + r < 640 is
-            # x // 3 < 5 in the first segment, whose x + r is below 128.
+        if not kernel.keeps_carries and kernel.pointwise_segments() is not None:
+            # In a segment of x more comparisons lose their r: where a cat cuts x at
+            # 64, 128*(x // 3) + x + r < 640 is x // 3 < 5 in the first segment, whose
+            # x + r is below 128. The probe has not seen these.
             kernel_kwargs = {**kernel_kwargs, "keeps_carries": True}
-            return self.create_kernel_choices(
-                kernel_features, kernel_args, kernel_kwargs
-            )
-        if not probed:
-            return [HelionKernel(*kernel_args, **kernel_kwargs)]
+            return self.choose_kernel(kernel_features, kernel_args, kernel_kwargs)
 
         def loops_over_rdim(probe: HelionKernel) -> bool:
             return (
@@ -1374,17 +1403,6 @@ class HelionScheduling(SIMDScheduling):
         return [kernel]
 
     @staticmethod
-    def compares_indices(kernel_features: SIMDKernelFeatures) -> bool:
-        """Whether the kernel may compare an index, as those of torch.arange(): one
-        node has it, and that one or another, which reads it back, an order of values."""
-        bodies = [node._body for node in kernel_features.scheduler_nodes()]
-        return any(
-            body.memory_usage[MemoryUsageType.INDEX_EXPR] for body in bodies
-        ) and any(
-            body.has_op(name) for body in bodies for name in ("lt", "le", "gt", "ge")
-        )
-
-    @staticmethod
     def rolls_factory_rdim(
         kernel: HelionKernel, masked: bool, late: Callable[[], tuple[int, int]]
     ) -> bool:
@@ -1449,11 +1467,9 @@ class HelionScheduling(SIMDScheduling):
             # reduction of other values fused beside it keeps the loop.
             return bool(kernel.rdim_reads) and kernel.rdim_sums_exact
         if not (
-            # A reduction of a value broadcast over the rdim, which no load
-            # indexes (x.expand(64, 3000).sum(-1)), keeps its loop: one block
-            # of it is the Helion form of KNOWN_GAPS.md's
-            # reduction-over-a-broadcast-rdim, and none of the kernels this
-            # rule was measured on had one.
+            # A kernel whose reductions read only indices along the rdim, as of
+            # torch.arange(3000), keeps its loop: none of the kernels this rule was
+            # measured on had one.
             bool(kernel.rdim_reads)
             and (extent & (extent - 1) != 0 or kernel.rdim_reads_sum_exactly())
             and kernel.stock_persistent()
