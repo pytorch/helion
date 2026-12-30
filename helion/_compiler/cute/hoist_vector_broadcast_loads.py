@@ -261,7 +261,6 @@ class _HoistLoad:
 
     stmt_index: int
     target: str
-    tensor: str
     pointer: ast.expr
     divisor: int
     mask_kind: str  # "none" | "true" | "lt"
@@ -875,10 +874,12 @@ def _try_hoist_loop(
     rmem_names: set[str],
     trace_lists: set[str],
     new_var: Callable[[str], str],
+    hoisted: set[str],
 ) -> list[ast.stmt] | None:
     """Attempt to hoist straddling broadcast loads out of ``outer_loop`` (when
     given, Form B) or ``v_loop`` (Form A).  Mutates ``v_loop.body`` in place
-    and returns the hoisted prefix statements on success, else ``None``."""
+    and returns the hoisted prefix statements on success, else ``None``; adds
+    the lanes' names for what they loaded to ``hoisted``."""
     hoist_loop = outer_loop if outer_loop is not None else v_loop
     tensor_names = set(tensors)
     hoist_written = names_stored_or_deleted(hoist_loop) | {
@@ -1043,7 +1044,6 @@ def _try_hoist_loop(
                             _HoistLoad(
                                 stmt_index=idx,
                                 target=target,
-                                tensor=tensor,
                                 pointer=pointer,
                                 divisor=base_d,
                                 mask_kind=mask_kind,
@@ -1258,10 +1258,10 @@ def _try_hoist_loop(
     for item in hoist_loads:
         base_d = resolve_div(item.divisor)
         q0_var, q1_var, _, cross_var, use1_var = div_vars[base_d]
-        offset_expr = _pointer_offset(item.pointer, item.tensor)
-        assert offset_expr is not None
-        off0 = _specialize_straddle_expr(
-            offset_expr,
+        # The address as it is written, ``T.iterator + off1 + off2``: each offset moves
+        # the pointer by itself, and the sum of two Int32 offsets may wrap.
+        ptr0 = _specialize_straddle_expr(
+            item.pointer,
             offsets_name=offsets_name,
             offsets_type=offsets_type,
             base_d=base_d,
@@ -1269,8 +1269,8 @@ def _try_hoist_loop(
             straddle_subst=sdef_0,
             constexpr_values=constexpr_values,
         )
-        off1 = _specialize_straddle_expr(
-            offset_expr,
+        ptr1 = _specialize_straddle_expr(
+            item.pointer,
             offsets_name=offsets_name,
             offsets_type=offsets_type,
             base_d=base_d,
@@ -1280,19 +1280,9 @@ def _try_hoist_loop(
         )
 
         def make_load(
-            off: ast.expr,
-            tensor: str = item.tensor,
+            ptr: ast.expr,
             policy_args: tuple[ast.expr, ast.expr] | None = item.policy_args,
         ) -> ast.Call:
-            ptr = ast.BinOp(
-                left=ast.Attribute(
-                    value=ast.Name(id=tensor, ctx=ast.Load()),
-                    attr="iterator",
-                    ctx=ast.Load(),
-                ),
-                op=ast.Add(),
-                right=off,
-            )
             if policy_args is not None:
                 return ast.Call(
                     func=ast.Name(id=_SCALAR_POLICY_LOAD, ctx=ast.Load()),
@@ -1316,12 +1306,12 @@ def _try_hoist_loop(
             m0_var, m1_var = get_lt_masks(base_d, item.mask_bound)
             rhs0: ast.expr = ast.IfExp(
                 test=ast.Name(id=m0_var, ctx=ast.Load()),
-                body=make_load(off0),
+                body=make_load(ptr0),
                 orelse=deep_clone(item.zero_expr),
             )
             rhs1: ast.expr = ast.IfExp(
                 test=ast.Name(id=m1_var, ctx=ast.Load()),
-                body=make_load(off1),
+                body=make_load(ptr1),
                 orelse=deep_clone(item.zero_expr),
             )
             sel: ast.expr = ast.IfExp(
@@ -1330,10 +1320,10 @@ def _try_hoist_loop(
                 orelse=deep_clone(item.zero_expr),
             )
         else:
-            rhs0 = make_load(off0)
+            rhs0 = make_load(ptr0)
             rhs1 = ast.IfExp(
                 test=ast.Name(id=cross_var, ctx=ast.Load()),
-                body=make_load(off1),
+                body=make_load(ptr1),
                 orelse=deep_clone(item.zero_expr),
             )
             sel = _make_use1_select(use1_var, h1, h0)
@@ -1513,6 +1503,7 @@ def _try_hoist_loop(
         final_body.extend(use1_stmts)
 
     v_loop.body = final_body
+    hoisted |= {*hoisted_h0, *(item.target for item in hoist_loads)}
     return prefix
 
 
@@ -1561,8 +1552,12 @@ def hoist_vector_broadcast_loads(
     constexpr_values: Mapping[str, int],
     launch: LaunchExtents | None,
     new_var: Callable[[str], str],
+    hoisted: set[str] | None = None,
 ) -> list[ast.stmt]:
-    """Hoist straddling broadcast scalar loads out of flattened vector loops."""
+    """Hoist straddling broadcast scalar loads out of flattened vector loops.
+    ``hoisted`` takes the names that a lane now selects instead of loading."""
+    if hoisted is None:
+        hoisted = set()
     rmem_names, trace_lists = _collect_rmem_and_lists(body)
 
     def rewrite_block(
@@ -1630,6 +1625,7 @@ def hoist_vector_broadcast_loads(
                                 rmem_names=rmem_names,
                                 trace_lists=trace_lists,
                                 new_var=new_var,
+                                hoisted=hoisted,
                             )
                             if prefix is not None:
                                 out.extend(prefix)
@@ -1669,6 +1665,7 @@ def hoist_vector_broadcast_loads(
                                 rmem_names=rmem_names,
                                 trace_lists=trace_lists,
                                 new_var=new_var,
+                                hoisted=hoisted,
                             )
                             if prefix is not None:
                                 out.extend(prefix)
