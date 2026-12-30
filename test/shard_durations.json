@@ -467,6 +467,7 @@
  "test/test_cute_staged_indexed_rows.py": 23.6,
  "test/test_cute_staged_load_cuda.py": 20.7,
  "test/test_cute_staged_store_cuda.py": 47.8,
+ "test/test_cute_staged_sums_cuda.py": 28.6,
  "test/test_cute_standalone.py": 7.1,
  "test/test_cute_static_indexing_gpu.py": 4.7,
  "test/test_cute_store_packet_tiers_cuda.py": 8.7,

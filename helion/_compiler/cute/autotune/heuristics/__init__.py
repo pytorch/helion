@@ -273,6 +273,7 @@ from .cute_topk_coarse_keys import register_topk_coarse_keys_coverage
 from .cute_topk_coarse_keys import register_topk_key_recovery_coverage
 from .cute_transposed_slab_reduction import CuteTransposedSlabReductionHeuristic
 from .cute_transposed_store_seeds import CuteTransposedStoreSeedsHeuristic
+from .cute_transposed_sum_seeds import CuteTransposedSumSeedsHeuristic
 from .cute_unrolled_masked_rows import CuteUnrolledMaskedRowHeuristic
 from .cute_unrolled_masked_rows import unrolled_masked_row_seed_configs
 from .cute_warp_atomic import CuteWarpAtomicHeuristic
@@ -404,6 +405,7 @@ _CUTE_HEURISTIC_CLASSES: tuple[AutotunerHeuristicType, ...] = (
     CuteStridedReductionHeuristic,
     CutePrivatizeAtomicsHeuristic,
     CuteTransposedStoreSeedsHeuristic,
+    CuteTransposedSumSeedsHeuristic,
     CuteLaneCarryRowHeuristic,
     CuteSegmentRootRowHeuristic,
     CuteRowRunsHeuristic,

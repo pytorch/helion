@@ -5707,7 +5707,10 @@ class Kernel(Generic[_R]):
         required for custom callbacks, dynamic-shape tuning, and runtime numeric
         arguments; callers own tag invalidation in those cases. Structural differences
         in per-operation fields are allowed when a scalar override broadcasts across
-        every operation.
+        every operation. CuTe's ``cute_staged_load`` is searched if the first argument
+        set has a use for it, and ignored by the sets that have none. Other options
+        whose values depend on the strides of the inputs can still make two sets
+        incompatible.
 
         Args:
             arg_sets: Non-empty sequence of representative kernel argument sequences.

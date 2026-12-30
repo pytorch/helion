@@ -893,10 +893,25 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     # transposing copy): ``cute_staged_load`` is tunable, at static shapes.
     from .staged_loads import transposed_load_sites
 
+    config_spec.cute_staged_load_accepted = (
+        env.settings.static_shapes and not config_spec.matmul_facts
+    )
     config_spec.cute_transposed_load_sites = (
-        env.settings.static_shapes
-        and not config_spec.matmul_facts
-        and transposed_load_sites(env, device_ir)
+        config_spec.cute_staged_load_accepted and transposed_load_sites(env, device_ir)
+    )
+    # The same beside a sum over a slice: its tensors are contiguous along
+    # different axes. A kernel that has the sites above keeps them alone.
+    from .staged_loads import transposed_sum_sites
+
+    slices = {
+        block_id
+        for block_id in _reduced_blocks(env, device_ir)
+        if env.block_sizes[block_id].reduction
+    }
+    config_spec.cute_transposed_sum_sites = (
+        config_spec.cute_staged_load_accepted
+        and not config_spec.cute_transposed_load_sites
+        and transposed_sum_sites(env, device_ir, slices)
     )
     # A max, a min or an ``any`` whose warp reduction ``redux.sync`` takes on
     # this target: ``cute_warp_fp32_redux`` is tunable.
@@ -2509,6 +2524,20 @@ class RegisterRunThreadsSpec(NumThreadsSpec):
         return True
 
 
+def _reduced_blocks(env: CompileEnvironment, device_ir: DeviceIR) -> set[int]:
+    """The blocks that a reduction of the kernel runs over, a tile's or a slice's.
+    The slice of ``out[tile_x, :] = x[tile_x, :]``, which nothing reduces, has a
+    block marked as a reduction's, too. That block is not one of them."""
+    from ..inductor_lowering import ReductionLowering
+
+    return {
+        env.canonical_block_id(lowering.block_index)
+        for graph_info in device_ir.graphs
+        for node in graph_info.graph.nodes
+        if isinstance(lowering := node.meta.get("lowering"), ReductionLowering)
+    }
+
+
 def register_run_thread_slots(
     env: CompileEnvironment, device_ir: DeviceIR, num_thread_blocks: set[int]
 ) -> None:
@@ -2530,7 +2559,6 @@ def register_run_thread_slots(
     (``structural_fingerprint``) is then the same across shapes, which
     ``autotune_multi`` requires, and on an axis that cannot hold its runs
     the slot normalizes to a thread per run."""
-    from ..inductor_lowering import ReductionLowering
     from .reduction_lanes import MAX_VECTOR_ROW_LANES
     from .transposed_stores import root_tile_begin
 
@@ -2539,12 +2567,7 @@ def register_run_thread_slots(
         for block_ids in device_ir.grid_block_ids
         for block_id in block_ids
     }
-    reduced = {
-        env.canonical_block_id(lowering.block_index)
-        for graph_info in device_ir.graphs
-        for node in graph_info.graph.nodes
-        if isinstance(lowering := node.meta.get("lowering"), ReductionLowering)
-    }
+    reduced = _reduced_blocks(env, device_ir)
     for block_id in sorted((reduced & grid_ids) - num_thread_blocks):
         info = env.block_sizes[block_id]
         # A grid block is no reduction dim, and every one without a

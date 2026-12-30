@@ -6159,15 +6159,15 @@ def normalize_knobs(
     _normalize_gated_boolean(
         config,
         "cute_staged_load",
-        enabled=config_spec.cute_transposed_load_sites,
-        requirement=(
-            "a load contiguous along another hl.tile than a store of the same "
-            "loop, the loaded tensor bf16, fp16, fp32, int16 or int32, in a "
-            "kernel with static shapes and without a matmul"
-        ),
+        enabled=config_spec.cute_staged_load_accepted,
+        requirement="a kernel with static shapes and without a matmul",
         fix_invalid=fix_invalid,
         fill=False,
     )
+    # A binding that has no use for the option takes the config of another binding of
+    # its kernel (``autotune_multi``) without it.
+    if "cute_staged_load" in config and not staged_load_offered(config_spec):
+        del config["cute_staged_load"]
     _normalize_gated_boolean(
         config,
         "cute_staged_store",
@@ -7740,6 +7740,13 @@ def _fragment_register_fields(config_spec: ConfigSpec) -> dict[str, ConfigSpecFr
     return fields
 
 
+def staged_load_offered(spec: ConfigSpec) -> bool:
+    """Whether a tensor is contiguous along another axis than what the kernel stores
+    or sums with it. The strides decide, and bindings of one kernel can differ
+    (``CuteSearchSurface.multi_shape_optional_fields``)."""
+    return spec.cute_transposed_load_sites or spec.cute_transposed_sum_sites
+
+
 def cute_flat_fields(
     config_spec: ConfigSpec, flash_pipeline_family: str | None
 ) -> dict[str, BlockIdSequence[Any] | ConfigSpecFragment]:
@@ -8293,15 +8300,17 @@ def cute_flat_fields(
             # packet and no proven predicate, a shared-memory reduce in a loop
             # with a partial tile) the loop stays whole (``peel_vector_tails``).
             fields["cute_tail_peel"] = BooleanFragment()
-        if config_spec.cute_transposed_load_sites:
+        if staged_load_offered(config_spec):
             # A CTA's loads of one tensor read from a shared-memory image of
             # its footprint, which the CTA fills with 16-byte packets; the
             # values loaded are unchanged.  Offered where a load runs along
             # another tile than a store (``transposed_load_sites``), the
-            # layouts where packet stores leave the loads scattered, in a
-            # kernel with static shapes.  Where the generated kernel is not
-            # proven to read a box of rows per block (a masked load, a
-            # gather) the code stays as it is (``staged_loads``).
+            # layouts where packet stores leave the loads scattered, or along
+            # another dim than another tensor of a reduction
+            # (``transposed_sum_sites``), in a kernel with static shapes.
+            # Where the generated kernel is not proven to read a box of rows
+            # per block (a masked load, a gather) the code stays as it is
+            # (``staged_loads``).
             fields["cute_staged_load"] = BooleanFragment()
         if (
             config_spec.cute_lane_gather_store_sites
@@ -9831,10 +9840,14 @@ class CuteSearchSurface(BackendSearchSurface):
 
     def heuristic_search_policy(self, config_spec: ConfigSpec) -> HeuristicPolicy:
         # The measured policy, with this kernel's loops for the geometry
-        # steps.
+        # steps and what its own seeds need changed together.
+        from .heuristics.cute_transposed_sum_seeds import sums_without_an_image
+
+        policy = cute_heuristic_policy(bursts=times_replay_bursts())
         return dataclasses.replace(
-            cute_heuristic_policy(bursts=times_replay_bursts()),
+            policy,
             axes=cute_loop_axes(config_spec),
+            bundles=(*sums_without_an_image(config_spec), *policy.bundles),
         )
 
     def eviction_policy_search_choices(
@@ -9869,11 +9882,15 @@ class CuteSearchSurface(BackendSearchSurface):
         return cute_flat_fields(config_spec, flash_pipeline_family)
 
     def multi_shape_optional_fields(self, config_spec: ConfigSpec) -> frozenset[str]:
-        # Only some bindings can copy an unaligned operand. The others drop
-        # that choice from the config of the anchor.
+        # Only some bindings can copy an unaligned operand, or have a tensor that
+        # is contiguous along another axis. The others drop the choice from the
+        # config of the anchor.
+        fields: set[str] = set()
         if surface.prologue_precopy_enabled(config_spec.tcgen05):
-            return frozenset({TCGEN05_PROLOGUE_PRECOPY_CONFIG_KEY})
-        return frozenset()
+            fields.add(TCGEN05_PROLOGUE_PRECOPY_CONFIG_KEY)
+        if config_spec.cute_staged_load_accepted:
+            fields.add("cute_staged_load")
+        return frozenset(fields)
 
     def normalize_entry(
         self, config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool

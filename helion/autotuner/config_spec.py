@@ -1701,6 +1701,10 @@ class ConfigSpec:
         # ``cute_vloop_sink`` and ``cute_lane_unroll`` (the gather's packet
         # loads) at every extent (``lane_gather_stores``).
         self.cute_lane_gather_store_sites = False
+        # Set by DeviceIR analysis: static shapes and no matmul.  A config of such
+        # a kernel may have ``cute_staged_load``.  A binding that has no use for it
+        # drops it.
+        self.cute_staged_load_accepted = False
         # Set by DeviceIR analysis: a load of a tensor whose stride-1
         # dimension a tile indexes other than the tile on the stride-1
         # dimension of a store of the same graph (a transposing copy), the
@@ -1708,6 +1712,11 @@ class ConfigSpec:
         # static shapes and without a matmul: ``cute_staged_load`` is tunable
         # (``transposed_load_sites``).
         self.cute_transposed_load_sites = False
+        # Set by DeviceIR analysis: a reduction over a slice of tensors that are
+        # contiguous along different axes, in a kernel with static shapes, without
+        # a matmul and without the sites above: ``cute_staged_load`` is tunable
+        # (``transposed_sum_sites``).
+        self.cute_transposed_sum_sites = False
         # Set by DeviceIR analysis: a store of rank 3 or more, every dim a
         # tile's, into the kernel's only stored tensor (which no access
         # loads), of a dtype with 16-byte packets, beside a load over the
