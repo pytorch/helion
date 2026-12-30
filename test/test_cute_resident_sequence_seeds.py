@@ -417,6 +417,51 @@ def _doubled_rows(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _peaks_and_flags(x: torch.Tensor, out: torch.Tensor, bad: torch.Tensor) -> None:
+    for i in hl.tile(x.size(0)):
+        top = hl.full([i], float("-inf"), dtype=torch.float32)
+        flag = hl.full([i], False, dtype=torch.bool)
+        for j in hl.tile(x.size(1)):
+            row = x[i, j]
+            top = torch.maximum(top, torch.amax(row, -1))
+            flag = flag | torch.any(~torch.isfinite(row), -1)
+        out[i] = top
+        bad[i] = flag
+
+
+def _sums_and_counts(
+    x: torch.Tensor, out: torch.Tensor, positive: torch.Tensor
+) -> None:
+    for i in hl.tile(x.size(0)):
+        total = hl.zeros([i], dtype=torch.float32)
+        count = hl.zeros([i], dtype=torch.int64)
+        for j in hl.tile(x.size(1)):
+            row = x[i, j]
+            total = total + torch.sum(row, -1)
+            count = count + torch.sum(row > 0, -1)
+        out[i] = total
+        positive[i] = count
+
+
+@pytest.mark.parametrize(
+    ("kernel", "dtype"),
+    [(_peaks_and_flags, torch.bool), (_sums_and_counts, torch.int64)],
+)
+def test_flags_and_counts_compile_in_every_schedule(
+    kernel: Callable[..., None], dtype: torch.dtype
+) -> None:
+    kernel = helion.kernel(
+        kernel, backend="cute", static_shapes=True, autotune_effort="quick"
+    )
+    args = (torch.empty(8, 112), torch.empty(8), torch.empty(8, dtype=dtype))
+    bound = cpu_bind(kernel, args)
+    schedules = set()
+    for _, seed in ConfigGeneration(bound.config_spec).seed_flat_config_pairs():
+        bound.to_code(seed)
+        schedules.add(seed["cute_reduction_sequence"])
+    assert schedules == {"scalar", "resident", "reload", "bounded", "bounded_layout"}
+
+
 def _rows_args() -> tuple[torch.Tensor, torch.Tensor]:
     return torch.empty(256, 4096, dtype=torch.bfloat16), torch.zeros(256)
 

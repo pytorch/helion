@@ -3822,7 +3822,7 @@ class CuteBlockReductionEmitter(
         state: CodegenState,
         input_name: str,
         reduction_type: str,
-        fake_output: torch.Tensor,
+        acc_dtype: torch.dtype,
         default: float | bool,
     ) -> str | None:
         if (
@@ -3830,7 +3830,7 @@ class CuteBlockReductionEmitter(
             != "scalar"
         ):
             return sequence_reduction_expr(
-                self, state, input_name, reduction_type, fake_output, default
+                self, state, input_name, reduction_type, acc_dtype, default
             )
         return None
 
