@@ -96,14 +96,14 @@ _ALONG_X = {
         ((3, 100, 160), 28, torch.bfloat16, {**_ALONG_SUM, "reduction_loops": [256]}),
         # A chunk whose first packet is loaded one chunk ahead.
         ((3, 96, 128), 0, torch.bfloat16, {**_ALONG_SUM, "reduction_loops": [32]}),
-        # Rows of 112 values without a gap, in chunks of 32: the last chunk
+        # Rows of 48 values without a gap, in chunks of 32: the last chunk
         # would read the next row.
-        ((3, 176, 112), 0, torch.bfloat16, _ALONG_X),
-        ((3, 176, 112), 16, torch.bfloat16, _ALONG_X),
+        ((3, 152, 48), 0, torch.bfloat16, _ALONG_X),
+        ((3, 152, 48), 16, torch.bfloat16, _ALONG_X),
         # Two planes in a block and 24 values in a pass of 32: the lanes past the last
         # value never read, and they start in row 0, which the others read.
         (
-            (12, 176, 24),
+            (12, 144, 24),
             16,
             torch.bfloat16,
             {
