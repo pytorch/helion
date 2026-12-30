@@ -37,6 +37,8 @@ from helion._testing.cute_row_reduction import scale_by_row_sum
 from helion._testing.cute_row_reduction import staged_pair_config
 from helion._testing.cute_row_reduction import staged_rounded_row_sum
 from helion._testing.cute_row_reduction import staged_row_sum_into
+from helion._testing.cute_row_reduction import threads_load_operands
+from helion._testing.cute_row_reduction import unit_rows_of_heads
 from helion.autotuner.config_spec import L2GroupingSpec
 import helion.language as hl
 
@@ -1607,3 +1609,73 @@ def test_row_logsumexp_takes_tcgen05_only_on_inputs_tma_can_read(
         bound = row_logsumexp._bind_isolated((a, b, torch.empty(512)))
         code = bound.to_code(bound.config_spec.default_config())
     assert ("PipelineTmaUmma.create" in code) is tcgen05
+
+
+def whole_axis_args(
+    kernel: helion.Kernel, rows: int, shape: tuple[int, ...]
+) -> tuple[torch.Tensor, ...]:
+    x = torch.empty((rows, shape[-1]), dtype=torch.bfloat16)
+    w = torch.empty(shape, dtype=x.dtype)
+    if kernel is packed_fp4_pairs:
+        out = torch.empty((rows, shape[0]), dtype=torch.uint8)
+        return x, w, out, torch.empty((rows, shape[0] // 8))
+    return x, w, torch.empty((rows, *shape[:-1]), dtype=x.dtype)
+
+
+@pytest.mark.parametrize(
+    ("kernel", "shape", "first_row", "axes"),
+    [
+        # w[:, k].T
+        (staged_row_sum_into, (192, 256), r"cutlass\.Int32\(0\)", (0, 1)),
+        # w[head, :, k].T: each head goes on where the one before it ends
+        (unit_rows_of_heads, (3, 64, 256), r"tile_offset_0 \* \S+Int32\(64\)", (1, 2)),
+        # w[:, 0, k].T and w[:, 1, k].T, taken as one product
+        (paired_unit_rows, (64, 2, 256), r"cutlass\.Int32\(0\)", (1, 2)),
+        # the same with a block of pairs
+        (packed_fp4_pairs, (128, 2, 256), r"tile_offset_1 \* \S+Int32\(2\)", (1, 2)),
+    ],
+)
+def test_threads_load_a_whole_axis_by_its_own_axes(
+    kernel: helion.Kernel, shape: tuple[int, ...], first_row: str, axes: tuple[int, int]
+) -> None:
+    with gb300_target(), forbid_cuda_work():
+        bound = kernel._bind_isolated(whole_axis_args(kernel, 100, shape))
+        code = bound.to_code(threads_load_operands())
+    # Main read all of them as w[k, n].
+    assert "tma_tensor_b" not in code
+    assert re.search(rf"_gn = \(?{first_row}\)? \+ _row", code)
+    row, column = axes
+    assert (
+        f"(w.iterator + cutlass.Int32(_gn) * cutlass.Int32(w.layout.stride[{row}])"
+        f" + cutlass.Int32(_gk) * cutlass.Int32(w.layout.stride[{column}])).load()"
+    ) in code
+
+
+@pytest.mark.parametrize(
+    ("kernel", "rows", "shape", "blocks"),
+    [
+        (staged_row_sum_into, 4, (64, 64), [1, 16]),
+        (staged_row_sum_into, 1, (32, 64), None),
+        (paired_unit_rows, 1, (16, 2, 64), None),
+        (packed_fp4_pairs, 1, (128, 2, 64), None),
+    ],
+)
+def test_only_tcgen05_takes_a_whole_axis_as_one_tile(
+    kernel: helion.Kernel,
+    rows: int,
+    shape: tuple[int, ...],
+    blocks: list[int] | None,
+) -> None:
+    with gb300_target(), forbid_cuda_work():
+        bound = kernel._bind_isolated(whole_axis_args(kernel, rows, shape))
+        default = bound.config_spec.default_config()
+        codes = [bound.to_code(default)]
+        if blocks:
+            # Of 4 rows main refused the default, and a search took this one.
+            codes.append(bound.to_code(helion.Config(block_sizes=blocks)))
+    # tcgen05 has no tile of so few rows. With the universal atom every lane of
+    # ``acc`` was the product of column 0:
+    #     acc = smem_c_t[Int32(0), Int32(0)] if ... else Float32(0.0)
+    for code in codes:
+        assert "MmaUniversalOp" not in code
+        assert "dot_product_0 = " in code

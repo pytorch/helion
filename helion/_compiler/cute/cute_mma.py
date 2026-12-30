@@ -23284,6 +23284,20 @@ def plan_tcgen05_pipeline(
     def _rhs_gmem_access(k_expr: str, n_expr: str) -> str:
         if rhs_rank3_group_expr is not None:
             return f"{rhs_arg_name}[{rhs_rank3_group_expr}, {n_expr}, {k_expr}]"
+        if (fixed_n := rhs_operand.rhs_fixed_n) is not None:
+            # Row n and column k of B as its TMA descriptor (``rhs_flat_view``)
+            # has them: w[n, k] of w[:, tile_k].T, and w[n // 64, n % 64, k] of
+            # w[head, :, tile_k].T, whose rows go on in the next head.
+            index_type = env.index_type()
+            offset = " + ".join(
+                f"{index_type}({index}) * "
+                f"{index_type}({rhs_arg_name}.layout.stride[{dim}])"
+                for index, dim in (
+                    (n_expr, fixed_n.rhs_n_stride_dim),
+                    (k_expr, fixed_n.rhs_k_stride_dim),
+                )
+            )
+            return f"({rhs_arg_name}.iterator + {offset}).load()"
         if rhs_operand.is_leading_passthrough:
             assert leading_globals
             return _operand_gmem_access(
@@ -23788,6 +23802,12 @@ def plan_tcgen05_pipeline(
         #     for tile_offset in range(0, K, 16):
         #         acc = acc + a[m, tile_offset] * b[tile_offset, n]
         return Declined("the root tile maps more than 32 threads along M")
+    if rhs_operand.rhs_fixed_n is not None and mma_impl != "tcgen05":
+        # Only the tcgen05 epilogue takes the whole axis N of a row as one
+        # tile. The other atoms hand each thread the element at its own (m, n)
+        # of the grid tile, and N is no axis of that tile: every lane of
+        # ``acc`` would be the element n == 0.
+        return Declined("fixed-N RHS requires tcgen05 MMA")
     if input_dtype == torch.int8 and mma_impl != "warp":
         # ``_choose_mma_impl`` falls back to the universal atom, and a seeded
         # accumulator moves to it: it has no int8 form (its FMA takes float
@@ -39684,7 +39704,7 @@ def _emit_mma_pipeline(
             f"        if _flat < cutlass.Int32({plan.bn * plan.bk}):\n"
             f"            _row = _flat // cutlass.Int32({plan.bk})\n"
             f"            _col = _flat % cutlass.Int32({plan.bk})\n"
-            f"            _gn = {plan.n_offset_var} + _row\n"
+            f"            _gn = {_b_row_offset(plan)} + _row\n"
             f"            _gk = {plan.k_offset_var} + _col\n"
             f"            {smem_b_store} = ("
             f"{plan.rhs_gmem_access('_gk', '_gn')} "

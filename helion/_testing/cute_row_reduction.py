@@ -370,6 +370,24 @@ def scale_by_row_sum(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> Non
         out[i, :] = (y * y.sum(1)[:, None]).to(x.dtype)
 
 
+def threads_load_operands() -> helion.Config:
+    """A tile of 128 rows whose operands threads copy to shared memory, for fewer
+    rows (a persistent one-CTA kernel loads by TMA only whole tiles)."""
+    return helion.Config(block_sizes=[128, 64], pid_type="persistent_blocked")
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def unit_rows_of_heads(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
+    """out[m, head, :], the row x[m] @ w[head].T scaled to a mean square of one."""
+    heads, n, k = w.size()
+    for h, i in hl.tile([heads, x.size(0)], block_size=[1, None]):
+        acc = hl.zeros([i, n], dtype=torch.float32)
+        for t in hl.tile(k):
+            acc = torch.addmm(acc, x[i, t], w[h.begin, :, t].T)
+        scale = torch.rsqrt(acc.square().mean(1) + 1e-6)
+        out[i, h.begin, :] = (acc * scale[:, None]).to(out.dtype)
+
+
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def grouped_rotary(
     x: torch.Tensor,
