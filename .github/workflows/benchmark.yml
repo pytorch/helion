@@ -116,6 +116,12 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@v7
+        with:
+          # uv 0.14 rejects the amdclang++ entry point in rocm-sdk-core 10.0
+          # under the script name rules from astral-sh/uv#23558, so the ROCm
+          # jobs fail in Install PyTorch. Same pin as the ROCm job in test.yml;
+          # drop it once the SDK wheel and uv agree on that name.
+          version: ${{ startsWith(inputs.runtime-version, 'rocm') && '0.13.17' || '' }}
 
       - name: Create virtual environment
         run: |
