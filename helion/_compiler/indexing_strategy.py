@@ -22,6 +22,8 @@ from torch._inductor.utils import triton_type
 from torch._prims_common import compute_required_storage_length
 from torch._prims_common import is_integer_dtype
 import torch.utils._pytree as pytree
+from torch.utils._sympy.functions import Max
+from torch.utils._sympy.functions import Min
 
 from .. import exc
 from .._compat import block_ptr_offsets_must_fit_int32
@@ -44,8 +46,10 @@ from .dtype_utils import cast_ast
 from .host_function import HostFunction
 from .host_function import SymbolOrigin
 from .loop_dependency_checker import RESTORES_ITSELF_META
+from .loop_dependency_checker import memory_write_target
 from .utils import compute_slice_size
 from .utils import dim_subscripts
+from .utils import normalize_slice
 from .utils import refuse_bool_index_entry
 from .variable_origin import BlockSizeOrigin
 from .variable_origin import BlockSizeValueOrigin
@@ -2206,6 +2210,31 @@ def _contiguous_integer_tensor_index(
         tuple((sign, term) for sign, term, _ in terms),
         term_dtypes,
     )
+
+
+def _reads_masked_lanes(load: torch.fx.Node) -> bool:
+    """Whether a reduction or a dot reads the lanes of ``load`` that its mask leaves
+    out, and counts on 0 there: ``remove_unnecessary_masking`` took their own mask
+    away.  That of ``x[tile, :17].amax(-1)`` stays, and a store has its own."""
+    from ..language._tracing_ops import _mask_to
+
+    if "masked_value" not in load.meta:
+        return False
+    seen: set[torch.fx.Node] = set()
+    pending = [*load.users]
+    while pending:
+        user = pending.pop()
+        if (
+            user in seen
+            or user.target is _mask_to
+            or memory_write_target(user) is not None
+        ):
+            continue
+        seen.add(user)
+        if torch.Tag.pointwise not in getattr(user.target, "tags", ()):
+            return True
+        pending.extend(user.users)
+    return False
 
 
 def masks_contiguous_index_lanes(
@@ -6991,6 +7020,44 @@ class BlockedSubscriptIndexing:
                 size
             )
 
+        def slice_overruns(k: slice, size: int | torch.SymInt) -> bool:
+            """``tile_overruns_loop`` for a slice: whether a block may reach past
+            the end of the slice into its dim, as the 32 columns of the block for
+            ``x[tile, :17]`` do."""
+            assert state.fx_node is not None
+            if not for_store and not _reads_masked_lanes(state.fx_node):
+                return False
+            env = CompileEnvironment.current()
+            extent = compute_slice_size(k, size)
+            if env.is_singleton_size(extent):
+                return False
+            k = normalize_slice(k, size)
+            start = _to_sympy(0 if k.start is None else k.start)
+            config = state.device_function.config
+            chunk = env.config_spec.reduction_loops.config_get(
+                config.reduction_loops,
+                env.allocate_reduction_dimension(extent).block_id,
+                None,
+            )
+
+            def fits(end: sympy.Basic) -> bool:
+                # ``32:48`` of a dynamic dim ends at Max(32, Min(48, size)).
+                if isinstance(end, (Min, Max)):
+                    return all(map(fits, end.args))
+                if end == env.specialize_expr(_to_sympy(size)):
+                    return True
+                length = env.config_value(sympy.Add(end, -start), config)
+                if length is None:
+                    return False
+                # The block is a chunk of the loop over the slice, or its length
+                # rounded up to a power of two, by each call for a dynamic dim.
+                return length % chunk == 0 if chunk else length.bit_count() < 2
+
+            # An empty slice has a block of one lane.
+            return env.known_equal(extent, 0) or not fits(
+                env.specialize_expr(_to_sympy(size if k.stop is None else k.stop))
+            )
+
         # Triton's block_ptr (make_block_ptr) only supports 32-bit offsets.
         # Tensor descriptors use independent multidimensional coordinates, so
         # a large total tensor numel does not impose this linear-offset limit.
@@ -7030,6 +7097,9 @@ class BlockedSubscriptIndexing:
                         # TODO(jansel): a load could lower to block_ptr+tl.where
                         # see test/test_loops.py::TestLoops::test_data_dependent_bounds2
                         return False
+            elif isinstance(k, slice):
+                if slice_overruns(k, input_size):
+                    return False
             elif isinstance(k, torch.Tensor):
                 # A device-produced scalar is a uniform base offset for the
                 # rectangular block, not advanced/vector indexing.  This is
