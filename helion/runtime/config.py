@@ -1054,8 +1054,10 @@ class Config(Mapping[str, object]):
                 tensor, a packed call, two lanes, a kernel without pointwise
                 facts, among those the staging declines) such a call keeps
                 the loads and stores to single elements, as it always has.
-                A loop that takes its packets through this option keeps the
-                masks of its loads and stores as the run-time values they
+                A product that rounds on its own, ``mul.rn`` over two
+                registers, needs no option: it moves in packets as ``*`` does.
+                A loop that takes its packets around either kind of call keeps
+                the masks of its loads and stores as the run-time values they
                 are: where a loop without assembly drops a select whose mask
                 is known to hold, this one keeps it, since assembly cannot
                 take the constant such a mask would become. The
@@ -1068,8 +1070,11 @@ class Config(Mapping[str, object]):
                 does not; so is, in a kernel with such assembly, a config
                 that turns it on without vector lanes. A binding whose code
                 an AOT bundle without versions may hold keeps the single
-                elements under the option: the bundle runs the code for
-                inputs at any address, and the packets need an aligned one.
+                elements around both kinds of call, with the option too: the
+                bundle runs the code for inputs at any address, and the
+                packets need an aligned one. A product that rounds on its
+                own keeps them also where a call can place a tensor of the
+                kernel at another address than the traced one did.
             cute_scan_warp_totals: Controls how a scan over more than one warp of
                 threads (``torch.cumsum`` / ``hl.associative_scan`` along a
                 tile axis) carries between its warps. Each warp scans its own
