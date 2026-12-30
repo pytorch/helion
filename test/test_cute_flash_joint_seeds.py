@@ -162,7 +162,7 @@ def test_detector_proof_remains_required() -> None:
 
 @pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize("minor", [0, 7])
-def test_sm107_flash_lead_survives_transfer(causal: bool, minor: int) -> None:
+def test_sm107_flash_leads_survive_transfer(causal: bool, minor: int) -> None:
     attention = import_example("attention")
     kernel = attention.causal_attention_output if causal else attention.attention_output
     # A different full-tile length from the measured 4096-token sequence.
@@ -174,13 +174,18 @@ def test_sm107_flash_lead_survives_transfer(causal: bool, minor: int) -> None:
         if minor == 0:
             assert not spec.autotuner_lead_seeds
             return
-        (lead,) = spec.autotuner_lead_seeds
-        assert lead in spec.compiler_seed_configs
+        first, second = spec.autotuner_lead_seeds
+        assert first.config["block_sizes"] is not second.config["block_sizes"]
         generation = spec.create_config_generation()
-        pair = generation.transfer_seed(lead)
-        assert pair is not None
-        assert pair in generation.seed_flat_config_pairs()
-        values = pair[1].config
+        seeds = generation.seed_flat_config_pairs()
+        transferred = []
+        for lead in (first, second):
+            assert lead in spec.compiler_seed_configs
+            pair = generation.transfer_seed(lead)
+            assert pair is not None
+            assert pair in seeds
+            transferred.append(pair[1].config)
+        values, sibling = transferred
         assert values[flash.FLASH_PERSISTENT_KEY] is causal
         if causal:
             assert values[flash.FLASH_PIPELINE_FAMILY_KEY] == "fa4"
@@ -190,11 +195,30 @@ def test_sm107_flash_lead_survives_transfer(causal: bool, minor: int) -> None:
             assert values[flash.FLASH_EXP2_PACKET_KEY] == (
                 "causal_hd128_resident3_013_prefetch2_xu_early_acquire"
             )
+            assert sibling[flash.FLASH_PIPELINE_FAMILY_KEY] == "fa4"
+            assert not sibling[flash.FLASH_PERSISTENT_KEY]
+            assert sibling[flash.FLASH_SOFTMAX_LOWERING_KEY] == "resident_stateful"
+            assert sibling[flash.FLASH_ROWMAX_KEY] == "tmem"
+            assert sibling[flash.FLASH_KV_STAGE_KEY] == 3
+            assert sibling[flash.FLASH_SOFTMAX_REGS_KEY] == 200
+            assert sibling[flash.FLASH_CAUSAL_LPT_SWIZZLE_KEY] == 16
+            assert sibling[flash.FLASH_EARLY_PROLOGUE_LOADS_KEY]
+            assert sibling[flash.FLASH_ROW_SUM_SCHEDULE_KEY] == "post_acquire"
         else:
             assert values[flash.FLASH_PIPELINE_FAMILY_KEY] == "fa4_2cta"
             assert values[flash.FLASH_KV_STAGE_KEY] == 6
             assert values[flash.FLASH_ROWMAX_KEY] == "software"
             assert values[flash.FLASH_SOFTMAX_LOWERING_KEY] == "resident_value_graph"
+            assert sibling == values | {flash.FLASH_PERSISTENT_KEY: True}
+
+
+def test_sm107_causal_lead_omits_wide_order_for_few_heads() -> None:
+    kernel = import_example("attention").causal_attention_output
+    args = tuple(torch.empty(1, 8, 4096, 128, dtype=torch.bfloat16) for _ in range(3))
+    with patch_cute_mma_support():
+        spec = cpu_bind(kernel, args, capability=(10, 7)).config_spec
+    (lead,) = spec.autotuner_lead_seeds
+    assert lead.get(flash.FLASH_PERSISTENT_LOOP_KEY) == "clc"
 
 
 @pytest.mark.parametrize("head_dim,dtype", [(64, torch.bfloat16), (128, torch.float16)])
