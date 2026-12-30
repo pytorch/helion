@@ -588,16 +588,11 @@ class LocalAutotuneCache(AutotuneCacheBase):
             self.args if isinstance(self.args, _MultiShapeAutotuneArgs) else None
         )
         if multi_args is None:
-            in_memory_cache_key = self.kernel.kernel._create_bound_kernel_cache_key(
-                self.kernel,
-                tuple(self.args),
-                self.kernel.kernel._base_specialization_key(self.args),
-                persistent=True,
-            )
-            specialization_key = in_memory_cache_key.specialization_key
-            extra_results = in_memory_cache_key.extra_results
-            compiler_seed_results = in_memory_cache_key.compiler_seed_results
-            dev = extract_device(self.args)
+            with self.kernel._persistent_cache_key(self.args) as key:
+                specialization_key = key.specialization_key
+                extra_results = key.extra_results
+                compiler_seed_results = key.compiler_seed_results
+                dev = extract_device(self.args)
         else:
             specialization_key = multi_args.workload_key
             extra_results = ()

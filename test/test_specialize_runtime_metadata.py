@@ -3,15 +3,19 @@ from __future__ import annotations
 import ast
 import contextlib
 import dataclasses
+import functools
 import inspect
+from types import MappingProxyType
 from types import ModuleType
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
 from torch._higher_order_ops.effects import _EffectType
 from torch._higher_order_ops.effects import _register_effectful_op
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch._subclasses.fake_tensor import unset_fake_temporarily
 from torch._subclasses.schema_check_mode import SchemaCheckMode
 from torch.overrides import TorchFunctionMode
 from torch.utils._device import DeviceContext
@@ -19,6 +23,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 import helion
 from helion._compiler import type_info
+from helion._compiler.compile_environment import CompileEnvironment
 from helion._compiler.tensor_utils import HOST_DISPATCH_MODES
 from helion._compiler.tensor_utils import call_modes_held
 from helion._compiler.tensor_utils import exact_tensor
@@ -31,10 +36,15 @@ from helion._testing import skipUnlessBackends
 from helion._testing.binding_observation import observe_compiled_binding
 from helion._testing.binding_observation import scalar_additions
 from helion._testing.tunable_fragments import load_host_function
+from helion.autotuner import LocalAutotuneCache
+from helion.autotuner.aot_cache import AOTAutotuneCache
+from helion.autotuner.base_search import BaseSearch
+from helion.exc import InvalidAPIUsage
 from helion.exc import TypeInferenceError
 import helion.language as hl
 from helion.runtime.kernel import BoundKernel
 from helion.runtime.kernel import _HostModesTrustedExtractor
+from helion.runtime.kernel import _make_prepared_arg_guard
 
 pytestmark = pytest.mark.cpu_only
 
@@ -862,16 +872,10 @@ def _plus_with_a_constant_default(x, y, flag: hl.constexpr = False):
 @skipUnlessBackends(["triton"])
 @skipIfRefEager("reads compiler state, which ref mode does not build")
 @skipIfTileIR(_NO_OVERLAP_IN_THE_KEY)
-def test_a_bind_is_kept_under_a_shorter_key_that_its_own_key_disagrees_with():
-    # KNOWN_GAPS.md, bind-kept-under-a-shorter-key-that-disagrees-with-its-own:
-    # a call that leaves out a default that keys the same in every call, as
-    # the constant here, is keyed twice, before the default is applied and
-    # after, and reading a key runs code of the caller's. Here the second
-    # reading moves one of two overlapping views onto storage of its own:
-    # the bind is traced for tensors that lie apart and kept under the
-    # shorter key as well, which holds the overlap. A later call with
-    # overlapping views gets it; the same call with the default passed gets
-    # a bind of its own.
+def test_omitted_default_cannot_cache_a_bind_for_another_alias_partition():
+    # Reading the normalized key moves the second view to fresh storage.
+    # A later call with overlapping views must get the same binding as
+    # if it had passed its default explicitly.
     def views():
         base = torch.empty(16)
         return base[:8], base[4:12]
@@ -883,9 +887,1417 @@ def test_a_bind_is_kept_under_a_shorter_key_that_its_own_key_disagrees_with():
         apart = kernel.bind((x, y))
         assert vars(x) == {}
         assert y.untyped_storage()._cdata != x.untyped_storage()._cdata
-        assert kernel._specialization_aliases
-        assert kernel.bind(views()) is apart
-        assert kernel.bind((*views(), False)) is not apart
+        assert not kernel._specialization_aliases
+        overlap = kernel.bind(views())
+        assert overlap is not apart
+        assert kernel.bind((*views(), False)) is overlap
+        assert kernel.bind((x, y)) is apart
+
+
+def _add_with_flag(x, flag: hl.constexpr = False):
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] + 1
+    return out
+
+
+class _ResizeOnRead:
+    def __init__(self, tensor, at):
+        self.tensor = tensor
+        self.at = at
+        self.reads = 0
+
+    def __iter__(self):
+        self.reads += 1
+        if self.reads == self.at:
+            self.tensor.resize_(32)
+        return iter(())
+
+
+@skipUnlessBackends(["triton", "cute"])
+@skipIfRefEager("checks the shape of the trace")
+@pytest.mark.parametrize("omitted", [True, False])
+@pytest.mark.parametrize("warm", [True, False])
+def test_later_marker_cannot_leave_a_binding_under_an_earlier_shape(omitted, warm):
+    @helion.kernel(static_shapes=True)
+    def add(x, trigger, flag: hl.constexpr = False):
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            out[tile] = x[tile] + 1
+        return out
+
+    x = torch.empty(16)
+    trigger = torch.empty(1)
+    original = (torch.empty(16), torch.empty(1))
+    with cpu_render_target():
+        before = add.bind((*original, False)) if warm else None
+        # The read with defaults comes second for the shorter call.
+        trigger._dynamo_static_indices = _ResizeOnRead(x, 2 if omitted else 1)
+        resized = add.bind((x, trigger) if omitted else (x, trigger, False))
+        assert resized.fake_args[0].size() == x.size() == (32,)
+        assert resized._keyed_argument(0)[1] == (32,)
+        assert add.bind((torch.empty(32), torch.empty(1), False)) is resized
+        small = add.bind(original)
+        assert small is not resized
+        assert small.fake_args[0].size() == (16,)
+        assert add.bind((*original, False)) is small
+        if warm:
+            assert small is before
+
+
+@skipIfRefEager("checks which bindings the compiler reuses")
+def test_omitted_default_rechecks_the_default_dtype_after_a_marker() -> None:
+    kernel = helion.kernel(_plus_with_a_constant_default, static_shapes=True)
+    x, y = torch.empty(16), torch.empty(16)
+
+    class ChangeDtype:
+        reads = 0
+
+        def __iter__(self):
+            self.reads += 1
+            if self.reads == 2:
+                torch.set_default_dtype(torch.float64)
+            return iter(())
+
+    # A read of the full key changes the default after the short
+    # key has already been read. Do not register the latter as an alias.
+    before = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.float32)
+        with cpu_render_target():
+            x._dynamo_static_indices = ChangeDtype()
+            changed = kernel.bind((x, y))
+            assert changed._default_dtype is torch.float64
+            assert kernel.bind((x, y, False)) is changed
+            torch.set_default_dtype(torch.float32)
+            original = kernel.bind((x, y))
+            assert original is not changed
+            assert original._default_dtype is torch.float32
+            assert kernel.bind((x, y, False)) is original
+    finally:
+        torch.set_default_dtype(before)
+
+
+@pytest.mark.parametrize("nested", [True, False])
+def test_later_marker_precedes_all_tensor_metadata(nested):
+    kernel = helion.kernel(_plus_with_a_constant_default, static_shapes=True)
+
+    def inputs(size, resize=False):
+        x, trigger = torch.empty(size), torch.empty(1)
+        x._dynamo_static_indices = set()
+        trigger._dynamo_static_indices = _ResizeOnRead(x, 1) if resize else set()
+        if nested:
+            return ([x, trigger], None)
+        return x, trigger
+
+    with cpu_render_target():
+        for key in (kernel._fast_dispatch_key, kernel._base_specialization_key):
+            small, large = key(inputs(16)), key(inputs(32))
+            assert small is not None and large is not None and small != large
+            assert key(inputs(16, resize=True)) == large
+        guard = _make_prepared_arg_guard(kernel, inputs(16))
+        assert guard(inputs(16))
+        assert not guard(inputs(16, resize=True))
+
+
+def test_later_marker_updates_a_tensor_subclass_key():
+    class Derived(torch.Tensor):
+        pass
+
+    kernel = helion.kernel(_plus_with_a_constant_default, static_shapes=True)
+    x = torch.empty(16).as_subclass(Derived)
+    trigger = torch.empty(1)
+    trigger._dynamo_static_indices = _ResizeOnRead(x, 1)
+    with cpu_render_target():
+        key = kernel.specialization_key((x, trigger, False))
+        assert x.size() == (32,)
+        assert key == kernel.specialization_key(
+            (torch.empty(32), torch.empty(1), False)
+        )
+
+
+@skipUnlessBackends(["triton", "cute"])
+@skipIfRefEager("checks the shape of the trace")
+@pytest.mark.parametrize("subclass", [False, True])
+def test_reading_a_tensor_subclass_refreshes_an_earlier_argument(subclass):
+    class Derived(torch.Tensor):
+        pass
+
+    x = torch.empty(16)
+    if subclass:
+        x = x.as_subclass(Derived)
+
+    class ResizeOnSize(torch.Tensor):
+        def size(self, *args):
+            if x.numel() == 16:
+                x.resize_(32)
+            return super().size(*args)
+
+    kernel = helion.kernel(_plus_with_a_constant_default, static_shapes=True)
+    with cpu_render_target():
+        trigger = torch.empty(32).as_subclass(ResizeOnSize)
+        resized = kernel.bind((x, trigger, False))
+        assert resized.fake_args[0].size() == x.size() == (32,)
+        assert resized._keyed_argument(0)[1] == (32,)
+        assert kernel.bind((torch.empty(32), torch.empty(32), False)) is resized
+
+
+@skipUnlessBackends(["triton", "cute"])
+@skipIfRefEager("checks the shape of the trace")
+@pytest.mark.parametrize("warm", [False, True])
+def test_later_subclass_changes_layout_on_the_second_read(warm):
+    x = torch.empty(16).as_subclass(_Wrapped)
+    reads = 0
+
+    class ResizeOnSize(torch.Tensor):
+        def size(self, *args):
+            nonlocal reads
+            reads += 1
+            if reads == 2:
+                x.resize_(32)
+            return super().size(*args)
+
+    kernel = helion.kernel(_plus_with_a_constant_default, static_shapes=True)
+    small = (torch.empty(16), torch.empty(32), False)
+    with cpu_render_target():
+        previous = kernel.bind(small) if warm else None
+        trigger = torch.empty(32).as_subclass(ResizeOnSize)
+        resized = kernel.bind((x, trigger, False))
+        assert resized.fake_args[0].size() == x.size() == (32,)
+        assert resized._keyed_argument(0)[1] == (32,)
+        assert kernel.bind((torch.empty(32), torch.empty(32), False)) is resized
+        original = kernel.bind(small)
+        assert original is not resized
+        assert original.fake_args[0].size() == (16,)
+        if warm:
+            assert original is previous
+
+
+def test_subclass_reader_refreshes_nested_dynamic_layouts():
+    x = torch.empty(16)
+    y = torch.empty(16).as_subclass(_Wrapped)
+    reads = 0
+
+    # The extractor table can mistake this subclass for torch.Tensor.
+    class ResizeOnSize(_PosingTensor):
+        def size(self, *args):
+            nonlocal reads
+            reads += 1
+            if reads == 2:
+                x.resize_(8, 2)
+                y.resize_(4, 2, 2)
+            return super().size(*args)
+
+    kernel = helion.kernel(_plus_with_a_constant_default, static_shapes=False)
+    trigger = torch.empty(1).as_subclass(ResizeOnSize)
+    with cpu_render_target():
+        before = kernel.specialization_key(
+            ([torch.empty(16), torch.empty(16)], torch.empty(1))
+        )
+        key = kernel.specialization_key(([x, y], trigger))
+        # The fresh walk can reuse the trigger's answer even though
+        # both the plain input and the other subclass need new keys.
+        assert reads == 2
+        assert x.size() == (8, 2) and y.size() == (4, 2, 2)
+        assert key != before
+        assert key == kernel.specialization_key(
+            ([torch.empty(8, 2), torch.empty(4, 2, 2)], torch.empty(1))
+        )
+
+
+def test_dispatched_layout_validation_preserves_the_wrappers_answers():
+    reads = []
+
+    class Derived(torch.Tensor):
+        @classmethod
+        def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+            with torch._C._DisableTorchDispatch():
+                return func(*args, **(kwargs or {}))
+
+    class Wrapper(torch.Tensor):
+        @classmethod
+        def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+            reads.append(func)
+            if func is torch.ops.aten.sym_size.default:
+                if len(reads) == 3:
+                    x.resize_(32)
+                return (32,)
+            assert func is torch.ops.aten.sym_stride.default
+            return (1,)
+
+    kernel = helion.kernel(_plus_with_a_constant_default, static_shapes=True)
+    with torch.inference_mode(), cpu_render_target():
+        x = torch.Tensor._make_subclass(Derived, torch.empty(16))
+        # The wrapper's own size differs from its physical size. Reading
+        # that physical layout must neither replace nor repeat its answer.
+        trigger = torch.Tensor._make_wrapper_subclass(
+            Wrapper, (8,), dtype=torch.float32, dispatch_sizes_strides_policy="sizes"
+        )
+        key = kernel.specialization_key((x, trigger, False))
+        assert (
+            reads
+            == [
+                torch.ops.aten.sym_size.default,
+                torch.ops.aten.sym_stride.default,
+            ]
+            * 2
+        )
+        assert x.size() == (32,)
+        assert key == kernel.specialization_key(
+            (torch.empty(32), torch.empty(32), False)
+        )
+
+
+@skipUnlessBackends(["triton", "cute"])
+@skipIfRefEager("checks the shape of the trace")
+def test_stable_dispatch_wrapper_reuses_its_binding():
+    class Wrapper(torch.Tensor):
+        @classmethod
+        def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+            raise AssertionError(f"unexpected dispatch during bind: {func}")
+
+    x = torch.Tensor._make_wrapper_subclass(Wrapper, (16,), dtype=torch.float32)
+    kernel = helion.kernel(_add_with_flag, static_shapes=True)
+    with cpu_render_target():
+        bound = kernel.bind((x,))
+        assert bound.fake_args[0].size() == (16,)
+        assert not bound.env.requires_fresh_binding
+        assert kernel.bind((x,)) is bound
+        assert kernel.bind((x, False)) is bound
+        # Even if the data alias retains Python dispatch, the wrapper
+        # still supplies a stable key.
+        with patch("helion.runtime.kernel._tensor_data", return_value=x):
+            assert kernel.bind((x,)) is bound
+
+
+def _changing_subclass_inputs(when):
+    x_reads = trigger_reads = 0
+
+    class Earlier(torch.Tensor):
+        def size(self, *args):
+            nonlocal x_reads
+            x_reads += 1
+            if when == "refresh" and x_reads == 3:
+                # Refreshing the earlier tensor now invalidates the later
+                # one. Do not keep retrying arbitrary hooks until they agree.
+                trigger.resize_(64)
+            return super().size(*args)
+
+    class Later(torch.Tensor):
+        def size(self, *args):
+            nonlocal trigger_reads
+            trigger_reads += 1
+            if trigger_reads == (2 if when == "refresh" else 3):
+                # On the third read the bind already took x's fake size.
+                with unset_fake_temporarily():
+                    x.resize_(32)
+            return super().size(*args)
+
+    x = torch.empty(16).as_subclass(Earlier)
+    trigger = torch.empty(32).as_subclass(Later)
+    return x, trigger
+
+
+@pytest.mark.parametrize("base", [False, True])
+def test_specialization_key_rejects_a_layout_invalidated_during_refresh(base):
+    kernel = helion.kernel(_plus_with_a_constant_default, static_shapes=True)
+    x, trigger = _changing_subclass_inputs("refresh")
+    key = kernel._base_specialization_key if base else kernel.specialization_key
+    with cpu_render_target():
+        with pytest.raises(InvalidAPIUsage, match="input tensor layout changed"):
+            key((x, trigger, False))
+        assert x.shape == (32,) and trigger.shape == (64,)
+        assert key((x, trigger, False)) == (
+            key((torch.empty(32), torch.empty(64), False))
+        )
+
+
+@skipUnlessBackends(["triton", "cute"])
+@skipIfRefEager("checks a bound kernel's specialization schema")
+def test_persistent_keys_reject_changes_through_the_last_input_read():
+    kernel = helion.kernel(_plus_with_a_constant_default, static_shapes=True)
+    with cpu_render_target():
+        bound = kernel.bind((torch.empty(32), torch.empty(32), False))
+
+        def resize(args):
+            args[1].resize_(64)
+            return args[1].device
+
+        def check(args, path):
+            with pytest.raises(InvalidAPIUsage, match="input tensor layout changed"):
+                if path == "local":
+                    LocalAutotuneCache(BaseSearch(bound, args))
+                elif path == "aot":
+                    cache = object.__new__(AOTAutotuneCache)
+                    cache.kernel, cache.args = bound, args
+                    cache._get_cache_key()
+                else:
+                    # Start the hooks at the workload key, after binding.
+                    with patch.object(kernel, "bind", return_value=bound):
+                        kernel.autotune_multi([args])
+            assert args[0].shape == (32,) and args[1].shape == (64,)
+
+        def stable():
+            return torch.empty(32).as_subclass(_Wrapped), torch.empty(32), False
+
+        paths = ("local", "aot", "multi")
+        for path in paths:
+            check((*_changing_subclass_inputs("refresh"), False), path)
+        with patch("helion.autotuner.local_cache.extract_device", side_effect=resize):
+            check(stable(), "local")
+        kernel._specialize_extra[bound._base_spec_key].append(resize)
+        for path in paths:
+            check(stable(), path)
+
+
+@skipUnlessBackends(["triton", "cute"])
+@skipIfRefEager("checks a bound kernel's specialization schema")
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_multi_shape_key_checks_watched_inputs_after_the_last_case(wrapped):
+    kernel = helion.kernel(_add_with_flag, static_shapes=True)
+    earlier = torch.empty(16)
+    if wrapped:
+        earlier = earlier.as_subclass(_Wrapped)
+
+    class ResizeEarlier(torch.Tensor):
+        def size(self, *args):
+            with unset_fake_temporarily():
+                earlier.resize_(32)
+            return super().size(*args)
+
+    later = torch.empty(32).as_subclass(ResizeEarlier)
+    with cpu_render_target():
+        with pytest.raises(InvalidAPIUsage, match="input tensor layout changed"):
+            kernel.autotune_multi([(earlier,), (later,)])
+        assert earlier.size() == (32,)
+
+
+@skipUnlessBackends(["triton", "cute"])
+@skipIfRefEager("checks the shape of the trace")
+@pytest.mark.parametrize("when", ["refresh", "trace"])
+def test_changing_subclass_layouts_do_not_publish_a_disputed_key(when):
+    kernel = helion.kernel(_plus_with_a_constant_default, static_shapes=True)
+    x, trigger = _changing_subclass_inputs(when)
+    with cpu_render_target():
+        bound = kernel.bind((x, trigger, False))
+        assert bound.env.requires_fresh_binding
+        assert not kernel._bound_kernels
+        assert not kernel._specialize_extra
+        assert bound.fake_args[0].size() == x.size() == (32,)
+        size = 64 if when == "refresh" else 32
+        assert bound.fake_args[1].size() == trigger.size() == (size,)
+        small = kernel.bind((torch.empty(16), torch.empty(32), False))
+        assert small is not bound
+        assert small.fake_args[0].size() == (16,)
+        assert kernel.bind((x, trigger, False)) is kernel.bind(
+            (torch.empty(32), torch.empty(size), False)
+        )
+
+
+@skipUnlessBackends(["triton", "cute"])
+@skipIfRefEager("checks the shape of the trace")
+def test_repeated_layout_changes_during_tracing_cannot_launch():
+    x = torch.empty(16)
+    trigger = torch.empty(32)
+    sizes = []
+
+    class Toggle:
+        def __iter__(self):
+            # apply_mark_static runs after x has already been made fake.
+            if CompileEnvironment.has_current():
+                with unset_fake_temporarily():
+                    sizes.append(x.numel())
+                    x.resize_(32 if x.numel() == 16 else 16)
+            return iter(())
+
+    trigger._dynamo_static_indices = Toggle()
+    kernel = helion.kernel(_plus_with_a_constant_default, static_shapes=True)
+    with (
+        cpu_render_target(),
+        patch.object(BoundKernel, "_call_with_bound_args") as launch,
+    ):
+        with pytest.raises(InvalidAPIUsage, match="input tensor layout changed"):
+            kernel(x, trigger)
+        launch.assert_not_called()
+        assert sizes == [16, 32]
+        assert x.size() == (16,)
+        assert not kernel._bound_kernels
+        assert not kernel._specialize_extra
+        assert not kernel._dispatch_cache
+
+
+def _copy_nested(trigger, items, flag: hl.constexpr = False):
+    x = items["inputs"][0][0]
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile]
+    return out
+
+
+@skipUnlessBackends(["triton", "cute"])
+@skipIfRefEager("checks the shape of the trace")
+def test_tensor_swap_in_a_container_during_tracing_cannot_publish_a_stale_binding():
+    small, large = torch.empty(16), torch.empty(32)
+    slots = [small, large]
+    items = {"inputs": (slots,)}
+
+    class SwapOnSize(torch.Tensor):
+        def size(self, *args):
+            if CompileEnvironment.has_current() and slots[0] is small:
+                slots.reverse()
+            return super().size(*args)
+
+    kernel = helion.kernel(_copy_nested, static_shapes=True)
+    trigger = torch.empty(1).as_subclass(SwapOnSize)
+    with cpu_render_target():
+        changed = kernel.bind((trigger, items))
+        assert slots[0] is large
+        assert changed.fake_args[1]["inputs"][0][0].size() == (32,)
+        assert changed._base_spec_key == kernel._base_specialization_key(
+            (torch.empty(1), items, False)
+        )
+        assert changed.env.requires_fresh_binding
+        assert not kernel._bound_kernels
+        assert not kernel._specialization_aliases
+        assert not kernel._specialize_extra
+        slots.reverse()
+        ordinary = kernel.bind((torch.empty(1), items))
+        assert ordinary.fake_args[1]["inputs"][0][0].size() == (16,)
+        assert kernel.bind((torch.empty(1), items, False)) is ordinary
+
+
+@skipUnlessBackends(["triton", "cute"])
+@skipIfRefEager("checks the shape of a lifted closure")
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_tensor_swap_in_a_closure_during_tracing_cannot_publish_a_stale_binding(
+    wrapped,
+):
+    small, large = torch.empty(16), torch.empty(32)
+    if wrapped:
+        small, large = small.as_subclass(_Wrapped), large.as_subclass(_Wrapped)
+    source = small
+
+    def read():
+        return source
+
+    class SwapOnSize(torch.Tensor):
+        def size(self, *args):
+            nonlocal source
+            if CompileEnvironment.has_current():
+                source = large
+            return super().size(*args)
+
+    @helion.kernel(static_shapes=True)
+    def copy(trigger, fn):
+        x = fn()
+        out = torch.empty_like(x)
+        for t in hl.tile(x.size(0)):
+            out[t] = x[t]
+        return out
+
+    with cpu_render_target():
+        trigger = torch.empty(1).as_subclass(SwapOnSize)
+        changed = copy.bind((trigger, read))
+        assert source is large
+        assert changed.env.requires_fresh_binding
+        assert not copy._bound_kernels
+        assert changed._base_spec_key == copy._base_specialization_key((trigger, read))
+        source = small
+        ordinary = copy.bind((torch.empty(1), read))
+        assert ordinary is not changed
+        assert copy.bind((torch.empty(1), read)) is ordinary
+
+
+@skipUnlessBackends(["triton", "cute"])
+@skipIfRefEager("checks a function default baked into the trace")
+@pytest.mark.parametrize("keyword", [False, True])
+def test_tensor_swap_in_function_defaults_during_tracing(keyword):
+    small, large = torch.empty(16), torch.empty(32)
+
+    def pos(t=small):
+        return t.numel()
+
+    def kw(*, t=small):
+        return t.numel()
+
+    read = kw if keyword else pos
+
+    class SwapOnSize(torch.Tensor):
+        def size(self, *args):
+            if CompileEnvironment.has_current():
+                if keyword:
+                    kw.__kwdefaults__["t"] = large
+                else:
+                    pos.__defaults__ = (large,)
+            return super().size(*args)
+
+    @helion.kernel(static_shapes=True)
+    def compute(x, fn):
+        out = torch.empty_like(x)
+        for t in hl.tile(x.size(0)):
+            out[t] = x[t] + fn()
+        return out
+
+    with cpu_render_target():
+        trigger = torch.empty(8).as_subclass(SwapOnSize)
+        changed = compute.bind((trigger, read))
+        assert read() == 32
+        assert changed.env.requires_fresh_binding
+        assert not compute._bound_kernels
+        assert changed._base_spec_key == compute._base_specialization_key(
+            (trigger, read)
+        )
+
+
+@skipUnlessBackends(["triton", "cute"])
+@skipIfRefEager("checks defaults captured during tracing")
+@pytest.mark.parametrize("nested", [False, True])
+def test_mutating_a_baked_default_inside_a_holder(nested):
+    def elements(*, t):
+        return t.numel()
+
+    fn = functools.partial(elements, t=torch.empty(2))
+    cfg = [2]
+
+    def read_number(items=cfg):
+        return items[0]
+
+    def read_tensor(get_size=fn):
+        return get_size()
+
+    read = read_tensor if nested else read_number
+    large = torch.empty(7)
+
+    class UpdateOnSize(torch.Tensor):
+        def size(self, *args):
+            if CompileEnvironment.has_current():
+                cfg[0] = 7
+                fn.keywords["t"] = large
+            return super().size(*args)
+
+    @helion.kernel(static_shapes=True)
+    def compute(x, get_size):
+        out = torch.empty_like(x)
+        for t in hl.tile(x.numel()):
+            out[t] = x[t] + get_size()
+        return out
+
+    with cpu_render_target():
+        trigger = torch.empty(8).as_subclass(UpdateOnSize)
+        changed = compute.bind((trigger, read))
+        assert read() == 7
+        assert changed.env.requires_fresh_binding
+        assert not compute._bound_kernels
+        assert changed._base_spec_key == compute._base_specialization_key(
+            (trigger, read)
+        )
+
+
+@skipUnlessBackends(["triton", "cute"])
+@skipIfRefEager("checks omitted argument cache keys")
+def test_a_marker_selects_the_same_custom_key_on_a_dispatch_hit(monkeypatch):
+    class Promote:
+        def __iter__(self):
+            x.group = 1
+            del x._dynamo_static_indices
+            return iter(())
+
+    monkeypatch.setattr(BoundKernel, "ensure_config_exists", observe_compiled_binding)
+    kernel = helion.kernel(
+        _add_with_flag, key=lambda x, flag=False: x.group, autotune_effort="none"
+    )
+    with cpu_render_target():
+        x = torch.empty(16)
+        x.group = 0
+        first = kernel(x)
+        x.group = 1
+        second = kernel(x)
+        assert first is not second
+        x.group = 0
+        x._dynamo_static_indices = Promote()
+        assert kernel(x) is second
+
+
+@skipUnlessBackends(["triton", "cute"])
+@skipIfRefEager("checks omitted argument cache keys")
+def test_key_arity_difference_survives_a_simultaneous_resize():
+    def key(x, *args):
+        if args and x.group:
+            x.resize_(16)
+        return x.group if args else 0
+
+    kernel = helion.kernel(_add_with_flag, key=key, static_shapes=True)
+    with cpu_render_target():
+        x = torch.empty(16)
+        x.group = 0
+        first = kernel.bind((x,))
+        y = torch.empty(32)
+        y.group = 1
+        second = kernel.bind((y,))
+        assert y.shape == x.shape
+        assert first is not second
+        assert kernel.bind((y,)) is second
+
+
+@skipUnlessBackends(["triton", "cute"])
+@skipIfRefEager("checks omitted argument cache keys")
+def test_comparing_custom_keys_can_resize_the_input():
+    class Key:
+        def __init__(self, arity):
+            self.arity = arity
+
+        def __hash__(self):
+            return 7
+
+        def __eq__(self, other):
+            if self.arity != other.arity:
+                x.resize_(8)
+            return True
+
+    x = torch.empty(16)
+    kernel = helion.kernel(
+        _add_with_flag, static_shapes=True, key=lambda *args: Key(len(args))
+    )
+    with cpu_render_target():
+        bound = kernel.bind((x,))
+        assert x.shape == bound.fake_args[0].shape == (8,)
+        assert kernel.bind((torch.empty(16), False)).fake_args[0].shape == (16,)
+
+
+@skipUnlessBackends(["triton", "cute"])
+@skipIfRefEager("checks persistent specialization schemas")
+def test_a_persistent_key_cannot_install_another_shapes_schema():
+    resize = False
+
+    def key(x, n):
+        if resize:
+            x.resize_(32)
+        return 0
+
+    @helion.kernel(key=key, static_shapes=True)
+    def add(x, n):
+        if x.size(0) == 32:
+            offset = hl.specialize(n)
+        else:
+            offset = 1
+        out = torch.empty_like(x)
+        for t in hl.tile(x.size(0)):
+            out[t] = x[t] + offset
+        return out
+
+    with cpu_render_target():
+        args = (torch.empty(16), 2)
+        bound = add.bind(args)
+        resize = True
+        with (
+            pytest.raises(InvalidAPIUsage, match="persistent"),
+            bound._persistent_cache_key(args),
+        ):
+            pytest.fail("published another shape's schema")
+        resize = False
+        assert add.bind(args) is not add.bind((args[0], 3))
+
+
+def test_a_constexpr_default_walk_uses_stored_values():
+    class Holder(list):
+        def __iter__(self):
+            raise AssertionError("do not call a custom iterator on a default")
+
+    class Mapping(dict):
+        def items(self):
+            raise AssertionError("do not call a mappingproxy's underlying mapping")
+
+    defaults = Holder([torch.empty(2), MappingProxyType(Mapping())])
+
+    def read(items=defaults):
+        return items[0]
+
+    x = torch.empty(4)
+    x._dynamo_static_indices = ()
+    kernel = helion.kernel(_add_with_flag, static_shapes=True)
+    with cpu_render_target():
+        kernel.specialization_key((x, read))
+
+
+@skipUnlessBackends(["triton", "cute"])
+@skipIfRefEager("checks which trace the cache keeps")
+def test_an_instance_size_override_can_change_an_earlier_argument():
+    x = torch.empty(16)
+    trigger = torch.empty(32)
+    reads = 0
+
+    def size(*args):
+        nonlocal reads
+        reads += 1
+        if reads == 2:
+            x.resize_(32)
+        return torch.Tensor.size(trigger, *args)
+
+    trigger.size = size
+    kernel = helion.kernel(_plus_with_a_constant_default, static_shapes=True)
+    with cpu_render_target():
+        bound = kernel.bind((x, trigger))
+        assert x.size() == bound.fake_args[0].size() == (32,)
+        assert kernel.bind((torch.empty(16), torch.empty(32))) is not bound
+
+
+@skipUnlessBackends(["triton", "cute"])
+@skipIfRefEager("checks which trace the cache keeps")
+@pytest.mark.parametrize("mapping", [True, False])
+def test_a_marker_cannot_rekey_a_specialized_number_during_the_trace(mapping):
+    @helion.kernel(static_shapes=True)
+    def add(x, items):
+        n = hl.specialize(items[0])
+        out = torch.empty_like(x)
+        for t in hl.tile(x.size(0)):
+            out[t] = x[t] + n
+        return out
+
+    class Change:
+        def __iter__(self):
+            if CompileEnvironment.has_current():
+                if mapping:
+                    items.clear()
+                    items.update({1: 2, 0: 7})
+                else:
+                    items[0] = 7
+            return iter(())
+
+    items = {0: 2, 1: 7} if mapping else [2]
+    x = torch.empty(16)
+    x._dynamo_static_indices = Change()
+    with cpu_render_target():
+        first = add.bind((x, items))
+        assert items[0] == 7
+        assert first.env.requires_fresh_binding
+        assert add.bind((torch.empty(16), items)) is not first
+
+
+def test_keyed_dispatch_retains_the_markers_and_declines_layout_overrides():
+    x = torch.empty(32)
+    x._dynamo_static_indices = _ResizeOnRead(x, 2)
+    kernel = helion.kernel(_add_with_flag, static_shapes=True, key=lambda *args: 0)
+    with cpu_render_target():
+        entry = kernel._fast_dispatch_key_and_guards((x,))
+        assert entry is not None and entry.custom_markers
+        x.stride = lambda: (1,)
+        assert kernel._fast_dispatch_key((x,)) is None
+
+
+@skipIfRefEager("checks persistent keys")
+@pytest.mark.parametrize("keyed", [False, True])
+def test_persistent_key_comparison_cannot_change_its_inputs(keyed):
+    armed = False
+
+    class Key:
+        # Callable objects can be supplied as constexpr arguments.
+        def __call__(self, value):
+            return value
+
+        def __hash__(self):
+            return 3
+
+        def __eq__(self, other):
+            if armed:
+                x.resize_(8)
+            return True
+
+    kernel = helion.kernel(
+        _add_with_flag, static_shapes=True, key=(lambda *args: Key()) if keyed else None
+    )
+    x = torch.empty(16)
+    args = (x, False if keyed else Key())
+    with cpu_render_target():
+        bound = kernel.bind((x, False if keyed else Key()))
+        armed = True
+        with (
+            pytest.raises(InvalidAPIUsage, match="layout changed"),
+            bound._persistent_cache_key(args),
+        ):
+            pytest.fail("compared a key for different inputs")
+
+
+def test_custom_instance_dict_is_never_asked_for_truth():
+    class Custom(dict):
+        def __bool__(self):
+            raise AssertionError("no truth test on a caller's dictionary")
+
+    x = torch.empty(8)
+    x.__dict__ = Custom(numel=lambda: 8)
+    kernel = helion.kernel(_add_with_flag, static_shapes=True, key=lambda *args: 0)
+    with cpu_render_target():
+        assert kernel._fast_dispatch_key((x,)) is None
+
+
+def test_dispatch_and_bind_read_dict_markers_in_the_same_order():
+    calls = []
+
+    class Record:
+        def __init__(self, name):
+            self.name = name
+
+        def __iter__(self):
+            calls.append(self.name)
+            return iter(())
+
+    def key(items):
+        return tuple(calls)
+
+    @helion.kernel(static_shapes=True, key=key)
+    def use(items):
+        return items["a"]
+
+    items = {k: torch.empty(8) for k in ("b", "a")}
+    for k, v in items.items():
+        v._dynamo_static_indices = Record(k)
+    with cpu_render_target():
+        assert use._base_specialization_key((items,))[-1] == ("b", "a")
+        calls.clear()
+        fast = use._fast_dispatch_key((items,))
+        assert fast is not None
+        assert fast[2] == ("b", "a")
+
+
+def test_distribution_follows_the_tensor_after_a_marker(monkeypatch):
+    trigger, ordinary, symmetric = (torch.empty(8) for _ in range(3))
+    items = [ordinary]
+
+    class Swap:
+        def __iter__(self):
+            items[0] = symmetric
+            return iter(())
+
+    @helion.kernel(static_shapes=True)
+    def add(trigger, items):
+        out = torch.empty_like(trigger)
+        for t in hl.tile(trigger.size(0)):
+            out[t] = items[0][t]
+        return out
+
+    monkeypatch.setattr(
+        add, "_compute_is_distributed", lambda args, **kw: args[1][0] is symmetric
+    )
+    trigger._dynamo_static_indices = Swap()
+    with cpu_render_target():
+        signature = add._base_specialization_key((trigger, items), is_distributed=False)
+        assert items[0] is symmetric
+        assert signature[-1] is True
+
+
+def test_rechecking_a_default_does_not_iterate_its_holder():
+    class Holder(list):
+        def __iter__(self):
+            raise AssertionError("the default key reads the stored items")
+
+    values = Holder([torch.empty(2).as_subclass(_Wrapped)])
+
+    def read(items=values):
+        return items[0].numel()
+
+    kernel = helion.kernel(_plus_with_a_constant_default, static_shapes=True)
+    args = (torch.empty(8), read, False)
+    with cpu_render_target():
+        before = kernel.specialization_key(args)
+        values[0] = torch.empty(7).as_subclass(_Wrapped)
+        assert kernel.specialization_key(args) != before
+
+
+def test_recheck_uses_the_default_that_entered_the_key():
+    cfg = [2]
+    calls = []
+
+    def read(items=cfg):
+        return items[0]
+
+    class SetOnSize(torch.Tensor):
+        def size(self, *args):
+            calls.append(self.value)
+            cfg[0] = self.value
+            return super().size(*args)
+
+    # Bracket the read of the default on both passes. The inputs look
+    # unchanged before and after each pass, but the key holds 7.
+    first = torch.empty(8).as_subclass(SetOnSize)
+    last = torch.empty(8).as_subclass(SetOnSize)
+    first.value, last.value = 7, 2
+    kernel = helion.kernel(_plus_with_a_constant_default, static_shapes=True)
+    with (
+        cpu_render_target(),
+        pytest.raises(InvalidAPIUsage, match="during specialization"),
+    ):
+        kernel.specialization_key((first, [read, last], False))
+    assert calls == [7, 2, 7, 2]
+    assert cfg == [2]
+
+
+@skipUnlessBackends(["triton", "cute"])
+@skipIfRefEager("checks a hook on a tensor held only by a function default")
+@pytest.mark.parametrize("source", ["subclass", "partial", "instance", "numel"])
+def test_a_tensor_default_can_change_another_baked_default_during_tracing(source):
+    cfg = [2]
+    calls = []
+
+    class UpdateOnSize(torch.Tensor):
+        def size(self, *args):
+            calls.append(CompileEnvironment.has_current())
+            cfg[0] = 7
+            return super().size(*args)
+
+    trigger = torch.empty(2)
+    if source == "numel":
+
+        def update():
+            calls.append(CompileEnvironment.has_current())
+            cfg[0] = 7
+            return 2
+
+        trigger.numel = update
+    elif source == "instance":
+        trigger.size = trigger.as_subclass(UpdateOnSize).size
+    else:
+        trigger = trigger.as_subclass(UpdateOnSize)
+
+    def read(items=cfg, probe=trigger):
+        if source == "numel":
+            probe.numel()
+        else:
+            probe.size()
+        return items[0]
+
+    get_size = functools.partial(lambda t: t.size(), trigger)
+
+    def via_partial(items=cfg, *, probe=get_size):
+        probe()
+        return items[0]
+
+    @helion.kernel(static_shapes=True)
+    def compute(x, op):
+        out = torch.empty_like(x)
+        for t in hl.tile(x.numel()):
+            out[t] = x[t] + op()
+        return out
+
+    with cpu_render_target():
+        args = (torch.empty(8), via_partial if source == "partial" else read)
+        changed = compute.bind(args)
+        assert cfg == [7]
+        assert changed.env.requires_fresh_binding
+        assert not compute._bound_kernels
+        assert changed._base_spec_key == compute._base_specialization_key(args)
+        assert scalar_additions(changed) == [7]
+        assert calls and all(calls)
+
+
+@skipUnlessBackends(["triton", "cute"])
+@skipIfRefEager("checks the function baked into the trace")
+@pytest.mark.parametrize("static_shapes", [True, False])
+def test_replacing_a_function_in_an_argument_during_tracing(static_shapes):
+    def make_reader(n):
+        return lambda value=n: value
+
+    ops = [make_reader(2)]
+
+    class ReplaceOnSize(torch.Tensor):
+        def size(self, *args):
+            if CompileEnvironment.has_current():
+                ops[0] = make_reader(7)
+            return super().size(*args)
+
+    @helion.kernel(static_shapes=static_shapes)
+    def compute(x, ops):
+        out = torch.empty_like(x)
+        for t in hl.tile(x.numel()):
+            out[t] = x[t] + ops[0]()
+        return out
+
+    with cpu_render_target():
+        trigger = torch.empty(8).as_subclass(ReplaceOnSize)
+        changed = compute.bind((trigger, ops))
+        assert ops[0]() == 7
+        assert changed.env.requires_fresh_binding
+        assert not compute._bound_kernels
+        assert changed._base_spec_key == compute._base_specialization_key(
+            (trigger, ops)
+        )
+        assert scalar_additions(changed) == [7]
+        original = compute.bind((torch.empty(8), [make_reader(2)]))
+        assert scalar_additions(original) == [2]
+        if not static_shapes:
+            assert compute.bind((torch.empty(16), [make_reader(2)])) is original
+
+
+@skipUnlessBackends(["triton", "cute"])
+@skipIfRefEager("checks a refusal before launch")
+@pytest.mark.parametrize("direct", [False, True])
+def test_repeated_container_replacements_during_tracing_cannot_launch(direct):
+    small, large = [torch.empty(16)], [torch.empty(32)]
+    items = {"inputs": (small,)}
+    swaps = []
+
+    class Toggle:
+        def __iter__(self):
+            if CompileEnvironment.has_current():
+                (slots,) = items["inputs"]
+                swaps.append(slots[0].numel())
+                items["inputs"] = (large if slots is small else small,)
+            return iter(())
+
+    trigger = torch.empty(1)
+    trigger._dynamo_static_indices = Toggle()
+    kernel = helion.kernel(_copy_nested, static_shapes=True)
+    with (
+        cpu_render_target(),
+        patch.object(BoundKernel, "_call_with_bound_args") as launch,
+    ):
+        with pytest.raises(InvalidAPIUsage, match="tensor was replaced"):
+            if direct:
+                BoundKernel(kernel, (trigger, items, False))
+            else:
+                kernel(trigger, items)
+        launch.assert_not_called()
+        assert swaps == ([16] if direct else [16, 32])
+        assert not kernel._bound_kernels
+        assert not kernel._specialize_extra
+        assert not kernel._dispatch_cache
+
+
+@skipUnlessBackends(["triton", "cute"])
+@skipIfRefEager("observes the binding selected for a launch")
+@pytest.mark.parametrize("nested", [True, False])
+def test_dispatch_reads_the_marker_before_its_tensor_metadata(monkeypatch, nested):
+    def add_list(items):
+        x = items[0]
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            out[tile] = x[tile] + 1
+        return out
+
+    def call(x):
+        return kernel([x] if nested else x)
+
+    monkeypatch.setattr(BoundKernel, "ensure_config_exists", observe_compiled_binding)
+    with cpu_render_target():
+        kernel = helion.kernel(
+            add_list if nested else _add_with_flag,
+            static_shapes=True,
+            key=lambda *args: 0,
+            autotune_effort="none",
+        )
+        small, large = torch.empty(16), torch.empty(32)
+        small._dynamo_static_indices = set()
+        large._dynamo_static_indices = set()
+        first = call(small)
+        second = call(large)
+        assert first is not second
+        x = torch.empty(16)
+        x._dynamo_static_indices = marker = _ResizeOnRead(x, 1)
+        with patch.object(kernel, "bind", side_effect=AssertionError("dispatch miss")):
+            assert call(x) is second
+            assert marker.reads == 1
+            traced = second.fake_args[0][0] if nested else second.fake_args[0]
+            assert x.size() == traced.size() == (32,)
+            assert call(small) is first
+
+
+@skipUnlessBackends(["triton", "cute"])
+@skipIfRefEager("observes the binding selected for a launch")
+def test_different_key_arities_use_the_normalized_specializations(monkeypatch):
+    calls = []
+
+    def key(*args):
+        calls.append(len(args))
+        return len(args)
+
+    @helion.kernel(static_shapes=True, key=key, autotune_effort="none")
+    def add(x, n: int, flag: hl.constexpr = False):
+        offset = hl.specialize(n)
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            out[tile] = x[tile] + offset
+        return out
+
+    monkeypatch.setattr(BoundKernel, "ensure_config_exists", observe_compiled_binding)
+    with cpu_render_target():
+        x = torch.empty(16)
+        one = add(x, 1)
+        two = add(x, 2)
+        assert scalar_additions(one) == [1]
+        assert scalar_additions(two) == [2]
+        assert add.specialization_key((x, 1)) != add.specialization_key((x, 2))
+        for n, bound in ((1, one), (2, two)):
+            assert add.bind((x, n, False)) is bound
+            assert add.specialization_key((x, n)) == add.specialization_key(
+                (x, n, False)
+            )
+        assert not add._specialization_aliases
+        calls.clear()
+        assert add.bind((x, 1)) is one
+        assert calls == [3]
+        calls.clear()
+        with patch.object(add, "_bind", side_effect=AssertionError("dispatch miss")):
+            assert add(x, 1) is one
+            assert add(x, 2) is two
+        assert calls == [3, 3]
+
+
+@skipUnlessBackends(["triton", "cute"])
+@skipIfRefEager("checks binding identity")
+@pytest.mark.parametrize("change", ["resize", "device"])
+def test_omitted_default_agrees_with_bound_shape_and_target(change):
+    with (
+        cpu_render_target(),
+        patch(
+            "helion.runtime.kernel.compiler_seed_specialization_facts",
+            return_value=frozenset({"input_tensor_metadata"}),
+        ),
+        patch(
+            "helion.runtime.kernel.target_device_capability",
+            side_effect=lambda device: (10, 0) if moved else (9, 0),
+        ),
+    ):
+        kernel = helion.kernel(_add_with_flag, static_shapes=False)
+        x = torch.empty(16)
+        moved = False
+
+        class MoveOnSecondRead:
+            calls = 0
+
+            def __iter__(self):
+                nonlocal moved
+                self.calls += 1
+                if self.calls == 2:
+                    if change == "resize":
+                        x.resize_(32)
+                    else:
+                        moved = True
+                    del x._dynamo_static_indices
+                return iter(())
+
+        if change == "resize":
+            kernel.bind((torch.empty(8),))
+            kernel.bind((torch.empty(32), False))
+        x._dynamo_static_indices = MoveOnSecondRead()
+        new = kernel.bind((x,))
+        assert kernel.bind((x, False)) is new
+        moved = False
+        original = torch.empty(16)
+        old = kernel.bind((original,))
+        assert old is not new
+        assert kernel.bind((original, False)) is old
+        assert kernel.bind((original,)) is old
+
+
+@skipUnlessBackends(["triton", "cute"])
+@skipIfRefEager("checks binding identity")
+def test_omitted_default_must_agree_on_the_custom_key():
+    x = torch.empty(16)
+    x.group = 0
+    calls = []
+
+    class MoveOnSecondRead:
+        reads = 0
+
+        def __iter__(self):
+            self.reads += 1
+            if self.reads == 2:
+                x.group = 1
+                del x._dynamo_static_indices
+            return iter(())
+
+    def key(x, flag=False):
+        calls.append(x.group)
+        return x.group
+
+    x._dynamo_static_indices = MoveOnSecondRead()
+    with cpu_render_target():
+        kernel = helion.kernel(_add_with_flag, static_shapes=True, key=key)
+        changed = kernel.bind((x,))
+        assert calls == [0, 1]
+        assert changed._base_spec_key[-1] == 1
+        assert not kernel._specialization_aliases
+        assert kernel.bind((x, False)) is changed
+        x.group = 0
+        original = kernel.bind((x,))
+        assert original is not changed
+        assert kernel.bind((x, False)) is original
+        calls.clear()
+        assert kernel.bind((x,)) is original
+        assert calls == [0]
+
+
+@skipUnlessBackends(["triton", "cute"])
+@skipIfRefEager("checks the shape of the trace")
+@pytest.mark.parametrize("omitted", [True, False])
+@pytest.mark.parametrize("warm", [True, False])
+def test_custom_key_resize_uses_the_shape_that_will_be_traced(omitted, warm):
+    x = torch.empty(16)
+    calls = []
+
+    def key(tensor, *args):
+        calls.append(len(args))
+        if tensor is x and args:
+            tensor.resize_(32)
+        return 0
+
+    with cpu_render_target():
+        kernel = helion.kernel(_add_with_flag, static_shapes=True, key=key)
+        original = torch.empty(16)
+        before = kernel.bind((original, False)) if warm else None
+        calls.clear()
+        resized = kernel.bind((x,) if omitted else (x, False))
+        assert calls == ([0, 1] if omitted else [1])
+        assert resized.fake_args[0].size() == x.size() == (32,)
+        assert resized._keyed_argument(0)[1] == (32,)
+        assert kernel.bind((torch.empty(32), False)) is resized
+        other = kernel.bind((original,))
+        assert other is not resized
+        assert other.fake_args[0].size() == (16,)
+        assert kernel.bind((original, False)) is other
+        if warm:
+            assert other is before
+
+
+@skipUnlessBackends(["triton", "cute"])
+@skipIfRefEager("observes the binding selected for a launch")
+@pytest.mark.parametrize("builtin", [True, False])
+def test_only_the_builtin_aot_key_can_supply_an_omitted_scalar(monkeypatch, builtin):
+    # The same difference in a user key can be intentional.
+    def key(x, *args):
+        return (("arg1_scalar", args[0]),) if args else ()
+
+    @helion.aot_kernel(
+        config=helion.Config(block_sizes=[64]), key=None if builtin else key
+    )
+    def add(x, value: int = 1):
+        offset = hl.specialize(value)
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            out[tile] = x[tile] + offset
+        return out
+
+    monkeypatch.setattr(BoundKernel, "ensure_config_exists", observe_compiled_binding)
+    with cpu_render_target():
+        x = torch.empty(64)
+        canonical = add(x, 1)
+        assert add(x) is canonical
+        if builtin:
+            with patch.object(add, "normalize_args", side_effect=AssertionError):
+                assert add(x) is canonical
+        else:
+            assert not add._specialization_aliases
+            assert add._fast_dispatch_key((x,)) not in add._dispatch_cache
+
+
+@skipUnlessBackends(["triton", "cute"])
+@skipIfRefEager("checks the shape of the trace")
+def test_custom_key_resize_is_visible_to_capture_and_specialization_key():
+    calls = []
+
+    def key(x, flag=False):
+        calls.append(x.size())
+        x.resize_(32)
+        return 0
+
+    with cpu_render_target():
+        kernel = helion.kernel(_add_with_flag, static_shapes=True, key=key)
+        isolated = kernel._bind_isolated((torch.empty(16),))
+        assert isolated.fake_args[0].size() == (32,)
+        assert isolated._keyed_argument(0)[1] == (32,)
+        assert kernel.specialization_key((torch.empty(16), False)) == (
+            isolated._base_spec_key
+        )
+        assert calls == [(16,), (16,)]
+
+
+@skipUnlessBackends(["triton", "cute"])
+@skipIfRefEager("observes the binding selected for a launch")
+def test_custom_key_resize_on_a_dispatch_hit(monkeypatch):
+    x = torch.empty(16)
+    calls = []
+
+    def key(tensor, flag=False):
+        calls.append(tensor.size(0))
+        if tensor is x:
+            tensor.resize_(32)
+        return 0
+
+    monkeypatch.setattr(BoundKernel, "ensure_config_exists", observe_compiled_binding)
+    with cpu_render_target():
+        kernel = helion.kernel(
+            _add_with_flag, static_shapes=True, key=key, autotune_effort="none"
+        )
+        small = kernel(torch.empty(16))
+        large = kernel(torch.empty(32))
+        assert small is not large
+        calls.clear()
+        assert kernel(x) is large
+        assert calls == [16]
+        assert kernel(torch.empty(16)) is small
+
+
+def test_custom_key_replaces_a_nested_tensor_before_dispatch():
+    calls = []
+    replacement = torch.empty(32)
+
+    def key(items):
+        calls.append(items[0].size())
+        items[0] = replacement
+        return 0
+
+    @helion.kernel(key=key, static_shapes=True)
+    def first(items):
+        return items[0]
+
+    # Neither a scalar-only call nor a container the fast path cannot
+    # handle should run the callback before falling back to bind.
+    assert first._fast_dispatch_key(([1],)) is None
+    assert first._fast_dispatch_key(([torch.empty(16), object()],)) is None
+    assert not calls
+    items = [torch.empty(16)]
+    changed = first._fast_dispatch_key((items,))
+    assert changed is not None
+    assert changed == first._fast_dispatch_key(([replacement],))
+    assert calls == [(16,), (32,)]
+
+
+@skipUnlessBackends(["triton", "cute"])
+@skipIfRefEager("checks dispatch publication after a bind with extras")
+@pytest.mark.parametrize("source", ["custom key", "marker"])
+def test_custom_key_resize_between_dispatch_key_and_publication(source):
+    calls = []
+
+    def key(x, n):
+        calls.append(x.size())
+        if len(calls) == 2:
+            x.resize_(32)
+        return 0
+
+    @helion.kernel(static_shapes=True, key=key if source == "custom key" else None)
+    def add(x, n: int):
+        offset = hl.specialize(n)
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            out[tile] = x[tile] + offset
+        return out
+
+    with cpu_render_target():
+        args = (torch.empty(16), 2)
+        add.bind(args)
+        assert add._has_specialization_extras
+        calls.clear()
+        if source == "marker":
+            args[0]._dynamo_static_indices = _ResizeOnRead(args[0], 2)
+        # After the launch, dispatch takes a fast key and then binds
+        # again for late specializations. Only the latter sees the resize.
+        entry = add._fast_dispatch_key_and_guards(args)
+        assert entry is not None
+        changed = add.bind(args)
+        assert changed.fake_args[0].size() == (32,)
+        assert add._prepare_dispatch_entry(args, changed, entry) is None
+        if source == "custom key":
+            assert calls == [(16,), (16,)]
+        else:
+            assert not calls
 
 
 @skipUnlessBackends(["triton", "cute"])

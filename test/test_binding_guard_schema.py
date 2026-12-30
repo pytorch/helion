@@ -1437,6 +1437,76 @@ def _applies_a_function_default():
 
 
 @onlyBackends(["triton", "cute"])
+@pytest.mark.parametrize("route", ["prepared", "bind", "dispatch"])
+@skipIfRefEager("observes the code of the selected binding")
+def test_incoming_marker_changes_an_omitted_function_on_a_cache_hit(route):
+    apply, add, add_two = _applies_a_function_default()
+
+    class ChangeDefault:
+        reads = 0
+
+        def __iter__(self):
+            self.reads += 1
+            if self.reads == (2 if route == "dispatch" else 1):
+                add.__code__ = add_two.__code__
+                y._dynamo_static_indices = set()
+            return iter(())
+
+    kernel = helion.kernel(apply, autotune_effort="none", static_shapes=True)
+    x, y = torch.empty(16), torch.empty(16)
+    x._dynamo_static_indices = set()
+    y._dynamo_static_indices = marker = ChangeDefault()
+    with (
+        cpu_render_target(),
+        patch.object(BoundKernel, "ensure_config_exists", _compile_observer),
+    ):
+        first = kernel(x)
+        assert _offset(first) == [1]
+        prepared = kernel._prepared_call
+        assert prepared is not None
+        assert prepared.matches(kernel, (x,))
+        assert not prepared.matches(kernel, (y,))
+        assert marker.reads == 0
+        changed = kernel.bind((y,)) if route == "bind" else kernel(y)
+        assert add.__code__ is add_two.__code__
+        assert marker.reads == (2 if route == "dispatch" else 1)
+        assert changed is not first
+        assert _offset(changed) == [2]
+        assert kernel.bind((y, add)) is changed
+        assert kernel(x) is changed
+
+
+@onlyBackends(["triton", "cute"])
+@pytest.mark.parametrize("route", ["bind", "dispatch"])
+@skipIfRefEager("observes the code of the selected binding")
+def test_custom_key_changes_an_omitted_function_on_a_cache_hit(route):
+    apply, add, add_two = _applies_a_function_default()
+    armed = False
+
+    def key(x, *defaults):
+        nonlocal armed
+        if armed:
+            armed = False
+            add.__code__ = add_two.__code__
+        return 0
+
+    kernel = helion.kernel(apply, autotune_effort="none", static_shapes=True, key=key)
+    x = torch.empty(16)
+    with (
+        cpu_render_target(),
+        patch.object(BoundKernel, "ensure_config_exists", _compile_observer),
+    ):
+        first = kernel(x)
+        armed = True
+        changed = kernel.bind((x,)) if route == "bind" else kernel(x)
+        assert not armed
+        assert changed is not first
+        assert _offset(changed) == [2]
+        assert kernel.bind((x, add)) is changed
+        assert kernel(x) is changed
+
+
+@onlyBackends(["triton", "cute"])
 @pytest.mark.parametrize("route", ["keyed", "capture"])
 @skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_dispatch_cache_follows_the_code_of_a_function_default(route):
@@ -2425,6 +2495,167 @@ def _adds_and_specializes():
 
 
 @onlyBackends(["triton", "cute"])
+@skipIfRefEager("checks the selected specialization and its scalar additions")
+def test_arity_mismatch_retires_an_existing_function_alias():
+    apply, add = _adds_and_specializes()
+    calls = []
+
+    def key(x, n, *defaults):
+        calls.append(defaults)
+        return x.group if defaults else 0
+
+    kernel = helion.kernel(apply, static_shapes=True, autotune_effort="none", key=key)
+    a, b = torch.empty(16), torch.empty(16)
+    a.group, b.group = 0, 1
+    with (
+        cpu_render_target(),
+        patch.object(BoundKernel, "ensure_config_exists", _compile_observer),
+    ):
+        first = kernel(a, 1)
+        short = kernel._base_specialization_key((a, 1))
+        assert kernel._specialization_aliases[short].canonical_signature == (
+            first._base_spec_key
+        )
+        fast = kernel._fast_dispatch_key((a, 1))
+        assert kernel._dispatch_cache[fast] is first
+        wide = torch.empty(32)
+        wide.group = 0
+        wider = kernel.bind((wide, 1))
+        wide_short = kernel._base_specialization_key((wide, 1))
+        assert wide_short in kernel._specialization_aliases
+        # A miss for another specialized value reveals that the key
+        # distinguishes groups only when given the function default.
+        two = kernel.bind((b, 2))
+        assert two._base_spec_key[-1] == 1
+        calls.clear()
+        one = kernel.bind((b, 1))
+        assert one is not first
+        assert calls == [(add,)]
+        assert one._base_spec_key[-1] == 1
+        assert _offset(one) == [1, 1]
+        assert _offset(two) == [1, 2]
+        assert kernel.bind((b, 1, add)) is kernel(b, 1) is one
+        assert kernel.bind((b, 2, add)) is kernel(b, 2) is two
+        assert kernel.bind((a, 1)) is kernel(a, 1) is first
+        assert kernel.specialization_key((b, 1)) == kernel.specialization_key(
+            (b, 1, add)
+        )
+        assert kernel.specialization_key((b, 1)) != kernel.specialization_key((a, 1))
+        assert kernel.bind((wide, 1)) is wider
+        assert wide_short not in kernel._specialization_aliases
+        assert all(
+            k.specialization_key not in (short, wide_short)
+            for k in kernel._bound_kernels
+        )
+        assert fast not in kernel._dispatch_cache
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("checks persistent keys across an arity mismatch")
+def test_specialization_key_follows_an_arity_mismatch_during_schema_read():
+    apply, add = _adds_and_specializes()
+    kernel = helion.kernel(
+        apply,
+        static_shapes=True,
+        key=lambda x, n, *defaults: x.group if defaults else 0,
+    )
+    a, b = torch.empty(16), torch.empty(16)
+    a.group, b.group = 0, 1
+    results = kernel._stable_schema_results
+
+    def read(args, signature, *, persistent=False):
+        if persistent and len(args) == 2:
+            kernel.bind((b, 2))
+        return results(args, signature, persistent=persistent)
+
+    with cpu_render_target():
+        kernel.bind((a, 1))
+        kernel.bind((b, 1, add))
+        with patch.object(kernel, "_stable_schema_results", read):
+            key = kernel.specialization_key((b, 1))
+        assert key == kernel.specialization_key((b, 1, add))
+        assert key != kernel.specialization_key((b, 2))
+        assert key != kernel.specialization_key((a, 1))
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("checks a normalized dispatch across a function default change")
+def test_different_key_arities_track_an_omitted_function_and_scalar():
+    apply, add = _adds_and_specializes()
+
+    def add_two(value):
+        return value + 2
+
+    kernel = helion.kernel(
+        apply, static_shapes=True, autotune_effort="none", key=lambda *args: len(args)
+    )
+    x = torch.empty(16)
+    with (
+        cpu_render_target(),
+        patch.object(BoundKernel, "ensure_config_exists", _compile_observer),
+    ):
+        # The only schema available to the short call is the one compiled
+        # with the default passed explicitly.
+        first = kernel(x, 3, add)
+        assert kernel.specialization_key((x, 3)) == kernel.specialization_key(
+            (x, 3, add)
+        )
+        assert kernel.specialization_key((x, 3)) != kernel.specialization_key((x, 4))
+        assert kernel(x, 3) is first
+        with patch.object(kernel, "_bind", side_effect=AssertionError("dispatch miss")):
+            assert kernel(x, 3) is first
+        add.__code__ = add_two.__code__
+        second = kernel(x, 3)
+        assert second is not first
+        assert _offset(first) == [1, 3]
+        assert _offset(second) == [2, 3]
+        assert kernel.bind((x, 3)) is second
+        assert kernel.bind((x, 3, add)) is second
+        assert kernel.specialization_key((x, 3)) != kernel.specialization_key((x, 4))
+        with patch.object(kernel, "_bind", side_effect=AssertionError("dispatch miss")):
+            assert kernel(x, 3) is second
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("checks the schema of an omitted function default")
+def test_omitted_function_alias_waits_for_matching_custom_keys():
+    apply, add = _adds_and_specializes()
+    x = torch.empty(16)
+    calls = []
+    x.group = 0
+
+    def key(tensor, n, *defaults):
+        if defaults and len(calls) == 1:
+            tensor.group = 1
+        calls.append(tensor.group)
+        return tensor.group
+
+    kernel = helion.kernel(apply, static_shapes=True, key=key)
+    with cpu_render_target():
+        other = kernel.bind((x, 1))
+        assert calls == [0, 1]
+        x.group = 0
+        short = kernel._base_specialization_key((x, 1))
+        assert all(k.specialization_key != short for k in kernel._bound_kernels)
+        entry = kernel._fast_dispatch_key_and_guards((x, 1))
+        assert entry is not None
+        assert kernel._prepare_dispatch_entry((x, 1), other, entry) is None
+
+        # Even a group whose keys would match now uses canonical guards.
+        # The short entry remains a renewal record only.
+        original = kernel.bind((x, 1))
+        assert original is not other
+        assert kernel._prepare_dispatch_entry((x, 1), original, entry) is None
+        assert kernel.bind((x, 1, add)) is original
+        assert kernel.bind((x, 2)) is not original
+        calls.clear()
+        assert kernel.bind((x, 1)) is original
+        assert calls == [0]
+        assert kernel._specialization_aliases[short].canonical_signature is None
+        assert all(k.specialization_key != short for k in kernel._bound_kernels)
+
+
+@onlyBackends(["triton", "cute"])
 @skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_publication_behind_a_renewal_advances_the_generation_with_the_list():
     """The bind that gives a signature its list again, behind a renewal,
@@ -2998,6 +3229,98 @@ def test_multi_shape_binds_a_fresh_case_again_after_a_reset():
         kernel.autotune_multi(arg_sets, cache_tag="fresh-reset")
     assert len(retired) == 1 and retired[0]._config is None
     assert len(kernel._fresh_selections) == 1
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("checks a function default shared across shapes")
+def test_multi_shape_rechecks_a_function_in_its_own_default_holder():
+    registry = {}
+
+    def act(v, table=registry):
+        return v + 2
+
+    registry["act"] = act
+
+    def epilogue(v, f=act):
+        return f(v)
+
+    @helion.kernel(static_shapes=False)
+    def apply(x, op):
+        out = torch.empty_like(x)
+        for t in hl.tile(x.numel()):
+            out[t] = op(x[t])
+        return out
+
+    args = [(torch.empty(n), epilogue) for n in (8, 16)]
+    with _multi_shape_on_cpu(apply, (), ()) as calls:
+        apply.autotune_multi(args, cache_tag="recursive-holder")
+        assert len(calls) == 1
+        bound = apply.bind(args[0])
+        assert apply.bind(args[1]) is bound
+        # A single-shape bind rechecks the same walk when a subclass
+        # can run caller code. It still shares the dynamic binding.
+        assert apply.bind((torch.empty(32).as_subclass(_Derived), epilogue)) is bound
+        assert _offset(bound) == [2]
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+@pytest.mark.parametrize("change", ["layout", "default"])
+def test_multi_shape_retry_keeps_the_first_snapshot_of_a_reused_fresh_case(change):
+    @helion.kernel
+    def kernel(x, selector: hl.constexpr, value: hl.constexpr, read):
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.numel()):
+            anchors = (FIRST,) if selector == SELECTOR else (SECOND,)
+            for anchor in anchors:
+                if value == anchor:
+                    out[tile] = x[tile] + read()
+                else:
+                    out[tile] = x[tile] + 5.0
+        return out
+
+    def make_reader(cfg):
+        return lambda items=cfg: items[0]
+
+    cfg = [2]
+    x, y = torch.empty(32), torch.empty(32)
+    arg_sets = [
+        (x, BooleanFragment(), FIRST, make_reader([2])),
+        (y, SELECTOR, FIRST, make_reader(cfg)),
+    ]
+    bind = kernel.bind
+    fresh = []
+
+    def bind_then_change(args):
+        if fresh and args[0] is x:
+            if change == "layout":
+                y.resize_(64)
+            else:
+                cfg[0] = 7
+        bound = bind(args)
+        if bound.env.requires_fresh_binding and not fresh:
+            fresh.append(bound)
+            # Model a subsequent binding extending the specialization
+            # schema without resetting the invocation-local binding.
+            kernel._specialization_generation += 1
+        return bound
+
+    message = (
+        "input tensor layout changed" if change == "layout" else "argument key changed"
+    )
+    with (
+        _multi_shape_on_cpu(kernel, (), (), (), ()) as calls,
+        patch.object(kernel, "bind", bind_then_change),
+        pytest.raises(helion.exc.InvalidAPIUsage, match=message),
+    ):
+        kernel.autotune_multi(arg_sets, cache_tag="fresh-retry")
+    if change == "layout":
+        assert y.size() == (64,)
+    else:
+        assert cfg == [7]
+    assert len(fresh) == 1
+    assert _offset(fresh[0]) == [2]
+    assert not calls
 
 
 @helion.kernel(autotune_effort="none")
@@ -4158,12 +4481,9 @@ def _add_one_beside_a_function_and_flag(x, unused, flag: hl.constexpr = False):
 )
 @skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_exact_metadata_runs_no_code_of_a_captured_tensor(route):
-    """The exact metadata of the inputs must run no code of the caller's
-    that no reading of a key runs: run while the key of a call that leaves
-    a constant default out is read, such code can resize ``x``, as it
-    would here, and leave the binding of 32 elements under the key of 16
-    (KNOWN_GAPS.md,
-    bind-kept-under-a-shorter-key-that-disagrees-with-its-own).
+    """Reading exact input metadata must not introduce calls to the
+    caller's code. A stride or layout override on a captured tensor could
+    resize ``x`` after its metadata was read, as it would here.
 
     The trace takes the cells of a function that is the argument of a
     constexpr parameter as they are, and the key holds that function by

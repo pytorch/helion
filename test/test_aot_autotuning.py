@@ -2513,6 +2513,28 @@ def _bind_static_export_inputs(cache: AOTAutotuneCache, *args: object) -> None:
     )
 
 
+def test_static_export_rejects_a_layout_changed_by_the_dispatcher_key(
+    tmp_path: Path,
+) -> None:
+    class ResizeOnShape(torch.Tensor):
+        @property
+        def shape(self):
+            # The signature reads size(). The standalone key reads shape.
+            self.resize_(32)
+            return super().shape
+
+    cache = _stub_export_cache(tmp_path, static=True)
+    cache.kernel.to_triton_code = lambda config: _stub_code(16)
+    x = torch.empty(16).as_subclass(ResizeOnShape)
+    _bind_static_export_inputs(cache, x)
+    with pytest.raises(exc.InvalidAPIUsage, match="input tensor layout changed"):
+        cache._compile_current_static_shape(
+            cache._find_heuristic_file(), "demo", configs=[]
+        )
+    assert x.size() == (16,)  # Only the export's shallow copy was resized.
+    assert not (tmp_path / "source_demo_standalone.py").exists()
+
+
 def test_static_aot_compile_accumulates_observed_shapes(
     tmp_path: Path,
 ) -> None:

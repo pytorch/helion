@@ -1036,8 +1036,8 @@ determines when to re-benchmark. Options include:
   ``@helion.kernel(..., index_dtype=torch.int64)`` if large tensors are the norm
   so you avoid an extra specialization boundary.
 
-- **Custom keys:** pass `key=` to group calls however you like.
-This custom key is in addition to the above.
+- **Custom keys:** pass `key=` to add a hashable value to the specialization
+  key. Calls with different values trigger separate selections.
 
 As an example, you could trigger re-tuning with power-of-two bucketing:
 
@@ -1049,6 +1049,33 @@ As an example, you could trigger re-tuning with power-of-two bucketing:
 )
 def my_kernel(x, y):
     ...
+```
+
+Helion passes kernel arguments to `key` positionally. If you omit trailing
+defaults, the callback may run several times during binding and dispatch,
+both with the arguments you supplied and with all defaults filled in. Use
+a callback that gives a consistent answer on repeated calls. Once Helion observes
+different results for these two forms, subsequent lookups for that number of
+supplied arguments include the defaults until you call `kernel.reset()`.
+A bind may still check both forms when a function default's code changes.
+
+Give the callback the same defaults as the kernel so both forms agree.
+For example, `scale(x)` can call `scale_key(x)` or `scale_key(x, 1.0)`.
+Both return the same custom key as an explicit `scale(x, 1.0)` call.
+
+```python
+def scale_key(x, factor=1.0):
+    return helion.next_power_of_2(x.numel()), factor
+
+@helion.kernel(configs=candidate_configs, key=scale_key, static_shapes=False)
+def scale(x, factor=1.0):
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] * factor
+    return out
+
+# Given an input vector x, this call omits factor.
+y = scale(x)
 ```
 
 See {doc}`api/kernel` for the full decorator reference.
