@@ -1138,7 +1138,7 @@ class TestExplicitCasts(TestCase):
         # The cast in the body, not the conversion that ends its silu.
         for fn in (lambda t: t.half() * 2, lambda t: F.silu(t.half()) * 2):
             (code,) = self.sources(
-                lambda x, fn=fn: torch.isinf(foreach_map(fn, [x])[0]), cuda_tensor(32)
+                lambda x, fn=fn: torch.isnan(foreach_map(fn, [x])[0]), cuda_tensor(32)
             )
             self.assertEqual(code.count(".to(torch.float16)"), 1, code)
 
@@ -1154,17 +1154,17 @@ class TestExplicitCasts(TestCase):
     def test_a_graph_without_dynamo_rounds(self):
         # The cast of a make_fx graph, not the conversion that ends silu.
         def doubled(x):
-            return torch.isinf(x.half() * 2)
+            return torch.isnan(x.half() * 2)
 
         def prim(x):
             y = torch.ops.prims.convert_element_type.default(x, torch.float16)
-            return torch.isinf(y * 2)
+            return torch.isnan(y * 2)
 
         def silu(x):
-            return torch.isinf(F.silu(x.half()) * 2)
+            return torch.isnan(F.silu(x.half()) * 2)
 
         def mapped(x):
-            return torch.isinf(foreach_map(lambda t: F.silu(t.half()) * 2, [x])[0])
+            return torch.isnan(foreach_map(lambda t: F.silu(t.half()) * 2, [x])[0])
 
         # (make_fx does not trace a foreach_map of a Python function)
         gm = torch._dynamo.export(mapped)(torch.empty(32)).graph_module
@@ -5577,13 +5577,14 @@ class TestFusedReads(TestCase):
     """A node that reads a bf16 or fp16 value stored earlier in its kernel
     takes it as computed, in fp32, whatever it does with it, as in Inductor's
     own kernels (CSEProxy's store cache). Only a cast of the program
-    (TestExplicitCasts) or emulate_precision_casts rounds it."""
+    (TestExplicitCasts), emulate_precision_casts or a question about infinity
+    rounds it."""
 
     def test_readers_take_the_computed_value(self):
         def readers(x, y):
             z = x + y
             m = z.abs().amax(-1)
-            jumps = z >= 6, torch.floor(z), torch.isinf(z), torch.argmax(z, -1)
+            jumps = z >= 6, torch.floor(z), torch.isnan(z), torch.argmax(z, -1)
             return z, *jumps, m, torch.floor(m)
 
         for dtype in (torch.bfloat16, torch.float16):
@@ -5597,6 +5598,61 @@ class TestFusedReads(TestCase):
                     helion_sources(readers, *args, emulate_precision_casts=True)
                 )
                 self.assertRegex(code, rounded)
+
+    def test_a_question_about_infinity_reads_the_rounded_value(self):
+        # FP16 holds 65504 at most, so a sum of 100000 is infinite where eager stores it.
+        # The kernel holds it in FP32, where it is finite.
+        half, bfloat = torch.float16, torch.bfloat16
+        asks = {
+            "isinf": torch.isinf,
+            "isfinite": torch.isfinite,
+            "nan_to_num": torch.nan_to_num,
+            "equal": lambda y: y == torch.inf,
+            "minus infinity": torch.isneginf,
+            "after a cast and a view": lambda y: y.float().flatten().abs() < torch.inf,
+            "of the negative": lambda y: torch.isinf(-y.float()),
+            "in FP64": lambda y: torch.isinf(y.double()),
+            "after a reduction": lambda y: torch.isinf(y.sum(-1)),
+        }
+        others = {
+            "isnan": torch.isnan,
+            "another number": lambda y: y > 65504,
+            "of another value": lambda y: torch.isinf(y.float() * 2),
+            "an integer": lambda y: y.int().float() < torch.inf,
+            "of the bits": lambda y: torch.isfinite(y.view(torch.float32)),
+            "of the integer bits": lambda y: y.view(torch.int32) == torch.inf,
+        }
+
+        def rounds(ask, value=torch.add, dtype=half):
+            args = (cuda_tensor(64, 64, dtype=dtype) for _ in range(2))
+            code = "\n".join(helion_sources(lambda x, w: ask(value(x, w)), *args))
+            return len(re.findall(rf"tmp\d+ = \w+\.to\({dtype}\)", code)), code
+
+        for name, ask in {**asks, **others}.items():
+            with self.subTest(name):
+                casts, code = rounds(ask)
+                self.assertEqual(casts > 0, name in asks, code)
+        # Products have their own lowering, which drops the loop over a K of 1. BF16
+        # values above 3.396e38 are infinite, and FP32 holds them up to 3.403e38.
+        products = torch.mm, lambda x, w: x[:, :1] @ w[:1]
+        for dtype in (half, bfloat):
+            for k, product in zip((64, 1), products, strict=True):
+                with self.subTest(dtype=dtype, k=k):
+                    casts, code = rounds(torch.isinf, product, dtype)
+                    self.assertEqual(casts, 1, code)
+        # An input is in memory, where it was rounded, and a cast of the program rounds.
+        self.assertEqual(rounds(torch.isinf, lambda x, w: x.view(-1))[0], 0)
+        for ask in (torch.isinf, torch.nan_to_num):
+            casts, code = rounds(ask, lambda x, w: (x.float() * 3).half())
+            self.assertEqual(casts, 1, code)
+        # The other readers of y.float() read the FP32 sum.
+        casts, code = rounds(
+            lambda y: torch.where((z := y.float()).isinf(), 0, z.exp())
+        )
+        self.assertEqual(casts, 1, code)
+        self.assertRegex(
+            code, r"(tmp\d+) = tmp0 \+ tmp1\n(.*\n)* +tmp\d+ = torch\.exp\(\1\)"
+        )
 
     def test_emulation_rounds_what_a_reduction_reads(self):
         # Inductor lowers addcmul without rounding its result.

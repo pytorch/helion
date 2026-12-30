@@ -1,10 +1,12 @@
 """Helion's post-grad passes for Inductor. Split cat reductions, turn an index_put
 into the add that it is, take as_strided() of whole values, preserve output view layouts
-for CuTe matmul epilogues and, before PyTorch 2.17, apply the online softmax rewrite
-Inductor only enables for Triton."""
+for CuTe matmul epilogues, round the 16-bit values that are asked whether they are
+infinite and, before PyTorch 2.17, apply the online softmax rewrite Inductor only
+enables for Triton."""
 
 from __future__ import annotations
 
+import math
 import operator
 from typing import TYPE_CHECKING
 
@@ -27,6 +29,9 @@ from ..support import native_matmul_enabled
 from ..support import reduced_precision_reductions
 from .cat_reductions import pointwise
 from .cat_reductions import split_cat_reductions
+from .explicit_casts import CONVERT
+from .explicit_casts import EXPLICIT
+from .explicit_casts import is_explicit
 from .explicit_casts import restore_conversions
 from .index_puts import index_puts_to_adds
 from .online_softmax import online_softmax_patterns
@@ -237,6 +242,61 @@ def take_as_strided_of_values(graph: torch.fx.Graph) -> None:
                 unused = view
 
 
+COMPARISONS = tuple(
+    getattr(torch.ops.aten, name).Scalar
+    for name in ("eq", "ne", "lt", "le", "gt", "ge")
+)
+
+
+# Ops whose result is infinite where a value of 16 bits is.
+KEEP_INFINITY = (CONVERT, torch.ops.aten.abs.default, torch.ops.aten.neg.default)
+
+
+def round_where_infinity_is_asked(graph: torch.fx.Graph) -> None:
+    """An op that asks whether a 16-bit value is infinite reads it rounded, as in eager.
+
+    A kernel computes 16-bit values in fp32 and rounds them where they are stored. For
+    torch.nan_to_num(x @ w) in fp16 it would ask about the fp32 sum, say 100000,
+
+        tmp3 = acc == float("inf")
+        tmp4 = torch.where(tmp3, 65504.0, acc)
+        out0[tile_y, tile_x] = tmp4.to(torch.float16)
+
+    and store infinity, where eager gives 65504. A cast that rounds, as one that the
+    program writes, goes ahead of the question:
+
+        tmp3 = acc.to(torch.float16).to(torch.float32) == float("inf")
+
+    In bf16 it matters from 3.396e38 to 3.403e38, which only fp32 holds."""
+    for node in list(graph.nodes):
+        if node.target is not torch.ops.aten.isinf.default and not (
+            node.target in COMPARISONS and node.args[1] in (math.inf, -math.inf)
+        ):
+            continue
+        asked = value = node.args[0]
+        # nan_to_num and isfinite ask about y.float() and y.float().abs(). A view can
+        # also read the bits as another dtype, which is another number.
+        while (
+            _is_view_op(value.target)
+            and value.meta["val"].dtype == value.args[0].meta["val"].dtype
+        ) or (
+            value.target in KEEP_INFINITY
+            and value.meta["val"].dtype in (torch.float32, torch.float64)
+        ):
+            value = value.args[0]
+        dtype = value.meta["val"].dtype
+        # An input is in memory, where it was rounded, and a cast of the program rounds.
+        if (
+            value.op == "call_function"
+            and dtype in (torch.float16, torch.bfloat16)
+            and not is_explicit(value)
+        ):
+            with graph.inserting_before(node):
+                rounded = graph.call_function(CONVERT, (asked, dtype))
+            rounded.meta = {"val": asked.meta["val"].to(dtype), EXPLICIT: True}
+            node.replace_input_with(asked, rounded)
+
+
 class HelionPostGradPass(CustomGraphModulePass):
     """Runs after Inductor's post-grad passes on a graph with a CUDA tensor, as
     the CUDA device's custom backend pass, after the one that was registered
@@ -250,7 +310,9 @@ class HelionPostGradPass(CustomGraphModulePass):
     the sum of exps (online_softmax_reduce), and one that writes
     exp(x - max) / sum, rather than three. From 2.17 on, Inductor's own
     pattern pass rewrites it, for HelionScheduling's feature ONLINE_SOFTMAX.
-    A softmax over a cat is its parts' by then (HelionPostGradPrePass)."""
+    A softmax over a cat is its parts' by then (HelionPostGradPrePass). Last,
+    it rounds the 16-bit values that the program asks whether they are infinite
+    (round_where_infinity_is_asked())."""
 
     def __init__(self, inner: CustomGraphModulePass | None) -> None:
         self.inner = inner
@@ -281,6 +343,8 @@ class HelionPostGradPass(CustomGraphModulePass):
         ):
             gm.graph.lint()
             gm.recompile()
+        if inductor_config.cuda_backend == "helion":
+            round_where_infinity_is_asked(gm.graph)
 
     def uuid(self) -> object:
         # Inductor's FX graph cache key includes both Inductor's and

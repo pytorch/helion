@@ -34,7 +34,6 @@ from ..codegen.bucketize import probes_wait
 from ..codegen.bucketize import search_lookahead
 from ..fx_passes.explicit_casts import round_to
 from .mm import computed_in_kernel
-from .mm import rounded_to_dtype
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -306,7 +305,7 @@ def lowering_of_bucketize(
             ):
                 # Inductor leaves torch.add(x, y, alpha=2**-12) unrounded in this
                 # mode too, in which a reader takes every value as stored.
-                values = rounded_to_dtype(values)
+                values = round_to(values, values.get_dtype())
                 a, b = (a, values) if op is SEARCH else (values, b)
             return _dense(lowerings[op](a, b, **kwargs))
         return fallback(a, b, **kwargs)
