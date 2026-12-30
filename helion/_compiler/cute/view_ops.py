@@ -1085,7 +1085,7 @@ def _cast_reread(
     ``integer_to_float_expr``, and any other conversion by what the element
     is (``conversion_by_source_expr``: an int8 that holds -5 is 2**32 - 5 as
     a uint32, where the direct cast zero-extends it to 251; an fp8 element
-    through its fp32 value; a float to uint8 through int64; a float64 to an
+    through its fp32 value; a float to uint8 as through int64; a float64 to an
     fp8 dtype as eager rounds it).  An integer that becomes a float is converted
     by the first and everything else by the second: no element takes both.
     The re-read of a ``float8_e4m3fn`` element is its byte, as the load's
