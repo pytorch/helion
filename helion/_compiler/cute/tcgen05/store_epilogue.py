@@ -5161,12 +5161,12 @@ def _codegen_cute_store_tcgen05_tile(
                 lines.append(_emit_broadcast_aux(rec))
                 continue
             if rowvec_stage is None and unconditional_full_tile:
+                loaded = rec.mask_value(f"{rec.ttr_aux_subtile}.load()")
                 lines.append(
                     f"{prelude_indent}{rec.ttr_aux_subtile} = "
                     f"{rec.ttr_aux_grouped}"
                     f"[(None, None, None, cutlass.Int32(_tcgen05_subtile))]\n"
-                    f"{prelude_indent}{rec.aux_loaded} = "
-                    f"{rec.ttr_aux_subtile}.load()\n"
+                    f"{prelude_indent}{rec.aux_loaded} = {loaded}\n"
                 )
                 continue
             if rowvec_stage is None and (

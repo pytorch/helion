@@ -259,12 +259,21 @@ def emit_d_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     # the epilogue. Only the TensorMap stops at the last whole packet.
     d_extents = cast("list[int] | None", plan.get("d_extents"))
     tma_extents = cast("list[int] | None", plan.get("d_tma_extents", d_extents))
+    # The tiles of the epilogue run over the product, whose rows an output of
+    # 100 rows cuts off.
+    grid_extents = cast("list[int] | None", plan.get("d_grid_extents", d_extents))
     if plan.get("d_transposed") and tma_extents is not None:
         # Launch checks use argument order. Both the descriptor and its
         # coordinate tensor use the transposed (N, M) tile order.
-        assert d_extents is not None
-        d_extents = d_extents[::-1]
+        assert grid_extents is not None
         tma_extents = tma_extents[::-1]
+        grid_extents = grid_extents[::-1]
+    d_fp4_storage = bool(plan.get("d_fp4_storage"))
+    if d_fp4_storage and tma_extents is not None:
+        # The output has bytes, its map the two FP4 elements of each.
+        assert grid_extents is not None
+        tma_extents = [tma_extents[0], 2 * tma_extents[1]]
+        grid_extents = [grid_extents[0], 2 * grid_extents[1]]
     d_bool_storage = bool(plan.get("d_bool_storage"))
     # PyTorch stores ``torch.bool`` as 1-byte values (0/1), whereas CuTe DSL
     # treats ``cutlass.Boolean`` as 1-bit; recast the GMEM pointer to
@@ -298,14 +307,19 @@ def emit_d_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             f"    {d_tensor_name} = cute.make_tensor({d_ptr_expr}, "
             f"layout=cute.make_layout({hier_shape}, stride={hier_stride}))"
         )
-    elif bool(plan.get("d_fp4_storage")):
+    elif d_fp4_storage:
         # Packed NVFP4 (uint8 / float4_e2m1fn_x2) destination: recast byte
         # pointer to 4-bit Float4E2M1FN over the logical (M, N) element shape.
+        rows_expr, cols_expr = (
+            map(_dynamic_size_one_extent, tma_extents)
+            if tma_extents is not None
+            else (f"arg{d_idx}_shape0", f"arg{d_idx}_shape1 * 2")
+        )
         d_tensor_name = f"{kernel_args[0]}_d_fp4"
         ctx.body.append(
             f"    {d_tensor_name} = cute.make_tensor("
             f"cute.recast_ptr(arg{d_idx}.iterator, dtype=cutlass.Float4E2M1FN), "
-            f"layout=cute.make_layout((arg{d_idx}_shape0, arg{d_idx}_shape1 * 2), "
+            f"layout=cute.make_layout(({rows_expr}, {cols_expr}), "
             f"stride=(arg{d_idx}_stride0 * 2, 1)))"
         )
     elif bool(plan.get("d_interleaved_pair")):
@@ -396,8 +410,8 @@ def emit_d_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             f"stride=(arg{d_idx}_stride0, arg{d_idx}_stride2)))"
         )
     elif tma_extents is not None and not plan.get("rank3_mnl_tensor"):
-        # A destination larger than the GEMM: the TensorMap clips the edge
-        # tiles at the GEMM's (M, N), not at the destination's shape. Keep
+        # A destination of another size than the GEMM: the TensorMap clips the
+        # edge tiles at the rows and columns that both have. Keep
         # size-1 extents dynamic (``cutlass.Int32(1)``) so CuTe does not
         # collapse the coordinate mode on SM100 CtaGroup.TWO TMA stores.
         rows, cols = tma_extents
@@ -438,13 +452,15 @@ def emit_d_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         extents=None if tma_extents is None else (tma_extents[0], tma_extents[1]),
         bool_storage=d_bool_storage,
     )
-    if tma_extents != d_extents:
+    if tma_extents != grid_extents:
         # For 259 columns stored in tiles of 256, a 256-column coordinate
         # tensor divides into one tile with stride zero. Tile 1 would then
         # write over tile 0. Span the original tile grid so tile 1 starts
-        # at column 256 and the descriptor clips every store in it.
-        assert d_extents is not None
-        rows_expr, cols_expr = map(_dynamic_size_one_extent, d_extents)
+        # at column 256 and the descriptor clips every store in it. The same
+        # holds for the rows of a product that a shorter output cuts off
+        # (d_grid_extents).
+        assert grid_extents is not None
+        rows_expr, cols_expr = map(_dynamic_size_one_extent, grid_extents)
         coords = kernel_args[1]
         ctx.body.append(
             f"    {coords} = cute.make_tensor({coords}.iterator, "

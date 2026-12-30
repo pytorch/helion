@@ -30,6 +30,7 @@ from helion._testing.cute_dense_tcgen05 import cpu_codegen_target
 from helion._testing.cute_inductor_epilogues import INDUCTOR_EPILOGUES
 from helion._testing.cute_inductor_epilogues import InductorEpilogue
 from helion._testing.cute_inductor_epilogues import inductor_epilogue_args
+from helion._testing.cute_inductor_epilogues import masked_mm_into
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.effort_profile import get_effort_profile
 from helion.autotuner.surrogate_pattern_search import LFBOTreeSearch
@@ -563,6 +564,30 @@ def test_boolean_mask_on_tma_store_edge_tiles_reads_its_int8_storage() -> None:
     assert "_edge_atom" not in code
     assert re.search(r"cute\.make_rmem_tensor\([^\n]*, cutlass\.Int8\)", code)
     assert re.search(r"= tcgen05_aux_rmem(?:_\d+)*\.load\(\) != 0$", code, re.MULTILINE)
+
+
+def test_boolean_mask_of_whole_tiles_reads_its_int8_storage() -> None:
+    """Threads that store whole tiles themselves read the mask in place, as the
+    Int8 of its storage. CUTLASS wants a Boolean there: "cond must be Boolean type,
+    but got Int8"."""
+    args = (
+        torch.empty((256, 1024), dtype=torch.bfloat16),
+        torch.empty((1024, 128), dtype=torch.bfloat16),
+        torch.empty((256, 128), dtype=torch.bool),
+        torch.empty((256, 128), dtype=torch.bfloat16),
+    )
+    bound = masked_mm_into._bind_isolated(args)
+    code = bound.to_code(
+        helion.Config(
+            block_sizes=[128, 64, 64],
+            pid_type="flat",
+            tcgen05_ab_stages=4,
+            tcgen05_c_store_mode="direct",
+        )
+    )
+    assert re.search(
+        r"= tcgen05_tTR_gAux_subtile_0\.load\(\) != 0$", code, re.MULTILINE
+    )
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
