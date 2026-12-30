@@ -26,6 +26,7 @@ import helion
 from helion._testing import DEVICE
 from helion._testing import skipIfNotCUDA
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import load_generated_module
 from helion._testing.shared_block_kernels import device_loops_of_two_roots
 from helion._testing.shared_block_kernels import root_beside_a_device_loop
 from helion._testing.shared_block_kernels import shared_block_softmax
@@ -34,6 +35,7 @@ import helion.language as hl
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from types import ModuleType
 
     from helion.runtime.kernel import BoundKernel
 
@@ -220,6 +222,95 @@ def test_cuda_a_tensor_at_any_offset_matches_eager(offset: int) -> None:
     p0, q0 = x[offset : offset + 255], y[offset : offset + 131]
     for found, exact in ((p, p0 + 1), (a, p0 + 1), (b, q0 + 2)):
         torch.testing.assert_close(found, exact, rtol=0, atol=0)
+
+
+_ROWS = """
+import sys
+import types
+
+import helion
+import helion.language as hl
+import torch
+
+limits = types.ModuleType("limits")
+limits.padding = 0
+limits.dtype = torch.float32
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def doubled(x: torch.Tensor, steps: torch.Tensor) -> torch.Tensor:
+    {}
+    block = hl.register_block_size(61)
+    for i in hl.tile(8):
+        steps[i] = steps[i] + 1
+    for i, j in hl.tile([8, 61], block_size=[None, block]):
+        rows[i, j] = x[i, j] * 2
+    return rows
+"""
+_ROW_PACKETS = helion.Config(
+    block_sizes=[64, 8, 8], num_threads=[16, 1, 8], cute_vector_widths=[4, 1, 1]
+)
+
+
+def _with_rows(allocation: str, path: Path) -> ModuleType:
+    file = path / "rows_of_a_wrapper.py"
+    file.write_text(_ROWS.format(allocation))
+    return load_generated_module(file)
+
+
+@pytest.mark.parametrize(
+    ("allocation", "is_packed"),
+    [
+        ("rows = torch.empty_like(x)", True),
+        ("n = helion.cdiv(x.size(1), 2) * 2; rows = x.new_empty((8, n))", True),
+        ("s = x.shape; rows = x.new_empty(s)", True),
+        # A method with a name of its own does not say whose it is.
+        ("new = x.new_empty; rows = new((8, 64))", True),
+        ("size = x.size; rows = x.new_empty((8, size(1)))", False),
+        # Neither the number of rows nor a value in them changes where they start.
+        ("rows = x.new_full((8 + limits.padding, 64), limits.padding)", True),
+        ("rows = x.new_empty((8, 64 + limits.padding))", False),
+        ("n = 64 + limits.padding; rows = x.new_empty((8, n))", False),
+        ("i = x.device.index or 0; n = 64 + i; rows = x.new_empty((8, n))", False),
+        ("rows = x.new_empty((8, 64 + x.requires_grad))", False),
+        # Of a library only the types stay as they are.
+        ("n = 16 * x.dtype.itemsize; rows = x.new_empty((8, n))", True),
+        (
+            "y = x.new_ones((8, 64), dtype=torch.float32); rows = y.new_empty(y.shape)",
+            True,
+        ),
+        ("rows = x.new_empty((8, 64 + torch.backends.cudnn.benchmark))", False),
+        ("rows = x.new_empty((8, 64 + 0 * len(sys.path)))", False),
+        ("rows = x.new_empty((8, 16 * limits.dtype.itemsize))", False),
+        ("s = (8, 64 + limits.padding); rows = x.new_empty((*s,))", False),
+        ("y = x.new_empty((8, 64 + limits.padding)); rows = torch.ones_like(y)", False),
+    ],
+)
+def test_rows_of_a_length_that_can_change_keep_their_single_elements(
+    allocation: str, is_packed: bool, tmp_path: Path
+) -> None:
+    # The key of the binding holds the sizes of x, but not the padding, the index of the
+    # device or requires_grad. With 65 values in a row, a packet of the second row stops
+    # the GPU (cudaErrorMisalignedAddress).
+    kernel = _with_rows(allocation, tmp_path).doubled
+    code = cpu_bind(kernel, (torch.empty(8, 64), torch.empty(8))).to_code(_ROW_PACKETS)
+    assert ("_cute_store_u32_vec(rows.iterator" in code) == is_packed, code
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_cuda_rows_of_another_length_match_eager(tmp_path: Path) -> None:
+    module = _with_rows("rows = x.new_empty((8, 64 + limits.padding))", tmp_path)
+    x = torch.arange(512, device=DEVICE).view(8, 64).to(torch.float32)
+    steps = torch.zeros(8, device=DEVICE)
+    bound = module.doubled.bind((x, steps))
+    run = bound.compile_config(_ROW_PACKETS)
+    for padding in (0, 1):
+        module.limits.padding = padding
+        assert module.doubled.bind((x, steps)) is bound
+        rows = run(x, steps)
+        assert rows.shape == (8, 64 + padding)
+        torch.testing.assert_close(rows[:, :61], x[:, :61] * 2, rtol=0, atol=0)
 
 
 @pytest.mark.cuda

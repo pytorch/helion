@@ -4057,7 +4057,8 @@ def vectorize_affine_tile_lanes(
     docstring).  ``predicated_tensors``: a loop that reads their packets with a
     predicate packs its stores too (``_loaded_vectors``).  ``moved``: the tensors
     that a launch may have at another residue than the trace.  ``fixed_bases``:
-    there are none, and the code runs for inputs of these residues only."""
+    there are none, the code runs for inputs of these residues only, and every row
+    that the wrapper allocates keeps its length."""
     from ..device_function import ConstExprArg
     from ..device_function import TensorArg
     from .scalar_integer import integer_address_parameter_kinds

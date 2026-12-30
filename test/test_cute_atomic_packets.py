@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ast
 import textwrap
+from types import ModuleType
 from typing import TYPE_CHECKING
 from typing import Any
 from unittest.mock import PropertyMock
@@ -551,6 +552,59 @@ def test_a_table_off_the_packet_boundary() -> None:
     code = _codegen(_into_rows, (ids, x, out), _config(32))
     assert ELEMENT in code, code
     assert PACKETS[torch.bfloat16] not in code, code
+
+
+# The wrapper below reads its padding at each call, and the trace has it as a literal.
+_limits: Any = ModuleType("limits")
+_limits.padding = 0
+
+
+def _into_padded_rows(ids: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    width = x.size(1) + _limits.padding
+    out = torch.zeros([5, width], dtype=x.dtype, device=x.device)
+    for i in hl.tile(x.size(0)):
+        row = _centered(x[i, :]).to(out.dtype)
+        hl.atomic_add(out, [ids[i], hl.arange(128)], row)
+    return out
+
+
+def _into_new_rows(ids: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    out = torch.zeros([5, x.size(1)], dtype=x.dtype, device=x.device)
+    for i in hl.tile(x.size(0)):
+        row = _centered(x[i, :]).to(out.dtype)
+        hl.atomic_add(out, [ids[i], hl.arange(128)], row)
+    return out
+
+
+@pytest.mark.parametrize(
+    ("fn", "is_packed"), [(_into_new_rows, True), (_into_padded_rows, False)]
+)
+def test_a_table_with_rows_of_a_length_that_can_change(
+    fn: Callable[..., torch.Tensor], is_packed: bool
+) -> None:
+    # The key of the binding does not hold the padding. With 129 values in a row, a packet
+    # of the second row stops the GPU (cudaErrorMisalignedAddress).
+    code = _codegen(fn, _args()[:2], _config(32))
+    assert (PACKETS[torch.bfloat16] in code) == is_packed, code
+    assert (ELEMENT in code) != is_packed, code
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_cuda_a_table_with_rows_of_another_length() -> None:
+    kernel = helion.kernel(_into_padded_rows, backend="cute", static_shapes=True)
+    ids = torch.arange(16, device=DEVICE) % 5
+    x = (torch.arange(2048, device=DEVICE).view(16, 128) % 8).to(torch.bfloat16)
+    bound = kernel.bind((ids, x))
+    run = bound.compile_config(helion.Config(**_config(32)))
+    expected = torch.zeros(5, 128, device=DEVICE).index_add_(0, ids, x.float() - 3.5)
+    for padding in (0, 1):
+        with patch.object(_limits, "padding", padding):
+            assert kernel.bind((ids, x)) is bound
+            out = run(ids, x)
+        assert out.shape == (5, 128 + padding)
+        found = out[:, :128].float()
+        torch.testing.assert_close(found, expected, rtol=0, atol=0)
 
 
 def test_code_for_inputs_at_any_address() -> None:
