@@ -1562,12 +1562,43 @@ class BaseSearch(BaseAutotuner):
                     self._faulted.release_opaque_functions()
                 self._restore_caller_random_state()
 
+    def _final_selection_in_worker(self) -> bool:
+        """Whether the final selection times its finalists in the benchmark
+        worker (``_final_selection_measurer``) rather than in this process."""
+        provider = self.benchmark_provider
+        return (
+            isinstance(provider, LocalBenchmarkProvider)
+            and provider.steady_window_benchmark_available()
+        )
+
+    def _kernel_timer_usable(self) -> bool:
+        """Whether the final selection can time ``kernel`` windows: the
+        benchmark worker times the finalists, the build and the process group
+        admit the trace (``kernel_timer_available``), and the worker's trace
+        works (``LocalBenchmarkProvider.worker_kernel_timer_available``).
+        Profiling sessions stay out of this process: one leaves the activity
+        API attached, slowing every later launch."""
+        provider = self.benchmark_provider
+        return (
+            self._final_selection_in_worker()
+            and isinstance(provider, LocalBenchmarkProvider)
+            # a wall-clock worker always flushes and ignores the regime
+            and not provider._subprocess_benchmark_uses_wall_clock()
+            and kernel_timer_available(self.kernel.env.process_group_name)
+            and provider.worker_kernel_timer_available()
+        )
+
+    @property
+    def _ranks_by_trace(self) -> bool:
+        """Whether the trial ranked its winner on a worker activity trace."""
+        return False
+
     @property
     def ranks_by_graph_replays(self) -> bool:
         """Whether this search ranked the config it returns on batched CUDA
         graph replays (``PopulationBasedSearch.replays_candidates``): the
         timer that the round picking among best-of-K trials reads them with
-        on ROCm (``AutotuneCacheBase._run_rebench_round``)."""
+        (``AutotuneCacheBase._run_rebench_round``)."""
         return False
 
     def _seed_random(self) -> None:
@@ -4655,6 +4686,10 @@ class PopulationBasedSearch(BaseSearch):
         )
 
     @property
+    def _ranks_by_trace(self) -> bool:
+        return self.traces_candidates
+
+    @property
     def ranks_by_graph_replays(self) -> bool:
         return self.replays_candidates
 
@@ -5848,6 +5883,29 @@ class PopulationBasedSearch(BaseSearch):
             return []
         return [timed]
 
+    def _timed_module(self, member: PopulationMember) -> str | None:
+        """The generated module that the search timed for ``member``, read from the
+        file that it was loaded from.  None where the kernel names no such file, or
+        where the text in it is not the one that ``member.fn`` was made from, by the
+        hash that the backend attached to the function.
+
+        A render takes seconds for a kernel of many loops, and the finalists would
+        render here one after the other: 72 s of a search over 127 zero fills in one
+        launch."""
+        path = self.kernel.get_cached_path(member.config)
+        if path is None:
+            return None
+        backend = self.config_spec.backend
+        timed = backend.generated_source_hash(member.fn)
+        if timed is None:
+            return None
+        try:
+            # (bytes that are no text any more have another hash below)
+            module = Path(path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        return module if backend.rendered_source_hash(module) == timed else None
+
     def _prefer_backend_preference_within_tolerance(
         self,
         after: PopulationMember,
@@ -5874,7 +5932,8 @@ class PopulationBasedSearch(BaseSearch):
         the hook is a class method, so no backend instance is needed, and a
         search built around a stand-in spec ranks by the real backend's rule.
         The hook reads a finalist's lowering off its rendered module, which
-        it asks for on demand (``BoundKernel.to_code``, once per finalist).
+        it asks for on demand: the one that the search timed
+        (``_timed_module``), else a new render (``BoundKernel.to_code``).
         """
         from .._compiler.backend_registry import get_backend_class
 
@@ -5888,7 +5947,11 @@ class PopulationBasedSearch(BaseSearch):
 
                 def source() -> str:
                     if config not in sources:
-                        sources[config] = self.kernel.to_code(config) or ""
+                        sources[config] = (
+                            self._timed_module(member)
+                            or self.kernel.to_code(config)
+                            or ""
+                        )
                     return sources[config]
 
                 ranks[config] = hook(config, source)
@@ -6463,32 +6526,6 @@ class PopulationBasedSearch(BaseSearch):
             return self.args
         return _clone_args(
             self.args, self.kernel.env.process_group_name, idx_to_clone=mutated
-        )
-
-    def _final_selection_in_worker(self) -> bool:
-        """Whether the final selection times its finalists in the benchmark
-        worker (``_final_selection_measurer``) rather than in this process."""
-        provider = self.benchmark_provider
-        return (
-            isinstance(provider, LocalBenchmarkProvider)
-            and provider.steady_window_benchmark_available()
-        )
-
-    def _kernel_timer_usable(self) -> bool:
-        """Whether the final selection can time ``kernel`` windows: the
-        benchmark worker times the finalists, the build and the process group
-        admit the trace (``kernel_timer_available``), and the worker's trace
-        works (``LocalBenchmarkProvider.worker_kernel_timer_available``).
-        Profiling sessions stay out of this process: one leaves the activity
-        API attached, slowing every later launch."""
-        provider = self.benchmark_provider
-        return (
-            self._final_selection_in_worker()
-            and isinstance(provider, LocalBenchmarkProvider)
-            # a wall-clock worker always flushes and ignores the regime
-            and not provider._subprocess_benchmark_uses_wall_clock()
-            and kernel_timer_available(self.kernel.env.process_group_name)
-            and provider.worker_kernel_timer_available()
         )
 
     def _traceable(self, regime: str | None) -> str | None:

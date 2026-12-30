@@ -114,8 +114,8 @@ def tcgen05_mma_k(dtype: torch.dtype, *, tf32: bool = False) -> int:
 
 
 def tcgen05_min_n(dtype: torch.dtype, *, tf32: bool = False) -> int:
-    """The narrowest tcgen05 N tile for ``dtype`` operands (tf32's bn >= 32
-    floor mirrors ``_mma_impl_matches_problem_shape``)."""
+    """The narrowest tcgen05 N tile of one CTA for ``dtype`` operands (tf32's bn >= 32
+    floor mirrors ``_mma_impl_matches_problem_shape``, where a pair needs 64)."""
     return 16 if dtype == torch.float8_e4m3fn else (32 if tf32 else 8)
 
 

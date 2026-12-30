@@ -57,6 +57,8 @@ from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from ..host_function import HostFunction
 
 
@@ -319,16 +321,30 @@ class _Prelude:
 
     tensors: set[str]
     metadata: set[str]
+    # The number of dimensions of each tensor of which it is known.
+    ranks: dict[str, int] = dataclasses.field(default_factory=dict)
     dims: dict[str, tuple[str, int]] = dataclasses.field(default_factory=dict)
     shapes: dict[str, list[_Extent] | str | None] = dataclasses.field(
         default_factory=dict
     )
 
 
+def _axis(node: ast.AST, rank: int | None) -> int | None:
+    """A constant axis, counted from the front: ``-1`` is one where the rank is known."""
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        back = _axis(node.operand, None)
+        return rank - back if rank and back and 0 < back <= rank else None
+    if isinstance(node, ast.Constant) and type(node.value) is int:
+        return node.value
+    return None
+
+
 def _tensor_dimension(
-    node: ast.AST, tensors: set[str]
+    node: ast.AST, tensors: set[str], ranks: Mapping[str, int] | None = None
 ) -> tuple[str, int | None] | None:
-    """``t.size()`` / ``t.shape`` -> (t, None); ``t.size(i)`` / ``t.shape[i]`` -> (t, i)."""
+    """``t.size()`` / ``t.shape`` -> (t, None); ``t.size(i)`` / ``t.shape[i]`` -> (t, i),
+    a negative ``i`` where ``ranks`` has the rank of ``t``."""
+    ranks = ranks or {}
     if (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
@@ -337,12 +353,12 @@ def _tensor_dimension(
         and node.func.attr == "size"
         and not node.keywords
         and len(node.args) <= 1
-        and all(isinstance(arg, ast.Constant) for arg in node.args)
     ):
+        name = node.func.value.id
         if not node.args:
-            return node.func.value.id, None
-        axis = cast("ast.Constant", node.args[0]).value
-        return (node.func.value.id, axis) if type(axis) is int else None
+            return name, None
+        axis = _axis(node.args[0], ranks.get(name))
+        return (name, axis) if axis is not None else None
     if (
         isinstance(node, ast.Attribute)
         and isinstance(node.value, ast.Name)
@@ -350,14 +366,12 @@ def _tensor_dimension(
         and node.attr == "shape"
     ):
         return node.value.id, None
-    if (
-        isinstance(node, ast.Subscript)
-        and isinstance(node.slice, ast.Constant)
-        and type(node.slice.value) is int
-    ):
+    if isinstance(node, ast.Subscript):
         parent = _tensor_dimension(node.value, tensors)
         if parent is not None and parent[1] is None:
-            return parent[0], node.slice.value
+            axis = _axis(node.slice, ranks.get(parent[0]))
+            if axis is not None:
+                return parent[0], axis
     return None
 
 
@@ -451,6 +465,11 @@ def _host_prelude(
             if isinstance(value, torch.Tensor)
         },
         metadata=set(),
+        ranks={
+            name: value.ndim
+            for name, value in host.params.arguments.items()
+            if isinstance(value, torch.Tensor)
+        },
     )
     tensors, metadata = prelude.tensors, prelude.metadata
     metadata.update(set(host.params.arguments) - tensors)
@@ -507,6 +526,8 @@ def _host_prelude(
                 prelude, value, host, local_names
             )
             tensors.add(names[0])
+            if (rank := _prelude_ndim(prelude, host, names[0])) is not None:
+                prelude.ranks[names[0]] = rank
         elif (
             (
                 allow_block_size_registration
@@ -541,9 +562,9 @@ def _record_dimensions(
     names: list[str],
 ) -> None:
     """``n = t.size(1)``; ``m, n = t.size()``; ``m, n = t.size(0), u.size(1)``."""
-    tensors = prelude.tensors
+    tensors, ranks = prelude.tensors, prelude.ranks
     if isinstance(target, ast.Name):
-        dimension = _tensor_dimension(value, tensors)
+        dimension = _tensor_dimension(value, tensors, ranks)
         if dimension is not None and dimension[1] is not None:
             prelude.dims[names[0]] = (dimension[0], dimension[1])
         return
@@ -551,7 +572,7 @@ def _record_dimensions(
         if len(value.elts) != len(names):
             return
         for name, item in zip(names, value.elts, strict=True):
-            dimension = _tensor_dimension(item, tensors)
+            dimension = _tensor_dimension(item, tensors, ranks)
             if dimension is not None and dimension[1] is not None:
                 prelude.dims[name] = (dimension[0], dimension[1])
         return
@@ -581,9 +602,12 @@ def _allocation_shape(
     """The allocation's extents as the prelude binds them at this statement."""
     factory = _global_value(call.func, host, local_names)
     if factory in _LIKE_FACTORIES:
+        # (``y = torch.empty_like(y)`` may be of a value that is no tensor of the prelude.)
         return (
             call.args[0].id
-            if call.args and isinstance(call.args[0], ast.Name)
+            if call.args
+            and isinstance(call.args[0], ast.Name)
+            and call.args[0].id in prelude.tensors
             else None
         )
     size = [keyword.value for keyword in call.keywords if keyword.arg == "size"]
@@ -613,7 +637,7 @@ def _resolve_extent(prelude: _Prelude, node: ast.AST) -> _Extent:
         return node.value if type(node.value) is int else None
     if isinstance(node, ast.Name):
         return prelude.dims.get(node.id)
-    dimension = _tensor_dimension(node, prelude.tensors)
+    dimension = _tensor_dimension(node, prelude.tensors, prelude.ranks)
     if dimension is not None and dimension[1] is not None:
         return dimension[0], dimension[1]
     return None

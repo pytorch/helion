@@ -19,12 +19,15 @@ its outputs itself, ranks the same way by the policy its call names.
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from unittest.mock import Mock
 from unittest.mock import patch
 
 import pytest
 import torch
+from torch._inductor.utils import fresh_cache
 
 import helion
 from helion._compiler.backend_registry import get_backend
@@ -47,7 +50,11 @@ from helion._testing.cute_vloop_sink_kernels import (
 from helion._testing.cute_vloop_sink_kernels import col_reduce_sum_static
 from helion.autotuner.base_search import PopulationBasedSearch
 from helion.autotuner.effort_profile import FinalSelectionConfig
+import helion.language as hl
 from helion.runtime.settings import Settings
+
+if TYPE_CHECKING:
+    from helion.runtime.kernel import BoundKernel
 
 # The B200 model with tcgen05 MMA support, CUDA hidden, the inputs traced as
 # ``cuda:0`` tensors of a 148-SM device, and the reduction SMEM budget (the
@@ -138,7 +145,10 @@ def _member(perf: float, source: str = _OFF, **config: object) -> SimpleNamespac
     )
 
 
-def _search(backend: str, members: list[SimpleNamespace] = ()) -> PopulationBasedSearch:  # type: ignore[assignment]
+def _search(
+    backend: str,
+    members: list[SimpleNamespace] = (),  # type: ignore[assignment]
+) -> PopulationBasedSearch:
     # The searches of the autotuner tests are light doubles with real
     # settings: the preference is reached through the backend's registered
     # name, and the finalist's source through the kernel's ``to_code``.
@@ -153,7 +163,9 @@ def _search(backend: str, members: list[SimpleNamespace] = ()) -> PopulationBase
         renders.append(config)
         return by_config[config]
 
-    search.kernel = SimpleNamespace(to_code=to_code, renders=renders)
+    search.kernel = SimpleNamespace(
+        to_code=to_code, renders=renders, get_cached_path=lambda config: None
+    )
     return search
 
 
@@ -504,6 +516,74 @@ def test_a_preferred_finalist_within_tolerance_wins_the_tie() -> None:
             )
             is spread_on
         )
+
+
+@helion.kernel(backend="cute")
+def _double(x: torch.Tensor, out: torch.Tensor) -> None:
+    for i in hl.tile(x.size(0)):
+        out[i] = x[i] * 2
+
+
+@helion.kernel(backend="cute")
+def _triple(x: torch.Tensor, out: torch.Tensor) -> None:
+    for i in hl.tile(x.size(0)):
+        out[i] = x[i] * 3
+
+
+@skipUnlessBackends(["cute"])
+def test_the_preference_reads_the_module_that_the_search_timed() -> None:
+    # The search has rendered and loaded the kernel of each finalist.  Rendered once
+    # more, the finalists of a launch of 127 zero fills took 72 s of a search.
+    with mock_cuda_unavailable(), fresh_cache():
+        double, triple = (
+            cpu_bind(kernel, (torch.empty(4096), torch.empty(4096)))
+            for kernel in (_double, _triple)
+        )
+        configs = [
+            double.config_spec.normalized_config(
+                helion.Config(block_sizes=[size], cute_pdl=True)
+            )
+            for size in (256, 512)
+        ]
+
+        def finalist(bound: BoundKernel[object], config: helion.Config) -> object:
+            return SimpleNamespace(
+                perf=1.0, perfs=[1.0], config=config, fn=bound.compile_config(config)
+            )
+
+        def renders(member: object, kernel: BoundKernel[object]) -> int:
+            """How often the preference renders ``member``, the only finalist."""
+            search = _search("cute")
+            search.kernel = kernel
+            search.config_spec = kernel.config_spec
+            with patch.object(kernel, "to_code", wraps=kernel.to_code) as render:
+                search._prefer_backend_preference_within_tolerance(member, [member])
+            return render.call_count
+
+        first, second = (finalist(double, config) for config in configs)
+        assert [renders(member, double) for member in (first, second)] == [0, 0]
+        search = _search("cute")
+        search.kernel, search.config_spec = double, double.config_spec
+        for member in (first, second):
+            assert search._timed_module(member) == double.to_code(
+                member.config, emit_repro_caller=double.settings.print_output_code
+            )
+        # Another kernel under the same config, one that the search has not loaded.
+        assert renders(first, triple) == 1
+        # Another config of the same kernel: its function has another module.
+        first.config = configs[1]
+        assert renders(first, double) == 1
+        first.config = configs[0]
+        # A module that somebody edited or removed on the disk.
+        path = Path(double.get_cached_path(configs[0]))
+        text = path.read_text()
+        for edited in (text.encode() + b"# edited", b"\xff"):
+            path.write_bytes(edited)
+            assert renders(first, double) == 1
+        path.unlink()
+        assert renders(first, double) == 1
+        path.write_text(text)
+        assert renders(first, double) == 0
 
 
 def test_the_tie_key_orders_equal_readings_of_one_rank(

@@ -650,15 +650,12 @@ def _search(search: _Search) -> _Found | _Declined:
     try:
         with timed_behind(prelude), followed_in_sequence(search.followed):
             bound_kernel = kernel.bind(args)
-            # The config space can depend on the GPU that was current where
-            # it was built (KNOWN_GAPS.md,
-            # grid-floors-use-the-current-gpu), here the
-            # kernel's, in the parent maybe another: a winner from another
-            # space might be no config of the parent's.
+            # A winner from a different search space might not be a
+            # valid configuration of the parent binding.
             if _config_space(bound_kernel) != search.config_space:
                 return _Declined(
                     "its config space in the tuner process differs from the one "
-                    "it has here, built for another current GPU"
+                    "it has here"
                 )
             # As BoundKernel.autotune searches in the parent: in the
             # temporary compile-cache directories of the candidates, with the

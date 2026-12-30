@@ -844,16 +844,29 @@ def _supports_maxnreg() -> bool:
     )
 
 
+def _triton_launch_backend() -> str | None:
+    if torch.version.hip is not None:
+        return "hip"
+    if torch.version.cuda is None or not triton_is_available():
+        return None
+    # The TileIR fork can select either compiler even for an explicit
+    # backend="triton" kernel. Follow JITFunction.run without initializing
+    # a driver. Newer builds can override the import-time enable_tile flag.
+    tileir = getattr(triton_jit.JITFunction, "enable_tile", False)
+    if enabled := getattr(triton_jit, "_is_tileir_enabled", None):
+        tileir = enabled(tileir)
+    return "tileir" if tileir else "cuda"
+
+
 def supported_launch_options() -> frozenset[str] | None:
     """Names of the compile options the active Triton backend accepts as
     launch keyword arguments (``num_warps``, ``maxnreg``, fbtriton's
     ``maxRegAutoWS``, ...), or ``None`` when the backend cannot be probed."""
-    # call private func we can patch in testing
-    return _supported_launch_options()
+    return _supported_launch_options(_triton_launch_backend())
 
 
 @functools.cache
-def _supported_launch_options() -> frozenset[str] | None:
+def _supported_launch_options(backend: str | None) -> frozenset[str] | None:
     import dataclasses
 
     if not triton_is_available():
@@ -861,9 +874,12 @@ def _supported_launch_options() -> frozenset[str] | None:
     options: object = None
     try:
         # The option dataclasses are plain classes: no driver initialization.
-        if torch.version.hip is not None:
+        if backend == "hip":
             from triton.backends.amd.compiler import HIPOptions as options
-        elif torch.version.cuda is not None:
+        elif backend == "tileir":
+            # pyrefly: ignore [missing-import]
+            from triton.backends.tileir.compiler import TileIROptions as options
+        elif backend == "cuda":
             from triton.backends.nvidia.compiler import CUDAOptions as options
         else:
             from triton.compiler.compiler import make_backend

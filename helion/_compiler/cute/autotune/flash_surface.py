@@ -63,6 +63,9 @@ from ..cute_flash_bwd_row_mma import FlashBwdRowFacts
 from ..cute_flash_bwd_row_mma import flash_bwd_row_legalize
 from ..cute_flash_bwd_row_mma import flash_bwd_row_search_grid
 from ..flash_facts import FlashEnv
+from ..flash_knobs import (
+    _FLASH_CAUSAL_HD128_RESIDENT3_013_PREFETCH2_XU_EARLY_ACQUIRE_EXP2_PACKET,
+)
 from ..flash_knobs import FLASH_BWD_AUX_SMEM_KEY
 from ..flash_knobs import FLASH_BWD_DS_TMEM_KEY
 from ..flash_knobs import FLASH_BWD_KV_STAGE_KEY
@@ -72,7 +75,10 @@ from ..flash_knobs import FLASH_BWD_S_FIRST_KEY
 from ..flash_knobs import FLASH_BWD_STATS_MMA_KEY
 from ..flash_knobs import FLASH_BWD_TABLE_STEPS_KEY
 from ..flash_knobs import FLASH_BWD_TWO_CTA_KEY
+from ..flash_knobs import FLASH_EARLY_PROLOGUE_LOADS_KEY
 from ..flash_knobs import FLASH_LEGACY_E2E_CONFIG_KEYS
+from ..flash_knobs import FLASH_O_OVER_Q_KEY
+from ..flash_knobs import FLASH_ROW_SUM_SCHEDULE_KEY
 from ..flash_knobs import flash_legacy_e2e_params
 from ..flash_knobs import fold_flash_ws_inactive_values
 from ..flash_knobs import upgrade_legacy_flash_config
@@ -95,16 +101,17 @@ def _cute_flash_autotune_fragments(
 ) -> dict[str, ConfigSpecFragment]:
     """Memoized ``flash_fragments_from_facts`` for this spec's flash surface.
 
-    The facts (the knob channel included) key the memo, so a spec whose
-    facts a test adjusts never sees stale fragments. The function is
-    resolved through the module attribute on every miss so tests that
+    The facts (the knob channel included) and target capability key the
+    memo, so a spec whose target a test adjusts never sees stale fragments.
+    Resolve the function through the module attribute on every miss so tests that
     ``patch.object`` it still intercept the real computation.
     """
     # Fragment values are shared: they are immutable dataclasses that all
     # callers replace rather than mutate. The mapping is copied because
     # callers merge it into their own field dicts.
     facts = config_spec.flash_facts
-    key = (facts, topology_override, pipeline_family_override)
+    capability = config_spec.target_device_capability
+    key = (facts, topology_override, pipeline_family_override, capability)
     cached = config_spec._cute_flash_fragments_cache.get(key)
     if cached is None:
         from ..cute_flash import flash_fragments_from_facts
@@ -114,7 +121,7 @@ def _cute_flash_autotune_fragments(
             facts,
             topology_override=topology_override,
             pipeline_family_override=pipeline_family_override,
-            target_device_capability=config_spec.target_device_capability,
+            target_device_capability=capability,
         )
         config_spec._cute_flash_fragments_cache[key] = cached
     return dict(cached)
@@ -1436,6 +1443,147 @@ def cute_flash_seed_configs(config_spec: ConfigSpec) -> list[Config]:
         target_device_capability=config_spec.target_device_capability,
     )
     return _legalize_cute_flash_compiler_seeds(config_spec, flash_seeds)
+
+
+def sm107_flash_leads(spec: ConfigSpec, seeds: Sequence[Config]) -> list[Config]:
+    """Try complementary SM107 schedules early in a short search.
+
+    At BF16 head width 128, compare flat and persistent launches of the
+    dense two-CTA resident body. For causal attention the CLC body won at
+    short lengths and the 16-head stateful body won at 4096 tokens.
+    At 4608 and 4864 tokens, the faster stateful schedule varied with batch
+    size. The eight-head schedule beat CLC at all four measured batch sizes,
+    so compare it with the 16-head schedule even in a two-trial search.
+    The sweep covered up to 8192 tokens. At longer lengths this order
+    holds wherever the locality heuristic still offers eight heads.
+    Keep the untuned default unchanged.
+    """
+    if spec.target_device_capability != (10, 7) or not spec.cute_flash_search_enabled:
+        return []
+    facts = spec.flash_facts
+    if (
+        facts.dtype != torch.bfloat16
+        or facts.head_dim != 128
+        or facts.head_dim_v is not None
+        or facts.kv_group != 1
+        or not facts.fast_math
+        or not facts.tmem_rowmax_compatible
+        or facts.has_list_walk
+        or facts.has_kv_tile_pruning
+        or facts.has_row_epilogue
+    ):
+        return []
+    leads: list[Config] = []
+
+    def add(parent: dict[str, object], changes: dict[str, object]) -> None:
+        for seed in seeds:
+            if not all(seed.get(k) == v for k, v in parent.items()):
+                continue
+            try:
+                candidate = spec.normalized_config(seed.config | changes)
+            except (InvalidConfig, BackendUnsupported):
+                continue
+            if all(candidate.get(k) == v for k, v in (parent | changes).items()):
+                leads.append(candidate)
+                return
+
+    if facts.is_causal and facts.standard_causal_output:
+        add(
+            {
+                FLASH_PIPELINE_FAMILY_KEY: "fa4",
+                FLASH_PERSISTENT_LOOP_KEY: "clc",
+                FLASH_EXP2_PACKET_KEY: _FLASH_CAUSAL_HD128_RESIDENT3_013_PREFETCH2_XU_EARLY_ACQUIRE_EXP2_PACKET,
+            },
+            {FLASH_KV_STAGE_KEY: 3, FLASH_ROWMAX_KEY: "tmem"},
+        )
+        if (
+            facts.causal_resident_compatible
+            and facts.num_bh is not None
+            and facts.num_bh >= 16
+        ):
+            add(
+                {
+                    FLASH_PIPELINE_FAMILY_KEY: "fa4",
+                    FLASH_SOFTMAX_LOWERING_KEY: "resident_stateful",
+                    FLASH_KV_STAGE_KEY: 3,
+                    FLASH_ROWMAX_KEY: "tmem",
+                    FLASH_SOFTMAX_REGS_KEY: 200,
+                },
+                {
+                    FLASH_CAUSAL_LPT_SWIZZLE_KEY: 16,
+                    FLASH_EARLY_PROLOGUE_LOADS_KEY: True,
+                    FLASH_ROW_SUM_SCHEDULE_KEY: "post_acquire",
+                },
+            )
+            # At 36 or more 128-token KV tiles, compare the two stateful
+            # schedules first. Reuse the narrower seed only where the
+            # locality heuristic already offers it. Keep CLC for a third trial.
+            if facts.num_kv is not None and facts.num_kv >= 36 and len(leads) == 2:
+                clc, wide = leads
+                narrow = wide.config | {
+                    FLASH_CAUSAL_LPT_SWIZZLE_KEY: 8,
+                    FLASH_SOFTMAX_REGS_KEY: 152,
+                    FLASH_EARLY_PROLOGUE_LOADS_KEY: False,
+                }
+                for seed in seeds:
+                    if (
+                        seed.get(FLASH_CAUSAL_LPT_SWIZZLE_KEY)
+                        != narrow[FLASH_CAUSAL_LPT_SWIZZLE_KEY]
+                        or seed.get(FLASH_SOFTMAX_REGS_KEY)
+                        != narrow[FLASH_SOFTMAX_REGS_KEY]
+                    ):
+                        continue
+                    try:
+                        candidate = spec.normalized_config(seed)
+                    except (InvalidConfig, BackendUnsupported):
+                        continue
+                    if candidate.config == narrow:
+                        return [seed, wide, clc]
+    elif not facts.is_causal and facts.standard_dense_output:
+        for persistent in (False, True):
+            add(
+                {
+                    FLASH_PIPELINE_FAMILY_KEY: "fa4_2cta",
+                    FLASH_SOFTMAX_LOWERING_KEY: "resident_value_graph",
+                    FLASH_KV_STAGE_KEY: 6,
+                },
+                {FLASH_PERSISTENT_KEY: persistent, FLASH_ROWMAX_KEY: "software"},
+            )
+    return leads
+
+
+def sm107_flash_kv_lead(spec: ConfigSpec, lead: Config) -> Config:
+    """Prefer a deeper KV pipeline for an SM107 stateful causal lead.
+
+    Reuse the query slots for output after the last QK read. Four stages
+    worked well for the eight-head schedule. Use five for the 16-head
+    schedule from 32 batch-heads. On smaller grids keep three, since
+    five lost at 16 batch-heads. Retain the original lead if the resolver
+    cannot realize exactly the two requested changes.
+    """
+    facts = spec.flash_facts
+    if not facts.is_causal or facts.num_kv is None or facts.num_kv < 32:
+        return lead
+    try:
+        # The locality seed may be sparse. Read its canonical values.
+        parent = spec.normalized_config(lead)
+        if parent.get(FLASH_SOFTMAX_LOWERING_KEY) != "resident_stateful":
+            return lead
+        width = parent.get(FLASH_CAUSAL_LPT_SWIZZLE_KEY)
+        if width == 8:
+            depth = 4
+        elif width == 16 and facts.num_bh is not None and facts.num_bh >= 32:
+            depth = 5
+        else:
+            return lead
+        requested = parent.config | {
+            FLASH_O_OVER_Q_KEY: True,
+            FLASH_KV_STAGE_KEY: depth,
+        }
+        candidate = spec.normalized_config(requested)
+    except (InvalidConfig, BackendUnsupported):
+        return lead
+    return candidate if candidate.config == requested else lead
 
 
 def prepare_config_generation_overrides(

@@ -1873,25 +1873,52 @@ def _matmul_operator_gemm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return out
 
 
-def _dot_without_acc_gemm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+def _halved_dot_gemm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     m, k = a.size()
     _, n = b.size()
     out = torch.empty([m, n], dtype=torch.float32, device=a.device)
     for tile_m, tile_n in hl.tile([m, n]):
         acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
         for tile_k in hl.tile(k):
-            acc = acc + hl.dot(a[tile_m, tile_k], b[tile_k, tile_n])
+            acc = acc + 0.5 * hl.dot(a[tile_m, tile_k], b[tile_k, tile_n])
         out[tile_m, tile_n] = acc
     return out
 
 
 def test_dot_without_an_accumulator_keeps_staging_an_m_major_a() -> None:
     # ``hl.dot`` without ``acc=`` decodes to no MMA the producer's proof
-    # accepts, so the host stages A as before.
+    # accepts, so the host stages A as before. (A dot that is added as it is gets
+    # an accumulator: ``plain_products``.)
     a, b, _ = _x_transposed_args(1018, 128)
-    bound = _bind(_dot_without_acc_gemm, a, b)
+    bound = _bind(_halved_dot_gemm, a, b)
     assert not bound.config_spec.tcgen05.cp_async_a_unstaged
     assert _staging_statements(bound) != []
+
+
+@pytest.mark.parametrize(
+    ("rows", "inner", "columns"),
+    [
+        # B is small, and A takes it along where TMA loads both.
+        (500_000, 256, 42),
+        # B is copied for its own size.
+        (8192, 4096, 130),
+    ],
+)
+def test_a_dot_without_an_accumulator_keeps_the_rows_that_a_partial_tile_needs(
+    rows: int, inner: int, columns: int
+) -> None:
+    # No tcgen05 program takes this kernel. The warp MMAs do, but in rows of whole
+    # 16-byte packets they have no partial last tile, so that a copy of B left the
+    # kernel to plain loops.
+    a = torch.empty((rows, inner), device=CPU_DEVICE)
+    b = torch.empty((inner, columns), device=CPU_DEVICE)
+    with patch_cute_mma_support(default_cute_mma_support(tcgen05_tf32=True)):
+        bound = _bind(_halved_dot_gemm, a, b, dot_precision="tf32")
+        assert not _staging_statements(bound)
+        seeds = bound.config_spec.compiler_seed_configs
+        assert any(seed.config["cute_mma_dag"] != "off" for seed in seeds)
+        # The accumulator's sum is a tcgen05 GEMM, whose operands TMA loads.
+        assert _staging_statements(_bind(_ordinary_gemm, a, b, dot_precision="tf32"))
 
 
 def test_matmul_operator_keeps_staging_an_m_major_a() -> None:

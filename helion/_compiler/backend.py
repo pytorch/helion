@@ -2042,9 +2042,10 @@ class Backend(abc.ABC):
         apart (``BaseSearch._prefer_backend_preference_within_tolerance``):
         lower wins, equal ranks keep the faster config.  For what a config
         costs or saves outside the kernel's own isolated timing; the default
-        prefers nothing.  ``source`` renders the finalist's generated module
-        on demand (the rendered kernel, not the config's keys, says which
-        lowering a config took).  A class method: the search reaches it
+        prefers nothing.  ``source`` gives the finalist's generated module on
+        demand, the one that the search timed or else a new render (the
+        rendered kernel, not the config's keys, says which lowering a config
+        took).  A class method: the search reaches it
         through the backend's registered name (``Settings.backend``), without
         an instance.
         """
@@ -2596,6 +2597,10 @@ class Backend(abc.ABC):
 
         combine_fn = get_reduction_combine_fn(reduction_type, dtype)
         return str(combine_fn(acc, val))
+
+    def float_sum_with_identity(self, value: str) -> str:
+        """Include the positive-zero start value of a floating sum."""
+        return value
 
     def reduction_expr(
         self,

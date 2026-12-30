@@ -100,7 +100,7 @@ from ..runtime_tensor_guards import _tensor_alias_sources
 from ..runtime_tensor_guards import register_tensor_alias_specializations
 from ..runtime_tensor_guards import runtime_tensors_have_disjoint_storage
 from ..type_info import TensorType
-from ..zero_fill_kernels import STAGE_COPY_KERNEL_PREFIX
+from ..zero_fill_kernels import helper_kernel_names
 from ..zero_fill_kernels import stage_copy_kernel_name
 from . import mma_support
 from ._ast_pass_utils import name_assignment
@@ -664,6 +664,30 @@ def _matmuls_are_zero_seeded_mmas(host: HostFunction) -> bool:
         ):
             return False
     return True
+
+
+def _uses_a_dot_itself(host: HostFunction, local_names: set[str]) -> bool:
+    """Whether the kernel has the product of an ``hl.dot`` without an accumulator, to add
+    it or for anything else. No tcgen05 program takes such a kernel, where the dot of a
+    plain product has got an accumulator before (``plain_products``)."""
+
+    def accumulates(call: ast.Call) -> bool:
+        # (``*args`` and ``**options`` may hold one.)
+        given = [
+            *(arg for arg in call.args[:2] if isinstance(arg, ast.Starred)),
+            *call.args[2:3],
+            *(k.value for k in call.keywords if k.arg in ("acc", None)),
+        ]
+        return any(
+            not (isinstance(acc, ast.Constant) and acc.value is None) for acc in given
+        )
+
+    return any(
+        isinstance(node, ast.Call)
+        and _global_value(node.func, host, local_names) is hl.dot
+        and not accumulates(node)
+        for node in ast.walk(ast.Module(body=host.body, type_ignores=[]))
+    )
 
 
 def _cp_async_lhs_names(
@@ -1388,6 +1412,20 @@ def stage_unaligned_matmul_operands(host: HostFunction) -> bool:
                     disjoint_stageable.append(name)
                     checked_disjoint = True
             stageable = disjoint_stageable
+    # (With more than one product, as attention has them, other programs may take it.)
+    if off_tcgen05 := len(matmuls) == 1 and _uses_a_dot_itself(host, local_names):
+        # No TensorMap reads a copy. The warp MMAs load a copy in 16-byte packets,
+        # and take a partial last tile of 42 FP32 or 130 BF16 columns only from the
+        # rows as they are (``ragged_root_axes``): with a copy of its B,
+        # 500000 x 256 x 42 had no tensor-core config.
+        stageable = [
+            name
+            for name in stageable
+            if tensors[name].size(-1)
+            * tensors[name].element_size()
+            % _TMA_ALIGNMENT_BYTES
+            == 0
+        ]
     eager = [name for name in stageable if stages_by_default(tensors[name].numel())]
     # A left for the cp.async producer that would have been padded: the
     # producer's envelope is then the only fast one (``validate_cp_async_a_config``).
@@ -1411,6 +1449,7 @@ def stage_unaligned_matmul_operands(host: HostFunction) -> bool:
         name
         for names in paired
         if len(matmuls) == 1
+        and not off_tcgen05
         and not (
             tensors[names[0]].ndim == 3 and _stores_batch_in_both_orders(host, tensors)
         )
@@ -1881,26 +1920,24 @@ def _materialize_negative_view(owner: str, target: str) -> str:
     )
 
 
-def staged_copy_launches(host_def: ast.stmt) -> int:
-    """How many kernels a host function with staging copies launches per call,
-    0 without copies. The timers read the copies and the GEMM as a unit then.
-    Without this count they include the gap between two launches on the host. A
-    zero-filled output can add a launch of its own:
+def launches_with_helpers(host_def: ast.stmt, kernel_name: str) -> int:
+    """Count a launch and its staging copies and dependent zero fills.
 
-        _launcher(_helion_stage_copy_0_helion_mm, (7,), x, x_staged, ...)
-        _launcher(_helion_zero_fill_0_helion_mm, ...)
-        _launcher(_helion_mm, (64,), x, w, out, block=(32, 6, 1))
+    Each helper runs once per call. A fill with a dynamic size can fall
+    back to a memset, which still precedes the main launch. Use the same
+    name check as precompilation so a user kernel named zero_fill_demo
+    or stage_copy_demo never counts as its own helper.
     """
-    kernels = [
-        ast.unparse(node.args[0])
+    launched = {
+        node.args[0].id: None
         for node in ast.walk(host_def)
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
         and node.func.id == "_launcher"
-    ]
-    copies = any(name.startswith(STAGE_COPY_KERNEL_PREFIX) for name in kernels)
-    # KNOWN_GAPS: cute-zero-fill-launches-without-a-copy-are-not-counted
-    return len(kernels) if copies else 0
+        and node.args
+        and isinstance(node.args[0], ast.Name)
+    }
+    return 1 + len(helper_kernel_names(launched, kernel_name))
 
 
 def lower_host_staged_copies(

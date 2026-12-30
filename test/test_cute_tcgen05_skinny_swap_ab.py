@@ -177,14 +177,14 @@ def _bf16_hl_dot_mm(
 
 
 @helion.kernel(backend="cute", static_shapes=True)
-def _bf16_hl_dot_no_acc(x: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+def _bf16_halved_hl_dot(x: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     m, k = x.size()
     _, n = b.size()
     out = torch.empty([m, n], dtype=x.dtype, device=x.device)
     for tile_m, tile_n in hl.tile([m, n]):
         acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
         for tile_k in hl.tile(k):
-            acc = acc + hl.dot(x[tile_m, tile_k], b[tile_k, tile_n])
+            acc = acc + 0.5 * hl.dot(x[tile_m, tile_k], b[tile_k, tile_n])
         out[tile_m, tile_n] = acc.to(x.dtype)
     return out
 
@@ -381,7 +381,7 @@ def test_dense_swap_ab_search_eligibility_and_seeds() -> None:
             )
         )
         assert surface.dense_swap_ab_search_enabled(bf16_dot_bound.config_spec.tcgen05)
-        no_acc_bound = _bf16_hl_dot_no_acc._bind_isolated(
+        no_acc_bound = _bf16_halved_hl_dot._bind_isolated(
             (
                 torch.empty((16, 256), dtype=torch.bfloat16),
                 torch.empty((256, 256), dtype=torch.bfloat16).T,

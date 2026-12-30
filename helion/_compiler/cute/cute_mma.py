@@ -9246,10 +9246,15 @@ def _row_view_bind_is_seeded(
     ) <= target_facts.per_cta_smem_capacity_bytes(env.device)
 
 
-def _row_view_tensors_on_one_device(env: CompileEnvironment) -> bool:
+def _row_view_tensors_on_one_device(
+    env: CompileEnvironment, host_function: HostFunction | None = None
+) -> bool:
     """Whether every tensor of the bind is on one device: the tensor
     arguments of the kernel and the tensors its host code forms.  Asked of
-    a view that stores no program, which has a generic lowering to keep.
+    a view that stores no program, which has a generic lowering to keep,
+    and of the SM107 default over plain device offsets, which names the
+    bind's ``host_function``: a direct call of the seed ranking
+    (``compiler_seed_configs``) has none current.
 
     A conservative exclusion made when the bind is created.  The launch of
     a device worklist refuses a tensor that it is given on another device
@@ -9283,8 +9288,10 @@ def _row_view_tensors_on_one_device(env: CompileEnvironment) -> bool:
     on both devices. Its kernel stays the same native candidate in both
     orders (a call with a tensor on another device is refused at its
     launch, and the next one-device call runs)."""
+    if host_function is None:
+        host_function = HostFunction.current()
     devices = {tensor.device for tensor in env.input_sources}
-    devices.update(tensor.device for tensor in HostFunction.current().tensor_to_origin)
+    devices.update(tensor.device for tensor in host_function.tensor_to_origin)
     return len(devices) == 1
 
 
@@ -28372,6 +28379,10 @@ def _worklist_names_layout_type(plan: Tcgen05PipelinePlan) -> bool:
       prologue computes each group's signed start and extent from the entries;
     - an N,M ring past seven stages
       (``TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES``);
+    - every device worklist on an SM107 bind with the physical K128
+      proof, including explicit configurations. The search can change
+      the CTA count and K fusion while keeping the worklist seeded
+      by ``sm107_grouped_offsets_seeds``;
     - a row tile above 128 rows on a buffer whose tile the heuristic
       reopened to the CTA pair
       (``CuteTcgen05Config.grouped_offset_m_pair_reopened``). On a scalar-
@@ -28432,6 +28443,11 @@ def _worklist_names_layout_type(plan: Tcgen05PipelinePlan) -> bool:
     ):
         return True
     state = CompileEnvironment.current().config_spec.tcgen05
+    if (
+        state.config_spec.target_device_capability == (10, 7)
+        and state.grouped_ab_k_fusion_supported
+    ):
+        return True
     from ..device_function import DeviceFunction
 
     proof = plan.rhs_rank3_grouped_proof
@@ -41752,9 +41768,15 @@ def _mma_impl_matches_problem_shape(
     is_tf32 = input_dtype == torch.float32 and cute_fp32_dot_uses_tf32()
     # tf32 needs bn >= 32: the (128, 8|16) tf32 epilogue corrupts inside the
     # CUTLASS tmem/epilogue-tile helpers (bn is power-of-two constrained, so
-    # 32 closes the whole unsafe set); narrower fp32 tiles keep the exact
+    # 32 closes the unsafe set of one CTA); narrower fp32 tiles keep the exact
     # universal/SIMT lowering.
     min_n = 16 if is_fp8 else (32 if is_tf32 else 8)
+    if is_tf32 and _tcgen05_use_2cta_instrs(
+        bm=bm, cluster_m=tcgen05_cluster_m, input_dtype=input_dtype
+    ):
+        # A pair of CTAs needs twice that: its tile of 256 x 32 stored zeros on
+        # GB300, at every size.
+        min_n = 64
     n_multiple = 16 if is_fp8 else 8
     if (
         (

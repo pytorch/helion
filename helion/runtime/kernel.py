@@ -6818,6 +6818,14 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                             self._rank_deferred_compiler_seeds, device_ir, other_args
                         )
                     )
+                # Grid floors are chosen before ranking and also with
+                # heuristics disabled. When visible devices differ in SM
+                # count the extra fact also partitions disk and AOT keys.
+                grid_facts: frozenset[CompilerHeuristicSpecializationFact] = (
+                    frozenset({"device_num_sm"})
+                    if self.config_spec.grid_needs_device_key()
+                    else frozenset()
+                )
                 self._compiler_seed_specialization_extractors = (
                     _compiler_seed_specialization_extractors(
                         compiler_seed_specialization_facts(
@@ -6827,7 +6835,8 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                             else waiting,
                             self.env,
                         )
-                        | self.env.compiler_fact_specialization_facts,
+                        | self.env.compiler_fact_specialization_facts
+                        | grid_facts,
                         self.settings.persistent_reserved_sms,
                         static_shapes=self.settings.static_shapes,
                         constexpr_params=kernel._constexpr_params,

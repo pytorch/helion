@@ -564,7 +564,7 @@ def test_a_load_without_a_mask_along_an_axis_reads_all_of_it() -> None:
     # place is column 24, and it is row 0 as well, which the other lanes read.
     code = _code(
         dot,
-        _args(y=12, x=176, r=24, gap=16),
+        _args(y=12, x=144, r=24, gap=16),
         block_sizes=[2, 16],
         num_threads=[1, 16, 8],
         reduction_loops=[32],
@@ -579,7 +579,7 @@ def test_a_load_without_a_mask_along_an_axis_reads_all_of_it() -> None:
 def test_a_lane_that_never_reads_bounds_the_image() -> None:
     # 24 rows in passes of 16: the second lane of the last threads starts at row 24 or
     # behind it in every pass, and the box has 32 rows.
-    a, b, out = _args(y=1, x=176, r=24, gap=4, dtype=torch.float32)
+    a, b, out = _args(y=1, x=144, r=24, gap=4, dtype=torch.float32)
     code = _code(
         column_dot,
         (b.mT, a.mT, out),
@@ -897,7 +897,7 @@ def _seeds(kernel: Any, args: tuple[torch.Tensor, ...]) -> list[dict[str, object
 def test_the_seeds_stage_the_transposed_tensor(
     dtype: torch.dtype, r: int, count: int
 ) -> None:
-    args = _args(y=16, x=2000, r=r, gap=16, dtype=dtype)
+    args = _args(y=16, x=1200, r=r, gap=16, dtype=dtype)
     with cpu_render_target(reduction_smem_budget_bytes=232448):
         bound = cpu_bind(dot, args)
         spec = bound.config_spec
@@ -919,7 +919,7 @@ def test_the_seeds_stage_the_transposed_tensor(
 
 
 def test_the_seeds_read_packets_along_the_axis_of_most_tensors() -> None:
-    a, b, out = _args(y=16, x=2000)
+    a, b, out = _args(y=16, x=1200)
     along_sum = _seeds(three, (a, a.clone(), b, out))
     along_x = _seeds(three, (a, b, b.clone(), out))
     assert along_sum[0]["cute_vector_widths"] == [8, 1, 1]
@@ -932,12 +932,12 @@ def test_the_seeds_read_packets_along_the_axis_of_most_tensors() -> None:
 
 
 def test_the_seeds_fit_the_kernel() -> None:
-    a, b, out = _args(y=16, x=2000)
+    a, b, out = _args(y=16, x=1200)
     seed = _seeds(dot, (a, b, out))[0]
     assert seed["cute_vector_widths"] == [8, 1, 1]
     assert seed["cute_reduction_reloads"] == ["register"]
     # Slices of 100 bf16 values do not end with a packet.
-    seed = _seeds(dot, _args(y=16, x=2000, r=100))[0]
+    seed = _seeds(dot, _args(y=16, x=1200, r=100))[0]
     assert seed["cute_vector_widths"] == [1, 1, 1]
     # 8 threads with four elements each: no register takes four int8 of a packet.
     seed = _seeds(dot, (a.to(torch.int8), b, out))[0]
@@ -945,18 +945,18 @@ def test_the_seeds_fit_the_kernel() -> None:
     # No tile is twice as wide as the output, no thread has less than a value.
     seeds = _seeds(dot, _args(y=16, x=20))
     assert {s["block_sizes"][1] for s in seeds} == {16, 32}  # type: ignore[index]
-    seeds = _seeds(dot, _args(y=16, x=2000, r=48))
+    seeds = _seeds(dot, _args(y=16, x=1200, r=48))
     assert max(s["num_threads"][2] for s in seeds) == 64  # type: ignore[index]
     # Two sums, over 128 and over 96 values: a seed has threads and a pass for one.
-    c = torch.empty(16, 2000, 96, dtype=torch.bfloat16)
+    c = torch.empty(16, 1200, 96, dtype=torch.bfloat16)
     assert not _seeds(dot_and_a_shorter_sum, (a, b, c, out))
     # Two axes that transposed tensors are contiguous along.
-    along_y = torch.empty(128, 2000, 16, dtype=torch.bfloat16).permute(2, 1, 0)
+    along_y = torch.empty(128, 1200, 16, dtype=torch.bfloat16).permute(2, 1, 0)
     assert not _seeds(three, (a, b, along_y, out))
 
 
 def test_weights_are_no_tensor_to_load_in_packets_beside_the_image() -> None:
-    a, b, out = _args(y=16, x=2000)
+    a, b, out = _args(y=16, x=1200)
     weight = torch.empty(16, 128, dtype=torch.bfloat16)
     seeds = _seeds(three_and_weights, (a, b, b.clone(), weight, out))
     # Two transposed tensors and one along the sum: packets along ``tile_x`` first.
@@ -964,7 +964,7 @@ def test_weights_are_no_tensor_to_load_in_packets_beside_the_image() -> None:
 
 
 def test_a_search_can_leave_the_image_for_packets_along_x() -> None:
-    a, b, out = _args(y=16, x=2000, gap=16)
+    a, b, out = _args(y=16, x=1200, gap=16)
     bound = _bound(dot, (a, b, out))
     spec = bound.config_spec
     bundle, *others = spec.search_surface.heuristic_search_policy(spec).bundles
@@ -1018,7 +1018,7 @@ def test_a_seed_whose_image_does_not_fit_reads_without_one(
     # The seeds with packets along x take images of 64, 32 and 16 rows. At 384 bf16
     # values 64 rows are all of the 48 KiB of a block, which has partials of the sum,
     # too, and at 768 so are 32.
-    a, b, out = _args(y=16, x=2000, r=r)
+    a, b, out = _args(y=16, x=1200, r=r)
     bound = _bound(three, (a, b, b.clone(), out))
     seeds = [
         seed
@@ -1035,12 +1035,12 @@ def test_a_seed_whose_image_does_not_fit_reads_without_one(
 
 def test_no_option_for_a_kernel_with_a_second_loop() -> None:
     # Each loop is a branch of the threads, in which the pass stages nothing.
-    args = _args(y=16, x=2000)
+    args = _args(y=16, x=1200)
     assert not _bound(dot_in_two_loops, args).config_spec.cute_transposed_sum_sites
 
 
 def test_no_seed_opens_the_sink_where_only_an_output_is_transposed() -> None:
-    a, b, out = _args(y=16, x=2000)
+    a, b, out = _args(y=16, x=1200)
     args = (a, a.clone(), b, out)
     bound = _bound(rows_and_their_sum, args)
     assert bound.config_spec.cute_transposed_sum_sites
@@ -1066,7 +1066,7 @@ def test_no_option_for_tensors_that_the_image_does_not_take() -> None:
 def test_an_unversioned_bundle_gets_no_image() -> None:
     # It launches the code for inputs at any address, and the packets that fill the
     # image need the one of the binding.
-    bound = _bound(dot, _args(y=16, x=2000, r=128))
+    bound = _bound(dot, _args(y=16, x=1200, r=128))
     spec = bound.config_spec
     seeds = [s for s in spec.compiler_seed_configs if s.config.get("cute_staged_load")]
     assert seeds

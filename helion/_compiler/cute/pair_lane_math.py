@@ -8,7 +8,8 @@ fp32 FMAs, adds or multiplies as one instruction (``FFMA2``, ``FADD2``,
 fp32 ``exp`` is eight instructions and the exact-division fast path three;
 two lanes at once take twelve and three.
 
-Every lane's result stays bit for bit what the scalar code computes:
+Every lane's result stays bit for bit what the scalar code computes, but for the choice
+of the product that a sum fuses (KNOWN_GAPS.md, cute-pair-lane-math-changes-last-bits):
 
 - ``cute.math.exp(x)`` lowers to libdevice's ``__nv_expf``;
   ``_cute_exp_f32x2_parts`` (``device.ptx``) runs that sequence on both lanes
@@ -114,6 +115,11 @@ scalar; what the syntax cannot show is assumed, and listed last.
   arm of a selection, an item of a display, an argument of a call) or by
   what the kernel puts into a container whose elements may be written;
   and every name bound to what may be one of those, hold it or reach it.
+  So nothing pairs that reads a value loaded in its lane.  That holds as well
+  for a row's operand that ``hoist_vector_broadcast_loads`` loads ahead of the
+  lanes, although the lane only selects it then: ``x + p`` gains nothing from
+  its packed form (measured on sm_100), and another packed operation in the
+  loop can move the last bits of a sum of two products.
 - The parameters.  ``constexpr_parameters`` are the ``cutlass.Constexpr``
   ones, constants when the kernel is traced; the others are runtime
   values, tensors among them, two of which may be one tensor.  No
@@ -467,6 +473,7 @@ def pair_lane_math(
     constants: Mapping[str, int] | None = None,
     parameters: frozenset[str] | None = None,
     constexpr_parameters: frozenset[str] = frozenset(),
+    hoisted: frozenset[str] = frozenset(),
 ) -> list[ast.stmt]:
     """Pair the exps, log1ps, exact divisions and fp32 arithmetic of the V-loops in
     ``body``; ``tensor_dtypes`` maps tensor arguments to their element types
@@ -477,7 +484,9 @@ def pair_lane_math(
     any other name ``body`` reads but never assigns is such a constant, of
     unknown value, and so is each of the ``constexpr_parameters`` (the
     ``cutlass.Constexpr`` ones among ``parameters``).  The other parameters
-    are runtime values, which may alias each other.  ``body`` is returned
+    are runtime values, which may alias each other.  ``hoisted`` names the lanes'
+    values that ``hoist_vector_broadcast_loads`` loads ahead of their loop (module
+    docstring, "What moves").  ``body`` is returned
     as it is unless it is in the forms the module docstring gives."""
     if (
         fast_math
@@ -554,6 +563,7 @@ def pair_lane_math(
         taken,
         integers,
         unpacked=_unpacked(body, walked),
+        hoisted=hoisted,
     )
     # Every container outside the input's forms counts as escaped.
     followed, storage, accounted = _followed_containers(
@@ -661,6 +671,8 @@ class _Definitions:
     # The names bound by an unpacking or a loop, each with the values or
     # iterators it is bound from (``_unpacked``).
     unpacked: dict[str, list[ast.expr]] = dataclasses.field(default_factory=dict)
+    # The lanes' names for values loaded ahead of their loop (``pair_lane_math``).
+    hoisted: frozenset[str] = frozenset()
     # What each name may be as a constant, filled as it is asked
     # (``_Kinds.constants``).
     summaries: dict[str, frozenset[str]] = dataclasses.field(default_factory=dict)
@@ -4304,6 +4316,7 @@ def _pair_lanes(
         for name in _readable_containers(body, stored, definitions)
     }
     storage_b = {renames.get(name, name) for name in definitions.storage}
+    loaded = {defs[name] for name in definitions.hoisted & defs.keys()}
 
     result: list[ast.stmt] = []
     next_a = 0
@@ -4323,7 +4336,7 @@ def _pair_lanes(
         moved = closure - done_b - products
         # The paired call itself runs early too: it must not read a running
         # value either.
-        if not all(
+        if not loaded.isdisjoint(moved) or not all(
             _movable(lane_b[i], carried, readable_b, storage_b) for i in moved | {index}
         ):
             continue

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections import Counter
+from contextlib import ExitStack
 import re
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -9,6 +11,9 @@ import torch
 
 import helion
 from helion import exc
+from helion._compiler.cute import fuse_two_pass_loads
+from helion._compiler.cute import hoist_lane_invariant_loads
+from helion._compiler.device_function import DeviceFunction
 from helion._compiler.reduction_strategy import ReductionStrategy
 from helion._compiler.tile_dispatch import TileStrategyDispatch
 from helion._testing import DEVICE
@@ -804,6 +809,43 @@ def test_root_loops_over_one_block_ask_for_the_thread_axes_once_each() -> None:
     axes_of_six, layouts_of_six = calls(_six_fills, 6)
     assert 0 < axes_of_six <= 2 * axes_of_three
     assert 0 < layouts_of_six == layouts_of_three
+
+
+def test_the_passes_read_the_whole_kernel_as_often_for_six_root_loops() -> None:
+    """The passes that turn a tile into packets come to each root loop. While some of them
+    read the whole kernel each time, 127 zero fills took 250 s to render under 32 configs
+    of a search, and 129 s since."""
+
+    def questions(kernel: helion.Kernel, roots: int) -> Counter[str]:
+        asked: Counter[str] = Counter()
+        bound = cpu_bind(kernel, tuple(torch.empty(8192) for _ in range(roots)))
+        config = bound.config_spec.normalized_config(
+            helion.Config(block_sizes=[512], num_threads=[128], cute_vector_widths=[4])
+        )
+
+        def counted(name: str, answer: Callable[..., object]) -> Callable[..., object]:
+            def ask(*args, **kwargs):
+                asked[name] += 1
+                return answer(*args, **kwargs)
+
+            return ask
+
+        with ExitStack() as patches:
+            for owner, name in (
+                (hoist_lane_invariant_loads, "_names_read_outside"),
+                (fuse_two_pass_loads, "_jumps"),
+                (DeviceFunction, "proven_disjoint_tensor_pairs"),
+            ):
+                ask = counted(name, getattr(owner, name))
+                patches.enter_context(patch.object(owner, name, ask))
+            source = bound.to_code(config)
+        assert source.count("_cute_store_u32_vec(") == roots
+        return asked
+
+    three, six = questions(_three_fills, 3), questions(_six_fills, 6)
+    assert six == three
+    # No loop has a load that a table could hold.
+    assert not six["_names_read_outside"]
 
 
 def test_a_sibling_loop_sits_above_its_reduction() -> None:

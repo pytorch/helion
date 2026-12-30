@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import re
 import textwrap
 
 import pytest
@@ -31,8 +32,12 @@ def _run_pass(
     disjoint: set[frozenset[str]] | None = None,
     constexpr_values: dict[str, int] | None = None,
     launch: LaunchExtents | None = None,
+    repeated: int | None = None,
 ) -> str:
+    """``repeated``: the statement that also stands at the end, as the same object."""
     tree = ast.parse(textwrap.dedent(source))
+    if repeated is not None:
+        tree.body.append(tree.body[repeated])
     counter = 0
 
     def new_var(prefix: str) -> str:
@@ -62,6 +67,27 @@ def _run_pass(
         new_var=new_var,
     )
     return ast.unparse(ast.Module(body=rewritten, type_ignores=[]))
+
+
+@pytest.mark.parametrize("repeated", [None, 1])
+def test_a_name_that_a_branch_rebinds_loses_its_bounds(repeated: int | None) -> None:
+    """``base`` is 0 or 2**32 at the load. Under the bounds of the first the pass would
+    divide ``cutlass.Uint32(base)``, which is 0 for both."""
+    source = """
+    base = cutlass.Int64(0)
+    if flag:
+        base = cutlass.Int64(4294967296)
+    for v in cutlass.range_constexpr(2):
+        offsets = base + cutlass.Int64(v)
+        value = (in1.iterator + (offsets // 3 % 2)).load()
+        (out0.iterator + v).store(cutlass.BFloat16(value))
+    """
+    out = _run_pass(source, repeated=repeated)
+    assert "cutlass.Uint32(base)" not in out
+    # Without the branch it does.
+    lines = [line for line in source.split("\n") if "flag" not in line]
+    lines = [line for line in lines if "4294967296" not in line]
+    assert "cutlass.Uint32(base)" in _run_pass("\n".join(lines))
 
 
 def test_form_b_hoists_above_blocked_outer_lane_loop() -> None:
@@ -431,6 +457,118 @@ def _bcast_3d_kernel(
     for tz, ty, tx in hl.tile(a0.shape):
         x = a0[tz, ty, tx].to(torch.float32)
         out0[tz, ty, tx] = ((x - p1[ty]) * p2[ty]).to(torch.bfloat16)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _exp_rows(
+    a: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor, out: torch.Tensor
+) -> None:
+    for tz, ty, tx in hl.tile(a.shape):
+        value = torch.exp(a[tz, ty, tx].to(torch.float32))
+        out[tz, ty, tx] = (value * scale[ty] + shift[ty]).to(out.dtype)
+
+
+# A flattened tile of 16 values a thread, in packets of 8.
+_FLAT = {
+    "block_sizes": [4, 16, 64],
+    "num_threads": [1, 4, 64],
+    "cute_vector_widths": [1, 1, 8],
+    "flatten_loops": [True],
+}
+
+
+def test_paired_lanes_keep_the_hoist() -> None:
+    """``cute_pair_lane_math``, on by default, numbers the lanes ``2 * pair`` and
+    ``2 * pair + 1``: the hoist runs first, and the pair reads what it loaded.  The
+    division by the row's length stays out of the lane loop, as with scalar lanes."""
+    args = (
+        torch.empty((128, 2048, 49), dtype=torch.bfloat16, device=_META),
+        torch.empty((2048,), device=_META),
+        torch.empty((2048,), device=_META),
+        torch.empty((128, 2048, 49), dtype=torch.bfloat16, device=_META),
+    )
+    bound = cpu_bind(_exp_rows, args, capability=(10, 0))
+    paired = bound.to_code(helion.Config(**_FLAT))
+    scalar = bound.to_code(helion.Config(**_FLAT, cute_pair_lane_math=False))
+    assert "= _cute_exp_f32x2_parts(" in paired
+    assert "cute.math.exp(" in scalar
+    for code in (paired, scalar):
+        assert code.count("// cutlass.Uint32(49)") == 1
+        assert code.index("_straddle_q0 =") < code.index("for vec_lane")
+    # Each lane of a pair asks for itself whether it lies in the second row.
+    pair = "vec_lane_0_1_2_pair"
+    for lane in (f"2 * {pair})", f"(2 * {pair} + 1))"):
+        assert f">= cutlass.Int32(49 - {lane}" in paired
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _shifted_rows(
+    a: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor, out: torch.Tensor
+) -> None:
+    for tz, ty, tx in hl.tile(a.shape):
+        value = a[tz, ty, tx]
+        out[tz, ty, tx] = (value + shift[ty]) * 2.0 + value * scale[ty]
+
+
+def test_what_reads_a_hoisted_operand_stays_scalar() -> None:
+    """``value + shift`` packed beside the last sum would change which of its two
+    products that sum fuses, and so its last bits (KNOWN_GAPS.md,
+    cute-pair-lane-math-changes-last-bits).  It stayed scalar while each lane loaded
+    ``shift`` itself."""
+    args = (
+        torch.empty((128, 2048, 49), device=_META),
+        torch.empty((2048,), device=_META),
+        torch.empty((2048,), device=_META),
+        torch.empty((128, 2048, 49), device=_META),
+    )
+    bound = cpu_bind(_shifted_rows, args, capability=(10, 0))
+    tile = {
+        "block_sizes": [4, 16, 64],
+        "num_threads": [1, 4, 64],
+        "cute_vector_widths": [1, 1, 4],
+        "flatten_loops": [True],
+        "cute_proven_bounds": True,
+    }
+    paired, scalar = (
+        bound.to_code(helion.Config(**tile, cute_pair_lane_math=on))
+        for on in (True, False)
+    )
+    assert "_straddle_q0 =" in paired
+    assert "_packed_f32x2(" not in paired
+    assert paired.count("for vec_lane_0_1_2 in") == scalar.count(
+        "for vec_lane_0_1_2 in"
+    )
+
+
+def test_a_hoisted_load_keeps_its_address_as_written() -> None:
+    """Each offset moves the pointer by itself: the sum of two Int32 offsets that fit
+    may wrap (``in1[1, y]`` of a tensor whose rows lie almost 2**31 elements apart)."""
+    offsets = (
+        "cutlass.Int32(1) * cutlass.Int32(in1.layout.stride[0])",
+        "cutlass.Int32({}) * cutlass.Int32(in1.layout.stride[1])",
+    )
+    address = "in1.iterator + " + " + ".join(offsets)
+    code = _run_pass(
+        f"""
+    offsets_base = cutlass.Int32(cute.arch.thread_idx()[0]) * 8
+    vals = []
+    for vec_lane in cutlass.range_constexpr(8):
+        offsets = offsets_base + cutlass.Int32(vec_lane)
+        row = cutlass.Int32(cutlass.Uint32(offsets) // cutlass.Uint32(49))
+        tmp1 = ({address.format("row")}).load()
+        vals.append(cutlass.BFloat16(tmp1).bitcast(cutlass.Uint16))
+    _cute_store_u16_vec(out0.iterator + cutlass.Int32(offsets_base), vals)
+    """,
+        tensors={
+            "in1": torch.empty((2, 2048), device=_META),
+            "out0": torch.empty((2048, 49), dtype=torch.bfloat16, device=_META),
+        },
+        disjoint={frozenset(("in1", "out0"))},
+    )
+    # (the names end in a number: ``_straddle_row_0_5``)
+    code = re.sub(r"(_straddle_row_[01])_\d+", r"\1", code)
+    for row in ("_straddle_row_0", "_straddle_row_1"):
+        assert f"({address.format(row)}).load()" in code
 
 
 def test_codegen_e2e_vector_widths_and_policy_hints() -> None:

@@ -220,9 +220,10 @@ def _freeze_definition(
 
 
 def _needed_definition_names(
-    statements: list[ast.stmt], required_names: set[str]
+    statements: list[ast.stmt], required_names: set[str], *, nested: bool = False
 ) -> set[str]:
-    """Close the requested names over all possible assignment dependencies."""
+    """Close the requested names over all possible assignment dependencies: those of
+    ``statements``, and with ``nested`` those of the statements inside them."""
     dependencies: dict[str, set[str]] = {}
     needed = set(required_names)
     for statement in statements:
@@ -230,6 +231,14 @@ def _needed_definition_names(
         # absent from the requested expressions. Their referents are needed by
         # the normal invalidation below, e.g. alias = source; alias[0] = value.
         needed.update(_mutated_value_roots(statement))
+    if nested:
+        statements = [
+            node
+            for statement in statements
+            for node in ast.walk(statement)
+            if isinstance(node, ast.stmt)
+        ]
+    for statement in statements:
         for name, value in _single_name_definitions([statement]).items():
             dependencies.setdefault(name, set()).update(
                 ReadWrites.from_ast(value).reads
@@ -250,6 +259,7 @@ def _definition_snapshots(
     admit: Callable[[str, ast.expr], bool] | None = None,
     written_aliases: Callable[[set[str]], set[str]] | None = None,
     entry: dict[str, ast.expr] | None = None,
+    closed: bool = False,
 ) -> list[dict[str, ast.expr]] | None:
     """Return the definitions dominating each top-level statement.
 
@@ -260,9 +270,10 @@ def _definition_snapshots(
     ``admit`` (name, value) decides which assignments are recorded at all; a
     rejected one still ends the name's earlier definition, and the name stays
     opaque in the definitions frozen after it.  ``entry`` holds definitions of
-    an enclosing scope that are valid ahead of the first statement.
+    an enclosing scope that are valid ahead of the first statement.  ``closed``:
+    ``required_names`` holds what its definitions depend on.
     """
-    if required_names is not None:
+    if required_names is not None and not closed:
         required_names = _needed_definition_names(statements, required_names)
     definitions: dict[str, ast.expr] = dict(entry or {})
     definition_reads: dict[str, set[str]] = {
@@ -274,6 +285,11 @@ def _definition_snapshots(
         before = dict(definitions)
         result.append(before)
         exact_definitions = _single_name_definitions([statement])
+        if len(result) == len(statements) and not exact_definitions:
+            # Nothing comes behind it. The root loops of a launch are the
+            # branches of a tree of ``if`` statements, each the last of its list:
+            # 128 loops would be read once at each of its seven levels.
+            break
         # Definitions retain source expressions rather than assignment-time
         # values.  Invalidate every definition that transitively depends on a
         # written name before recording the new exact definitions.  Otherwise
@@ -634,15 +650,7 @@ def _memory_definition_names(statements: list[ast.stmt]) -> set[str]:
     # A nested address can refer to an enclosing definition through its local
     # aliases. Close over every definition version before selecting each
     # scope's snapshots; their ordinary write invalidation remains unchanged.
-    return _needed_definition_names(
-        [
-            node
-            for statement in statements
-            for node in ast.walk(statement)
-            if isinstance(node, ast.stmt)
-        ],
-        names,
-    )
+    return _needed_definition_names(statements, names, nested=True)
 
 
 def _memory_definition_snapshots(
@@ -656,10 +664,14 @@ def _memory_definition_snapshots(
     (``admit`` and ``entry``: ``_definition_snapshots``'s)."""
     return _definition_snapshots(
         statements,
-        required_names=_memory_definition_names(statements),
+        # (asked where there is a definition: it reads the statements to their leaves)
+        required_names=_memory_definition_names(statements)
+        if _single_name_definitions(statements)
+        else set(),
         admit=admit,
         written_aliases=written_aliases,
         entry=entry,
+        closed=True,
     )
 
 

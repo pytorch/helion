@@ -14,7 +14,7 @@ format stores a global layer's flat history (key ``p`` at row ``p``); its slidin
 
 ``nvfp4_tile`` is the one spelling of a tile's decode the NVFP4-pool attention source uses and the plan's proof
 checks (``helion._compiler.cute.nvfp4_pool_proof.decoded_tile``).  ``nvfp4_pool_prefill_attention`` is the Helion
-source the CuTe lowering of the BF16-KV attention plan proves in its NVFP4 mode: ``bf16_kv_prefill_attention``
+source the CuTe SM120 lowering of the BF16-KV attention plan proves in its NVFP4 mode: ``bf16_kv_prefill_attention``
 (the segmented BF16-KV source, every row ``(q_start, q_len, col, kv_end)`` of ``seq_info`` a segment) over a global
 layer's flat history, line for line, with each K and V tile decoded from the pool's packed rows.  Its output is the
 BF16-KV source's over the decoded pool.

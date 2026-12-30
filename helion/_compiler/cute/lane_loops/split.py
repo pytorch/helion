@@ -6289,7 +6289,7 @@ def interchange_lane_outside_serial_reductions(
 
     new_body: list[ast.AST] = []
     int32_names = set(proven_int32_names)
-    for stmt in body:
+    for index, stmt in enumerate(body):
         replaced = _interchange_stmt(
             stmt,
             proven_disjoint_tensor_pairs or set(),
@@ -6301,6 +6301,8 @@ def interchange_lane_outside_serial_reductions(
             frozenset(int32_names),
         )
         new_body.extend(replaced)
+        if index + 1 == len(body):
+            break
         for out_stmt in replaced:
             update_proven_int32_names(out_stmt, int32_names)
     return new_body

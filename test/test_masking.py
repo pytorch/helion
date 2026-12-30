@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from torch._inductor.utils import device_supports_fp64
 
 import helion
 from helion import _compat
@@ -21,6 +22,73 @@ from helion._testing import onlyBackends
 from helion._testing import skipIfRefEager
 import helion.language as hl
 from helion.runtime.settings import _get_backend
+
+
+@onlyBackends(["triton", "pallas"])
+def test_float_sum_starts_with_positive_zero() -> None:
+    @helion.kernel(autotune_effort="none")
+    def totals(x: torch.Tensor) -> torch.Tensor:
+        out = torch.empty([6, x.size(0)], dtype=x.dtype, device=x.device)
+        for t in hl.tile(x.size(0), block_size=128):
+            v = x[t]
+            filled = torch.full_like(v, -0.0)
+            out[0, t] = v.sum()
+            out[1, t] = filled.sum()
+            out[2, t] = filled.mean()
+            out[3, t] = hl.full([t], -0.0, dtype=x.dtype).sum()
+            out[4, t] = filled.unsqueeze(0).sum(0)
+            out[5, t] = filled.unsqueeze(0).mean(0)
+        return out
+
+    x = torch.full([128], -0.0, device=DEVICE)
+    result = totals(x)
+    assert torch.all(result == 0)
+    assert not torch.signbit(result).any()
+
+
+@onlyBackends(["pallas"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_pallas_singleton_sum_keeps_nonzero_bits(dtype):
+    @helion.kernel(autotune_effort="none")
+    def singleton(x: torch.Tensor) -> torch.Tensor:
+        out = torch.empty_like(x)
+        for t in hl.tile(x.size(0), block_size=128):
+            out[t] = x[t].unsqueeze(0).sum(0)
+        return out
+
+    tiny = torch.finfo(dtype).tiny
+    x = torch.tensor(
+        [tiny / 2, -tiny / 2, -0.0, 0.0, -tiny, tiny, 1.0, -1.0] * 16,
+        dtype=dtype,
+        device=DEVICE,
+    )
+    expected = x.cpu().unsqueeze(0).sum(0)
+    assert torch.equal(singleton(x).cpu().view(torch.uint8), expected.view(torch.uint8))
+
+
+@onlyBackends(["triton"])
+def test_negative_zero_stores_fills_and_arms() -> None:
+    @helion.kernel(autotune_effort="none")
+    def signs(x: torch.Tensor) -> torch.Tensor:
+        out = torch.empty([8, x.size(0)], dtype=x.dtype, device=x.device)
+        for t in hl.tile(x.size(0)):
+            v = x[t]
+            out[0, t] = -0.0
+            out[1, t] = hl.full([t], -0.0, dtype=x.dtype)
+            out[2, t] = torch.full_like(v, -0.0)
+            out[3, t] = v.new_full(v.size(), -0.0)
+            out[4, t] = torch.where(v == 0, -0.0, v)
+            out[5, t] = torch.where(v != 0, v, -0.0)
+            out[6, t] = v.masked_fill(v == 0, -0.0)
+            out[7, t] = -v
+        return out
+
+    for dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+        if dtype == torch.float64 and not device_supports_fp64(torch.device(DEVICE)):
+            continue
+        result = signs(torch.zeros(128, device=DEVICE, dtype=dtype))
+        assert torch.all(result == 0)
+        assert torch.signbit(result).all()
 
 
 @onlyBackends(["triton", "cute"])
@@ -805,10 +873,8 @@ class TestMasking(RefEagerTestBase, TestCase):
         torch.testing.assert_close(fn(a, b), expected)
 
     @onlyBackends(["triton"])
-    def test_a_changed_row_gets_no_mask_with_a_number_outside_its_dtype(self):
-        """In the padding ``row - 1`` counts as -1, as ``other`` does. The loop changes
-        ``row``, but a mask would be ``tl.full([], -1, tl.uint8)``, which does not
-        compile."""
+    def test_a_changed_row_keeps_a_wrapped_byte_mask(self):
+        """The second pass must restore 255 where the increment changed padding."""
 
         @helion.kernel(static_shapes=True, config=helion.Config(block_sizes=[8]))
         def fn(x: torch.Tensor) -> torch.Tensor:
@@ -818,13 +884,13 @@ class TestMasking(RefEagerTestBase, TestCase):
                 step = hl.full([], 0, dtype=torch.int32)
                 while step < 2:
                     bits = hl.reduce(torch.bitwise_and, row - 1, dim=1, other=-1)
-                    row = torch.minimum(row, x[tile, :])
+                    row = row + 1
                     step = step + 1
                 out[tile] = bits
             return out
 
         x = torch.full([8, 6], 3, dtype=torch.uint8, device=DEVICE)
-        torch.testing.assert_close(fn(x), x[:, 0] - 1)
+        torch.testing.assert_close(fn(x), x[:, 0])
 
     def test_a_changed_row_is_masked_with_a_number_that_its_dtype_rounds(self):
         """The padding is 0.1 ahead of the loop, as ``other`` is, and 1.9 in the second

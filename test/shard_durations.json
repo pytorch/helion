@@ -390,6 +390,7 @@
  "test/test_cute_picked_row_packets.py": 5.2,
  "test/test_cute_pipeline_inner_loads.py": 1.8,
  "test/test_cute_placeholder_barriers.py": 21.8,
+ "test/test_cute_plain_products.py": 12.0,
  "test/test_cute_pointer_packets.py": 19.1,
  "test/test_cute_pointwise_vec.py": 11.3,
  "test/test_cute_predicated_element_loads_cuda.py": 76.3,

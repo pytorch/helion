@@ -2132,7 +2132,7 @@ def _normalize_cute_signed_bitfield_bf16(
         config.pop(key, None)
         return
     raise InvalidConfig(
-        f"{key}={value!r} requires a Boolean and a signed-byte BF16 candidate on sm_100a"
+        f"{key}={value!r} requires a Boolean and a signed-byte BF16 candidate on sm_100a or sm_107a"
     )
 
 
@@ -9348,6 +9348,7 @@ def _searched_grouped_tma_slots(spec: ConfigSpec) -> tuple[int, ...]:
     state = spec.tcgen05
     if (
         not state.grouped_tma_policy_sites
+        or surface.sm107_grouped_seeds_only(state)
         or not state.search_enabled
         or spec.cute_topk_search_enabled
         or not spec.supports_config_key("load_eviction_policies")

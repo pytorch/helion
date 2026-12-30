@@ -1388,7 +1388,28 @@ class PointwiseLowering(InductorLowering):
             result = backend.cast_ast(result, dtype)
         result = backend.pointwise_result_ast(node, result)
 
-        return self._reshape_for_size1_reduction(ctx, node, result, input_asts)
+        result = self._reshape_for_size1_reduction(ctx, node, result, input_asts)
+        # A singleton reduction became a pointwise load in Inductor,
+        # bypassing the backend's reduction_expr. It still adds +0.0.
+        if node.target in (
+            torch.ops.aten.sum.default,
+            torch.ops.aten.sum.dim_IntList,
+            torch.ops.aten.mean.default,
+            torch.ops.aten.mean.dim,
+        ):
+            output = node.meta["val"]
+            source = node.args[0]
+            if (
+                isinstance(output, torch.Tensor)
+                and output.dtype.is_floating_point
+                and isinstance(source, torch.fx.Node)
+                and size1_reduction_positions(source.meta["val"].shape, output.shape)
+                is not None
+            ):
+                result = expr_from_string(
+                    backend.float_sum_with_identity("{value}"), value=result
+                )
+        return result
 
     def _check_position_preserving_load(
         self,
@@ -2348,6 +2369,9 @@ def libdevice_import(name: str, alternate: str) -> str:
     from .triton.inline_triton_ops import inline_module_names
 
     fn = DeviceFunction.current()
+    # Record the compiler's own calls, including ones that will be
+    # outlined and those lowered on a temporary helper DeviceFunction.
+    fn.codegen.device_function.reads_fast_libdevice = True
     names = inline_module_names(fn)
     if (
         name not in names
@@ -3243,9 +3267,25 @@ class GraphInterpreter(LoweringContext, Interpreter):
         its variable (KNOWN_GAPS.md, tile-index-written-by-a-loop-or-branch).
         And a kernel that updates a value in place, except for ``clone``, which
         sees no update: it may have to reach the other names, which takes their
-        variable (second-holder-reads-the-rebound-value)."""
+        variable (second-holder-reads-the-rebound-value).
+
+        In the loop over the chunks of a row, CuTe has no statement for a range of the
+        row's columns either: its result is the loop's index, which the loads and the
+        stores in the loop read.  With ``c = c + 1`` in a loop behind
+        ``c = hl.arange(row.size(0))`` they would be three columns too far:
+
+            for roffset_1 in range(0, 65, _REDUCTION_BLOCK_1):
+                rindex_1 = roffset_1 + thread
+                for t in range(3):
+                    rindex_1 = rindex_1 + 1
+                load = x[row, rindex_1]
+
+        So the range needs a variable where a statement rebinds it, and wherever the
+        kernel updates a value in place: that value can be a view of the range, which
+        has the variable of the range."""
         from ..language import tile_index
         from .device_ir import statements_that_part
+        from .device_ir import statements_that_rebind
         from .generate_ast import GenerateAST
 
         codegen = self.cg
@@ -3256,6 +3296,14 @@ class GraphInterpreter(LoweringContext, Interpreter):
         def is_result(value: object) -> bool:
             return isinstance(value, ast.Name) and value.id == result.id
 
+        updates_in_place = HostFunction.current().compiler_state.updates_in_place
+        val = node.meta.get("val")
+        if isinstance(val, torch.Tensor) and any(
+            codegen.rolled_reduction_index_var(size) == result.id for size in val.shape
+        ):
+            return updates_in_place or any(
+                statements_that_rebind(node, codegen.get_graph)
+            )
         if not any(is_result(self.env[arg]) for arg in node.all_input_nodes):
             return False
         others = [other for other, value in self.env.items() if is_result(value)]
@@ -3266,7 +3314,7 @@ class GraphInterpreter(LoweringContext, Interpreter):
                 for statement in statements_that_part(node, other, codegen.get_graph)
             )
             and (
-                not HostFunction.current().compiler_state.updates_in_place
+                not updates_in_place
                 or HostFunction.current().compiler_state.is_kernels_clone(node)
             )
             and all(value.target is not tile_index for value in (node, *others))
@@ -3425,14 +3473,14 @@ def codegen_call_with_graph(
 ) -> list[object]:
     """Emit the statements of ``graph`` with ``args`` for its inputs, and return its
     outputs.  ``copies`` receives the variable that each copy is of."""
+    from .device_ir import uses_input
+
     with compile_lock:
         CompileEnvironment.current().backend.prepare_graph_codegen(cg, graph)
         new_args = []
         placeholders = graph.find_nodes(op="placeholder")
         for arg, placeholder in zip(args, placeholders, strict=True):
-            if all(
-                user.target == torch.ops.aten.sym_size.int for user in placeholder.users
-            ):
+            if not uses_input(placeholder, cg.get_graph):
                 # TODO(jansel): we should remove these sym_size-only args from the graph
                 new_args.append(arg)
             elif copy_named_args and isinstance(arg, ast.Name):

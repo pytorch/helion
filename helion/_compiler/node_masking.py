@@ -163,7 +163,13 @@ def apply_masking(
     for user in node.users:
         if user.op == "call_function" and user.target == _mask_to:
             # A mask made for a later consumer is not defined at this one.
-            if _same_masked_value(user.args[1], other) and user < base_node:
+            # The backend can encode numerically equal literals
+            # differently, e.g. integer -1 and float -1.0 for uint8.
+            if (
+                type(user.args[1]) is type(other)
+                and _same_masked_value(user.args[1], other)
+                and user < base_node
+            ):
                 assert user.args[0] is node
                 return user  # reuse existing mask_to node
     from .inductor_lowering import APIFuncLowering
@@ -276,12 +282,16 @@ def remove_unnecessary_masking(graph: torch.fx.Graph) -> None:
                 loops = _EnclosingLoops(graph)
             if _reduces_stale_carry_lanes(node, input_node, loops):
                 continue
-            # A mask with a number that an integer dtype does not hold is not kept: with
-            # an ``other`` of -1 for a uint8 row it is ``tl.full([], -1, tl.uint8)``,
-            # which does not compile.
+            # Keep masks of representable fills across iterations,
+            # including negative integers that torch.full wraps to uint8.
             dtype = node.meta["val"].dtype
             if (
                 dtype.is_floating_point
+                or (
+                    dtype is torch.uint8
+                    and isinstance(masked_value0, int)
+                    and -255 <= masked_value0 < 0
+                )
                 or fill_masked_value(masked_value0, dtype) is not None
             ) and not _holds_in_every_pass(input_node, holding):
                 _mask_along_reduced_blocks(node, [*node.users], loops)

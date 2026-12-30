@@ -168,6 +168,32 @@ def test_stateful_general_masked_unmasked_lowering(
         assert ("LdRed32x32bOp" in source) == (rowmax == "tmem")
 
 
+@pytest.mark.parametrize("depth", (3, 4))
+def test_stateful_shared_output_tile_matches_verified_storage(depth: int) -> None:
+    # A single output tile frees a fourth KV slot. Counting two tiles rejects
+    # depth four and emits a failing storage-size assertion at depth three.
+    config, source = _emit(
+        128,
+        32,
+        dtype=torch.bfloat16,
+        capability=(10, 7),
+        overrides={
+            flash.FLASH_EPI_TMA_KEY: True,
+            flash.FLASH_O_STAGE_KEY: 1,
+            flash.FLASH_KV_STAGE_KEY: depth,
+        },
+    )
+    assert (config.kv_stage, config.o_stage) == (depth, 1)
+    storage = _flash_runtime.flash_fa4_shared_storage(
+        128, depth, dtype=_flash_runtime.cutlass.BFloat16, epi_tma=True, o_stage=1
+    )
+    expected = storage.size_in_bytes()
+    assert ", o_stage=1)" in source
+    assert f"assert _flash_storage_cls.size_in_bytes() == {expected}" in source
+    assert source.count("cute.copy(_flash_tma_o, tOsO_tma[None, 0],") == 2
+    assert source.count("cute.arch.cp_async_bulk_wait_group(0, read=True)") == 2
+
+
 @pytest.mark.parametrize("threshold", (0.0, 8.0))
 @pytest.mark.parametrize("head_dim", (64, 128))
 def test_stateful_p_publication_precedes_same_slot_credit(

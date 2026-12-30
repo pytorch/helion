@@ -1451,7 +1451,7 @@ class _CuteFuseTwoPassLoads:
         self._cache_dtypes: dict[str, str] = {}
         # Whether the kernel body holds a ``break`` or ``continue``
         # (``_jumps``): it then carries no values.
-        self._jumps = False
+        self._jumps: bool | None = None
         # The names the kernel body may bind to another value on another
         # thread (``_thread_variant_names``), once the first call sees it.
         self._thread_variant: frozenset[str] | None = None
@@ -4118,7 +4118,8 @@ class _CuteFuseTwoPassLoads:
         """
         transformed = list(body)
         # The first call sees the whole kernel body.
-        self._jumps = self._jumps or _jumps(body)
+        if self._jumps is None:
+            self._jumps = _jumps(body)
         if self._thread_variant is None:
             self._thread_variant = _thread_variant_names(body, self._canonical)
         for index, stmt in enumerate(transformed):

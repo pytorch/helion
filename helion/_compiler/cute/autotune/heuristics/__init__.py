@@ -54,6 +54,8 @@ from ...tcgen05_constants import TCGEN05_WARP_REGISTER_REALLOCATION_CONFIG_KEY
 from ..config_keys import GRID_INIT_KEY
 from ..config_keys import INDEXED_ROW_EPILOGUE_KEY
 from ..config_keys import REUSE_INDEXED_INPUT_KEY
+from ..flash_surface import sm107_flash_kv_lead
+from ..flash_surface import sm107_flash_leads
 from ..fragment_knobs import CuteFragmentAtomicAggregationHeuristic
 from ..fragment_knobs import CuteFragmentAtomicConsumerFusionHeuristic
 from ..fragment_knobs import CuteFragmentBatchedLoadsHeuristic
@@ -179,6 +181,7 @@ from .cute import grouped_full_coverage_configs
 from .cute import grouped_row_union_carrier
 from .cute import grouped_row_union_cluster4_carrier
 from .cute import grouped_row_union_paired_clc_carrier
+from .cute import sm107_grouped_offsets_seeds
 from .cute_block_scaled import CuteBlockScaledMmaHeuristic
 from .cute_bounded_loop_cache import CuteBoundedLoopCacheHeuristic
 from .cute_column_per_sm import CuteColumnPerSmHeuristic
@@ -248,6 +251,7 @@ from .cute_row_packets import CuteLaneSplitRowHeuristic
 from .cute_row_packets import CuteLooplessVectorRowHeuristic
 from .cute_row_packets import CuteWideRowReloadHeuristic
 from .cute_row_packets import row_packet_seed_configs
+from .cute_row_packets import streamed_row_default
 from .cute_row_resident import register_row_resident_coverage
 from .cute_row_stream_retention import CuteRowStreamRetentionHeuristic
 from .cute_row_stream_retention import row_stream_retention_seed_configs
@@ -1008,6 +1012,7 @@ def postprocess_seed_configs(
         configs.append(streamed)
         env.config_spec.autotuner_heuristics.append(CuteEvictFirstRowsHeuristic.name)
     # The reload seed reuses the rolled layout of the reduction tile family.
+    reload_seed = None
     if CuteReductionTileHeuristic.name in env.config_spec.autotuner_heuristics:
         reload_seed = CuteWideRowReloadHeuristic.get_seed_config(env, device_ir)
         if reload_seed is not None:
@@ -1073,21 +1078,41 @@ def postprocess_seed_configs(
         configs[1:] = sorted(
             configs[1:], key=lambda seed: seed.config.get(PIPELINE_KEY) != COMPANION
         )
+    if CuteFlashAttentionHeuristic.name in env.config_spec.autotuner_heuristics:
+        flash_leads = sm107_flash_leads(env.config_spec, configs)
+        # Keep the three-stage parents available to longer searches.
+        configs.extend(flash_leads)
+        for lead in flash_leads:
+            ranked = sm107_flash_kv_lead(env.config_spec, lead)
+            if ranked is not lead:
+                configs.append(ranked)
+            env.config_spec.autotuner_lead_seeds.append(ranked)
+    if env.config_spec.compiler_default_config is None:
+        promoted = CutePointwiseVecHeuristic.streamed_binary_default(env, device_ir)
+        if promoted is None:
+            promoted = streamed_row_default(env, device_ir, full_chunks, reload_seed)
+        if promoted is not None:
+            configs.append(promoted)
+            env.config_spec.compiler_default_config = promoted
+        elif grouped := sm107_grouped_offsets_seeds(env, device_ir):
+            configs.extend(grouped)
+            env.config_spec.compiler_default_config = grouped[0]
     return configs
 
 
 def _carrier_seeds(env: CompileEnvironment, seeds: Sequence[Config]) -> list[Config]:
     """``seeds``, the compiler seeds as the search canonicalizes them, as
     the candidates for a covered knob's witnesses.  A carrier holds every
-    covered knob at its default (``append_compiler_coverage``), and two
+    covered knob at its default (``append_compiler_coverage``), and some
     seeds of the split column reduction set ``cute_defer_tile_reduce``
-    themselves, its first chunked seed and its polynomial seed: such a seed
-    carries witnesses in the form that does not defer.  The witness of that
-    knob is then the seed itself, and the witnesses of the other knobs are
-    the ones the seed carried before it deferred.  The polynomial seed can
-    set ``cute_accumulate_stores`` as well, another covered knob, which its
-    form here keeps: ``append_compiler_coverage`` then turns its witnesses
-    away, as it does those of the seed as it is."""
+    themselves, its first chunked seed, its polynomial seed and its
+    transposed ones: such a seed carries witnesses in the form that does not
+    defer.  The witness of that knob is then the seed itself, and the
+    witnesses of the other knobs are the ones the seed carried before it
+    deferred.  All but the first can set ``cute_accumulate_stores`` as well,
+    another covered knob, which their forms here keep:
+    ``append_compiler_coverage`` then turns their witnesses away, as it does
+    those of the seeds as they are."""
     key = "cute_defer_tile_reduce"
     if CuteSplitColumnReductionHeuristic.name not in (
         env.config_spec.autotuner_heuristics
@@ -2191,7 +2216,7 @@ def register_defer_tile_reduce_coverage(env: CompileEnvironment) -> None:
     through the loop and combines the threads once after it instead of once
     per tile (a change of summation order); it is an extra candidate,
     measured like any other.  The split column reduction's first chunked
-    seed and its polynomial seed set the knob themselves
+    seed, its polynomial seed and its transposed ones set the knob themselves
     (``CuteSplitColumnReductionHeuristic``): the form that does not is the
     carrier (``_carrier_seeds``), so such a seed's witness is that seed
     again.

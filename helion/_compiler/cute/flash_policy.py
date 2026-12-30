@@ -260,6 +260,11 @@ _FLASH_TARGET_POLICIES = {
             ),
         ),
     ),
+    # SM107 supports tcgen05.ld.red. Keep the software default and let the
+    # search compare row maxima without inheriting SM103's tuning tables.
+    (10, 7): FlashTargetPolicy(
+        hardware=FlashHardwareCapabilities(supports_tmem_row_reduce=True),
+    ),
 }
 
 
@@ -329,6 +334,8 @@ def flash_target_policy_cache_identity(
     else:
         tuning = policy.tuning_for_torch(head_dim, torch_dtype)
     if tuning is None:
+        # Hardware-only changes such as SM107's TMEM rowmax are already
+        # fingerprinted through the fragment's search choices.
         return None
     workload = tuning.workload
     shape_policy = (

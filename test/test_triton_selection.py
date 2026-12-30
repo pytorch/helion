@@ -7,14 +7,19 @@ up the CPU lane; the GPU check is marked ``cuda``.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+import functools
 import os
 import re
+import sys
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import torch
 
 import helion
+from helion import _compat
 from helion._testing import DEVICE
 from helion._testing import onlyOn
 from helion._testing import skipIfRefEager
@@ -805,6 +810,97 @@ def _bools_of_a_top_k_reduced(xi: torch.Tensor, src: torch.Tensor):
         positive = torch.topk(src[hl.arange(8)], 3).values > 0
         out[tile] = hl.reduce(_bool_or, positive) | (tile.index < 0)
     return out
+
+
+@helion.kernel(backend="triton", static_shapes=True, autotune_effort="none")
+def _negative_byte_fill(x: torch.Tensor, fill: hl.constexpr) -> torch.Tensor:
+    out = x.new_empty((x.size(1),))
+    for t in hl.tile(x.size(0), block_size=8):
+        out[:] = hl.reduce(_sum_combine, x[t, :], dim=0, other=fill)
+    return out
+
+
+@skipIfRefEager("inspects generated source")
+def test_negative_byte_fills_use_unsigned_literals(cpu_codegen):
+    x = torch.ones((6, 16), dtype=torch.uint8)
+    for fill in (-255, -128, -1):
+        b = _negative_byte_fill._bind_isolated((x, fill))
+        code = b.to_code(b.config_spec.default_config())
+        expected = x.new_full((), fill).item()
+        assert f"tl.full([], {expected}, tl.uint8)" in code
+
+
+@skipIfRefEager("inspects generated source")
+@pytest.mark.parametrize("first, second", [(-1, -1.0), (-1.0, -1)])
+def test_integer_and_float_byte_fills_keep_distinct_masks(cpu_codegen, first, second):
+    @helion.kernel(backend="triton", static_shapes=True)
+    def reduce_pair(x, a: hl.constexpr, b: hl.constexpr):
+        out = x.new_empty((2, x.size(1)))
+        for t in hl.tile(x.size(0), block_size=8):
+            row = x[t, :]
+            out[0, :] = hl.reduce(_sum_combine, row, dim=0, other=a)
+            out[1, :] = hl.reduce(_sum_combine, row, dim=0, other=b)
+        return out
+
+    bound = reduce_pair._bind_isolated(
+        (torch.ones((6, 16), dtype=torch.uint8), first, second)
+    )
+    code = bound.to_code(bound.config_spec.default_config())
+    assert "tl.full([], 255, tl.uint8)" in code
+    assert "tl.full([], -1.0, tl.uint8)" in code
+
+
+@skipIfRefEager("inspects generated source")
+def test_negative_byte_fill_launch_options_follow_triton_jit(
+    cpu_codegen: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Even with backend="triton" on the kernel, the TileIR fork can send
+    # the reduction helper to either compiler in the same process.
+    @dataclass
+    class CUDAOptions:
+        enable_reflect_ftz: bool = True
+
+    @dataclass
+    class TileIROptions:
+        occupancy: int = 1
+
+    monkeypatch.setattr(torch.version, "cuda", "13.0")
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setitem(
+        sys.modules,
+        "triton.backends.nvidia.compiler",
+        SimpleNamespace(CUDAOptions=CUDAOptions),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "triton.backends.tileir.compiler",
+        SimpleNamespace(TileIROptions=TileIROptions),
+    )
+    probe = functools.cache(_compat._supported_launch_options.__wrapped__)
+    monkeypatch.setattr(_compat, "_supported_launch_options", probe)
+    monkeypatch.setattr(
+        _compat.triton_jit.JITFunction, "enable_tile", True, raising=False
+    )
+    with patch.object(_compat.triton_jit, "_is_tileir_enabled", create=True) as enabled:
+        # Prime the cache with a CUDA override, then use the TileIR default.
+        enabled.return_value = False
+        assert _compat.supported_launch_options() == {"enable_reflect_ftz"}
+        enabled.side_effect = lambda default: default
+        x = torch.ones((6, 16), dtype=torch.uint8)
+        bound = _negative_byte_fill._bind_isolated((x, -255))
+        code = bound.to_code(bound.config_spec.default_config())
+        assert "enable_reflect_ftz" not in code
+        assert _compat.supported_launch_options() == {"occupancy"}
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@skipIfRefEager("reference folds do not include the masked rows yet")
+def test_negative_byte_fills_on_gpu():
+    x = torch.ones((6, 16), device=DEVICE, dtype=torch.uint8)
+    for fill in (-255, -1):
+        expected = torch.cat((x, x.new_full((2, 16), fill))).sum(0, dtype=x.dtype)
+        torch.testing.assert_close(_negative_byte_fill(x, fill), expected)
 
 
 @skipIfRefEager("inspects generated source")

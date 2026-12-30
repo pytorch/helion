@@ -830,11 +830,14 @@ def test_both_passes_are_registered_with_keys_for_inductors_cache() -> None:
 
 def test_the_config_can_be_written_into_a_script_and_saved() -> None:
     # The script that reproduces a failed compile sets each option that is not at its
-    # default. PyTorch leaves out the pass before the fusion.
+    # default. PyTorch leaves out the pass before the fusion. Only the line of the other
+    # pass runs here: with fbtriton the script also sets inductor_choices_class, to a name
+    # that does not resolve.
     script = inductor_config.codegen_config()
+    (line,) = (s for s in script.splitlines() if "._post_fusion_custom_pass = " in s)
     saved = pickle.loads(inductor_config.save_config())
     with inductor_config.patch(_post_fusion_custom_pass=None):
-        exec(script, {"torch": torch})
+        exec(line, {"torch": torch})
         for remade in (
             inductor_config._post_fusion_custom_pass,
             saved["_post_fusion_custom_pass"],

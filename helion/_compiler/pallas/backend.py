@@ -739,6 +739,19 @@ class PallasBackend(Backend):
     def broadcast_to_expr(self, expr: str, shape: str) -> str:
         return f"jnp.broadcast_to({expr}, {shape})"
 
+    def float_sum_with_identity(self, value: str) -> str:
+        # An FP compare can flush subnormals. So can widening bf16
+        # to fp32 on TPU. Read the sign-only pattern before widening,
+        # then compare in at least 32 bits (also for Mosaic scalars).
+        return (
+            "(lambda total: jnp.where("
+            "(lax.bitcast_convert_type(total, jnp.int64) == -(1 << 63) "
+            "if total.dtype.itemsize == 8 else "
+            "lax.bitcast_convert_type(total, jnp.dtype('i' + str(total.dtype.itemsize)))"
+            ".astype(jnp.int32) == -(1 << (total.dtype.itemsize * 8 - 1))), "
+            f"0.0, total))({value})"
+        )
+
     def reduction_expr(
         self,
         input_name: str,
@@ -750,7 +763,16 @@ class PallasBackend(Backend):
         dtype: torch.dtype | None = None,
     ) -> str:
         if reduction_type in {"sum", "max", "min", "prod"}:
-            return f"jnp.{reduction_type}({input_name}, axis={dim})"
+            value = f"jnp.{reduction_type}({input_name}, axis={dim})"
+            # The reduction of a constant fill can fold to a product,
+            # dropping eager's +0.0 start value for a fill of -0.0.
+            if (
+                reduction_type == "sum"
+                and dtype is not None
+                and dtype.is_floating_point
+            ):
+                return self.float_sum_with_identity(value)
+            return value
         raise exc.BackendUnsupported(self.name, f"reduction {reduction_type!r}")
 
     def is_indexed_reduction(self, reduction_type: str) -> bool:
