@@ -21,8 +21,9 @@ The option is needed: helion.backend serves CUDA graphs too, so
 HELION_BACKEND=metal leaves its default "triton". Under another
 helion.backend the MPS kernels stay Inductor's own Metal kernels; where
 another backend registered its own MPS scheduling first, that scheduling
-stays and helion.backend does not apply. helion.inductor's lowerings and
-native matmuls are CUDA's only.
+stays and helion.backend does not apply. helion.inductor's native matmuls are
+CUDA's only, and so are its lowerings but two: that of copy_ acts on every device
+but the CPU, that of as_strided on any.
 
 Settings of helion.inductor.config go in the options with a "helion." prefix:
 options={"helion.backend": "triton", "helion.native_matmul": False}. A kernel

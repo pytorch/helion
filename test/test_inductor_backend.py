@@ -2598,6 +2598,27 @@ def check_max_pool_gradient_written_indices(
 
 @skipIfNotCUDA()
 @onlyBackends(["triton", "cute"])
+class TestInPlaceCopies(InductorBackendTestCase):
+    def test_a_value_that_reads_its_target_elsewhere(self):
+        # One kernel of the value and the copy loaded elements that others of its
+        # CTAs had stored: 1.7 of 4.2 million sums were wrong.
+        def transpose(x):
+            x.copy_(x.t() + 1)
+
+        def shift(x):
+            x[1:].copy_((x * 2)[:-1])
+
+        x = torch.randint(-3, 4, (2048, 2048), device=DEVICE).float()
+        for fn in (transpose, shift):
+            with self.subTest(fn=fn.__name__):
+                expected, result = x.clone(), x.clone()
+                fn(expected)
+                self.torch_compile(fn, fullgraph=True)(result)
+                self.assertEqual(result, expected, atol=0, rtol=0)
+
+
+@skipIfNotCUDA()
+@onlyBackends(["triton", "cute"])
 class TestStridedInputs(InductorBackendTestCase):
     def test_views_that_leave_their_input(self):
         def fn(one, two, i):
