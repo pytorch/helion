@@ -28,7 +28,6 @@ from ..language.reduce_ops import histogram
 from ..language.scan_ops import _associative_scan
 from ..language.view_ops import join as hl_join
 from ..language.view_ops import split as hl_split
-from .aten_lowering import alias_lowering
 from .aten_lowering import aten_lowering_dispatch
 from .aten_lowering import topk_args
 from .compile_environment import CompileEnvironment
@@ -47,11 +46,9 @@ from .runtime_tensor_guards import register_tensor_alias_specializations
 from .runtime_tensor_guards import tensors_have_proven_disjoint_storage
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
     from collections.abc import Collection
     from collections.abc import Iterable
 
-    from .aten_lowering import Lowering
     from .compile_environment import BlockSizeInfo
     from .device_ir import DeviceIR
     from .device_ir import RolledReductionInfo
@@ -140,6 +137,8 @@ class ReductionRoller:
         self._replay_error: EffectfulReductionReplay | None = None
         # Values that a loop or a branch has merged, as they were ahead of it.
         self._merged_values: dict[torch.fx.Node, torch.fx.Node] = {}
+        # The loops and branches of this sweep that the one before has run already.
+        self._repeated: list[torch.fx.Node] = []
 
     def _record_replay_error(self, message: str) -> None:
         # Finish the structural analysis so saved config slots retain their
@@ -701,6 +700,11 @@ class ReductionRoller:
         if self.inner_count == 0:
             return
 
+        # The sweep is complete now: a merge from behind a loop can join it later than
+        # the loop.
+        if not HostFunction.current().compiler_state.names_share_variables:
+            for statement in self._repeated:
+                self._change_own_variables(statement)
         inner_nodes: dict[torch.fx.Node, torch.fx.Node] = self.inner_nodes
         outputs = {}
         inner_node_set = set(inner_nodes)
@@ -747,6 +751,7 @@ class ReductionRoller:
         self.inner_available = set()
         self._inner_has_effect = False
         self._replayed_reads = set()
+        self._repeated = []
 
         def readd(node: torch.fx.Node) -> None:
             if (
@@ -792,11 +797,85 @@ class ReductionRoller:
             self.inner_nodes[node] = new_node
             if self._reads_memory(node):
                 self._replayed_reads.add(node)
+            if is_for_loop_target(node.target) or node.target is _if:
+                self._repeated.append(node)
 
         # re-add any nodes that still have pending users
         for node in inner_nodes:
             if {*node.users} - self.seen:
                 readd(node)
+
+    def _change_own_variables(self, statement: torch.fx.Node) -> None:
+        """Let the copy of ``statement`` in this sweep, a loop or a branch, change
+        variables of its own, and a loop hand on every row that it changes.
+
+            before = b * 4
+            for t in range(3):
+                b = a * 0.5
+                a = a + 1.0
+            later = b + before
+            out[0, i] = a.sum(-1)
+            out[1, i] = later.sum(-1)
+
+        The first store ends a sweep, and the sweep of the second sum runs the loop once
+        more.  It reads ``b`` alone, so it has no merge of ``a``, and it runs what
+        ``later`` reads in the order of its operands.  On the left ``b`` and ``before``
+        are wrong, on the right nothing is:
+
+            for t in range(3):              b_0, a_0 = b, a
+                b = a * 0.5                 for t in range(3):
+                v = a + 1.0                     b_0 = a_0 * 0.5
+            before = b * 4                      a_0 = a_0 + 1.0
+            later = b + before              before = b * 4
+                                            later = b_0 + before"""
+        copied = self.inner_nodes[statement]
+        for result, merge, ahead in self._merges_of(statement):
+            read = self.inner_nodes.get(merge)
+            if read is None and (
+                statement.target is _if
+                # The result of a reduction is there only behind the sweep.
+                or not self._count_rdim_axes_in_val(result.meta["val"])
+            ):
+                continue
+            value = self.get_inner_arg(ahead)
+            with self.inner_graph.inserting_before(copied):
+                start = self.inner_graph.call_function(_tracing_ops._new_var, (value,))
+            start.meta.update(ahead.meta)
+            start.meta["lowering"] = APIFuncLowering(_tracing_ops._new_var)
+            copied.replace_input_with(value, start)
+            if read is not None:
+                read.replace_input_with(value, start)
+                continue
+            last = self.inner_graph.call_function(
+                operator.getitem, (copied, result.args[1])
+            )
+            last.meta.update(result.meta)
+            handed_on = self.inner_graph.call_function(_tracing_ops._phi, (start, last))
+            handed_on.meta.update(merge.meta)
+
+    def _merges_of(
+        self, statement: torch.fx.Node
+    ) -> list[tuple[torch.fx.Node, torch.fx.Node, torch.fx.Node]]:
+        """The results of ``statement``, a loop or a branch, that replace a value from
+        ahead of it, each with the merge of the two and that value."""
+        from .device_ir import IfGraphInfo
+
+        merges = []
+        for result in statement.users:
+            for merge in result.users:
+                if merge.target is not _tracing_ops._phi or merge.args[1] is not result:
+                    continue
+                ahead: object = merge.args[0]
+                if isinstance(ahead, torch.fx.Node) and ahead in statement.users:
+                    # A branch returns the value for the arm that leaves it as it is.
+                    graph_id, index = statement.args[1], ahead.args[1]
+                    assert isinstance(graph_id, int) and isinstance(index, int)
+                    info = self.device_ir.graphs[graph_id]
+                    assert isinstance(info, IfGraphInfo)
+                    ahead = info.result_source(statement, index)
+                if isinstance(ahead, torch.fx.Node):
+                    merges.append((result, merge, ahead))
+        return merges
 
     def _emit_loop(
         self,
@@ -852,6 +931,7 @@ class ReductionRoller:
 
         The rolled loop then reads a copy from ahead of that statement.  Not in a
         kernel that updates a tensor in place: ``value`` may have to see that."""
+        from .device_ir import copy_ahead_of
         from .device_ir import statements_that_rebind
 
         if HostFunction.current().compiler_state.updates_in_place:
@@ -861,17 +941,7 @@ class ReductionRoller:
             statements = [*statements_that_rebind(value, graphs.__getitem__)]
             if not statements:
                 return value
-            copy: Callable[..., object] = _tracing_ops._new_var
-            lowering: Lowering = APIFuncLowering(copy)
-            if isinstance(value.meta["val"], torch.Tensor):
-                # The code generator gives a clone a variable, except for that of
-                # a tile's index (``GraphInterpreter._shares_a_rebound_variable``).
-                copy, lowering = torch.ops.aten.clone.default, alias_lowering
-            with self.outer_graph.inserting_before(min(statements)):
-                kept = self.outer_graph.call_function(copy, (value,))
-            kept.meta.update(value.meta)
-            kept.meta["lowering"] = lowering
-            self._merged_values[value] = kept
+            self._merged_values[value] = copy_ahead_of(min(statements), value)
         return self._merged_values[value]
 
     def _reduction_arg(self, node: torch.fx.Node) -> torch.fx.Node:

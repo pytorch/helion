@@ -15,8 +15,11 @@ between two merged reductions, whichever consumer was traced first).
 Identical pure nodes whose inputs took no part in a merge stay as traced: the
 backend's structural matchers key on the traced graph shape, and only the
 reduction chains are the measured cost.  Two nodes computing the same pure
-operator on the same inputs are bitwise identical, so a merge never changes a
-result.
+operator on the same inputs are bitwise identical.  Where a loop or a branch assigns
+one of the two and the other is still read, the other becomes a copy of it
+(``merge_equal_values``), so a merge changes no result, except in a kernel whose names
+share variables (``CompilerState.names_share_variables``): there the other gets what the
+loop makes (KNOWN_GAPS.md, loop-beside-an-update-in-place).
 
 Only functional ``torch.ops`` overloads and the compiler's own ``_mask_to``
 qualify.  Memory operations, loop and branch nodes, host tensors, symbolic
@@ -34,11 +37,14 @@ import torch
 from torch._ops import OpOverload
 
 from ...language._tracing_ops import _mask_to
+from ..device_ir import copied_tensor
+from ..device_ir import merge_equal_values
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from ..device_ir import DeviceIR
+    from ..device_ir import GraphInfo
 
 _HASHABLE_LEAVES = (
     int,
@@ -58,6 +64,9 @@ class _Unkeyable(Exception):
 
 def _key(obj: object) -> object:
     if isinstance(obj, torch.fx.Node):
+        # What reads a copy of ``merge_equal_values`` is equal to what reads the value.
+        while (value := copied_tensor(obj)) is not None:
+            obj = value
         return ("node", id(obj))
     if isinstance(obj, (list, tuple)):
         return (type(obj).__name__, tuple(_key(item) for item in obj))
@@ -125,10 +134,12 @@ def _is_reduction(node: torch.fx.Node) -> bool:
 
 def cse_pure_nodes(
     graph: torch.fx.Graph,
+    get_graph: Callable[[int], GraphInfo],
     *,
     is_root: Callable[[torch.fx.Node], bool] = _is_reduction,
 ) -> dict[torch.fx.Node, torch.fx.Node]:
     """Replace duplicate roots and the duplicates they cause; ``{erased: survivor}``.
+    ``get_graph`` gives the graph of a loop or a branch.
 
     ``is_root`` names the nodes whose duplicates merge on their own; any other
     duplicate merges only when one of its inputs took part in a merge earlier
@@ -142,6 +153,7 @@ def cse_pure_nodes(
     seen: dict[object, torch.fx.Node] = {}
     replaced: dict[torch.fx.Node, torch.fx.Node] = {}
     survivors: set[torch.fx.Node] = set()
+    copies: list[torch.fx.Node] = []
     for node, inputs in inputs_before.items():
         if not _is_candidate(node):
             continue
@@ -163,10 +175,14 @@ def cse_pure_nodes(
             is_root(node) or any(inp in replaced or inp in survivors for inp in inputs)
         ):
             continue
-        node.replace_all_uses_with(survivor)
-        graph.erase_node(node)
+        if (copy := merge_equal_values(survivor, node, get_graph)) is not None:
+            copies.append(copy)
         replaced[node] = survivor
         survivors.add(survivor)
+    for copy in reversed(copies):
+        # All that read it may have merged into what reads the value.
+        if not copy.users:
+            graph.erase_node(copy)
     return replaced
 
 
@@ -176,7 +192,7 @@ def cse_device_ir(device_ir: DeviceIR) -> int:
 
     replaced: dict[torch.fx.Node, torch.fx.Node] = {}
     for graph_info in device_ir.graphs:
-        replaced.update(cse_pure_nodes(graph_info.graph))
+        replaced.update(cse_pure_nodes(graph_info.graph, device_ir.graphs.__getitem__))
     if replaced:
         for graph_info in device_ir.graphs:
             if isinstance(graph_info, NodeArgsGraphInfo):

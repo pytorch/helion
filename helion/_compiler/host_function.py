@@ -467,6 +467,13 @@ class CompilerState:
     # or a method that does (``b.add_(1)``).  In eager mode a second name of the
     # tensor sees that.  Known once the device code is traced.
     updates_in_place: bool = False
+    # Whether two names of the kernel can have one variable where a loop or a branch
+    # changes only one of them: with an update in place, and with a ``while`` loop that
+    # reads a tensor by two names (KNOWN_GAPS.md, loop-beside-an-update-in-place and
+    # second-holder-reads-the-rebound-value).  Nothing may tell the old value of a loop
+    # from the new one there: alone, a repair of one read breaks kernels in which two
+    # such errors cancel.  Known once the device code is traced.
+    names_share_variables: bool = False
     # Copies (``clone``) that the tracer makes, not the kernel
     # (``WalkDeviceAST._start_apart``).
     tracer_copies: set[torch.UntypedStorage] = dataclasses.field(default_factory=set)

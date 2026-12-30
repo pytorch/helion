@@ -429,6 +429,67 @@ class TestEpilogueSubtiling(TestCase):
                     expected[:, :100] = a + 1.0
                     torch.testing.assert_close(kernel(a, out), expected)
 
+    def test_pieces_store_the_value_from_ahead_of_a_loop(self):
+        # Each piece computes ``total`` directly ahead of the store, behind the loop.
+        # Where CuTe's split can read the operand from memory again, also through a view,
+        # it goes with shapes of any size.
+        def loaded(x: torch.Tensor, y: torch.Tensor, out: torch.Tensor) -> None:
+            for tile_m, tile_n in hl.tile(x.size()):
+                bias = y[tile_m, tile_n]
+                total = x[tile_m, tile_n] * 2 + bias
+                for _i in range(2):
+                    bias = bias + 1
+                out[0, tile_m, tile_n] = total
+                out[1, tile_m, tile_n] = bias
+
+        def view_of_a_load(x: torch.Tensor, y: torch.Tensor, out: torch.Tensor) -> None:
+            for tile_m, tile_n in hl.tile(x.size()):
+                bias = y[tile_n, tile_m].T
+                total = x[tile_m, tile_n] * 2 + bias
+                for _i in range(2):
+                    bias = bias + 1
+                out[0, tile_m, tile_n] = total
+                out[1, tile_m, tile_n] = bias
+
+        def computed(x: torch.Tensor, y: torch.Tensor, out: torch.Tensor) -> None:
+            for tile_m, tile_n in hl.tile(x.size()):
+                bias = y[tile_m, tile_n] * 1.0
+                total = x[tile_m, tile_n] * 2 + bias
+                for _i in range(2):
+                    bias = bias + 1
+                out[0, tile_m, tile_n] = total
+                out[1, tile_m, tile_n] = bias
+
+        def written(x: torch.Tensor, y: torch.Tensor, out: torch.Tensor) -> None:
+            for tile_m, tile_n in hl.tile(x.size()):
+                bias = y[tile_m, tile_n]
+                total = x[tile_m, tile_n] * 2 + bias
+                for _i in range(2):
+                    bias = bias + 1
+                out[0, tile_m, tile_n] = total
+                out[1, tile_m, tile_n] = bias
+                y[tile_m, tile_n] = bias
+
+        x = torch.arange(32 * 32, dtype=torch.float32, device=DEVICE).view(32, 32)
+        config = helion.Config(block_sizes=[16, 16], epilogue_subtile=2)
+        for fn, static_shapes in (
+            (loaded, True),
+            (loaded, False),
+            (view_of_a_load, True),
+            (view_of_a_load, False),
+            (computed, True),
+            (written, True),
+        ):
+            with self.subTest(fn=fn.__name__, static_shapes=static_shapes):
+                y = x * 3
+                bias = y.T if fn is view_of_a_load else y
+                out = torch.zeros(2, 32, 32, device=DEVICE)
+                expected = torch.stack((x * 2 + bias, bias + 2))
+                helion.kernel(static_shapes=static_shapes, config=config)(fn)(x, y, out)
+                torch.testing.assert_close(out, expected, rtol=0, atol=0)
+                if fn is written:
+                    torch.testing.assert_close(y, expected[1], rtol=0, atol=0)
+
     @skipIfCute("CuTe does not subtile a store at an offset tile index")
     def test_pieces_keep_store_offset(self):
         """A store at ``tile.index + k`` keeps ``k`` in each piece's address
