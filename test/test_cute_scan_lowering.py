@@ -34,6 +34,7 @@ from helion._compiler.cute.state import cute_env_state
 from helion._compiler.tile_dependency import kernel_evaluator
 from helion._testing import patch_cute_mma_support
 from helion._testing import skipUnlessBackends
+from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_reverse_scan_kernels import (
     reverse_row_scan_after_column_bumps,
 )
@@ -63,6 +64,7 @@ from helion._testing.cute_stored_row_kernels import clear_ahead_of_a_sort
 from helion._testing.cute_stored_row_kernels import clear_ahead_of_a_top_1
 from helion._testing.cute_stored_row_kernels import cumsum_beside_a_gathered_row
 from helion._testing.cute_stored_row_kernels import cumsum_in_place
+from helion._testing.cute_stored_row_kernels import cumsum_into
 from helion._testing.cute_stored_row_kernels import sort_in_a_branch
 from helion._testing.cute_stored_row_kernels import sort_in_place
 from helion._testing.cute_stored_row_kernels import sort_into_a_view
@@ -596,6 +598,19 @@ def test_the_serial_scan_reads_its_row_as_it_was_loaded(
     execute_thread_program(code, (x, out))
     assert torch.equal(x, expected[0]) and torch.equal(out, expected[1])
     assert _SERIAL_RESCAN in code and "reread_row" in code
+
+
+def test_a_disjoint_output_keeps_the_serial_scan_code() -> None:
+    x = torch.empty(3, 64)
+    args = (x, torch.empty_like(x))
+    kernel = helion.kernel(cumsum_into, backend="cute", static_shapes=True)
+    bound = cpu_bind(kernel, args)
+    config = helion.Config(block_sizes=[1, 64], num_threads=[1, 8])
+    code = bound.to_code(config)
+    assert _SERIAL_RESCAN in code
+    # Compare the entire module with the walk when no store reaches the load.
+    with patch.object(scan_ops, "_stores_before_reread", return_value=set()):
+        assert code == bound.to_code(config)
 
 
 def test_the_copy_of_a_row_stands_where_a_packet_took_the_statement_ahead() -> None:

@@ -39,6 +39,7 @@ from .fragment_mma_dot import FragmentMmaNotApplied
 from .fragment_mma_dot import fragment_mma_off_config
 from .fragment_reshape import PhysicalViewRequired
 from .lane_loops.row_copies import LanesTurned
+from .lane_loops.row_copies import ScanViewsUnplaced
 from .lane_loops.split import _indexes_by_a_static_size
 from .packet_scans import PacketScanRefused
 from .register_tile_admission import RegisterTileUnsupported
@@ -519,7 +520,9 @@ class CuteRegeneration(RetryPolicy):
       guard its capacity. An optional fragment owner can have declined
       this root earlier. Its packing or capacity error also permits the
       fixed-layout retry. Rollable overrides get their normal rolled retry.
-
+    - When the lane passes cannot order all of a root's serial scan
+      inputs against writes through other arguments (``ScanViewsUnplaced``),
+      leave that root's accesses as they were. The config stays the same.
     - A config gives a scanned row to its threads in runs of packets
       (``cute/packet_scans.py``); where the lowering refuses the kernel with such a
       row (a lane loop over several elements, where the lanes of the other scans may
@@ -533,7 +536,8 @@ class CuteRegeneration(RetryPolicy):
     pass, and the sink pass runs on the rolled body of a rejected register
     tile.  Each fires at most once per generation (its repair switches off what raised
     it), that of the whole tiles once per root, that of the turned lanes once per loop
-    of a layout and that of a view once per site.
+    of a layout and that of a view once per site.  A root can give up ordering through
+    other arguments only once.
 
     ``run`` starts all of this over, from the first config, where it ends in a refusal
     and an access got a packet that plain arithmetic does not prove, and may generate
@@ -551,6 +555,7 @@ class CuteRegeneration(RetryPolicy):
         PacketScanRefused,
         LanesTurned,
         PhysicalViewRequired,
+        ScanViewsUnplaced,
     )
     # A computed row may still admit a fixed-layout scalar lowering
     # after the fragment owner declined. Preserve the configuration
@@ -657,6 +662,8 @@ class CuteRegeneration(RetryPolicy):
         env_state.turned_lane_loops = frozenset()
         runtime_lanes = env_state.runtime_reduction_lanes
         env_state.runtime_reduction_lanes = None
+        unplaced = env_state.unplaced_scan_views
+        env_state.unplaced_scan_views = frozenset()
         packet_scans_disabled = env_state.packet_scans_disabled
         physical_views = env_state.physical_view_sites
         env_state.physical_view_sites = frozenset()
@@ -669,6 +676,7 @@ class CuteRegeneration(RetryPolicy):
             env_state.scalar_whole_tile_roots = scalar_roots
             env_state.turned_lane_loops = turned_loops
             env_state.runtime_reduction_lanes = runtime_lanes
+            env_state.unplaced_scan_views = unplaced
             env_state.packet_scans_disabled = packet_scans_disabled
             env_state.physical_view_sites = physical_views
 
@@ -678,6 +686,11 @@ class CuteRegeneration(RetryPolicy):
         env = CompileEnvironment.current()
         env_state = cute_env_state(env)
         env_state.vloop_sink_reduction_layout_planned = False
+        if isinstance(signal, ScanViewsUnplaced):
+            if signal.root_id in env_state.unplaced_scan_views:
+                return None
+            env_state.unplaced_scan_views |= {signal.root_id}
+            return config
         if isinstance(signal, LanesTurned):
             if signal.loops <= env_state.turned_lane_loops:
                 return None

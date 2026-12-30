@@ -51,6 +51,7 @@ from .placement import place_kept_lane_loops
 from .placement import place_register_tile_accesses
 from .row_copies import check_row_copies
 from .row_copies import lift_row_copies
+from .row_copies import separate_scan_stores
 from .row_copies import with_copies_apart
 from .split import interchange_lane_outside_serial_reductions
 from .split import sink_lane_loops_into_uniform_branches
@@ -320,6 +321,8 @@ def run_root_lane_passes(codegen: GenerateAST) -> None:
                 constexpr_values=static_constexpr_values(codegen),
                 new_var=codegen.device_function.new_var,
             )
+    if fn.cute_state.lanes.stores_before_scan:
+        separate_scan_stores(fn, _rename_groups(fn), proven_disjoint_pairs)
     check_row_copies(list(fn.body), _rename_groups(fn))
     if slices := fn.cute_state.lanes.full_slice_lanes:
         fn.body = place_register_tile_accesses(

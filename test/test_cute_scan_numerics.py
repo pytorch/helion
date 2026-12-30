@@ -22,6 +22,7 @@ import torch
 import helion
 from helion._testing import DEVICE
 from helion._testing import code_and_output
+from helion._testing import output_only
 from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfRefEagerMark
@@ -59,6 +60,7 @@ from helion._testing.cute_stored_row_kernels import clear_ahead_of_a_top_1
 from helion._testing.cute_stored_row_kernels import cumsum_backwards_in_a_loop
 from helion._testing.cute_stored_row_kernels import cumsum_beside_a_gathered_row
 from helion._testing.cute_stored_row_kernels import cumsum_in_place
+from helion._testing.cute_stored_row_kernels import cumsum_into
 from helion._testing.cute_stored_row_kernels import cumsum_of_a_sorted_row
 from helion._testing.cute_stored_row_kernels import sort_beside_a_sum
 from helion._testing.cute_stored_row_kernels import sort_in_a_branch
@@ -971,6 +973,165 @@ def test_a_row_that_the_loop_stores_is_scanned_as_it_was_loaded(
         **overrides,
     )
     assert _SERIAL_RESCAN in code
+
+
+def _scan_values(rows: int, columns: int) -> torch.Tensor:
+    values = torch.arange(rows * columns, device=DEVICE) % 9 - 4
+    return values.reshape(rows, columns).float()
+
+
+@skipIfNotCUDA()
+def test_store_through_a_shifted_view() -> None:
+    base = _scan_values(3, 128)
+    x, out = base[:, :64], base[:, 1:65]
+    expected = base.clone()
+    expected[:, 1:65] = x.cumsum(1)
+    kernel = helion.kernel(cumsum_into, backend="cute", static_shapes=True)
+    output_only(kernel, (x, out), block_sizes=[1, 64], num_threads=[1, 8])
+    torch.testing.assert_close(base, expected, rtol=0, atol=0)
+
+
+@skipIfNotCUDA()
+def test_load_after_a_write_through_a_shifted_view() -> None:
+    @helion.kernel(backend="cute", static_shapes=True)
+    def exclusive(x: torch.Tensor, dst: torch.Tensor, out: torch.Tensor) -> None:
+        for r in hl.tile(x.size(0)):
+            for c in hl.tile(x.size(1)):
+                dst[r, c] = 1.0
+                row = x[r, c]
+                out[r, c] = hl.cumsum(row, dim=1) - row
+
+    base = _scan_values(4, 128)
+    expected = base.clone()
+    expected[:, :64] = 1
+    row = expected[:, 1:65]
+    out = torch.empty_like(row)
+    output_only(
+        exclusive,
+        (base[:, 1:65], base[:, :64], out),
+        block_sizes=[1, 64],
+        num_threads=[1, 8],
+    )
+    torch.testing.assert_close(out, row.cumsum(1) - row, rtol=0, atol=0)
+    torch.testing.assert_close(base, expected, rtol=0, atol=0)
+
+
+@skipIfNotCUDA()
+def test_shifted_store_in_a_reduction_pass() -> None:
+    @helion.kernel(backend="cute", static_shapes=True)
+    def shifted(x: torch.Tensor, y: torch.Tensor) -> None:
+        for r in hl.tile(x.size(0)):
+            x[r, 1:65] = hl.cumsum(x[r, :64], dim=1) - y[r, :].sum(1, keepdim=True)
+
+    x, y = _scan_values(4, 65), _scan_values(4, 64)
+    expected = x.clone()
+    expected[:, 1:] = x[:, :64].cumsum(1) - y.sum(1, keepdim=True)
+    output_only(shifted, (x, y), block_sizes=[1], num_threads=[1, 1])
+    torch.testing.assert_close(x, expected, rtol=0, atol=0)
+
+
+@skipIfNotCUDA()
+def test_shape_only_load_after_a_store() -> None:
+    @helion.kernel(backend="cute", static_shapes=True)
+    def suffix(
+        x: torch.Tensor, z: torch.Tensor, dst: torch.Tensor, out: torch.Tensor
+    ) -> None:
+        for t in hl.tile(x.numel()):
+            dst[t] = 1.0
+            n = x[:].size(0)
+            out[t] = hl.cumsum(x[t], 0, reverse=True) + z[t] + n / 128
+
+    x = torch.zeros(128, device=DEVICE)
+    buf = torch.zeros(160, device=DEVICE)
+    z, out = buf[32:], buf[:128]
+    stored = torch.ones_like(x)
+    expected = stored.flip(0).cumsum(0).flip(0) + z + 1
+    # The full slice takes the first vector width. The tile uses the second.
+    output_only(
+        suffix,
+        (x, z, x.view_as(x), out),
+        block_sizes=[128],
+        num_threads=[1, 1],
+        cute_vector_widths=[1, 4],
+    )
+    torch.testing.assert_close(x, stored)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+def _add_pair(
+    a: torch.Tensor, b: torch.Tensor, c: torch.Tensor, d: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return a + c, b + d
+
+
+@skipIfNotCUDA()
+@pytest.mark.parametrize("dim", [1, 0])
+def test_store_before_a_scan_through_a_view_shifted_across_lanes(dim: int) -> None:
+    @helion.kernel(backend="cute", static_shapes=True)
+    def suffixes(
+        x: torch.Tensor,
+        y: torch.Tensor,
+        dst: torch.Tensor,
+        z: torch.Tensor,
+        out: torch.Tensor,
+        axis: hl.constexpr,
+    ) -> None:
+        for r, c in hl.tile(x.shape):
+            dst[r, c] = 1.0
+            p = hl.cumsum(z[r, c], dim=axis)
+            a, b = hl.associative_scan(
+                _add_pair, (x[r, c], y[r, c]), dim=axis, reverse=True
+            )
+            hl.store(
+                out, [r, c], p + a - b, extra_mask=r.index[:, None] == c.index[None, :]
+            )
+
+    def views(buf: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        # The inner loop scans columns with y one row ahead, or
+        # scans rows with x one column ahead.
+        if dim == 1:
+            return buf[:8, 1:], buf[1:, 1:]
+        return buf[1:, 1:], buf[1:, :8]
+
+    base = torch.zeros(9, 9, device=DEVICE)
+    z = torch.zeros(8, 8, device=DEVICE)
+    out = torch.zeros_like(z)
+    expected_base = base.clone()
+    expected_base[:8, :8] = 1
+    x, y = views(expected_base)
+    a = x.flip(dim).cumsum(dim).flip(dim)
+    b = y.flip(dim).cumsum(dim).flip(dim)
+    expected = (z.cumsum(dim) + a - b).diagonal().diag()
+    output_only(
+        suffixes,
+        (*views(base), base[:8, :8], z, out, dim),
+        block_sizes=[8, 8],
+        num_threads=[1, 1],
+        loop_orders=[[1 - dim, dim]],
+    )
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    torch.testing.assert_close(base, expected_base, rtol=0, atol=0)
+
+
+@skipIfNotCUDA()
+def test_two_streams_convert_one_saved_load_differently() -> None:
+    @helion.kernel(backend="cute", static_shapes=True)
+    def suffixes(x: torch.Tensor, out: torch.Tensor) -> None:
+        for t in hl.tile(x.numel()):
+            row = x[t]
+            signed = row.to(torch.int8).to(torch.int32)
+            unsigned = row.to(torch.uint8).to(torch.int32)
+            a, b = hl.associative_scan(
+                _add_pair, (signed, unsigned), dim=0, reverse=True
+            )
+            out[t] = a + 2 * b
+
+    base = torch.arange(65, device=DEVICE, dtype=torch.int32) * 11 + 227
+    x, out = base[:64], base[1:]
+    values = x.to(torch.int8).int() + 2 * x.to(torch.uint8).int()
+    expected = values.flip(0).cumsum(0).flip(0).int()
+    output_only(suffixes, (x, out), block_sizes=[64], num_threads=[8])
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
 @skipIfNotCUDA()

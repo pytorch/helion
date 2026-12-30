@@ -11,10 +11,11 @@ on.  The three modules log under one name (``LOGGER_NAME``).
 
 Memory dependences key on the generated tensor names, as the rest of the
 lane-loop lowering does.  The rename groups map a kernel argument viewing
-another's storage (a host-side ``x.view(...)``) to that argument's name;
-arguments that alias only at runtime (one tensor passed twice) are not
-ordered against each other.  A tensor the body builds itself (the
-shared-memory view of the epilogue subtile's staging, the register array
+another's storage (a host-side ``x.view(...)``) to that argument's name.
+Arguments that alias only at runtime generally keep distinct names.
+A scan's row copy also names the arguments that could overwrite its input.
+A tensor the body builds itself (the shared-memory view of the epilogue
+subtile's staging, the register array
 carrying a scan's prefix) is accessed by subscript: ``smem[i] = v`` is a
 plain store of it and ``smem[i] += v`` a read-modify-write.  The name also
 carries the stored values to the later loads of the tensor, as ``ReadWrites``
@@ -47,6 +48,7 @@ from ...ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
 from ...ast_read_writes import HELION_LANE_ORDERED_ATTR
 from ...ast_read_writes import ReadWrites
 from ...compile_environment import CompileEnvironment
+from .._ast_pass_utils import HELION_ROW_COPY_ALIASES_ATTR
 from .._ast_pass_utils import _is_proven_relocatable_call
 from .._ast_pass_utils import _rw_reads
 from .._ast_pass_utils import call_path_str
@@ -536,8 +538,9 @@ def _mentions(
     tensor or of a slice of it (``t[...].shape``, ``t[...].layout``,
     ``t.iterator.alignment``: ``_METADATA_ATTRS``) reads no element and
     addresses nothing, though an index inside the slice may (a load).
-    ``skip`` excludes subtrees.  Aliasing kernel arguments have distinct
-    names and are not related here.
+    ``skip`` excludes subtrees. A scan's row copy also reads the names of
+    the stores that can overwrite the row. There is no address in their
+    coordinates, so the barrier pass cannot assume equal subscripts.
     """
     pending = [node]
     while pending:
@@ -560,6 +563,9 @@ def _mentions(
                 child.value, ast.Name
             ):
                 yield child.value.id
+        elif isinstance(child, ast.For):
+            if aliases := getattr(child, HELION_ROW_COPY_ALIASES_ATTR, None):
+                yield from aliases[1]
         elif isinstance(child, ast.Subscript) and isinstance(child.value, ast.Name):
             yield child.value.id
         elif (tensor := _pointer_strategy_tensor(child)) is not None:
@@ -992,10 +998,11 @@ def _access_addresses(
     (``t.iterator + Int32(i) * Int32(t.layout.stride[0])``), a
     ``t.__setitem__(index, value)`` mention's the index, a ``t[index]``
     mention's the index and a pointer indexing strategy access's
-    (``tl.load(t + offset, ...)``) the pointer ``t + offset``, so every
-    mention ``_tensor_mentions`` counts has one address here, with the
-    elements it covers (``_Access``; ``packets`` are the wrappers' packets
-    in view, ``_packets``).
+    (``tl.load(t + offset, ...)``) the pointer ``t + offset``. Each address
+    includes the elements it covers (``_Access``, with the wrappers'
+    packets in ``packets``). A row copy also counts as a read of its
+    aliases in ``_tensor_mentions``. Those extra names have no known
+    address here.
     """
     parents: dict[ast.AST, ast.AST] = {}
     for parent in ast.walk(node):

@@ -2033,6 +2033,9 @@ it keeps the config too, and that first reader turns the lanes and copies the
 row if it has to.  After `PhysicalViewRequired` (the length that a computed fragment
 has in each dim is not known where it is reshaped) it keeps the config, and the
 fragments that this reshape connects are reshaped lane by lane, padding included.
+If only some inputs of a serial scan can be ordered
+against stores through other arguments (`ScanViewsUnplaced`), the root
+keeps its original accesses for all the streams. The layout stays the same.
 After `PacketScanRefused` (the lowering refused a kernel with a row
 that is scanned in packets) the row has the lanes of the other scans.  If all of this
 ends in a refusal and an access got a packet that only `chunk_lanes` proves,

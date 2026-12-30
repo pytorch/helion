@@ -10936,6 +10936,41 @@ inputs with two seeds, six element layouts and three loop layouts.
   loops would have to compare where two views lie in the storage.
 - Pinned by: none.
 
+## cute-serial-scan-copy-depends-on-an-inner-lane
+
+- Area: CuTe serial scans in place on a tile with lane loops on two axes.
+- What is wrong: A scan along the outer lane loop can be refused even for
+  one 8 x 16 tile. With static shapes, `block_sizes=[8, 16]` and
+  `num_threads=[2, 4]` this should write the column sums up to each row.
+  A CPU render raises `BackendUnsupported` because the copy of `x` would
+  repeat after a store in the next iteration of `lane_0`.
+
+  ```python
+  for r, c in hl.tile(x.shape):
+      x[r, c] = hl.cumsum(x[r, c], dim=0)
+  ```
+
+  The same refusal occurs for this pair of scans with either value
+  of the constexpr `masked`, even for four disjoint arguments.
+
+  ```python
+  for r, c in hl.tile(x.shape):
+      x[r, c] = hl.cumsum(x[r, c], dim=0)
+      y[r, c] = hl.cumsum(y[r, c], dim=1)
+      if masked:
+          out[r, c] = hl.load(z, [r, c], extra_mask=c.index % 2 == 0) + 1
+      else:
+          out[r, c] = z[r, c] + 1
+  ```
+- Since: Reproduced on `main` at `e94ac7183`.
+- Why deferred: The copy must precede the outer row loop but needs the
+  column coordinate defined inside it. Interchanging the loops puts a
+  second scan along the columns in the same position. Supporting both
+  needs storage for all the columns a thread owns or separate loop nests
+  with the reads and writes between them ordered, including a shifted
+  view of `z` passed as `out`. The placement pass emits each loop once.
+- Pinned by: none.
+
 ## cute-ranked-row-beside-a-store-through-another-name
 
 - Area: CuTe backend, a sort, a top-k or the serial fallback of a scan of a
@@ -10944,9 +10979,12 @@ inputs with two seeds, six element layouts and three loop layouts.
   z`), `y = torch.from_dlpack(x)` as a second argument, or another row of an
   argument whose rows overlap.
 - What is wrong: these lowerings read their row again for each element, or
-  copy it once if the loop stores to it. The thread barriers compare
-  subscripts alone, so nothing orders either one and the store of another
-  thread through another view. At `block_sizes=[1]`, `num_threads=[1, 8]`
+  copy it once if the loop stores to it. A serial scan can order a
+  copy against a later store through another argument in a single lane
+  loop, or finish an independent earlier store in a separate pass.
+  Outside those cases the thread barriers compare subscripts alone, so
+  nothing orders the read and the store of another thread through another
+  view. At `block_sizes=[1]`, `num_threads=[1, 8]`
   each row of `out` should hold the sorted row of `right`, and 5 of the 32
   elements differ, or 25 if the threads run in the opposite order:
 
@@ -10980,12 +11018,12 @@ inputs with two seeds, six element layouts and three loop layouts.
   has no barrier in the first case either
   (`cute-overlapping-views-left-unordered`).
 - Since: on `main` when the entry was added.
-- Why deferred: the barriers and the lane loops would have to compare where
-  two names lie in the storage; to refuse such pairs takes kernels that are
-  right, such as one that uses `a[:, :4]` and `a[:, 4:]`. A copy for a name
-  that the trace holds for another memory would be right on one thread only,
-  and could be left inside of the loop over the thread's elements. The row
-  stride of the overlapping argument is a symbol, as that of a padded one is.
+- Why deferred: The binding records which storages overlap, but a pair of
+  arguments has no guarded relative offset. Treating all such accesses as
+  conflicts can refuse working kernels, such as a sort into `a[:, 4:]`
+  from `a[:, :4]`. Ordering them across branches and reduction passes needs
+  storage coordinates in the barrier and placement proofs. A symbolic row
+  stride can describe either a padded tensor or overlapping rows.
 - Pinned by: none.
 
 ## cute-static-shapes-leave-overlapping-arguments-unordered
@@ -10994,9 +11032,10 @@ inputs with two seeds, six element layouts and three loop layouts.
   `static_shapes=True` or with FakeTensor arguments of an outer trace.
 - What is wrong: `mark_intra_loop_raw_barriers` relates accesses by
   `_storage_id`, and each argument gets its own fake storage unless the
-  backend sets `orders_overlapping_inputs`, which CuTe does not. No
-  `cute.arch.sync_threads()` orders a store before a load through the
-  other argument. The first repro should return the negated `x` reversed.
+  backend sets `orders_overlapping_inputs`, which CuTe does not. This
+  walk places no `cute.arch.sync_threads()` between a store and a load
+  through the other argument. A serial scan has its own check below.
+  The first repro should return the negated `x` reversed.
   On a B200, 384 to 512 of 1024 elements were wrong in each of 20
   launches.
 
@@ -11029,10 +11068,12 @@ inputs with two seeds, six element layouts and three loop layouts.
       out[tile_m] = torch.sum(x[tile_m, :].to(torch.float32), dim=-1)
   ```
 
-  A sort, a top-k and the serial fallback of a scan read their row again from
-  memory for each element, so a store through the other argument can come ahead of
-  a read on one thread too
-  (`cute-ranked-row-beside-a-store-through-another-name` has a case).
+  A serial scan can use the binding's storage facts to order a copy
+  before a later store through another argument, or give a leading
+  store its own pass and barrier. Where it cannot place the copy or
+  separate the store, it can still read back stored elements on one
+  thread too. A sort and a top-k have the same problem
+  (`cute-ranked-row-beside-a-store-through-another-name`).
 
   Both are right with real tensors without `static_shapes`. The outer
   trace case was rendered on CPU and not run on a device.

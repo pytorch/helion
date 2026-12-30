@@ -81,6 +81,12 @@ def cumsum_in_place(x: torch.Tensor, out: torch.Tensor) -> None:
             x[row, column] = hl.cumsum(x[row, column], dim=1)
 
 
+def cumsum_into(x: torch.Tensor, out: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        for column in hl.tile(x.size(1)):
+            out[row, column] = hl.cumsum(x[row, column], dim=1)
+
+
 def clear_ahead_of_a_cumsum(x: torch.Tensor, out: torch.Tensor) -> None:
     for row in hl.tile(x.size(0)):
         for column in hl.tile(x.size(1)):
