@@ -289,6 +289,7 @@ if TYPE_CHECKING:
 
     from .....autotuner.config_fragment import BlockSizeFragment
     from .....autotuner.config_spec import ConfigSpec
+    from .....autotuner.config_spec import LoopOrderSpec
     from .....autotuner.config_spec import MatmulFact
     from .....autotuner.config_spec import MemoryOpFact
     from .....autotuner.config_spec import PointwiseElementwiseFact
@@ -18506,6 +18507,10 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
         in its graph); that study's hand kernels read no better at 8
         elements per thread and worse at 32 threads per CTA.
 
+        Under a third axis the lane follows it in one seed and comes first in
+        another, which lets neighboring threads store packets of one row.  A
+        third axis with a fixed block size gets the first of the two alone.
+
         The store's layout decides: its last two subscripts are distinct
         tiles of one loop order, the last on a unit-stride dim that its
         largest block covers, the lane's stride that dim's extent, and the
@@ -18607,18 +18612,20 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
             ):
                 continue
             # Lane and components innermost, in that order; the other axes
-            # of the tile keep their places.
+            # of the tile keep their places. The second seed of each thread
+            # count has them between the two.
             positions = [
                 index
                 for index, block_id in enumerate(order.block_ids)
                 if block_id not in (lane, component)
             ]
-            positions += [order.block_ids.index(lane), order.block_ids.index(component)]
+            inner = [order.block_ids.index(lane), order.block_ids.index(component)]
             for threads in cls.COMPONENT_PACKET_THREADS:
                 block = max(lane_sizes.low, min(lane_sizes.high, threads * width))
                 block = 1 << (block.bit_length() - 1)
                 if block % width or block // width < 2:
                     continue
+                threads = min(threads, block // width)
                 sizes = {
                     block_id: cast(
                         "int",
@@ -18629,24 +18636,62 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
                     for block_id in spec.block_sizes.valid_block_ids()
                 }
                 sizes.update({lane: block, component: components})
-                seed = Config.from_dict(
-                    {
-                        "block_sizes": _seq_config_list(spec.block_sizes, sizes),
-                        "num_threads": _seq_config_list(
-                            spec.num_threads,
-                            {lane: min(threads, block // width), component: 1},
-                        ),
-                        "cute_vector_widths": _seq_config_list(
-                            spec.cute_vector_widths, {lane: width, component: 1}
-                        ),
-                        "loop_orders": _seq_config_list(
-                            spec.loop_orders, {order.block_id: positions}
-                        ),
-                    }
+                seeds.append(
+                    cls._component_packet_seed(
+                        spec, order, [*positions, *inner], sizes, lane, threads, width
+                    )
                 )
-                if seed not in seeds:
-                    seeds.append(seed)
-        return seeds
+                rows = [order.block_ids[position] for position in positions]
+                if not set(rows) <= sizes.keys():
+                    # (rows of a fixed block size cannot get a thread each)
+                    continue
+                # Neighboring threads take the first loop. In [rows, lane, components]
+                # a warp stores a column of 32 rows, and in [lane, rows, components] the
+                # packets of one row side by side:
+                #
+                #     # out[tile_z, tile_y, tile_x], [131072, 64, 2] on 16 x 64 x 2
+                #     indices_0 = tile_offset_0 + thread_idx()[0]        [0, 1, 2]
+                #     lane_base_1 = tile_offset_1 + thread_idx()[0] * 8  [1, 0, 2]
+                #
+                # Each row needs a thread there, as a loop over rows inside the one over
+                # the lane stores the elements one by one.
+                left = MAX_THREADS_PER_BLOCK // threads
+                for block_id in reversed(rows):
+                    sizes[block_id] = min(sizes[block_id], left)
+                    left //= sizes[block_id]
+                turned = [inner[0], *positions, inner[1]]
+                seeds.append(
+                    cls._component_packet_seed(
+                        spec, order, turned, sizes, lane, threads, width
+                    )
+                )
+        return dedupe_configs(seeds)
+
+    @staticmethod
+    def _component_packet_seed(
+        spec: ConfigSpec,
+        order: LoopOrderSpec,
+        positions: list[int],
+        sizes: dict[int, int],
+        lane: int,
+        threads: int,
+        width: int,
+    ) -> Config:
+        component = order.block_ids[positions[-1]]
+        return Config.from_dict(
+            {
+                "block_sizes": _seq_config_list(spec.block_sizes, sizes),
+                "num_threads": _seq_config_list(
+                    spec.num_threads, {lane: threads, component: 1}
+                ),
+                "cute_vector_widths": _seq_config_list(
+                    spec.cute_vector_widths, {lane: width, component: 1}
+                ),
+                "loop_orders": _seq_config_list(
+                    spec.loop_orders, {order.block_id: positions}
+                ),
+            }
+        )
 
     # Row-tile seed: the bytes of a lane's packet, the fewest lanes a row
     # spans, the most of the row's tile that may be masked off, and the

@@ -58,6 +58,15 @@ def _cube_scale(x: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _fixed_rows_scale(x: torch.Tensor) -> torch.Tensor:
+    m, n, k = x.shape
+    out = torch.empty_like(x)
+    for tile_k, tile_m, tile_n in hl.tile([k, m, n], block_size=[None, 4, None]):
+        out[tile_m, tile_n, tile_k] = x[tile_m, tile_n, tile_k] * 2
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _nested_scale(x: torch.Tensor) -> torch.Tensor:
     # The component tile in a loop of its own: no common loop order.
     elements, components = x.shape
@@ -216,19 +225,41 @@ def test_short_lane_axis_gets_fewer_threads() -> None:
     assert [seed["num_threads"] for seed in seeds] == [[16, 1]]
 
 
-def test_lane_and_components_go_innermost_in_a_wider_tile() -> None:
-    # The tile lists the components first: the seed orders the rows, then
-    # the lane, then the components.
+def test_components_go_innermost_behind_each_order_of_rows_and_lane() -> None:
+    # The tile lists the components first: a seed orders the rows, then the lane,
+    # then the components. The next one lets neighboring threads store the packets
+    # of one row:
+    #
+    #     lane_base_2 = tile_offset_2 + thread_idx()[0] * 4
+    #
+    # Its rows have a thread each, 8 beside 128 threads of the lane. A thread with
+    # two of 16 rows stored the components one by one.
     with cpu_render_target():
         bound = _bind(_cube_scale, (torch.empty(64, 4096, 2),))
         seeds = _component_seeds(bound)
-        assert [seed["loop_orders"] for seed in seeds] == [[[1, 2, 0]]] * 2
-        assert [seed["num_threads"][::2] for seed in seeds] == [[1, 128], [1, 256]]
-        assert [seed["cute_vector_widths"] for seed in seeds] == [[1, 1, 4]] * 2
-        code = bound.to_code(
-            bound.config_spec.normalized_config(helion.Config(**seeds[0]))
-        )
-    assert code.count("_cute_store_u32_vec(out.iterator") == 1
+        orders = [[[1, 2, 0]], [[2, 1, 0]]]
+        assert [seed["loop_orders"] for seed in seeds] == orders * 2
+        tiles = [[2, 16, 512], [2, 8, 512], [2, 16, 1024], [2, 4, 1024]]
+        assert [seed["block_sizes"] for seed in seeds] == tiles
+        threads = [[1, 128]] * 2 + [[1, 256]] * 2
+        assert [seed["num_threads"][::2] for seed in seeds] == threads
+        assert [seed["cute_vector_widths"] for seed in seeds] == [[1, 1, 4]] * 4
+        codes = [
+            bound.to_code(bound.config_spec.normalized_config(helion.Config(**seed)))
+            for seed in seeds
+        ]
+    for code, axis in zip(codes, (1, 0, 1, 0), strict=True):
+        assert code.count("_cute_store_u32_vec(out.iterator") == 1
+        lanes = f"tile_offset_2 + cutlass.Int32(cute.arch.thread_idx()[{axis}]) * 4"
+        assert lanes in code
+
+
+def test_rows_of_a_fixed_block_size_keep_the_first_order() -> None:
+    # Four rows have no block size to cut down to a thread each.
+    with cpu_render_target():
+        seeds = _component_seeds(_bind(_fixed_rows_scale, (torch.empty(64, 4096, 2),)))
+    assert [seed["loop_orders"] for seed in seeds] == [[[1, 2, 0]]] * 2
+    assert [seed["block_sizes"] for seed in seeds] == [[2, 512], [2, 1024]]
 
 
 @pytest.mark.parametrize(
