@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import ast
+import textwrap
+from unittest.mock import patch
 
 import pytest
 
+from helion._compiler.cute import persistent_branch_vec
 from helion._compiler.cute.lane_loops.markers import HELION_FINALIZED
 from helion._compiler.cute.lane_loops.markers import _LaneReduceMarker
 from helion._compiler.cute.lane_loops.split import _lane_split_reorders_aliasing_memory
@@ -144,6 +147,40 @@ def test_memory_snapshot_closure_keeps_nested_masks_and_alias_mutations() -> Non
         assert "unused" not in chosen
         for name, expression in chosen.items():
             assert ast.dump(expression) == ast.dump(all_definitions[name])
+
+
+def test_snapshots_read_a_tree_of_branches_once() -> None:
+    """The root loops of a launch are the branches of a tree of ``if`` statements. Each
+    is the last statement of its list, with nothing behind it that needs what it writes."""
+    source = "(x0.iterator + tile).store(0)\n"
+    for loop in range(1, 6):
+        branch = textwrap.indent(source, "    ")
+        source = (
+            f"if pid < {loop}:\n    (x{loop}.iterator + tile).store(0)\nelse:\n{branch}"
+        )
+    kernel = ast.parse("tile = pid * 512\n" + source).body
+    with (
+        patch.object(
+            persistent_branch_vec,
+            "_memory_definition_names",
+            side_effect=persistent_branch_vec._memory_definition_names,
+        ) as names,
+        patch.object(
+            persistent_branch_vec,
+            "_binding_write_roots",
+            side_effect=persistent_branch_vec._binding_write_roots,
+        ) as written,
+    ):
+        body = kernel
+        while body:
+            snapshots = _memory_definition_snapshots(body)
+            assert snapshots is not None and len(snapshots) == len(body)
+            body = body[-1].orelse if isinstance(body[-1], ast.If) else []
+    # The kernel's own list holds the definition of ``tile``, and no other list has one.
+    assert names.call_count == 1
+    assert [ast.unparse(call.args[0]) for call in written.call_args_list] == [
+        "tile = pid * 512"
+    ]
 
 
 def test_oversized_lane_dependency_cannot_justify_load_or_store_motion() -> None:

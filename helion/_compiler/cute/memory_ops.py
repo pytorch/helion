@@ -9223,8 +9223,14 @@ def demote_reordered_tile_vec_stores(
     tensor_names = {
         arg.name for arg in device_function.arguments if isinstance(arg, TensorArg)
     }
-    disjoint = device_function.proven_disjoint_tensor_pairs()
     decided = list(sites)
+
+    @functools.cache
+    def disjoint() -> set[frozenset[str]]:
+        # It tests every pair of the arguments, and a launch of 128 fills comes
+        # here for each of its loops, whose stores have nothing to compare.
+        return device_function.proven_disjoint_tensor_pairs()
+
     if elementwise:
         for site in sites:
             if site.picked:
@@ -9236,7 +9242,7 @@ def demote_reordered_tile_vec_stores(
             if index is None:
                 continue
             shared = _cute_accesses_ahead_of_site(
-                site, scope[:index], sites, tensor_names, disjoint
+                site, scope[:index], sites, tensor_names, disjoint()
             )
             if shared:
                 log.debug(
@@ -9259,7 +9265,7 @@ def demote_reordered_tile_vec_stores(
             ):
                 continue
             reason = component_group_refusal(
-                site, context, scope, tensor_names, disjoint, component_scope
+                site, context, scope, tensor_names, disjoint(), component_scope
             )
             if reason is None:
                 continue
@@ -9299,7 +9305,7 @@ def demote_reordered_tile_vec_stores(
                 name
                 for name in accessed
                 if name == site.tensor_name
-                or frozenset((name, site.tensor_name)) not in disjoint
+                or frozenset((name, site.tensor_name)) not in disjoint()
             )
             if not observers:
                 if not unnamed:
@@ -9311,7 +9317,7 @@ def demote_reordered_tile_vec_stores(
                 # checked above, for all its sites).
                 if not (elementwise or site.picked) and (
                     shared := _cute_accesses_ahead_of_site(
-                        site, scope[:index], sites, tensor_names, disjoint
+                        site, scope[:index], sites, tensor_names, disjoint()
                     )
                 ):
                     log.debug(

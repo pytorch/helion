@@ -1571,15 +1571,22 @@ def hoist_vector_broadcast_loads(
         enclosing_reads: frozenset[str],
     ) -> list[ast.stmt]:
         # Maintain remaining reads across the tail in O(total reads) time and
-        # O(distinct names) space, materializing a frozenset only at loops/ifs.
-        stmt_read_sets = [names_read(s) for s in stmts]
+        # O(distinct names) space, materializing a frozenset only at loops/ifs:
+        # the reads up to the first of those are never asked for.
+        first = next(
+            (i for i, s in enumerate(stmts) if isinstance(s, (ast.For, ast.If))),
+            len(stmts),
+        )
+        stmt_read_sets = [
+            names_read(s) if i > first else set() for i, s in enumerate(stmts)
+        ]
         remaining: Counter[str] = Counter()
         for rs in stmt_read_sets:
             remaining.update(rs)
 
         out: list[ast.stmt] = []
         local_env = dict(env)
-        for stmt, rs in zip(stmts, stmt_read_sets, strict=True):
+        for index, (stmt, rs) in enumerate(zip(stmts, stmt_read_sets, strict=True)):
             for name in rs:
                 if remaining[name] <= 1:
                     del remaining[name]
@@ -1701,8 +1708,10 @@ def hoist_vector_broadcast_loads(
                 after_reads = enclosing_reads | frozenset(remaining)
                 stmt.body = rewrite_block(stmt.body, local_env, after_reads)
                 stmt.orelse = rewrite_block(stmt.orelse, local_env, after_reads)
-                for written_name in names_stored_or_deleted(stmt):
-                    local_env.pop(written_name, None)
+                # (by its place: one statement object can stand at two of them)
+                if index + 1 < len(stmts):
+                    for written_name in names_stored_or_deleted(stmt):
+                        local_env.pop(written_name, None)
                 out.append(stmt)
                 continue
 

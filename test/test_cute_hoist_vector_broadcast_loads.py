@@ -31,8 +31,12 @@ def _run_pass(
     disjoint: set[frozenset[str]] | None = None,
     constexpr_values: dict[str, int] | None = None,
     launch: LaunchExtents | None = None,
+    repeated: int | None = None,
 ) -> str:
+    """``repeated``: the statement that also stands at the end, as the same object."""
     tree = ast.parse(textwrap.dedent(source))
+    if repeated is not None:
+        tree.body.append(tree.body[repeated])
     counter = 0
 
     def new_var(prefix: str) -> str:
@@ -62,6 +66,27 @@ def _run_pass(
         new_var=new_var,
     )
     return ast.unparse(ast.Module(body=rewritten, type_ignores=[]))
+
+
+@pytest.mark.parametrize("repeated", [None, 1])
+def test_a_name_that_a_branch_rebinds_loses_its_bounds(repeated: int | None) -> None:
+    """``base`` is 0 or 2**32 at the load. Under the bounds of the first the pass would
+    divide ``cutlass.Uint32(base)``, which is 0 for both."""
+    source = """
+    base = cutlass.Int64(0)
+    if flag:
+        base = cutlass.Int64(4294967296)
+    for v in cutlass.range_constexpr(2):
+        offsets = base + cutlass.Int64(v)
+        value = (in1.iterator + (offsets // 3 % 2)).load()
+        (out0.iterator + v).store(cutlass.BFloat16(value))
+    """
+    out = _run_pass(source, repeated=repeated)
+    assert "cutlass.Uint32(base)" not in out
+    # Without the branch it does.
+    lines = [line for line in source.split("\n") if "flag" not in line]
+    lines = [line for line in lines if "4294967296" not in line]
+    assert "cutlass.Uint32(base)" in _run_pass("\n".join(lines))
 
 
 def test_form_b_hoists_above_blocked_outer_lane_loop() -> None:
