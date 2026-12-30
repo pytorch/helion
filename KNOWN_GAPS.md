@@ -7457,10 +7457,10 @@ inputs with two seeds, six element layouts and three loop layouts.
   configs with a `cute_vector_widths` entry above 1.
 - What is wrong: the pass checks only some statements of a vector lane
   loop, and a loop it leaves alone keeps a per-lane reduce whose result
-  is read as the tile's. Three kernels over fp32 `x` of 16 x 126 at
+  is read as the tile's. Two kernels over fp32 `x` of 16 x 126 at
   `block_sizes [4, 128]`, `num_threads [0, 32]`,
   `cute_vector_widths [1, 4]` follow. In the column loop set `v = x[tile_m,
-  tile_n]`. Initialize per-row `total`, `top` and `count` with
+  tile_n]`. Initialize per-row `total` and `top` with
   `hl.zeros([tile_m])` before that loop and store them afterwards.
 
   ```python
@@ -7471,8 +7471,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   x[tile_m, tile_n] = v + 1
   total = v.sum(-1)
   top = v.amax(-1)
-  # counts the lanes with a positive element, not the tiles
-  count = count + torch.any(v > 0, dim=-1)
   ```
 
   `_per_lane_reduce_escape()` also misses other spellings. `KEEP` is the

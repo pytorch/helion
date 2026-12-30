@@ -25,6 +25,7 @@ from ...ast_extension import create
 from ...ast_extension import expr_from_string
 from ...ast_extension import statement_from_string
 from ...ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
+from ..reduce_call import DIRECT_COMBINES
 from ..reduce_call import ReduceCall
 from ..reduce_call import ReduceScope
 
@@ -898,12 +899,10 @@ def _warp_reduce_expr(reduction_type: str, acc: str, threads_in_group: int) -> s
         return f"cute.arch.warp_reduction_sum({acc}{tg})"
     if reduction_type == "max":
         return f"cute.arch.warp_reduction_max({acc}, op=_cute_nan_max{tg})"
-    if reduction_type == "min":
-        return f"cute.arch.warp_reduction(({acc}), _cute_nan_min{tg})"
-    if reduction_type == "prod":
-        return f"cute.arch.warp_reduction(({acc}), lambda a, b: (a * b){tg})"
-    if reduction_type == "any":
-        return f"cute.arch.warp_reduction(({acc}), lambda a, b: (a | b){tg})"
+    if reduction_type in DIRECT_COMBINES:
+        return (
+            f"cute.arch.warp_reduction(({acc}), {DIRECT_COMBINES[reduction_type]}{tg})"
+        )
     raise NotImplementedError(f"lane warp reduce {reduction_type!r}")
 
 

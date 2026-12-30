@@ -181,6 +181,25 @@ def integer_bounds(dtype: str) -> tuple[int, int] | None:
     return lowest, lowest + (1 << bits) - 1
 
 
+# How the generated code combines two values in the warp reductions that CuTe has no
+# function for. ``direct_reduction_op`` reads what these wrote.
+DIRECT_COMBINES = {
+    "min": "_cute_nan_min",
+    "prod": "lambda a, b: (a * b)",
+    "any": "lambda a, b: (a | b)",
+}
+_DIRECT_OPS = {
+    ast.unparse(ast.parse(combine, mode="eval")): op
+    for op, combine in DIRECT_COMBINES.items()
+}
+
+
+def direct_reduction_op(combine: ast.expr) -> str | None:
+    """The reduction of ``cute.arch.warp_reduction(x, combine)``, or None for a
+    combine that is not one of ``DIRECT_COMBINES``."""
+    return _DIRECT_OPS.get(ast.unparse(combine))
+
+
 def extremum_identity(dtype: str, maximum: bool) -> str | None:
     """The literal a per-thread fold of the maximum (``maximum``) or minimum
     of the integer ``dtype`` starts from: the dtype's lowest or highest

@@ -91,6 +91,7 @@ from .pdl_release import CUTE_PDL_SPREAD_KEY
 from .pdl_release import generic_release_rendered
 from .pdl_release import loader_tail_release_rendered
 from .pdl_release import spread_rendered
+from .reduce_call import DIRECT_COMBINES
 from .reduce_call import GROUPED_SHARED_REDUCES
 from .reduce_call import ReduceScope
 from .reduce_call import int_keyword
@@ -6576,12 +6577,9 @@ class CuteBackend(Backend):
             # max torch.amax has; the call stays a ``warp_reduction_max`` for
             # the passes that recognize it.
             return f"cute.arch.warp_reduction_max({input_name}, op=_cute_nan_max{tg})"
-        if reduction_type == "min":
-            return f"cute.arch.warp_reduction({input_name}, _cute_nan_min{tg})"
-        if reduction_type == "prod":
-            return f"cute.arch.warp_reduction({input_name}, lambda a, b: (a * b){tg})"
-        if reduction_type == "any":
-            return f"cute.arch.warp_reduction({input_name}, lambda a, b: (a | b){tg})"
+        if reduction_type in DIRECT_COMBINES:
+            combine = DIRECT_COMBINES[reduction_type]
+            return f"cute.arch.warp_reduction({input_name}, {combine}{tg})"
         raise exc.BackendUnsupported(self.name, f"reduction {reduction_type!r}")
 
     def thread_linear_index_expr(self, axis_sizes: dict[int, int]) -> str | None:
