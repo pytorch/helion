@@ -6642,9 +6642,11 @@ def warn_oversized_thread_tensor(config: Config, threads: int, limit: int) -> No
 def _symint_sympy_expr(x: torch.SymInt) -> sympy.Expr:
     """Narrow ``x._sympy_()`` to ``sympy.Expr``.
 
-    A ``torch.SymInt`` is always backed by a ``sympy.Expr`` at runtime.  Newer
-    torch annotates ``_sympy_()`` as returning the wider ``sympy.Basic``, so this
-    re-establishes the narrower type the rest of the compiler relies on.
+    A ``torch.SymInt`` is backed by a ``sympy.Expr`` at runtime, but for the one of a
+    tunable that is a bool or a number (``EnumFragment((True, 2))``): its value is a
+    condition, on which this raises.  Newer torch annotates ``_sympy_()`` as returning
+    the wider ``sympy.Basic``, so this re-establishes the narrower type the rest of the
+    compiler relies on.
     """
     expr = x._sympy_()
     assert isinstance(expr, sympy.Expr)

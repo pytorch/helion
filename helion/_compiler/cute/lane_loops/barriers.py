@@ -13,7 +13,9 @@ reorder, at their nearest common statement list (or between a vectorized
 loop's hoisted packet loads, its V-loop and its store flushes).  Every
 statement list of the nest runs on every thread with the same trip counts
 (the tile masks and the atomics' leader predicates guard single accesses,
-never the structure), so every thread reaches the barrier.  A store whose
+never the structure), so every thread reaches the barrier.  In a branch or a
+loop that some threads may skip (``divergent_control_flow_depth``) none is
+placed, and accesses that need one are refused.  A store whose
 address and value ignore the shared axes needs none against a later load
 or an identical store: each thread's own copy of it precedes its read, and
 identical stores win in any order.
@@ -1235,7 +1237,8 @@ def add_thread_barriers(
         raise exc.BackendUnsupported(
             "cute",
             f"threads sharing a tile axis race on {', '.join(sorted(tensors))} "
-            "inside a branch, where the barrier ordering them cannot be placed",
+            "inside a branch or loop that some threads may skip, where the barrier "
+            "ordering them cannot be placed",
         )
 
     for position, first in enumerate(leaves):

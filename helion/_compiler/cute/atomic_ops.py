@@ -222,10 +222,10 @@ def _codegen_common_cute(
     # thread reaches it: the atomics' guards wrap single accesses, never the
     # statement structure, and lane loops run the same trip counts on every
     # thread (the lane-loop placement moves the barrier with the atomic,
-    # ``HELION_FENCE_BARRIER_ATTR``).  A branch or while loop may not: its
-    # condition can differ between SIMT threads.  Warp-specialized tcgen05
-    # bodies, whose roles no CTA barrier may separate, refuse such atomics
-    # (``reject_atomics_beside_warp_roles``).
+    # ``HELION_FENCE_BARRIER_ATTR``).  A branch or a loop may not: its condition
+    # or its length (``loop_lengths.py``) can differ between SIMT threads.
+    # Warp-specialized tcgen05 bodies, whose roles no CTA barrier may separate,
+    # refuse such atomics (``reject_atomics_beside_warp_roles``).
     if cute_func == "atomic_add":
         from .tcgen05.store_epilogue import codegen_grouped_scatter_add
 
@@ -245,7 +245,7 @@ def _codegen_common_cute(
     if state.codegen.divergent_control_flow_depth > 0:
         raise exc.BackendUnsupported(
             "cute",
-            f"a {sem} {cute_func} inside a branch or while loop: the "
+            f"a {sem} {cute_func} inside a branch or loop that some threads may skip: the "
             "block-wide barrier ordering the other threads' accesses around "
             "it cannot be placed where a thread may skip it",
         )
@@ -1068,14 +1068,14 @@ def _cute_leader_broadcast_hazard(state: CodegenState) -> str | None:
     """Why the leader's atomic result cannot be broadcast here, or None.
 
     The broadcast (``_cute_broadcast_leader_value``) needs block-wide
-    barriers next to the atomic.  A branch or while loop may skip them on
-    some threads (its condition can differ between SIMT threads), and the
+    barriers next to the atomic.  A branch or a loop may skip them on some
+    threads (its condition or length can differ between SIMT threads), and the
     lane-loop placement (``cute/lane_loops/placement.py``) pins a barrier
     inside every lane loop while it moves a lane-invariant atomic out of
     them, which would split the broadcast from its atomic.
     """
     if state.codegen.divergent_control_flow_depth > 0:
-        return "inside a branch or while loop"
+        return "inside a branch or loop that some threads may skip"
     if cute_lane_loops_active(state.codegen):
         return "inside a lane loop"
     return None

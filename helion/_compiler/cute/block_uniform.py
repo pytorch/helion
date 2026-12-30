@@ -105,13 +105,12 @@ def block_uniform(value: object) -> bool:
         return _symbolic_block_uniform(value.meta["val"])
     if value.target in (tile_ops.tile_begin, tile_ops.tile_end, tile_ops.tile_id):
         (tile,) = value.args
-        return (
-            isinstance(tile, torch.fx.Node)
-            and tile.target is _tracing_ops._get_symnode
-            and _is_grid_block(
-                CompileEnvironment.current().get_block_id(tile.meta["val"])
-            )
-        )
+        if not (
+            isinstance(tile, torch.fx.Node) and tile.target is _tracing_ops._get_symnode
+        ):
+            return False
+        block_id = CompileEnvironment.current().get_block_id(tile.meta["val"])
+        return _is_grid_block(block_id) and not _is_packed_grid_block(block_id)
     if value.target is memory_ops.load:
         return _uniform_load(value)
     if value.target in _SCALAR_OPS or value.target in _TENSOR_OPS:
@@ -129,23 +128,33 @@ def _uniform_load(load: torch.fx.Node) -> bool:
     """Whether every thread issues ``load`` at one element no thread can write.
 
     The index is literals and uniform scalars only (a tile in it is the
-    thread's own index), there is no extra mask, and no store or atomic in
-    any graph of the kernel can target the tensor's storage: every written
-    tensor's possible host-storage origins are proved disjoint from every
-    loaded origin. Fresh allocations and bound input-span guards count only
-    while their provenance remains valid. Then every thread reads the same value
-    whenever it loads it.  A distributed kernel is refused: a peer may write
-    the tensor during the kernel.
+    thread's own index), there is no extra mask, and nothing writes the element
+    (``loads_what_nothing_writes``). Then every thread reads the same value
+    whenever it loads it.
+    """
+    _tensor, index, extra_mask, *_ = load.args
+    return (
+        extra_mask is None
+        and isinstance(index, (list, tuple))
+        and all(_uniform_index(item) for item in index)
+        and loads_what_nothing_writes(load)
+    )
+
+
+def loads_what_nothing_writes(load: torch.fx.Node) -> bool:
+    """Whether no store or atomic in any graph of the kernel can target the tensor that ``load`` reads.
+
+    Every written tensor's possible host-storage origins are proved disjoint
+    from every loaded origin. Fresh allocations and bound input-span guards count
+    only while their provenance remains valid.  A distributed kernel is refused: a
+    peer may write the tensor during the kernel.
     """
     from ..runtime_tensor_guards import tensors_have_proven_disjoint_storage
 
-    tensor, index, extra_mask, *_ = load.args
+    tensor = load.args[0]
     if (
-        extra_mask is not None
-        or not isinstance(tensor, torch.fx.Node)
+        not isinstance(tensor, torch.fx.Node)
         or tensor.target is not _tracing_ops._host_tensor
-        or not isinstance(index, (list, tuple))
-        or not all(_uniform_index(item) for item in index)
     ):
         return False
     env = CompileEnvironment.current()
@@ -233,11 +242,10 @@ def _is_packed_grid_block(block_id: int | None) -> bool:
     from ..device_function import DeviceFunction
     from .tile_packing import packed_grid_block
 
-    if block_id is None:
+    config_spec = CompileEnvironment.current().config_spec
+    if block_id is None or not config_spec.cute_tile_pack_counts:
         return False
-    packed = packed_grid_block(
-        CompileEnvironment.current().config_spec, DeviceFunction.current().config
-    )
+    packed = packed_grid_block(config_spec, DeviceFunction.current().config)
     return packed is not None and packed[0] == block_id
 
 

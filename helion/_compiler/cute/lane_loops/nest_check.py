@@ -503,9 +503,9 @@ def _thread_barrier_context(
 
 
 def _in_divergent_control_flow() -> bool:
-    """Whether the statements being generated sit in a branch or while loop
-    (``GenerateAST.divergent_control_flow``), whose condition a CuTe SIMT
-    thread may evaluate differently from its neighbours."""
+    """Whether the statements being generated sit in a branch or loop
+    (``GenerateAST.divergent_control_flow``), whose condition or length a CuTe
+    SIMT thread may evaluate differently from its neighbours."""
     try:
         return DeviceFunction.current().codegen.divergent_control_flow_depth > 0
     except NoCurrentFunction:

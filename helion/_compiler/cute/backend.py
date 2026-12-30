@@ -120,6 +120,7 @@ from .thread_budget import thread_idx_axis
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Collection
     from collections.abc import Generator
     from collections.abc import Mapping
     from collections.abc import Sequence
@@ -7728,6 +7729,11 @@ class CuteBackend(Backend):
                 for value, expr in zip(values, exprs, strict=True)
             ]
         return args
+
+    def divergent_loops(self, codegen: GenerateAST) -> Collection[torch.fx.Node]:
+        from .loop_lengths import divergent_loops
+
+        return divergent_loops(codegen)
 
     def prepare_device_loop(
         self,

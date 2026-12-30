@@ -34,6 +34,7 @@ from .reduction_strategy import ReductionStrategy
 from .tile_strategy import BlockSizeTileStrategy
 from .tile_strategy import CompactedShape
 from .tile_strategy import DeviceLoopState
+from .tile_strategy import FlattenedTileStrategy
 from .tile_strategy import PerThreadNDTileStrategy
 from .tile_strategy import TileStrategy
 from .tile_strategy import compacted_dim_groups
@@ -1489,6 +1490,27 @@ class TileStrategyDispatch:
                 if block_id == target_block_id:
                     return size
         return None
+
+    def threaded_block_ids(self) -> set[int]:
+        """The blocks whose elements several threads share out, in any loop over them."""
+        found: set[int] = set()
+        for strategy in self.strategies:
+            if isinstance(strategy, ReductionStrategy):
+                if strategy._reduction_thread_count() > 1:
+                    found.update(strategy.block_ids)
+                continue
+            shared = {
+                block_id
+                for block_id, _axis, size, _expr in self._iter_strategy_thread_axes(
+                    strategy
+                )
+                if size != 1
+            }
+            if shared and isinstance(strategy, FlattenedTileStrategy):
+                # The threads walk one index, which gives those of all its blocks.
+                shared.update(strategy.block_ids)
+            found |= shared
+        return found
 
     def has_surplus_threads_for_strategy(self, strategy: TileStrategy) -> bool:
         """Whether the launch may run any of a strategy's thread axes wider

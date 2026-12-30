@@ -97,6 +97,7 @@ from .memory_ops import is_raw_e4m3fn_load_value
 from .state import cute_codegen_state
 from .synthetic_axes import allocate_arange_coord
 from .tcgen05_constants import TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY
+from .tile_packing import packed_grid_block
 from .uniform_comparison import match_uniform_magnitude
 
 if TYPE_CHECKING:
@@ -355,11 +356,14 @@ def codegen_view_dtype_cute(ctx: LoweringContext, node: Node) -> object:
             f"{input_val.dtype} ({input_val.dtype.itemsize} bytes) -> "
             f"{target_dtype} ({target_dtype.itemsize} bytes)",
         )
+    if input_val.dtype == torch.bool:
+        # In a register its byte is lost, and ``cute.arch.alloc_smem`` fails for the type.
+        raise exc.BackendUnsupported("cute", "view.dtype of a bool")
 
     env = CompileEnvironment.current()
     src_dtype_str = env.backend.dtype_str(input_val.dtype)
     tgt_dtype_str = env.backend.dtype_str(target_dtype)
-    if input_val.dtype != torch.bool and target_dtype != torch.bool:
+    if target_dtype != torch.bool:
         # Lowerings can keep low-precision arithmetic in FP32 registers. Round
         # to the tensor's declared dtype before reinterpreting its bits.
         # Each thread retains ownership, including replicated physical axes.
@@ -373,6 +377,16 @@ def codegen_view_dtype_cute(ctx: LoweringContext, node: Node) -> object:
     assert isinstance(cg, GenerateAST)
     df = cg.device_function
     config = df.config
+    if (
+        cg.divergent_control_flow_depth > 0
+        or packed_grid_block(env.config_spec, config) is not None
+    ):
+        # Some threads may miss the barrier below, and the shared memory is that of one
+        # tile, which the tiles side by side would overwrite.
+        return expr_from_string(
+            f"{src_dtype_str}({{_inp}}).bitcast(cutlass.Uint8) != cutlass.Uint8(0)",
+            _inp=tensor,
+        )
 
     shape = _get_tile_shape(input_val, env, config)
     if not shape:

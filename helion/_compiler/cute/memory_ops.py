@@ -11257,8 +11257,9 @@ def _(state: CodegenState) -> object:
     # read-after-write on global memory; emit a CTA barrier so the store is
     # visible before the read.  Marked loads sit in
     # uniform control flow (mark_intra_loop_raw_barriers skips divergent
-    # branches for cute; masks are ternary expressions and loop trip counts
-    # are uniform), so the convergent barrier is legal here.
+    # branches for cute, and loops that threads run a different number of
+    # times, ``cute/loop_lengths.py``; masks are ternary expressions), so the
+    # convergent barrier is legal here.
     from ..loop_dependency_checker import INTRA_LOOP_RAW_BARRIER_FLUSHES_META
     from ..loop_dependency_checker import INTRA_LOOP_RAW_BARRIER_META
 

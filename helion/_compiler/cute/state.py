@@ -96,6 +96,7 @@ if TYPE_CHECKING:
     from .host_remainder_fills import RemainderFill
     from .idle_blocks import IdleTest
     from .iota_utils import FreeArangeLanes
+    from .loop_lengths import DivergentCalls
     from .materialized_fission import MaterializedFissionPlan
     from .nvfp4_attention_sm120 import Nvfp4AttentionMatch
     from .nvfp4_attention_sm120 import Nvfp4AttentionPlan
@@ -315,6 +316,9 @@ class CuteCodegenState:
     # emptied when the host wrapper does not bake the tensor layouts
     # (``CuteBackend.finalize_host_statements``).
     tma_l2_prefetches: list[ast.If] = dataclasses.field(default_factory=list)
+    # The loops that threads run a different number of times, and the branches that the
+    # tiles of a CTA take differently (``loop_lengths.py``).
+    divergent_calls: DivergentCalls | None = None
     uses_matmul: bool = False
     # Count declarations, not False-to-True transitions: an unrelated
     # matmul path must not inherit a register chain's shape-bake exemption.
