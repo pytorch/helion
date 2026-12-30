@@ -97,6 +97,22 @@ def _tile_long_scaled(x: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(autotune_effort="none", static_shapes=False)
+def _dynamic_tile_long_scaled(x: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0), block_size=64):
+        out[tile] = x[:] * s[()]
+    return out
+
+
+@helion.kernel(autotune_effort="none", static_shapes=False)
+def _dynamic_tile_long_viewed(x: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0), block_size=64):
+        out[tile] = x[:].unsqueeze(0).squeeze(0) * s[()]
+    return out
+
+
 @helion.kernel(autotune_effort="none")
 def _weighted_rows_with_count(
     x: torch.Tensor, w: torch.Tensor, t: torch.Tensor
@@ -436,6 +452,9 @@ def test_whole_read_along_the_tile_keeps_tile_loads() -> None:
         # where the squeeze drops it as the backward reads t without it.
         (_tile_long_compared, (x, t), "t_tile = t[tile]", grad_out * (x > t)),
         (_tile_long_padded_product, (x, t), "t_tile = t[tile]", grad_out * t),
+        # Without static shapes, x and out have one symbolic length.
+        (_dynamic_tile_long_scaled, (x, s), "x_tile = x[tile_0]", grad_out * s),
+        (_dynamic_tile_long_viewed, (x, s), "x_tile = x[tile_0]", grad_out * s),
     ):
         grads, source = _backward_and_source(kernel, grad_out, *args)
         assert load in source

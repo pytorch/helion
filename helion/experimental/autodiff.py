@@ -5851,6 +5851,25 @@ def _is_wide(size: object) -> bool:
     return not (isinstance(size, int) and size == 1)
 
 
+def _same_extent(a: object, b: object) -> bool:
+    """Whether two sizes are equal in every call that the forward's binding
+    serves: equal ints, or symbolic sizes of one expression.
+
+    Guards prove nothing here: the backward's analysis adds some, such as
+    the ``int()`` of an output's size, which the binding's cache key need
+    not include.
+    """
+    if isinstance(a, int) and isinstance(b, int):
+        return a == b
+    if not (isinstance(a, torch.SymInt) and isinstance(b, torch.SymInt)):
+        return False
+    # A module-level import would close a cycle through helion.language.
+    from .._compiler.compile_environment import _symint_expr
+
+    expr = _symint_expr(a)
+    return expr is not None and expr == _symint_expr(b)
+
+
 def _matches_forward(axes: _WholeAxes) -> bool:
     """Whether the replayed value, padded with leading axes of extent 1, has
     the forward value's shape, and so broadcasts as it does."""
@@ -6028,12 +6047,10 @@ def _keeps_wide_axes(node: Node) -> bool:
     ):
         return False
     (source,) = [a for a in node.all_input_nodes if _node_ndim(a) is not None]
-    wide = [
+    source_wide, wide = (
         [size for size in n.meta["val"].shape if _is_wide(size)] for n in (source, node)
-    ]
-    return all(isinstance(size, int) for sizes in wide for size in sizes) and (
-        wide[0] == wide[1]
     )
+    return len(source_wide) == len(wide) and all(map(_same_extent, source_wide, wide))
 
 
 def _drops_padding(meeting: Node, axes: dict[Node, _WholeAxes | None]) -> bool:
@@ -6244,8 +6261,8 @@ def _extract_forward_whole_inputs(
 
     An input stays out as well when every whole load of it lines up with a
     1-D tile through pointwise ops alone, and its length is that of every
-    axis a tile indexes: under one tile as long as ``w``, ``x[tile] * w[:]``
-    reads ``w`` by tile.
+    axis a tile indexes in every call (``_same_extent``): under one tile as
+    long as ``w``, ``x[tile] * w[:]`` reads ``w`` by tile.
 
     Also returns why the backward would read an input otherwise than the
     forward, for ``FXToHelionConverter`` to refuse it where the backward
@@ -6316,8 +6333,7 @@ def _extract_forward_whole_inputs(
         if (
             only_along_tile[name]
             and len(wide) == 1
-            and isinstance(wide[0], int)
-            and all(extent == wide[0] for extent in extents)
+            and all(_same_extent(extent, wide[0]) for extent in extents)
         ):
             whole[name] = False
         else:
