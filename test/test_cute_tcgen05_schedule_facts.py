@@ -1,6 +1,6 @@
 """CPU admission/codegen proofs for exact tiles within non-power-of-two shapes.
 
-Also covers the paired TMA K-tail protocol and the Blackwell-only native proofs.
+Also covers the paired TMA K-tail protocol and target-specific native proofs.
 """
 
 from __future__ import annotations
@@ -63,6 +63,7 @@ from helion._compiler.cute.tcgen05_schedule_facts import (
     paired_k_tail_schedule_supported,
 )
 from helion._compiler.cute.tcgen05_schedule_facts import prove_full_tile_schedule_facts
+from helion._testing import import_example
 from helion._testing import patch_target_facts
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_aux import rank_two_aux
@@ -82,6 +83,7 @@ from helion._testing.cute_dense_tcgen05 import gb300_target
 from helion._testing.cute_dense_tcgen05 import plain_mm
 from helion._testing.cute_dense_tcgen05 import plain_mm_into
 from helion._testing.cute_dense_tcgen05 import promoted_bias_mm_into
+from helion._testing.cute_dense_tcgen05 import relu_mm
 from helion._testing.cute_dense_tcgen05 import scale_bias_mm_into
 from helion._testing.cute_dense_tcgen05 import scaled_args
 from helion._testing.cute_dense_tcgen05 import scaled_bmm_args
@@ -186,11 +188,13 @@ def _paired_fp8_config() -> helion.Config:
     )
 
 
-@pytest.mark.parametrize("capability", (None, (9, 0), (10, 1), (11, 0), (12, 0)))
+@pytest.mark.parametrize(
+    "capability", (None, (9, 0), (10, 1), (10, 7), (11, 0), (12, 0))
+)
 def test_other_capability_cannot_reuse_native_proofs(
     capability: tuple[int, int] | None,
 ) -> None:
-    """Every dense schedule family's proof is limited to SM100 and SM103."""
+    """The native FP8 schedule proofs are limited to SM100 and SM103."""
     bound = scaled_mm._bind_isolated(scaled_args(256, 2048, 4096))
     spec = bound.config_spec
     state = spec._cute_tcgen05_config
@@ -209,6 +213,77 @@ def test_other_capability_cannot_reuse_native_proofs(
     assert None not in proofs()
     with patch.object(spec, "target_device_capability", capability):
         assert proofs() == (None, None, None, None)
+
+
+def test_sm107_dense_gemm_search_reaches_the_swapped_pair() -> None:
+    # 16 x 19 tiles on 106 SM pairs instead of 16 x 16 full tiles. Both
+    # take three waves, with fewer idle pairs at physical width 224.
+    kernel = import_example("matmul").matmul
+    args = tuple(torch.empty(4096, 4096, dtype=torch.bfloat16) for _ in range(2))
+    with patch_target_facts(capability=(10, 7), num_sm=212, matmul_num_sm=212):
+        bound = kernel._bind_isolated(args)
+        spec = bound.config_spec
+        assert spec.tcgen05.swapped_dense_gemm_facts is not None
+        assert spec.compiler_default_config is None
+        default = spec.default_config()
+        assert default == spec.autotune_reference_config()
+        assert default.block_sizes == [256, 256, 64]
+        assert not default.get("tcgen05_tile_n")
+        generation = spec.create_config_generation(
+            overrides=kernel.settings.autotune_config_overrides
+        )
+        winner = next(
+            seed
+            for seed in spec.compiler_seed_configs
+            if seed.get("tcgen05_tile_n") == 224
+            and seed.get("tcgen05_swap_ab")
+            and seed.get("l2_groupings") == [1]
+        )
+        pair = generation.transfer_seed(winner)
+        assert pair is not None
+        assert pair in generation.seed_flat_config_pairs()
+        config = pair[1]
+        assert config["tcgen05_tile_n"] == 224
+        assert config["tcgen05_swap_ab"] is True
+        assert config["tcgen05_cluster_m"] == 2
+        assert config["tcgen05_ab_stages"] == 7
+        assert config["l2_groupings"] == [1]
+        source = bound.to_code(config)
+        assert "CtaGroup.TWO" in source
+        assert "make_smem_layout_a(tiled_mma, (256, 224, 64)" in source
+
+        # The 6656-row product nearly fills four waves at width 256. It
+        # wants no swap but must still share the autotune_multi layout.
+        def other(m: int, transpose: bool = False) -> ConfigSpec:
+            a = torch.empty(m, 4096, dtype=torch.bfloat16)
+            b = args[1].T if transpose else args[1]
+            return kernel._bind_isolated((a, b)).config_spec
+
+        straight = other(6656)
+        assert straight.tcgen05.swapped_dense_gemm_facts is None
+        for peer in (straight, other(6144), other(4096, transpose=True)):
+            assert peer.structural_fingerprint() == spec.structural_fingerprint()
+        with pytest.raises(InvalidConfig, match="tcgen05_swap_ab"):
+            straight.normalized_config(config)
+        # Non-whole rows already have a different surface. They must
+        # continue to agree with one another.
+        edge = other(6655)
+        assert edge.tcgen05.dense_gemm_facts is None
+        assert edge.structural_fingerprint() == other(4080).structural_fingerprint()
+
+
+@pytest.mark.parametrize("case", ["fp16", "n_tail", "k_tail", "transposed", "relu"])
+def test_sm107_dense_gemm_search_requires_plain_bf16_full_tiles(case: str) -> None:
+    dtype = torch.float16 if case == "fp16" else torch.bfloat16
+    n = 496 if case == "n_tail" else 512
+    k = 480 if case == "k_tail" else 512
+    a = torch.empty(512, k, dtype=dtype)
+    b = torch.empty(k, n, dtype=dtype)
+    kernel = relu_mm if case == "relu" else import_example("matmul").matmul
+    with patch_target_facts(capability=(10, 7)):
+        bound = kernel._bind_isolated((a, b.T if case == "transposed" else b))
+        assert analyze_native_gemm(bound.env, bound.host_function.device_ir) is None
+        assert bound.config_spec.tcgen05.dense_gemm_facts is None
 
 
 @pytest.mark.parametrize("disabled", (False, True))
