@@ -47,18 +47,23 @@ from ..indexing_strategy import block_scalar_origin
 from ..indexing_strategy import is_tile_subscript
 from ..indexing_strategy import subscript_tile_info
 from ..inductor_lowering import codegen_call_with_graph
+from ..output_header import SOURCE_MODULE
 from ..tile_dependency import TaskAxis
 from ..type_info import CallableType
 from ..type_info import ConfigFragmentType
 from ..type_info import GridIndexType
 from ..type_info import IterType
 from ..type_info import LiteralType
+from ..type_info import NumericType
 from ..type_info import SequenceType
 from ..type_info import SymIntType
 from ..type_info import TensorAttributeType
 from ..type_info import TensorType
 from ..type_info import TileIndexType
+from ..variable_origin import GlobalOrigin
 from ..variable_origin import TileBeginOrigin
+from ..variable_origin import WrappedOrigin
+from ._ast_pass_utils import names_written
 from .flat_index_partition import is_flat_column_partition
 
 if TYPE_CHECKING:
@@ -407,6 +412,125 @@ def traced_base_test(env: CompileEnvironment) -> Callable[[torch.Tensor], bool]:
             or env.allocation_is_non_overlapping(tensor)
         )
     )
+
+
+_HELD_ATTRIBUTES = frozenset(
+    {"T", "device", "dtype", "itemsize", "mT", "ndim", "shape"}
+)
+_HELD_EXPRESSIONS = (
+    *(ast.Constant, ast.keyword, ast.Tuple, ast.List, ast.Starred, ast.expr_context),
+    *(ast.BinOp, ast.UnaryOp, ast.Compare, ast.BoolOp, ast.IfExp),
+    *(ast.operator, ast.unaryop, ast.cmpop, ast.boolop, ast.Subscript, ast.Slice),
+)
+
+
+def row_lengths_are_traced() -> bool:
+    """Whether every launch has the rows that the wrapper allocates at the length that
+    the trace has them at.  It does not in ::
+
+        v = x.new_ones((8, 64 + limits.n))
+
+    The wrapper reads ``limits.n`` at each call, the trace has its value as a literal, and
+    the key of the binding does not hold it.  With 65 values in a row, the second row
+    starts off a packet's boundary: a packet of it stops the GPU
+    (``cudaErrorMisalignedAddress``)."""
+    from ..host_function import HostFunction
+
+    host = HostFunction.current()
+    statements = read_only_host(host, integer_metadata_calls=True, allow_barrier=True)
+    if statements is None:
+        return False
+    # The variables with a value that the key does not hold.
+    unheld: set[str] = set()
+
+    def is_held(node: ast.AST) -> bool:
+        """Whether the key holds what ``node`` is computed from: literals, sizes of the
+        arguments, or a symbol of the trace, as the code reads the strides that come from
+        one."""
+        info = _type_of(node)
+        if isinstance(info, NumericType):
+            return True
+        if isinstance(node, ast.Call):
+            inputs = [*node.args, *node.keywords]
+            # (``read_only_host`` knows the function.)
+            if isinstance(_type_of(node.func), TensorAttributeType):
+                called = node.func
+                # (A method can have a name of its own: ``size = x.size; size(1)``.)
+                if isinstance(called, ast.Attribute):
+                    called = called.value
+                inputs.append(called)
+            return all(map(is_held, inputs))
+        if not isinstance(node, (ast.Name, ast.Attribute)):
+            children = ast.iter_child_nodes(node)
+            return isinstance(node, _HELD_EXPRESSIONS) and all(map(is_held, children))
+        origin = None if info is None else info.origin
+        while isinstance(origin, WrappedOrigin):
+            origin = origin.value
+        if isinstance(node, ast.Name) and node.id in unheld or origin is None:
+            return False
+        if isinstance(node, ast.Attribute) and node.attr in _HELD_ATTRIBUTES:
+            return is_held(node.value)
+        if isinstance(origin, GlobalOrigin):
+            # A library has numbers and lists that change as well, such as
+            # ``torch.backends.cudnn.benchmark``, but its types stay.
+            return (
+                origin.name != SOURCE_MODULE
+                and isinstance(info, LiteralType)
+                and isinstance(info.value, torch.dtype)
+            )
+        if isinstance(node, ast.Attribute):
+            return False
+        # Of a list among the arguments the key holds the length, and its numbers are
+        # symbols.
+        return node.id not in host.params.arguments or isinstance(
+            info, (TensorType, LiteralType, SequenceType)
+        )
+
+    for nodes in statements:
+        if not all(is_held(length) for node in nodes for length in _row_lengths(node)):
+            return False
+        # (The statement itself comes ahead of its expressions.)
+        if nodes and isinstance(statement := nodes[0], (ast.Assign, ast.AnnAssign)):
+            if statement.value is not None and not is_held(statement.value):
+                unheld |= names_written(statement)
+    return True
+
+
+def _type_of(node: ast.AST) -> TypeInfo | None:
+    return node._type_info if isinstance(node, ExtendedAST) else None
+
+
+def _row_lengths(node: ast.AST) -> list[ast.expr]:
+    """The expressions that decide the strides of the rows that ``node`` allocates."""
+    if not isinstance(node, ast.Call):
+        return []
+    callee = _type_of(node.func)
+    if isinstance(callee, TensorAttributeType):
+        allocates = callee.attr() in _FRESH_TENSOR_METHODS
+        fills = callee.attr() == "new_full"
+    elif isinstance(callee, CallableType):
+        allocates = any(
+            callee.value is factory
+            for factory in (*_FRESH_FACTORIES, *_FRESH_STRIDED_FACTORIES)
+        )
+        fills = callee.value is torch.full or callee.value is torch.full_like
+    else:
+        return []
+    result = _type_of(node)
+    if not allocates or (isinstance(result, TensorType) and result.proxy().ndim < 2):
+        return []
+    no_sizes = ("dtype", "device", "fill_value", "value")
+    sizes = [
+        # (Behind the size stands the value to fill with.)
+        *(node.args[:1] if fills else node.args),
+        *(word.value for word in node.keywords if word.arg not in no_sizes),
+    ]
+    if sizes and isinstance(sizes[0], (ast.Tuple, ast.List)):
+        first, *others = sizes[0].elts
+        if not isinstance(first, ast.Starred):
+            # The number of rows is in no stride.
+            return [*others, *sizes[1:]]
+    return sizes
 
 
 def _fresh_tensors(
