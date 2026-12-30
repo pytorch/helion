@@ -4063,26 +4063,17 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         reference = self.config_spec.autotune_reference_config()
         raw_templates.append(reference)
 
-        candidates: list[Config] = []
-        seen_cfg_keys: set[object] = set()
-        for tmpl in raw_templates:
-            ref_cfg = self._config_with_output_block_sizes(tmpl, config)
-            if ref_cfg is None:
-                continue
-            cfg_key = self._baseline_config_key(ref_cfg)
-            if cfg_key in seen_cfg_keys:
-                continue
-            seen_cfg_keys.add(cfg_key)
-            candidates.append(ref_cfg)
-        if not candidates:
-            template = self.config_spec.backend.unpin_reference_tiles(
-                self.config_spec, reference
-            )
-            if template is not None:
+        def resized(templates: Sequence[Config]) -> list[Config]:
+            found: dict[object, Config] = {}
+            for template in templates:
                 ref_cfg = self._config_with_output_block_sizes(template, config)
                 if ref_cfg is not None:
-                    candidates.append(ref_cfg)
-        return candidates
+                    found.setdefault(self._baseline_config_key(ref_cfg), ref_cfg)
+            return list(found.values())
+
+        return resized(raw_templates) or resized(
+            self.config_spec.backend.unpin_reference_tiles(self.config_spec, reference)
+        )
 
     def _record_shape_matched_baseline_failure(
         self, key: tuple[int, ...], *, saw_oom: bool
