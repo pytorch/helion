@@ -4914,13 +4914,37 @@ class ConfigSpec:
                 return None
             shrunk = [*block_sizes]
             shrunk[best_idx] //= 2
-            new_config = helion.Config.from_dict(
-                {**config.config, "block_sizes": shrunk}
-            )
-            self.normalize(new_config, _fix_invalid=True)
-            if new_config.config.get("block_sizes") != block_sizes:
+            new_config = self._with_smaller_blocks(config, shrunk)
+            if new_config is not None:
                 return new_config
             restored.add(best_idx)
+
+    def _with_smaller_blocks(
+        self, config: helion.Config, block_sizes: list[object]
+    ) -> helion.Config | None:
+        """Return a normalized copy of *config* with *block_sizes*, or ``None``
+        where normalization restores the sizes that it has."""
+        smaller = helion.Config.from_dict({**config.config, "block_sizes": block_sizes})
+        self.normalize(smaller, _fix_invalid=True)
+        if smaller.config.get("block_sizes") == config.config.get("block_sizes"):
+            return None
+        return smaller
+
+    def halve_block_sizes(self, config: helion.Config) -> helion.Config | None:
+        """Return a copy of *config* with each block size halved that is above
+        its minimum, or ``None`` where none is or normalization restores them."""
+        block_sizes = config.config.get("block_sizes")
+        if not isinstance(block_sizes, list):
+            return None
+        halved = [
+            size // 2
+            if isinstance(size, int)
+            and (minimum := spec.shrink_minimum) is not None
+            and size // 2 >= minimum
+            else size
+            for size, spec in zip(block_sizes, self.block_sizes, strict=True)
+        ]
+        return self._with_smaller_blocks(config, halved)
 
     def iter_search_dimensions(
         self, value_limit: int = 100

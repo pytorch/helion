@@ -423,7 +423,7 @@ def _raised_by_host_code(error: Exception, compiled: object) -> bool:
 
 
 class _BaselineAttemptError(Exception):
-    """A baseline attempt that failed before its run. An earlier worker
+    """A baseline attempt that failed before or in its run. An earlier worker
     retired this config or its compiled kernel, or its precompile
     subprocess did not live to report -- killed past
     ``autotune_compile_timeout`` (``timed_out``) rather than compiled
@@ -446,7 +446,7 @@ class _BaselineAttemptError(Exception):
 
 
 class _BaselineAttemptFailure(NamedTuple):
-    """How a baseline attempt failed on one rank before its run, as the
+    """How a baseline attempt failed on one rank, before or in its run, as the
     ranks of a distributed search share it (``_shared_baseline_failure``)."""
 
     reason: str
@@ -464,7 +464,9 @@ class _BaselineAttemptFailure(NamedTuple):
     ) -> _BaselineAttemptFailure:
         own = isinstance(error, _BaselineAttemptError)
         return _BaselineAttemptFailure(
-            reason=str(error) if own else f"{type(error).__name__}: {error}",
+            reason=str(error)
+            if own
+            else f"{type(error).__name__}: {runtime_error_message(error)}",
             back_off=back_off,
             timed_out=own and error.timed_out,
             reported=reported,
@@ -2962,7 +2964,12 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     counters = _leaf_versions(new_args)
                 except Exception as e:
                     self._baseline_out_of_memory |= _baseline_failure_is_oom(e)
+                    self._peer_run_failure(e)
                     raise
+                # A rank that launched alone could wait for its peers on the device.
+                if (no_copy := self._peer_run_failure(None)) is not None:
+                    raise exc.AutotuneError(str(no_copy))
+            shared = False
             try:
                 if isinstance(compiled, Exception):
                     raise compiled
@@ -2979,16 +2986,27 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     )
                     if before != after
                 )
+                shared = True
+                if (peer := self._peer_run_failure(None)) is not None:
+                    raise peer
             except Exception as e:
-                failures.append(e)
                 self._baseline_out_of_memory |= _baseline_failure_is_oom(e)
                 # Read from the traceback, which the fallbacks drop.
                 if self._kernel_errors is not None and _raised_by_host_code(
                     e, compiled
                 ):
                     self._kernel_errors.append(e)
+                if (
+                    e is not compiled
+                    and not shared
+                    and (peer := self._peer_run_failure(e)) is not None
+                ):
+                    # Every rank goes on with the same failure.
+                    _detach_error(e, outer)
+                    e = peer
+                failures.append(e)
                 if not shrink and not match_unrecoverable_runtime_error(e):
-                    raise
+                    raise e
                 if not self._can_back_off_baseline(e):
                     # A smaller config cannot fix this; report it as is, with
                     # its traceback.
@@ -3009,7 +3027,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     or _launch_has_too_many_programs(e)
                 ):
                     break
-                smaller = self.config_spec.shrink_block_sizes_once(config)
+                smaller = self._smaller_baseline_config(config, e)
                 if smaller is None:
                     break
                 self.log.warning(
@@ -3165,6 +3183,31 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             shared = self._shared_baseline_failure(reported, reported=True)
         return compiled if shared is None else shared
 
+    def _peer_run_failure(self, error: Exception | None) -> Exception | None:
+        """The failure of another rank with which a baseline attempt fails on every rank
+        (``_shared_baseline_failure``), after the copy of the arguments or the launch.
+        ``error`` is this rank's own, or None. The result is None if no rank failed, or
+        if this rank goes on with its own error.
+
+        Only a distributed search with a precompile pool asks. There, a rank that tried
+        a smaller config alone would share its compile while the others, done with the
+        baseline, share what it wrote (``_with_symmetric_memory_of_other_ranks``), and
+        each would get the other's data. An unrecoverable error is not shared, as for a
+        compile."""
+        if (
+            self.kernel.env.process_group_name is None
+            or not self._precompile_pool_enabled()
+            or (error is not None and match_unrecoverable_runtime_error(error))
+        ):
+            return None
+        if error is not None:
+            # Said now, as another rank can keep this one waiting.
+            self.log.warning(
+                f"A baseline config failed on this rank ({runtime_error_message(error)})"
+            )
+        shared = self._shared_baseline_failure(error)
+        return None if shared is error else shared
+
     def _shared_baseline_failure(
         self, error: Exception | None, *, reported: bool = False
     ) -> Exception | None:
@@ -3304,6 +3347,21 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             self._baseline_precompile_args = None
             with contextlib.suppress(FileNotFoundError):
                 os.remove(path)
+
+    def _smaller_baseline_config(
+        self, config: Config, error: Exception
+    ) -> Config | None:
+        """The config to try after ``config`` failed with ``error``: its largest
+        block size halved, or None where every block size is at its minimum.
+
+        A compile past the deadline costs the whole deadline, and how long one takes
+        depends on how many elements the tile has. So after such a compile every block
+        size is halved: a start at [32, 32] goes on with [16, 16], [8, 8] and [4, 4]
+        instead of [16, 32], [16, 16] and [8, 16]."""
+        smaller = None
+        if isinstance(error, _BaselineAttemptError) and error.timed_out:
+            smaller = self.config_spec.halve_block_sizes(config)
+        return smaller or self.config_spec.shrink_block_sizes_once(config)
 
     def _can_back_off_baseline(self, error: Exception) -> bool:
         """Whether a smaller config might avoid *error* from a baseline attempt.
