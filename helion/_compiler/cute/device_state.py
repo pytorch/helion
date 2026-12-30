@@ -735,6 +735,7 @@ class CuteTcgen05MatmulPlan(_CuteTcgen05OrientationMixin):
         The producer scheduler is 2-D only: broadcast row vectors,
         leading-passthrough rank-3 residuals, boolean masks, multi-member
         loops, and swapped plans stay on the direct per-thread load path.
+        So do the operands of an output that threads store in partial tiles.
         """
         if not self.allow_c_input_aux:
             return ()

@@ -30979,9 +30979,24 @@ def _emit_mma_pipeline(
             aux_tensor_descriptors_value = discover_tcgen05_aux_tensor_descriptors(
                 cg, fx_node
             )
+        # The C-input warp copies r of x @ w + r into its ring in whole tiles:
+        #
+        #     tcgen05_aux_gmem_tile_0 = cute.local_tile(r, (128, 256), ...)
+        #     cute.copy(tcgen05_aux_tiled_copy_0, tcgen05_aux_gmem_part_0, ...)
+        #
+        # Beside a TMA store it visits full tiles only. Beside a thread store it
+        # visits all of them, reads past the end of r in a partial one, and hangs
+        # if no tile is full: that epilogue takes r from global memory, so no
+        # thread frees a stage. Without the ring every such epilogue does.
+        ring_has_partial_tiles = (
+            plan.knobs.aux_load_mode != TCGEN05_AUX_LOAD_MODE_TMA
+            and not plan.tcgen05_use_tma_store_epilogue
+            and not plan.tcgen05_static_output_tiles
+        )
         allow_c_input_aux = not (
             plan.tcgen05_member_count > 1
             or (plan.analysis is not None and plan.analysis.swapped)
+            or ring_has_partial_tiles
         )
         c_input_aux_tensor_descriptors_value = (
             tuple(d for d in aux_tensor_descriptors_value if d.stages_through_smem_ring)
