@@ -1164,7 +1164,6 @@ def _is_tile_through_smem(seed: helion.Config) -> bool:
         seed.config.get("cute_staged_load")
         and "blocked" in layouts
         and ("strided" in layouts) is packets
-        and "loop_orders" not in seed.config
     )
 
 
@@ -1240,6 +1239,7 @@ def _load_packet_seeds(bound: BoundKernel) -> list[dict[str, object]]:
         and "cute_lane_layouts" in seed.config
         and not {"cute_lane_unroll", "cute_store_policy", "cute_min_blocks_per_mp"}
         & set(seed.config)
+        and not _is_tile_through_smem(seed)
     ]
 
 
@@ -5358,6 +5358,83 @@ def _transposed_into_flat_rows(
         out[tile_x.index + first] = x[tile_n, tile_y, tile_x]
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _turned_around(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    out: torch.Tensor,
+    again: torch.Tensor,
+    shift: hl.constexpr,
+) -> None:
+    """``x`` into ``out``, whose rows lie along the tile before the last, and into
+    ``again``; with a ``shift`` plus ``y`` at a computed index."""
+    n, columns, rows = x.shape
+    for tile_n, tile_x, tile_y in hl.tile([n, columns, rows]):
+        value = x[tile_n, tile_x, tile_y]
+        if shift:
+            value = value + y[tile_n, tile_x, (tile_y.index + shift) % rows]
+        out[tile_n, tile_x, tile_y] = value
+        again[tile_n, tile_x, tile_y] = value
+
+
+def test_tiles_through_smem_run_the_stored_tile_innermost() -> None:
+    """The rows of ``out`` lie along the second of three tiles, and a thread that has
+    several values along the last tile stores packets only where the second runs
+    innermost."""
+    bf16, fp32 = torch.bfloat16, torch.float32
+    with cpu_render_target():
+        for columns, dtype in ((48, bf16), (48, fp32), (8, bf16)):
+            x = torch.empty(16, columns, 192, dtype=dtype)
+            bound = cpu_bind(_channels_last, (x,))
+            spec = bound.config_spec
+            seeds = [
+                dict(seed.config)
+                for seed in spec.compiler_seed_configs
+                if _is_tile_through_smem(seed)
+            ]
+            several = [
+                seed["block_sizes"][2] > seed["num_threads"][2] for seed in seeds
+            ]
+            assert set(several) == {True, False}
+            for seed, many in zip(seeds, several, strict=True):
+                assert seed.get("loop_orders") == ([[0, 2, 1]] if many else None)
+                for order, packets in (([0, 2, 1], True), ([0, 1, 2], not many)):
+                    config = helion.Config(**{**seed, "loop_orders": [order]})
+                    code = bound.to_code(spec.normalized_config(config))
+                    assert "_cta_image" in code
+                    assert ("_vec(out.iterator" in code) is packets
+        # Rows of 51 take no packet: a thread stores one value in every order.
+        spec = cpu_bind(_channels_last, (torch.empty(16, 51, 192, dtype=bf16),))
+        for seed in spec.config_spec.compiler_seed_configs:
+            if seed.config.get("cute_staged_load"):
+                assert "loop_orders" not in seed.config
+        # The rows of ``out`` lie along the last tile.
+        spec = cpu_bind(_batched_transpose_scale, (_transposed(16, 192, 48, bf16),))
+        for seed in spec.config_spec.compiler_seed_configs:
+            if _is_tile_through_smem(seed):
+                assert "loop_orders" not in seed.config
+        # The written order stays beside a store that lies as the load.  A load at a
+        # computed index changes nothing.
+        x = torch.empty(16, 48, 192, dtype=bf16)
+        turned = torch.empty(16, 192, 48, dtype=bf16).transpose(1, 2)
+        for again, shift, order in (
+            (turned.clone(memory_format=torch.preserve_format), 0, [[0, 2, 1]]),
+            (torch.empty_like(x), 0, None),
+            (turned.clone(memory_format=torch.preserve_format), 5, [[0, 2, 1]]),
+        ):
+            args = (x, torch.empty_like(x), turned, again, shift)
+            bound = cpu_bind(_turned_around, args)
+            seeds = [
+                seed.config
+                for seed in bound.config_spec.compiler_seed_configs
+                if _is_tile_through_smem(seed)
+                and seed.config["cute_vector_widths"][1] > 1
+                and seed.config["block_sizes"][2] > seed.config["num_threads"][2]
+            ]
+            assert seeds
+            assert all(seed.get("loop_orders") == order for seed in seeds)
+
+
 def test_loads_of_8_bytes_get_register_transposes() -> None:
     """Rows of 60 bf16 are whole packets of 8 bytes and no wider ones: 8 of them by
     2 of the store's widest packets, and 4 by 4 stores of 8 bytes."""
@@ -6284,3 +6361,31 @@ class TestCuteTransposedStoreSeeds(TestCase):
                 config = dict(seed.config)
                 _, out = code_and_output(_batched_transpose_scale, (source,), **config)
                 assert torch.equal(out, source * 2), (dtype, config)
+
+    def test_the_hardwares_transpose_is_bitwise_torch(self) -> None:
+        # A block of 8 by 8 values is one read, where y takes packets of 16 bytes.  The
+        # last tiles of z, y and x are parts.
+        for dtype, kernel, shape in (
+            (torch.bfloat16, _batched_transpose_scale, (9, 200, 24)),
+            (torch.float16, _batched_transpose_scale, (9, 104, 56)),
+            (torch.int16, _batched_transpose_scale, (9, 72, 40)),
+            # The stored tile is the second of three, 8 and 16 values to a thread.
+            (torch.bfloat16, _channels_last, (9, 24, 200)),
+            (torch.bfloat16, _channels_last, (9, 48, 136)),
+        ):
+            turned = 0
+            x = torch.randint(-99, 99, shape, device=DEVICE).to(dtype)
+            if kernel is _batched_transpose_scale:
+                x = x.transpose(1, 2).contiguous().transpose(1, 2)
+                expected = x * 2
+            else:
+                expected = x.permute(0, 2, 1)
+            # (Those of int16 store single values.  Another type takes these as well.)
+            bound = kernel.bind((x.to(torch.bfloat16),))
+            for seed in bound.config_spec.compiler_seed_configs:
+                if not _is_tile_through_smem(seed):
+                    continue
+                code, out = code_and_output(kernel, (x,), **dict(seed.config))
+                turned += "_cute_ldsm_x4_trans_b16(" in code
+                assert torch.equal(out, expected), (dtype, shape, dict(seed.config))
+            assert turned, (dtype, shape)

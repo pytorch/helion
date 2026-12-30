@@ -125,6 +125,102 @@ def test_a_thread_reads_its_strip_of_the_image_in_packets(dtype: torch.dtype) ->
     assert "_cta_strip" not in code
 
 
+# A warp of 4 threads along x, which store 8 neighbouring values each, by 8 along y.
+_TURNED = {
+    "block_sizes": [1, 64, 32],
+    "num_threads": [1, 16, 4],
+    "cute_vector_widths": [1, 1, 8],
+    "cute_lane_layouts": ["blocked", "strided", "blocked"],
+    "cute_staged_load": True,
+}
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.int16])
+def test_the_hardware_transposes_the_blocks_that_a_warp_reads(
+    dtype: torch.dtype,
+) -> None:
+    # The last tile of y and of x is cut: the masks stay on the stores.
+    args = _transposed(y=56, x=88, dtype=dtype)
+    code = _code(copy3d, args, _TURNED)
+    body = code[code.index("sync_threads()") :]
+    assert body.count("_cute_ldsm_x4_trans_b16(_cta_image +") == 1
+    assert "= (_cta_image + (" not in body
+    # The eight rows of a block are on different banks: ``c * 8 + 2 * t + b`` for
+    # c < 4 and b < 2, on packet ``4 * b + c`` of a row.
+    assert " // 8 % 4 | " in body
+    # 16 values a thread are two blocks.
+    wide = {
+        "block_sizes": [1, 64, 64],
+        "cute_vector_widths": [1, 1, 16],
+    }
+    code = _code(copy3d, _transposed(y=56, x=96, dtype=dtype), {**_TURNED, **wide})
+    assert code.count("_cute_ldsm_x4_trans_b16(_cta_image +") == 2
+    assert " // 16 % 4 | " in code
+
+
+@pytest.mark.parametrize(
+    ("config", "dtype"),
+    [
+        ({}, torch.float32),
+        # 16 packets of x for each y: no four of them make a warp with 8 y.
+        ({"block_sizes": [1, 64, 64], "num_threads": [1, 8, 8]}, torch.bfloat16),
+        ({"cute_vector_widths": [1, 1, 4]}, torch.bfloat16),
+        # Four neighbouring y a thread: the threads of a warp are not at 8 neighbours.
+        ({"cute_lane_layouts": ["blocked"] * 3}, torch.bfloat16),
+    ],
+    ids=["fp32", "eight-packets", "8-byte-packets", "neighbouring-y"],
+)
+def test_other_warps_read_the_image_value_by_value(
+    config: dict[str, object], dtype: torch.dtype
+) -> None:
+    code = _code(copy3d, _transposed(y=64, x=64, dtype=dtype), {**_TURNED, **config})
+    assert "= (_cta_image + (" in code
+    assert "_cute_ldsm_x4_trans_b16(" not in code
+
+
+@pytest.mark.parametrize(
+    ("loop", "row", "column", "turned"),
+    [
+        ("cutlass.range_constexpr(8)", "x_t * 8 + i", "y_t", True),
+        # A loop that is not unrolled picks no register.
+        ("range(8)", "x_t * 8 + i", "y_t", False),
+        # From the last row up.
+        ("cutlass.range_constexpr(8)", "x_t * 8 + 7 - i", "y_t", False),
+        # Half a block, and a block and a half.
+        ("cutlass.range_constexpr(4)", "x_t * 4 + i", "y_t", False),
+        ("cutlass.range_constexpr(12)", "x_t * 12 + i", "y_t", False),
+        # Columns 4 to 11 are no block, and neither is every other one of 16.
+        ("cutlass.range_constexpr(8)", "x_t * 8 + i", "(y_t + 4) % 16", False),
+        (
+            "cutlass.range_constexpr(8)",
+            "x_t * 8 + i",
+            "y_t % 8 * 2 + y_t // 8",
+            False,
+        ),
+        # The loop computes the column that the read ahead of it needs.
+        ("cutlass.range_constexpr(8)", "x_t * 8 + i", "inner", False),
+    ],
+)
+def test_a_block_is_eight_rows_by_eight_columns(
+    loop: str, row: str, column: str, turned: bool
+) -> None:
+    """Four threads along x and 16 along y, each with the rows of one packet."""
+    source = f"""
+x_t = cutlass.Int32(cute.arch.thread_idx()[0])
+y_t = cutlass.Int32(cute.arch.thread_idx()[1])
+packet = []
+for i in {loop}:
+    inner = y_t
+    row = {row}
+    value = (x.iterator + row * 64 + ({column})).load()
+    packet.append(value.bitcast(cutlass.Uint16))
+_cute_store_u16_vec(out.iterator + y_t * 64 + x_t * 8, packet)
+"""
+    code = _staged_body(source, (4, 16, 1))
+    assert ("_cute_ldsm_x4_trans_b16(" in code) is turned
+    assert ("value = (_cta_image_" in code) is not turned
+
+
 def _staged_body(source: str, threads: tuple[int, int, int]) -> str:
     """``source``, a body that copies bf16 rows 64 elements apart from ``x``
     to ``out``, as ``stage_cta_loads`` leaves it."""
@@ -776,6 +872,42 @@ def add_transposed3d(x: torch.Tensor, y: torch.Tensor, out: torch.Tensor) -> Non
         out[tile_z, tile_y, tile_x] = (
             x[tile_z, tile_y, tile_x] + y[tile_z, tile_y, tile_x]
         )
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _add_as_fp32(x: torch.Tensor, y: torch.Tensor, out: torch.Tensor) -> None:
+    for tile_z, tile_y, tile_x in hl.tile(out.size()):
+        total = x[tile_z, tile_y, tile_x].float() + y[tile_z, tile_y, tile_x].float()
+        out[tile_z, tile_y, tile_x] = total.to(out.dtype)
+
+
+def test_the_images_of_a_kernel_are_read_alike(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The hardware reads all images of a kernel or none, and none where threads store
+    single values.  Else each image stays, and the code is that without its read."""
+    bf16, fp32 = torch.bfloat16, torch.float32
+    config = {**_TURNED, "block_sizes": [1, 64, 32], "num_threads": [1, 8, 4]}
+    wide = {**config, "block_sizes": [1, 64, 64], "cute_vector_widths": [1, 1, 16]}
+    cases = [
+        ((bf16, bf16, bf16), config, 2, 2),
+        # The values of fp32 are too long for the read.  It takes another order of the
+        # threads than the one as written, and the images of a kernel share one.
+        ((bf16, fp32, bf16), config, 2, 0),
+        ((fp32, bf16, bf16), config, 2, 0),
+        # 16 fp32 are no packet: they are stored one by one, into an image as well.
+        ((bf16, bf16, fp32), wide, 3, 0),
+    ]
+    codes = []
+    for (x_dtype, y_dtype, dtype), config, images, reads in cases:
+        x, _ = _transposed(y=128, x=64, dtype=x_dtype)
+        y, _ = _transposed(y=128, x=64, dtype=y_dtype)
+        args = (x, y, torch.empty(2, 128, 64, dtype=dtype))
+        code = _code(_add_as_fp32, args, config)
+        assert code.count("alloc_smem(") == images
+        assert code.count("_cute_ldsm_x4_trans_b16(_cta_image") == reads
+        codes.append((args, config, code))
+    monkeypatch.setattr(staged_loads, "_turned_reads", lambda *args: None)
+    for args, config, code in codes[1:]:
+        assert _code(_add_as_fp32, args, config) == code
 
 
 def test_multi_tensor_and_outer_batch_loop_stage_together() -> None:
