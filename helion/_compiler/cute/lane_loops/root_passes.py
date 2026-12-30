@@ -30,6 +30,7 @@ from ...ast_read_writes import dead_expression_elimination
 from ...compile_environment import CompileEnvironment
 from ...tile_strategy import _rename_groups
 from .. import target_facts
+from .._ast_pass_utils import helpers_trusted
 from ..passes.hoist_chunk_recurrence import hoist_lane_invariant_chunk_recurrence
 from ..passes.pipeline import _reload_modes
 from ..register_tile_admission import RegisterTileOptions
@@ -109,13 +110,15 @@ def run_root_lane_passes(codegen: GenerateAST) -> None:
                     shared_memory_budget=shared_memory_budget_bytes(),
                     static_memory_limit=target_facts.static_smem_limit(capability),
                 )
-            fn.body = materialize_resident_reductions(
-                list(fn.body),
-                layouts=fn.cute_state.lanes.resident_reduction_layouts,
-                context=resident_context.with_reduction_facts(fn),
-                options=options,
-                require_proof=True,
-            )
+            # It runs no lane past a row.
+            with helpers_trusted():
+                fn.body = materialize_resident_reductions(
+                    list(fn.body),
+                    layouts=fn.cute_state.lanes.resident_reduction_layouts,
+                    context=resident_context.with_reduction_facts(fn),
+                    options=options,
+                    require_proof=True,
+                )
     from ..nested_lane_reductions import normalize_nested_lane_reductions
     from ..nested_lane_reductions import resolve_pruned_lane_owners
 

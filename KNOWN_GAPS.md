@@ -3324,7 +3324,11 @@ inputs with two seeds, six element layouts and three loop layouts.
   In the ordinary schedule, where a thread holds several columns of a row, a
   column sum beside sums that depend on each other is refused if a load, store or
   atomic of the kernel has an index tensor with a dim of static size other than 1
-  (`_indexes_by_a_static_size`, `helion/_compiler/cute/lane_loops/split.py`).
+  (`_indexes_by_a_static_size`, `helion/_compiler/cute/lane_loops/split.py`). So is
+  every loop of such a kernel that gets through the split of a lane loop only because
+  `torch.fmax` and `torch.fmin` of FP32 and the exact GELU are pure
+  (`CuteRegeneration.run`, `helion/_compiler/cute/kernel_generators.py`). With
+  `torch.maximum` in their place it compiles, and its sum can be wrong.
 - Since: present on `main` when listed.
 - Why deferred: A mask by the size alone is not enough. It has to hold for the
   lanes of a rolled sum, whose loop is not open at the load. An index of one
@@ -3333,7 +3337,8 @@ inputs with two seeds, six element layouts and three loop layouts.
   range has to be followed through views and loads. That changes the generated
   code of loads that are right today, whose times have to be measured.
 - Pinned by: none. `test_dependent_sums_decline_an_index_of_static_size` in
-  `test/test_cute_lane_carry_nest.py` holds the refusal.
+  `test/test_cute_lane_carry_nest.py` and `test/test_cute_doubted_helpers.py` hold the
+  refusals.
 
 ## cute-shape-op-moves-a-tile-dim-to-another-tile
 
@@ -8908,7 +8913,8 @@ inputs with two seeds, six element layouts and three loop layouts.
   `tcgen05_grouped_full_allocation_a=True` causes refusal. After either
   attempt, it has 640 in place of `A_packed_size_0`. The later code is
   right under its guards, but an autotune search can time code that a
-  fresh process does not generate for the stored config.
+  fresh process does not generate for the stored config. A kernel that is
+  generated twice (`CuteRegeneration.run`) has the later code at once.
 - Since: on `main` when the entry was added.
 - Why deferred: undoing a specialization needs a transaction over at
   least fifteen mostly private torch ShapeEnv attributes, its caches and

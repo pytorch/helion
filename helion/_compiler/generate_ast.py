@@ -1698,8 +1698,8 @@ def generate_ast(
     pass leaves nothing behind but its host prefix, which is dropped here;
     per-pass state of the memory transforms lives on the pass's
     ``GenerateAST`` (``prologue_first_indexing``), so a retry starts it afresh.
-    Where the kernel is refused in the end, the policy may start all of this over,
-    from the first config (``RetryPolicy.run``).
+    The policy may also start all of this over, from the first config
+    (``RetryPolicy.run``).
     """
     from .device_ir import refuse_replaced_power_scalars
 
@@ -1743,10 +1743,9 @@ def generate_ast(
                         raise
                     attempt = repaired
 
-    # A caller's graphs hold what a pass planned on them, and its host prefix and its
-    # memory counters go with them: the caller's own generation starts over, with new
-    # ones.
-    return generate() if _codegen_graphs is not None else policy.run(generate)
+    # A stage's graphs, host prefix and memory counters are its caller's, whose own
+    # generation the policy starts over.
+    return generate() if _codegen_graphs is not None else policy.run(generate, func)
 
 
 def _unloaded_host_tensor_record(
