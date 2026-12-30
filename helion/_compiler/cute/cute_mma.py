@@ -28381,8 +28381,8 @@ def _worklist_names_layout_type(plan: Tcgen05PipelinePlan) -> bool:
       (``TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES``);
     - every device worklist on an SM107 bind with the physical K128
       proof, including explicit configurations. The search can change
-      the CTA count and drop K fusion while keeping the worklist seeded
-      by ``sm107_grouped_offsets_default``;
+      the CTA count and K fusion while keeping the worklist seeded
+      by ``sm107_grouped_offsets_seeds``;
     - a row tile above 128 rows on a buffer whose tile the heuristic
       reopened to the CTA pair
       (``CuteTcgen05Config.grouped_offset_m_pair_reopened``). On a scalar-

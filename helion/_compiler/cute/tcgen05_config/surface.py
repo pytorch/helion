@@ -3064,8 +3064,8 @@ def grouped_mn_search_widths(state: CuteTcgen05Config) -> tuple[int, ...]:
     )
 
 
-def grouped_k128_seed_only(state: CuteTcgen05Config) -> bool:
-    """SM107 offers one grouped seed without opening a worklist search.
+def sm107_grouped_seeds_only(state: CuteTcgen05Config) -> bool:
+    """SM107 offers grouped seeds without opening a worklist search.
 
     Use the same gate as the physical K field. A different stride of the
     live offsets can cost a bind its seed without changing the fields that
@@ -3119,7 +3119,7 @@ def flat_fields(
             original=fragment,
         )
     grouped_seeds = seeds
-    if grouped_k128_seed_only(state):
+    if sm107_grouped_seeds_only(state):
         grouped_seeds = []
         fields[TCGEN05_GROUPED_MODE_CONFIG_KEY] = EnumFragment(
             (None, TCGEN05_GROUPED_MODE_WORKLIST_NM), search_choices=(None,)

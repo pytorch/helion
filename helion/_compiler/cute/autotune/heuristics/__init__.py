@@ -180,7 +180,7 @@ from .cute import grouped_full_coverage_configs
 from .cute import grouped_row_union_carrier
 from .cute import grouped_row_union_cluster4_carrier
 from .cute import grouped_row_union_paired_clc_carrier
-from .cute import sm107_grouped_offsets_default
+from .cute import sm107_grouped_offsets_seeds
 from .cute_block_scaled import CuteBlockScaledMmaHeuristic
 from .cute_bounded_loop_cache import CuteBoundedLoopCacheHeuristic
 from .cute_column_per_sm import CuteColumnPerSmHeuristic
@@ -1085,11 +1085,12 @@ def postprocess_seed_configs(
         promoted = CutePointwiseVecHeuristic.streamed_binary_default(env, device_ir)
         if promoted is None:
             promoted = streamed_row_default(env, device_ir, full_chunks, reload_seed)
-        if promoted is None:
-            promoted = sm107_grouped_offsets_default(env, device_ir)
         if promoted is not None:
             configs.append(promoted)
             env.config_spec.compiler_default_config = promoted
+        elif grouped := sm107_grouped_offsets_seeds(env, device_ir):
+            configs.extend(grouped)
+            env.config_spec.compiler_default_config = grouped[0]
     return configs
 
 
