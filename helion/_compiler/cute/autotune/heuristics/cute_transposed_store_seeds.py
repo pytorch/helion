@@ -539,6 +539,12 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         leaves less of a short y empty: 74 y fill 58% of two tiles of 64, 77% of three
         of 32.
 
+        Where y takes packets of 8 or 4 bytes at most, as 140 and 90 bf16, the tiles of a
+        line of 2-byte types store 16 bytes a thread and not 32: the hardware turns the
+        rows of four threads along x, not of two (``staged_loads._turned_reads``).  Rows
+        of 16 bf16 keep 32 bytes, as they have no four threads in either way, and so do
+        the rows beside a store that lies otherwise (``_alike``).
+
         A thread stores a packet of x where the rows of ``out`` take one, of 32 bytes
         or else of 16, and has one y or a few, as far apart as there are threads along
         y.  Otherwise it stores one value at a time and has neighbouring y, whose
@@ -595,11 +601,6 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         tall = tall if tall <= pitch else prev_power_of_2(pitch)
         seeds: list[Config] = []
         more: list[Config] = []
-        tiles = [
-            (1, line, warp, 2 * warp, vector, seeds),
-            (1, line, warp, 4 * warp, vector, seeds),
-            (1, line // 4, 2 * warp, 2 * warp, vector, seeds),
-        ]
         row = next_power_of_2(columns)
         stores_alike = cls._alike(env, device_ir, store, "store")
 
@@ -615,6 +616,21 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
                 store.load_shifted,
             )
 
+        lined = vector
+        if (
+            stores_alike
+            and itemsize == store.load_tensor.dtype.itemsize == 2
+            and vector > 1
+            and row >= warp
+            and not loads(PACKET_BYTES)
+            and (loads(PACKET_BYTES // 2) or loads(PACKET_BYTES // 4))
+        ):
+            lined = PACKET_BYTES // itemsize
+        tiles = [
+            (1, line, warp, 2 * warp, lined, seeds),
+            (1, line, warp, 4 * warp, lined, seeds),
+            (1, line // 4, 2 * warp, 2 * warp, vector, seeds),
+        ]
         if (
             store.batch
             and vector > 1

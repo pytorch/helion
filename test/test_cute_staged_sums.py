@@ -829,6 +829,23 @@ def test_a_row_index_from_a_list_is_the_one_appended(stages: bool, source: str) 
     assert ("_cta_image" in _staged(source)) is stages
 
 
+def test_a_column_that_the_loop_fills_in_is_read_in_the_loop() -> None:
+    """The hardware's read stands ahead of the loop, where the list is still empty."""
+    loop = """
+t = y_t + 8 * x_t
+cols = []
+{ahead}
+for i in cutlass.range_constexpr(8):
+    {inside}
+    value = (x.iterator + ((t % 4) * 8 + i) * 64 + cols[0]).load()
+    total = total + cutlass.Float32(value)
+"""
+    fill = "cols.append(t // 4)"
+    assert "_cute_ldsm_x4_trans_b16(" in _staged(loop.format(ahead=fill, inside="pass"))
+    code = _staged(loop.format(ahead="pass", inside=fill))
+    assert "value = (_cta_image" in code and "_cute_ldsm_x4_trans_b16(" not in code
+
+
 def test_a_list_that_grows_over_the_planes_keeps_the_loads() -> None:
     # ``rows[i]`` stays the row of the first plane. 32 rows of 16 values are 1 KiB, and
     # both planes, which the other load reads, do not fit.

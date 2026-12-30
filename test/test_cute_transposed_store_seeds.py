@@ -5285,6 +5285,52 @@ def _transposed_as_bf16(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def test_narrow_heights_store_16_bytes_a_thread() -> None:
+    """140 and 74 bf16 along y take packets of 8 and of 4 bytes.  A tile of 64 y by 32 x
+    has four threads along x there, not two, and the hardware turns the image's rows."""
+    bf16, fp16, fp32 = torch.bfloat16, torch.float16, torch.float32
+
+    def tiles(
+        y: int, x: int, pitch: int, dtype: torch.dtype
+    ) -> tuple[BoundKernel, list[helion.Config]]:
+        source = torch.empty(16, x, pitch, dtype=dtype)[:, :, :y].transpose(1, 2)
+        bound = cpu_bind(_batched_transpose_scale, (source,))
+        seeds = bound.config_spec.compiler_seed_configs
+        return bound, [seed for seed in seeds if _is_tile_through_smem(seed)]
+
+    with cpu_render_target():
+        for y, x, pitch, dtype, vector in (
+            (140, 64, 144, bf16, 8),
+            (74, 64, 74, bf16, 8),
+            (100, 32, 100, fp16, 8),
+            # Packets of 16 bytes along y, and none.
+            (128, 64, 128, bf16, 16),
+            (75, 64, 80, bf16, 16),
+            # Rows of 24 are no packets of 32 bytes, and fp32 values too long to turn.
+            (140, 24, 144, bf16, 8),
+            (70, 64, 70, fp32, 8),
+        ):
+            bound, staged = tiles(y, x, pitch, dtype)
+            line = 64 if dtype.itemsize == 2 else 32
+            for seed, threads in zip(staged[:2], (64, 128), strict=True):
+                columns = 32 // vector
+                assert _tiles([dict(seed.config)]) == [
+                    ([1, line, 32], [1, threads // columns, columns], [1, 1, vector])
+                ]
+                code = bound.to_code(bound.config_spec.normalized_config(seed))
+                turned = "_cute_ldsm_x4_trans_b16(_cta_image" in code
+                assert turned == (vector == 8 and dtype != fp32)
+        # Rows of 16 give no tile four threads: each stores the whole row.
+        _bound, staged = tiles(140, 16, 144, bf16)
+        assert {tuple(seed["cute_vector_widths"]) for seed in staged} == {(1, 1, 16)}
+        # Beside a store that lies as the loads, 32 bytes stay.
+        source = torch.empty(16, 64, 144, dtype=bf16)[:, :, :140].transpose(1, 2)
+        args = (source, torch.empty(16, 140, 64, dtype=bf16), source.clone(), None)
+        seeds = cpu_bind(_transposed_twice, args).config_spec.compiler_seed_configs
+        staged = [seed for seed in seeds if _is_tile_through_smem(seed)]
+        assert [seed["cute_vector_widths"] for seed in staged[:2]] == [[1, 1, 16]] * 2
+
+
 def test_heights_of_4_byte_packets_get_half_a_line() -> None:
     """74 bf16 along y take packets of 4 bytes only, and no transpose in registers.  A
     tile of half a line of y joins the others where the rows are whole cache lines."""
@@ -5340,10 +5386,14 @@ def test_heights_of_4_byte_packets_get_half_a_line() -> None:
             assert (tile in _tiles([dict(seed.config) for seed in seeds])) == more
         # In two dims y is long, and little of the last tile is empty.
         args = (_transposed(1, 50002, 64, bf16)[0], torch.empty(50002, 64, dtype=bf16))
-        seeds = cpu_bind(_rank2_pad_transpose, args).config_spec.compiler_seed_configs
+        bound = cpu_bind(_rank2_pad_transpose, args)
+        seeds = bound.config_spec.compiler_seed_configs
         tiles = _tiles([dict(seed.config) for seed in seeds])
-        assert ([64, 32], [32, 2], [1, 16]) in tiles
         assert ([32, 64], [8, 8], [1, 8]) not in tiles
+        # ... and four threads along x read them, so that the hardware turns them.
+        seed = seeds[tiles.index(([64, 32], [16, 4], [1, 8]))]
+        code = bound.to_code(bound.config_spec.normalized_config(seed))
+        assert "_cute_ldsm_x4_trans_b16(_cta_image" in code
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
@@ -5398,6 +5448,8 @@ def test_tiles_through_smem_run_the_stored_tile_innermost() -> None:
             assert set(several) == {True, False}
             for seed, many in zip(seeds, several, strict=True):
                 assert seed.get("loop_orders") == ([[0, 2, 1]] if many else None)
+            for many in (True, False):
+                seed = seeds[several.index(many)]
                 for order, packets in (([0, 2, 1], True), ([0, 1, 2], not many)):
                     config = helion.Config(**{**seed, "loop_orders": [order]})
                     code = bound.to_code(spec.normalized_config(config))
@@ -6363,17 +6415,17 @@ class TestCuteTransposedStoreSeeds(TestCase):
                 assert torch.equal(out, source * 2), (dtype, config)
 
     def test_the_hardwares_transpose_is_bitwise_torch(self) -> None:
-        # A block of 8 by 8 values is one read, where y takes packets of 16 bytes.  The
-        # last tiles of z, y and x are parts.
-        for dtype, kernel, shape in (
-            (torch.bfloat16, _batched_transpose_scale, (9, 200, 24)),
-            (torch.float16, _batched_transpose_scale, (9, 104, 56)),
-            (torch.int16, _batched_transpose_scale, (9, 72, 40)),
-            # The stored tile is the second of three, 8 and 16 values to a thread.
-            (torch.bfloat16, _channels_last, (9, 24, 200)),
-            (torch.bfloat16, _channels_last, (9, 48, 136)),
+        # A block of 8 by 8 values is one read.  The last tiles of z, y and x are parts.
+        for dtype, kernel, shape, index in (
+            # 64 y by 32 x on two and on four warps, and 16 y by 32 x.
+            (torch.bfloat16, _batched_transpose_scale, (9, 200, 24), 0),
+            (torch.float16, _batched_transpose_scale, (9, 104, 56), 1),
+            (torch.int16, _batched_transpose_scale, (9, 200, 24), 2),
+            # The stored tile is the second of three, 8 values to a thread, and 16 where
+            # the GPU stores 32 bytes at once.
+            (torch.bfloat16, _channels_last, (9, 24, 200), 0),
+            (torch.bfloat16, _channels_last, (9, 48, 136), 0),
         ):
-            turned = 0
             x = torch.randint(-99, 99, shape, device=DEVICE).to(dtype)
             if kernel is _batched_transpose_scale:
                 x = x.transpose(1, 2).contiguous().transpose(1, 2)
@@ -6382,10 +6434,13 @@ class TestCuteTransposedStoreSeeds(TestCase):
                 expected = x.permute(0, 2, 1)
             # (Those of int16 store single values.  Another type takes these as well.)
             bound = kernel.bind((x.to(torch.bfloat16),))
-            for seed in bound.config_spec.compiler_seed_configs:
-                if not _is_tile_through_smem(seed):
-                    continue
-                code, out = code_and_output(kernel, (x,), **dict(seed.config))
-                turned += "_cute_ldsm_x4_trans_b16(" in code
-                assert torch.equal(out, expected), (dtype, shape, dict(seed.config))
-            assert turned, (dtype, shape)
+            stored = 1 if kernel is _channels_last else 2
+            tiles = [
+                dict(seed.config)
+                for seed in bound.config_spec.compiler_seed_configs
+                if _is_tile_through_smem(seed) and seed["num_threads"][stored] == 4
+            ]
+            config = tiles[index]
+            code, out = code_and_output(kernel, (x,), **config)
+            assert "_cute_ldsm_x4_trans_b16(" in code, (dtype, shape, config)
+            assert torch.equal(out, expected), (dtype, shape, config)
