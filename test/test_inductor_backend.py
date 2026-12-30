@@ -5973,9 +5973,11 @@ class TestInductorBackend(InductorBackendTestCase):
             return _checked_ids(ids, 64), y, y.sum(-1), (y * x).sum(0)
 
         ids = torch.arange(64, device=DEVICE)
-        own, chosen = self.compile_as_searched(
-            checked, ids, x, expected=checked(ids, x)
-        )
+        # Pinned for the reason test_mix_order_reduction gives.
+        with pin_blocks(8):
+            own, chosen = self.compile_as_searched(
+                checked, ids, x, expected=checked(ids, x)
+            )
         self.assertNotEqual(own, chosen)
 
     @skipIfRefEager(
