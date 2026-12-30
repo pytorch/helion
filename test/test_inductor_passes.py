@@ -58,6 +58,7 @@ from helion._testing import skipUnlessBackends
 from helion._testing import skipUnlessCuteAvailable
 from helion._testing import skipUnlessPackageMetadata
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.inductor_cpu import FAKE_MODE
 from helion._testing.inductor_cpu import cuda_tensor
 from helion._testing.inductor_cpu import helion_output_code
 from helion._testing.inductor_cpu import helion_sources
@@ -91,6 +92,7 @@ from helion.inductor.codegen.scheduling import backend_ops
 from helion.inductor.fx_passes import post_grad
 from helion.inductor.fx_passes.cat_reductions import pointwise
 from helion.inductor.fx_passes.cat_reductions import split_cat_reductions
+from helion.inductor.fx_passes.index_puts import index_puts_to_adds
 from helion.inductor.fx_passes.post_grad import HelionPostGradPass
 from helion.inductor.fx_passes.post_grad import HelionPostGradPrePass
 from helion.inductor.lowering import register_lowerings
@@ -1743,6 +1745,158 @@ class TestRdimParts(TestCase):
         for count, buffers in ((14, 31), (15, 18)):
             (source,) = helion_sources(fn, *args, count, backend="metal")
             self.assertEqual(source.count(": torch.Tensor"), buffers)
+
+
+class TestIndexPuts(TestCase):
+    def ops(self, fn, *args):
+        """fn traced with Inductor's decompositions, after index_puts_to_adds(): the
+        targets of its ops, and its result on args against fn(*args)'s."""
+        gm = make_fx(fn, select_decomp_table(), tracing_mode="fake")(*args)
+        index_puts_to_adds(gm.graph, devices=("cpu",))
+        gm.graph.lint()
+        gm.recompile()
+        torch.testing.assert_close(gm(*args), fn(*args), rtol=0, atol=0)
+        return [
+            node.target.__name__
+            for node in gm.graph.nodes
+            if node.op == "call_function"
+        ]
+
+    def test_the_only_row(self):
+        def put(*dims):
+            def fn(x, v, *rows):
+                picked = dict(zip(dims, rows, strict=True))
+                indices = [picked.get(dim) for dim in range(max(dims) + 1)]
+                return aten.index_put.default(x, indices, v, True)
+
+            return fn
+
+        zero, last = torch.tensor([0]), torch.tensor([-1])
+        for x, dims, rows, v, view in [
+            ((1, 5, 7), (0,), (zero,), (1, 5, 7), False),
+            ((1, 5, 7), (0,), (last,), (5, 1), False),
+            ((1, 5, 7), (0,), (last.int(),), (), False),
+            ((1, 5, 7), (0,), (last[0],), (5, 7), False),
+            ((1, 5, 7), (0,), (last[None],), (1, 1, 5, 7), True),
+            # Neighbors: the dims of the rows come where the indexed ones are.
+            ((5, 1, 7), (1,), (last,), (5, 1, 7), False),
+            ((5, 1, 7), (1,), (last[0],), (5, 7), True),
+            ((5, 1, 1, 7), (1, 2), (zero, last), (5, 1, 7), True),
+            # Apart from each other: they come in front.
+            ((1, 5, 1, 7), (0, 2), (zero, last), (1, 5, 7), True),
+        ]:
+            with self.subTest(x=x, dims=dims, v=v):
+                ops = self.ops(put(*dims), torch.randn(x), torch.randn(v), *rows)
+                self.assertEqual(ops, ["view.default"] * view + ["add.Tensor"])
+        x = torch.arange(35, dtype=torch.int32).view(1, 5, 7)
+        self.assertEqual(self.ops(put(0), x, x + 1, zero), ["add.Tensor"])
+        # A stride of the only row means nothing.
+        x = torch.randn(5, 1, 7).transpose(0, 1)
+        v = torch.randn(1, 5, 7)
+        self.assertEqual(self.ops(put(0), x, v, zero), ["add.Tensor"])
+
+    def test_other_rows(self):
+        def put(x, i, v):
+            return x.index_put((i,), v, accumulate=True)
+
+        def store(x, i, v):
+            return x.index_put((i,), v)
+
+        x, v, zero = torch.randn(1, 5), torch.randn(1, 5), torch.tensor([0])
+        for fn, *args in [
+            (put, x, torch.tensor([0, 0]), v),
+            (put, x.expand(2, 5), zero, v),
+            (put, x, torch.tensor([True]), v[:, :1]),
+            (store, x, zero, v),
+            # aten.index_put_ computes these, and checks the index.
+            (put, zero[:, None], zero, zero),
+            (put, x > 0, zero, v > 0),
+            (put, x.to(torch.complex64), zero, v.to(torch.complex64)),
+            # The strides of an add with an expanded x are those of v.
+            (put, x[..., None].expand(1, 5, 3), zero, torch.randn(1, 3, 5).mT),
+        ]:
+            self.assertIn("index_put.default", self.ops(fn, *args))
+
+    def test_operands_that_an_add_would_not_take(self):
+        def put(x, i, v):
+            return x.index_put((i,), v, accumulate=True)
+
+        x, zero = cuda_tensor(1, 5), cuda_tensor(1, dtype=torch.int64)
+        with FAKE_MODE:
+            scalar = torch.ones(())
+        gm = make_fx(put)(x, zero, scalar)
+        self.assertFalse(index_puts_to_adds(gm.graph))
+        # A dynamic number of rows: to ask how many would add a guard.
+        mode, rows = symbolic_size(2)
+        x, zero = (
+            cuda_tensor(1, 5, mode=mode),
+            cuda_tensor(rows, dtype=torch.int64, mode=mode),
+        )
+        gm = make_fx(put)(x, zero, x)
+        guards = len(mode.shape_env.guards)
+        self.assertFalse(index_puts_to_adds(gm.graph))
+        self.assertEqual(len(mode.shape_env.guards), guards)
+        # A node as a pass of the user may leave it.
+        x, zero = cuda_tensor(1, 5), cuda_tensor(1, dtype=torch.int64)
+        v = cuda_tensor(1, 5)
+        gm = make_fx(put)(x, zero, v)
+        (node,) = gm.graph.find_nodes(op="call_function", target=aten.index_put.default)
+        for one in (node, node.args[0]):
+            val = one.meta.pop("val")
+            self.assertFalse(index_puts_to_adds(gm.graph))
+            one.meta["val"] = val
+        # Values that index_put refuses: another type, too many dims, too large.
+        for bad in (cuda_tensor(1, 5, dtype=torch.int32), v[None], cuda_tensor(2, 5)):
+            node.args[2].meta["val"] = bad
+            self.assertFalse(index_puts_to_adds(gm.graph))
+        node.args[2].meta["val"] = v
+        names = ("indices", "values", "accumulate")
+        Keywords(aten.index_put.default, *names)(gm.graph)
+        self.assertFalse(index_puts_to_adds(gm.graph))
+
+    def test_one_kernel_with_the_sum(self):
+        def new(x, i, v):
+            y = x.index_put((i,), v, accumulate=True)
+            return y, y[0].float().sum(0)
+
+        def in_place(x, i, v):
+            y = x.index_put_((i,), v, accumulate=True)
+            return y[0].float().sum(0)
+
+        def in_place_and_again(x, i, v):
+            x.index_put_((i,), v, accumulate=True)
+            x.sub_(2048)
+            return x
+
+        args = (
+            cuda_tensor(1, 33, 64, dtype=torch.float16),
+            cuda_tensor(1, dtype=torch.int64),
+            cuda_tensor(1, 33, 64, dtype=torch.float16),
+        )
+        searched = functools.partial(helion_sources, autotune_effort="quick")
+        (source,) = searched(new, *args, assert_indirect_indexing=False)
+        self.assertNotIn("hl.atomic_add(", source)
+        self.assertIn("torch.sum(", source)
+        # In place there is no copy of x to save, also where x changes once more.
+        for fn in (in_place, in_place_and_again):
+            scatter, reader = searched(fn, *args, assert_indirect_indexing=False)
+            self.assertIn("hl.atomic_add(", scatter)
+            self.assertIn("torch.sum(" if fn is in_place else " - ", reader)
+        # A check of the index was asked for, which Helion's kernels do not have.
+        with self.assertRaisesRegex(Exception, "Unsupported: check_bounds"):
+            searched(new, *args, assert_indirect_indexing=True)
+        # Nor with the option that leaves the op to aten.index_put_, which checks it.
+        code = helion_output_code(
+            new,
+            *args,
+            autotune_effort="quick",
+            assert_indirect_indexing=False,
+            fallback_by_default=True,
+        )
+        self.assertNotIn("aten.add", code)
+        # Without a search: a copy of x, the atomic add, the sum.
+        sources = helion_sources(new, *args, assert_indirect_indexing=False)
+        self.assertEqual(len(sources), 3)
 
 
 class TestCatReductions(TestCase):

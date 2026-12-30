@@ -32,6 +32,7 @@ from torch._inductor.codegen import common
 from torch._inductor.test_case import TestCase
 from torch._inductor.test_operators import realize
 from torch._inductor.utils import fresh_cache
+from torch._inductor.utils import needs_fallback_due_to_atomic_add_limitations
 from torch._inductor.utils import run_and_get_code
 from torch._inductor.virtualized import V
 import torch.nn.functional as F
@@ -5120,6 +5121,69 @@ def repeat_kv_case():
         return heads.reshape(hk * 2, s, d) * 2
 
     return fn, (torch.randn(100, 4, 64, device=DEVICE),)
+
+
+@skipIfNotCUDA()
+@onlyBackends(["triton", "cute"])
+class TestIndexPutAdds(InductorBackendTestCase):
+    """An index_put that adds to the only row there is is an add with a search
+    (fx_passes/index_puts.py), here one that takes each kernel's default config."""
+
+    def setUp(self):
+        super().setUp()
+
+        def search(bound_kernel, args, **kwargs):
+            config = bound_kernel.config_spec.default_config()
+            return SimpleNamespace(autotune=lambda skip_cache=False: config)
+
+        self.enterContext(patch.object(tuner, "autotuner_fn", search))
+        settings = {"autotune_effort": "quick", "tune_in_subprocess": True}
+        self.enterContext(helion_config.patch(settings))
+
+    def test_in_the_kernel_of_its_sums(self):
+        def new(x, i, v):
+            y = x.index_put((i,), v, accumulate=True)
+            return y, y[0].float().sum(0)
+
+        def computed(x, i, v):
+            y = (x - 1).index_put_((i,), v, accumulate=True)
+            return y, y[0].float().sum(0)
+
+        i = torch.tensor([-1], device=DEVICE)
+        values = torch.arange(33 * 64, device=DEVICE).view(1, 33, 64) % 5
+        cases = [(computed, torch.float16)]
+        # (before sm_90 Inductor leaves bf16 to aten.index_put_)
+        if not needs_fallback_due_to_atomic_add_limitations(torch.bfloat16):
+            cases.append((new, torch.bfloat16))
+        for fn, dtype in cases:
+            v = values.to(dtype)
+            x = v + 1
+            before, expected = x.clone(), fn(x, i, v)
+            with (
+                self.subTest(fn=fn.__name__, dtype=dtype),
+                config.patch(assert_indirect_indexing=False),
+            ):
+                (source,) = self.compile(
+                    fn, x, i, v, backend=_get_backend(), expected=expected, tol=0
+                )
+                self.assertNotIn("hl.atomic_add(", source)
+                self.assertEqual(x, before)
+        # 2048 + 1 is 2048 in fp16. As behind any add, a sum in its kernel takes the
+        # 2049, unless Inductor is asked to round.
+        x = torch.full((1, 33, 64), 2048.0, device=DEVICE, dtype=torch.float16)
+        for emulate, element in ((False, 2049.0), (True, 2048.0)):
+            total = torch.full((64,), 33 * element, device=DEVICE)
+            with (
+                self.subTest(emulate_precision_casts=emulate),
+                restored_triton_libdevice(),
+                config.patch(
+                    assert_indirect_indexing=False, emulate_precision_casts=emulate
+                ),
+            ):
+                one = torch.ones_like(x)
+                self.compile(
+                    new, x, i, one, backend=_get_backend(), expected=(x, total), tol=0
+                )
 
 
 @skipIfNotCUDA()

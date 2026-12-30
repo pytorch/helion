@@ -1,6 +1,7 @@
-"""Helion's post-grad passes for Inductor. Split cat reductions, preserve
-output view layouts for CuTe matmul epilogues and, before PyTorch 2.17,
-apply the online softmax rewrite Inductor only enables for Triton."""
+"""Helion's post-grad passes for Inductor. Split cat reductions, turn an index_put
+into the add that it is, preserve output view layouts for CuTe matmul epilogues and,
+before PyTorch 2.17, apply the online softmax rewrite Inductor only enables for
+Triton."""
 
 from __future__ import annotations
 
@@ -22,6 +23,7 @@ from ..support import reduced_precision_reductions
 from .cat_reductions import pointwise
 from .cat_reductions import split_cat_reductions
 from .explicit_casts import restore_conversions
+from .index_puts import index_puts_to_adds
 from .online_softmax import online_softmax_patterns
 
 
@@ -45,6 +47,9 @@ class HelionPostGradPrePass(CustomGraphPass):
         tmp0 = in0[tile_y, tile_x, :]
         tmp4 = torch.maximum(tmp1, tmp3)
 
+    With a search, an index_put that adds to a copy of the only row there is becomes
+    an add (index_puts_to_adds()).
+
     Inductor's post-grad remove_noop_ops runs after it, but its joint-graph
     passes (use_joint_graph_passes, on by default) remove the no-ops before
     it; with them off, a no-op between the cat and its reductions, such as an
@@ -52,16 +57,26 @@ class HelionPostGradPrePass(CustomGraphPass):
 
     def __call__(self, graph: torch.fx.Graph) -> None:
         # As Inductor applies its replacements, under pattern_matcher.
-        if (
-            inductor_config.cuda_backend == "helion"
-            and inductor_config.pattern_matcher
-            and split_cat_reductions(graph)
-        ):
-            graph.lint()
+        if inductor_config.cuda_backend == "helion" and inductor_config.pattern_matcher:
+            changed = split_cat_reductions(graph)
+            # Without a search the add is faster in most programs, but slower in some
+            # where the kernel of a reduction stores it: the kernels of y and y.sum()
+            # for [1, 128, 1024] in bf16 take 50.6 us on a GB300 with Triton, against
+            # 27.9 us as a scatter. And an add would not check the index, as
+            # assert_indirect_indexing asks for and as aten.index_put_ does, which
+            # fallback_by_default leaves it to.
+            if (
+                config.autotune_effort != "none"
+                and not inductor_config.assert_indirect_indexing
+                and not inductor_config.fallback_by_default
+            ):
+                changed = index_puts_to_adds(graph) or changed
+            if changed:
+                graph.lint()
 
     def uuid(self) -> object:
-        # Inductor's FX graph cache key holds it, with cuda_backend and
-        # pattern_matcher, which __call__ reads.
+        # Inductor's FX graph cache key holds it, with the options of Inductor and
+        # of Helion that __call__ reads.
         return get_hash_for_files((__file__,))
 
 
