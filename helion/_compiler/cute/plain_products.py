@@ -1,0 +1,496 @@
+"""Give a kernel that is one plain product the form that the tensor cores take.
+
+    for j, i in hl.tile([n, m]):
+        acc = hl.zeros([i, j], dtype=torch.float32)
+        for k in hl.tile(x.size(1)):
+            acc = acc + hl.dot(x[i, k], w[k, j], out_dtype=torch.float32)
+        out[i, j] = acc.to(out.dtype)
+
+is the product ``x @ w``, however its loops and its sum are written. But the tcgen05 GEMM
+programs, their search and the staging of their operands
+(``stage_unaligned_matmul_operands``) ask for one form of it:
+
+    for i, j in hl.tile([m, n]):
+        ...
+            acc = hl.dot(x[i, k], w[k, j], acc=acc)
+
+A sum that the kernel adds up itself is left to the warp MMAs of ``cute_mma_dag``, which
+have no tile for an extent of K that is not a multiple of 16, and to plain loops there:
+BF16 1000 x 1000 x 1000 took 535 us on a GB300 after a search, and 5.9 us in the form
+above.
+"""
+
+from __future__ import annotations
+
+import ast
+import dataclasses
+import inspect
+from typing import TYPE_CHECKING
+from typing import cast
+
+import torch
+
+from ... import exc
+from ... import language as hl
+from ..ast_extension import ExtendedAST
+from ..ast_extension import create
+from ..compile_environment import CompileEnvironment
+from ..compile_environment import warning
+from . import mma_support
+from ._ast_pass_utils import name_assignment
+from .full_slice_matmul import _bound_names
+from .full_slice_matmul import _global_reference
+from .full_slice_matmul import _global_value
+from .full_slice_matmul import _host_prelude
+from .full_slice_matmul import _Prelude
+from .full_slice_matmul import _resolve_extent
+from .full_slice_matmul import _tensor_dimension
+from .online_to_3pass import _ext_copy
+from .tcgen05.search_plan import tcgen05_shape_rejected
+from .tcgen05_config.knobs import _tcgen05_mma_impl_allowed
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from ..host_function import HostFunction
+
+
+def _tf32_program_is_faster(m: int, n: int, k: int) -> bool:
+    """Whether the tensor-core programs compute an FP32 product in less time than plain
+    loops.  They have no tile of fewer than 32 columns, start later, and compute 64 rows
+    at least; a thread of a plain loop adds up K alone.  The best of a search on GB300,
+    in microseconds:
+
+        M x K x N              plain loops    tensor cores
+          64 x   64 x   64         1.3             1.8
+         128 x  256 x  256         2.1             2.3
+        4096 x   32 x   64         1.8             1.9
+        1024 x 1024 x   16         3.4            90.6
+        4096 x 4096 x   16        15.5             531
+          16 x 1024 x  256         3.6             4.6
+          64 x 1024 x   64         3.6             2.3
+         256 x  256 x  256         2.3             2.3
+        1024 x 1024 x   32         3.6             3.3
+           2 x 4096 x 1024        12.5             9.8
+          16 x 4096 x  512        11.4             6.2
+    """
+    return n >= 32 and (m * n * k >= 2**24 or k >= (1024 if m >= 64 else 2048))
+
+
+@dataclasses.dataclass(frozen=True)
+class _Scope:
+    """What the names of a kernel stand for."""
+
+    host: HostFunction
+    prelude: _Prelude
+    local_names: set[str]
+
+    def value(self, node: ast.AST) -> object:
+        return _global_value(node, self.host, self.local_names)
+
+    def is_fp32(self, dtype: ast.expr | None) -> bool:
+        """(FP32 is what ``hl.zeros`` and a dot of floats return by default.)"""
+        return dtype is None or self.value(dtype) is torch.float32
+
+    def argument(self, name: str) -> torch.Tensor | None:
+        value = self.host.params.arguments.get(name)
+        return value if isinstance(value, torch.Tensor) else None
+
+
+@dataclasses.dataclass(frozen=True)
+class _Factor:
+    """An operand of the product: a tile ``x[i, k]`` of an argument, or ``x[k, i].T``."""
+
+    tile: ast.expr
+    tensor: torch.Tensor
+    # Whether the kernel converts the tile to FP32, which holds its every element.
+    converted: bool
+    # The loops over its rows and columns and, for a batch of matrices, over them.
+    rows: str
+    columns: str
+    batch: str | None
+    # Whether the tile has the axis of the batch: ``x[b, i, k]``, not ``x[b.begin, i, k]``.
+    batched: bool
+
+    def is_fp32(self) -> bool:
+        return self.converted or self.tensor.dtype == torch.float32
+
+
+@dataclasses.dataclass(frozen=True)
+class _Product:
+    """The product that a statement adds to a sum."""
+
+    left: ast.expr
+    right: ast.expr
+    # Its elements are FP32, whatever the type of its operands.
+    in_fp32: bool
+    # It has the sum for an operand, so that the MMA adds it.
+    accumulates: bool
+
+
+def _arguments(
+    function: Callable[..., object], call: ast.Call
+) -> dict[str, ast.expr] | None:
+    """What ``call`` gives the parameters of ``function``, but for a None.  None for a call
+    that ``function`` would refuse, or with ``*args`` or ``**options``, which may pass
+    anything."""
+    named = {keyword.arg: keyword.value for keyword in call.keywords}
+    if None in named or any(isinstance(arg, ast.Starred) for arg in call.args):
+        return None
+    try:
+        bound = inspect.signature(function).bind(
+            *call.args, **cast("dict[str, ast.expr]", named)
+        )
+    except TypeError:
+        return None
+    return {
+        name: value
+        for name, value in bound.arguments.items()
+        if not (isinstance(value, ast.Constant) and value.value is None)
+    }
+
+
+def _is_name(node: ast.AST | None, name: str) -> bool:
+    return isinstance(node, ast.Name) and node.id == name
+
+
+def _uses(node: ast.AST, name: str) -> int:
+    return sum(_is_name(child, name) for child in ast.walk(node))
+
+
+def _tile_loop(scope: _Scope, statement: ast.stmt) -> tuple[ast.Call, list[str]] | None:
+    """The call and the names of ``for i, j in hl.tile(...)``."""
+    if not (
+        isinstance(statement, ast.For)
+        and isinstance(call := statement.iter, ast.Call)
+        and scope.value(call.func) is hl.tile
+        and _arguments(hl.tile, call) is not None
+        and len(call.args) == 1
+        and not statement.orelse
+    ):
+        return None
+    target = statement.target
+    targets = target.elts if isinstance(target, ast.Tuple) else [target]
+    names = [name.id for name in targets if isinstance(name, ast.Name)]
+    return (call, names) if len(set(names)) == len(targets) else None
+
+
+def _size(scope: _Scope, extent: tuple[str, int] | int | None) -> object:
+    """The number that a resolved extent stands for, None where it is not known."""
+    while isinstance(extent, tuple):
+        name, axis = extent
+        shape = scope.prelude.shapes.get(name)
+        if isinstance(shape, str):
+            extent = shape, axis
+            continue
+        sizes = shape if (tensor := scope.argument(name)) is None else tensor.shape
+        if sizes is None or not -len(sizes) <= axis < len(sizes):
+            return None
+        extent = sizes[axis]
+    return extent
+
+
+def _extents(scope: _Scope, call: ast.Call, count: int) -> list[object]:
+    """The extents of a loop over the tiles of ``count`` axes."""
+    given = call.args[0]
+    if isinstance(given, (ast.List, ast.Tuple)):
+        return [_size(scope, _resolve_extent(scope.prelude, e)) for e in given.elts]
+    whole = _tensor_dimension(given, scope.prelude.tensors)
+    if whole is not None and whole[1] is None:
+        return [_size(scope, (whole[0], axis)) for axis in range(count)]
+    return [_size(scope, _resolve_extent(scope.prelude, given))]
+
+
+def _factor(
+    scope: _Scope, node: ast.expr, tiles: dict[str, ast.expr], used: set[str]
+) -> _Factor | None:
+    """The operand ``node``, of which a part may have a name (``x_tile = x[i, k]``), which
+    is added to ``used``."""
+    turned = converted = reverses = False
+    while not isinstance(node, ast.Subscript):
+        if isinstance(node, ast.Name) and node.id in tiles:
+            used.add(node.id)
+            node = tiles[node.id]
+        elif isinstance(node, ast.Attribute) and node.attr in ("T", "mT"):
+            # (``T`` reverses the batch of a tile too.)
+            reverses |= node.attr == "T"
+            node, turned = node.value, not turned
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "to"
+            and len(node.args) == 1
+            and not node.keywords
+            and scope.value(node.args[0]) is torch.float32
+        ):
+            node, converted = node.func.value, True
+        else:
+            return None
+    index = list(node.slice.elts) if isinstance(node.slice, ast.Tuple) else []
+    batch = index.pop(0) if len(index) == 3 else None
+    batched = isinstance(batch, ast.Name)
+    if isinstance(batch, ast.Attribute) and batch.attr == "begin":
+        batch = batch.value
+    names = [name.id for name in index if isinstance(name, ast.Name)]
+    tensor = scope.argument(node.value.id) if isinstance(node.value, ast.Name) else None
+    if (
+        tensor is None
+        or len(names) != 2
+        or len(index) != 2
+        or not (batch is None or isinstance(batch, ast.Name))
+        or tensor.ndim != 2 + (batch is not None)
+        or (reverses and batched)
+    ):
+        return None
+    tile = cast("ast.expr", _ext_copy(node))
+    if turned:
+        tile = create(ast.Attribute, value=tile, attr="mT", ctx=ast.Load())
+        tensor, names = tensor.mT, names[::-1]
+    rows, columns = names
+    of = batch.id if batch is not None else None
+    return _Factor(tile, tensor, converted, rows, columns, of, batched)
+
+
+def _added_product(
+    scope: _Scope,
+    statement: ast.stmt,
+    total: str,
+    tiles: dict[str, ast.expr],
+    used: set[str],
+) -> _Product | None:
+    """The product that ``statement`` adds to ``total``, whose name, if it has one, is
+    added to ``used``."""
+    value: ast.expr
+    if isinstance(statement, ast.AugAssign):
+        if not (
+            _is_name(statement.target, total) and isinstance(statement.op, ast.Add)
+        ):
+            return None
+        value = statement.value
+    else:
+        if (binding := name_assignment(statement)) is None or binding[0] != total:
+            return None
+        value = binding[1]
+        if isinstance(value, ast.Call):
+            function = scope.value(value.func)
+            if function in (torch.addmm, torch.baddbmm):
+                if len(value.args) == 3 and not value.keywords:
+                    summed, left, right = value.args
+                    if _is_name(summed, total):
+                        return _Product(left, right, in_fp32=True, accumulates=True)
+                return None
+            product = _dot(scope, value, total) if function is hl.dot else None
+            return product if product is not None and product.accumulates else None
+        if not (isinstance(value, ast.BinOp) and isinstance(value.op, ast.Add)):
+            return None
+        if _is_name(value.left, total):
+            value = value.right
+        elif _is_name(value.right, total):
+            value = value.left
+        else:
+            return None
+    if isinstance(value, ast.Name) and value.id in tiles:
+        used.add(value.id)
+        value = tiles[value.id]
+    if isinstance(value, ast.BinOp) and isinstance(value.op, ast.MatMult):
+        return _Product(value.left, value.right, in_fp32=False, accumulates=False)
+    if not isinstance(value, ast.Call):
+        return None
+    function = scope.value(value.func)
+    if function in (torch.matmul, torch.mm, torch.bmm):
+        if len(value.args) == 2 and not value.keywords:
+            return _Product(*value.args, in_fp32=False, accumulates=False)
+        return None
+    product = _dot(scope, value, total) if function is hl.dot else None
+    return product if product is not None and not product.accumulates else None
+
+
+def _dot(scope: _Scope, call: ast.Call, total: str) -> _Product | None:
+    """An ``hl.dot`` in FP32 that adds to ``total`` or to nothing."""
+    given = _arguments(hl.dot, call)
+    if (
+        given is None
+        or not {"mat1", "mat2"} <= given.keys()
+        or not scope.is_fp32(given.get("out_dtype"))
+        or ("acc" in given and not _is_name(given["acc"], total))
+    ):
+        return None
+    return _Product(
+        given["mat1"], given["mat2"], in_fp32=True, accumulates="acc" in given
+    )
+
+
+def _stores(statement: ast.stmt, total: str) -> bool:
+    """``out[i, j] = acc``, also as ``acc.to(...)``."""
+    if not (
+        isinstance(statement, ast.Assign)
+        and len(statement.targets) == 1
+        and isinstance(statement.targets[0], ast.Subscript)
+        and _uses(statement, total) == 1
+    ):
+        return False
+    value = statement.value
+    if (
+        isinstance(value, ast.Call)
+        and isinstance(value.func, ast.Attribute)
+        and value.func.attr == "to"
+    ):
+        value = value.func.value
+    return _is_name(value, total)
+
+
+def _wants_tensor_cores(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Whether the tcgen05 GEMM programs take the product ``a @ b``, and compute it
+    faster than plain loops."""
+    if a.dtype != b.dtype or not _tcgen05_mma_impl_allowed():
+        return False
+    if a.size(-2) == 1:
+        # These programs compute 64 rows. Plain loops share out K instead: BF16
+        # 1 x 4096 x 512 takes 4.6 us on GB300, and 5.9 us on the tensor cores.
+        return False
+    support = mma_support.get_cute_mma_support()
+    if tf32 := a.dtype == torch.float32:
+        supported = (
+            support.tcgen05_tf32
+            and mma_support.cute_fp32_dot_uses_tf32()
+            # (No TF32 program loads the columns of a.)
+            and a.stride(-1) == 1
+            and _tf32_program_is_faster(a.size(-2), b.size(-1), a.size(-1))
+        )
+    else:
+        supported = support.tcgen05_f16bf16 and a.dtype in (
+            torch.float16,
+            torch.bfloat16,
+        )
+    return supported and not tcgen05_shape_rejected(
+        a.size(-2),
+        b.size(-1),
+        a.size(-1),
+        a.dtype,
+        tf32=tf32,
+        batch=a.size(0) if a.ndim == 3 else None,
+    )
+
+
+def _named_values(
+    statements: list[ast.stmt], taken: set[str]
+) -> dict[str, ast.expr] | None:
+    """What each of ``statements`` gives a name, once and before it is used.  ``taken`` are
+    the names that stand for something else."""
+    values: dict[str, ast.expr] = {}
+    used: set[str] = set()
+    for statement in statements:
+        if (binding := name_assignment(statement)) is None:
+            return None
+        name, value = binding
+        used |= {node.id for node in ast.walk(value) if isinstance(node, ast.Name)}
+        if name in taken or name in values or name in used:
+            return None
+        values[name] = value
+    return values
+
+
+def write_product_for_the_mma(host: HostFunction) -> bool:
+    """Rewrite a kernel that is one plain product (the module docstring): it starts an
+    FP32 sum at zero, adds the product of each tile along K, and stores the sum."""
+    if not CompileEnvironment.current().settings.static_shapes:
+        return False
+    local_names = _bound_names(host)
+    prelude = _host_prelude(
+        host,
+        local_names,
+        allow_block_size_registration=True,
+        allow_tunable_registration=True,
+    )
+    roots = [statement for statement in host.body if isinstance(statement, ast.For)]
+    if prelude is None or len(roots) != 1 or len(roots[0].body) != 3:
+        return False
+    scope = _Scope(host, prelude, local_names)
+    (root,) = roots
+    start, loop, store = root.body
+    if (
+        (outer := _tile_loop(scope, root)) is None
+        or (inner := _tile_loop(scope, loop)) is None
+        or (binding := name_assignment(start)) is None
+        or not isinstance(zeros := binding[1], ast.Call)
+        or scope.value(zeros.func) is not hl.zeros
+        or (sum_of := _arguments(hl.zeros, zeros)) is None
+        or not scope.is_fp32(sum_of.get("dtype"))
+        or not _stores(store, total := binding[0])
+    ):
+        return False
+    assert isinstance(loop, ast.For)
+    *named, update = loop.body
+    taken = {total, *outer[1], *inner[1], *host.params.arguments}
+    tiles = _named_values(named, taken | prelude.tensors | prelude.metadata)
+    if tiles is None or any(
+        _uses(store, name) or _uses(value, total) for name, value in tiles.items()
+    ):
+        return False
+    used: set[str] = set()
+    if (product := _added_product(scope, update, total, tiles, used)) is None:
+        return False
+    a = _factor(scope, product.left, tiles, used)
+    b = _factor(scope, product.right, tiles, used)
+    if (
+        a is None
+        or b is None
+        or not (product.in_fp32 or a.is_fp32() and b.is_fp32())
+        # (A statement that the product does not use may do anything.)
+        or used != set(tiles)
+    ):
+        return False
+
+    # The tiles cover the matrices.
+    axes = [a.rows, b.columns] if a.batch is None else [a.batch, a.rows, b.columns]
+    sizes = dict(zip(outer[1], _extents(scope, outer[0], len(outer[1])), strict=False))
+    sizes.update(zip(inner[1], _extents(scope, inner[0], 1), strict=False))
+    shape = sum_of.get("shape")
+    if (
+        (a.batch, a.batched) != (b.batch, b.batched)
+        or not isinstance(shape, (ast.List, ast.Tuple))
+        # The sum has the shape of the product, which is not broadcast to it.
+        or [axis.id if isinstance(axis, ast.Name) else None for axis in shape.elts]
+        != (axes if a.batched else axes[-2:])
+        or len({*axes, a.columns}) != len(axes) + 1
+        or [a.columns] != inner[1]
+        or b.rows != a.columns
+        or sorted(outer[1]) != sorted(axes)
+        or [sizes.get(axis) for axis in (*axes[:-1], a.columns)] != list(a.tensor.shape)
+        or [sizes.get(axis) for axis in (*axes[:-2], b.rows, b.columns)]
+        != list(b.tensor.shape)
+    ):
+        return False
+
+    in_order = outer[1] == axes
+    has_the_form = in_order and product.accumulates and not (a.converted or b.converted)
+    dot = _global_reference(hl.dot, host, local_names)
+    if has_the_form or dot is None or not _wants_tensor_cores(a.tensor, b.tensor):
+        return False
+    if not in_order:
+        extents, target = outer[0].args[0], root.target
+        if outer[0].keywords or not isinstance(extents, (ast.List, ast.Tuple)):
+            return False
+        assert isinstance(target, ast.Tuple)
+        order = [outer[1].index(axis) for axis in axes]
+        extents.elts = [extents.elts[position] for position in order]
+        target.elts = [target.elts[position] for position in order]
+    assert isinstance(update, ExtendedAST)
+    with update:
+        if isinstance(update, ast.AugAssign):
+            warning(exc.TiledKMatmulAccumulationWarning)
+        summed = create(ast.Name, id=total, ctx=ast.Load())
+        loop.body = [
+            create(
+                ast.Assign,
+                targets=[create(ast.Name, id=total, ctx=ast.Store())],
+                value=create(
+                    ast.Call,
+                    func=dot,
+                    args=[a.tile, b.tile],
+                    keywords=[create(ast.keyword, arg="acc", value=summed)],
+                ),
+                type_comment=None,
+            )
+        ]
+    return True

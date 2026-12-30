@@ -51,8 +51,8 @@ the launcher runs the module.  The CuTe backend plugs in at these points:
    (`apply_materialized_fission`, when the bound kernel recorded a fission
    plan), `full_slice_matmul` (`stripmine_full_slice_matmuls`),
    `segmented_matmul` (`normalize_segmented_matmuls`),
-   `flatten_nested_reductions`, and last `stage_aligned_operands`
-   (`stage_unaligned_matmul_operands`).
+   `flatten_nested_reductions`, `plain_products` (`write_product_for_the_mma`),
+   and last `stage_aligned_operands` (`stage_unaligned_matmul_operands`).
 2. **Device IR** -- `decomp_table_overrides` keeps `aten.fmin` / `aten.fmax`;
    `rewrite_device_ir` is called at the 14 positions of `DeviceIRStage`
    (`backend.py`, core) and dispatches through the table in `ir_passes.py`
