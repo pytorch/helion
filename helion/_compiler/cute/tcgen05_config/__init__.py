@@ -719,6 +719,9 @@ class CuteTcgen05Config:
         self.matmul_radix_store: bool = False
         # Block id of the leading passthrough (batch) axis, when any.
         self.matmul_leading_block_id: int | None = None
+        # The new axes of a load were moved into a view behind it, for the programs of a
+        # product (``new_axes``).
+        self.new_axes_moved: bool = False
         # Why the thread-local epilogue planner declined the code after the
         # contraction (``fragment_epilogue.Tcgen05EpilogueDecline``): the
         # first reason for the kernel's region, found at bind, and the first

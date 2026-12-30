@@ -3855,7 +3855,15 @@ class CuteBackend(Backend):
     def fact_for_another_binding(
         self, bound: BoundKernel[Any], args: tuple[object, ...]
     ) -> str | None:
-        return PRODUCTS_HANDED_ON if every_config_is_refused(bound, args) else None
+        from .new_axes import NEW_AXES_STAY
+        from .new_axes import a_given_config_is_refused
+
+        moved = bound.config_spec.tcgen05.new_axes_moved
+        if moved and not a_given_config_is_refused(bound, args):
+            return None
+        if every_config_is_refused(bound, args):
+            return PRODUCTS_HANDED_ON
+        return NEW_AXES_STAY if moved else None
 
     def after_bind(self, bound: BoundKernel[Any], args: tuple[object, ...]) -> None:
         from .q4_kv_attention import check_q4_views_follow_their_storage
