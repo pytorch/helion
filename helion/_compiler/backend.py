@@ -1473,6 +1473,18 @@ class Backend(abc.ABC):
         dim like a reduction's.  Without it the dim stays persistent."""
         return False
 
+    def gives_rolled_stores_loops(self) -> bool:
+        """Whether a store or an atomic along a rolled dim that reads nothing along it
+        gets a loop over the dim (``ReductionRoller.is_follower``).  Not where the code
+        is that of one thread: a value from outside the loop has no chunk there."""
+        return False
+
+    def runs_rolled_stores_by_lane(self) -> bool:
+        """Whether such a store or atomic runs behind the loop instead, in a loop over
+        the lanes of each thread.  That covers the row for a plain store only
+        (``ReductionRoller.follower_refusal``)."""
+        return False
+
     def prefers_persistent_padded_reduction(
         self, extent: int, *, masked: bool, late_reads: int = 0, run: int = 0
     ) -> bool:

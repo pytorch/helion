@@ -11644,3 +11644,75 @@ inputs with two seeds, six element layouts and three loop layouts.
   up the lanes' shares. To tell them apart, the passes that place the lane
   loops have to know which results a loop around the lanes adds up.
 - Pinned by: none.
+
+## rolled-branch-runs-once-per-chunk
+
+- Area: `ReductionRoller`, every backend, a branch that uses a row in one of its
+  arms, with `reduction_loops` set (the default for long rows).
+- What is wrong: the loop over the row's chunks runs the whole `if`, so the other
+  arm runs once a chunk as well. What it does not do along the row it does again:
+
+  ```
+  for r in hl.tile(y.size(0), block_size=1):
+      if x[0, 0] < 0:
+          y[r, :] = y[r, :] * 2
+      else:
+          hl.atomic_add(p, [0, 1], 1.0)
+  ```
+
+  With 5 rows of 24 columns and `reduction_loops=[8]`, `p[0, 1]` is 15 for 5
+  (GB300, Triton and CuTe, `main` at c7a9c07a9). An arm that stores a number it
+  loaded is wrong as well where the loop changes that number between two trips:
+  `p[r, 0] = y[r, 3]`, with `y[r, :] = y[r, :] + 1` behind the `if`, is off by
+  one on Triton. CuTe refuses that one. The default config of these rows is right.
+- Since: on `main` when the entry was added.
+- Why deferred: many such arms are right, because doing them again changes nothing
+  (a store of a number, a maximum). Which ones takes the loads and stores of each
+  path through the branch, and those of the whole loop. A row that stays
+  persistent instead does not compile on Triton above 2**20 columns.
+- Pinned by: none.
+
+## cute-stack-takes-one-member-beside-as-many-rows
+
+- Area: the CuTe backend's lowering of `torch.stack` (`cute/cute_reshape.py`), for a
+  stack along a row in a tile of as many rows as the stack has members.
+- What is wrong: each column takes the member of its own place. The place is looked
+  up by the length of the stack among all blocks, and the tile has that length too.
+  So no thread is taken for it, and every column gets the first member:
+
+  ```
+  for r in hl.tile(x.size(0)):
+      p[r, :] = torch.stack([x[r, 3], x[r, 2], x[r, 1], x[r, 0]], dim=1)
+  ```
+
+  With 4 x 4 of fp32, 12 of the 16 elements of `p` are wrong at the default config,
+  with 8 members and rows 56 of 64, with 16 of each 240 of 256 (GB300, `main` at
+  c7a9c07a9). With 3 or 32 rows it is right.
+- Since: on `main` when the entry was added.
+- Why deferred: the place in the stack has to follow the row that the store writes,
+  which the lowering of the stack does not see. That needs a coordinate that the two
+  share, as ranges have one.
+- Pinned by: none.
+
+## tril-counts-rows-from-the-start-of-its-tile
+
+- Area: `torch.tril` and `torch.triu` of the rows of a tile. Seen on Triton and CuTe;
+  the decomposition that gives it is shared by every backend.
+- What is wrong: PyTorch's decomposition compares the columns with
+  `torch.arange(rows)`. The rows are those of one tile, so each tile counts from 0:
+
+  ```
+  for r in hl.tile(x.size(0)):
+      p[r, :] = torch.tril(x[r, :], 0)
+  ```
+
+  With 512 x 512 ones the default config gives 130,048 wrong elements on Triton and
+  122,880 on CuTe (H100, `main` at c7a9c07a9), `torch.triu` as many. With one tile of
+  all rows both are right.
+- Since: on `main` when the entry was added.
+- Why deferred: the fix belongs into the decomposition, which every backend uses. It
+  has to add the start of the tile to the number of the row, so it changes the code of
+  kernels that are right today as well, those with one tile of all rows, on Pallas and
+  Metal too. To judge that takes a TPU and a Mac. The change that found the defect is one
+  of the reduction loops and does not touch the tracing.
+- Pinned by: none.

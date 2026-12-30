@@ -1906,6 +1906,14 @@ class _RdimRollAnalysis(NamedTuple):
     persistent_reason: str | None
 
 
+_PLACES_REASON = (
+    "a loop over the reduction dim takes a sort's or a stack's result from outside it"
+)
+_ANOTHER_DIMS_LOOP_REASON = (
+    "a store or an atomic along one reduction dim stands beside a loop over another one"
+)
+
+
 def _reduction_loop_spec(
     block_id: int, size_hint: int, *, persistent_reason: str | None = None
 ) -> ReductionLoopSpec:
@@ -2408,6 +2416,18 @@ class DeviceIR:
                 if allow_loop or reason is not None
             }
             self._record_legacy_reduction_loops(rolled, retired, num_original_graphs)
+            if (
+                env.backend.gives_rolled_stores_loops()
+                or env.backend.runs_rolled_stores_by_lane()
+            ):
+                self._pin_unplaced_followers(rdims)
+                fusible_blocks = {
+                    rdim.block_id for rdim, _, _, fusible, _ in rdim_results if fusible
+                }
+                env.config_spec.reduction_fusion_available = any(
+                    spec.block_id in fusible_blocks and not spec.pinned
+                    for spec in env.config_spec.reduction_loops
+                )
             # The override's entries name the slots by these positions, which
             # the legacy layout above can reorder.
             env.config_spec.mark_override_persistent_reductions(
@@ -2417,6 +2437,99 @@ class DeviceIR:
         env.backend.rewrite_device_ir(
             DeviceIRStage.REDUCTION_LOOPS_REGISTERED, self.host_function, self
         )
+
+    def _rolled_infos(self, block_id: int) -> dict[int, RolledReductionInfo]:
+        """What the analysis made of each original graph for the dim ``block_id``."""
+        return {
+            info.original_graph_id: info
+            for info in self.rolled_reductions
+            if info.rolled_block_ids == [block_id]
+        }
+
+    def _followers(self, roller: ReductionRoller) -> dict[int, list[torch.fx.Node]]:
+        """The stores and atomics that need a loop over the dim of ``roller`` of their
+        own (``ReductionRoller.is_follower``), by their graph, before any dim rolls.  Not
+        those in the body of a branch or a loop that runs in a loop over the dim: they
+        cover the elements of that loop."""
+        infos = roller.graph_id_to_info
+        swept: set[int] = set()
+        # A graph's id is above those of the graphs that it calls.
+        for graph_id in sorted(infos, reverse=True):
+            for call in control_flow_calls(self.graphs[graph_id].graph):
+                if graph_id in swept or roller.should_go_in_inner_graph(call):
+                    swept.update(control_flow_child_graph_ids(call))
+        found = {
+            graph_id: [*filter(roller.is_follower, self.graphs[graph_id].graph.nodes)]
+            for graph_id in sorted(infos.keys() - swept)
+        }
+        return {graph_id: nodes for graph_id, nodes in found.items() if nodes}
+
+    def _pin_unplaced_followers(self, rdims: list[BlockSizeInfo]) -> None:
+        """Pin the reduction_loops slot of each dim with a store or an atomic that needs
+        a loop over it and that no loop can run (``ReductionRoller.follower_refusal``),
+        and of each dim whose loop takes places of a sort from outside it
+        (``ReductionRoller.takes_places``).
+
+        Where such a store gets a loop in a graph that the loop over another dim
+        changes, pin one of the two: the narrower, which may have no such store."""
+        env = CompileEnvironment.current()
+        rdims_by_block = {rdim.block_id: rdim for rdim in rdims}
+        slots = [spec for spec in env.config_spec.reduction_loops if not spec.pinned]
+        # The graphs that change when the dim rolls.
+        rolled = {
+            spec.block_id: {
+                graph_id
+                for graph_id, info in self._rolled_infos(spec.block_id).items()
+                if info.used_rdim
+            }
+            for spec in slots
+        }
+        for spec in slots:
+            if spec.pinned:
+                continue
+            rdim = rdims_by_block[spec.block_id]
+            infos = self._rolled_infos(spec.block_id)
+            roller = ReductionRoller(self, rdim, infos)
+            followers = self._followers(roller)
+            changed = set(followers)
+            for graph_id in sorted(infos):
+                if any(
+                    not changed.isdisjoint(control_flow_child_graph_ids(call))
+                    for call in control_flow_calls(self.graphs[graph_id].graph)
+                ):
+                    changed.add(graph_id)
+            refusals = [
+                reason
+                for nodes in followers.values()
+                for node in nodes
+                if (reason := roller.follower_refusal(node)) is not None
+            ]
+            in_loop = {
+                node
+                for graph_id in rolled[spec.block_id]
+                for node in self.graphs[graph_id].graph.nodes
+                if roller.should_go_in_inner_graph(node)
+            }
+            if roller.takes_places(in_loop, itertools.chain(*followers.values())):
+                refusals.append(_PLACES_REASON)
+            clashes = [
+                other
+                for other in slots
+                if env.backend.gives_rolled_stores_loops()
+                and other is not spec
+                and not other.pinned
+                and not changed.isdisjoint(rolled[other.block_id])
+            ]
+            if refusals:
+                spec.persistent_reason = refusals[0]
+            elif any(other.size_hint >= spec.size_hint for other in clashes):
+                spec.persistent_reason = _ANOTHER_DIMS_LOOP_REASON
+            else:
+                # The second dim's roller does not know the loops that the first one made
+                # of the graph.  The wider of the two rows rolls.
+                for other in clashes:
+                    other.persistent_reason = _ANOTHER_DIMS_LOOP_REASON
+                rolled[spec.block_id] |= changed
 
     def _legacy_loop_graphs(self, block_id: int, num_original_graphs: int) -> set[int]:
         """The original graphs of the loop an older version offered the
@@ -3142,17 +3255,20 @@ class DeviceIR:
 
         rdims_by_block = {bs.block_id: bs for bs in env.block_sizes if bs.reduction}
         num_original_graphs = len(self.graphs)
+        followers: dict[int, dict[int, list[torch.fx.Node]]] = {}
+        if env.backend.gives_rolled_stores_loops():
+            for block_id in enabled_reduction_blocks & rdims_by_block.keys():
+                roller = ReductionRoller(
+                    self, rdims_by_block[block_id], self._rolled_infos(block_id)
+                )
+                followers[block_id] = self._followers(roller)
 
         for block_id in enabled_reduction_blocks:
             rdim = rdims_by_block.get(block_id)
             if rdim is None:
                 continue
 
-            # Build graph_to_info from rolled_reductions for this block_id
-            graph_to_info: dict[int, RolledReductionInfo] = {}
-            for info in self.rolled_reductions:
-                if info.rolled_block_ids == [block_id]:
-                    graph_to_info[info.original_graph_id] = info
+            graph_to_info = self._rolled_infos(block_id)
 
             # A child that fits entirely in one sweep can run in its caller's
             # sweep. Keep its original body for that context: the standalone
@@ -3165,14 +3281,19 @@ class DeviceIR:
             inner_graph_ids: list[int] = []
             for graph_id in range(num_original_graphs):
                 info = graph_to_info.get(graph_id)
-                if info is None or not info.used_rdim:
+                graph_followers = followers.get(block_id, {}).get(graph_id, [])
+                if info is None or not (info.used_rdim or graph_followers):
                     continue
                 graph_info = self.graphs[graph_id]
                 enable_fusion = bool(
                     config.reduction_fusion
                 ) and env.config_spec.supports_config_key("reduction_fusion")
                 roller = ReductionRoller(
-                    self, rdim, graph_to_info, enable_fusion=enable_fusion
+                    self,
+                    rdim,
+                    graph_to_info,
+                    enable_fusion=enable_fusion,
+                    followers=graph_followers,
                 )
                 new_graph = roller.process(graph_info.graph)
                 inner_graph_ids.extend(roller.graphs_added)

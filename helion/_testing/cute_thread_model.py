@@ -31,6 +31,10 @@ whole warps per group, and both shared-memory forms the CTA's group count
 (the tree, which takes any span, its thread count as well).  A NaN, which the
 model's ``max`` and ``min`` would not propagate as the device does, and a
 combine the model does not know are refused.
+
+``%`` is C's, as on the device: it has the sign of the dividend.  Where Python's
+differs, one of two floats is computed so and one of two integers is refused, since
+the DSL folds two integer constants as Python does.
 """
 
 from __future__ import annotations
@@ -151,10 +155,34 @@ def _warp_reduction(
     return _GroupedReduce(value, reduction_type, None, 1, threads_in_group, None, None)
 
 
+def _mod(left: float, right: float) -> float:
+    if isinstance(left, float) or isinstance(right, float):
+        if math.isinf(left) or right == 0:
+            return math.nan
+        return math.fmod(left, right)
+    remainder = left % right
+    assert remainder == 0 or (left < 0) == (right < 0), (
+        f"{left} % {right} of integers is not the same in Python and on the device"
+    )
+    return remainder
+
+
 class _Barriers(ast.NodeTransformer):
     """``cute.arch.sync_threads()`` as a statement becomes ``yield``, and a
     grouped reduce or a warp reduction becomes ``(yield <its request>)``: the
-    thread's result is what the driver sends back."""
+    thread's result is what the driver sends back.  ``a % b`` becomes
+    ``_mod(a, b)``."""
+
+    def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
+        self.generic_visit(node)
+        if not isinstance(node.op, ast.Mod):
+            return node
+        call = ast.Call(
+            func=ast.Name(id="_mod", ctx=ast.Load()),
+            args=[node.left, node.right],
+            keywords=[],
+        )
+        return ast.copy_location(call, node)
 
     def visit_Expr(self, node: ast.Expr) -> ast.AST:
         call = node.value
@@ -283,7 +311,11 @@ def execute_thread_program(
             assert 0 <= offset < storage.numel()
             return storage, offset
 
-        def load(self) -> object:
+        @property
+        def llvm_ptr(self) -> Pointer:
+            return self
+
+        def load(self) -> float:
             storage, offset = self._element()
             return storage[offset].item()
 
@@ -292,6 +324,11 @@ def execute_thread_program(
             key = (self.tensor.untyped_storage().data_ptr(), offset)
             stored.setdefault(key, []).append(float(value))
             storage[offset] = value
+
+    def atomic_add(pointer: Pointer, *, val: float, sem: str) -> float:
+        old = pointer.load()
+        pointer.store(old + val)
+        return old
 
     def launcher(
         function: Callable[..., Any],
@@ -361,11 +398,14 @@ def execute_thread_program(
             arch=SimpleNamespace(
                 block_idx=lambda: current["block"],
                 thread_idx=lambda: current["thread"],
-            )
+                atomic_add=atomic_add,
+            ),
+            crd2idx=lambda place, layout: sum(map(operator.mul, place, layout.stride)),
         ),
         "_default_cute_launcher": launcher,
         "_grouped_reduce": _grouped_reduce,
         "_warp_reduction": _warp_reduction,
+        "_mod": _mod,
         "_next_power_of_2": lambda value: 1 << (value - 1).bit_length(),
     }
     exec(
