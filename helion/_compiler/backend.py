@@ -3556,6 +3556,15 @@ class Backend(abc.ABC):
         """
         return None
 
+    def rewrites_lane_nest(
+        self, body: list[ast.AST], uniform_comparison: str | None
+    ) -> bool:
+        """Whether a later pass rewrites the lane loops around ``body`` as a whole, where
+        one of them is in ``DeviceGridState.undistributable_lane_vars``.  A call of
+        ``uniform_comparison`` (``uniform_comparison_placeholder``) is replaced where it
+        stands, and asks for no such pass."""
+        return True
+
     def add_lane_nest_barriers(
         self,
         state: DeviceGridState,

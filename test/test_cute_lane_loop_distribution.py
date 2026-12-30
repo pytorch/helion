@@ -28,6 +28,7 @@ from __future__ import annotations
 import ast
 import collections
 import contextlib
+import copy
 import dataclasses
 import gc
 import itertools
@@ -15872,6 +15873,30 @@ class TestSliceLaneOrder:
         first = (exchange[::8, :1] + 1).repeat_interleave(8, dim=0)
         torch.testing.assert_close(result, x + first, rtol=0, atol=0)
 
+    def test_gathered_rows_are_loaded_before_a_store(self) -> None:
+        """A packet of ``rows`` stands between the loop over the columns and the one over
+        the vector of rows.  Both passes load it: the one that keeps ``out[rows[t], :]``
+        for the whole tile, and the one that stores."""
+
+        @helion.kernel(backend="cute", static_shapes=True)
+        def kernel(out: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+            for t in hl.tile(out.size(0)):
+                out[t, :] = out[rows[t], :] + 1
+            return out
+
+        out = torch.arange(128.0, device=CUDA_DEVICE).reshape(8, 16)
+        rows = torch.arange(8, device=CUDA_DEVICE, dtype=torch.int32) ^ 1
+        expected = out[rows] + 1
+        for threads in ([1, 1], [1, 2], [2, 2]):
+            result = _run(
+                kernel,
+                (out.clone(), rows),
+                block_sizes=[4 * threads[0]],
+                num_threads=threads,
+                cute_vector_widths=[1, 4],
+            )
+            torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
 
 # Twelve cases.  Each kernel is placed another way (the update moved out
 # alone; moved out ahead of a nested loop that reads it; the nested loop
@@ -16215,3 +16240,213 @@ for column_lane in cutlass.range_constexpr(8):
     assert isinstance(placed.target, ast.Name)
     assert placed.target.id == "row_lane"
     assert sum(map(is_barrier, ast.walk(placed))) == 2 - waits, ast.unparse(placed)
+
+
+@pytest.mark.parametrize("tensor", ["rows", "view"])
+def test_a_packet_that_the_nest_changes_is_not_loaded_again(tensor: str) -> None:
+    """``x[t, :] = x[packet[t], :]``, with ``packet`` loaded from ``rows`` or from column 0
+    of the stored tensor.  All rows have to be loaded before the first store, and both
+    passes load the packet: the second one would read stored values from ``view``, whose
+    canonical name is another one (``renames``)."""
+    pointer = (
+        "{0}.iterator + cutlass.Int32({1}) * cutlass.Int32({0}.layout.stride[0]) + "
+        "cutlass.Int32({2}) * cutlass.Int32({0}.layout.stride[1])"
+    )
+    packet = pointer.format(tensor, "base", "0")
+    (loop,) = ast.parse(
+        f"""
+for column_lane in cutlass.range_constexpr(8):
+    column = cutlass.Int32(column_lane)
+    for row_lane in cutlass.range_constexpr(1):
+        base = first_row + cutlass.Int32(row_lane) * 4
+        packet = cute.arch.load({packet}, ir.VectorType.get([4], cutlass.Int32.mlir_type))
+        for vector_lane in cutlass.range_constexpr(4):
+            row = base + cutlass.Int32(vector_lane)
+            source = cutlass.Int32(packet[vector_lane])
+            value = ({pointer.format("view", "source", "column")}).load()
+            ({pointer.format("view", "row", "column")}).store(cutlass.Int32(value))
+"""
+    ).body
+    assert isinstance(loop, ast.For)
+    rows = loop.body[1]
+    assert isinstance(rows, ast.For)
+    setattr(loop, HELION_LANE_LOOP_VAR_ATTR, "column_lane")
+    setattr(rows, HELION_LANE_LOOP_VAR_ATTR, "row_lane")
+    setattr(rows.body[-1], HELION_VEC_LANE_OF_ATTR, "row_lane")
+    placed = place_register_tile_accesses(
+        [loop],
+        ["column_lane"],
+        {"view": "x"},
+        [frozenset({"rows", "view"})],
+        {0: 1},
+        waits=False,
+    )
+    # The list of the tile's values, their loads, a barrier, the stores.
+    assert len(placed) == (4 if tensor == "rows" else 1), ast.unparse(placed[0])
+
+
+def _a_front_and_the_row(x: torch.Tensor, y: torch.Tensor, out: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        out[row, 0:4] = x[row, 0:1] + 1
+        out[row, :] = y[row, :]
+
+
+def _the_row_and_a_front(x: torch.Tensor, y: torch.Tensor, out: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        out[row, :] = y[row, :]
+        out[row, 0:4] = x[row, 0:1] + 1
+
+
+def _two_fronts(x: torch.Tensor, y: torch.Tensor, out: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        out[row, 0:4] = x[row, 0:1] + 1
+        out[row, 1:4] = x[row, 1:2] + 2
+
+
+def _a_front_from_its_row(x: torch.Tensor, y: torch.Tensor, out: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        out[row, :4] = out[row, 1:2]
+        y[row, :7] = out[row, 2:3]
+
+
+def _two_names_of_one_tensor(
+    x: torch.Tensor, y: torch.Tensor, out: torch.Tensor, alias: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        value = x[row, :]
+        y[row, :] = value
+        alias[row.begin, 0] = 42.0
+        out[row, :] = value + 1
+
+
+def _two_shapes_of_one_tensor(a: torch.Tensor) -> None:
+    b = a.view(8, 4)  # b[2, :2] is a[1, :2]
+    for row in hl.tile(4):
+        a[row.begin + 1, 0] = 0.0
+        a[row.begin + 1, 1] = 0.0
+        a[row, :2] = b[row, :2] + 1
+        a[row.begin + 1, 0] = 0.0
+        a[row.begin + 1, 1] = 0.0
+
+
+def _rows_trade_places(x: torch.Tensor, y: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        x[row, :] = y[row, :] + x[row.index ^ 1, :]
+
+
+def _two_other_rows(x: torch.Tensor, y: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        x[row, :] = x[row.index ^ 1, :] - x[row.index ^ 2, :] * y[row, :]
+
+
+def _a_product_before_the_second_load(x: torch.Tensor, y: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        product = x[row.index ^ 1, :] * 2
+        x[row, :] = product - x[row.index ^ 2, :] + y[row, :]
+
+
+def _rows_apart(x: torch.Tensor, y: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0) // 2):
+        x[row, :] = (x[row, :] + 1) * x[row.index + y.size(1) // 2, :]
+
+
+# Threads for the first slice and for the second one.  With (1, 1) both have a lane loop, and
+# the nest needs the placement.  With (1, 2) it needs a barrier too, and with (1, 8) that
+# alone.  With (2, 8) there are threads along both slices.  The kernels store a part ahead of
+# the row, behind it, two parts that overlap, and a part that is loaded again.
+@pytest.mark.parametrize("threads", [(1, 1), (1, 2), (1, 8), (2, 8)])
+@pytest.mark.parametrize(
+    "kernel",
+    [_a_front_and_the_row, _the_row_and_a_front, _two_fronts, _a_front_from_its_row],
+)
+def test_a_register_tile_without_a_reduction_keeps_its_stores_in_order(
+    kernel: Callable[..., None], threads: tuple[int, int]
+) -> None:
+    """A thread holds one vector of four rows, inside of the lanes of ``out[row, 0:4]``.
+
+    No pass rewrites that nest, so it needs its barrier where it is built::
+
+        for synthetic_lane_1 in cutlass.range_constexpr(4):
+            for vec_lane_0 in cutlass.range_constexpr(4):
+                (out.iterator + ...).store(v_1)  # out[row, 0:4] = x[row, 0:1] + 1
+                cute.arch.sync_threads()  # was missing
+                (out.iterator + ...).store(load_1)  # out[row, :] = y[row, :]
+
+    In ``_two_fronts`` the first store leaves the loop over the second slice, whose lane it
+    does not read.  The last kernel has no order that ``wrap_body`` finds.  Its nest stays
+    as it was, and its values are right.
+    """
+    x = torch.arange(32.0).view(4, 8)
+    _run_register_tile(kernel, (x, x + 100, x - 50), [1, *threads], [1, 1, 4])
+
+
+@pytest.mark.parametrize(
+    "kernel", [_two_names_of_one_tensor, _two_shapes_of_one_tensor]
+)
+def test_a_register_tile_keeps_the_order_of_two_names_of_one_tensor(
+    kernel: Callable[..., None],
+) -> None:
+    """The stores to single elements read no lane of the slice.  Out of its loop, which
+    the names and subscripts alone would allow, they would trade places with the access
+    of the same element by the other name."""
+    x = torch.arange(32.0).view(4, 8)
+    y = x + 100
+    args = (x, y, x - 50, y.view_as(y))
+    if kernel is _two_shapes_of_one_tensor:
+        args = (torch.zeros(4, 8),)
+    _run_register_tile(kernel, args, [1, 1], [1, 4])
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+@pytest.mark.parametrize(
+    "kernel",
+    [
+        _rows_trade_places,
+        _two_other_rows,
+        _a_product_before_the_second_load,
+        _rows_apart,
+    ],
+)
+def test_a_register_tile_loads_all_rows_before_it_stores_one(
+    kernel: Callable[..., None], threads: int
+) -> None:
+    """No loop repeats an access here, but a lane stores a row that a later one loads::
+
+        tile_values_0 = [None] * 32
+        for synthetic_lane_1 in cutlass.range_constexpr(8):
+            for vec_lane_0 in cutlass.range_constexpr(4):
+                tile_values_0[...] = (x.iterator + ...).load()  # x[row ^ 1, :]
+        cute.arch.sync_threads()
+        for synthetic_lane_1 in cutlass.range_constexpr(8):
+            for vec_lane_0 in cutlass.range_constexpr(4):
+                (x.iterator + ...).store(...)  # x[row, :]
+
+    In one loop the second row of each pair would load the first one's new value.  A
+    product of one of two such loads has to stay behind it, in the second loop."""
+    x = torch.arange(64.0).view(8, 8) % 13
+    if kernel is not _rows_apart:
+        x = x[:4]
+    _run_register_tile(kernel, (x, x * 3 + 1), [1, threads], [1, 4])
+
+
+def _run_register_tile(
+    kernel: Callable[..., None],
+    args: tuple[torch.Tensor, ...],
+    num_threads: list[int],
+    vector_widths: list[int],
+) -> None:
+    """Compare a tile of four rows in one vector with eager mode, in the CPU thread model."""
+    expected = copy.deepcopy(args)  # keeps two names of one tensor together
+    helion.kernel(kernel, ref_mode=helion.RefMode.EAGER)(*expected)
+    with cpu_render_target():
+        bound = cpu_bind(
+            helion.kernel(kernel, backend="cute", static_shapes=True), args
+        )
+        config = bound.config_spec.default_config()
+        config.config.update(
+            block_sizes=[4], num_threads=num_threads, cute_vector_widths=vector_widths
+        )
+        code = bound.to_code(config)
+    execute_thread_program(code, args)
+    for value, reference in zip(args, expected, strict=True):
+        assert torch.equal(value, reference), code

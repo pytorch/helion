@@ -10321,6 +10321,54 @@ inputs with two seeds, six element layouts and three loop layouts.
   test/test_cute_lane_loop_distribution.py checks that the zero case
   still works. No test requires a wrong value.
 
+## cute-register-tile-without-an-order
+
+- Area: CuTe, the lanes of a slice around the loop over one vector of rows
+  per thread (a register tile,
+  `DeviceGridState.nest_reduction_lane_outside_vector_tiles`).
+- What is wrong: `wrap_body` refuses any other nest of lane loops in which a
+  loop repeats an access that it must not, two lanes of a thread conflict, or
+  a barrier has no place. It keeps this one as it is, and some of these
+  nests give wrong values. Two bodies of `for row in hl.tile(x.size(0)):`,
+  with fp32 tensors and `static_shapes=True`:
+
+  ```python
+  out[row, :] = x[row, :] + 1
+  out[row, :4] = out[row, :4] + 1
+  ```
+
+  At 4 x 8, `block_sizes=[4]`, `num_threads=[1, 1, 1]` and
+  `cute_vector_widths=[1, 1, 4]`, each of a thread's 8 lanes adds 1 to all
+  four elements in front. These 16 elements are wrong in the CPU thread model.
+
+  ```python
+  out[row, 0:32] = x[row, 0:1] + 1
+  out[row, :] = y[row, :]
+  total[row] = z[row, :].sum(-1)
+  ```
+
+  The reduction belongs to the lanes of `:`, whose loop a later pass splits.
+  No barrier orders the two stores between the threads of a row. At 128 x 256
+  and the default config up to 8 elements were wrong in 18 of 100 launches on
+  an H100.
+- Since: on `main` when the entry was added (measured at a469dcf92).
+- Why deferred: the first kernel needs its loops the other way round, with the
+  rows outside, and the barrier ahead of its second load
+  (`mark_intra_loop_raw_barriers`) in front of the nest. Now that barrier is
+  pinned in every lane loop, so with the rows outside
+  (`cute_vector_widths=[1, 1, 1]`) the config is refused. A second try of this
+  kind in `wrap_body` was measured on a B200, on 1,936 pairs of a random kernel
+  and a config: 51 of 79 wrong pairs became right. It also changed the code of
+  46 pairs that are right today, and the packet load of one kernel had a
+  misaligned address then. So it is a change of its own, with timings and a fix
+  for that load. In the second kernel the barrier belongs between two loops
+  that only the later split makes. Refusing these nests refuses right values
+  too, 28 of 3,180 such pairs on GB300s.
+- Pinned by: the `_a_front_from_its_row` cases of
+  `test_a_register_tile_without_a_reduction_keeps_its_stores_in_order` in
+  test/test_cute_lane_loop_distribution.py, whose values are right in such a
+  nest. No test requires a wrong value.
+
 ## cute-lane-loop-runs-accesses-lane-by-lane
 
 - Area: CuTe lane loops of several scalar lanes per thread

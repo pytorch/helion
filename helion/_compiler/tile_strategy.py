@@ -903,7 +903,8 @@ class DeviceGridState(DeviceLoopOrGridState):
     reversed_lane_vars: set[str] = dataclasses.field(default_factory=set)
     # Lane vars whose loops a later pass rewrites structurally (resident
     # reductions, register-tile reductions); ``wrap_body`` keeps the full
-    # nest around them.
+    # nest around them where the body has such a reduction
+    # (``Backend.rewrites_lane_nest``).
     undistributable_lane_vars: set[str] = dataclasses.field(default_factory=set)
     # Body definitions that packet loads hoisted into a vec wrapper read
     # (``cute/memory_ops.py`` records them while lowering the body).
@@ -1017,7 +1018,8 @@ class DeviceGridState(DeviceLoopOrGridState):
             wrapper.outer_for.iter = constexpr_iter
         self.constexpr_lane_vars.add(lane_var)
         # The register-tile lowering (``cute/register_tile_reductions.py``)
-        # rewrites this nest as a whole, so ``wrap_body`` keeps it intact.
+        # rewrites this nest as a whole where the lane has a reduction, so
+        # ``wrap_body`` keeps it intact there.
         self.undistributable_lane_vars.add(lane_var)
         self.add_lane_loop(block_id, lane_var, extent, position=0)
         return True
@@ -1042,8 +1044,11 @@ class DeviceGridState(DeviceLoopOrGridState):
     def lane_loop_headers(self) -> list[ast.For]:
         return _lane_loop_headers(self.lane_loops, self.vec_lane_wrappers)
 
-    def wrap_body(self, body: list[ast.AST]) -> list[ast.AST]:
-
+    def wrap_body(
+        self, body: list[ast.AST], *, leave_register_tile: bool = False
+    ) -> list[ast.AST]:
+        """``body`` in the lane loops of a thread.  With ``leave_register_tile`` the nest
+        of a register tile stays whole and gets no barriers."""
         body = CompileEnvironment.current().backend.unroll_grid_lane_loops(self, body)
         needed, kept_setup, spliced_wrappers = self._live_lane_setup(body)
         if self.deferred_vector_ops:
@@ -1153,10 +1158,17 @@ class DeviceGridState(DeviceLoopOrGridState):
                 for scope in scopes
             ]
         uniform_comparison = _current_uniform_comparison()
-        placement = None
+        register_tile = bool(
+            self.undistributable_lane_vars & {lane for lane, _ in live_loops}
+        )
+        kept_whole = register_tile and (
+            leave_register_tile or backend.rewrites_lane_nest(body, uniform_comparison)
+        )
+        placement = full_nest = None
+        unplaced = body
         if (
             live_loops
-            and not self.undistributable_lane_vars & {lane for lane, _ in live_loops}
+            and not kept_whole
             and not any(
                 setup_by_lane[lane_var]
                 for lane_var, _extent in self.lane_loops
@@ -1167,32 +1179,47 @@ class DeviceGridState(DeviceLoopOrGridState):
             # left whole: a store through a pointer of unknown origin writes
             # every tensor of it.
             reversed_body = bool(self.reversed_lane_vars)
-            placement = distribute_lane_loops(
-                body,
-                scopes,
-                rename_groups=rename_groups,
-                uniform_comparison=uniform_comparison,
-                unnamed_writes_every_tensor=reversed_body,
-            )
-            # The definitions a hoisted packet load reads stay body statements
-            # here; they must come out before the loop that hoisted the load.
-            # Otherwise the full nest stays, if it is exact.
-            if placement is not None and not all(
-                definitions_precede_loop(
-                    placement,
-                    self.vec_wrapper_lane_var(relocation.vloop),
-                    relocation.statements,
-                )
-                for relocation in self.pending_relocations
-            ):
-                check_full_nest(
+            if register_tile:
+                body = list(body)  # its atomics may be replaced
+            try:
+                placement = distribute_lane_loops(
                     body,
                     scopes,
                     rename_groups=rename_groups,
                     uniform_comparison=uniform_comparison,
                     unnamed_writes_every_tensor=reversed_body,
+                    proven_disjoint_tensor_pairs=(
+                        self.strategy.fn.proven_disjoint_tensor_pairs()
+                        if register_tile
+                        else None
+                    ),
                 )
-                placement = None
+                # The definitions a hoisted packet load reads stay body statements
+                # here; they must come out before the loop that hoisted the load.
+                # Otherwise the full nest stays, if it is exact.
+                if placement is not None and not all(
+                    definitions_precede_loop(
+                        placement,
+                        self.vec_wrapper_lane_var(relocation.vloop),
+                        relocation.statements,
+                    )
+                    for relocation in self.pending_relocations
+                ):
+                    check_full_nest(
+                        body,
+                        scopes,
+                        rename_groups=rename_groups,
+                        uniform_comparison=uniform_comparison,
+                        unnamed_writes_every_tensor=reversed_body,
+                    )
+                    placement = None
+            except exc.BackendUnsupported:
+                if not register_tile:
+                    raise
+                # ``place_register_tile_accesses`` may still place it in two passes.  If
+                # not, its values can be right all the same (KNOWN_GAPS.md,
+                # cute-register-tile-without-an-order).
+                return self.wrap_body(unplaced, leave_register_tile=True)
         extents = dict(live_loops)
         # Pass order.  The deferred vector operations were emitted on the
         # scalar-form body and the body is now placed; next the collected
@@ -1214,13 +1241,28 @@ class DeviceGridState(DeviceLoopOrGridState):
             for relocation in self.pending_relocations:
                 relocation.apply(body)
                 relocation.restore(body, self.strategy.fn)
-            placement = self._full_nest(body, setup_by_lane, extents)
+            placement = full_nest = self._full_nest(body, setup_by_lane, extents)
         elif backend.demote_grid_tile_vec_stores(self, body, placement):
             return self.wrap_body(body)
         # Later passes rewrite the nest around an undistributable lane as a
-        # whole; a body with compiler markers is left alone by the pass.
-        if not self.undistributable_lane_vars & set(extents):
-            backend.add_lane_nest_barriers(self, placement, scopes, rename_groups)
+        # whole; a body with compiler markers is left alone by the pass.  The nest of
+        # a register tile without a reduction stays as it is here.  Without its barrier
+        # a thread could store ``v`` behind the element that another one stored::
+        #
+        #     for synthetic_lane_1 in cutlass.range_constexpr(16):
+        #         for vec_lane_0 in cutlass.range_constexpr(4):
+        #             (out.iterator + ...).store(v)       # out[row, 0:32] = v
+        #             cute.arch.sync_threads()
+        #             (out.iterator + ...).store(load_1)  # out[row, :] = y[row, :]
+        if not kept_whole:
+            try:
+                backend.add_lane_nest_barriers(self, placement, scopes, rename_groups)
+            except exc.BackendUnsupported:
+                if not register_tile:
+                    raise
+                # As above.  The full nest needs no second try: it has no barrier yet.
+                if placement is not full_nest:
+                    return self.wrap_body(unplaced, leave_register_tile=True)
 
         def materialize(items: list[ast.AST | LanePlacement]) -> list[ast.AST]:
             result: list[ast.AST] = []
