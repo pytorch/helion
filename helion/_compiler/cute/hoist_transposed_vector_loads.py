@@ -1249,6 +1249,15 @@ def _rewrite_block(
 ) -> list[ast.stmt]:
     defs = dict(outer_defs)
     out: list[ast.stmt] = []
+
+    def forget(index: int) -> None:
+        """Drop the definitions that ``stmts[index]`` ends, for those behind it."""
+        if index + 1 < len(stmts):
+            for name in names_stored_or_deleted(stmts[index]) | {
+                target.id for target in loop_target_names(stmts[index])
+            }:
+                defs.pop(name, None)
+
     for idx, stmt in enumerate(stmts):
         assigned = name_assignment(stmt)
         if assigned is not None:
@@ -1272,10 +1281,7 @@ def _rewrite_block(
             )
             if rewritten is not None:
                 out.extend(rewritten)
-                for nm in names_stored_or_deleted(stmt) | {
-                    n.id for n in loop_target_names(stmt)
-                }:
-                    defs.pop(nm, None)
+                forget(idx)
                 continue
             # Otherwise recurse into the loop body (tracking range(1) -> 0).
             child_defs = dict(defs)
@@ -1314,10 +1320,7 @@ def _rewrite_block(
                     wide_packets=wide_packets,
                     new_var=new_var,
                 )
-            for nm in names_stored_or_deleted(stmt) | {
-                n.id for n in loop_target_names(stmt)
-            }:
-                defs.pop(nm, None)
+            forget(idx)
             out.append(stmt)
             continue
         if isinstance(stmt, ast.If):
@@ -1348,10 +1351,7 @@ def _rewrite_block(
                     wide_packets=wide_packets,
                     new_var=new_var,
                 )
-            for nm in names_stored_or_deleted(stmt) | {
-                n.id for n in loop_target_names(stmt)
-            }:
-                defs.pop(nm, None)
+            forget(idx)
             out.append(stmt)
             continue
         # Kill any names modified by AugAssign, Delete, or compound targets so
