@@ -16,7 +16,8 @@ statement list of the nest runs on every thread with the same trip counts
 never the structure), so every thread reaches the barrier.  In a branch or a
 loop that some threads may skip (``divergent_control_flow_depth``) none is
 placed, and accesses that need one are refused, but for two atomics
-(``without_atomics``).  A store whose
+(``without_atomics``) and for a packet of a rolled row beside any access
+(``packet_body``).  A store whose
 address and value ignore the shared axes needs none against a later load
 or an identical store, if every thread that makes the one makes the other:
 each thread's own copy of it precedes its read, and identical stores win in
@@ -192,6 +193,7 @@ from ...ast_read_writes import HELION_UNORDERED_STORES_ATTR
 from ...ast_read_writes import ReadWrites
 from .._ast_pass_utils import _backward_slice
 from .._ast_pass_utils import call_path_str
+from .._ast_pass_utils import is_vloop
 from ..address_maps import AddressMaps
 from ..address_maps import Load
 from ..address_maps import _tighter
@@ -976,6 +978,7 @@ def add_thread_barriers(
     packets_before: Sequence[ast.AST] = (),
     packets_after: Sequence[ast.AST] = (),
     packet_calls: Mapping[int, tuple[str, str]] | None = None,
+    packet_body: list[ast.stmt] | None = None,
     scalar_loads: Collection[int] = (),
     chunk_shifts: _Shifts | None = None,
     carries: Sequence[ast.AST] = (),
@@ -1025,7 +1028,8 @@ def add_thread_barriers(
     a block-wide barrier deadlocks (the body of a branch or while loop among
     the items, or the whole nest without ``allow_barriers``), is rejected
     with ``BackendUnsupported`` instead, but for two atomics, which the
-    threads make in any order (``without_atomics``); a branch marked uniform across the
+    threads make in any order (``without_atomics``), and for the packets beside
+    ``packet_body``'s V-loop; a branch marked uniform across the
     CTA is no such control flow, and a pair on its two sides never meets.
     So is any pair needing a barrier in a body holding a ``_helion_*``
     placeholder (``_compiler_markers``) whose expansion may move the body's
@@ -1111,6 +1115,10 @@ def add_thread_barriers(
     first-iteration predicate (a pinned atomic) has no instance in the next
     iteration and, separated by a barrier from a later one, is ordered
     before all of its lanes.
+
+    ``packet_body`` is the statement list that holds the packets beside the V-loop.
+    Threads that run one row together get a barrier in it, by the newer rules alone,
+    unless none can stand there.
 
     With ``waits`` one more barrier can hang the kernel
     (``loop_lengths.another_barrier_can_hang``), as where threads wait for one another
@@ -1289,30 +1297,37 @@ def add_thread_barriers(
 
     def thread_axes_of(
         read: list[_Statement], own: list[set[int]]
-    ) -> dict[int, set[int]]:
-        """Per statement (by ``id``) the thread axes that its values vary along, if ``everything`` reads what ``read`` does and the axes ``own``."""
-        axes = {
-            id(part): found
-            for part, found in zip(
-                everything, _propagate_dependence(read, own, masks), strict=True
-            )
-        }
+    ) -> tuple[dict[int, set[int]], dict[str, set[int]]]:
+        """Per statement (by ``id``) and per name the thread axes that its values vary along, if ``everything`` reads what ``read`` does and the axes ``own``."""
+        found, of_names = _close_dependences(
+            [(part.reads, part.writes) for part in read], own, masks
+        )
+        axes = {id(part): along for part, along in zip(everything, found, strict=True)}
         for statement, analyzed in parts:
             axes[id(statement)] = set().union(*(axes[id(piece)] for piece in analyzed))
-        return axes
+        return axes, of_names
 
+    # The packets of a rolled row, which stand around the V-loop of ``items``.
+    packets = {
+        id(node): _analyze(-1, node, rename_groups)
+        for node in (*packets_before, *packets_after)
+    }
     # The older rules know neither the tests nor the buffers (``_Race``).
     own_axis_reads = [_thread_axis_reads(part.node) for part in everything]
-    older_axes = thread_axes_of(everything, own_axis_reads)
+    older_axes, _ = thread_axes_of(everything, own_axis_reads)
     older_view = {
         id(statement): dataclasses.replace(
             statement, thread_axes=older_axes.get(id(statement), set())
         )
         for statement in statements
     }
-    newer_axes = thread_axes_of(beside_buffers, axis_reads)
+    newer_axes, axes_of_names = thread_axes_of(beside_buffers, axis_reads)
     for statement in [*everything, *statements]:
         statement.thread_axes = newer_axes.get(id(statement), set())
+    for packet in packets.values():
+        packet.thread_axes = _thread_axis_reads(packet.node).union(
+            *(axes_of_names.get(name, set()) for name in packet.reads - masks)
+        )
     # The split combines a reduction over its threads and gives every one of
     # them the result (``_reduced_thread_axes``): two stores of one tensor
     # whose addresses and values do not vary along the axes their threads
@@ -1326,6 +1341,8 @@ def add_thread_barriers(
         older_reduced_axes = _reduced_thread_axes(
             statements, parts, everything, everything, own_axis_reads
         )
+        # (No packet holds a reduction.)
+        reduced_axes |= {id(packet): packet.thread_axes for packet in packets.values()}
     whole_nodes = [statement.node for statement in everything]
     private = set(map(canonical, _register_arrays(whole_nodes)))
     # The older rules (``_Race``) know the first of the makers only.
@@ -1912,7 +1929,9 @@ def add_thread_barriers(
             return {axis for axis in shared if thread_symbol(axis) not in equal}
 
         result = _Race.NO
-        if race_by_older_rules(first, second, tensor, differing, older_varying):
+        if older_view.keys() >= {id(first), id(second)} and race_by_older_rules(
+            first, second, tensor, differing, older_varying
+        ):
             result |= _Race.OLDER
         if not waits and race_by_newer_rules(
             first, second, tensor, differing, varying, between
@@ -2600,9 +2619,9 @@ def add_thread_barriers(
     # chunk stored, gathered or at a shifted address), and is rejected as
     # well.
     sequence = [
-        *(_analyze(-1, node, rename_groups) for node in packets_before),
+        *(packets[id(node)] for node in packets_before),
         *(leaf.statement for leaf in leaves),
-        *(_analyze(-1, node, rename_groups) for node in packets_after),
+        *(packets[id(node)] for node in packets_after),
     ]
     for statement in sequence:
         if id(statement) in address_maps:
@@ -3022,6 +3041,83 @@ def add_thread_barriers(
             reject(tensors)
         close_iteration(first, level, tail)
         wrap_placed = True
+    if packets and packet_body is not None and allow_barriers:
+        # The threads of another axis run a rolled row together, here two of them::
+        #
+        #     for lane in range(8):
+        #         base = offset + thread_idx()[0] * 2 + lane * 32
+        #         packet = cute.arch.load(x.iterator + row * stride + base, ...)
+        #         for v in cutlass.range_constexpr(2):
+        #             values.append(packet[v] - 1)
+        #         cute.arch.sync_threads()  # placed: without it one thread can load
+        #         _cute_store_u32_vec(x.iterator + row * stride + base, values)  # this
+        #
+        # The older rules leave the packets out (``_Race``).  Where no barrier can stand,
+        # a pair with a packet in it is neither ordered nor refused (KNOWN_GAPS.md,
+        # cute-packets-of-a-row-in-a-loop-that-threads-may-leave).
+        around = _Block(
+            False,
+            items=cast("list[ast.AST | LanePlacement]", packet_body),
+            count=len(packet_body),
+            existing={at for at, node in enumerate(packet_body) if is_barrier(node)},
+        )
+        blocks.append(around)
+        placed[id(around)], older_placed[id(around)] = [], frozenset()
+        vloop = next(at for at, node in enumerate(packet_body) if is_vloop(node))
+
+        def is_ordered(
+            first: _Statement, at: int, second: _Statement, behind: int
+        ) -> bool:
+            """Whether a barrier beside the V-loop or in its body stands between the two::
+
+            for v in cutlass.range_constexpr(2):
+                load = (x.iterator + ...).load()
+                cute.arch.sync_threads()  # for y, which this loop has stored
+                values.append(load - (y.iterator + ...).load())
+            _cute_store_u32_vec(x.iterator + ..., values)
+            """
+            between = [(around, at, behind)]
+            if behind == vloop:
+                path = leaf_of[id(second)].path
+                between += [(block, -1, index) for block, index in path]
+            elif at == vloop:
+                path = leaf_of[id(first)].path
+                between += [(block, index, block.count) for block, index in path]
+            elif at < vloop < behind:
+                between.append((blocks[0], -1, blocks[0].count))
+            return any(
+                _rely(
+                    block,
+                    [
+                        barrier
+                        for barrier in barriers_of(block)
+                        if after < barrier <= before
+                    ],
+                )
+                for block, after, before in itertools.takewhile(
+                    lambda part: not part[0].divergent, between
+                )
+            )
+
+        beside = [
+            (packets[id(node)], at)
+            for at, node in enumerate(packet_body)
+            if id(node) in packets
+        ]
+        in_vloop = [(leaf.statement, vloop) for leaf in leaves]
+        for pair in itertools.chain(
+            itertools.combinations(beside, 2), itertools.product(beside, in_vloop)
+        ):
+            (first, at), (second, behind) = sorted(pair, key=operator.itemgetter(1))
+            tensors = {
+                tensor
+                for tensor in (first.tensors & second.tensors) - private
+                if _Race.NEWER in racing(first, second, tensor, shifts={})
+            }
+            if not tensors or is_ordered(first, at, second, behind):
+                continue
+            around.requests.append((at, behind))
+        place(around.requests, around)
     # The pass expanding a placeholder rewrites the lane loop holding it.  A
     # placeholder inside a device loop of this nest (a leaf of its own, whose
     # lane loops were emitted and given their barriers with its body) leaves

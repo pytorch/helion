@@ -869,8 +869,19 @@ def _is_device_loop(node: ast.AST) -> bool:
     )
 
 
+# What several elements of one byte load as (``emitters/lane_packets.py``).
+_PACKED_INTEGERS = frozenset({"cutlass.Uint16", "cutlass.Uint32", "cutlass.Uint64"})
+
+
 def _is_packet_call(call: ast.Call) -> bool:
-    """A vector load or store of consecutive elements through its pointer operand."""
+    """A vector load or store of consecutive elements through its pointer operand.
+
+    Two, four or eight elements of one byte load as an integer::
+
+        packet = cute.arch.load(x.iterator + base, cutlass.Uint16)
+        for v in cutlass.range_constexpr(2):
+            load = cutlass.Uint8(packet >> 8 * v & 255)
+    """
     if isinstance(call.func, ast.Name):
         return (
             call.func.id in _PLAIN_STORE_HELPERS
@@ -878,8 +889,11 @@ def _is_packet_call(call: ast.Call) -> bool:
             or call.func.id in _VECTOR_ATOMIC_HELPERS
         )
     return ast.unparse(call.func) in ("cute.arch.load", "cute.arch.store") and any(
-        isinstance(argument, ast.Call)
-        and ast.unparse(argument.func) == "ir.VectorType.get"
+        ast.unparse(argument) in _PACKED_INTEGERS
+        or (
+            isinstance(argument, ast.Call)
+            and ast.unparse(argument.func) == "ir.VectorType.get"
+        )
         for argument in call.args
     )
 

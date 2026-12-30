@@ -58,6 +58,7 @@ from helion._compiler.ast_read_writes import HELION_UNORDERED_STORES_ATTR
 from helion._compiler.ast_read_writes import HELION_VEC_LANE_OF_ATTR
 from helion._compiler.ast_read_writes import ReadWrites
 from helion._compiler.cute import cute_reshape
+from helion._compiler.cute._ast_pass_utils import is_vloop
 from helion._compiler.cute.address_maps import AddressMaps
 from helion._compiler.cute.address_maps import _tighter
 from helion._compiler.cute.address_maps import uniform_symbol
@@ -7520,6 +7521,363 @@ def test_loaded_base_in_a_repeated_device_loop_keeps_the_lane_term(
         else:
             with pytest.raises(exc.BackendUnsupported, match="passes interleave"):
                 _repeated_loop_nest(body, unordered=unordered)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _total_and_update_rows(
+    x: torch.Tensor, y: torch.Tensor, out: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # The threads that share a row's total all run its update.
+    for i in hl.tile(x.size(0)):
+        total = hl.zeros([i])
+        for c in hl.tile(x.size(1)):
+            total = total + y[i, c].sum(-1)
+        out[i] = total
+        x[i, :] = x[i, :] - y[i, :]
+    return x, out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _total_and_swap_rows(
+    x: torch.Tensor, y: torch.Tensor, out: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    for i in hl.tile(x.size(0)):
+        total = hl.zeros([i])
+        for c in hl.tile(x.size(1)):
+            total = total + y[i, c].sum(-1)
+        out[i] = total
+        row = x[i, :]
+        x[i, :] = y[i, :]
+        y[i, :] = row
+    return x, y, out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _total_and_copy_rows(
+    x: torch.Tensor, y: torch.Tensor, out: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    for i in hl.tile(x.size(0)):
+        total = hl.zeros([i])
+        for c in hl.tile(x.size(1)):
+            total = total + y[i, c].sum(-1)
+        out[i] = total
+        x[i, :] = y[i, :]
+    return x, out
+
+
+# Rolled rows in packets of two, run by 16 threads for the 64 rows of a tile and by
+# each of the 64 threads that share the sum of a row.
+_REPEATED_ROWS_CONFIG = {
+    "block_sizes": [64, 128],
+    "num_threads": [16, 64],
+    "reduction_loops": [256],
+    "cute_vector_widths": [2, 2, 2],
+}
+
+
+@pytest.mark.parametrize(
+    ("kernel", "barriers"),
+    [
+        (_total_and_update_rows, 1),
+        (_total_and_swap_rows, 1),
+        # Threads that store one value in any order leave the same row.
+        (_total_and_copy_rows, 0),
+    ],
+    ids=["update", "swap", "copy"],
+)
+def test_packets_of_a_row_that_threads_repeat_wait_for_every_load(
+    kernel: helion.Kernel, barriers: int
+) -> None:
+    #     for lane in range(4):
+    #         packet = cute.arch.load(x.iterator + ...)
+    #         for v in cutlass.range_constexpr(2):
+    #             values.append(packet[v] - 1)
+    #         cute.arch.sync_threads()  # without it a thread loads what another one
+    #         _cute_store_u32_vec(x.iterator + ..., values)  # has stored
+    args = (torch.empty(33, 256), torch.empty(33, 256), torch.empty(33))
+    # (The threads of the sum stage it in shared memory, which needs a target.)
+    with cpu_render_target():
+        code = cpu_bind(kernel, args).to_code(
+            helion.Config.from_dict(_REPEATED_ROWS_CONFIG)
+        )
+    rows = [
+        loop
+        for loop in ast.walk(_kernel_function(code))
+        if isinstance(loop, ast.For) and any(map(is_vloop, loop.body))
+    ]
+    loop = rows[-1]
+    assert len(_barriers(loop)) == barriers, code
+    if barriers:
+        (at,) = _barrier_positions(loop.body)
+        loads, stores = (
+            [
+                position
+                for position, statement in enumerate(loop.body)
+                if any(
+                    isinstance(node, ast.Call)
+                    and ast.unparse(node.func).startswith(name)
+                    for node in ast.walk(statement)
+                )
+            ]
+            for name in ("cute.arch.load", "_cute_store_")
+        )
+        assert loads and stores and max(loads) < at < min(stores), code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _total_and_update_two_rows(
+    x: torch.Tensor, y: torch.Tensor, out: torch.Tensor
+) -> None:
+    for i in hl.tile(x.size(0)):
+        total = hl.zeros([i])
+        for c in hl.tile(x.size(1)):
+            total = total + y[i, c].sum(-1)
+        out[i] = total
+        for step in hl.grid(3):
+            y[i, :] = y[i, :] + step
+        x[i, :] = x[i, :] - y[i, :]
+
+
+def test_packets_of_a_row_need_no_barrier_beside_one_in_the_vector_loop() -> None:
+    #     for v in cutlass.range_constexpr(2):
+    #         load = (x.iterator + ...).load()
+    #         cute.arch.sync_threads()  # for y[i, :], and it orders x[i, :] too
+    #         other = (y.iterator + ...).load()
+    #         values.append(load - other)
+    #     _cute_store_u32_vec(x.iterator + ..., values)
+    args = (torch.empty(33, 256), torch.empty(33, 256), torch.empty(33))
+    with cpu_render_target():
+        code = cpu_bind(_total_and_update_two_rows, args).to_code(
+            helion.Config.from_dict(_REPEATED_ROWS_CONFIG)
+        )
+    # (The innermost loop comes last.)
+    row = [
+        loop
+        for loop in ast.walk(_kernel_function(code))
+        if isinstance(loop, ast.For) and any(map(is_vloop, loop.body))
+    ][-1]
+    vloop = next(filter(is_vloop, row.body))
+    assert isinstance(vloop, ast.For)
+    assert "_cute_store_u32_vec(x.iterator" in ast.unparse(row), code
+    load = next(
+        position
+        for position, statement in enumerate(vloop.body)
+        if "x.iterator" in ast.unparse(statement)
+    )
+    assert max(_barrier_positions(vloop.body)) > load, code
+    assert not _barrier_positions(row.body), code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _update_rows_behind_a_lock(
+    x: torch.Tensor, y: torch.Tensor, lock: torch.Tensor
+) -> None:
+    size = hl.register_block_size(64)
+    for i, c in hl.tile([33, 256], block_size=[size, 256]):
+        while hl.atomic_cas(lock, [i, c], 0, 1) == 1:
+            pass
+        hl.atomic_xchg(lock, [i, c], 0)
+        x[i, :] = x[i, :] - y[i, :]
+
+
+def test_packets_of_a_row_behind_a_lock_get_no_barrier() -> None:
+    # One more barrier can hang such a kernel, so the race stays (KNOWN_GAPS.md,
+    # cute-races-where-one-more-barrier-can-hang).
+    x, y = torch.empty(33, 256), torch.empty(33, 256)
+    lock = torch.empty(33, 256, dtype=torch.int32)
+    code = cpu_bind(_update_rows_behind_a_lock, (x, y, lock)).to_code(
+        helion.Config.from_dict(
+            {
+                "block_sizes": [64],
+                "num_threads": [16, 64],
+                "reduction_loops": [256],
+                "cute_vector_widths": [4, 4, 4],
+            }
+        )
+    )
+    function = _kernel_function(code)
+    assert "_cute_store_u32_vec(x.iterator" in ast.unparse(function), code
+    assert not _barriers(function), code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _total_and_flip_rows(
+    x: torch.Tensor, y: torch.Tensor, out: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    for i in hl.tile(x.size(0)):
+        total = hl.zeros([i])
+        for c in hl.tile(x.size(1)):
+            total = total + y[i, c].sum(-1)
+        out[i] = total
+        x[i, :] = torch.logical_not(x[i, :])
+    return x, out
+
+
+@pytest.mark.parametrize(
+    ("width", "integer"),
+    [(2, "cutlass.Uint16"), (4, "cutlass.Uint32"), (8, "cutlass.Uint64")],
+)
+def test_packets_of_flags_wait_for_every_load(width: int, integer: str) -> None:
+    #     packet = cute.arch.load(x.iterator + ..., cutlass.Uint16)
+    #     cute.arch.sync_threads()  # without it a thread loads what another one stored
+    #     for v in cutlass.range_constexpr(2):
+    #         load = cutlass.Uint8(packet >> 8 * v & 255) != 0
+    #         (x.iterator + ...).store(cutlass.Boolean(load == 0))
+    args = (
+        torch.empty(33, 256, dtype=torch.bool),
+        torch.empty(33, 256),
+        torch.empty(33),
+    )
+    with cpu_render_target():
+        code = cpu_bind(_total_and_flip_rows, args).to_code(
+            helion.Config.from_dict(
+                {
+                    **_REPEATED_ROWS_CONFIG,
+                    "cute_vector_widths": [width] * 3,
+                    "cute_bool_byte_packets": True,
+                }
+            )
+        )
+    row = [
+        loop
+        for loop in ast.walk(_kernel_function(code))
+        if isinstance(loop, ast.For) and any(map(is_vloop, loop.body))
+    ][-1]
+    (at,) = _barrier_positions(row.body)
+    vloop = next(position for position, node in enumerate(row.body) if is_vloop(node))
+    assert at < vloop, code
+    ahead = "\n".join(map(ast.unparse, row.body[:at]))
+    assert "cute.arch.load(x.iterator" in ahead and integer in ahead, code
+    assert "x.iterator" in ast.unparse(row.body[vloop]), code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _update_rows_in_a_while_loop(
+    x: torch.Tensor, y: torch.Tensor, out: torch.Tensor
+) -> None:
+    for i in hl.tile(x.size(0)):
+        total = hl.zeros([i])
+        for c in hl.tile(x.size(1)):
+            total = total + y[i, c].sum(-1)
+        out[i] = total
+        step = hl.zeros([], dtype=torch.int32)
+        while step < 1:
+            x[i, :] = x[i, :] - y[i, :]
+            step = step + 1
+
+
+def test_packets_of_a_row_in_a_while_loop_get_no_barrier() -> None:
+    # Threads can leave the loop at different times, so none can stand in it, and the
+    # race stays (KNOWN_GAPS.md, cute-packets-of-a-row-in-a-loop-that-threads-may-leave).
+    # Elements are refused there.
+    args = (torch.empty(33, 256), torch.empty(33, 256), torch.empty(33))
+    with cpu_render_target():
+        bound = cpu_bind(_update_rows_in_a_while_loop, args)
+        code = bound.to_code(helion.Config.from_dict(_REPEATED_ROWS_CONFIG))
+        with pytest.raises(exc.BackendUnsupported, match="race on x inside a branch"):
+            bound.to_code(
+                helion.Config.from_dict(
+                    {**_REPEATED_ROWS_CONFIG, "cute_vector_widths": [1, 1, 1]}
+                )
+            )
+    (loop,) = [
+        node for node in ast.walk(_kernel_function(code)) if isinstance(node, ast.While)
+    ]
+    assert "_cute_store_u32_vec(x.iterator" in ast.unparse(loop), code
+    assert not _barriers(loop), code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _store_rows_behind_an_inner_sum(
+    x: torch.Tensor, y: torch.Tensor, w: torch.Tensor, out: torch.Tensor
+) -> None:
+    for i in hl.tile(x.size(0)):
+        total = hl.zeros([i])
+        for c in hl.tile(x.size(1)):
+            total = total + y[i, c].sum(-1)
+        out[i] = total
+        for j in hl.tile(w.size(0)):
+            y[i, :] = y[i, :] + w[j, :].sum(0)
+        x[i, :] = 1.0
+        x[i, :] = 2.0
+
+
+def test_packets_of_a_row_beside_a_sum_in_an_inner_loop() -> None:
+    # The two packets of x, stored behind the loop with the sum, need no order: each
+    # thread stores the ones and then the twos.
+    args = (torch.empty(8, 64), torch.empty(8, 64), torch.empty(16, 64), torch.empty(8))
+    with cpu_render_target():
+        code = cpu_bind(_store_rows_behind_an_inner_sum, args).to_code(
+            helion.Config.from_dict(
+                {
+                    "block_sizes": [4, 2, 4],
+                    "num_threads": [1, 1, 1, 2],
+                    "reduction_loops": [64],
+                    "cute_vector_widths": [4, 4, 2, 2],
+                }
+            )
+        )
+    row = [
+        loop
+        for loop in ast.walk(_kernel_function(code))
+        if isinstance(loop, ast.For)
+        and any(map(is_vloop, loop.body))
+        and any("_cute_store_u32_vec(x.iterator" in ast.unparse(s) for s in loop.body)
+    ][-1]
+    assert ast.unparse(row).count("_cute_store_u32_vec(x.iterator") == 2, code
+    assert not _barrier_positions(row.body), code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _add_to_rows(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    for i in hl.tile(x.size(0)):
+        x[i, :] = x[i, :] + y[i, :]
+    return x
+
+
+def test_packets_of_a_row_get_no_barrier_where_each_thread_has_its_own() -> None:
+    # Two blocks share a row, and each thread of a block has one packet of it.
+    code = cpu_bind(_add_to_rows, (torch.empty(8, 512), torch.empty(8, 512))).to_code(
+        helion.Config.from_dict(
+            {
+                "block_sizes": [1],
+                "num_threads": [1, 64],
+                "reduction_loops": [256],
+                "cute_vector_widths": [4, 1],
+                "cute_cluster_n": 2,
+            }
+        )
+    )
+    function = _kernel_function(code)
+    assert "_cute_store_u32_vec(x.iterator" in ast.unparse(function), code
+    assert not _barriers(function), code
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("kernel", [_total_and_update_rows, _total_and_swap_rows])
+def test_packets_of_a_row_that_threads_repeat_match_eager(
+    kernel: helion.Kernel,
+) -> None:
+    # Every y is above 0, so that a second update of an element shows.
+    inputs = (
+        _small_integers((33, 256)),
+        _small_integers((33, 256)) + 1,
+        torch.zeros(33, device=CUDA_DEVICE),
+    )
+    expected = tuple(tensor.clone() for tensor in inputs)
+    x, y, out = expected
+    out.copy_(y.sum(-1))
+    if kernel is _total_and_update_rows:
+        x -= y
+    else:
+        x[:], y[:] = y.clone(), x.clone()
+    run = _compiled(kernel, inputs, **_REPEATED_ROWS_CONFIG)
+    for _ in range(_RUNS):
+        args = tuple(tensor.clone() for tensor in inputs)
+        run(*args)
+        for result, reference in zip(args, expected, strict=True):
+            torch.testing.assert_close(result, reference, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("around", [False, True])
