@@ -7773,6 +7773,38 @@ inputs with two seeds, six element layouts and three loop layouts.
   `test_copy_between_arguments_keeps_the_default_chunk` and
   `test_copied_axis_beside_an_unseen_tile_keeps_the_default_chunk`.
 
+## autotune-multi-leaves-the-registered-range-of-a-later-shape
+
+- Area: Triton, CuTe and Pallas: `Kernel.autotune_multi` over arg sets for
+  which one block has different registered ranges.
+- What is wrong: `_materialize_multi_shape_config` fits each candidate to the
+  first arg set and passes the same config on to the others.
+  `BlockSizeSpec._normalize` raises a block to its least size, but does not
+  hold it to the registered maximum. So a later arg set is measured, and runs,
+  with a block that its kernel rules out.
+
+  ```python
+  def add_one(x, most: hl.constexpr):  # [4096]
+      out = torch.empty_like(x)
+      block = hl.register_block_size(1, most)
+      for tile in hl.tile(x.size(0), block_size=block):
+          out[tile] = x[tile] + 1
+      return out
+  ```
+
+  Bound with `most=64` first and `most=8` second, these are two bindings with
+  one search space, and a candidate with blocks of 64 keeps them for the second
+  (bound on a CPU at `main` 93d5a17b6, Triton and CuTe). This kernel is right in
+  any block. One that relies on its maximum need not be.
+- Since: on `main` when the entry was added.
+- Why deferred: Many kernels register a maximum that comes from a shape, as
+  `hl.register_block_size(x.size(0))`, so the arg sets of a joint search often
+  have different ranges. Holding each candidate to the smallest one changes the
+  configs of kernels that are right today, on each of these backends, and takes
+  measurements to judge. A config that a user writes may also leave a range on
+  purpose, and is normalized in the same place.
+- Pinned by: none.
+
 ## cute-seed-opens-search-knobs-at-some-extents
 
 - Area: CuTe search space (`cute_flat_fields`) of a pointwise kernel with
