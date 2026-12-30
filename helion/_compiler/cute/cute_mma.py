@@ -41752,9 +41752,15 @@ def _mma_impl_matches_problem_shape(
     is_tf32 = input_dtype == torch.float32 and cute_fp32_dot_uses_tf32()
     # tf32 needs bn >= 32: the (128, 8|16) tf32 epilogue corrupts inside the
     # CUTLASS tmem/epilogue-tile helpers (bn is power-of-two constrained, so
-    # 32 closes the whole unsafe set); narrower fp32 tiles keep the exact
+    # 32 closes the unsafe set of one CTA); narrower fp32 tiles keep the exact
     # universal/SIMT lowering.
     min_n = 16 if is_fp8 else (32 if is_tf32 else 8)
+    if is_tf32 and _tcgen05_use_2cta_instrs(
+        bm=bm, cluster_m=tcgen05_cluster_m, input_dtype=input_dtype
+    ):
+        # A pair of CTAs needs twice that: its tile of 256 x 32 stored zeros on
+        # GB300, at every size.
+        min_n = 64
     n_multiple = 16 if is_fp8 else 8
     if (
         (

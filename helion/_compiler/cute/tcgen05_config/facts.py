@@ -3014,10 +3014,11 @@ def prologue_tile_bounds_admit_persistent(state: CuteTcgen05Config) -> bool:
 
 
 def _tcgen05_min_block_n(state: CuteTcgen05Config) -> int:
-    """The narrowest N tile the tcgen05 MMA takes for the GEMM's operands.
+    """The narrowest N tile the tcgen05 MMA of one CTA takes for the GEMM's
+    operands.
 
     Mirrors the floor of ``cute_mma._mma_impl_matches_problem_shape``: 16
-    for FP8, 32 for TF32, 8 for 16-bit operands. A narrower tile, which the
+    for FP8, 32 for TF32 (64 on a pair), 8 for 16-bit operands. A narrower tile, which the
     search admits for a small-N GEMM's scalar fallback (``search_plan``),
     lowers through the SIMT MMA.
     """
