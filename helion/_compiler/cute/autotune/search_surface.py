@@ -8684,9 +8684,11 @@ def cute_flat_fields(
         ):
             # A batched layout change whose stores can be staged sinks on the
             # kernel's structure (below): its staged seed opens no knob by
-            # being planted, and not the unroll that a sunk seed brings.
+            # being planted, and not the unroll that a sunk seed brings. Nor
+            # does a layout by the strides (``cute_tile_packets``).
             sink_seeded = any(
                 seed.config.get("cute_vloop_sink") is True
+                and seed not in config_spec.cute_tile_packet_seeds
                 and not (
                     config_spec.cute_staged_batched_store_sites
                     and seed.config.get("cute_staged_store") is True

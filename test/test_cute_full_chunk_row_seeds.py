@@ -170,6 +170,7 @@ def barrier_count(code: str) -> int:
 @pytest.mark.parametrize(("rows", "size", "dtype"), CASES)
 # Pins this family after the older ones; the unrolled masked row's seeds,
 # appended after every family, are pinned in their own module.
+@pytest.mark.usefixtures("seeds_by_structure")
 @without_unrolled_masked_row_seeds()
 def test_full_chunk_seeds_keep_legacy_prefix_default_and_packets(
     rows: int, size: int, dtype: torch.dtype
@@ -532,6 +533,7 @@ def test_disabled_heuristics_and_other_backend_remain_empty() -> None:
 )
 # Pins this family after the older ones; the unrolled masked row's seeds,
 # appended after every family, are pinned in their own module.
+@pytest.mark.usefixtures("seeds_by_structure")
 @without_unrolled_masked_row_seeds()
 def test_replication_carrier_keeps_shape_structure_and_reference_geometry(
     size: int, dtype: torch.dtype, static: bool, layout: str

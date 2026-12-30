@@ -426,6 +426,7 @@ def _wide_row_seed(bound: Any) -> dict[str, object]:
     )
 
 
+@pytest.mark.usefixtures("seeds_by_structure")
 def test_a_concatenation_gets_the_wide_row_cta_with_16_byte_packets() -> None:
     """24 + 24 bf16 channels: the wide-row seed takes 32 of the 48 as two
     32-byte packets per row, on two lane threads.  This seed keeps its rows

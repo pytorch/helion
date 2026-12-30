@@ -5,7 +5,8 @@ its loops reduce: the facts the seed gates of the row-loop heuristics share
 A gate keeps a family from planting seeds on a kernel its lowering declines
 at every config; the lowering still proves each config it is given.
 ``lanes_may_reorder`` is the gate of the seeds that give a thread several
-lanes around a store, whose order the lowering does not always prove.
+lanes around a store, whose order the lowering does not always prove;
+``lanes_may_meet`` is a finer one, by the places that the accesses name.
 """
 
 from __future__ import annotations
@@ -13,9 +14,13 @@ from __future__ import annotations
 import ast
 import dataclasses
 import itertools
+import math
 from typing import TYPE_CHECKING
+from typing import NamedTuple
+from typing import TypeAlias
 from typing import cast
 
+import sympy
 import torch
 
 from .....language import _tracing_ops
@@ -23,15 +28,19 @@ from .....language.atomic_ops import ATOMIC_OPS
 from .....language.memory_ops import is_tile_index_load
 from .....language.memory_ops import load as language_load
 from .....language.memory_ops import store as language_store
+from .....language.tile_ops import tile_index
 from ....ast_extension import ExtendedAST
+from ....compile_environment import _symint_expr
 from ....fx_side_effects import is_impure_node
+from ....indexing_strategy import is_block_size_index
 from ....runtime_tensor_guards import tensor_pairs_with_proven_disjoint_storage
 from ....utils import compute_slice_size
 from ....utils import dim_subscripts
 
 if TYPE_CHECKING:
-    import sympy
+    from collections.abc import Sequence
 
+    from .....autotuner.config_spec import KernelGridFact
     from ....compile_environment import CompileEnvironment
     from ....device_ir import DeviceIR
 
@@ -134,9 +143,9 @@ def host_tensor_accesses(
 
 
 def addresses_are_traced(env: CompileEnvironment, device_ir: DeviceIR) -> bool:
-    """Whether every launch has all tensors that the kernel loads or stores at the
-    addresses, modulo a packet, that the trace has them at (``traced_base_test``), asked
-    with the host function current.
+    """Whether every launch has all tensors that the kernel loads, stores or updates at
+    the addresses, modulo a packet, that the trace has them at (``traced_base_test``),
+    asked with the host function current.
 
     Where a tensor starts that the wrapper places, ``buf.as_strided(size, stride, 5)`` or
     ``a.as_strided_(size, stride, a.storage_offset() // 4)``, the trace may not know
@@ -147,7 +156,7 @@ def addresses_are_traced(env: CompileEnvironment, device_ir: DeviceIR) -> bool:
     later has the seeds ranked again."""
     from ...promote_output_axis import traced_base_test
 
-    accesses = host_tensor_accesses(device_ir)
+    accesses = host_tensor_accesses(device_ir, include_atomics=True)
     return (
         accesses is not None
         and not env.config_spec.unversioned_aot_code
@@ -354,5 +363,193 @@ def lanes_may_reorder(env: CompileEnvironment, device_ir: DeviceIR) -> bool:
         frozenset(pair) in apart
         for pair in itertools.chain(
             itertools.product(loaded, written), itertools.combinations(written, 2)
+        )
+    )
+
+
+#: Where an access is along one dimension: multiples of a tile's axes (by block id) and
+#: of the values that are not read further (a node, a symbol), and a constant.
+_Place: TypeAlias = tuple[dict[object, int], int]
+
+
+#: What ``_place`` reads between a tile's index and a number.
+_STEPS = (
+    torch.ops.aten.add.Tensor,
+    torch.ops.aten.sub.Tensor,
+    torch.ops.aten.mul.Tensor,
+)
+
+
+class _Access(NamedTuple):
+    """A load or a write of a host tensor in a root loop."""
+
+    name: str
+    places: tuple[_Place | slice, ...]
+    write: bool
+    # Whether it stands in a loop inside the root loop.
+    repeated: bool
+
+
+def _place(env: CompileEnvironment, index: int | torch.fx.Node) -> _Place:
+    """``2 * tile.index + 1`` is ``({block id: 2}, 1)``."""
+    if isinstance(index, int):
+        return {}, index
+    value = index.meta.get("val")
+    if isinstance(value, torch.SymInt):
+        # (A tile, and not its ``tile.begin``, which all of its elements share.)
+        if is_block_size_index(value):
+            return {env.get_block_id(value): 1}, 0
+        expr = _symint_expr(value)
+        if expr is not None:
+            terms = expr.expand().as_coefficients_dict()
+            if all(int(times) == times for times in terms.values()):
+                multiples = {part: int(times) for part, times in terms.items()}
+                number = multiples.pop(sympy.S.One, 0)
+                return multiples, number
+    elif index.target is tile_index:
+        return _place(env, cast("torch.fx.Node", index.args[0]))
+    elif (
+        index.target in _STEPS
+        and not index.kwargs
+        and isinstance(tile := index.args[0], torch.fx.Node)
+        and isinstance(by := index.args[1], int)
+        and by
+    ):
+        parts, constant = _place(env, tile)
+        if index.target is torch.ops.aten.mul.Tensor:
+            return {part: times * by for part, times in parts.items()}, constant * by
+        return parts, constant + (
+            by if index.target is torch.ops.aten.add.Tensor else -by
+        )
+    return {index: 1}, 0
+
+
+def _never_equal(first: _Place, second: _Place) -> bool:
+    """Whether two places along a dimension differ in every lane and every turn: each
+    access may have any value of each part."""
+    (parts, constant), (others, other) = first, second
+    if not parts and not others:
+        # (``x[-1]`` may be ``x[2]``.)
+        return constant != other and (constant < 0) == (other < 0)
+    if any(
+        # A number or a scalar below 0 counts from the end; an element of a tile that is
+        # below 0 has no place.
+        not all(isinstance(part, int) for part in place) if place else number < 0
+        for place, number in (first, second)
+    ):
+        return False
+    step = math.gcd(*parts.values(), *others.values())
+    return (other - constant) % step != 0
+
+
+def _lanes_meet(
+    left: _Access, right: _Access, lanes: set[int], tiles: set[int]
+) -> bool:
+    """Whether two accesses of one tensor, each element of which has its own address, may
+    meet at an element in two lanes of a thread: lanes are elements of the axes
+    ``lanes``, among them those of ``tiles``, the loop that holds the accesses."""
+    if len(left.places) != len(right.places):
+        return True
+    named: set[object] = {*tiles}
+    alike: set[object] = set()
+    sliced = False
+    for first, second in zip(left.places, right.places, strict=True):
+        if isinstance(first, slice) or isinstance(second, slice):
+            sliced |= first != second
+            continue
+        if _never_equal(first, second):
+            return False
+        parts = first[0].keys() | second[0].keys()
+        named |= parts
+        if any(isinstance(part, torch.fx.Node) for part in parts):
+            # (Its values may differ from lane to lane, whichever axis these are of.)
+            named |= lanes
+        elif len(parts) == 1 and first == second:
+            alike |= parts
+    return sliced or not named & lanes <= alike
+
+
+def lanes_may_meet(
+    env: CompileEnvironment, device_ir: DeviceIR, grid: KernelGridFact
+) -> bool:
+    """Whether two lanes of a thread may meet at an element that one of them writes: a
+    finer ``lanes_may_reorder``, which reads the places that the accesses name.
+
+    A thread finishes a root loop before it begins the next one, so only the accesses of
+    one loop count.  Two of these never meet in two lanes
+
+    * where their tensors are proven apart (``proven_apart``),
+    * where the places along one dimension always differ, as in ``x[r, 0]`` and
+      ``x[r, 1]``, or in ``x[2 * i]`` and ``x[2 * i + 1]``,
+    * where both name the element of every tile's axis in the same way, as in
+      ``x[r, c] = x[r, c] + 1``: a lane meets itself alone, in the order of the program.
+
+    The last two ask that the tensor's elements have an address each, which those of a
+    view need not have.  A write in an inner loop may meet itself, in another turn
+    (``x[i + step] = ...``).
+    """
+    # The heuristics are imported while ``device_ir`` still is.
+    from ....device_ir import control_flow_child_graph_ids
+
+    host = device_ir.host_function
+    if host is None:
+        return True
+    root_of = dict(grid.graph_to_root)
+    lanes = {*env.config_spec.num_threads.valid_block_ids()}
+    tensors: dict[str, torch.Tensor] = {}
+    accesses: dict[int, list[_Access]] = {}
+    for info in device_ir.graphs:
+        root = root_of.get(info.graph_id)
+        if root is None:
+            # The rolled form of a reduction, whose loads stand in the loop's graph too.
+            continue
+        for node in info.graph.nodes:
+            if node.op != "call_function":
+                continue
+            write = node.target is language_store or node.target in ATOMIC_OPS
+            if not write and node.target is not language_load:
+                # (A merge of two values is kept as if it had an effect.)
+                if (
+                    node.target is not _tracing_ops._phi
+                    and is_impure_node(node)
+                    and not control_flow_child_graph_ids(node)
+                ):
+                    return True
+                continue
+            tensor, subscripts = node.args[:2]
+            if not isinstance(tensor, torch.fx.Node):
+                return True
+            if tensor.target is not _tracing_ops._host_tensor:
+                if write:
+                    return True
+                continue
+            name, fake = tensor.args[0], tensor.meta.get("val")
+            if not isinstance(name, str) or not isinstance(fake, torch.Tensor):
+                return True
+            tensors[name] = fake
+            with host:
+                places = tuple(
+                    index if isinstance(index, slice) else _place(env, index)
+                    for index in cast(
+                        "Sequence[int | slice | torch.fx.Node]", subscripts
+                    )
+                    if index is not None
+                )
+            accesses.setdefault(root, []).append(
+                _Access(name, places, write, info.graph_id != root)
+            )
+    apart = proven_apart(env, device_ir, tensors)
+    return apart is None or any(
+        (left.write or right.write)
+        and (left is not right or left.repeated)
+        and frozenset((left.name, right.name)) not in apart
+        and (
+            left.name != right.name
+            or not env.layout_is_non_overlapping(tensors[left.name])
+            or _lanes_meet(left, right, lanes, {*root.block_ids})
+        )
+        for root in grid.roots
+        for left, right in itertools.combinations_with_replacement(
+            accesses.get(root.root_graph_id, ()), 2
         )
     )

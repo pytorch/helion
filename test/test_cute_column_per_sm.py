@@ -26,7 +26,7 @@ from helion._testing import patch_target_facts
 from helion._testing.cute_codegen import cpu_bind
 import helion.language as hl
 
-pytestmark = pytest.mark.cpu_only
+pytestmark = [pytest.mark.cpu_only, pytest.mark.usefixtures("seeds_by_structure")]
 
 if TYPE_CHECKING:
     from collections.abc import Callable

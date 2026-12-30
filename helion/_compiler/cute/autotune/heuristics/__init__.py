@@ -268,6 +268,7 @@ from .cute_strided_launch_bound import CuteStridedLaunchBoundHeuristic
 from .cute_tcgen05_default import CuteTcgen05DefaultTileHeuristic
 from .cute_tcgen05_schedule import CuteTcgen05ScheduleHeuristic
 from .cute_thread_tiles import CuteThreadTileHeuristic
+from .cute_tile_packets import CuteTilePacketsHeuristic
 from .cute_tile_packing import CuteTilePackWarpPerRowHeuristic
 from .cute_tile_vec_stored import CuteTileVecStoredHeuristic
 from .cute_tile_vec_stored import stored_tile_warp_seeds
@@ -1024,8 +1025,9 @@ def postprocess_seed_configs(
     if indexed_rows:
         configs.extend(indexed_rows)
         env.config_spec.autotuner_heuristics.append(CuteIndexedRowPacketsHeuristic.name)
-    # More tiles and register transposes for some layout changes, behind every seed that
-    # a kernel had, the fallback's too.  They lead its search behind the leads it had.
+    # More tiles and register transposes for some layout changes, behind every seed but
+    # those of plain tiles below, the fallback's too.  They lead the search behind the
+    # leads that the kernel had.
     later = env.config_spec.seeds.later_seeds
     layout_changes = [seed for seed in later if seed not in configs]
     if layout_changes:
@@ -1036,6 +1038,19 @@ def postprocess_seed_configs(
         heuristics = env.config_spec.autotuner_heuristics
         if CuteTransposedStoreSeedsHeuristic.name not in heuristics:
             heuristics.append(CuteTransposedStoreSeedsHeuristic.name)
+    # The layouts of a kernel of plain tiles by the strides of its accesses, behind
+    # the seeds that know more of it, where those are few.
+    env.config_spec.cute_tile_packet_seeds = []
+    if len(configs) < CuteTilePacketsHeuristic.ENOUGH_SEEDS:
+        packets = [
+            seed
+            for seed in CuteTilePacketsHeuristic.get_seed_configs(env, device_ir)
+            if seed not in configs
+        ]
+        env.config_spec.cute_tile_packet_seeds = packets
+        if packets:
+            configs.extend(packets)
+            env.config_spec.autotuner_heuristics.append(CuteTilePacketsHeuristic.name)
     CuteTransposedStoreSeedsHeuristic.lower_staged_floors(env, device_ir, configs)
     # On dual-B, gathered-A, pointwise A-prologue, and grouped-epilogue binds
     # where at least one worklist seed survived, ``surface.py`` locks

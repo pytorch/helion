@@ -2087,6 +2087,7 @@ def _witness_carriers(spec: object, key: str) -> list[tuple[object, object]]:
     ]
 
 
+@pytest.mark.usefixtures("seeds_by_structure")
 def test_guarded_lanes_witnesses_ride_on_seeds_with_a_partial_tile() -> None:
     """A seed whose tiles all divide their extents masks nothing, so it
     carries no ``cute_guarded_lanes`` witness (it does carry one of

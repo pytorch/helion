@@ -37,7 +37,7 @@ if TYPE_CHECKING:
     from helion.runtime.kernel import BoundKernel
     from helion.runtime.kernel import Kernel
 
-pytestmark = pytest.mark.cpu_only
+pytestmark = [pytest.mark.cpu_only, pytest.mark.usefixtures("seeds_by_structure")]
 
 _KNOB = "cute_defer_tile_reduce"
 _COLUMN_FIRST = [[1, 0]]

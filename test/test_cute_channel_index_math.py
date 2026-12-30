@@ -80,6 +80,7 @@ def test_uniform_lane_compares_keep_split_sums() -> None:
         torch.testing.assert_close(c, ref, msg=name)
 
 
+@pytest.mark.usefixtures("seeds_by_structure")
 @pytest.mark.parametrize(("batch", "hw"), [(32, 3136), (6, 192)])
 def test_delinearized_rows_seed_matches_eager(batch: int, hw: int) -> None:
     # The seed of ``cute_delinearized_row_reduction``: 32-byte bf16 packets
