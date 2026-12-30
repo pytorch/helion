@@ -34,6 +34,7 @@ from helion._testing.cute_mixed_stores import mm_and_copy
 from helion._testing.cute_mixed_stores import mm_and_copy_args
 from helion._testing.cute_mixed_stores import mm_and_decay
 from helion._testing.cute_mixed_stores import mm_exchange
+from helion._testing.cute_mixed_stores import mm_exchange_through_a_view
 from helion._testing.cute_mixed_stores import mm_mixed_stores
 from helion._testing.cute_mixed_stores import mm_mixed_stores_args
 from helion._testing.cute_mixed_stores import mm_momentum
@@ -620,14 +621,23 @@ def test_a_sum_beside_updates_that_share_a_loop(between: bool) -> None:
     assert ("tcgen05" in code) is not between
 
 
-@pytest.mark.parametrize("case", ("overlap", "reload"))
+@pytest.mark.parametrize("case", ("overlap", "view", "reload"))
 def test_epilogue_declines_an_order_it_cannot_keep(case: str) -> None:
     """Overlapping arguments keep the order of the program, and so does a store
-    whose result is loaded again."""
+    whose result is loaded again. Two arguments that are views of one buffer count
+    as overlapping without a common element: the kernel may read one's elements
+    through a view of the other."""
     states = torch.empty((1025, 512), dtype=torch.float32)
+    halves = torch.empty((2000, 512), dtype=torch.float32)
     full = torch.empty((1024, 512), dtype=torch.float32)
     code = {
         "overlap": lambda: _default_code(mm_momentum, states[:-1], states[1:]),
+        "view": lambda: _default_code(
+            mm_exchange_through_a_view,
+            halves[:1000],
+            torch.empty_like(halves[:1000]),
+            halves[1000:],
+        ),
         "reload": lambda: _default_code(
             mm_reload_copy, full.bfloat16(), full, full.clone(), full.bfloat16()
         ),

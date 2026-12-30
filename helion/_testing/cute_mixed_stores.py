@@ -270,6 +270,31 @@ def mm_exchange(
         c[tile_m, tile_n] = acc - old_h
 
 
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    ignore_warnings=[helion.exc.TensorOperationInWrapper],
+)
+def mm_exchange_through_a_view(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    h: torch.Tensor,
+    c: torch.Tensor,
+    rest: torch.Tensor,
+) -> None:
+    """``mm_exchange`` with the old h read through a view of ``rest``, the part of
+    a buffer behind h."""
+    start = rest.as_strided(h.shape, h.stride(), 0)
+    for tile_m, tile_n in hl.tile([a.size(0), b.size(1)]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(a.size(1)):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        old_h, old_c = start[tile_m, tile_n], c[tile_m, tile_n]
+        h[tile_m, tile_n] = acc + old_c
+        c[tile_m, tile_n] = acc - old_h
+
+
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def mm_three_updates(
     a: torch.Tensor,

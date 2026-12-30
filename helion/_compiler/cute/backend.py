@@ -3728,6 +3728,25 @@ class CuteBackend(Backend):
         run_scalar_store_policy(fn_def, ctx)
         return statements
 
+    tells_views_apart = True
+
+    def launches_keep_views_apart(self, env: CompileEnvironment) -> bool:
+        from ..host_function import HostFunction
+        from .promote_output_axis import read_only_host
+
+        # An export without a structural policy asks no call where its tensors
+        # lie, and a binding of its cache is tuned as it is exported.  A wrapper
+        # may move an argument: ``x.as_strided_(x.shape, x.stride(), 0)``, which a
+        # trace with static shapes does not show.
+        return (
+            env.storage_facts_enforced
+            and not env.config_spec.unversioned_aot_code
+            and read_only_host(
+                HostFunction.current(), integer_metadata_calls=True, allow_barrier=True
+            )
+            is not None
+        )
+
     def tensors_proven_disjoint(
         self,
         env: CompileEnvironment,

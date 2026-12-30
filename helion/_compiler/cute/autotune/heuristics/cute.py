@@ -1732,7 +1732,9 @@ def _register_tile_lane_split_orders_memory(
     return False
 
 
-def lane_rows_stay_in_registers(env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+def lane_rows_stay_in_registers(
+    env: CompileEnvironment, device_ir: DeviceIR, *, views: bool
+) -> bool:
     """Whether no two memory accesses of the kernel can need an order across
     the threads of a row held in registers on vector lanes
     (``ConfigSpec.cute_register_lane_rows``).
@@ -1765,12 +1767,12 @@ def lane_rows_stay_in_registers(env: CompileEnvironment, device_ir: DeviceIR) ->
     which the barrier analysis proves to stay in its thread for some forms
     of the load only: not for one with a cache hint), and a written tensor
     beside another that may share its memory: a view of it (``out =
-    x.view_as(x)``) or a second argument on its buffer (``x = buffer[:n]``
-    and ``out = buffer[n:]``; two arguments are apart only by the storage
-    spans of the inputs the kernel is bound with, read here from the example
-    inputs because the binding has not recorded its facts yet).  The graphs
-    of the rolled reductions repeat the grid body's statements for the
-    rolled form and are not read.
+    x.view_as(x)``) or a second argument that has elements of it (``x =
+    buffer[:n]`` and ``out = buffer[n - 1:]``; two arguments are apart by the
+    storage spans of the inputs the kernel is bound with, or with ``views`` by
+    their elements, read here from the example inputs because the binding has not
+    recorded its facts yet).  The graphs of the rolled reductions repeat the grid
+    body's statements for the rolled form and are not read.
     """
     # Imported here: device_ir imports the backends while it is initialized.
     from ....device_ir import ReductionLoopGraphInfo
@@ -1828,7 +1830,9 @@ def lane_rows_stay_in_registers(env: CompileEnvironment, device_ir: DeviceIR) ->
         if [in_grid_body for _node, in_grid_body in accesses[storage]] != [True]:
             return False
     # Two arguments can be views of one buffer, which no storage id shows.
-    apart = tensor_pairs_with_proven_disjoint_storage(env, tensors, allow_unbound=True)
+    apart = tensor_pairs_with_proven_disjoint_storage(
+        env, tensors, allow_unbound=True, views_of=device_ir if views else None
+    )
     return all(
         frozenset((write, other)) in apart
         for write in written
@@ -17056,7 +17060,10 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
                 and tensor in host_function.tensor_to_origin
             }
             apart = tensor_pairs_with_proven_disjoint_storage(
-                env, {id(output): output, **loaded}, allow_unbound=True
+                env,
+                {id(output): output, **loaded},
+                allow_unbound=True,
+                views_of=device_ir,
             )
             if id(output) in loaded or any(
                 frozenset((id(output), other)) not in apart for other in loaded

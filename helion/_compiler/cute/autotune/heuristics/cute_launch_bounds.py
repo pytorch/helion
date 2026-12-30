@@ -204,7 +204,7 @@ class CutePointwiseMinBlocksHeuristic(AutotunerHeuristic):
             # Ask while the kernel binds, with its arguments at hand. One over two
             # axes takes its config before the key of the binding is complete, when
             # no tensor is known to be apart from another.
-            state.gather_lanes_may_meet = lanes_may_reorder(env, device_ir)
+            state.gather_lanes_may_meet = lanes_may_reorder(env, device_ir, views=False)
         if not (_pointwise_tile(env) or gather):
             return frozenset()
         return cls.CACHE_SPECIALIZATION_FACTS

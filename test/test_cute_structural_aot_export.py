@@ -2052,10 +2052,7 @@ def test_export_classifier_identity_and_input_projection_match_bound_kernel(
         )
     )
     assert observed == expected
-    assert {guard[5] for guard in guards} == {
-        ("data_ptr", "storage_span"),
-        ("storage_span",),
-    }
+    assert {guard[5] for guard in guards} == {("data_ptr", "storage_span")}
     x = torch.empty(38)[1:]
     storage = x.untyped_storage()[x.element_size() :]
     other = x.new_empty(0).set_(storage, 0, x.shape, x.stride())

@@ -165,11 +165,17 @@ def addresses_are_traced(env: CompileEnvironment, device_ir: DeviceIR) -> bool:
 
 
 def proven_apart(
-    env: CompileEnvironment, device_ir: DeviceIR, tensors: dict[str, torch.Tensor]
+    env: CompileEnvironment,
+    device_ir: DeviceIR,
+    tensors: dict[str, torch.Tensor],
+    *,
+    views: bool = True,
 ) -> set[frozenset[str]] | None:
     """The pairs of ``tensors`` the kernel's storage rule proves apart, as
     the lowering applies it (``DeviceFunction.proven_disjoint_tensor_pairs``):
     with the facts of this binding's arguments, which its cache key holds.
+    Without ``views`` two views of one storage are never apart, for an answer
+    that the binding keeps when an AOT cache takes it.
 
     Seeds are planted with no host function current; the rule reads the
     tensors' origins from the device IR's.  ``None`` without one.
@@ -179,7 +185,7 @@ def proven_apart(
         return None
     with host:
         return tensor_pairs_with_proven_disjoint_storage(
-            env, tensors, allow_unbound=True
+            env, tensors, allow_unbound=True, views_of=device_ir if views else None
         )
 
 
@@ -299,13 +305,15 @@ def row_dims(node: torch.fx.Node, symbol: sympy.Expr, size: int) -> list[int]:
     ]
 
 
-def lanes_may_reorder(env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+def lanes_may_reorder(
+    env: CompileEnvironment, device_ir: DeviceIR, *, views: bool = True
+) -> bool:
     """Whether running a thread's lanes one after another may change what
     the kernel leaves in memory: a write (a store or an atomic update) may
     land on an element that another write lands on or that a load reads.
     That is so where a tensor is written and also loaded or written again,
     where a written tensor is not proven apart from another the kernel
-    loads or writes (``proven_apart``), where a write is of no host tensor
+    loads or writes (``proven_apart``, ``views``), where a write is of no host tensor
     or a load reads through a stack tensor's pointers
     (``hl.stacktensor_like``), and where the kernel holds any other call
     kept for its effect (``is_impure_node``: inline asm that is not
@@ -358,7 +366,7 @@ def lanes_may_reorder(env: CompileEnvironment, device_ir: DeviceIR) -> bool:
                 loaded.add(name)
     if not written:
         return False
-    apart = proven_apart(env, device_ir, tensors)
+    apart = proven_apart(env, device_ir, tensors, views=views)
     return apart is None or not all(
         frozenset(pair) in apart
         for pair in itertools.chain(

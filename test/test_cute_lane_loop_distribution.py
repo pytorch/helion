@@ -15355,7 +15355,7 @@ def _read_sum_from_an_argument(
     return out
 
 
-@pytest.mark.parametrize("offset", [4, 1], ids=["adjacent", "overlapping"])
+@pytest.mark.parametrize("offset", [4, 1], ids=["apart", "overlapping"])
 def test_enclosing_loop_reads_the_sum_through_shared_storage(offset: int) -> None:
     buf = torch.arange(1.0, 9.0)
     x, out = buf[:4], buf[offset : offset + 4]
@@ -15371,18 +15371,316 @@ def test_enclosing_loop_reads_the_sum_through_shared_storage(offset: int) -> Non
     torch.testing.assert_close(buf, expected, rtol=0, atol=0, msg=code)
 
 
-def test_wide_readback_keeps_a_working_config() -> None:
-    # Past the unroll bound the original loop can still repeat the store
-    # (KNOWN_GAPS.md, cute-enclosing-lane-loop-repeats-accesses). With zero
-    # at the start of x the result is correct and must still compile.
-    x, out = torch.arange(256.0).chunk(2)
+def test_wide_readback_of_views_that_share_no_element() -> None:
+    # The loads of x wait for no store: the sum is stored ahead of the lanes.
+    buf = torch.arange(1.0, 257.0)
+    x, out = buf[:128], buf[128:]
     y = torch.ones(128, 16)
+    expected = x + y[0].sum()
     args = (x, y, out)
     code = _generate(
         _read_sum_from_an_argument, args, block_sizes=[128], num_threads=[1, 1]
     )
     result = execute_thread_program(code, args).result
-    torch.testing.assert_close(result, x + y[0].sum(), rtol=0, atol=0, msg=code)
+    torch.testing.assert_close(result, expected, rtol=0, atol=0, msg=code)
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _read_sum_beside_a_longer_view(
+    x: torch.Tensor, y: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    view = x.as_strided((4,), (1,))
+    for tile in hl.tile(4):
+        out[tile.begin] = x[tile.begin] + y[tile.begin, :].sum(-1)
+        out[tile] = view[tile] + out[tile.begin]
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _read_sum_of_a_moved_argument(
+    x: torch.Tensor, y: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    x.as_strided_((4,), (1,), 0)
+    for tile in hl.tile(4):
+        out[tile.begin] = x[tile.begin] + y[tile.begin, :].sum(-1)
+        out[tile] = x[tile] + out[tile.begin]
+    return out
+
+
+@pytest.mark.parametrize(
+    ("kernel", "x_at"),
+    [
+        # x and out share no element, but the view of x has some of out's.
+        (_read_sum_beside_a_longer_view, slice(0, 8, 2)),
+        # x lies behind out until the wrapper moves it.  A trace with static
+        # shapes has each argument at offset 0 and does not show that.
+        (_read_sum_of_a_moved_argument, slice(8, 12)),
+    ],
+    ids=["a_view_of_x", "x_moved"],
+)
+def test_arguments_apart_at_the_call_can_meet_in_the_wrapper(
+    kernel: helion.Kernel, x_at: slice
+) -> None:
+    buf = torch.arange(1.0, 13.0)
+    # Every program reads buf[:4] and stores to buf[1:8:2].
+    x, out = buf[x_at], buf[1:8:2]
+    y = torch.ones(4, 16)
+    expected = buf.clone()
+    expected[1] = 1 + y[0].sum()
+    expected[1:8:2] = expected[:4] + expected[1]
+    args = (x, y, out)
+    code = _generate(kernel, args, block_sizes=[4], num_threads=[1, 1])
+    execute_thread_program(code, args)
+    torch.testing.assert_close(buf, expected, rtol=0, atol=0, msg=code)
+
+
+@helion.kernel(backend="cute", static_shapes=False)
+def _read_sum_of_two_views(
+    x: torch.Tensor, view: torch.Tensor, y: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    for tile in hl.tile(x.size(0)):
+        out[tile.begin] = x[tile.begin] + y[tile.begin, :].sum(-1)
+        out[tile] = view[tile] + out[tile.begin]
+    return out
+
+
+def test_arguments_of_one_storage_have_no_proof_of_their_own() -> None:
+    # With dynamic shapes x and view have one storage in the trace, and the lane
+    # loops take both for one tensor. out, which has another one, shares elements
+    # with view alone.
+    buf = torch.arange(1.0, 9.0)
+    x, view, out = buf[::2], buf[:4], torch.from_dlpack(buf)[1::2]
+    y = torch.ones(4, 16)
+    expected = buf.clone()
+    expected[1] = 1 + y[0].sum()
+    expected[1::2] = expected[:4] + expected[1]
+    args = (x, view, y, out)
+    code = _generate(_read_sum_of_two_views, args, block_sizes=[4], num_threads=[1, 1])
+    execute_thread_program(code, args)
+    torch.testing.assert_close(buf, expected, rtol=0, atol=0, msg=code)
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _two_rows_from_others(
+    a: torch.Tensor, b: torch.Tensor, c: torch.Tensor, d: torch.Tensor
+) -> None:
+    for row in hl.tile(a.size(0)):
+        b[row, :24] = d[row, 24:]
+        a[row, :] = c[row, :]
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _largest_beside_a_copy(
+    a: torch.Tensor, b: torch.Tensor, c: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(a.size(0)):
+        out[row] = a[row, :].amax(-1)
+        c[row, :] = b[row, :] + 1
+
+
+@pytest.mark.parametrize(
+    ("kernel", "starts", "config"),
+    [
+        # The last column of a is the first one of b, and c and d lie behind them.
+        (
+            _two_rows_from_others,
+            (0, 47, 95, 143),
+            {
+                "block_sizes": [8],
+                "num_threads": [1, 8, 32],
+                "reduction_loops": [16],
+                "cute_vector_widths": [16, 8, 4],
+                "cute_store_policy": "l2_evict_last",
+            },
+        ),
+        # The last column of b is the first one of c, and a lies ahead of them.
+        (
+            _largest_beside_a_copy,
+            (0, 48, 95),
+            {
+                "block_sizes": [16],
+                "num_threads": [2, 2],
+                "reduction_loops": [None],
+                "cute_vector_widths": [1, 8],
+            },
+        ),
+    ],
+    ids=["two_stores", "a_load_and_a_store"],
+)
+def test_a_write_that_may_meet_another_argument_ends_the_proof(
+    kernel: helion.Kernel, starts: tuple[int, ...], config: dict[str, object]
+) -> None:
+    # Neither order is kept (KNOWN_GAPS.md,
+    # cute-lane-loop-runs-accesses-lane-by-lane): two threads store the element that
+    # a and b share, and c is stored lane by lane while b is still loaded. With the
+    # other views proven apart, a went in packets, and now and then a launch left the
+    # wrong value there; the second config compiled, and was wrong in every launch.
+    # Rows of 192 start at a packet.
+    buf = torch.empty(16, 192)
+    out = (torch.empty(16),) if kernel is _largest_beside_a_copy else ()
+
+    def code(*starts: int) -> str:
+        args = (*(buf[:, at : at + 48] for at in starts), *out)
+        return _generate(kernel, args, **config)
+
+    apart = code(*(at * 48 for at in range(len(starts))))
+    # Views that all share an element have no proof at all.
+    if kernel is _two_rows_from_others:
+        without = code(*range(len(starts)))
+        assert code(*starts) == without
+        assert apart != without, "no proof"
+    else:
+        for views in (starts, range(len(starts))):
+            with pytest.raises(exc.BackendUnsupported):
+                code(*views)
+
+
+_MODULE_ROWS = torch.empty(16, 192)
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _largest_of_a_view_past_its_argument(
+    a: torch.Tensor, rest: torch.Tensor, c: torch.Tensor, out: torch.Tensor
+) -> None:
+    b = rest.as_strided((16, 48), (192, 1), 47)
+    for row in hl.tile(a.size(0)):
+        out[row] = b[row, :].amax(-1)
+        a[row, :] = c[row, :] + 1
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _largest_of_a_tensor_of_the_module(
+    a: torch.Tensor, rest: torch.Tensor, c: torch.Tensor, out: torch.Tensor
+) -> None:
+    b = _MODULE_ROWS[:, 47:95]
+    for row in hl.tile(a.size(0)):
+        out[row] = b[row, :].amax(-1)
+        a[row, :] = c[row, :] + 1
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _shift_an_argument_beside_a_copy(
+    a: torch.Tensor, rest: torch.Tensor, c: torch.Tensor, out: torch.Tensor
+) -> None:
+    b = rest.as_strided((16, 47), (48, 1), 1)
+    for row in hl.tile(a.size(0)):
+        out[row] = c[row, :].amax(-1)
+        a[row, :] = c[row, :] + 1
+        rest[row, :47] = b[row, :]
+
+
+@pytest.mark.parametrize(
+    ("kernel", "options"),
+    [
+        # The first column of b is the last one of a.
+        (
+            _largest_of_a_view_past_its_argument,
+            {
+                "reduction_loops": [64],
+                "cute_early_sweep_loads": True,
+                "cute_reduction_reloads": ["register_prefetch"],
+            },
+        ),
+        (
+            _largest_of_a_tensor_of_the_module,
+            {
+                "reduction_loops": [64],
+                "cute_early_sweep_loads": True,
+                "cute_reduction_reloads": ["register_prefetch"],
+            },
+        ),
+        # b is a view of an argument that is written and has a buffer of its own.
+        (
+            _shift_an_argument_beside_a_copy,
+            {
+                "reduction_loops": [8],
+                "cute_reduction_reloads": ["register", "gmem"],
+            },
+        ),
+    ],
+    ids=["view", "module", "view_of_the_target"],
+)
+def test_a_write_that_may_meet_no_argument_ends_the_proof(
+    kernel: helion.Kernel, options: dict[str, object]
+) -> None:
+    # b is no argument, so no pair of arguments tells that it meets a store. With a
+    # and c proven apart, the row of c would be kept in registers across the stores.
+    rows = _MODULE_ROWS
+    shifted = kernel is _shift_an_argument_beside_a_copy
+    rest = torch.empty(16, 48) if shifted else rows[:, 144:]
+
+    def code(a: int, c: int) -> str:
+        args = (rows[:, a : a + 48], rest, rows[:, c : c + 48], torch.empty(16))
+        return _generate(kernel, args, block_sizes=[8], **options)
+
+    # Views a and c that share an element have no proof at all.
+    assert code(0, 95) == code(0, 1)
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _copy_a_row_behind_a_pointer(
+    a: torch.Tensor,
+    pointers: torch.Tensor,
+    c: torch.Tensor,
+    d: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    for row in hl.tile(a.size(0)):
+        b = hl.stacktensor_like(c, pointers[0].to(torch.uint64))
+        out[row] = c[row, :].amax(-1)
+        a[row, :] = c[row, :] + 1
+        d[row, :] = b[row, :]
+
+
+def test_a_load_through_a_device_pointer_ends_the_proof() -> None:
+    # The rows behind the pointer may be those of a or d, which are stored lane by
+    # lane while c and b are still loaded.
+    rows = torch.empty(16, 192)
+    a, c, d = rows[:, :48], rows[:, 48:96], rows[:, 96:144]
+    args = (a, torch.empty(1, dtype=torch.int64), c, d, torch.empty(16))
+    with pytest.raises(exc.BackendUnsupported, match="potentially aliasing write"):
+        _generate(
+            _copy_a_row_behind_a_pointer, args, block_sizes=[8], num_threads=[2, 4]
+        )
+
+
+@pytest.mark.parametrize("released", ["storage_facts", "unversioned_aot_owner"])
+def test_an_export_that_asks_no_call_for_aliases_keeps_the_order(released: str) -> None:
+    buf = torch.arange(1.0, 9.0)
+    y = torch.ones(4, 16)
+    with mock_cuda_unavailable():
+        bound = cpu_bind(_read_sum_from_an_argument, (buf[:4], y, buf[4:]))
+        if released == "unversioned_aot_owner":
+            bound.config_spec.unversioned_aot_owner = True
+            released_facts = contextlib.nullcontext()
+        else:
+            released_facts = bound.env.without_storage_facts()
+        with released_facts:
+            code = bound.to_code(helion.Config(block_sizes=[4], num_threads=[1, 1]))
+    # Such an export runs this code for all views of these shapes and strides.
+    expected = buf.clone()
+    expected[1] = y[0].sum()
+    expected[1:5] = expected[:4] + expected[1]
+    execute_thread_program(code, (buf[:4], y, buf[1:5]))
+    torch.testing.assert_close(buf, expected, rtol=0, atol=0, msg=code)
+
+
+def test_wide_readback_keeps_a_working_config() -> None:
+    # Past the unroll bound the original loop can still repeat the store
+    # (KNOWN_GAPS.md, cute-enclosing-lane-loop-repeats-accesses). With zero
+    # at the start of x the result is correct and must still compile. The two
+    # views share an element, x[127], which reads the sum.
+    buf = torch.arange(255.0)
+    x, out = buf[:128], buf[127:]
+    y = torch.ones(128, 16)
+    expected = x + y[0].sum()
+    expected[127] = 2 * y[0].sum()
+    args = (x, y, out)
+    code = _generate(
+        _read_sum_from_an_argument, args, block_sizes=[128], num_threads=[1, 1]
+    )
+    result = execute_thread_program(code, args).result
+    torch.testing.assert_close(result, expected, rtol=0, atol=0, msg=code)
 
 
 @pytest.mark.cuda

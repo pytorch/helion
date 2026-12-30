@@ -1607,8 +1607,11 @@ class ConfigSpec:
         # registers on vector lanes has a place for few of the thread barriers
         # such an order takes, so only these kernels keep a lane-unrolled row
         # persistent beside several rows per block or carry row seeds that
-        # do.
-        self.cute_register_lane_rows = False
+        # do (``cute_register_lane_rows``).
+        self.cute_accesses_need_no_order = False
+        # The same where arguments that are views of one buffer count as sharing
+        # none if they share no element.
+        self.cute_accesses_of_views_need_no_order = False
         # Set by DeviceIR analysis: block id -> size of each fixed-size tile
         # axis of a root loop beginning at 0 whose block is the whole axis,
         # 2 to 16 elements, and which the kernel reduces over.  Its
@@ -1983,11 +1986,12 @@ class ConfigSpec:
         self.unversioned_aot_owner: bool = False
         # Whether a heuristic planted seeds that it keeps out of an unversioned
         # bundle, because they are only right with the inputs at the addresses,
-        # modulo a packet, that the binding has them at.  An AOT cache that takes
-        # the binding later has the seeds ranked again
-        # (``_rank_compiler_seeds_again``).  Other seeds with packets of an input
-        # do not set it and stay in a bundle (KNOWN_GAPS.md,
-        # aot-export-serves-other-input-classes).
+        # modulo a packet, that the binding has them at, or may have, because
+        # it asked whether views of one storage share an element (a row's seeds
+        # ask ``cute_register_lane_rows``).  An AOT cache that takes the binding
+        # later has the seeds ranked again (``_rank_compiler_seeds_again``).
+        # Other seeds with packets of an input do not set it and stay in a
+        # bundle (KNOWN_GAPS.md, aot-export-serves-other-input-classes).
         self.seeds_rest_on_addresses: bool = False
         # A private initialization may replace only a local cooperative join.
         self.cute_local_grid_init_available: bool = False
@@ -5052,6 +5056,16 @@ class ConfigSpec:
             for key, fragment in self.backend_tunable_fragments.items()
             if key in own_keys
         }
+
+    @property
+    def cute_register_lane_rows(self) -> bool:
+        """Whether a row may stay in registers on vector lanes: no two memory
+        accesses of the kernel can need an order across threads.  The arguments of
+        a binding may show that by the elements they share, except where an
+        unversioned AOT bundle may hold its code (``unversioned_aot_code``)."""
+        return self.cute_accesses_need_no_order or (
+            self.cute_accesses_of_views_need_no_order and not self.unversioned_aot_code
+        )
 
     @property
     def unversioned_aot_code(self) -> bool:

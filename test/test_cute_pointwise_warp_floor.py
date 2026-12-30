@@ -439,6 +439,12 @@ def test_a_gather_over_two_axes_binds_with_its_tile() -> None:
             aliased = ids, args[2].view(-1)[:99], args[2]
             config = gather.bind(aliased)._unsearched_default_config()
             assert config.block_sizes == [32, 32]
+            # So does one whose table lies ahead of the output in one buffer.  An AOT
+            # cache can take that binding, whose exports ask no call for overlaps.
+            buffer = torch.empty(128 + rows * columns)
+            views = ids, buffer[:99], buffer[128:].view(rows, columns)
+            config = gather.bind(views)._unsearched_default_config()
+            assert config.block_sizes == [32, 32]
 
 
 def test_two_dependent_loads_take_the_layout_of_one() -> None:

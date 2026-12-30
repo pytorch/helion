@@ -10313,8 +10313,8 @@ inputs with two seeds, six element layouts and three loop layouts.
       return out
 
   n = 128
-  buf = torch.arange(1.0, 2 * n + 1)
-  x, out = buf[:n], buf[n:]
+  buf = torch.arange(1.0, 2 * n)
+  x, out = buf[:n], buf[n - 1 :]
   y = torch.ones(n, 16)
   ```
 
@@ -10322,11 +10322,15 @@ inputs with two seeds, six element layouts and three loop layouts.
   1024, the first lane stores 17 and each subsequent lane stores the
   sum, 16, back over it. Only the first element differs from eager.
   With `x[0] = 0` the repeated store leaves the correct value.
-- Since: reproduced on `origin/main` at c6a76869d with the same inputs
-  and first-element errors. There the enclosing loop ran unchecked.
-- Why deferred: the two arguments share storage. The compiler cannot
-  move the barrier and readback across the load of x on the assumption
-  that their elements are apart. For overlapping views the final stores
+- Since: reproduced on `origin/main` at c6a76869d with the halves of one
+  buffer of 2 * n elements as `x` and `out`, and the same first-element
+  errors. There the enclosing loop ran unchecked. With `static_shapes` such
+  halves are right since "[cutedsl] Prove views of one storage disjoint by
+  their elements", which proves views of equal strides apart. Without it,
+  arguments of one storage count as one tensor, and the halves are wrong
+  from `n = 4` on.
+- Why deferred: the two arguments may share elements. The compiler cannot
+  move the barrier and readback across the load of x. The final stores
   can change later lanes' inputs, so even moving just the initial store
   out of the loop is insufficient. The two-pass schedule keeps the
   inputs in trace-time lists for up to 64 lanes per thread
@@ -10724,12 +10728,12 @@ inputs with two seeds, six element layouts and three loop layouts.
 ## rolled-sweep-interleaves-overlapping-views
 
 - Area: reduction rolling (`ReductionRoller`,
-  `helion/_compiler/roll_reduction.py`), every backend, with
-  `reduction_loops` set and overlapping views stored and loaded over the
-  reduction dim.
+  `helion/_compiler/roll_reduction.py`), every backend that rolls reductions
+  (not Pallas), with `reduction_loops` set and overlapping views stored and
+  loaded over the reduction dim, or both stored over it.
 - What is wrong: statements share a sweep that runs a chunk at a time,
   and `_effect_may_change_read` proves no store against a load of its own
-  sweep. With `buf` 32 x 80 bf16 on B200 at `block_sizes [4]`,
+  sweep. Nothing compares two stores. With `buf` 32 x 80 bf16 on B200 at `block_sizes [4]`,
   `reduction_loops [32]` (CuTe `num_threads [4, 1]`,
   `cute_vector_widths [1, 1]`), the first kernel takes
   `x = buf[:, 1:65]`, `dst = buf[:, :64]`, `buf` ones with
@@ -10754,12 +10758,29 @@ inputs with two seeds, six element layouts and three loop layouts.
 
   The program leaves the old `x` in `dst`. Triton leaves 32 elements
   wrong and CuTe 2015 of 2048, with all 32 row sums wrong on both.
+
+  The third kernel stores one row twice, to `a = buf[:, :300]` and
+  `b = buf[:, 159:]` of a bf16 `buf` of 33 x 459, with a random `x` of
+  33 x 300 (`torch.randn`).
+
+  ```python
+  for tile_m in hl.tile(m):
+      row = x[tile_m, :]
+      a[tile_m, :] = row
+      b[tile_m, :] = row
+  ```
+
+  The program leaves `x` in all of `b`. At `block_sizes [16]`,
+  `reduction_loops [64]` (CuTe `num_threads [4, 1]`, `cute_vector_widths
+  [1, 1]`) a later chunk of `a` overwrites an earlier one of `b`: of the
+  33 x 141 elements that the two views share, all but five are wrong in
+  each of 40 launches on a B200, on Triton and on CuTe.
 - Since: on `main` when the entry was added (reproduced at `2058e0628`,
-  with the same values).
+  with the same values; the third kernel at `2360f7d77`).
 - Why deferred: ending the sweep or refusing to roll needs a per-element
-  proof over view offsets and strides, where the binding keys only
-  `tensors_have_proven_disjoint_storage`. It changes which configs roll
-  on every backend and needs lanes and timings.
+  proof over view offsets and strides, where the binding keys only whether
+  two storages, or on CuTe the elements of two views, lie apart. It changes
+  which configs roll on every backend and needs lanes and timings.
 - Pinned by: none on a device. The CuTe render of one sweep over views
   shifted like the second kernel's (a load of `x` per element ahead of the
   store of `dst`) is in

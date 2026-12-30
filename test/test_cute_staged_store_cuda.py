@@ -304,7 +304,7 @@ def test_views_match_eager_and_keep_their_surroundings(
     assert (buffer[out_offset + elements * window :] == _SENTINEL).all()
 
 
-def test_an_output_in_the_inputs_storage_keeps_direct_stores() -> None:
+def test_an_output_in_the_inputs_storage_stages_past_the_input() -> None:
     elements, window, pad, seq, channels = 1024, 3, 1, 32, 16
     shared = torch.full(
         (elements * (window + 1) + 64,), _SENTINEL, device=DEVICE, dtype=torch.bfloat16
@@ -320,10 +320,9 @@ def test_an_output_in_the_inputs_storage_keeps_direct_stores() -> None:
         sliding_windows_into.fn, register_tile_config(threads=32, window_block=4)
     )
     args = (flat, out, seq, channels, pad)
-    # The two views are not proven apart: no packet load moves above a
-    # store, no store waits for a flush.
-    assert not _is_staged(kernel, args)
+    assert _is_staged(kernel, args)
     expected = sliding_windows_reference(flat.clone(), seq, channels, window, pad)
     kernel(*args)
     assert torch.equal(out, expected)
     assert (shared[elements : elements + 32] == _SENTINEL).all()
+    assert (shared[elements * (window + 1) + 32 :] == _SENTINEL).all()

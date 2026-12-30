@@ -250,6 +250,65 @@ def test_sibling_tile_loop_raw_barrier_hoists_only_when_loop_writes_disjoint() -
     assert any("cute.arch.sync_threads()" in ast.unparse(lp) for lp in loops_a), code_a
 
 
+def _two_loop_raw_beside_a_view(
+    x: torch.Tensor,
+    scale: torch.Tensor,
+    out0: torch.Tensor,
+    out1: torch.Tensor,
+) -> None:
+    """Loop 2 writes ``out1``, and through a longer view of it also ``out0``."""
+    longer = out1.as_strided((4, 4096), (4096, 1))
+    for tile_b in hl.tile(x.size(0), block_size=1):
+        for tile_n in hl.tile(x.size(1)):
+            out0[tile_b, tile_n] = x[tile_b, tile_n] * 2.0
+        for tile_n in hl.tile(x.size(1)):
+            value = out0[tile_b, tile_n] + scale[tile_b, tile_n]
+            longer[tile_b, tile_n] = value
+            out1[tile_b, tile_n] = value
+
+
+@pytest.mark.parametrize(
+    ("kernel", "hoisted"),
+    [(_two_loop_raw_hoist, True), (_two_loop_raw_beside_a_view, False)],
+    ids=["halves", "halves_and_a_longer_view"],
+)
+def test_raw_barrier_hoists_above_a_loop_that_writes_the_other_half(
+    kernel: Callable[..., None], hoisted: bool
+) -> None:
+    # out0 and out1 share no element of their buffer.  The check asks for one
+    # tensor of each storage that loop 2 writes, here out1.
+    buffer = torch.empty(4, 8192)
+    args = (*torch.empty(2, 4, 4096), buffer[:, :4096], buffer[:, 4096:])
+    with mock_cuda_unavailable():
+        bound = cpu_bind(
+            helion.kernel(kernel, backend="cute", static_shapes=True), args
+        )
+        code = bound.to_code(
+            bound.config_spec.normalized_config(
+                helion.Config(
+                    block_sizes=[512, 512],
+                    num_threads=[128, 128],
+                    cute_vector_widths=[1, 4, 4],
+                )
+            )
+        )
+    device = next(
+        node
+        for node in ast.parse(code).body
+        if isinstance(node, ast.FunctionDef) and node.name.startswith("_helion_")
+    )
+    first, second = [
+        at for at, node in enumerate(device.body) if isinstance(node, ast.For)
+    ]
+    barriers = [
+        at
+        for at, node in enumerate(device.body)
+        if "cute.arch.sync_threads()" in ast.unparse(node)
+    ]
+    assert code.count("cute.arch.sync_threads()") == len(barriers) == 1, code
+    assert (first < barriers[0] < second) if hoisted else barriers == [second], code
+
+
 @pytest.mark.cuda
 @skipIfNotCUDA()
 def test_sibling_tile_loop_raw_barrier_hoist_matches_eager() -> None:

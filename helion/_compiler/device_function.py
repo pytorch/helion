@@ -2496,11 +2496,14 @@ class DeviceFunction:
         external input or another allocation. Synthetic host-join storage
         instead represents every branch's possible storage, all of which must
         prove disjointness. Two external inputs are disjoint only when their
-        current runtime storage spans do not overlap and that predicate is part
-        of the bound kernel cache key. The predicate compares whole storages,
-        so it also covers host-side views (``x.view(...)``) through the input whose
-        storage they share.  Origin type alone is insufficient: host-local
-        ``torch.empty``-family outputs commonly carry ``NameOrigin`` too.
+        current runtime storage spans do not overlap, or they are views that
+        share no element of one storage, and that predicate is part of the
+        bound kernel cache key. The storage spans also cover host-side views
+        (``x.view(...)``) through the input whose storage they share. The
+        elements do not, as ``x.as_strided(...)`` reaches past ``x``: beside
+        such a view ``x`` counts by its storage alone.  Origin type alone is
+        insufficient: host-local ``torch.empty``-family outputs commonly carry
+        ``NameOrigin`` too.
         """
         return tensor_pairs_with_proven_disjoint_storage(
             CompileEnvironment.current(),
@@ -2509,6 +2512,7 @@ class DeviceFunction:
                 for arg in self.arguments
                 if isinstance(arg, TensorArg)
             },
+            views_of=HostFunction.current().device_ir,
         )
 
     def proven_tensor_stride_values(self) -> dict[tuple[str, int], int]:
