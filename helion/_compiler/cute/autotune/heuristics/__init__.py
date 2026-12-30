@@ -1019,6 +1019,18 @@ def postprocess_seed_configs(
     if indexed_rows:
         configs.extend(indexed_rows)
         env.config_spec.autotuner_heuristics.append(CuteIndexedRowPacketsHeuristic.name)
+    # More tiles and register transposes for some layout changes, behind every seed that
+    # a kernel had, the fallback's too.  They lead its search behind the leads it had.
+    later = env.config_spec.seeds.later_seeds
+    layout_changes = [seed for seed in later if seed not in configs]
+    if layout_changes:
+        configs.extend(layout_changes)
+        env.config_spec.seeds_rest_on_addresses = True
+        leads = env.config_spec.autotuner_lead_seeds
+        leads.extend(seed for seed in later if seed not in leads)
+        heuristics = env.config_spec.autotuner_heuristics
+        if CuteTransposedStoreSeedsHeuristic.name not in heuristics:
+            heuristics.append(CuteTransposedStoreSeedsHeuristic.name)
     CuteTransposedStoreSeedsHeuristic.lower_staged_floors(env, device_ir, configs)
     # On dual-B, gathered-A, pointwise A-prologue, and grouped-epilogue binds
     # where at least one worklist seed survived, ``surface.py`` locks

@@ -17,6 +17,10 @@ from helion import exc
 from helion._compiler.autotuner_heuristics import compiler_seed_configs
 from helion._compiler.cute import staged_loads
 from helion._compiler.cute import staged_stores
+from helion._compiler.cute.autotune.heuristics import postprocess_seed_configs
+from helion._compiler.cute.autotune.heuristics.cute_fallback_tile import (
+    CuteFallbackTileHeuristic,
+)
 from helion._compiler.cute.autotune.heuristics.cute_transposed_store_seeds import (
     CuteTransposedStoreSeedsHeuristic,
 )
@@ -40,6 +44,7 @@ import helion.language as hl
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Iterator
+    from typing import Any
 
     from helion.runtime.kernel import BoundKernel
 
@@ -1184,13 +1189,15 @@ def test_an_element_that_the_wrapper_takes_costs_no_seed() -> None:
 
 
 def _direct_seeds(bound: BoundKernel) -> list[dict[str, object]]:
-    """All other seeds of the heuristic."""
+    """All other seeds of the heuristic, those behind the other families' too."""
     host = bound.host_function
     assert host is not None
+    bound.config_spec.seeds.later_seeds = []
     with bound.env:
         seeds = CuteTransposedStoreSeedsHeuristic.get_seed_configs(
             bound.env, host.device_ir
         )
+    seeds += bound.config_spec.seeds.later_seeds
     return [dict(seed.config) for seed in seeds if not _is_tile_through_smem(seed)]
 
 
@@ -2489,14 +2496,16 @@ def test_a_shifted_subscript_gets_no_packets_of_its_own() -> None:
 
 
 @pytest.mark.parametrize("dtype", [torch.int8, torch.int32, torch.float64])
-def test_no_batched_seeds_for_dtypes_stored_as_scalars(dtype: torch.dtype) -> None:
-    # Tile stores are packets for bf16, fp16 and fp32 only, and the seeds
-    # ask the same of the loads: rows of 48 positions and 96 channels would
-    # hold the packets of either side.  An int32 tile goes through shared
-    # memory, whose image takes 2- and 4-byte values of any kind.
+def test_the_batched_seeds_of_other_dtypes(dtype: torch.dtype) -> None:
+    # The seeds in packets of one side are for bf16, fp16 and fp32 only: rows of
+    # 48 positions and 96 channels would hold the packets of either side.  An int32
+    # tile goes through shared memory, whose image takes 2- and 4-byte values of any
+    # kind, or through registers (test_integers_get_register_transposes).
     with cpu_render_target():
         bound = cpu_bind(_channels_last, (torch.empty(4, 96, 48, dtype=dtype),))
-        assert _direct_seeds(bound) == []
+        in_registers = _register_transpose_seeds(bound)
+        assert _direct_seeds(bound) == in_registers
+        assert bool(in_registers) is (dtype == torch.int32)
         assert bool(_tiles_through_smem(bound)) is (dtype == torch.int32)
 
 
@@ -5162,6 +5171,528 @@ def test_register_transpose_seeds_include_128b_line_and_half_reg_shapes() -> Non
             assert "alloc_smem(" not in code
 
 
+def _transposed(n: int, y: int, x: int, dtype: torch.dtype) -> torch.Tensor:
+    """An ``[n, y, x]`` tensor that is contiguous along y."""
+    return torch.empty(n, x, y, dtype=dtype).transpose(1, 2)
+
+
+def _tiles(seeds: list[dict[str, object]]) -> list[tuple[object, ...]]:
+    return [
+        (seed["block_sizes"], seed["num_threads"], seed["cute_vector_widths"])
+        for seed in seeds
+    ]
+
+
+def _short_row_seeds(bound: BoundKernel, itemsize: int) -> list[dict[str, object]]:
+    """The tiles of ``_staged_tile_seeds`` that hold more than one line of y."""
+    return [
+        dict(seed.config)
+        for seed in bound.config_spec.compiler_seed_configs
+        if _is_tile_through_smem(seed)
+        and math.prod(seed.config["block_sizes"][:2]) * itemsize > 128
+    ]
+
+
+def test_short_rows_get_a_tile_of_4_kb() -> None:
+    """Rows of 8 bf16 cut the tile of a line to 64 y by 8 x, 1 KB.  Two lines of y
+    and two z make it 4 KB, and where y is short, more z do.  fp32 gets no such tile."""
+    bf16, fp32 = torch.bfloat16, torch.float32
+    with cpu_render_target():
+        for (n, y, x, dtype), tile in (
+            ((512, 192, 8, bf16), ([2, 128, 8], [1, 64, 1], [1, 1, 8])),
+            ((512, 40, 8, bf16), ([8, 32, 8], [1, 32, 1], [1, 1, 8])),
+            ((512, 192, 16, bf16), ([1, 128, 16], [1, 64, 1], [1, 1, 16])),
+            # No more z than there are.
+            ((1, 192, 8, bf16), ([1, 128, 8], [1, 64, 1], [1, 1, 8])),
+        ):
+            bound = cpu_bind(_batched_transpose_scale, (_transposed(n, y, x, dtype),))
+            seeds = _short_row_seeds(bound, dtype.itemsize)
+            assert _tiles(seeds) == [tile]
+            code = bound.to_code(
+                bound.config_spec.normalized_config(helion.Config(**seeds[0]))
+            )
+            assert "_cta_image" in code
+        # Rows of 48 bytes, of 14, which take no packets, and of fp32.
+        for x, dtype in ((24, bf16), (7, bf16), (8, fp32), (4, fp32)):
+            args = (_transposed(512, 192, x, dtype),)
+            bound = cpu_bind(_batched_transpose_scale, args)
+            assert not _short_row_seeds(bound, dtype.itemsize)
+        # Two dims have no z to add.
+        args = (_transposed(1, 50000, 8, bf16)[0], torch.empty(50000, 8, dtype=bf16))
+        seeds = cpu_bind(_rank2_pad_transpose, args).config_spec.compiler_seed_configs
+        tiles = [dict(seed.config) for seed in seeds if _is_tile_through_smem(seed)]
+        assert _tiles(tiles) == [([64, 8], [64, 1], [1, 8])]
+
+
+def test_rows_of_8_byte_packets_get_a_line_by_a_line() -> None:
+    """Rows of 100 bf16 take packets of 8 bytes and no wider ones.  The tiles of
+    single values stay, and one more tile stores these packets."""
+    bf16, fp32 = torch.bfloat16, torch.float32
+    with cpu_render_target():
+        for (y, x, dtype), tile in (
+            ((192, 100, bf16), ([1, 64, 64], [1, 8, 16], [1, 1, 4])),
+            ((192, 50, fp32), ([1, 32, 32], [1, 8, 16], [1, 1, 2])),
+            # Rows of 96 take 32 bytes, and rows of 20 are shorter than a line.
+            ((192, 96, bf16), None),
+            ((192, 20, bf16), None),
+        ):
+            args = (_transposed(16, y, x, dtype),)
+            bound = cpu_bind(_batched_transpose_scale, args)
+            seeds = [
+                dict(seed.config)
+                for seed in bound.config_spec.compiler_seed_configs
+                if _is_tile_through_smem(seed)
+            ]
+            narrow = [
+                seed
+                for seed in seeds
+                if max(cast("list[int]", seed["cute_vector_widths"])) * dtype.itemsize
+                == 8
+            ]
+            assert _tiles(narrow) == ([tile] if tile else [])
+            assert len(seeds) - len(narrow) == 3
+            for seed in narrow:
+                code = bound.to_code(
+                    bound.config_spec.normalized_config(helion.Config(**seed))
+                )
+                assert "_cta_image" in code
+                assert "_vec(out.iterator" in code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _transposed_as_bf16(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty(x.shape, dtype=torch.bfloat16, device=x.device)
+    for tile_n, tile_y, tile_x in hl.tile(x.shape):
+        out[tile_n, tile_y, tile_x] = x[tile_n, tile_y, tile_x].to(torch.bfloat16)
+    return out
+
+
+def test_heights_of_4_byte_packets_get_half_a_line() -> None:
+    """74 bf16 along y take packets of 4 bytes only, and no transpose in registers.  A
+    tile of half a line of y joins the others where the rows are whole cache lines."""
+    bf16, fp32 = torch.bfloat16, torch.float32
+    tile = ([1, 32, 64], [1, 8, 8], [1, 1, 8])
+    with cpu_render_target():
+        for y, x, dtype, more in (
+            (74, 64, bf16, True),
+            (46, 128, bf16, True),
+            # 76 takes 8 bytes, 75 no packet, and rows of 96 are no whole lines.
+            (76, 64, bf16, False),
+            (75, 64, bf16, False),
+            (74, 96, bf16, False),
+            (74, 32, fp32, False),
+        ):
+            source = torch.empty(16, x, 80, dtype=dtype)[:, :, :y].transpose(1, 2)
+            bound = cpu_bind(_batched_transpose_scale, (source,))
+            seeds = [
+                dict(seed.config)
+                for seed in bound.config_spec.compiler_seed_configs
+                if _is_tile_through_smem(seed)
+            ]
+            assert (tile in _tiles(seeds)) == more
+            assert len(seeds) == 3 + more
+            if more:
+                assert not _register_transpose_seeds(bound)
+                code = bound.to_code(
+                    bound.config_spec.normalized_config(helion.Config(**seeds[-1]))
+                )
+                assert "_cta_image" in code
+                assert "_vec(out.iterator" in code
+        # Where the rows of ``x`` lie an odd number of values apart, y takes no packet,
+        # and one fp32 value is none (two of the first tiles are one there).
+        for dtype, y, pitch, tiles in ((bf16, 74, 75, 3), (fp32, 75, 75, 2)):
+            source = torch.empty(16, 64, pitch, dtype=dtype)[:, :, :y].transpose(1, 2)
+            seeds = cpu_bind(
+                _transposed_as_bf16, (source,)
+            ).config_spec.compiler_seed_configs
+            assert sum(map(_is_tile_through_smem, seeds)) == tiles
+        # Rows of 32 fp32 are whole lines, and get no such tile from bf16 values either.
+        source = torch.empty(16, 32, 80, dtype=bf16)[:, :, :74].transpose(1, 2)
+        out = torch.empty(16, 74, 32, dtype=fp32)
+        args = (source, out, torch.empty_like(out), None)
+        spec = cpu_bind(_transposed_twice, args).config_spec
+        assert any(map(_is_tile_through_smem, spec.compiler_seed_configs))
+        assert not spec.seeds.later_seeds
+        # Rows 100 values apart begin on no packet of 16 bytes.
+        source = torch.empty(16, 64, 80, dtype=bf16)[:, :, :74].transpose(1, 2)
+        for pitch, more in ((96, True), (100, False)):
+            out = torch.empty(16 * 74 * pitch, dtype=bf16)
+            bound = cpu_bind(_transposed_into_flat_rows, (source, out, pitch))
+            seeds = bound.config_spec.compiler_seed_configs
+            assert (tile in _tiles([dict(seed.config) for seed in seeds])) == more
+        # In two dims y is long, and little of the last tile is empty.
+        args = (_transposed(1, 50002, 64, bf16)[0], torch.empty(50002, 64, dtype=bf16))
+        seeds = cpu_bind(_rank2_pad_transpose, args).config_spec.compiler_seed_configs
+        tiles = _tiles([dict(seed.config) for seed in seeds])
+        assert ([64, 32], [32, 2], [1, 16]) in tiles
+        assert ([32, 64], [8, 8], [1, 8]) not in tiles
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _transposed_into_flat_rows(
+    x: torch.Tensor, out: torch.Tensor, pitch: hl.constexpr
+) -> None:
+    n, rows, columns = x.shape
+    for tile_n, tile_y, tile_x in hl.tile([n, rows, columns]):
+        first = (
+            pitch * tile_y.index[:, None] + pitch * rows * tile_n.index[:, None, None]
+        )
+        out[tile_x.index + first] = x[tile_n, tile_y, tile_x]
+
+
+def test_loads_of_8_bytes_get_register_transposes() -> None:
+    """Rows of 60 bf16 are whole packets of 8 bytes and no wider ones: 8 of them by
+    2 of the store's widest packets, and 4 by 4 stores of 8 bytes."""
+    with cpu_render_target():
+        for x, tiles in (
+            (
+                96,
+                [
+                    ([1, 32, 32], [1, 8, 4], [1, 4, 8]),
+                    ([1, 32, 64], [1, 8, 8], [1, 4, 8]),
+                    ([2, 32, 32], [2, 8, 2], [1, 4, 16]),
+                    ([4, 16, 16], [4, 4, 4], [1, 4, 4]),
+                ],
+            ),
+            # The stores take packets of 8 bytes only as well.
+            (
+                100,
+                [
+                    ([1, 32, 16], [1, 8, 4], [1, 4, 4]),
+                    ([1, 32, 32], [1, 8, 8], [1, 4, 4]),
+                    ([2, 32, 8], [2, 8, 2], [1, 4, 4]),
+                    ([4, 16, 16], [4, 4, 4], [1, 4, 4]),
+                ],
+            ),
+        ):
+            args = (_transposed(16, 60, x, torch.bfloat16),)
+            bound = cpu_bind(_batched_transpose_scale, args)
+            seeds = _register_transpose_seeds(bound)
+            assert _tiles(seeds) == tiles
+            for seed in seeds[-2:]:
+                code = bound.to_code(
+                    bound.config_spec.normalized_config(helion.Config(**seed))
+                )
+                assert "_reg2d_vec" in code
+                assert "alloc_smem(" not in code
+        # Rows 104 values apart begin on a packet of 8, not of 16.
+        x = _transposed(16, 60, 96, torch.bfloat16)
+        for pitch, packet in ((104, 8), (112, 16)):
+            out = torch.empty(16 * 60 * pitch, dtype=torch.bfloat16)
+            bound = cpu_bind(_transposed_into_flat_rows, (x, out, pitch))
+            widths = [
+                cast("list[int]", seed["cute_vector_widths"])[2]
+                for seed in _register_transpose_seeds(bound)
+            ]
+            assert max(widths) == packet
+        # None where a launch may have a tensor at another address than the trace: the
+        # wrapper takes an element of the second one.
+        args = (torch.empty(16, 96, 60, dtype=torch.bfloat16), torch.empty(3))
+        assert not _register_transpose_seeds(cpu_bind(_from_channels_last_scaled, args))
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _channels_last_of_joined_rows(
+    x: torch.Tensor, y: torch.Tensor, keep: hl.constexpr
+) -> torch.Tensor:
+    """The channels of ``x`` and behind them those of ``y``, which holds them for all
+    n in one matrix, stored channels-last (``keep``: channels-first as well)."""
+    n, channels, plane = x.shape
+    more = y.size(0) // n
+    out = torch.empty([n, plane, channels + more], dtype=x.dtype, device=x.device)
+    first = torch.empty([n, channels + more, plane], dtype=x.dtype, device=x.device)
+    for tile_n, tile_c, tile_s in hl.tile([n, channels + more, plane]):
+        in_x = (tile_c.index < channels)[None, :, None]
+        a = hl.load(x, [tile_n, tile_c, tile_s], extra_mask=in_x)
+        row = tile_c.index[None, :] - channels + more * tile_n.index[:, None]
+        b = hl.load(y, [row, tile_s], extra_mask=~in_x)
+        value = torch.where(in_x, a, b)
+        out[tile_n, tile_s, tile_c] = value.permute(0, 2, 1)
+        if keep:
+            first[tile_n, tile_c, tile_s] = value
+    return out
+
+
+def test_several_loads_get_a_register_transpose_of_short_packets() -> None:
+    """Each load holds its own packets in registers: 16 bytes of each by 8 of the
+    store.  One load has the wider ones alone."""
+    x = torch.empty(16, 128, 128, dtype=torch.bfloat16)
+    with cpu_render_target():
+        one = cpu_bind(_channels_last, (x,))
+        two = cpu_bind(_channels_last_of_a_sum, (x, x.clone(), False))
+        assert _tiles(_register_transpose_seeds(two)) == [
+            *_tiles(_register_transpose_seeds(one)),
+            ([2, 16, 32], [2, 4, 4], [1, 4, 8]),
+        ]
+        # Rows at computed indices are contiguous along the same tile.
+        rows = torch.empty(16 * 32, 128, dtype=torch.bfloat16)
+        for keep in (False, True):
+            joined = cpu_bind(_channels_last_of_joined_rows, (x[:, :96], rows, keep))
+            tiles = _tiles(_register_transpose_seeds(joined))
+            assert (([2, 16, 32], [2, 4, 4], [1, 4, 8]) in tiles) == (not keep)
+        # Not beside a load or a store of the other order, or of another item size.
+        wide = x.to(torch.float32)
+        for args in (
+            (x, x.transpose(1, 2).contiguous().transpose(1, 2), False),
+            (x, wide, False),
+            (wide, x, False),
+        ):
+            bound = cpu_bind(_channels_last_of_a_sum, args)
+            assert ([2, 16, 32], [2, 4, 4], [1, 4, 8]) not in _tiles(
+                _register_transpose_seeds(bound)
+            )
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _transposed_beside(
+    x: torch.Tensor, y: torch.Tensor, axis: hl.constexpr, again: hl.constexpr
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``x + y``, ``y`` of all dims or (``axis``) one value of it for each n, each row or
+    each column, and (``again``) stored a second time in the order of ``x``."""
+    n, rows, columns = x.shape
+    out = torch.empty([n, rows, columns], dtype=x.dtype, device=x.device)
+    turned = torch.empty([n, columns, rows], dtype=x.dtype, device=x.device)
+    for tile_n, tile_y, tile_x in hl.tile([n, rows, columns]):
+        if axis == "columns":
+            other = y[tile_x][None, None, :]
+        elif axis == "rows":
+            other = y[tile_n, tile_y][:, :, None]
+        elif axis == "n":
+            other = y[tile_n][:, None, None]
+        else:
+            other = y[tile_n, tile_y, tile_x]
+        value = x[tile_n, tile_y, tile_x] + other
+        out[tile_n, tile_y, tile_x] = value
+        if again:
+            turned[tile_n, tile_x, tile_y] = value.transpose(1, 2)
+    return out, turned
+
+
+def test_no_register_transpose_beside_a_tensor_that_lies_otherwise() -> None:
+    """The packets of ``x`` run across the rows of a tensor in the other order, which
+    then takes single values, and so do those of a vector.  Beside a load of one, two of
+    the tiles through shared memory stay of the seeds that some kernels get, and beside
+    a store into the other order, none."""
+    bf16, int32 = torch.bfloat16, torch.int32
+    with cpu_render_target():
+        for rows, columns, dtype, transposes, tile, stays in (
+            # Packets of 8 bytes along both rows.
+            (60, 100, bf16, 4, ([1, 32, 64], [1, 8, 16], [1, 1, 4]), True),
+            # Packets of 4 bytes along those of ``x``: half a line.
+            (74, 64, bf16, 0, ([1, 32, 64], [1, 8, 8], [1, 1, 8]), True),
+            # The tile of 4 KB.
+            (192, 8, bf16, 0, ([2, 128, 8], [1, 64, 1], [1, 1, 8]), False),
+            (96, 48, int32, 5, None, False),
+        ):
+            x = _transposed(16, rows, columns, dtype)
+            twin = _transposed(16, rows, columns, dtype)
+            for y, axis, again, alike in (
+                (twin, "all", False, True),
+                (torch.empty(16, dtype=dtype), "n", False, True),
+                (torch.empty(16, rows, columns, dtype=dtype), "all", False, False),
+                (torch.empty(columns, dtype=dtype), "columns", False, False),
+                (torch.empty(16, rows, dtype=dtype), "rows", False, False),
+                (twin, "all", True, False),
+            ):
+                bound = cpu_bind(_transposed_beside, (x, y, axis, again))
+                if transposes:
+                    found = _register_transpose_seeds(bound)
+                    assert len(found) == (transposes if alike else 0)
+                if tile:
+                    seeds = bound.config_spec.compiler_seed_configs
+                    tiles = _tiles([dict(seed.config) for seed in seeds])
+                    assert (tile in tiles) == (alike or (stays and not again))
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _transposed_twice(
+    x: torch.Tensor, out: torch.Tensor, again: torch.Tensor, flat: hl.constexpr
+) -> None:
+    """``x`` stored into ``out`` and into ``again``, there with ``flat`` at an index into
+    one dim whose rows lie along that tile (``"rows, turned"``: of the value's
+    transpose, whose index is ``flat_row_store``'s)."""
+    n, rows, columns = x.shape
+    for tile_n, tile_y, tile_x in hl.tile([n, rows, columns]):
+        value = x[tile_n, tile_y, tile_x]
+        out[tile_n, tile_y, tile_x] = value
+        batch = rows * columns * tile_n.index[:, None, None]
+        if flat == "columns":
+            again[tile_x.index + columns * tile_y.index[:, None] + batch] = value
+        elif flat == "rows":
+            again[tile_y.index[:, None] + rows * tile_x.index + batch] = value
+        elif flat == "rows, turned":
+            index = tile_y.index + rows * tile_x.index[:, None] + batch
+            again[index] = value.transpose(1, 2)
+        else:
+            again[tile_n, tile_y, tile_x] = value
+
+
+def test_no_new_seed_beside_a_second_output_that_lies_otherwise() -> None:
+    """Rows of 60 bf16 get register transposes and one more tile.  Beside a second
+    output they do where it is contiguous along x as well."""
+    n, rows, columns = 16, 60, 100
+    x = _transposed(n, rows, columns, torch.bfloat16)
+    out = torch.empty(n, rows, columns, dtype=x.dtype)
+    along_n = torch.empty(rows, columns, n, dtype=x.dtype).permute(2, 0, 1)
+    with cpu_render_target():
+        for again, flat, alike in (
+            (torch.empty_like(out), None, True),
+            (torch.empty_like(x), None, False),
+            (along_n, None, False),
+            (torch.empty(out.numel(), dtype=x.dtype), "columns", True),
+            (torch.empty(out.numel(), dtype=x.dtype), "rows", False),
+            (torch.empty(out.numel(), dtype=x.dtype), "rows, turned", False),
+        ):
+            spec = cpu_bind(_transposed_twice, (x, out, again, flat)).config_spec
+            assert bool(spec.autotuner_lead_seeds) is alike
+            assert bool(spec.seeds.later_seeds) is alike
+
+
+def test_a_heuristic_that_fails_leaves_no_later_seed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The register transposes of the second output fail.  Those of the first are found
+    by then, and are not planted either: the ranking drops the whole heuristic."""
+    heuristic = CuteTransposedStoreSeedsHeuristic
+    transposes = heuristic._register_transpose_seeds
+    calls = 0
+
+    def fails_at_the_second(*args: Any, traced: bool = False) -> list[helion.Config]:
+        nonlocal calls
+        calls += traced
+        if calls == 2:
+            raise RuntimeError
+        return transposes(*args, traced=traced)
+
+    x = _transposed(16, 60, 100, torch.bfloat16)
+    out = torch.empty(16, 60, 100, dtype=x.dtype)
+    with cpu_render_target():
+        bound = cpu_bind(_transposed_twice, (x, out, torch.empty_like(out), None))
+        host = bound.host_function
+        assert host is not None
+        assert bound.config_spec.seeds.later_seeds
+        monkeypatch.setattr(heuristic, "_register_transpose_seeds", fails_at_the_second)
+        with bound.env:
+            compiler_seed_configs(bound.env, host.device_ir)
+        assert calls == 2
+        assert not bound.config_spec.seeds.later_seeds
+        assert heuristic.name not in bound.config_spec.autotuner_heuristics
+
+
+def test_new_seeds_lead_a_search_behind_the_first_tile() -> None:
+    """A short search times only some of the seeds.  Where a kernel gets seeds beside
+    its first three tiles through shared memory, the first tile leads such a search,
+    then these.  They stand behind the others in the list."""
+    bf16 = torch.bfloat16
+    with cpu_render_target():
+        for batch, rows, columns, more in (
+            (16, 60, 100, 5),
+            (16, 192, 8, 1),
+            (16, 74, 64, 1),
+            (16, 192, 96, 0),
+            # With one z and 40 y the tile of short rows is the first tile.
+            (1, 40, 8, 0),
+        ):
+            x = torch.empty(batch, columns, rows + rows % 4, dtype=bf16)
+            x = x[:, :, :rows].transpose(1, 2)
+            spec = cpu_bind(_batched_transpose_scale, (x,)).config_spec
+            seeds, leads = spec.compiler_seed_configs, spec.autotuner_lead_seeds
+            first = next(seed for seed in seeds if _is_tile_through_smem(seed))
+            assert leads == ([first, *seeds[-more:]] if more else [])
+            assert seeds.index(first) < len(seeds) - more
+            names = spec.autotuner_heuristics
+            assert names.count(CuteTransposedStoreSeedsHeuristic.name) == 1
+        # Of two outputs both get it, or only that of bf16: then only its first tile
+        # leads, not that of the other with its packets of 8 values.
+        x = _transposed(16, 192, 16, bf16)
+        for dtype in (bf16, torch.float32):
+            outs = (torch.empty(x.shape, dtype=d) for d in (bf16, dtype))
+            bound = cpu_bind(_transposed_twice, (x, *outs, None))
+            spec, host = bound.config_spec, bound.host_function
+            leads = spec.autotuner_lead_seeds
+            assert _tiles([dict(seed.config) for seed in leads]) == [
+                ([1, 64, 16], [1, 64, 1], [1, 1, 16]),
+                ([1, 128, 16], [1, 64, 1], [1, 1, 16]),
+            ]
+        # Nothing leads where the list has them already.
+        assert host is not None
+        spec.autotuner_lead_seeds = []
+        with bound.env:
+            postprocess_seed_configs(
+                bound.env, host.device_ir, list(spec.compiler_seed_configs)
+            )
+        assert not spec.autotuner_lead_seeds
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _first_column_and_the_others(
+    first: torch.Tensor, others: torch.Tensor
+) -> torch.Tensor:
+    n, rows, columns = others.shape
+    out = torch.empty([n, rows, columns + 1], dtype=first.dtype, device=first.device)
+    for tile_n, tile_y, tile_x in hl.tile(out.shape):
+        is_first = (tile_x.index < 1)[None, None, :]
+        left = hl.load(first, [tile_n, tile_y, tile_x], extra_mask=is_first)
+        right = hl.load(
+            others, [tile_n, tile_y, tile_x.index - 1], extra_mask=~is_first
+        )
+        out[tile_n, tile_y, tile_x] = torch.where(is_first, left, right)
+    return out
+
+
+def test_new_seeds_stand_behind_the_fallback_seed() -> None:
+    """Rows of four columns from two tensors have no other seed than the one that a nest
+    of tiles without a seed gets.  That one stays, and leads.  Where the seeds are ranked
+    again for an unversioned AOT bundle, it is alone."""
+    parts = (_transposed(65536, 4, x, torch.bfloat16) for x in (1, 3))
+    fallback = CuteFallbackTileHeuristic.name
+    with cpu_render_target():
+        bound = cpu_bind(_first_column_and_the_others, tuple(parts))
+        spec, host = bound.config_spec, bound.host_function
+        assert spec.autotuner_heuristics == [
+            fallback,
+            CuteTransposedStoreSeedsHeuristic.name,
+        ]
+        assert len(spec.compiler_seed_configs) == 3
+        assert spec.autotuner_lead_seeds == spec.compiler_seed_configs
+        assert spec.seeds_rest_on_addresses
+        spec.unversioned_aot_owner = True
+        assert host is not None
+        with bound.env:
+            again = compiler_seed_configs(bound.env, host.device_ir)
+        assert again == spec.compiler_seed_configs[:1]
+        assert spec.autotuner_heuristics == [fallback]
+
+
+@pytest.mark.parametrize("dtype", [torch.int16, torch.int32])
+def test_integers_get_register_transposes(dtype: torch.dtype) -> None:
+    """The packets carry bytes, so integers get the tiles of floats.  They get none
+    where a launch may have a tensor at another address than the trace."""
+    x = torch.empty(16, 48, 96, dtype=dtype)
+    floats = torch.float32 if dtype == torch.int32 else torch.bfloat16
+    with cpu_render_target():
+        bound = cpu_bind(_from_channels_last, (x,))
+        seeds = _register_transpose_seeds(bound)
+        assert bound.config_spec.seeds_rest_on_addresses
+        twin = cpu_bind(_from_channels_last, (x.to(floats),))
+        assert _tiles(seeds) == _tiles(_register_transpose_seeds(twin))
+        code = bound.to_code(
+            bound.config_spec.normalized_config(helion.Config(**seeds[0]))
+        )
+        assert "_reg2d_vec" in code
+        assert "alloc_smem(" not in code
+        # Rows of 133 values take no packet, of integers no more than of floats.
+        odd = cpu_bind(_from_channels_last, (torch.empty(16, 133, 96, dtype=dtype),))
+        assert _direct_seeds(odd) == []
+        # The wrapper takes an element of ``scales``.
+        scales = torch.empty(3, dtype=dtype)
+        placed = cpu_bind(_from_channels_last_scaled, (x, scales))
+        assert not _register_transpose_seeds(placed)
+        # An unversioned AOT bundle launches the code for inputs at any address.
+        bound.config_spec.unversioned_aot_owner = True
+        assert _direct_seeds(bound) == []
+
+
 @pytest.mark.cuda
 @skipIfNotCUDA()
 @onlyBackends(["cute"])
@@ -5711,3 +6242,24 @@ class TestCuteTransposedStoreSeeds(TestCase):
         assert "_reg2d_vec" in code
         assert "alloc_smem(" not in code
         torch.testing.assert_close(out, x * 2, rtol=0, atol=0)
+
+    def test_short_rows_and_short_packets_are_bitwise_torch(self) -> None:
+        # The last tile of z and of y is a part of one.
+        for dtype, (n, y, x) in (
+            (torch.bfloat16, (37, 200, 8)),
+            (torch.bfloat16, (9, 60, 100)),
+            (torch.bfloat16, (9, 74, 64)),
+            (torch.int32, (9, 152, 40)),
+            (torch.int16, (9, 168, 56)),
+        ):
+            source = torch.randint(-99, 99, (n, x, y), device=DEVICE).to(dtype)
+            source = source.transpose(1, 2)
+            bound = _batched_transpose_scale.bind((source,))
+            # The first tile, then those of short rows, of short packets or of half a line
+            # and the transposes in registers.
+            leads = bound.config_spec.autotuner_lead_seeds
+            assert len(leads) > 1
+            for seed in leads[1:]:
+                config = dict(seed.config)
+                _, out = code_and_output(_batched_transpose_scale, (source,), **config)
+                assert torch.equal(out, source * 2), (dtype, config)
