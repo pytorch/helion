@@ -2493,10 +2493,11 @@ class MmaDagProgram:
         return derived.loop < 0 and not access.loops and len(access.tile_dims) == 2
 
     def loop_has_ring(self, loop: int) -> bool:
-        """Whether loop ``loop`` stages tiles through the cp.async ring (its
-        exchange tiles of the carry at entry are then double-buffered by
-        iteration parity; without a ring the trailing barrier of every
-        iteration orders them)."""
+        """Whether innermost loop ``loop`` reads a tile that varies with it,
+        which the cp.async ring can stage if packets fit
+        (``MmaDagPlan.has_async_tiles``).  Its exchange tiles of the carry at
+        entry are then double-buffered by iteration parity; without such a tile
+        the trailing barrier of every iteration orders them."""
         return any(
             self.is_ring(dot, operand)
             for dot in self.dots
@@ -3495,6 +3496,15 @@ class MmaDagPlan:
         loop when omitted), in program order."""
         return self.ring_pairs(loop, (ROUTE_DIRECT, ROUTE_INPLACE, ROUTE_CONVERT))
 
+    def has_async_tiles(self, loop: int) -> bool:
+        """Whether innermost loop ``loop`` stages a tile through the cp.async
+        ring: ahead of the iteration that reads it, or at the top of that
+        iteration with one stage.  A loop may have none though
+        ``MmaDagProgram.loop_has_ring`` is true: the threads fill the tile of an
+        operand that no packet fits themselves (``ROUTE_SYNC``), and read a
+        derived value's ``DERIVED_GLOBAL`` load from global memory."""
+        return bool(self.ring_operands(loop) or self.ring_derived(loop))
+
     def staged_operands(
         self, region: int, routes: tuple[str, ...] | None = None
     ) -> tuple[tuple[Dot, Operand], ...]:
@@ -3522,7 +3532,7 @@ class MmaDagPlan:
         ``stages - 1`` nested iterations go out, overlapping the epilogue
         instead of being waited on right after they are issued.  A loop
         qualifies when it has exactly one nested loop, an innermost one
-        with a ring at more than one stage, whose bounds name no loop's
+        that copies tiles ahead at more than one stage, whose bounds name no loop's
         index (the prologue evaluates them ahead of the iteration), and no
         shared tile its own steps read (operands, derived tiles, exchange
         tiles, staging) overlaps the nested loop's frame: the prologue
@@ -3546,7 +3556,7 @@ class MmaDagPlan:
             if len(nested) != 1 or not nested[0].innermost:
                 continue
             inner = nested[0]
-            if not program.loop_has_ring(inner.index):
+            if not self.has_async_tiles(inner.index):
                 continue
             if any(
                 _bound_symbols(bound) & loop_symbols
@@ -14283,10 +14293,8 @@ def mma_dag_aux_rings(plan: MmaDagPlan) -> tuple[dict[int, AuxRing], int]:
     for loop in program.loops:
         if not loop.innermost:
             continue
-        # The emitter's ring (an operand whose source the packets cannot
-        # stage takes the synchronous route and stages nothing): the aux
-        # copies ride its issues.
-        if not (plan.ring_operands(loop.index) or plan.ring_derived(loop.index)):
+        # The aux copies ride the issues of the emitter's ring.
+        if not plan.has_async_tiles(loop.index):
             continue
         ring = mma_dag_aux_ring(
             env, program, loop, plan.sizes, plan.threads, plan.stages
