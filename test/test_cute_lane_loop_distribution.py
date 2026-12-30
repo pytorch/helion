@@ -119,6 +119,9 @@ if TYPE_CHECKING:
 
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
 
+# How a thread converts a bool that it computed to the byte of its view.
+_OWN_BYTE = "cutlass.Uint8(1) if "
+
 
 def _generate(kernel: object, args: tuple[object, ...], **config: object) -> str:
     with mock_cuda_unavailable():
@@ -2694,15 +2697,15 @@ def test_a_prefix_beside_ranks_matches_eager(kernel: object, factor: int) -> Non
 
 def test_a_row_as_long_as_the_ranks_keeps_its_guard() -> None:
     # z has 24 columns, one for each rank of the top-k in the next loop. Its
-    # 8 threads exchange bytes, so thread 9 must not store flags[t, 9].
+    # loop has 8 threads, so thread 9 must not store flags[t, 9].
     args = tuple(torch.empty(4, n) for n in (32, 32, 24, 24))
     code = _generate(_flags_beside_ranks, args, **_FLAGS_CONFIG)
     row = "cutlass.Int32(cute.arch.thread_idx()[0]) < 8 and indices_3 < 24"
     assert re.findall(r"mask_3 = (.*)", code) == [row, "indices_3 < 24"]
-    # In one loop the ranks need 24 threads, the exchange or atomic add 8.
-    for kernel in (_flags_and_ranks, _counts_and_ranks):
-        with pytest.raises(exc.BackendUnsupported, match="the results of a top-k"):
-            _generate(kernel, args, block_sizes=[1, 1], num_threads=[0, 0, 0, 8])
+    # In one loop the ranks need 24 threads and the atomic add 8.  (A flag
+    # is its thread's own: _flags_and_ranks runs there.)
+    with pytest.raises(exc.BackendUnsupported, match="the results of a top-k"):
+        _generate(_counts_and_ranks, args, **_SCAN_CONFIG)
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
@@ -2731,15 +2734,19 @@ def test_ranks_as_long_as_a_block_hint_take_their_threads() -> None:
 
 @pytest.mark.cuda
 @skipIfNotCUDA()
-def test_flags_beside_ranks_match_eager() -> None:
+@pytest.mark.parametrize(
+    ("kernel", "config"),
+    [(_flags_beside_ranks, _FLAGS_CONFIG), (_flags_and_ranks, _SCAN_CONFIG)],
+)
+def test_flags_beside_ranks_match_eager(
+    kernel: object, config: dict[str, object]
+) -> None:
     torch.manual_seed(0)
     x, y = torch.randn(10, 32, device=DEVICE), torch.randn(64, 32, device=DEVICE)
-    z = torch.ones(64, 24, device=DEVICE)
+    z = torch.randn(64, 24, device=DEVICE)
     ranks = torch.full((64, 24), -99.0, device=DEVICE)
-    code, result = code_and_output(
-        _flags_beside_ranks, (x, y, z, ranks), **_FLAGS_CONFIG
-    )
-    assert "view_dtype_smem" in code
+    code, result = code_and_output(kernel, (x, y, z, ranks), **config)
+    assert _OWN_BYTE in code
     expected = x * 2, (z > 0).view(torch.uint8), y.topk(24, -1)[0]
     torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
@@ -2760,12 +2767,11 @@ def _view_narrow_row(
 @pytest.mark.cuda
 @skipIfNotCUDA()
 def test_narrow_full_row_view_matches_eager() -> None:
-    # Idle threads read zero from the guarded exchange. They must not
-    # overwrite the ones in the next row with that zero.
+    # Idle threads must not overwrite the ones in the next row.
     x = torch.randn(10, 32, device=DEVICE)
     y = torch.ones(64, 16, device=DEVICE)
     code, result = code_and_output(_view_narrow_row, (x, y), block_sizes=[1, 1])
-    assert "view_dtype_smem" in code
+    assert _OWN_BYTE in code
     torch.testing.assert_close(result, (x * 2, (y > 0).view(torch.uint8)))
 
 
@@ -2783,7 +2789,8 @@ def test_single_root_boolean_view_matches_eager() -> None:
     y = torch.randn(4, 16, device=DEVICE)
     code, result = code_and_output(_view_flags, (y,), block_sizes=[1])
     assert "tile_active" not in code
-    assert "cute.arch.alloc_smem(cutlass.Uint8, 16)" in code
+    assert _OWN_BYTE in code
+    assert "alloc_smem" not in code
     torch.testing.assert_close(result, (y > 0).view(torch.uint8))
 
 
@@ -3139,7 +3146,7 @@ def test_captured_predicate_view_keeps_canonical_bytes() -> None:
         (torch.empty(17, 16, dtype=torch.uint8),),
         block_sizes=[4],
     )
-    assert "view_dtype_smem" in code
+    assert _OWN_BYTE in code
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
@@ -3253,7 +3260,9 @@ def _split_predicate_bytes(x: torch.Tensor) -> torch.Tensor:
 
 def test_split_predicate_view_keeps_canonical_bytes() -> None:
     code = _generate(_split_predicate_bytes, (torch.empty(16, 2),), block_sizes=[16])
-    assert "view_dtype_smem" in code
+    # The split stages the predicate with the same words: name the halves.
+    for half in ("split_lo", "split_hi"):
+        assert f"{_OWN_BYTE}{half} else cutlass.Uint8(0)" in code
 
 
 def _combine_segment_flags(
@@ -3284,7 +3293,7 @@ def test_scan_predicate_view_keeps_canonical_bytes() -> None:
         (torch.empty(4, 16), torch.empty(4, 16, dtype=torch.bool)),
         block_sizes=[1],
     )
-    assert "view_dtype_smem" in code
+    assert _OWN_BYTE in code
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
@@ -3304,7 +3313,7 @@ def test_carried_predicate_view_keeps_canonical_bytes() -> None:
         (torch.empty(17, 16, dtype=torch.uint8),),
         block_sizes=[4],
     )
-    assert "view_dtype_smem" in code
+    assert _OWN_BYTE in code
 
 
 @pytest.mark.cuda
@@ -3377,6 +3386,32 @@ def test_narrow_full_row_split_store_uses_the_source_mask() -> None:
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _split_and_ranks(
+    x: torch.Tensor, y: torch.Tensor, z: torch.Tensor, ranks: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    first = torch.empty_like(x)
+    second = z.new_empty([z.size(0), 8])
+    for r in hl.tile(x.size(0)):
+        first[r, :] = x[r, :] * 2
+    for s in hl.tile(y.size(0)):
+        values, _indices = torch.topk(y[s, :], ranks.size(1), -1)
+        ranks[s, :] = values
+        row = z[s, :].reshape(s.block_size, 2, 8)
+        _, right = hl.split(row.permute(0, 2, 1))
+        second[s, :] = right
+    return first, second, ranks
+
+
+def test_a_split_of_a_row_as_long_as_the_ranks_is_refused() -> None:
+    # z has 16 columns, one for each rank of the top-k in its loop, and the
+    # split exchanges them between the threads of the row.
+    args = tuple(itertools.starmap(torch.empty, ((2, 32), (3, 32), (3, 16), (3, 16))))
+    refusal = "an exchange between threads on a row that also holds the results"
+    with pytest.raises(exc.BackendUnsupported, match=refusal):
+        _generate(_split_and_ranks, args, block_sizes=[1, 1])
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _tile_argmax_and_flags(
     a: torch.Tensor, b: torch.Tensor, x: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -3403,8 +3438,8 @@ def test_shared_tile_guards_follow_the_address_axes() -> None:
         num_threads=[16, 16, 1, 32, 32],
     )
     # Both axes index the argmax input. The scan produces one result per
-    # row, the bit view one per column. A mask on the other axis would
-    # let a replica overwrite the result with the inactive thread's zero.
+    # row: a mask on the other axis would let a replica overwrite it with
+    # the inactive thread's zero. The bit view is each thread's own.
     row = "cutlass.Int32(cute.arch.thread_idx()[0]) < 16"
     col = "cutlass.Int32(cute.arch.thread_idx()[1]) < 16"
     assert f"tile_active = {row} and {col}\n" in code
@@ -3413,9 +3448,8 @@ def test_shared_tile_guards_follow_the_address_axes() -> None:
     )
     assert f"tile_active_1 = {row}\n" in code
     assert re.search(r"if tile_active_1:\s+argmax_best_index =", code)
-    assert f"tile_active_2 = {col}\n" in code
-    assert re.search(r"if tile_active_2:\s+view_dtype_smem\[", code)
-    assert "if tile_active_2 else cutlass.Uint8(0)" in code
+    assert "tile_active_2" not in code
+    assert _OWN_BYTE in code
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
@@ -3454,13 +3488,33 @@ def _column_flags(x: torch.Tensor, bsz: int) -> torch.Tensor:
     return out
 
 
+@helion.kernel(backend="cute", static_shapes=False, autotune_effort="none")
+def _row_argmax(x: torch.Tensor, bsz: int) -> torch.Tensor:
+    out = torch.empty([x.size(0)], device=x.device, dtype=torch.int64)
+    for i, j in hl.tile(x.shape, block_size=[bsz, 16]):
+        out[i] = torch.argmax(x[i, j], dim=1)
+    return out
+
+
 def test_tile_exchange_beside_an_argument_sized_axis() -> None:
     # A symbolic row count still reaches the launcher's normal rejection
     # of a shared-memory operation beside a dynamic axis.
     with mock_cuda_unavailable():
-        bound = cpu_bind(_column_flags, (torch.empty(32, 16), 8))
+        bound = cpu_bind(_row_argmax, (torch.empty(32, 16), 8))
         with pytest.raises(exc.BackendUnsupported, match="body combines threads"):
             bound.to_code(helion.Config())
+        # A flag is its thread's own: no operation of that kind.
+        flags = cpu_bind(_column_flags, (torch.empty(32, 16), 8))
+        assert _OWN_BYTE in flags.to_code(helion.Config())
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_flags_beside_an_argument_sized_axis_match_eager() -> None:
+    x = torch.randn(32, 16, device=DEVICE)
+    for bsz in (4, 8):
+        expected = (x[0] > 0).view(torch.uint8).expand(32, 16)
+        torch.testing.assert_close(_column_flags(x, bsz), expected)
 
 
 def test_shared_reshape_beside_a_wider_copy() -> None:

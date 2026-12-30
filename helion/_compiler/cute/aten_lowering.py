@@ -99,7 +99,6 @@ from .memory_ops import preserve_bool_byte
 from .state import cute_codegen_state
 from .synthetic_axes import allocate_arange_coord
 from .tcgen05_constants import TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY
-from .tile_packing import packed_grid_block
 from .uniform_comparison import match_uniform_magnitude
 
 if TYPE_CHECKING:
@@ -338,14 +337,6 @@ def codegen_view_cute(ctx: LoweringContext, node: Node) -> object:
 @view_dtype_lowering.register_codegen("cute")
 def codegen_view_dtype_cute(ctx: LoweringContext, node: Node) -> object:
     """Reinterpret equal-width numeric values within their owning thread."""
-    from .cute_reshape import _flat_index_from_coords
-    from .cute_reshape import _get_dim_local_coord
-    from .cute_reshape import _get_tile_shape
-    from .cute_reshape import _tile_smem_load
-    from .cute_reshape import _tile_smem_masks
-    from .cute_reshape import _tile_smem_storage
-    from .cute_reshape import _tile_smem_store
-
     tensor = map_arg(node.args[0], lambda arg: _env_arg(ctx, arg))
     assert isinstance(tensor, ast.AST)
     target_dtype = node.args[1]
@@ -400,59 +391,14 @@ def codegen_view_dtype_cute(ctx: LoweringContext, node: Node) -> object:
             return expr_from_string(byte)
         return expr_from_string(f"{byte}.bitcast({tgt_dtype_str})")
 
-    df = cg.device_function
-    config = df.config
-    if (
-        cg.divergent_control_flow_depth > 0
-        or packed_grid_block(env.config_spec, config) is not None
-    ):
-        # Some threads may miss the barrier below, and the shared memory is that of one
-        # tile, which the tiles side by side would overwrite.
-        byte = expr_from_string(
-            "cutlass.Uint8(1) if {_inp} else cutlass.Uint8(0)", _inp=tensor
-        )
-        return expr_from_string(f"({{_byte}}).bitcast({tgt_dtype_str})", _byte=byte)
-
-    shape = _get_tile_shape(input_val, env, config)
-    if not shape:
-        shape = [1]
-    numel = 1
-    for s in shape:
-        numel *= s
-
-    smem_ptr = df.new_var("view_dtype_smem_ptr")
-    smem = df.new_var("view_dtype_smem")
-    smem_recast = df.new_var("view_dtype_smem_recast")
-
-    coords = [_get_dim_local_coord(cg, input_val, i) for i in range(len(shape))]
-    flat = _flat_index_from_coords(coords, shape) if coords else "cutlass.Int32(0)"
-
-    mask, _ = _tile_smem_masks(cg, flat, flat)
-    src_dtype_str = _tile_smem_storage(input_val.dtype)
-    cg.add_statement(
-        statement_from_string(
-            f"{smem_ptr} = cute.arch.alloc_smem({src_dtype_str}, {numel})"
-        )
+    # A bool that the kernel computes has no byte to keep: each thread
+    # converts its own value.  (Staged in shared memory at the value's
+    # coordinates, the threads that a mask of another loop tells apart
+    # stored to one slot and read the byte of the last.)
+    byte = expr_from_string(
+        "cutlass.Uint8(1) if {_inp} else cutlass.Uint8(0)", _inp=tensor
     )
-    cg.add_statement(
-        statement_from_string(f"{smem} = cute.make_tensor({smem_ptr}, ({numel},))")
-    )
-    stage = statement_from_string(
-        f"{smem}[{flat}] = {src_dtype_str}({{_inp}})", _inp=tensor
-    )
-    for stmt in _tile_smem_store(mask, [stage]):
-        cg.add_statement(stmt)
-    cg.add_statement(statement_from_string("cute.arch.sync_threads()"))
-    cg.add_statement(
-        statement_from_string(
-            f"{smem_recast} = cute.recast_tensor({smem}, {tgt_dtype_str})"
-        )
-    )
-
-    result = df.new_var("view_dtype_value")
-    read = _tile_smem_load(mask, tgt_dtype_str, f"{smem_recast}[{flat}]")
-    cg.add_statement(statement_from_string(f"{result} = {read}"))
-    return expr_from_string(result)
+    return expr_from_string(f"({{_byte}}).bitcast({tgt_dtype_str})", _byte=byte)
 
 
 @permute_lowering.register_codegen("cute")

@@ -1525,6 +1525,61 @@ class TestViews(RefEagerTestBase, TestCase):
         torch.testing.assert_close(result, expected, atol=0, rtol=0)
 
     @onlyBackends(["cute"])
+    def test_view_dtype_of_a_computed_0d_bool(self):
+        # A comparison's result has no byte to keep and, in a grid loop, no
+        # dims: each thread converts its own.
+        @helion.kernel(static_shapes=True)
+        def positive(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty(x.shape, dtype=torch.uint8, device=x.device)
+            for i in hl.grid(x.size(0)):
+                out[i] = (x[i] > 0).view(torch.uint8)
+            return out
+
+        x = torch.arange(-4, 4, device=DEVICE, dtype=torch.float32)
+        code, result = code_and_output(positive, (x,))
+        self.assertNotIn("view_dtype_smem", code)
+        self.assertTrue(torch.equal(result, (x > 0).view(torch.uint8)))
+
+    @onlyBackends(["cute"])
+    @skipIfRefEager("sets a config that eager does not take")
+    def test_view_dtype_of_a_bool_that_differs_between_threads(self):
+        # The mask of the other loop decides the value on each thread, and
+        # the value has no dim of that loop, or one of size 1.
+        @helion.kernel(static_shapes=True)
+        def no_dim(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([x.size(0), 8], dtype=torch.uint8, device=x.device)
+            for i in hl.grid(x.size(0)):
+                for c in hl.tile(8):
+                    v = hl.load(x, [i], extra_mask=c.index > 3)
+                    out[i, c] = (v > 0).view(torch.uint8)
+            return out
+
+        @helion.kernel(static_shapes=True)
+        def unit_dim(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([x.size(0), 8], dtype=torch.uint8, device=x.device)
+            for r in hl.tile(x.size(0)):
+                for c in hl.tile(8):
+                    v = hl.load(
+                        x,
+                        [r.index[:, None], 0],
+                        extra_mask=(c.index > 3)[None, :],
+                    )
+                    out[r, c] = (v > 0).view(torch.uint8)
+            return out
+
+        row = torch.tensor([0, 0, 0, 0, 1, 1, 1, 1], dtype=torch.uint8, device=DEVICE)
+        x = torch.arange(1, 9, device=DEVICE, dtype=torch.int32)
+        for kernel, args, block_sizes in (
+            (no_dim, (x,), [8]),
+            (unit_dim, (x.view(8, 1),), [8, 8]),
+            (unit_dim, (x.view(8, 1),), [1, 8]),
+        ):
+            with self.subTest(kernel=kernel.name, block_sizes=block_sizes):
+                code, result = code_and_output(kernel, args, block_sizes=block_sizes)
+                self.assertNotIn("view_dtype_smem", code)
+                self.assertTrue(torch.equal(result, row.expand(8, 8)))
+
+    @onlyBackends(["cute"])
     @skipIfRefEager("sets a config that eager does not take")
     def test_view_dtype_of_bytes_as_bools(self):
         @helion.kernel(static_shapes=True)
