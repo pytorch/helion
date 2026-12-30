@@ -159,6 +159,7 @@ from .state import cute_codegen_state
 from .tcgen05_constants import TCGEN05_MAX_TMEM_COLS
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
     from collections.abc import Iterator
     from collections.abc import Mapping
     from collections.abc import Sequence
@@ -529,17 +530,26 @@ def tcgen05_facts(program: MmaDagProgram) -> Tcgen05Facts | None:
         # choice of the search, its seeds or a config that names tiles alone.
         return None
     gathered = {access.node for access in program.accesses if access.gather is not None}
-    if gathered - {
-        operand.load.node
-        for dot in program.dots
-        for operand in (dot.a, dot.b)
-        if operand.load is not None
-        and operand.load.node in gathered
-        and _whole_packets(env, operand)
-    }:
-        # Rows at computed indices are an operand's whole packets here; a
-        # store or a side value at such rows and a pass over them stay with
-        # the warp mode.
+    if (
+        gathered
+        - {
+            operand.load.node
+            for dot in program.dots
+            for operand in (dot.a, dot.b)
+            if operand.load is not None
+            and operand.load.node in gathered
+            and _whole_packets(env, operand)
+        }
+        - {
+            store.access.node
+            for store in program.stores
+            if store.region == "epilogue" and not store.swap
+        }
+    ):
+        # Rows at computed indices are an operand's whole packets here, or the
+        # rows of a result, each written by the thread that holds it.  A side value
+        # at such rows, a pass over them, a store inside the loops and one of the
+        # result transposed, whose columns they are, stay with the warp mode.
         return None
     if not program.loops or program.scans or program.windowed_stores:
         # A loop-less program (one GEMM over tiles staged once per CTA
@@ -2562,6 +2572,8 @@ def epilogue_staged_reason(
     if store.swap:
         return "a transposed store is written element-wise"
     access = store.access
+    if access.gather is not None:
+        return "rows at computed indices are written by the threads that hold them"
     es = access.dtype.itemsize
     if access.tile_dim_strides[1] != 1 or (bn * es) % 16:
         return "the stored rows must be contiguous whole packets"
@@ -5051,28 +5063,44 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
         self.hoist_scalars(store.value)
         self.evaluator.enter_frag(slot)
         row = self.row_var(slot)
-        for col in range(0, self.local_cols(slot), 2):
-            values = []
-            for bit in range(2):
-                c = col + bit
-                self.evaluator.reg = (c // TCGEN05_LD_COLS, c % TCGEN05_LD_COLS)  # type: ignore[assignment]
-                coords = self.element_coords(store.value, slot, c, store.swap)
-                values.append(self.evaluator.evaluate(store.value, coords))
-            self.evaluator.reg = None
-            coords = ["0"] * len(access.dims)
-            column = self.col_expr(slot, col)
-            first, second = (column, row) if store.swap else (row, column)
-            coords[positions[0]] = first
-            coords[positions[1]] = second
-            if paired:
-                self.pair_store(
-                    self.address(access, tuple(coords)),
-                    values[0],
-                    values[1],
-                    access.dtype,
-                    True,
-                )
-            else:
+
+        def pairs() -> Iterator[tuple[int, list[str]]]:
+            """The values of two columns at a time."""
+            for col in range(0, self.local_cols(slot), 2):
+                values = []
+                for c in (col, col + 1):
+                    self.evaluator.reg = (c // TCGEN05_LD_COLS, c % TCGEN05_LD_COLS)  # type: ignore[assignment]
+                    coords = self.element_coords(store.value, slot, c, store.swap)
+                    values.append(self.evaluator.evaluate(store.value, coords))
+                self.evaluator.reg = None
+                yield col, values
+
+        stored: Iterable[tuple[int, list[str]]] = pairs()
+        guard = None
+        if access.gather is not None:
+            # A computed row may lie past the tensor, or under a mask: one test for
+            # all of its columns (``tcgen05_facts`` takes no such store transposed),
+            # behind their values, since one of these may wait for every thread.
+            stored = [*stored]
+            place = ["0"] * len(access.dims)
+            place[positions[0]] = row
+            guard = self.bounds(access, tuple(place))
+        with self.nest(f"if {guard}:") if guard else contextlib.nullcontext():
+            for col, values in stored:
+                coords = ["0"] * len(access.dims)
+                column = self.col_expr(slot, col)
+                first, second = (column, row) if store.swap else (row, column)
+                coords[positions[0]] = first
+                coords[positions[1]] = second
+                if paired:
+                    self.pair_store(
+                        self.address(access, tuple(coords)),
+                        values[0],
+                        values[1],
+                        access.dtype,
+                        True,
+                    )
+                    continue
                 for bit in range(2):
                     element = list(coords)
                     element[positions[1 if not store.swap else 0]] = self.col_expr(

@@ -1701,7 +1701,8 @@ class RowGather:
     Only the consumers that evaluate the recipe lower such an access: in the
     warp mode the ``cp.async`` staging of an operand tile, the per-element
     side loads and the stores; in the tensor-memory mode the packets of an
-    operand tile (``Tcgen05MmaDagEmitter.emit_packet_pass``)."""
+    operand tile (``Tcgen05MmaDagEmitter.emit_packet_pass``) and the stores
+    behind the loops (``emit_direct_store``)."""
 
     index: Node
     mask: Node | None
@@ -8184,10 +8185,13 @@ class _Matcher:
         if gathered is None or len(dim_strides) != len(dims):
             raise _NotMine
         entry, index_node = gathered
-        if len(dims) == 2 and (
-            dim_strides[1] != 1 or (dim_strides[0] * fake.dtype.itemsize) % 16
+        if (
+            is_load
+            and len(dims) == 2
+            and (dim_strides[1] != 1 or (dim_strides[0] * fake.dtype.itemsize) % 16)
         ):
-            # (The rows move as whole packets.)
+            # (The rows are read as whole packets.  They are stored as the strides
+            # allow: an image's channels element by element.)
             raise _NotMine
         side: list[Access] = []
         seen: set[Node] = set()
@@ -8203,7 +8207,8 @@ class _Matcher:
                     mask_axes, start=len(dims) - len(mask_axes)
                 )
             ):
-                # (A mask along the columns would cut packets.)
+                # (A mask along the columns would cut a load's packets, and a store's
+                # guard is one of its rows.)
                 raise _NotMine
             self.gather_recipe(mask, side, seen, loops)
         for access in side:
