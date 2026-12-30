@@ -54,6 +54,7 @@ from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
 
+from ..ast_extension import expr_from_string
 from ..ast_extension import iter_statements
 from ..ast_extension import statement_from_string
 from ..ast_read_writes import binding_names
@@ -78,6 +79,7 @@ from .packet_access import call_write_roots
 from .packet_access import is_store_call
 from .packet_access import match_packet_access
 from .persistent_branch_vec import PACKET_STORE_BYTES
+from .persistent_branch_vec import _and_terms
 from .persistent_branch_vec import _clone_expr
 from .persistent_branch_vec import _definition_snapshots
 from .persistent_branch_vec import _expand
@@ -483,8 +485,9 @@ class _LaneAdds(_Vectorizer):
             # Behind the loop the address and the guard have to be what they are here.
             coordinates = [_expand(index, local, lane) for index in add.coordinates]
             moved = [*coordinates]
-            if add.guard is not None:
-                moved.append(_expand(add.guard, local, lane))
+            guard = add.guard and _expand(add.guard, local, lane)
+            if guard is not None:
+                moved.append(guard)
             if any(
                 names_read(part) & writes or not self.computed(part) for part in moved
             ):
@@ -501,20 +504,12 @@ class _LaneAdds(_Vectorizer):
             )
             if width is None:
                 continue
-            try:
-                guards, uniform = self.guard(
-                    add.guard,
-                    local,
-                    outer,
-                    multiples,
-                    lane,
-                    extent,
-                    writes,
-                    int32_names,
-                )
-            except _Decline:
-                continue
-            if not uniform:
+            facts = (outer, multiples, lane, extent, writes, int32_names)
+            # One test for all packets if they share it, else for as many as do.
+            for lanes in range(extent, 0, -width):
+                if extent % lanes == 0 and (tests := self.tests(guard, lanes, *facts)):
+                    break
+            else:
                 continue
             values = self.fresh("_lane_adds")
             before.append(statement_from_string(f"{values} = []"))
@@ -528,11 +523,12 @@ class _LaneAdds(_Vectorizer):
                 call = f"{self.helpers[add.table][0]}({{pointer}}, {values}{part})"
                 start = _AtLane(lane, first, {}).visit(_clone_expr(pointer))
                 packets.append(statement_from_string(call, pointer=start))
-            test = _conjunction(guards)
-            if test is None:
-                after.extend(packets)
-            else:
-                after.append(ast.If(test=test, body=packets, orelse=[]))
+            for place, test in enumerate(tests):
+                part = packets[place * lanes // width : (place + 1) * lanes // width]
+                if test is None:
+                    after.extend(part)
+                else:
+                    after.append(ast.If(test=test, body=part, orelse=[]))
         if not after:
             return None
         original.body = body
@@ -597,6 +593,46 @@ class _LaneAdds(_Vectorizer):
                 return width
             width //= 2
         return None
+
+    def tests(
+        self,
+        guard: ast.expr | None,
+        width: int,
+        outer: dict[str, ast.expr],
+        multiples: dict[str, int],
+        lane: str,
+        extent: int,
+        writes: set[str],
+        int32_names: frozenset[str],
+    ) -> list[ast.expr | None] | None:
+        """What ``guard`` is for each ``width`` of the ``extent`` lanes.  None if two of
+        these lanes may differ.  They do not in the guard of a row of 96 elements that
+        32 threads load in packets of 8::
+
+            base + cutlass.Int32(lane // 8 * 256) < 96
+        """
+        tests = []
+        for first in range(0, extent, width):
+            terms = []
+            for term in [] if guard is None else _and_terms(guard):
+                at, *others = (
+                    _AtLane(lane, value, {}).visit(_clone_expr(term))
+                    for value in range(first, first + width)
+                )
+                if any(ast.dump(other) != ast.dump(at) for other in others):
+                    # The lanes of these, counted from 0.
+                    place = cast("ast.expr", expr_from_string(f"{first} + {lane}"))
+                    at = _expand(term, {}, lane, place) if first else term
+                terms.append(at)
+            facts = (outer, multiples, lane, width, writes, int32_names)
+            try:
+                guards, uniform = self.guard(_conjunction(terms), {}, *facts)
+            except _Decline:
+                return None
+            if not uniform:
+                return None
+            tests.append(_conjunction(guards))
+        return tests
 
     def unbroken(
         self,

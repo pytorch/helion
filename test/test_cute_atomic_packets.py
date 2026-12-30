@@ -5,6 +5,7 @@ duplicate rows on one."""
 from __future__ import annotations
 
 import ast
+import re
 import textwrap
 from typing import TYPE_CHECKING
 from typing import Any
@@ -74,27 +75,42 @@ def _config(
 
 
 # Who the lanes belong to and how their address is written, each with one type: the
-# kernel, the type, the packets of a thread and the config.
+# kernel, the type, the columns, the packets of a thread, the guards that they stand
+# under and the config.
 FORMS = {
-    "rolled": (_into_rows, torch.bfloat16, 1, _config(8, 8, 64)),
-    "whole": (_into_rows, torch.float16, 1, _config(16, 8)),
-    "four_packets": (_into_rows, torch.float32, 4, _config(8)),
+    "rolled": (_into_rows, torch.bfloat16, 128, 1, 0, _config(8, 8, 64)),
+    "whole": (_into_rows, torch.float16, 128, 1, 0, _config(16, 8)),
+    "four_packets": (_into_rows, torch.float32, 128, 4, 0, _config(8)),
+    # 12 of the 32 threads have a packet of the row.
+    "masked": (_into_rows, torch.bfloat16, 96, 1, 1, _config(32, 8)),
+    # Each thread has one packet of the row, and 8 of them a second one.
+    "two_guards": (_into_rows, torch.float16, 160, 2, 2, _config(32)),
+    # Two packets under each of the two guards.
+    "shared_guards": (_into_rows, torch.float32, 320, 4, 2, _config(32, 8)),
+    # The row ends between the two packets of a thread.
+    "rolled_guards": (_into_rows, torch.float32, 100, 2, 2, _config(8, 8, 64)),
     "flat": (
         _into_flat,
         torch.bfloat16,
+        128,
         4,
+        0,
         _config(4, 8, cute_reduction_reloads=["register"]),
     ),
     "kept_index": (
         _into_flat,
         torch.float16,
+        128,
         1,
+        0,
         _config(32, cute_reduction_reloads=["register"]),
     ),
     "strided_tile": (
         _into_tile,
         torch.float32,
+        128,
         1,
+        0,
         {
             "block_sizes": [128],
             "num_threads": [32],
@@ -131,14 +147,16 @@ def _args(
 
 @pytest.mark.parametrize("form", FORMS)
 def test_lanes_add_in_packets(form: str) -> None:
-    fn, dtype, packets, config = FORMS[form]
+    fn, dtype, columns, packets, guards, config = FORMS[form]
     args = _args(
         dtype,
-        (640,) if fn is _into_tile else (16, 128),
-        (5, 128) if fn is _into_rows else (640,),
+        (640,) if fn is _into_tile else (16, columns),
+        (5, columns) if fn is _into_rows else (640,),
     )
     code = _codegen(fn, args, config)
     assert code.count(PACKETS[dtype]) == packets, code
+    found = re.findall(rf"if (.*) < {columns}:\n", code)
+    assert len(found) == len(set(found)) == guards, code
     assert ELEMENT not in code, code
     # The lanes of the second sweep read the row, or the index, from registers.
     assert form != "flat" or "cute.make_rmem_tensor(" in code, code
@@ -193,8 +211,9 @@ def _lanes(
     before: str = "",
     value: str = "v",
     after: str = "",
+    lanes: int = 4,
 ) -> str:
-    """Four lanes that add at ``table[row, index]``, with other statements of the
+    """``lanes`` that add at ``table[row, index]``, with other statements of the
     loop ``around`` the add and with statements ``before`` and ``after`` it, as the
     pass leaves them.  ``alias`` may share memory with the table, ``other`` does not."""
     add = (
@@ -207,7 +226,7 @@ def _lanes(
         "packet = cute.arch.load(other.iterator + 0, packet_type)\n"
         "values = []\n"
         f"{before}\n"
-        "for lane in cutlass.range_constexpr(4):\n"
+        f"for lane in cutlass.range_constexpr({lanes}):\n"
         + textwrap.indent(around.format(add=add), "    ")
         + f"\n{after}"
     ).body
@@ -223,7 +242,7 @@ def _lanes(
     return ast.unparse(ast.Module(body=packer.body(body), type_ignores=[]))
 
 
-def _packets(*args: str, **kwargs: str) -> int:
+def _packets(*args: str, **kwargs: Any) -> int:
     code = _lanes(*args, **kwargs)
     packets = code.count("_cute_red_add_f32_vec((table.")
     assert ("cute.arch.atomic_add((table." in code) == (packets == 0), code
@@ -387,6 +406,17 @@ def test_an_index_that_wraps() -> None:
     assert _packets(index=aligned) == 1
     shifted = "cutlass.Int64(base + 3 + cutlass.Int32(lane)) + cutlass.Int64(5)"
     assert _packets(index=shifted) == 0
+
+
+def test_a_guard_that_wraps_between_two_packets() -> None:
+    # ``start + lane`` is negative from lane 8 on. 12 lanes from a multiple of 12 on have
+    # one guard only where 2**31 does not part them, as it can no 8 or 4 lanes.
+    guard = "if cutlass.Int32(cutlass.Int64({start}) + cutlass.Int64(lane)) < 12:\n    "
+    code = _lanes(guard.format(start=(1 << 31) - 8) + "{add}", lanes=24)
+    assert code.count("_cute_red_add_f32_vec((table.") == 6, code
+    found = re.findall(r"if (.*) < 12:", code)
+    assert len(found) == len(set(found)) == 6, code
+    assert _packets(guard.format(start=0) + "{add}", lanes=12) == 3
 
 
 def test_an_index_that_the_lanes_kept() -> None:
@@ -627,19 +657,19 @@ def test_code_for_inputs_at_any_address() -> None:
 @skipIfNotCUDA()
 @pytest.mark.parametrize("form", FORMS)
 def test_sums_of_duplicate_rows(form: str) -> None:
-    fn, dtype, _, config = FORMS[form]
+    fn, dtype, size, _, _, config = FORMS[form]
     # Three rows for each row of the table, the last tile is partial. Each eight
-    # columns hold 0 to 7 in an order of their own, so that a row has a mean of 3.5
-    # and the sums are multiples of 0.5 up to 10.5, exact in every order.
+    # columns hold 0 to 7 in an order of their own. A whole number of 128ths is taken off
+    # them, of 8ths in the 16-bit types, so that the sums are exact in every order.
     rows, columns = (
         torch.arange(15, device=DEVICE)[:, None],
-        torch.arange(128, device=DEVICE),
+        torch.arange(size, device=DEVICE),
     )
     ids = rows[:, 0] % 5
     odd = 2 * ((rows + rows // 8 + columns // 64) % 4) + 1
     x = ((columns * odd + columns // 8 + rows) % 8).to(dtype)
-    expected = (x - 3.5).view(3, 5, 128).sum(0)
-    out = torch.zeros(5, 128, dtype=dtype, device=DEVICE)
+    expected = (x - x.sum(1, keepdim=True) / 128).view(3, 5, size).sum(0)
+    out = torch.zeros(5, size, dtype=dtype, device=DEVICE)
     if fn is not _into_rows:
         out = out.view(-1)
     if fn is _into_tile:
@@ -649,4 +679,4 @@ def test_sums_of_duplicate_rows(form: str) -> None:
     code, result = code_and_output(kernel, (ids, x, out), **config)
     if torch.cuda.get_device_capability() >= (9, 0):
         assert PACKETS[dtype] in code, code
-    torch.testing.assert_close(result.view(5, 128), expected, rtol=0, atol=0)
+    torch.testing.assert_close(result.view(5, size), expected, rtol=0, atol=0)
