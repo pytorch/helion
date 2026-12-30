@@ -132,6 +132,7 @@ class TileStrategyDispatch:
         self.strategies: list[TileStrategy] = []
         self.block_id_to_strategy = BlockIDStrategyMapping()
         self._root_loop_ids: list[set[tuple[int, ...]]] | None = None
+        self._root_strategy_branches: list[list[TileStrategy]] | None = None
         self._collective_sibling_thread_axes: dict[TileStrategy, int] = {}
         backend = CompileEnvironment.current().backend
         self._tile_loop_paths = backend.tile_loop_paths(fn)
@@ -374,6 +375,7 @@ class TileStrategyDispatch:
                     self.strategies[index] = strategy
         self.strategies.append(strategy)
         self.block_id_to_strategy[tuple(block_ids)] = strategy
+        self._root_strategy_branches = None
 
     def _add_reduction_strategies(self, fn: DeviceFunction, config: Config) -> None:
         # Make the dispatcher (with tile strategies already registered)
@@ -813,7 +815,14 @@ class TileStrategyDispatch:
             branches = branched if branched is not None else [self.strategies]
             return self._branch_by_tile_loops(branches)
 
-        return self._branch_by_tile_loops(self._root_branches())
+        # Every root asks for the thread axis of every strategy, so the branches are
+        # kept. The graphs and loop paths behind them are fixed, and registering a
+        # strategy resets them.
+        if self._root_strategy_branches is None:
+            self._root_strategy_branches = self._branch_by_tile_loops(
+                self._root_branches()
+            )
+        return self._root_strategy_branches
 
     def _root_branches(self) -> list[list[TileStrategy]]:
         """Each grid root's strategy and the loop strategies it runs.
@@ -1261,10 +1270,10 @@ class TileStrategyDispatch:
             return None
         if (
             target.thread_axes_used() == 0
-            or target not in self._cross_root_strategies()
             # Where sibling loops share thread axes, each root's body lays
             # the loop out after its own grid (``_branches_of``).
             or CompileEnvironment.current().backend.shares_sibling_thread_axes()
+            or target not in self._cross_root_strategies()
         ):
             return self._thread_axis_in_branch(
                 target, branches[0], reserved_axes, reduction_axis_first
@@ -1656,7 +1665,7 @@ class TileStrategyDispatch:
         """The blocks whose thread extent is only known at launch, each as its
         launch axis, its id and the extent's expression."""
         blocks: list[tuple[int, int, str]] = []
-        for strategy in self.strategies:
+        for strategy in dict.fromkeys(self.strategies):
             base_axis = self.thread_axis_for_strategy(strategy)
             if base_axis is None:
                 continue
