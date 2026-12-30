@@ -14,28 +14,33 @@ from torch._inductor import config
 from torch._inductor.ir import BaseView
 from torch._inductor.ir import ComputedBuffer
 from torch._inductor.ir import FlexibleLayout
+from torch._inductor.ir import InputBuffer
 from torch._inductor.ir import Pointwise
 from torch._inductor.ir import ReinterpretView
 from torch._inductor.ir import StorageBox
+from torch._inductor.ir import as_storage_and_layout
+from torch._inductor.ir import is_storage_and_layout
 from torch._inductor.lowering import fallback_handler
 from torch._inductor.lowering import get_promoted_dtype
 from torch._inductor.lowering import lowerings
-from torch._inductor.lowering import to_dtype
 from torch._inductor.utils import is_dynamic
 from torch._inductor.utils import sympy_product
 from torch._inductor.virtualized import V
 from torch._prims_common import ELEMENTWISE_TYPE_PROMOTION_KIND
-from torch.utils._ordered_set import OrderedSet
 from torch.utils._pytree import tree_leaves
 
 from .. import config as helion_config
 from ..codegen.bucketize import probes_wait
 from ..codegen.bucketize import search_lookahead
+from ..fx_passes.explicit_casts import round_to
+from .mm import computed_in_kernel
+from .mm import rounded_to_dtype
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Sequence
 
+    from torch._inductor.ir import IRNode
     from torch._inductor.ir import TensorBox
     from torch._ops import OpOverload
 
@@ -44,40 +49,15 @@ SEARCH = torch.ops.aten.searchsorted.Tensor
 BUCKETIZE = torch.ops.aten.bucketize.Tensor
 # How Inductor's lowering of bucketize promotes both inputs.
 PROMOTION = ELEMENTWISE_TYPE_PROMOTION_KIND.NO_OPMATH
+HALF = (torch.bfloat16, torch.float16)
 
 
-def _computed_in_16_bits(search: torch.fx.Node) -> bool:
-    """Whether `search` depends on a bf16 or fp16 tensor that the graph computes, or
-    takes from a split.
-
-    ATen keeps such a search, as without this lowering. One kernel would round the
-    tensor for the search alone, and an op behind it would take the fp32 value. With
-    fp16 x = 1, y = x + 2**-12 and fp16 edges [1, 2] the position is 0, and 1 + 0 - y
-    is below zero:
-
-        tmp2 = tmp0 + tmp1
-        tmp3 = binary_search(tmp2, in1, 2, 1, 0, False, torch.int64)
-        ...
-        tmp7 = tmp6 - tmp2
-        tmp8 = torch.sqrt(tmp7)
-
-    For ATen y is stored, and the subtraction loads it.
-    """
-    pending, seen = [search], OrderedSet([search])
-    while pending:
-        for x in pending.pop().all_input_nodes:
-            value = x.meta.get("val")
-            if (
-                x.op == "call_function"
-                and not getattr(x.target, "is_view", False)
-                and isinstance(value, torch.Tensor)
-                and value.dtype in (torch.bfloat16, torch.float16)
-            ):
-                return True
-            if x not in seen:
-                seen.add(x)
-                pending.append(x)
-    return False
+def _given(x: IRNode) -> bool:
+    """Whether `x` is a graph input or a constant, or a view of one."""
+    if not is_storage_and_layout(x):
+        return False
+    storage, _ = as_storage_and_layout(x, freeze=False)
+    return isinstance(storage.data, InputBuffer)
 
 
 class _DenseLayout(FlexibleLayout):
@@ -259,7 +239,7 @@ def lowering_of_bucketize(
 
     A lowering that this one replaced comes first. Keep ATen for mixed
     searchsorted, sorters, sides and counts of edges that it rejects, dynamic
-    shapes or offsets, bitcasts, computed 16-bit values and boundary views the
+    shapes or offsets, bitcasts, computed 16-bit edges and boundary views the
     kernel cannot address (negative offsets, wide int32 bases).
     """
     fallback = fallback_handler(op, add_to_fallback_set=False)
@@ -276,9 +256,9 @@ def lowering_of_bucketize(
             or device.type != "cuda"
         ):
             return None
-        if (
+        edges = a if op is SEARCH else b
+        in_kernel = (
             _loadable(a, b)
-            and not _computed_in_16_bits(V.current_node)
             and _searched_in_kernel(op, a, b, kwargs)
             # With i = torch.arange(4096).unsqueeze(0) the check of x[i] passes only in
             # a kernel that computes i, whose range is known there. For
@@ -290,20 +270,45 @@ def lowering_of_bucketize(
                 config.assert_indirect_indexing
                 and _has_other_indices(V.current_node.graph)
             )
-        ):
+            # Edges that the graph computes in 16 bits are rounded where they are
+            # stored, but not a value that a kernel computes beside them: with fp16
+            # y = [1, 2] + 2**-12 searchsorted(y, y.flip(0)) would be [2, 1], and
+            # searchsorted(y.flip(0).sort().values, y) [1, 2]. ATen reads both from
+            # memory and finds [1, 0] and [0, 1].
+            and (edges.get_dtype() not in HALF or _given(edges))
+        )
+        if op is BUCKETIZE:
+            # Round here what bucketize converts to 16 bits. For int64 queries and
+            # fp16 edges Inductor would hold 2049 in fp32, after an edge at 2048.
+            # In fp16 both are 2048. The kernel that computes x.sigmoid() can also
+            # store the fp64 that fp64 edges need, which ATen would convert x to in
+            # a kernel of its own.
+            dtype = get_promoted_dtype(a, b, type_promotion_kind=PROMOTION)
+            a, b = (
+                round_to(t, dtype) if t.get_dtype() != dtype and _loadable(t) else t
+                for t in (a, b)
+            )
+        if in_kernel:
             values = b if op is SEARCH else a
             if _computed_from_a_reduction(values):
                 # Store what is searched for, as for ATen's search, so that the
                 # kernel of the reduction computes it. Else the last step of
                 # F.group_norm(x, 2) would be a part of the search, which has a kernel
                 # of its own (search_apart()): 66 us on a GB300 instead of 5.
+                # As for ATen it is stored in the dtype that bucketize compares in. In
+                # fp16, a y of 1 + 2**-12 would be 1, but not in the edges of
+                # bucketize(y, y.float()).
                 values.realize()
+            if (
+                config.emulate_precision_casts
+                and values.get_dtype() in HALF
+                and computed_in_kernel(values)
+            ):
+                # Inductor leaves torch.add(x, y, alpha=2**-12) unrounded in this
+                # mode too, in which a reader takes every value as stored.
+                values = rounded_to_dtype(values)
+                a, b = (a, values) if op is SEARCH else (values, b)
             return _dense(lowerings[op](a, b, **kwargs))
-        if op is BUCKETIZE:
-            # The kernel that computes x.sigmoid() can store the fp64 that fp64
-            # edges need. ATen would convert x in a kernel of its own.
-            dtype = get_promoted_dtype(a, b, type_promotion_kind=PROMOTION)
-            a, b = (to_dtype(t, dtype) if _loadable(t) else t for t in (a, b))
         return fallback(a, b, **kwargs)
 
     return lowering

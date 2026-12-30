@@ -2733,11 +2733,16 @@ class TestBucketize(InductorBackendTestCase):
             [float("nan"), float("inf"), -float("inf"), -5, -3, -1, -0.0, 0, 1, 2, 3],
             device=DEVICE,
         )
-        self.compile(fn, x, edges, expected=fn(x, edges), backend=_get_backend())
-        self.assertNotIn("aten.bucketize.Tensor(", self.code)
-        # ATen searches the computed fp16 values.
-        x, edges = x.half(), edges.half()
-        self.compile(fn, x, edges, expected=fn(x, edges), backend=_get_backend())
+        for dtype in (torch.float32, torch.float16):
+            # x + 0.0001 is searched as computed, in fp32.
+            self.compile(
+                fn,
+                x.to(dtype),
+                edges.to(dtype),
+                expected=fn(x, edges),
+                backend=_get_backend(),
+            )
+            self.assertNotIn("aten.bucketize.Tensor(", self.code)
 
     @skipIfRefEager(
         "ref mode binds add_kernel without the host function that is traced"
@@ -2757,8 +2762,9 @@ class TestBucketize(InductorBackendTestCase):
             self.assertIn("binary_search(", self.code)
 
     def test_a_search_and_its_neighbors_read_one_value(self):
-        # fp16 holds y as 1.0, which eager finds at edge 0. Its position minus
-        # the fp32 value of y, 1 + 2**-12, would be below -1: sqrt gives NaN.
+        # fp16 holds y as 1.0, which eager finds at edge 0. The kernel holds
+        # 1 + 2**-12, behind edge 0. A position for the one minus the other would
+        # be below -1, and its sqrt NaN.
         def fn(search, x, edges):
             y = x + 2**-12
             i = torch.bucketize(search(y), edges)
@@ -2766,11 +2772,61 @@ class TestBucketize(InductorBackendTestCase):
 
         x = torch.ones(1000, device=DEVICE, dtype=torch.float16)
         edges = torch.tensor([1.0, 2.0], device=DEVICE, dtype=torch.float16)
-        for search in (lambda y: y, torch.abs, lambda y: y.chunk(2)[0]):
+        for search, as_computed in (
+            (lambda y: y, True),
+            (torch.abs, True),
+            # The kernel over half of y loads it from the buffer.
+            (lambda y: y.chunk(2)[0], False),
+        ):
             compiled = functools.partial(fn, search)
-            self.compile(
-                compiled, x, edges, expected=compiled(x, edges), backend=_get_backend()
-            )
+            expected = compiled(x, edges)
+            if as_computed:
+                expected = (expected[0], *compiled(x.float(), edges.float())[1:])
+            self.compile(compiled, x, edges, expected=expected, backend=_get_backend())
+
+    def test_a_value_behind_a_reduction_is_searched_as_stored(self):
+        # The kernel of the reduction stores 1 + 2**-12 as 1.0, which is at edge 0.
+        def fn(x, edges):
+            return torch.bucketize(x.amax(-1) + 2**-12, edges)
+
+        x = torch.ones(64, 512, device=DEVICE, dtype=torch.float16)
+        edges = torch.arange(1, 5, device=DEVICE).half()
+        self.compile(fn, x, edges, expected=fn(x, edges), backend=_get_backend())
+        self.assertIn("binary_search(", self.code)
+
+    def test_values_among_their_own_fp32_copies(self):
+        # Neither the values nor the edges are rounded, or both are.
+        def fn(x):
+            y = x.amax(-1) + 2**-12
+            return torch.bucketize(y, y.float(), right=True)
+
+        x = torch.arange(1, 65, device=DEVICE).half()[:, None].repeat(1, 512)
+        self.compile(fn, x, expected=fn(x), backend=_get_backend())
+        self.assertIn("binary_search(", self.code)
+
+    def test_a_query_without_dims_beside_rows_of_edges(self):
+        # Compared in fp16, y would be at edge 0, and the root NaN.
+        def fn(s, rows):
+            y = s + 2**-12
+            i = torch.searchsorted(rows, y.expand(len(rows), 1))
+            return i, torch.sqrt(1 + i.float() - y.float())
+
+        s = torch.tensor(1.0, device=DEVICE, dtype=torch.float16)
+        rows = torch.tensor([[1.0, 2.0]] * 64, device=DEVICE, dtype=torch.float16)
+        expected = fn(s.float(), rows.float())
+        self.compile(fn, s, rows, expected=expected, backend=_get_backend())
+        self.assertIn("binary_search(", self.code)
+
+    def test_a_search_under_emulation_takes_the_stored_value(self):
+        # Inductor does not round the result of torch.add with an alpha.
+        def fn(x, edges):
+            y = torch.add(x, x, alpha=2**-12)
+            return torch.bucketize(y, edges), torch.searchsorted(edges, y)
+
+        x = torch.ones(64, device=DEVICE, dtype=torch.float16)
+        edges = torch.tensor([1.0, 2.0], device=DEVICE, dtype=torch.float16)
+        result, _ = self.under_emulation(fn, x, edges, backend=_get_backend())
+        self.assertEqual(result, fn(x, edges))
 
     def test_queries_round_to_the_dtype_of_the_edges(self):
         # As fp16, 2049 is 2048, which eager finds at the first edge.

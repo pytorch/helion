@@ -103,10 +103,10 @@ from helion.inductor.lowering.max_pool_gradient import max_pool_gradient
 from helion.inductor.lowering.max_pool_gradient import pool_of
 from helion.inductor.lowering.max_pool_gradient import positive_zero
 from helion.inductor.lowering.max_pool_gradient import window_count
-from helion.inductor.lowering.mm import _computed_in_kernel
 from helion.inductor.lowering.mm import _read_past
 from helion.inductor.lowering.mm import _slices_keep
 from helion.inductor.lowering.mm import _zero_pad_source
+from helion.inductor.lowering.mm import computed_in_kernel
 from helion.inductor.lowering.padded_softmax import ONLINE
 from helion.inductor.lowering.reduction_order import REDUCTIONS
 from helion.inductor.lowering.reduction_order import memory_order_permutation
@@ -2755,7 +2755,7 @@ class TestZeroPadLowering(TestCase):
         self.assertTrue(result.as_strided(*past)[3].isnan().all())
 
     def test_computed_in_kernel(self):
-        # The operands the exact pad's reduction rounds (_computed_in_kernel()): x * 2
+        # The operands the exact pad's reduction rounds (computed_in_kernel()): x * 2
         # inlined or stored by a kernel the reduction may fuse with; not a graph input
         # or a view of one.
         graph = GraphLowering(torch.fx.symbolic_trace(lambda x: x + 1))
@@ -2771,7 +2771,7 @@ class TestZeroPadLowering(TestCase):
                 (lowerings[aten.permute](lowerings[aten.mul](x, 2), [1, 0]), True),
                 (stored, True),
             ):
-                self.assertEqual(_computed_in_kernel(node), computed)
+                self.assertEqual(computed_in_kernel(node), computed)
 
     @skip_on_tpu
     def test_op_reads_past_slice(self):

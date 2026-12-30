@@ -568,32 +568,70 @@ class TestBucketize(TestCase):
         self.assertIn(".to(torch.float64)", promoted)
 
     @skipUnlessBackends(["cute"])
-    def test_aten_searches_computed_16_bit_values(self):
+    def test_a_16_bit_value_is_searched_as_computed(self):
+        def code(fn, *dtypes):
+            args = [
+                cuda_tensor(n, dtype=t) for n, t in zip((64, 5), dtypes, strict=True)
+            ]
+            text = helion_output_code(fn, *args, backend="cute")
+            self.assertNotIn("aten.bucketize.Tensor(", text)
+            return text
+
         def beside(y, edges):
             return torch.bucketize(y, edges) - y.float()
 
+        half, eps = torch.float16, 2**-12
+        # The search and the subtraction take one value.
+        text = code(lambda x, edges: beside(x + eps, edges), half, half)
+        self.assertRegex(text, r"(tmp\d+) = tmp\d+ \+ tmp\d+\n.*binary_search\(\1, ")
+        self.assertRegex(text, r"binary_search\((tmp\d+), (?s:.*) - \1\n")
+        self.assertEqual(text.count(".to(torch.float16)"), 0)
+        # A cast of the program rounds for both, and so does the conversion of
+        # bucketize itself.
+        rounded = r"\.to\(torch\.float16\)\n *(tmp\d+) = tmp\d+\.to\(torch\.float32\)"
+        text = code(
+            lambda x, edges: beside((x + eps).half(), edges), torch.float32, half
+        )
+        self.assertRegex(text, rounded + r"\n.*binary_search\(\1, (?s:.*) - \1\n")
+        text = code(torch.bucketize, torch.int64, half)
+        self.assertRegex(text, rounded + r"\n.*binary_search\(\1, ")
+
+    @skipUnlessBackends(["cute"])
+    def test_a_16_bit_value_behind_a_reduction_is_stored_as_the_edges(self):
+        def fn(x, edges):
+            return torch.bucketize(x.amax(-1) + 2**-12, edges)
+
+        x = cuda_tensor(64, 512, dtype=torch.float16)
+        for dtype, stored in (
+            (torch.float16, r"tmp\d+\.to\(torch\.float16\)\n"),
+            (torch.float32, r"tmp\d+\n"),
+        ):
+            reduction, search = helion_sources(fn, x, cuda_tensor(4, dtype=dtype))
+            self.assertRegex(reduction, r"out0\[tile_x\] = " + stored)
+            self.assertIn("binary_search(", search)
+
+    @skipUnlessBackends(["cute"])
+    def test_aten_searches_computed_16_bit_edges(self):
+        # As computed, 1 + 2**-12 is behind the edge that holds it, 1 in fp16.
+        x, edges = (cuda_tensor(64, dtype=torch.float16) for _ in range(2))
         eps = 2**-12
-        for fn, dtype, searched in (
-            (beside, torch.float16, True),
-            (lambda x, edges: beside(x[1:], edges), torch.float16, True),
-            (lambda x, edges: beside(x + eps, edges), torch.float32, True),
-            (lambda x, edges: beside(x.float() + eps, edges), torch.float16, True),
-            (lambda x, edges: beside(x + eps, edges), torch.float16, False),
-            (lambda x, edges: beside(x[1:] + eps, edges), torch.bfloat16, False),
-            (lambda x, edges: beside((x + eps)[1:], edges), torch.float16, False),
+        for search, in_kernel in (
+            (lambda x, _: torch.searchsorted(y := x + eps, y), False),
+            (lambda x, _: torch.searchsorted(y := x + eps, y.flip(0)), False),
+            (lambda x, _: torch.bucketize((y := x + eps).flip(0), y), False),
             (
-                lambda x, edges: beside((x + eps).float() * 2, edges),
-                torch.float16,
+                lambda x, _: torch.searchsorted(
+                    (y := x + eps).flip(0).sort().values, y
+                ),
                 False,
             ),
-            # The kernel would round the edges for the search alone, too.
-            (lambda x, edges: beside(edges.float(), x * 2), torch.float16, False),
+            (lambda x, _: torch.searchsorted((y := x + eps).cumsum(0), y), False),
+            (lambda x, edges: torch.bucketize(edges, x * 2), False),
+            (lambda x, _: torch.searchsorted(y := x.float() + eps, y), True),
+            (lambda x, edges: torch.searchsorted(edges, x + eps), True),
         ):
-            with self.subTest(dtype=dtype, searched=searched):
-                args = [cuda_tensor(n, dtype=dtype) for n in (64, 5)]
-                code = helion_output_code(fn, *args, backend="cute")
-                self.assertEqual("binary_search(" in code, searched, code)
-                self.assertEqual("aten.bucketize.Tensor(" in code, not searched, code)
+            text = helion_output_code(search, x, edges, backend="cute")
+            self.assertEqual("binary_search(" in text, in_kernel, text)
 
     @skipUnlessBackends(["cute"])
     def test_aten_rejects_an_unknown_side(self):

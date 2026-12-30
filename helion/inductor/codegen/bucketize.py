@@ -49,7 +49,15 @@ def binary_search(
 ) -> torch.Tensor:
     """Return insertion positions in the last dim of a sorted tensor.
 
-    The comparisons that decide are eager's, even for NaNs in the boundaries;
+    A bf16 or fp16 value that the kernel computes is compared as computed, in fp32,
+    like in Inductor's Triton kernels. An op beside the search takes the same value.
+    For fp16 x = 1, y = x + 2**-12 and edges [1, 2]
+        tmp2 = tmp0 + tmp1
+        tmp3 = binary_search(tmp2, in1, 2, 1, 0, False, torch.int64)
+        ...
+        tmp7 = tmp6 - tmp2
+    is 1 + 1 - y. With y rounded for the search alone it would be 1 + 0 - y, below
+    zero. The comparisons that decide are eager's, even for NaNs in the boundaries;
     ``lookahead`` reads more edges and ignores half of them. For left
     insertion the test is ``value <= edge`` rather than ``value > edge``
     with the arms exchanged: an unordered comparison must advance lo.
@@ -57,12 +65,6 @@ def binary_search(
     if n == 0:
         return torch.zeros_like(values, dtype=dtype)
 
-    # Eager compares in the dtype of the edges. For int64 values and fp16 edges
-    # a kernel holds the fp16 value in fp32,
-    #     tmp1 = tmp0.to(torch.float32)
-    #     tmp2 = binary_search(tmp1, in1, ...)
-    # and would place 2049 after an edge at 2048. In fp16 both are 2048.
-    values = values.to(edges.dtype)
     # hi + lo and the strided address must both fit. An int64 output does
     # not by itself require int64 throughout the search.
     index = torch.int32 if max(2 * n, edges.numel()) < 2**31 else torch.int64
@@ -70,7 +72,9 @@ def binary_search(
     hi = torch.full_like(lo, n)
 
     def below(i: torch.Tensor | int) -> torch.Tensor:
-        pivot = hl.load(edges, [base + i * stride])
+        # In the dtype of the values. Beside rows of fp16 edges, a computed value
+        # without dims, in fp32, would be compared in fp16.
+        pivot = hl.load(edges, [base + i * stride]).to(values.dtype)
         return values < pivot if right else values <= pivot
 
     # Only the last of ceil(log2(n+1)) steps can start with lo == hi.
