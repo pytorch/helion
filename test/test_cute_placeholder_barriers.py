@@ -27,6 +27,7 @@ import torch
 import helion
 from helion._compiler.ast_extension import statement_from_string
 from helion._compiler.ast_read_writes import HELION_BLOCK_UNIFORM_ATTR
+from helion._compiler.cute.lane_loops import barriers
 from helion._compiler.cute.lane_loops.barriers import HELION_BARRIER_BEFORE_ATTR
 from helion._compiler.cute.lane_loops.barriers import _Block
 from helion._compiler.cute.lane_loops.barriers import _defer_past_lane_reduces
@@ -453,6 +454,28 @@ def test_the_older_rules_keep_their_barrier_behind_one_of_the_newer_rules() -> N
     setattr(first, HELION_BY_NEWER_RULES_ATTR, True)
     texts = [ast.unparse(node) for node in insert_deferred_barriers([first, second])]
     assert texts == [sync, ast.unparse(first), sync, ast.unparse(second)]
+
+
+@pytest.mark.parametrize("reduces", [False, True])
+def test_a_long_branch_is_searched_for_a_reduction_once(reduces: bool) -> None:
+    """Each of its statements asks whether the branch that ends a nest has a lane
+    reduction in it. A walk through the branch each time made a bind take minutes."""
+    lines = [f"v_{i} = u_{i} + 1" for i in range(50)]
+    if reduces:
+        reduction = (
+            f"{_HELION_LANE_REDUCE_MARKER}(v_0, 'sum', 0.0, threads_in_group=32)"
+        )
+        lines.append(f"total = {reduction}")
+    branch = statement_from_string("if flag:\n" + "\n".join(f"    {s}" for s in lines))
+    assert isinstance(branch, ast.If)
+    leaves: list[barriers._Leaf] = []
+    barriers._leaves([branch], {}, {}, (), [], leaves, divergent=False)
+    find = barriers._find_lane_reduce_call
+    with patch.object(barriers, "_find_lane_reduce_call", wraps=find) as search:
+        found = [barriers._split_statement(leaf) for leaf in leaves]
+    assert len(leaves) == len(lines)
+    assert found == (branch.body if reduces else [branch] * len(lines))
+    assert search.call_count == 1
 
 
 def test_a_pair_from_a_deferred_statement_keeps_the_refusal() -> None:

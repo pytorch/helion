@@ -504,6 +504,16 @@ class _Block:
     # The requests of the older rules (``_Race``).
     older_requests: set[tuple[int, int]] = dataclasses.field(default_factory=set)
 
+    @functools.cached_property
+    def ends_in_reducing_branch(self) -> bool:
+        """Whether the last child is a branch with a lane reduction in it.
+
+        Kept, as each statement of the branch asks for it: a walk through a branch of
+        1,000 statements for each of them took minutes.
+        """
+        last = self.items[-1] if self.items else None
+        return isinstance(last, ast.If) and _find_lane_reduce_call(last) is not None
+
     def insert(self, positions: Iterable[int], older: Collection[int]) -> None:
         """Put a barrier at each of ``positions``; those not in ``older`` are of the newer rules."""
         for position in sorted(positions, reverse=True):
@@ -731,9 +741,7 @@ def _split_statement(leaf: _Leaf) -> ast.AST:
         if block.items is not None:
             item = block.items[index]
             if isinstance(item, ast.AST) and not (
-                isinstance(item, ast.If)
-                and index == len(block.items) - 1
-                and _find_lane_reduce_call(item) is not None
+                index == len(block.items) - 1 and block.ends_in_reducing_branch
             ):
                 return item
     return leaf.statement.node
