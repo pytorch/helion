@@ -1576,7 +1576,7 @@ def test_tmem_rowmax_is_bitwise_the_software_rowmax_on_the_list_walk(
     # Resolve before compiling anything: most devices skip here.
     _, _, probe = _bind_flex(args, {**base, cute_flash.FLASH_ROWMAX_KEY: "tmem"})
     if probe.rowmax != "tmem":
-        pytest.skip("this device's policy has no TMEM row reduction (GB300 only)")
+        pytest.skip("this device's policy has no TMEM row reduction")
     fn, resolved = _compile_flex(args, base)
     assert resolved.rowmax == "software" and resolved.s_resident is resident
     out_ref, lse_ref = fn(*args)
