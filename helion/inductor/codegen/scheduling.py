@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import functools
 import itertools
 from typing import TYPE_CHECKING
@@ -49,6 +50,8 @@ from ..._compiler.backend_registry import get_backend
 from ..._compiler.metal._constants import MAX_DIRECT_BUFFER_SLOTS
 from .. import config as helion_config
 from ..choices import HelionChoices
+from ..choices import OrderedFusion
+from ..choices import PointwiseLoops
 from ..choices import fused_reindex
 from ..choices import restore_unfused_reindex
 from ..support import DTYPE_SHAPE_PROPAGATION
@@ -86,6 +89,8 @@ if TYPE_CHECKING:
     from torch._inductor.codegen.simd import SIMDKernel
     from torch._inductor.scheduler import Scheduler
     from torch._inductor.tiling_utils import CoalesceVarAnalysis
+
+    from ..fusion_plan import SchedulerState
 
 
 # On PyTorch 2.16 builds predating the row epilogue hook,
@@ -271,8 +276,9 @@ class GroupForeach(CustomSchedulerPass):
 
 def register_foreach() -> None:
     """Set GroupForeach as Inductor's post-fusion pass, unless there is one already.
-    The option holds a single pass. With a pass of the user's, set before or later,
-    each kernel of a list has its own launch."""
+    The option holds a single pass. register_fusion_plan() sets LeastTraffic, which
+    ends with GroupForeach. With a pass of the user's, set before or later, each
+    kernel of a list has its own launch."""
     if config._post_fusion_custom_pass is None:
         config._post_fusion_custom_pass = GroupForeach()
 
@@ -531,6 +537,10 @@ class HelionScheduling(SIMDScheduling):
         self._template_scheduling = TritonScheduling(scheduler)
         # For HelionKernel.partial_orders, by codegen_mix_order_reduction().
         self.partial_orders: dict[str, list[int]] = {}
+        # The nodes before the fusion, for fusion_plan.LeastTraffic, and the
+        # run that it is in.
+        self.unfused: SchedulerState | None = None
+        self.ordered_fusion: OrderedFusion | None = None
 
     @classmethod
     def get_backend_features(cls, device: torch.device) -> OrderedSet[BackendFeature]:
@@ -811,7 +821,33 @@ class HelionScheduling(SIMDScheduling):
         with config.patch({"triton.tiling_prevents_pointwise_fusion": False}):
             return super().can_fuse(node1, node2)
 
-    can_fuse_vertical = can_fuse
+    def can_fuse_vertical(
+        self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
+    ) -> bool:
+        # Scheduler.can_fuse_vertical needs the reindexed write to match the
+        # split's read. This is the last check on its success path; Inductor
+        # rolls back earlier failures. Take the split's loops off the node
+        # again until fuse(): they would keep other nodes from it. For
+        # y = x * x.sum(-1, keepdim=True); return y, y.sum(0), y could no
+        # longer join the first sum, which loads x as y does:
+        #     for tile_x in hl.tile(65536):
+        #         out0[tile_x] = torch.sum(in0[tile_x, :], -1)
+        #     for tile_y, tile_x in hl.tile([512, 384]):
+        #         for tile_r in hl.tile(128):
+        #             tmp0 = in0[tile_y, tile_r, tile_x]
+        #             tmp1 = in1[tile_y, tile_r]
+        run = self.ordered_fusion
+        if run is None or (trial := run.reindexes.pop((node1, node2), None)) is None:
+            return self.can_fuse(node1, node2)
+        try:
+            fuses = self.can_fuse(node1, node2)
+            if fuses:
+                run.reindexes[node1, node2] = dataclasses.replace(
+                    trial, loops=PointwiseLoops(node1)
+                )
+            return fuses
+        finally:
+            trial.loops.install()
 
     def _native_matmul_row_epilogue_can_fuse(
         self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
@@ -907,6 +943,9 @@ class HelionScheduling(SIMDScheduling):
             # two-argument call matches every torch that reaches it.
             # pyrefly: ignore [missing-argument]
             return FusedMixOrderReductions(node1, node2)
+        run = self.ordered_fusion
+        if run is not None and (trial := run.reindexes.pop((node1, node2), None)):
+            trial.loops.install()
         fused = super().fuse(node1, node2)
         fused_reindex(fused)
         return fused

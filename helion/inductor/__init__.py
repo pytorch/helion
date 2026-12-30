@@ -43,8 +43,9 @@ Inductor, fx_passes/ marks the program's downcasts as they are traced
 (explicit_casts.py) and rewrites the post-grad FX graph (HelionPostGradPrePass,
 HelionPostGradPass), lowering/ holds the lowerings it adds to user_lowerings,
 choices.py holds the heuristics Inductor asks while lowering, fusing and
-generating code (HelionChoices), and codegen/ turns the fused nodes into Helion
-kernels (HelionScheduling, HelionKernel, HelionOverrides)."""
+generating code (HelionChoices), fusion_plan.py runs the fusion in several orders
+and keeps the one that loads and stores the least, and codegen/ turns the fused
+nodes into Helion kernels (HelionScheduling, HelionKernel, HelionOverrides)."""
 
 from __future__ import annotations
 
@@ -76,6 +77,7 @@ from .codegen.scheduling import HelionScheduling
 from .codegen.scheduling import Unsupported
 from .codegen.scheduling import register_foreach
 from .dynamo import dynamo_backend
+from .fusion_plan import register_fusion_plan
 from .fx_passes.explicit_casts import register_explicit_casts
 from .fx_passes.post_grad import HelionPostGradPass
 from .fx_passes.post_grad import HelionPostGradPrePass
@@ -110,9 +112,10 @@ def _register() -> None:
     options' "helion." namespace, which puts it in the FX graph cache key,
     HelionPostGradPass as the CUDA custom backend pass, after any registered
     before it, HelionPostGradPrePass as a post-grad custom pre-pass, after any
-    set before it, codegen.scheduling.GroupForeach as Inductor's post-fusion pass
-    unless there is one, the decomposition of fx_passes.explicit_casts and the user
-    lowerings of helion.inductor.lowering (both inert outside the compiles
+    set before it, the passes of fusion_plan around Inductor's fusion (the one
+    behind it ends with GroupForeach) or, where a user has set the one before
+    it, GroupForeach alone, the decomposition of fx_passes.explicit_casts and
+    the user lowerings of helion.inductor.lowering (both inert outside the compiles
     helion.inductor serves; see there). Under
     cuda_backend "helion", MPS kernels are Helion's too where helion.backend
     is "metal" (_register_mps())."""
@@ -121,6 +124,7 @@ def _register() -> None:
     register_bmm()
     register_lowerings()
     register_pre_pass()
+    register_fusion_plan()
     register_foreach()
     register_explicit_casts()
     common.custom_backend_codegen_configs["helion"] = cast("ConfigModule", config)
