@@ -551,6 +551,32 @@ def _rank4_gqa_pv_ragged(p: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     return out.view(p.size(0), p.size(1), d)
 
 
+@helion.kernel(static_shapes=True, backend="cute", autotune_effort="none")
+def _one_x_for_all_heads(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    m, k = x.size()
+    h, n, _ = w.size()
+    out = torch.empty([h, m, n], dtype=x.dtype, device=x.device)
+    for tile_h, tile_m, tile_n in hl.tile([h, m, n], block_size=[1, None, None]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], w[tile_h.begin, tile_n, tile_k].T)
+        out[tile_h.begin, tile_m, tile_n] = acc.to(out.dtype)
+    return out
+
+
+def test_one_x_of_a_batch_gets_one_config_by_rows_and_by_columns() -> None:
+    # The threads used to copy an x by columns, for tiles of [64, 16, 16].
+    x = torch.empty(512, 256, dtype=torch.bfloat16)
+    w = torch.empty(8, 512, 256, dtype=x.dtype)
+    by_columns = torch.empty(256, 512, dtype=x.dtype).T
+    with gb300_target(), forbid_cuda_work():
+        bound = _one_x_for_all_heads._bind_isolated((by_columns, w))
+        rows = _one_x_for_all_heads._bind_isolated((x, w))
+        default = bound.config_spec.default_config()
+        assert default == rows.config_spec.default_config()
+        assert "'a_k_major': False" in bound.to_code(default)
+
+
 def test_ragged_batched_one_cta_persistent_seeds_and_codegen() -> None:
     """Ragged 16-bit batched GEMMs (whole N >= 64, M edge and/or K tail > 64,
     e.g. 8 x [8000, 1000] @ [1000, 64]) admit and seed 1-CTA role-local

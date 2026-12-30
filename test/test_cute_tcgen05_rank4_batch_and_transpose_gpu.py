@@ -265,6 +265,40 @@ def test_terminal_transpose_store_gpu() -> None:
     assert torch.equal(buf_small[280:], torch.full_like(buf_small[280:], 7.0))
 
 
+@helion.kernel(static_shapes=True, backend="cute")
+def _one_x_for_all_heads_gpu(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    m, k = x.size()
+    h, n, _ = w.size()
+    out = torch.empty([h, m, n], dtype=x.dtype, device=x.device)
+    for tile_h, tile_m, tile_n in hl.tile([h, m, n], block_size=[1, None, None]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], w[tile_h.begin, tile_n, tile_k].T)
+        out[tile_h.begin, tile_m, tile_n] = acc.to(out.dtype)
+    return out
+
+
+def test_one_x_of_a_batch_by_columns_gpu() -> None:
+    # 320 rows leave the last tile of 256 with 64.
+    _require_sm100()
+    torch.manual_seed(5)
+    x = torch.randn(192, 320, dtype=torch.bfloat16, device=DEVICE).T * 0.25
+    w = torch.randn(3, 128, 192, dtype=torch.bfloat16, device=DEVICE) * 0.25
+    ref = (x.float() @ w.float().mT).to(torch.bfloat16)
+    bound = _one_x_for_all_heads_gpu.bind((x, w))
+    for config in (
+        helion.Config(
+            block_sizes=[256, 64, 64],
+            pid_type="persistent_interleaved",
+            tcgen05_cluster_m=2,
+            tcgen05_ab_stages=4,
+        ),
+        helion.Config(block_sizes=[64, 64, 64], pid_type="flat", tcgen05_ab_stages=4),
+    ):
+        out = bound.compile_config(config, allow_print=False)(x, w)
+        torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
+
+
 def test_ragged_batched_one_cta_persistent_gpu() -> None:
     """Verify SM100 execution of 1-CTA role-local persistent schedules on
     ragged M-edge + K-tail rank-4 batched GEMMs (whole N=64)."""
