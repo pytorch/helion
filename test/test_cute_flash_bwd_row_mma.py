@@ -25,6 +25,7 @@ import helion
 from helion._compiler.cute.pdl_release import ZERO_FILL_KERNEL_PREFIX
 from helion._testing import DEVICE
 from helion._testing import code_and_output
+from helion._testing import skipIfNotCUDA
 from helion.autotuner.config_fragment import EnumFragment
 from helion.autotuner.config_generation import ConfigGeneration
 
@@ -32,16 +33,18 @@ pytest.importorskip("cutlass")
 pytest.importorskip("cutlass.cute")
 
 from test.cute_population_contracts import _target
-from test.test_cute_pdl import _assert_only_the_dependent_launch_differs
-from test.test_cute_pdl import _last_wave_guard
-from test.test_cute_pdl import _on_and_off
 
 from helion._compiler.cute import cute_flash_bwd_row_mma as row
 from helion._testing import import_example
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.cute_pdl import _assert_only_the_dependent_launch_differs
+from helion._testing.cute_pdl import _last_wave_guard
+from helion._testing.cute_pdl import _on_and_off
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+
+pytestmark = pytest.mark.cpu_only
 
 FAMILY = row.FLASH_BWD_FAMILY_KEY
 KV = row.FLASH_BWD_ROW_KV_KEY
@@ -67,24 +70,6 @@ def _kernel() -> helion.Kernel:
         autotune_effort="none",
         autotune_accuracy_check=False,
     )
-
-
-def _args(
-    shape: tuple[int, int, int, int],
-    dtype: torch.dtype = torch.bfloat16,
-    q_seq: int | None = None,
-) -> tuple[torch.Tensor | float, ...]:
-    """Kernel arguments of the example backward (K pre-scaled) with random
-    o / lse / delta: enough to bind and render."""
-    torch.manual_seed(0)
-    q_shape = (shape[0], shape[1], q_seq or shape[2], shape[3])
-    q, do, o = (torch.randn(q_shape, device=DEVICE, dtype=dtype) for _ in range(3))
-    k, v = (torch.randn(shape, device=DEVICE, dtype=dtype) for _ in range(2))
-    lse, delta = (
-        torch.randn(q_shape[:-1], device=DEVICE, dtype=torch.float32) for _ in range(2)
-    )
-    sm_scale = 1.0 / math.sqrt(shape[-1])
-    return (q, k * (sm_scale * RCP_LN2), v, o, lse, do, delta, sm_scale)
 
 
 def _inputs(
@@ -221,8 +206,8 @@ def test_row_search_grid_bound() -> None:
 # --------------------------------------------------------------------------
 
 
-def test_row_surface_is_searched_and_seeded_on_small_grids() -> None:
-    bound = _kernel().bind(_args((1, 2, 256, 64)))
+def test_row_surface_is_searched_and_seeded_on_small_grids(cpu_only: None) -> None:
+    bound = _kernel().bind(_cpu_args((1, 2, 256, 64)))
     spec = bound.config_spec
     assert spec.cute_flash_bwd_search_enabled
     fields = spec._flat_fields()
@@ -264,10 +249,10 @@ def test_row_surface_is_searched_and_seeded_on_small_grids() -> None:
     assert (off.config[KV], off.config[SPLIT], off.config[CHUNK]) == (16, 4, 64)
 
 
-def test_row_surface_stays_explicit_on_large_grids() -> None:
+def test_row_surface_stays_explicit_on_large_grids(cpu_only: None) -> None:
     # 128 KV tiles of the tcgen05 family: the knobs exist for explicit configs
     # but the search and the seeds stay on the tcgen05 family.
-    bound = _kernel().bind(_args((2, 8, 1024, 64)))
+    bound = _kernel().bind(_cpu_args((2, 8, 1024, 64)))
     fields = bound.config_spec._flat_fields()
     assert fields[FAMILY].choices == ("fa4", "row_mma")
     assert fields[FAMILY]._active_choices() == ("fa4",)
@@ -287,8 +272,8 @@ def test_row_surface_stays_explicit_on_large_grids() -> None:
 # --------------------------------------------------------------------------
 
 
-def test_row_renders_the_default_program() -> None:
-    bound = _kernel().bind(_args((1, 4, 256, 64)))
+def test_row_renders_the_default_program(cpu_only: None) -> None:
+    bound = _kernel().bind(_cpu_args((1, 4, 256, 64)))
     code = _code(bound, **_ROW)
     assert f"'kind': '{KIND}'" in code
     assert (
@@ -334,8 +319,8 @@ def test_row_renders_the_default_program() -> None:
     assert "tma" not in body.lower()
 
 
-def test_row_renders_the_double_buffered_chunk_loop() -> None:
-    bound = _kernel().bind(_args((1, 2, 512, 64)))
+def test_row_renders_the_double_buffered_chunk_loop(cpu_only: None) -> None:
+    bound = _kernel().bind(_cpu_args((1, 2, 512, 64)))
     code = _code(bound, **_knobs(16, 2, 32))
     assert "'kv_rows': 16, 'q_split': 2, 'q_chunk': 32, 'stages': 2" in code
     assert "block=(64, 1, 1)" in code
@@ -351,17 +336,17 @@ def test_row_renders_the_double_buffered_chunk_loop() -> None:
     assert "rb_slot = rb_dq_w + (rb_ci * 2 + 1) % 2 * 4096" in code
 
 
-def test_row_renders_the_single_stage_loop_and_direct_stores() -> None:
+def test_row_renders_the_single_stage_loop_and_direct_stores(cpu_only: None) -> None:
     # The 128-wide head with four Q ranges: two 32-row chunks through one
     # stage (two do not fit the budget), refilled after each chunk's reads.
-    bound = _kernel().bind(_args((1, 2, 256, 128)))
+    bound = _kernel().bind(_cpu_args((1, 2, 256, 128)))
     code = _code(bound, **_knobs(16, 4, 32))
     assert "'kv_rows': 16, 'q_split': 4, 'q_chunk': 32, 'stages': 1" in code
     assert "for rb_ci in cutlass.range(1, 2):" in code
     assert "if rb_ci + 1 < 2:" not in code
     assert code.count("cute.arch.cp_async_wait_group(0)") >= 1
     # One Q range per row group: dK / dV go straight from the fragments.
-    bound = _kernel().bind(_args((2, 2, 128, 64)))
+    bound = _kernel().bind(_cpu_args((2, 2, 128, 64)))
     code = _code(bound, **_knobs(16, 1, 32))
     assert "'kv_rows': 16, 'q_split': 1, 'q_chunk': 32, 'stages': 2" in code
     assert f"{RUNTIME}.stg_b32(" in code
@@ -372,8 +357,8 @@ def test_row_renders_the_single_stage_loop_and_direct_stores() -> None:
     )
 
 
-def test_tcgen05_render_ignores_the_row_knobs() -> None:
-    bound = _kernel().bind(_args((1, 2, 256, 64)))
+def test_tcgen05_render_ignores_the_row_knobs(cpu_only: None) -> None:
+    bound = _kernel().bind(_cpu_args((1, 2, 256, 64)))
     plain = _code(bound, block_sizes=[128, 128])
     pinned = _code(
         bound, block_sizes=[128, 128], **{FAMILY: "fa4", KV: 64, SPLIT: 8, CHUNK: 16}
@@ -400,6 +385,8 @@ def test_tcgen05_render_ignores_the_row_knobs() -> None:
         ((1, 1, 1024, 64), torch.bfloat16, None, (64, 2, 32)),
     ),
 )
+@pytest.mark.cuda
+@skipIfNotCUDA()
 def test_row_matches_reference(
     shape: tuple[int, int, int, int],
     dtype: torch.dtype,
@@ -418,6 +405,8 @@ def test_row_matches_reference(
         )
 
 
+@pytest.mark.cuda
+@skipIfNotCUDA()
 def test_row_dk_dv_are_deterministic() -> None:
     args, expected = _inputs((1, 4, 256, 64))
     kernel = _kernel()
@@ -619,6 +608,8 @@ def test_the_row_launch_counts_its_own_ctas(cpu_only: None) -> None:
 
 
 @pytest.mark.parametrize("config", [config for config, _ in _FAMILY_CONFIGS])
+@pytest.mark.cuda
+@skipIfNotCUDA()
 def test_dependent_launch_matches_reference(config: dict[str, object]) -> None:
     args, expected = _inputs((1, 4, 256, 64))
     code, grads = code_and_output(_kernel(), args, **config, cute_pdl=True)

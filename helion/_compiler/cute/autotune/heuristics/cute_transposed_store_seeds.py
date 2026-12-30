@@ -8,7 +8,6 @@ from typing import cast
 
 import numpy as np
 
-from ....._compat import num_compute_units
 from ....._utils import next_power_of_2
 from ....._utils import prev_power_of_2
 from .....autotuner.config_spec import _CUTE_LANE_UNROLL_CHOICES
@@ -2796,7 +2795,10 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
             floored.append(block)
         # Under a floor the seed lowers, the grid keeps the programs that
         # floor keeps.
-        if floored and programs > num_compute_units() * GRID_PROGRAMS_PER_COMPUTE_UNIT:
+        if (
+            floored
+            and programs > spec.grid_compute_units() * GRID_PROGRAMS_PER_COMPUTE_UNIT
+        ):
             return None
         return _StagedLayout(store, packet, sizes, threads, tuple(lead), tuple(floored))
 

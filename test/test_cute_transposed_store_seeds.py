@@ -4094,6 +4094,21 @@ def test_the_staged_seed_keeps_to_the_seeds_block(
         assert _staged_seeds(cpu_bind(_padded_keys, args)) == []
 
 
+@pytest.mark.parametrize("target", [128, 148])
+def test_staged_floor_uses_the_grid_budget_of_the_bound_device(
+    monkeypatch: pytest.MonkeyPatch,
+    reset_under_patch: Callable[[helion.Kernel], None],
+    target: int,
+) -> None:
+    # 8960 programs fit on the 148-SM target but exceed 128 * 64.
+    # The current device is the other one in each case.
+    with cpu_render_target(fake_device_sm_count=276 - target, num_sm=target):
+        monkeypatch.setattr(ConfigSpec, "grid_compute_units", lambda self: target)
+        reset_under_patch(_padded_keys)
+        bound = cpu_bind(_padded_keys, (_keys(1120, 16, 32, 49), 7))
+        assert bool(_staged_seeds(bound)) is (target == 148)
+
+
 @pytest.mark.parametrize("raised", ["before", "since"])
 def test_the_staged_seed_lowers_no_floor_of_another_surface(
     monkeypatch: pytest.MonkeyPatch,

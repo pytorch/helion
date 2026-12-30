@@ -85,7 +85,10 @@ class TestAutotunerConfigs(AutotunerTestCase):
     @patch("helion._hardware.get_hardware_info", return_value=_SM90_HARDWARE)
     # The grid block floors share one program budget per grid, derived from
     # the SM count: pin it so the journal does not depend on the test's GPU.
-    @patch("helion.autotuner.config_spec.num_compute_units", lambda: _SM90_NUM_SM)
+    @patch(
+        "helion.autotuner.config_spec.ConfigSpec.grid_compute_units",
+        lambda self: _SM90_NUM_SM,
+    )
     @skipIfRocm("config space differs on ROCm")
     @skipIfXPU("maxnreg uses CUDA-specific register query")
     @skipIfCute("golden snapshot of the Triton config space")
@@ -111,7 +114,10 @@ class TestAutotunerConfigs(AutotunerTestCase):
     @patch("torch.version.hip", None)
     @patch("torch.version.xpu", None)
     @patch("helion._hardware.get_hardware_info", return_value=_SM90_HARDWARE)
-    @patch("helion.autotuner.config_spec.num_compute_units", lambda: _SM90_NUM_SM)
+    @patch(
+        "helion.autotuner.config_spec.ConfigSpec.grid_compute_units",
+        lambda self: _SM90_NUM_SM,
+    )
     @skipIfTileIR("tileir backend will ignore `warp specialization` hint")
     @skipIfRocm("config space differs on ROCm")
     @skipIfXPU("maxnreg uses CUDA-specific register query")
