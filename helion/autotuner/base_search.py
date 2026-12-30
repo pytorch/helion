@@ -420,6 +420,19 @@ class _AutotunableKernel(Protocol):
         an external kernel, which may need those themselves."""
         return False
 
+    @property
+    def takes_launcher(self) -> bool:
+        """Whether a compiled config takes the ``_launcher`` that its launches go
+        through, as the code that Helion generates does. Not an external kernel's."""
+        return True
+
+    @property
+    def reaches_past_its_arguments(self) -> bool:
+        """Whether a launch may wait for another rank's, or write memory that no
+        argument holds, as far as the kernel's code tells: an external kernel's says
+        nothing."""
+        return False
+
 
 # A code object's text in a key: as Python prints it (with its address, its
 # file and its first line), or as a key that outlives the process writes it
@@ -978,7 +991,6 @@ class BaseSearch(BaseAutotuner):
             raise exc.AutotuningDisallowedInEnvironment(
                 "while megakernel_timeline is set"
             )
-        self._prepared = True
         self._autotune_budget_start = time.perf_counter()
         self._budget_exceeded_logged = ()
         self._seed_random()
@@ -1101,6 +1113,8 @@ class BaseSearch(BaseAutotuner):
             )
         self.benchmark_provider.set_config_roles(self._search_config_roles())
         self.benchmark_provider.set_budget_exceeded_fn(self._autotune_budget_exceeded)
+        # Last: a provider that refuses the kernel does so again when asked again.
+        self._prepared = True
 
     def _is_restricted_search(self) -> bool:
         """Whether the search space is the user's pinned configs.

@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 from collections import OrderedDict
 import contextlib
+import dataclasses
 import functools
 import gc
 import importlib
@@ -22,9 +23,11 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Callable
+from typing import cast
 import unittest
 from unittest.mock import ANY
 from unittest.mock import Mock
+from unittest.mock import call
 from unittest.mock import patch
 import weakref
 
@@ -36,11 +39,14 @@ from torch._inductor.runtime.triton_compat import PTXASError
 from helion._argument_device import _find_argument_device
 from helion._testing import onlyBackends
 from helion._testing.released_process import assert_released
+from helion._testing.search_harness import mock_kernel
 from helion._testing.search_harness import mock_search
 from helion._utils import triton_is_available
 from helion.autotuner import benchmark_provider as benchmark_provider_module
 from helion.autotuner import precompile_future as precompile_future_module
 from helion.autotuner import process_utils
+from helion.autotuner.base_search import BaseSearch
+from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
 from helion.autotuner.benchmark_provider import UnmeasuredConfigValue
 from helion.autotuner.logger import SUPPRESSED_TRITON_CODE_MSG
 from helion.autotuner.logger import AutotuningLogger
@@ -51,6 +57,8 @@ from helion.autotuner.precompile_future import SerializedCompiledFunction
 from helion.autotuner.precompile_future import _ExtractedLaunchArgs
 from helion.autotuner.precompile_future import _run_kernel_in_subprocess_fork
 from helion.autotuner.precompile_future import _run_kernel_in_subprocess_spawn
+from helion.exc import NoConfigFound
+from helion.exc import TritonError
 from helion.runtime.config import Config
 from helion.runtime.precompile_shim import _device_probe_values
 from helion.runtime.precompile_shim import _get_helion_compilation_success
@@ -1133,6 +1141,222 @@ class TestPrecompileFailures(unittest.TestCase):
                         f"{type(logged_error).__name__}: {logged_error}", error
                     )
                     self.assertEqual(dumped, [logged_error])
+
+    def test_only_what_compiles_through_triton_is_compiled_ahead(self) -> None:
+        # The step gets nothing else compiled.
+        for precompiles, launcher, group in (
+            (True, True, None),
+            (True, True, "group"),
+            (True, False, None),  # a callable given to ``autotune``
+            (False, True, None),  # a CuTe kernel
+        ):
+            through_triton = precompiles and launcher
+            x = torch.zeros(4)
+            search = mock_search(
+                Settings(autotune_log_level=logging.CRITICAL),
+                (x,),
+                takes_launcher=launcher,
+            )
+            search.config_spec.backend.supports_precompile = lambda p=precompiles: p
+            search.kernel.env.process_group_name = group
+            search.benchmark_provider.mutated_arg_indices = [0]
+            launch = Mock()
+            with (
+                self.subTest(precompiles=precompiles, launcher=launcher, group=group),
+                patch("torch.accelerator.synchronize"),
+                patch.object(
+                    benchmark_provider_module.dist, "is_initialized", return_value=True
+                ),
+                patch.object(
+                    benchmark_provider_module,
+                    "all_gather_object",
+                    side_effect=lambda entry, process_group_name: [entry],
+                ),
+                patch.object(
+                    benchmark_provider_module, "_triton_compile", return_value=None
+                ) as ahead,
+                patch.object(
+                    search.benchmark_provider,
+                    "_validate_against_baseline",
+                    return_value=False,
+                ),
+            ):
+                search.benchmark_provider._benchmark_function(
+                    Config(block_sizes=[1]), launch
+                )
+            launch.assert_called_once()
+            self.assertEqual(ahead.call_count, int(through_triton))
+            if through_triton:
+                # Its host code may write an argument, as that of the launch does.
+                compiled_on, launched_on = ahead.call_args[0][1], launch.call_args[0]
+                self.assertIsNot(compiled_on[0], launched_on[0])
+                self.assertIsNot(compiled_on[0], x)
+
+    def test_a_launch_that_a_rank_must_not_make_alone_is_refused(self) -> None:
+        # Where a config compiles in its launch only: ahead of the accuracy baseline,
+        # which launches the kernel, and again if the search is asked again.  (A provider
+        # of the caller's own may let the ranks agree.)
+        for group, reaches in (("group", False), (None, True)):
+            kernel = mock_kernel(
+                Settings(autotune_log_level=logging.CRITICAL),
+                reaches_past_its_arguments=reaches,
+            )
+            kernel.env.process_group_name = group
+            vars(kernel.config_spec.backend).update(
+                name="cute",
+                supports_precompile=lambda: False,
+                supports_parallel_render=lambda: False,
+            )
+            with (
+                self.subTest(group=group, reaches=reaches),
+                patch.object(
+                    benchmark_provider_module.dist, "is_initialized", return_value=True
+                ),
+                patch.object(LocalBenchmarkProvider, "_compute_baseline") as baseline,
+            ):
+                search = BaseSearch(cast("Any", kernel), ())
+                for _ in range(2):
+                    with self.assertRaisesRegex(NoConfigFound, "'cute' backend cannot"):
+                        search._prepare()
+                baseline.assert_not_called()
+                own = Mock()
+                BaseSearch(cast("Any", kernel), (), own)._prepare()
+                own.assert_called_once()
+
+    def test_a_rank_that_cannot_copy_its_arguments_tells_the_others(self) -> None:
+        # Else they launch, and wait for it.  All ranks copy symmetric memory together,
+        # so none makes the launch's copy if one has failed before.
+        no_memory = torch.OutOfMemoryError("CUDA out of memory")
+        fault = RuntimeError("CUDA error: an illegal memory access was encountered")
+        copy: tuple[object, ...] = ()
+        for copies, peers, group, told in (
+            ([no_memory], [True], "group", [False]),  # the step's
+            ([copy, no_memory], [True, True], "group", [True, False]),  # the launch's
+            ([copy], [False], "group", [True]),  # a peer's step failed
+            ([copy, copy], [True, False], "group", [True, True]),  # a peer's copy
+            ([fault], [], "group", []),
+            ([copy, fault], [True], "group", [True]),
+            ([no_memory], [], None, []),  # no other rank, so as without the step
+        ):
+            search = mock_search(Settings(autotune_log_level=logging.CRITICAL))
+            search.kernel.env.process_group_name = group
+            launch = Mock()
+            with (
+                self.subTest(copies=copies, peers=peers, group=group),
+                patch.object(
+                    benchmark_provider_module.dist, "is_initialized", return_value=True
+                ),
+                patch.object(
+                    benchmark_provider_module,
+                    "all_gather_object",
+                    side_effect=lambda entry, process_group_name, peers=peers: [
+                        entry,
+                        peers[len(exchange.mock_calls) - 1],
+                    ],
+                ) as exchange,
+                patch.object(
+                    benchmark_provider_module, "_triton_compile", return_value=None
+                ),
+                patch.object(
+                    search.benchmark_provider,
+                    "fresh_benchmark_args",
+                    side_effect=copies,
+                ) as made,
+                self.assertRaises(type(copies[-1]))
+                if copies[-1] is fault or group is None
+                else contextlib.nullcontext(),
+            ):
+                result = search.benchmark_provider._benchmark_function(
+                    Config(block_sizes=[1]), launch
+                )
+                self.assertEqual(result, math.inf)
+            self.assertEqual(
+                exchange.mock_calls,
+                [call(entry, process_group_name=group) for entry in told],
+            )
+            self.assertEqual(made.call_count, len(copies))
+            launch.assert_not_called()
+
+    def test_a_failed_copy_keeps_no_memory(self) -> None:
+        # Its frames held what it had copied, in a cycle with the search's, until the
+        # next collection, and the next config failed to copy as well. So did those of
+        # an error that was being handled.
+        kept = []
+
+        def fail() -> None:
+            part = torch.zeros(4)
+            kept.append(weakref.ref(part))
+            try:
+                raise RuntimeError("no block of this size")
+            except RuntimeError:
+                raise torch.OutOfMemoryError("CUDA out of memory") from None
+
+        search = mock_search(Settings(autotune_log_level=logging.CRITICAL))
+        search.kernel.env.process_group_name = "group"
+        gc.disable()
+        self.addCleanup(gc.enable)
+        with (
+            patch.object(
+                benchmark_provider_module.dist, "is_initialized", return_value=True
+            ),
+            patch.object(
+                benchmark_provider_module,
+                "all_gather_object",
+                side_effect=lambda entry, process_group_name: [entry],
+            ),
+            patch.object(search.benchmark_provider, "fresh_benchmark_args", fail),
+        ):
+            search.benchmark_provider._benchmark_function(
+                Config(block_sizes=[1]), Mock()
+            )
+        self.assertIsNone(kept[0]())
+
+    def test_a_compile_error_that_cannot_change_is_a_failed_config(self) -> None:
+        # Its attributes are read-only. The other ranks have agreed to go on by then.
+        @dataclasses.dataclass(frozen=True)
+        class Refusal(RuntimeError):
+            reason: str
+
+        search = mock_search(Settings(autotune_log_level=logging.CRITICAL))
+        with (
+            patch.object(
+                benchmark_provider_module.dist, "is_initialized", return_value=True
+            ),
+            patch.object(
+                benchmark_provider_module, "_triton_compile", return_value=Refusal("no")
+            ),
+        ):
+            result = search.benchmark_provider._benchmark_function(
+                Config(block_sizes=[1]), Mock()
+            )
+        self.assertEqual(result, math.inf)
+        self.assertEqual(search._autotune_metrics.num_compile_failures, 1)
+
+    def test_a_callable_that_raises_beside_torch_distributed_is_skipped(self) -> None:
+        # As in the benchmark worker, which does not run there.  Such an error of a
+        # kernel's own code ends the search, also on a backend that compiles nothing
+        # ahead.
+        for launcher in (False, True):
+            search = mock_search(
+                Settings(autotune_log_level=logging.CRITICAL),
+                takes_launcher=launcher,
+            )
+            search.config_spec.backend.supports_precompile = lambda: False
+            with (
+                self.subTest(takes_launcher=launcher),
+                patch("torch.accelerator.synchronize"),
+                patch.object(
+                    benchmark_provider_module.dist, "is_initialized", return_value=True
+                ),
+                self.assertRaisesRegex(TritonError, "no such tile")
+                if launcher
+                else contextlib.nullcontext(),
+            ):
+                result = search.benchmark_provider._benchmark_function(
+                    Config(block_sizes=[1]), Mock(side_effect=NameError("no such tile"))
+                )
+                self.assertEqual(result, math.inf)
+                self.assertEqual(search._autotune_metrics.num_compile_failures, 1)
 
     def test_a_failed_precompile_past_the_budget_cut_stays_a_compile_failure(
         self,

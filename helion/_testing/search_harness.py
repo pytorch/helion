@@ -82,6 +82,8 @@ def mock_kernel(settings: Settings, **attrs: object) -> SimpleNamespace:
         to_triton_code=lambda config: "code",
         maybe_log_repro=lambda log_func, args, config=None: None,
         supports_subprocess_benchmark=lambda: False,
+        takes_launcher=True,
+        reaches_past_its_arguments=False,
     )
     vars(kernel).update(attrs)
     return kernel

@@ -95,6 +95,7 @@ from .._compiler.host_function import repro_symbol_value
 from .._compiler.inductor_lowering_extra import patch_inductor_lowerings
 from .._compiler.kernel_compiler import KernelCompiler
 from .._compiler.loop_dependency_checker import _storage_id
+from .._compiler.loop_dependency_checker import reaches_past_arguments
 from .._compiler.loop_dependency_checker import written_storage_ids
 from .._compiler.output_code_utils import needs_kernel_scope
 from .._compiler.output_code_utils import scope_kernel_globals
@@ -7546,6 +7547,14 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
     @property
     def takes_other_tensor_objects(self) -> bool:
         return self.host_function is not None
+
+    @functools.cached_property
+    def reaches_past_its_arguments(self) -> bool:
+        host = self.host_function
+        if host is None:
+            return False
+        with self.env, host:
+            return reaches_past_arguments(host.device_ir)
 
     def possibly_written_arg_indices(self, args: Sequence[object]) -> frozenset[int]:
         """``written_arg_indices``, or every position if the host code may write an

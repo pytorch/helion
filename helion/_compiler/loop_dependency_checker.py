@@ -480,6 +480,26 @@ def written_storage_ids(ir: DeviceIR) -> set[int]:
     }
 
 
+def reaches_past_arguments(ir: DeviceIR) -> bool:
+    """Whether a launch of the device code may wait for another rank's
+    (``hl.remote_barrier``, ``hl.make_async_remote_copy``) or write memory that no
+    argument holds, which device pointers lead to: those of a stack tensor, or the
+    operands of inline assembly with an effect (``st.global.u32 [$1], 0;``)."""
+    from ..language.distributed_ops import make_async_remote_copy
+    from ..language.distributed_ops import remote_barrier
+    from ..language.inline_asm_ops import inline_asm_elementwise
+
+    return any(
+        node.target is not inline_asm_elementwise or is_impure_node(node)
+        for info in ir.graphs
+        for target in (remote_barrier, make_async_remote_copy, inline_asm_elementwise)
+        for node in info.graph.find_nodes(op="call_function", target=target, sort=False)
+    ) or any(
+        _THROUGH_POINTERS in graph_accesses(ir.graphs, root_id).writes().storages()
+        for root_id in ir.root_ids
+    )
+
+
 def implicit_index_reads(node: Node, host: HostFunction) -> Iterator[torch.Tensor]:
     """Rank-zero host tensors an indexed memory operation loads as coordinates
     (``memory_effects``' coordinate reads; ``host`` is the current one)."""

@@ -11674,6 +11674,41 @@ inputs with two seeds, six element layouts and three loop layouts.
   architecture. Judging that takes a machine with two.
 - Pinned by: none.
 
+## autotune-with-a-process-group-compiles-through-triton
+
+- Area: autotuning after `torch.distributed.init_process_group`, on every backend
+  whose kernels do not compile through Triton (CuTe, Pallas, Metal, FlyDSL), of
+  - a kernel with a process group: one that it names (`hl.ProcessGroupName`), or that
+    of all ranks, which a kernel gets with a symmetric-memory argument, with
+    `distributed=True` or `HELION_DISTRIBUTED=1`, and every kernel gets on a PyTorch
+    without `torch.distributed._symmetric_memory.is_symm_mem_tensor`;
+  - a kernel with `hl.remote_barrier`, `hl.make_async_remote_copy`, a store through
+    `hl.stacktensor_like`, or inline assembly with an effect.
+- What is wrong: the search ends in `NoConfigFound` before it launches the kernel:
+
+      dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+
+      @helion.kernel(backend="cute")
+      def double(x, group: hl.ProcessGroupName):
+          out = torch.empty_like(x)
+          for tile in hl.tile(x.size(0)):
+              out[tile] = x[tile] * 2
+          return out
+
+      double(torch.ones(256, device="cuda"), dist.group.WORLD.group_name)
+
+  With Triton the ranks compile each config ahead of its launch, and one that fails on
+  a rank is skipped on all.
+- Since: on `main` when this entry was added.
+- Why deferred: without that step a rank learns of its own failure in the launch only,
+  while the others wait for it in the next exchange. They need another way to agree
+  on a failed config, in each of the search's steps that launches one. For a kernel
+  that writes through pointers see `autotune-runs-store-through-device-pointers`.
+- Pinned by: `test_a_kernel_is_tuned_in_a_program_with_torch_distributed`
+  (`test_autotuner_compile_ahead.py`) and
+  `test_a_launch_that_a_rank_must_not_make_alone_is_refused`
+  (`test_precompile_shim.py`).
+
 ## autotune-baseline-fn-leaves-a-written-argument-alone
 
 - Area: autotuning with `autotune_baseline_fn`, on every backend, where the

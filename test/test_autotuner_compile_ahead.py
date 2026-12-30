@@ -3,6 +3,8 @@ and the configs are timed as their workers finish."""
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import os
 import time
 from types import SimpleNamespace
@@ -12,14 +14,19 @@ from unittest.mock import patch
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.distributed._symmetric_memory as symm_mem
 
 import helion
 from helion._testing import DEVICE
+from helion._testing import _get_backend
 from helion._testing import onlyBackends
 from helion._testing import skipIfRefEager
+from helion.autotuner.random_search import RandomSearch
 from helion.autotuner.render_pool import CudaDeviceFacts
 from helion.autotuner.render_pool import RenderAhead
 from helion.exc import BackendUnsupported
+from helion.exc import NoConfigFound
 import helion.language as hl
 from helion.runtime.cute import occupancy
 from helion.runtime.cute import paged_partition
@@ -181,6 +188,49 @@ def test_the_timing_process_loads_what_the_worker_compiled(tmp_path: Path) -> No
     x, scale = args
     torch.testing.assert_close(out, x * scale)
     torch.testing.assert_close(total, x.float().sum(-1))
+
+
+def _doubled(x: torch.Tensor) -> torch.Tensor:
+    x.add_(1)
+    out = torch.empty_like(x)
+    for t in hl.tile(x.size(0)):
+        out[t] = x[t] * 2
+    return out
+
+
+@pytest.mark.slow
+@skipIfRefEager("searches on the device")
+@onlyBackends(["triton", "cute"])
+@pytest.mark.skipif(
+    not hasattr(symm_mem, "is_symm_mem_tensor"),
+    reason="without it every kernel gets the process group of all ranks",
+)
+@pytest.mark.cuda
+@pytest.mark.parametrize("distributed", [False, True])
+def test_a_kernel_is_tuned_in_a_program_with_torch_distributed(
+    distributed: bool,
+) -> None:
+    """Also one with host code that writes its argument. A kernel with a process group
+    is refused where a config cannot be compiled ahead of its launch."""
+    refused = distributed and _get_backend() == "cute"
+    x = torch.zeros(256, device=DEVICE)
+    dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    try:
+        with (
+            pytest.raises(NoConfigFound, match="'cute' backend cannot")
+            if (refused)
+            else contextlib.nullcontext()
+        ):
+            out = helion.kernel(
+                _doubled,
+                distributed=distributed,
+                autotuner_fn=functools.partial(RandomSearch, count=2),
+            )(x)
+    finally:
+        dist.destroy_process_group()
+    if not refused:
+        assert x.tolist() == [1.0] * 256
+        assert out.tolist() == [2.0] * 256
 
 
 @pytest.mark.cpu_only
