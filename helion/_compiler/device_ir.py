@@ -112,6 +112,7 @@ from .inductor_lowering_extra import INTEGER_POWER_SCALAR
 from .inductor_lowering_extra import HostScalarCheck
 from .inductor_lowering_extra import host_number_read_in
 from .inductor_lowering_extra import in_place_overload
+from .infinity_comparisons import drop_ruled_out_infinities
 from .logical_reduction_dims import install_logical_reduction_decompositions
 from .matmul_utils import tensor_matmul_replacement
 from .matmul_utils import torch_matmul_replacement
@@ -6633,6 +6634,7 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
         from ..language.random_ops import rewrite_implicit_random_ops
 
         drop_written_bounds(graph.graph for graph in device_ir.graphs)
+        drop_ruled_out_infinities(device_ir)
         # Resolve source-level sizes before RNG lowering introduces internal
         # size queries that identify physical tile coordinates.
         extents = restate_reduction_extents()
