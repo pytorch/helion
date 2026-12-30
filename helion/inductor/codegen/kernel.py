@@ -65,6 +65,7 @@ from ..support import indexes_with_int32
 from ..support import names_rdim
 from ..support import split_k_reduction
 from ..support import splits_partials_sum
+from ..support import stays_in_storage
 from ..support import storage_range
 from .bucketize import search_lookahead
 from .overrides import HelionOverrides
@@ -1536,19 +1537,25 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         the splits, on the grid, and tile_x over the x of a split, in a loop.
         Index x is x % split of split x // split, so an index reads
         x = split * tile_y + tile_x (tile_index()): the rdim at x of an [x, r]
-        tensor is in0[tile_y, tile_x, :], in its [splits, split, r] view."""
-        xnumel, split = self.numels["x"], self.rsplit_size
-        if xnumel % split:
-            raise AssertionError(f"a split of {split} does not divide x of {xnumel}")
+        tensor is in0[tile_y, tile_x, :], in its [splits, split, r] view.
+
+        With a split that does not divide x there is no such view. Then tile_y
+        holds the x of a split, tile_x runs over those (codegen_split_x()), and
+        the rdim at x is in0[tile_x, :], as in a kernel of the reduction over r
+        alone."""
+        split = self.rsplit_size
+        if self.numels["x"] % split:
+            return
         self.axes = ("y", "x", "r0_")
         self.outer_axes = ("y", "x")
         self.symbols["y"] = sympy.Symbol("ysplit", integer=True, nonnegative=True)
-        self.extents = {
-            "y": xnumel // split,
-            "x": sympy.Integer(split),
-            "r0_": self.numels["r0_"],
-        }
+        self.extents |= {"y": self.x_splits(), "x": sympy.Integer(split)}
         self.tile_ranges = {self.symbols[a]: self.extents[a] for a in self.axes}
+
+    def x_splits(self) -> sympy.Expr:
+        """How many splits of x a mix-order reduction has (split_x()). The last one
+        can be shorter."""
+        return (self.numels["x"] + self.rsplit_size - 1) // self.rsplit_size
 
     def note_unit_strides(self, index: sympy.Expr, itemsize: int) -> None:
         """Keep the element size, `itemsize` bytes, of a tensor that `index`
@@ -2387,13 +2394,10 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         )
         # The storage size can be symbolic, e.g. x[0] @ w with x [s, 40, 72] and a
         # dynamic s: end = 2879 < 2880 * s holds since s >= 2.
-        sizevars = V.graph.sizevars
-        first, stop = storage_range(buffer)
         if (
-            not sizevars.statically_known_geq(offset, first)
-            or any(stride < 0 for stride in strides)
-            or not sizevars.statically_known_lt(end, stop)
-            or not sizevars.statically_known_equals(index, expected)
+            any(stride < 0 for stride in strides)
+            or not stays_in_storage(buffer, offset, end)
+            or not V.graph.sizevars.statically_known_equals(index, expected)
         ):
             return None
         return self.view(buffer, sizes, strides, offset)
@@ -3364,20 +3368,43 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                     ...
                     part0 = part0 + torch.sum(tmp25, 1)
                 ws[0, tile_y, :] = part0
+        and over 100003 of them, which no split divides:
+            split = hl.register_block_size(64, 64)
+            for tile_y in hl.tile(100003, block_size=split):
+                rdim = hl.zeros([tile_y, 512]).size(1)
+                part0 = hl.zeros([rdim], dtype=torch.float32)
+                for tile_x in hl.tile(tile_y.begin, tile_y.end):
+                    ...
+                    part0 = part0 + torch.sum(tmp11, 0)
+                ws[0, tile_y.id, :] = part0
+        One block of tile_y is one split there. Registered, it stays one of the
+        two tiles of the loop nest to the autotuner, with one size for every
+        config: CuTe has no staged layouts beside
+            for tile_y in hl.tile(100003, block_size=64):
         Helion reduces only the x a partial tile_x holds: torch.sum over a
         tile's dim masks the lanes past its end."""
         rdim = self.rdim_code()  # before codegen_rdim(), as it can name rdim
-        shape = self.value_shape(["y", "x", "r0_"])
-        code.writeline(f"for tile_y in hl.tile({self.extents['y']}):")
+        shape = self.value_shape(self.axes)
+        dim = shape.index("tile_x")
+        split = self.rsplit_size
+        if "y" in self.symbols:
+            splits, rows = f"hl.tile({self.x_splits()})", f"hl.tile({split})"
+            lead, row = "tile_y, ", "tile_y"
+        else:
+            code.writeline(f"split = hl.register_block_size({split}, {split})")
+            splits = f"hl.tile({self.numels['x']}, block_size=split)"
+            rows = "hl.tile(tile_y.begin, tile_y.end)"
+            lead, row = "", "tile_y.id"
+        code.writeline(f"for tile_y in {splits}:")
         with code.indent():
             self.codegen_rdim(code, "tile_y")
             for index, partial in enumerate(self.saved_partial_accumulate):
                 if partial.reduction_type == "sum":
-                    line = f"hl.zeros([tile_y, {rdim}], dtype=torch.float32)"
+                    line = f"hl.zeros([{lead}{rdim}], dtype=torch.float32)"
                 else:
-                    line = f"hl.full([tile_y, {rdim}], 1.0, dtype=torch.float32)"
+                    line = f"hl.full([{lead}{rdim}], 1.0, dtype=torch.float32)"
                 code.writeline(f"part{index} = {line}")
-            code.writeline(f"for tile_x in hl.tile({self.extents['x']}):")
+            code.writeline(f"for tile_x in {rows}:")
             with code.indent():
                 code.splice(self.body)
                 for index, partial in enumerate(self.saved_partial_accumulate):
@@ -3390,10 +3417,10 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                     fn = REDUCTION_FUNCTIONS[partial.reduction_type]
                     combine = "+" if partial.reduction_type == "sum" else "*"
                     code.writeline(
-                        f"part{index} = part{index} {combine} torch.{fn}({term}, 1)"
+                        f"part{index} = part{index} {combine} torch.{fn}({term}, {dim})"
                     )
             for index in range(len(self.saved_partial_accumulate)):
-                code.writeline(f"ws[{index}, tile_y, :] = part{index}")
+                code.writeline(f"ws[{index}, {row}, :] = part{index}")
 
     def kernel_args(self) -> list[HelionTensorArg]:
         """Inputs, then outputs whose stores were not removed."""
@@ -3524,7 +3551,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             (workspace,) = self.args.workspace_args
             dims = (
                 len(self.saved_partial_accumulate),
-                self.extents["y"],
+                self.x_splits(),
                 self.numels["r0_"],
             )
             args.append(f"{workspace.outer_name}.view{dims}")
@@ -4636,11 +4663,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
     def in_range(self, buffer: IRNode, index: sympy.Expr) -> bool:
         """Whether a direct `index` is within `buffer`'s storage on every lane."""
         bound = bound_sympy(index, self.value_ranges(self.symbols))
-        sizevars = V.graph.sizevars
-        first, end = storage_range(buffer)
-        return sizevars.statically_known_geq(
-            bound.lower, first
-        ) and sizevars.statically_known_lt(bound.upper, end)
+        return stays_in_storage(buffer, bound.lower, bound.upper)
 
     def load_mask(
         self, axes: Sequence[str], unproven: bool

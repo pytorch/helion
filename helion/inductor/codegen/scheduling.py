@@ -1013,13 +1013,13 @@ class HelionScheduling(SIMDScheduling):
         of one [x, r] array (can_fuse_mix_order(), or
         HelionChoices.mix_order_reductions() before PyTorch 2.17):
         SIMDScheduling's codegen, with Helion's split of x (mix_order_split(),
-        a divisor of x, whose view [splits, split, r] the kernel indexes) in
-        place of its search over powers of two. The kernel tiles the splits
-        (tile_y) and loops over the x of a split (tile_x), reading each rdim as
-        one block; it sums the terms of the reduction over x across its split
-        into a partial, which it writes to a workspace that the wrapper reduces
-        over the splits. For RMSNorm's
-        backward over [1152000, 512]:
+        a divisor of x if one fits, whose view [splits, split, r] the kernel
+        then indexes) in place of its search over powers of two. The kernel
+        tiles the splits (tile_y) and loops over the x of a split (tile_x),
+        reading each rdim as one block; it sums the terms of the reduction over
+        x across its split into a partial, which it writes to a workspace that
+        the wrapper reduces over the splits. For RMSNorm's backward over
+        [1152000, 512]:
             for tile_y in hl.tile(9000):
                 rdim = hl.zeros([tile_y, 512]).size(1)
                 part0 = hl.zeros([tile_y, rdim], dtype=torch.float32)
@@ -1044,8 +1044,6 @@ class HelionScheduling(SIMDScheduling):
         device = node.node1.get_device()
         assert device is not None
         split = mix_order_split(int(numel), device)
-        if split is None:
-            raise AssertionError(f"no split of an x of {numel}")
         # The kernel no longer sees where the reductions over x store.
         if MIX_ORDER_FINISHES and not MIX_ORDER_LAYOUTS:
             self.partial_orders = {

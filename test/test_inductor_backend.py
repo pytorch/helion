@@ -363,13 +363,14 @@ def kernel(in_out0: torch.Tensor, out0: torch.Tensor) -> None:
 """
 
 
-def pin_blocks(r_block: int):
+def pin_blocks(r_block: int, **short_split):
     """A patch of helion.kernel that pins each kernel's blocks: 1 for its outer
     tiles and r_block for the tile of each inner loop (tile_r, or a mix-order
     kernel's tile_x). A split's first kernel tiles its x and
     chunks of R,
         for tile_y, tile_x in hl.tile([8, 64]):
-    its second kernel x alone."""
+    its second kernel x alone. `short_split` pins more options of a mix-order kernel
+    whose last split is shorter."""
     kernel = helion.kernel
 
     def pinned(fn=None, **kwargs):
@@ -378,7 +379,9 @@ def pin_blocks(r_block: int):
         source = inspect.getsource(fn)
         outer, *inner = re.findall(r"for (.*) in hl\.tile\(", source)
         blocks = [1] * (outer.count(",") + 1) + [r_block] * len(inner)
-        return kernel(fn, config=helion.Config(block_sizes=blocks), **kwargs)
+        more = short_split if "tile_y.id" in source else {}
+        config = helion.Config(block_sizes=blocks, **more)
+        return kernel(fn, config=config, **kwargs)
 
     return patch("helion.kernel", pinned)
 
@@ -1086,20 +1089,24 @@ class InductorBackendTestCase(TestCase):
         self.enterContext(split_as_on_gb300())
         for x, r in shapes:
             split = mix_order_split(x, torch.device(DEVICE))
-            loop_of_rows = f"for tile_x in hl.tile({split}):"
+            tile, row, at = f"hl.tile({split})", "tile_y, tile_x", "tile_y"
+            if x % split:
+                tile = "hl.tile(tile_y.begin, tile_y.end)"
+                row, at = "tile_x", "tile_y.id"
+            loop_of_rows = f"for tile_x in {tile}:"
             with self.subTest(x=x, r=r):
                 args = ints(x, r), ints(r)
                 own, chosen = self.compile_as_searched(fn, *args, backend=backend)
-                self.assertNotIn("ws[1, tile_y, :] = part1", "\n".join(own))
-                (loop,) = (s for s in chosen if "ws[1, tile_y, :] = part1" in s)
+                self.assertNotIn("part1", "\n".join(own))
+                (loop,) = (s for s in chosen if f"ws[1, {at}, :] = part1" in s)
                 self.assertIn(loop_of_rows, loop)
-                self.assertIn("out0[tile_y, tile_x, :] = ", loop)
+                self.assertIn(f"out0[{row}, :] = ", loop)
                 (casts,) = (s for s in chosen if ".to(torch.bfloat16)" in s)
                 self.assertIn("out1[tile_x] = ", casts)
             with self.subTest(x=x, r=r, apart=True):
                 args = ints(x, 48), ints(x, 1), ints(x, 1), ints(x, r)
                 _, chosen = self.compile_as_searched(apart, *args, backend=backend)
-                (loop,) = (s for s in chosen if "ws[0, tile_y, :] = part0" in s)
+                (loop,) = (s for s in chosen if f"ws[0, {at}, :] = part0" in s)
                 self.assertIn(loop_of_rows, loop)
 
     def compile_as_searched(self, fn, *args, **options):
@@ -3923,9 +3930,10 @@ class TestInductorCute(InductorBackendTestCase):
         self.check_fusion_orders("cute")
 
     def test_sums_in_loop(self):
-        # CuTe refuses the default blocks of such a loop.
-        with pin_blocks(1):
-            self.check_sums_in_loop("cute", (24576, 384), (42875, 384))
+        # CuTe refuses the default blocks of such a loop and most random configs.
+        staged = {"num_threads": [1, 1, 192], "cute_reduction_schedule": "pipelined"}
+        with pin_blocks(1, **staged):
+            self.check_sums_in_loop("cute", (24576, 384), (42875, 384), (24593, 384))
 
     def test_mix_order_result_order(self):
         self.check_mix_order_result_order("cute")
@@ -6675,7 +6683,8 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
         # No long rows: Triton needs minutes for this loop over blocks of rows of 512
         # values.
         with pin_blocks(1):
-            self.check_sums_in_loop("triton", (2**18, 32), (7 * 35**3, 32))
+            shapes = (2**18, 32), (7 * 35**3, 32), (2**18 + 3, 32)
+            self.check_sums_in_loop("triton", *shapes)
 
     def test_mix_order_result_order(self):
         with pin_blocks(8):

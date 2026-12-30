@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import re
 from typing import TYPE_CHECKING
 from unittest import mock
@@ -10,7 +11,13 @@ from unittest import mock
 import pytest
 import torch
 
+import helion
 from helion._compat import requires_torch_version
+from helion._testing import skipUnlessBackends
+from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import cpu_target
+from helion._testing.cute_resident_reductions import staged_tensors
+from helion._testing.cute_source import function_from_ast
 from helion._testing.inductor_cpu import cuda_tensor
 from helion._testing.inductor_cpu import fake_cuda
 from helion._testing.inductor_cpu import helion_output_code
@@ -29,12 +36,15 @@ from torch._inductor.scheduler import Scheduler
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
 
+from helion.inductor import config as inductor_backend_config
 from helion.inductor import fusion_plan
 from helion.inductor import mix_order
 from helion.inductor.choices import HelionChoices
 from helion.inductor.choices import is_split
+from helion.inductor.fx_passes.post_grad import HelionPostGradPass
 from helion.inductor.support import MIX_ORDER_FINISHES
 from helion.inductor.support import mix_order_split
+import helion.language as hl
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -46,10 +56,14 @@ X, R = 65536, 384
 # Rows that Inductor's own pairs do not take, as no power of two divides 35**3. So a loop
 # over them comes from join_sums_over_x().
 ODD = 42875
+# Rows that no split divides
+PRIME = 65537
 
 
 @pytest.fixture(autouse=True)
-def _stock_inductor_fusion() -> Iterator[None]:
+def _stock_inductor_fusion(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    for setting in ("HELION_INDEX_DTYPE", "HELION_DISABLE_AUTOTUNER_HEURISTICS"):
+        monkeypatch.delenv(setting, raising=False)
     with stock_inductor_fusion():
         yield
 
@@ -58,7 +72,7 @@ def _mixed(fn: Callable[..., object], *args: torch.Tensor, **options) -> list[st
     """The kernels of a searched graph that run sums over x in the loop of a sum over
     r."""
     options = {"autotune_effort": "full", **options}
-    return [s for s in helion_sources(fn, *args, **options) if "ws[0, tile_y, :]" in s]
+    return [s for s in helion_sources(fn, *args, **options) if "ws[0, tile_y" in s]
 
 
 def _all_loops_pay():
@@ -287,22 +301,202 @@ def test_two_loops_take_a_sum_each() -> None:
         (200020, 20),
         # The largest divisor of 35**3 from 32 down to 16
         (42875, 25),
-        # 65537 is prime.
-        (65537, None),
+        (PRIME, 32),
     ],
 )
-def test_the_split_divides_x(x: int, split: int | None) -> None:
+def test_a_split_divides_x_where_one_can(x: int, split: int) -> None:
     # For each of the 8 * 152 splits that a GB300 runs at once, 32 to 63 rows
     with fake_cuda():
         assert mix_order_split(x, torch.device("cuda")) == split
-    kernels = _mixed(_scaled, cuda_tensor(x, R))
-    assert [f"hl.tile({split}):" in kernel for kernel in kernels] == [True] * bool(
-        split
-    )
-    # Inductor's own run takes no other split than a power of two.
+    (kernel,) = _mixed(_scaled, cuda_tensor(x, R))
+    divides = x % split == 0
+    assert (f"for tile_x in hl.tile({split}):" in kernel) is divides
+    # Inductor's own run takes no other split than a power of two that divides x.
     with mock.patch.object(fusion_plan, "_has_orders", lambda nodes: False):
         pair = _mixed(lambda x: (x.sum(0), x.sum(1)), cuda_tensor(x, R))
-    assert bool(pair) is (split in (16, 32))
+    assert bool(pair) is (divides and split in (16, 32))
+
+
+@pytest.mark.parametrize("backend", ["cute", "triton"])
+def test_the_last_split_of_other_rows_is_shorter(backend: str) -> None:
+    (kernel,) = _mixed(_scaled, cuda_tensor(PRIME, R), backend=backend)
+    assert kernel.endswith("""\
+    split = hl.register_block_size(32, 32)
+    for tile_y in hl.tile(65537, block_size=split):
+        rdim = hl.zeros([tile_y, 384]).size(1)
+        part0 = hl.zeros([rdim], dtype=torch.float32)
+        for tile_x in hl.tile(tile_y.begin, tile_y.end):
+            tmp0 = in0[tile_x, :]
+            tmp1 = torch.sum(tmp0, -1)
+            tmp2 = tmp1.reshape([tile_x, 1])
+            tmp3 = tmp0 * tmp2
+            out0[tile_x, :] = tmp3
+            part0 = part0 + torch.sum(tmp3, 0)
+        ws[0, tile_y.id, :] = part0
+""")
+
+
+def test_the_shorter_split_has_partials_of_its_own() -> None:
+    # 65537 rows are 2048 splits of 32 and one of a single row. A view of 2048 would have
+    # no place for the partials of the last one.
+    loops = []
+
+    def recording(pair, finished):
+        launches = [*mixed(pair, finished)]
+        loops.append(sum(launches, fusion_plan.Traffic()))
+        yield from launches
+
+    mixed = fusion_plan._mixed_launches
+    with mock.patch.object(fusion_plan, "_mixed_launches", recording):
+        code = helion_output_code(
+            _scaled, cuda_tensor(PRIME, R), autotune_effort="full"
+        )
+    assert "workspace_0.view(1, 2049, 384)" in code
+    # The loop loads x and stores y and the partials. Another launch adds those up.
+    row = R * torch.float32.itemsize
+    assert loops[-1] == fusion_plan.Traffic((2 * PRIME + 2 * 2049 + 1) * row, 2)
+
+
+@skipUnlessBackends(["cute"])
+def test_a_search_of_other_rows_starts_from_layouts_that_compile() -> None:
+    # CuTe refuses the reference config of such a loop, so the seeds have to fit it.
+    (source,) = _mixed(_scaled, cuda_tensor(200003, R), backend="cute")
+    (function,) = (
+        node for node in ast.parse(source).body if isinstance(node, ast.FunctionDef)
+    )
+    names = {"torch": torch, "helion": helion, "hl": hl}
+    kernel = function_from_ast(function, names, "<sums over x and r>")
+    x, ws = torch.empty(200003, R), torch.empty(1, 1563, R)
+    with cpu_target():
+        bound = cpu_bind(kernel, (x, torch.empty_like(x), ws))
+        seeds = bound.config_spec.create_config_generation().seed_flat_config_pairs()
+        assert len(seeds) > 4
+        assert staged_tensors(bound.to_code(seeds[0][1])) == {"in0"}
+        # A longer block from elsewhere would leave rows of ws as they were.
+        longer = helion.Config.from_dict(seeds[0][1].config | {"block_sizes": [256, 1]})
+        assert bound.config_spec.normalized_config(longer).block_sizes == [128, 1]
+
+
+def _adds_at_a_computed_index(x, t):
+    return _add_rows(x, t, torch.arange(len(x), device=x.device) + 7)
+
+
+def _sums_overlapping_rows(x):
+    s = x.sum(-1, keepdim=True)
+    return s, (x * s).sum(0)
+
+
+def _sums_overlapping_rows_of_a_view(x):
+    return _sums_overlapping_rows(x.view(-1).unfold(0, 4096, 2048))
+
+
+def _sums_rows_from_last_to_first(x):
+    return _scaled(x.flip(0))
+
+
+def _sums_rows_behind_a_pad(x):
+    return _scaled(torch.nn.functional.pad(x[:-1], (0, 0, 1, 0)))
+
+
+def _sums_rows_ahead_of_a_pad(x):
+    end = x.view(-1)[-65536 * 4096 :].view(65536, 4096)
+    return _scaled(torch.nn.functional.pad(end, (0, 1, 0, 1)))
+
+
+def _sums_rows_times_one_value_each(x):
+    # The 257 values of w[i] are one for each of 257 rows, and not a row.
+    y, w = x.view(331, 257, 257).flip(1), x[:331]
+    y = y * (y.sum(-1, keepdim=True) * w[..., None])
+    return y, y.sum((0, 1))
+
+
+def _sums_rows_of_a_long_table(x):
+    # 524,293 rows of 4,096 values, each of which overlaps the next.
+    table = x.view(-1).unfold(0, 4096, 2048)
+    y = x * (x + table[x[:, 0].long()]).sum(-1, keepdim=True)
+    return y, y.sum(0)
+
+
+def _sums_rows_far_apart(x):
+    # The argument is the first row of a storage with 2**31 elements more.
+    return _scaled(x.as_strided((65537, 4096), (32768, 1)))
+
+
+def _sums_rows_with_gaps(x):
+    return _scaled(x.view(len(x), 4, -1)[:, :, :96].flatten(1))
+
+
+@pytest.mark.parametrize(
+    ("fn", "rows", "columns", "backends"),
+    [
+        (_scaled, 169343, 129, ("cute", "triton")),
+        # Rows this short stay apart, whatever their dtype.
+        (_scaled, 169343, 128, ("triton",)),
+        # No array is loaded as in0[tile_x, :].
+        (_sums_rows_with_gaps, PRIME, 400, ("triton",)),
+        (_sums_rows_from_last_to_first, PRIME, 4097, ("triton",)),
+        (_sums_rows_behind_a_pad, PRIME, 4097, ("triton",)),
+        (_sums_rows_ahead_of_a_pad, PRIME, 4097, ("triton",)),
+        (_sums_rows_times_one_value_each, 85067, 257, ("triton",)),
+        # x of [524309, 4096] has more than 2**31 elements.
+        (_scaled, 524287, 4096, ("cute", "triton")),
+        (_scaled, 524309, 4096, ("triton",)),
+        # Here x itself has, and its storage half as many.
+        (_sums_overlapping_rows, 524309, 4096, ("triton",)),
+        (_sums_overlapping_rows_of_a_view, 524310, 2048, ("triton",)),
+        # Here the table has, and x half as many.
+        (_sums_rows_of_a_long_table, 262147, 4096, ("triton",)),
+        # Here the rows of x are 2**15 apart, and the last starts 2**31 behind the first.
+        (_sums_rows_far_apart, PRIME, 4096, ("triton",)),
+        (_adds_at_a_computed_index, PRIME, R, ("triton",)),
+    ],
+)
+def test_cute_takes_other_splits_only_where_it_has_staged_layouts(
+    fn, rows: int, columns: int, backends: tuple[str, ...]
+) -> None:
+    """For bf16 rows of 128 values or fewer, one loop is mostly no faster than separate
+    kernels. The other loops that CuTe declines have no start config, but for the rows
+    with gaps, and it compiles at most 3 of 120 random configs of each."""
+    x = cuda_tensor(rows, columns)
+    if fn is _sums_overlapping_rows:
+        x = cuda_tensor(rows + 1, columns // 2).as_strided(x.shape, (columns // 2, 1))
+    if fn is _sums_rows_far_apart:
+        x = cuda_tensor((rows - 1) * 32768 + columns)[:columns]
+    args = (x,)
+    if fn is _adds_at_a_computed_index:
+        args = (x, cuda_tensor(rows + 7, columns))
+    with inductor_config.patch(assert_indirect_indexing=False):
+        for backend in ("cute", "triton"):
+            assert bool(_mixed(fn, *args, backend=backend)) is (backend in backends)
+
+
+@pytest.mark.parametrize(
+    ("setting", "value", "joined"),
+    [
+        ("HELION_INDEX_DTYPE", "int32", True),
+        # Neither leaves a start config that compiles.
+        ("HELION_INDEX_DTYPE", "int64", False),
+        ("HELION_DISABLE_AUTOTUNER_HEURISTICS", "1", False),
+    ],
+)
+def test_cute_takes_other_splits_only_under_settings_with_staged_layouts(
+    monkeypatch: pytest.MonkeyPatch, setting: str, value: str, joined: bool
+) -> None:
+    def key(backend: str) -> object:
+        with (
+            inductor_config.patch(cuda_backend="helion"),
+            inductor_backend_config.patch(backend=backend),
+        ):
+            return HelionPostGradPass(None).uuid()
+
+    default = {backend: key(backend) for backend in ("cute", "triton")}
+    monkeypatch.setenv(setting, value)
+    x = cuda_tensor(PRIME, R)
+    assert bool(_mixed(_scaled, x, backend="cute")) is joined
+    assert _mixed(_scaled, x, backend="triton")
+    # The graph cache would give another process the plan of this one.
+    assert (key("cute") == default["cute"]) is joined
+    assert key("triton") == default["triton"]
 
 
 def _reads_at_another_index(x):
@@ -375,10 +569,11 @@ def _update_of_each_row(m, x):
         (_update_of_each_row, "cute"),
     ],
 )
-def test_only_the_join_pairs_the_sums_that_waited(fn, backend: str) -> None:
+@pytest.mark.parametrize("x", [ODD, PRIME])
+def test_only_the_join_pairs_the_sums_that_waited(x: int, fn, backend: str) -> None:
     # Neither reduction needs the other, so Inductor's check would pair them once the
     # sum over x stops waiting. It has fewer conditions than join_sums_over_x().
-    args = cuda_tensor(ODD, 1), cuda_tensor(ODD, R)
+    args = cuda_tensor(x, 1), cuda_tensor(x, R)
     assert not _mixed(fn, *args, backend=backend)
 
 
@@ -862,13 +1057,14 @@ def test_cute_takes_no_loop_without_fast_rows(fn, backend: str) -> None:
     assert bool(kernels) is (backend == "triton")
 
 
-def test_a_loop_loads_an_array_that_another_kernel_wrote() -> None:
+@pytest.mark.parametrize("rows", [X, PRIME])
+def test_a_loop_loads_an_array_that_another_kernel_wrote(rows: int) -> None:
     def fn(x, mask, values):
         x[mask] = values
         return _scaled(x)
 
-    args = cuda_tensor(X, R), cuda_tensor(X, R, dtype=torch.bool), cuda_tensor(1000)
-    assert _mixed(fn, *args, backend="cute")
+    mask = cuda_tensor(rows, R, dtype=torch.bool)
+    assert _mixed(fn, cuda_tensor(rows, R), mask, cuda_tensor(1000), backend="cute")
 
 
 @pytest.mark.parametrize("backend", ["cute", "triton"])
@@ -1088,6 +1284,10 @@ def _moves_the_sums(y):
         (_stores_another_turned, (X, R), "cute"),
         (_moves_its_rows, (3000, 64, 256), "cute"),
         (_moves_the_sums, (3000, 64, 256), "cute"),
+        # No split divides these, so that the last one is shorter.
+        (_stores_it_turned, (PRIME, R), "cute"),
+        (_stores_it_turned, (PRIME, R), "triton"),
+        (_moves_its_rows, (331, 263, 256), "cute"),
     ],
 )
 def test_a_loop_stores_row_after_row(fn, shape: tuple[int, ...], backend: str) -> None:
@@ -1204,8 +1404,11 @@ def _sum_over_x_needs_no_row(b, p, q, x):
 
 @pytest.mark.parametrize("backend", ["cute", "triton"])
 @pytest.mark.parametrize("fn", [_sum_over_x_needs_the_rows, _sum_over_x_needs_no_row])
-def test_cute_keeps_the_loops_inputs_apart_from_its_outputs(fn, backend: str) -> None:
-    args = (cuda_tensor(42875, r) for r in (96, 1, 1, R))
+@pytest.mark.parametrize("x", [ODD, PRIME])
+def test_cute_keeps_the_loops_inputs_apart_from_its_outputs(
+    x: int, fn, backend: str
+) -> None:
+    args = (cuda_tensor(x, r) for r in (96, 1, 1, R))
     (kernel,) = _mixed(fn, *args, backend=backend)
     assert ("in_out0" in kernel) is (backend == "triton")
 
