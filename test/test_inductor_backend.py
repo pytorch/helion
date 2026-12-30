@@ -3028,6 +3028,116 @@ class TestBucketize(InductorBackendTestCase):
         self.assertNotIn("aten.searchsorted.Tensor(", self.code)
 
 
+@skipIfNotCUDA()
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("reference mode searches no config")
+class TestForeachLists(InductorBackendTestCase):
+    """The loops of a list in one launch, at configs that a search can pick."""
+
+    def run_at(self, options, fn, *args, expected):
+        configs = []
+
+        def stand_in(bound_kernel, args, **kwargs):
+            config = bound_kernel.config_spec.default_config()
+            config.config.update(options)
+            configs.append(config)
+            return SimpleNamespace(autotune=lambda skip_cache: config)
+
+        # The kernel of the config before has the same source.
+        torch._dynamo.reset()
+        PyCodeCache.cache_clear()
+        with (
+            fresh_cache(),
+            helion_config.patch(autotune_effort="quick", tune_in_subprocess=True),
+            patch.object(tuner, "_in_tuner", True),
+            patch.object(tuner, "default_autotuner_fn", stand_in),
+        ):
+            (source,) = self.compile(
+                fn, *args, expected=expected, tol=0, backend=_get_backend()
+            )
+        self.assertEqual(len(configs), 1)
+        self.assertEqual(source.count("block_size=block_x"), 3)
+
+    @staticmethod
+    def configs():
+        if _get_backend() == "triton":
+            return [{"block_sizes": [block]} for block in (1, 64, 256)]
+        return [
+            {
+                "block_sizes": [block],
+                "num_threads": [threads],
+                "cute_vector_widths": [width],
+            }
+            for block, threads, width in ((1, 1, 1), (64, 32, 2), (256, 64, 4))
+        ]
+
+    def test_copies_of_other_lengths_and_types(self):
+        def fn(a, b, c, d, w, x, y, z):
+            torch._foreach_copy_([a, b, c, d], [w, x, y, z])
+            return a, b, c, d
+
+        # A matrix, a vector from its second element on, one element, and none, which
+        # takes no loop.
+        src = (
+            torch.randn(19, 14, device=DEVICE),
+            torch.randint(-99, 99, (133,), device=DEVICE, dtype=torch.int32)[1:],
+            torch.randn(1, device=DEVICE),
+            torch.empty(0, device=DEVICE),
+        )
+        dtypes = (torch.bfloat16, torch.float16, torch.float16, torch.float32)
+        expected = tuple(x.to(d) for x, d in zip(src, dtypes, strict=True))
+        for options in self.configs():
+            with self.subTest(**options):
+                dst = tuple(map(torch.empty_like, expected))
+                self.run_at(options, fn, *dst, *src, expected=expected)
+                self.assertEqual(dst, expected, atol=0, rtol=0)
+
+    def test_one_element_is_updated_once(self):
+        # The threads of the longer loops all load x, and the thread of its first
+        # element alone stores it.
+        def fn(x, y, z):
+            torch._foreach_add_([x, y, z], 1)
+            return x, y, z
+
+        for options in self.configs():
+            with self.subTest(**options):
+                xs = tuple(torch.zeros(n, device=DEVICE) for n in (1, 517, 4))
+                expected = tuple(map(torch.ones_like, xs))
+                self.run_at(options, fn, *xs, expected=expected)
+                self.assertEqual(xs, expected, atol=0, rtol=0)
+
+    def test_one_element_is_added_once_at_an_index(self):
+        def fn(x, y, z, out, i):
+            xs = torch._foreach_add([x, y, z], 1)
+            out.index_put_((i,), xs[0], accumulate=True)
+            return out, xs[1], xs[2]
+
+        xs = tuple(torch.zeros(n, device=DEVICE) for n in (1, 300, 4))
+        place = torch.tensor([5], device=DEVICE)
+        expected = torch.arange(300.0, device=DEVICE), *map(torch.ones_like, xs[1:])
+        expected[0][5] += 1
+        for options in self.configs():
+            with (
+                self.subTest(**options),
+                config.patch(assert_indirect_indexing=False),
+            ):
+                out = torch.arange(300.0, device=DEVICE)
+                self.run_at(options, fn, *xs, out, place, expected=expected)
+                self.assertIn("hl.atomic_add(", self.code)
+
+    def test_one_element_draws_a_number(self):
+        def fn(x, y, z):
+            xs = torch._foreach_add([x, y, z], 1)
+            return tuple(torch.rand_like(x) + x for x in xs)
+
+        xs = tuple(torch.zeros(n, device=DEVICE) for n in (1, 300, 4))
+        expected = self.stock_inductor(fn, *xs)
+        for options in self.configs():
+            with self.subTest(**options):
+                torch.manual_seed(0)
+                self.run_at(options, fn, *xs, expected=expected)
+
+
 # The CuTe lane, where CuTe DSL is installed, runs this.
 @skipIfNotCUDA()
 @onlyBackends(["cute"])

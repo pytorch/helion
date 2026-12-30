@@ -1190,6 +1190,9 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         self.lost_carries = False
         self.fold: MatmulReduction | None = kwargs.pop("fold", None)
         self.epilogue: MatmulReduction | None = kwargs.pop("matmul_reduction", None)
+        # A flat loop that shares its block size with those of other tensors, in one
+        # kernel (HelionScheduling.codegen_combo_kernel()).
+        self.shares_block: bool = kwargs.pop("shares_block", False)
         self.full_row = self.epilogue is not None and self.epilogue.persistent
         features = kwargs["features"]
         mix_order = bool(kwargs.get("mix_order_reduction"))
@@ -2111,6 +2114,11 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             if symbol in self.indirect
         }
 
+    @property
+    def is_one_of_many(self) -> bool:
+        """Whether this is a loop over one element that shares a launch."""
+        return self.shares_block and self.extents["x"] == 1
+
     def index_axes(self, index: sympy.Expr) -> list[str]:
         """The axes of `index`: those of its tile indices and of the values it
         reads (indirect_vars())."""
@@ -2949,7 +2957,10 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         self.compute.clear()
         self.stores.clear()
 
-    def codegen_kernel(self) -> str:
+    def codegen_kernel(self, *, siblings: Sequence[HelionKernel] = ()) -> str:
+        """The kernel's source. `siblings` are kernels over other tensors whose loops
+        follow this one's in the same launch, with the same parameters
+        (HelionScheduling.codegen_combo_kernel())."""
         # No buffer or kernel names, so identical schedules share one module.
         self.codegen_body()
         code = IndentedBuffer()
@@ -2994,7 +3005,19 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         result = "None" if self.partial_buffer is None else "torch.Tensor"
         code.writeline(f"def kernel({signature}) -> {result}:")
         with code.indent():
-            if self.mix_order_reduction:
+            if siblings:
+                # One block size for all of them, as they run one after the other:
+                #     block_x = hl.register_block_size(4096)
+                #     for tile_x in hl.tile(4096, block_size=block_x): ...
+                #     for tile_x in hl.tile(317, block_size=block_x): ...
+                # With one for each loop, a search over the 148 tensors of an
+                # optimizer step would have 148 axes.
+                loops = (self, *siblings)
+                longest = max(int(loop.extents["x"]) for loop in loops)
+                code.writeline(f"block_x = hl.register_block_size({longest})")
+                for loop in loops:
+                    loop.codegen_loop(code)
+            elif self.mix_order_reduction:
                 self.codegen_split_x(code)
             elif self.segment_bodies:
                 self.codegen_segment_loops(code)
@@ -3022,6 +3045,8 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         tiles = ", ".join(TILE_NAMES[axis] for axis in self.outer_axes)
         sizes = ", ".join(str(self.extents[axis]) for axis in self.outer_axes)
         sizes = sizes if len(self.outer_axes) == 1 else f"[{sizes}]"
+        if self.shares_block:
+            sizes += ", block_size=block_x"
         if self.full_row:
             tiles = "tile_x"
             sizes = str(self.extents["y"])
@@ -3512,6 +3537,13 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         if not mask_axes <= OrderedSet(axes):
             axes = [axis for axis in self.axes if axis in axes or axis in mask_axes]
             arg, coordinates, shape = self.flat_subscript(buffer, index, axes)
+        elif self.is_one_of_many and isinstance(index, sympy.Integer):
+            # The parameter that store() writes, in0 of in0[tile_x] = in0[0] + 1.
+            arg, coordinates, _ = self.subscript(
+                buffer, sympy.Add(index, self.symbols["x"]), ["x"]
+            )
+            assert coordinates == ["tile_x"]
+            coordinates, shape = ["0"], ()
         else:
             bounds = None if mask is None else self.masked_extents(mask)
             # A load under a mask that the tiles' ranges prove false on every
@@ -3618,6 +3650,18 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         if isinstance(layout, MutationLayoutSHOULDREMOVE):
             buffer = layout.get_buffer()
         index = self.tile_index(index)
+        if self.is_one_of_many:
+            # The longer loops of the launch give this one many threads, too. In
+            #     tmp0 = in0[0]
+            #     in0[tile_x] = tmp0 + 1
+            # the thread of the first element stores alone, after its own load. Of
+            # in0[()] = in0[()] + 1, as in a launch of its own, all threads store on
+            # CuTe. A tensor and its torch.from_dlpack() are two parameters over one
+            # memory, for which CuTe has no barrier ahead of the stores, so that a
+            # thread could add to what another has stored. And CuTe refuses
+            # in0[tile_x] + 1 with several lanes a thread: "a lane-invariant load of
+            # in0 would repeat after another store to it".
+            index = sympy.Add(index, self.symbols["x"])
         # The subscript has the tiles of the index and of the value, so the
         # index broadcasts to the value as Triton's pointer does. index_put(out,
         # (arange(n) * 0,), x, True) adds each x[i] at out[0], index 0:
