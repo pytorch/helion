@@ -512,9 +512,8 @@ def _shifted_rows(
 
 def test_what_reads_a_hoisted_operand_stays_scalar() -> None:
     """``value + shift`` packed beside the last sum would change which of its two
-    products that sum fuses, and so its last bits (KNOWN_GAPS.md,
-    cute-pair-lane-math-changes-last-bits).  It stayed scalar while each lane loaded
-    ``shift`` itself."""
+    products that sum fuses, and so its last bits, and gains nothing.  It stayed scalar
+    while each lane loaded ``shift`` itself."""
     args = (
         torch.empty((128, 2048, 49), device=_META),
         torch.empty((2048,), device=_META),

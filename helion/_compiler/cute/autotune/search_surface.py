@@ -6059,7 +6059,7 @@ def normalize_knobs(
         "cute_pair_lane_math",
         enabled=config_spec.cute_pair_lane_math_sites,
         requirement=(
-            "an exp or sigmoid below fp64, a true division under "
+            "an exp, sigmoid, erf, log1p or tanh below fp64, a true division under "
             "cute_exact_division, fp32 arithmetic, or a bf16/f16 max or min "
             "reduction, on sm_100 without fast_math, in a kernel without a matmul"
         ),
@@ -8402,8 +8402,8 @@ def cute_flat_fields(
             # identical forms, see ``_normalize_cute_exact_div_form``.
             fields["cute_exact_div_form"] = EnumFragment(choices=CUTE_EXACT_DIV_FORMS)
         if config_spec.cute_pair_lane_math_sites:
-            # Packed fp32 exps, log1ps, exact divisions and arithmetic over vector
-            # lanes; bitwise identical, fewer instructions against more
+            # Packed fp32 math calls, exact divisions and arithmetic over vector
+            # lanes; each rounded as its scalar form, fewer instructions against more
             # registers. On unless a config says otherwise, also where it
             # leaves the knob out (``register_pair_lane_math_coverage`` has
             # the measurements).

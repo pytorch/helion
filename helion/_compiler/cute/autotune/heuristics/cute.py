@@ -18680,7 +18680,7 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
         under 8 heads), and that softmax's normalize ran 5.7x slower than its
         autotuned config.  The seed is the layout and CTAs-per-SM hint that
         cold full autotunes of repvgg's BatchNorm epilogue converged on.  When
-        the kernel also has pairable fp32 exp, log1p or division math on
+        the kernel also has pairable fp32 calls or division math on
         SM100+ (``spec.cute_pair_lane_math_sites`` and
         ``has_pairable_calls``), a second sibling seed is appended
         with ``cute_pair_lane_math=True``, half the per-thread row unroll, and
@@ -18812,7 +18812,7 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
             # kernel offers the knob (its ``cute_pair_lane_math_sites``), so
             # the seed keeps the key.
             seeds = [Config(**values, cute_pair_lane_math=False)]
-            # Paired fp32 exp, log1p or division math (e.g. BN + SiLU/GELU)
+            # Paired fp32 calls or division math (e.g. BN + SiLU/GELU)
             # holds more live fp32 intermediates in the unrolled inner loop;
             # halving the per-thread row unroll from 8 to 4 and dropping the
             # forced min_blocks_per_mp cap avoids register spills while keeping

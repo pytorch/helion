@@ -26,6 +26,7 @@ from helion._compiler.cute.address_maps import thread_symbol
 from helion._compiler.cute.autotune.heuristics.cute_transposed_store_seeds import (
     CuteTransposedStoreSeedsHeuristic,
 )
+from helion._compiler.cute.pair_lane_math import _LIBRARY_PAIRS
 from helion._compiler.cute.staged_loads import _match_axis_bound
 from helion._compiler.cute.staged_loads import _thread_index_subscripted_only
 from helion._compiler.cute.staged_stores import _Affine
@@ -1146,7 +1147,7 @@ def test_the_packed_calls_of_paired_lanes_do_not_end_the_staging() -> None:
         (f"p, p_b = cute.arch.sub_packed_f32x2({lanes}, {lanes})",),
         (f"p, p_b = cute.arch.fma_packed_f32x2({lanes}, {lanes}, {lanes})",),
         (f"p, p_b, s, s_b = _cute_exp_f32x2_parts{lanes}",),
-        (f"p, p_b = _cute_log1p_f32x2{lanes}",),
+        *((f"p, p_b = {helper}{lanes}",) for helper in _LIBRARY_PAIRS.values()),
         # The half fold reads a loaded packet, as the pass that emits it
         # requires.
         (_PACKET.format("packet", "out"), _HALF_FOLD.format("packet")),

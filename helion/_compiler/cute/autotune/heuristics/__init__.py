@@ -1249,8 +1249,9 @@ def register_pair_lane_math_coverage(env: CompileEnvironment) -> None:
     """Cover ``cute_pair_lane_math``, on by default, on the first compiler
     seeds that have vector lanes to pair, with the knob off.
 
-    The packed lanes compute what the scalar lanes compute, bit for bit, in
-    fewer instructions and more registers.  Where the knob is live it pays
+    Each packed operation rounds as its scalar form does (what the compiler
+    fuses beside it may change: ``pair_lane_math``), in fewer
+    instructions and more registers.  Where the knob is live it pays
     more often than not, and turning it on where a tuned config has it off
     costs little (the one-knob sweeps of the better-benchmark kernels,
     ``benchmarks/cute/autotune_study``), so the seeds, and the config a

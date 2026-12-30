@@ -1,5 +1,6 @@
-"""Pair the exponentials, ``log1p`` calls, exact divisions and fp32 arithmetic
-of adjacent V-lanes into Blackwell's packed fp32 instructions, bit for bit.
+"""Pair the exponentials, ``erf``, ``log1p`` and ``tanh`` calls, exact divisions
+and fp32 arithmetic of adjacent V-lanes into Blackwell's packed fp32
+instructions, each operation rounded as its scalar form rounds it.
 
 A vectorized lane loop (``for v in cutlass.range_constexpr(V)``) computes
 every element of its packet with the same statements.  Blackwell issues two
@@ -8,8 +9,11 @@ fp32 FMAs, adds or multiplies as one instruction (``FFMA2``, ``FADD2``,
 fp32 ``exp`` is eight instructions and the exact-division fast path three;
 two lanes at once take twelve and three.
 
-Every lane's result stays bit for bit what the scalar code computes, but for the choice
-of the product that a sum fuses (KNOWN_GAPS.md, cute-pair-lane-math-changes-last-bits):
+Every paired operation returns, in each lane, the bits that its scalar form
+returns for the same operands.  A whole kernel can still differ in last bits.
+Where the compiler has a choice, beside packed operations it may fuse another
+product into a sum (``r * a - erf(s) * b``), or one product into another of the
+sums that read it.  By operation:
 
 - ``cute.math.exp(x)`` lowers to libdevice's ``__nv_expf``;
   ``_cute_exp_f32x2_parts`` (``device.ptx``) runs that sequence on both lanes
@@ -18,10 +22,11 @@ of the product that a sum fuses (KNOWN_GAPS.md, cute-pair-lane-math-changes-last
   factor ``s``.  The product ``p * s`` stays a plain multiply in the lane's
   code, so the compiler contracts it into a following add (a running sum's
   ``FFMA``) exactly as it contracts the product inside the scalar exp.
-- ``cute.math.log1p(x)`` of an fp32 value lowers to libdevice's
-  ``__nv_log1pf``; ``_cute_log1p_f32x2`` (``epilogue_helpers``) runs that
-  sequence on both lanes with its polynomial packed.  It ends in an fma and
-  selects, so neither form leaves a product for a following add to contract.
+- ``cute.math.erf(x)``, ``log1p(x)`` and ``tanh(x)`` of an fp32 value lower to
+  libdevice's ``__nv_erff``, ``__nv_log1pf`` and ``__nv_tanhf``; the helpers of
+  ``_LIBRARY_PAIRS`` (``epilogue_helpers``) run those sequences on both lanes
+  with their polynomials packed.  They end in an fma, selects and a copied
+  sign, so neither form leaves a product for a following add to contract.
 - ``_cute_exact_div_fast_f32(a, b, y)`` (``exact_division``) becomes
   ``_cute_exact_div_fast_f32x2`` when ``b`` and ``y`` are loop invariants.
 - An fp32 product, sum or difference and an explicit ``cute.math.fma``
@@ -35,7 +40,8 @@ of the product that a sum fuses (KNOWN_GAPS.md, cute-pair-lane-math-changes-last
   than a load, a conversion, an extremum, an fma or a sum, a quotient by a
   constant, a select of either, or a value of unknown type or origin): the
   scalar forms of the paired operations had nothing to contract with, and
-  the operations left scalar keep their partners.  An element of a register
+  the operations left scalar can contract with what they could before (which
+  one they fuse is the compiler's choice).  An element of a register
   fragment or list may be a product when the kernel puts one into it (read
   in the store's own block) or uses it in any way that could write it
   unseen, through an alias or a view included; a loaded packet's element
@@ -253,6 +259,7 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import hashlib
 from itertools import starmap
 import math
 import re
@@ -290,11 +297,16 @@ if TYPE_CHECKING:
     from ..device_ir import DeviceIR
 
 EXP_PAIR_HELPER = "_cute_exp_f32x2_parts"
-LOG1P_PAIR_HELPER = "_cute_log1p_f32x2"
 _RESIDENT_LOAD = "_cute_resident_load_vector"
 DIV_PAIR_HELPER = "_cute_exact_div_fast_f32x2"
 _EXP_CALL = "cute.math.exp"
-_LOG1P_CALL = "cute.math.log1p"
+# The library calls that pair as they are, each with the helper that runs its
+# sequence on two lanes.
+_LIBRARY_PAIRS = {
+    "cute.math.erf": "_cute_erf_f32x2",
+    "cute.math.log1p": "_cute_log1p_f32x2",
+    "cute.math.tanh": "_cute_tanh_f32x2",
+}
 _FMA_CALL = "cute.math.fma"
 _FP32_CTOR = "cutlass.Float32"
 _FP64_CTOR = "cutlass.Float64"
@@ -309,7 +321,7 @@ _PACKED_ARITHMETIC = {
 # The calls that this pass and ``pack_half_extremum_folds`` put into a lane
 # loop in place of code the relocation proofs take for pure
 # (``_is_proven_relocatable_call``): an fp32 ``*``, ``+`` or ``-``,
-# ``cute.math.fma``, ``cute.math.exp``, ``cute.math.log1p`` and
+# ``cute.math.fma``, ``cute.math.exp``, the calls of ``_LIBRARY_PAIRS`` and
 # ``cute.arch.fmax`` / ``fmin``.
 # Each computes register values from register values, with no memory
 # access, barrier or collective, whichever lowering emits it (the packed
@@ -319,13 +331,15 @@ _PACKED_ARITHMETIC = {
 # prove a body's effects, take them as they take that code, where the
 # names are the generated module's and the fold reads a loaded packet
 # (``staged_stores.effect_free_call``): a kernel that stages with scalar
-# lanes stages with paired ones.  ``DIV_PAIR_HELPER`` is left out: those
-# proofs decline the scalar helper it replaces as well.
+# lanes stages with paired ones.  The passes that ask only what a kernel
+# writes (``share_row_invariant_operands``, ``row_lookahead``) take them all:
+# none of them writes memory.  ``DIV_PAIR_HELPER`` is left out: those proofs
+# decline the scalar helper it replaces as well.
 PACKED_LANE_CALLS = frozenset(
     {
         *_PACKED_ARITHMETIC.values(),
+        *_LIBRARY_PAIRS.values(),
         EXP_PAIR_HELPER,
-        LOG1P_PAIR_HELPER,
         HALF_FOLD_HELPER,
     }
 )
@@ -334,12 +348,15 @@ _ARITHMETIC_KINDS: tuple[tuple[type[ast.operator], str], ...] = (
     (ast.Add, "add"),
     (ast.Sub, "sub"),
 )
-# The calls whose exp or log1p the pairs take (``has_pairable_calls``).
+# The operations whose exp or library call the pairs take
+# (``has_pairable_calls``).
 _TRACED_CALLS = frozenset(
     {
         torch.ops.aten.exp.default,
         torch.ops.aten.sigmoid.default,
+        torch.ops.aten.erf.default,
         torch.ops.aten.log1p.default,
+        torch.ops.aten.tanh.default,
     }
 )
 # The traced operations the generated code computes as fp32 products, sums,
@@ -424,8 +441,8 @@ _INLINE_LIMIT = 64
 
 
 def has_pairable_calls(device_ir: DeviceIR, *, exact_division: bool) -> bool:
-    """Whether the kernel traces an exp, a sigmoid (which lowers through one)
-    or a log1p below float64, or, with ``exact_division``
+    """Whether the kernel traces an exp, a sigmoid (which lowers through one),
+    an erf, a log1p or a tanh below float64, or, with ``exact_division``
     (``Settings.cute_exact_division``), a true division: with its fp32
     arithmetic, what offers ``cute_pair_lane_math`` to the autotuner.  The
     pass pairs a division only as the exact division's fast path, which the
@@ -475,7 +492,7 @@ def pair_lane_math(
     constexpr_parameters: frozenset[str] = frozenset(),
     hoisted: frozenset[str] = frozenset(),
 ) -> list[ast.stmt]:
-    """Pair the exps, log1ps, exact divisions and fp32 arithmetic of the V-loops in
+    """Pair the math calls, exact divisions and fp32 arithmetic of the V-loops in
     ``body``; ``tensor_dtypes`` maps tensor arguments to their element types
     (``cutlass.Float32``), the types of their scalar loads
     (``(t.iterator + ...).load()``).  ``constants`` gives the values of the
@@ -780,8 +797,8 @@ _MODULE_NAMES = frozenset(
         "max",
         "min",
         "range",
+        *_LIBRARY_PAIRS.values(),
         EXP_PAIR_HELPER,
-        LOG1P_PAIR_HELPER,
         DIV_PAIR_HELPER,
         EXACT_DIV_FAST_HELPER,
         HALF_FOLD_HELPER,
@@ -1389,14 +1406,98 @@ def _rewrite_block(
                 statement.orelse, live_after[index], occupied, definitions
             )
         result.append(statement)
+    # LLVM computes the call that two loops share once, unless only one of them pairs
+    # it: then the kernel runs both forms.  So a call stays scalar beside a scalar one.
+    calls = _library_values(body)
+    left = {index: _library_names(result[index]) for index in calls}
+    scalar = {
+        value
+        for index, values in calls.items()
+        for name, value in values
+        if name in left[index]
+    }
+    for index, values in calls.items():
+        kept = frozenset(name for name, value in values if value in scalar)
+        if kept - left[index]:
+            loop = cast("ast.For", body[index])
+            paired = _pair_lanes(loop, live_after[index], occupied, definitions, kept)
+            result[index] = loop if paired is None else paired
     return result
+
+
+def _library_names(loop: ast.stmt) -> set[str]:
+    """The names that the statements of ``loop`` assign a ``_LIBRARY_PAIRS`` call."""
+    return {
+        statement.targets[0].id
+        for statement in cast("ast.For", loop).body
+        if isinstance(statement, ast.Assign)
+        and isinstance(statement.targets[0], ast.Name)
+        and _library_call(statement.value) is not None
+    }
+
+
+def _library_values(body: list[ast.stmt]) -> dict[int, list[tuple[str, str]]]:
+    """The ``_LIBRARY_PAIRS`` calls of each lane loop of ``body``, by its index: the name
+    that a call is assigned to, and a text that says what it computes.  That is its
+    operand down to the lane index and the names that the loop does not assign, each with
+    the last statement of ``body`` ahead of the loop that changes it (``_may_change``).
+    Calls of two loops with one text compute one value in each lane."""
+    loops = {
+        index
+        for index, loop in enumerate(body)
+        if isinstance(loop, ast.For)
+        and isinstance(loop.target, ast.Name)
+        and _library_names(loop)
+    }
+    if len(loops) < 2:
+        # (no two loops share a call)
+        return {}
+    result: dict[int, list[tuple[str, str]]] = {}
+    ahead: dict[str, str] = {}
+    for index, statement in enumerate(body):
+        if index in loops:
+            result[index] = _library_texts(cast("ast.For", statement), ahead)
+        ahead.update((name, f"{name}@{index}") for name in _may_change(statement))
+    return result
+
+
+def _library_texts(loop: ast.For, ahead: Mapping[str, str]) -> list[tuple[str, str]]:
+    """``_library_values`` of one ``loop``, where ``ahead`` gives each name's text."""
+    # (last: the loops of a row share the name of their index)
+    texts = {**ahead, cast("ast.Name", loop.target).id: "lane"}
+    result: list[tuple[str, str]] = []
+    for statement in loop.body:
+        if not isinstance(statement, ast.Assign):
+            continue
+        value = deep_clone(statement.value)
+        for node in ast.walk(value):
+            if isinstance(node, ast.Name):
+                node.id = texts.get(node.id, node.id)
+        # (hashed, since a text would grow with each use of a name)
+        text = hashlib.sha256(ast.unparse(value).encode()).hexdigest()
+        texts.update(dict.fromkeys(names_written(statement), text))
+        target = statement.targets[0]
+        if isinstance(target, ast.Name) and _library_call(statement.value) is not None:
+            result.append((target.id, text))
+    return result
+
+
+def _may_change(statement: ast.stmt) -> set[str]:
+    """The names that ``statement`` writes or stores an element into.  (A loop does not
+    pair the elements of a container that a call may write.)"""
+    return names_written(statement) | {
+        name
+        for node in ast.walk(statement)
+        if isinstance(node, ast.Subscript) and not isinstance(node.ctx, ast.Load)
+        for name in names_read(node.value)
+    }
 
 
 @dataclasses.dataclass
 class _Pair:
-    """A pairable statement: ``kind`` ``"exp"`` or ``"log1p"`` (operands: the
-    argument), ``"div"`` (the dividend, divisor and reciprocal) or a
-    ``_PACKED_ARITHMETIC`` kind (its operands) assigning ``target``."""
+    """A pairable statement: ``kind`` ``"exp"`` or a ``_LIBRARY_PAIRS`` call
+    (operands: the argument), ``"div"`` (the dividend, divisor and reciprocal) or
+    a ``_PACKED_ARITHMETIC`` kind (its operands) assigning ``target``."""
 
     kind: str
     target: str
@@ -1440,6 +1541,12 @@ def _is_call(node: ast.AST, path: str, arity: int) -> bool:
         and len(node.args) == arity
         and not node.keywords
     )
+
+
+def _library_call(node: ast.AST) -> str | None:
+    """The ``_LIBRARY_PAIRS`` call that ``node`` is, else None."""
+    path = call_path_str(node.func) if isinstance(node, ast.Call) else None
+    return path if path in _LIBRARY_PAIRS and _is_call(node, path, 1) else None
 
 
 def _is_exp_call(node: ast.AST) -> bool:
@@ -2119,19 +2226,17 @@ _FP32_RESULT_CALLS = frozenset(
         "cute.math.atan2",
         "cute.math.cos",
         "cute.math.div",
-        "cute.math.erf",
         "cute.math.exp",
         "cute.math.exp2",
         _FMA_CALL,
         "cute.math.log",
-        _LOG1P_CALL,
         "cute.math.log2",
         "cute.math.rsqrt",
         "cute.math.sin",
         "cute.math.sqrt",
-        "cute.math.tanh",
         "cute.arch.fmax",
         "cute.arch.fmin",
+        *_LIBRARY_PAIRS,
     }
 )
 # Calls that read an fp32 argument without contracting it into a sum: value
@@ -4103,7 +4208,7 @@ def _arithmetic_pairs(
 ) -> dict[int, str]:
     """The kind of each statement of ``body`` that pairs (module docstring:
     fp32, and nothing to contract), by index: one of ``_PACKED_ARITHMETIC``,
-    or ``"log1p"``."""
+    or a ``_LIBRARY_PAIRS`` call."""
     local = {
         statement.targets[0].id: statement.value
         for statement in body
@@ -4135,8 +4240,8 @@ def _arithmetic_pairs(
         value = statement.value
         if name in carried or kinds.kind(value) != _F32:
             continue
-        if _is_call(value, _LOG1P_CALL, 1):
-            result[index] = "log1p"
+        if (call := _library_call(value)) is not None:
+            result[index] = call
             continue
         if _is_call(value, _FMA_CALL, 3):
             # Unless LLVM may fold it into a sum or a product, which NVVM
@@ -4178,7 +4283,7 @@ def _match_arithmetic(statement: ast.stmt, kind: str) -> _Pair:
     target = statement.targets[0]
     value = statement.value
     assert isinstance(target, ast.Name)
-    if kind in ("fma", "log1p"):
+    if kind == "fma" or kind in _LIBRARY_PAIRS:
         assert isinstance(value, ast.Call)
         return _Pair(kind, target.id, list(value.args))
     assert isinstance(value, ast.BinOp)
@@ -4227,9 +4332,11 @@ def _pair_lanes(
     live_after: set[str],
     occupied: set[str],
     definitions: _Definitions,
+    kept: frozenset[str] = frozenset(),
 ) -> ast.For | None:
-    """``loop`` with its exps, log1ps, exact divisions and fp32 arithmetic paired
-    over adjacent lanes, or None when nothing pairs."""
+    """``loop`` with its math calls, exact divisions and fp32 arithmetic paired
+    over adjacent lanes, but for the library calls assigned to the names of
+    ``kept``, or None when nothing pairs."""
     extent = loop_extent(loop, kinds=("constexpr",), minimum=2)
     if extent is None or extent % 2:
         return None
@@ -4243,7 +4350,7 @@ def _pair_lanes(
         return None
     if not any(
         _is_pairable_call(node)
-        or _is_call(node, _LOG1P_CALL, 1)
+        or _library_call(node) is not None
         or isinstance(node, ast.BinOp)
         or _is_call(node, _FMA_CALL, 3)
         for statement in loop.body
@@ -4283,6 +4390,9 @@ def _pair_lanes(
     carried |= assigned & live_after
     local = assigned - carried
     arithmetic = _arithmetic_pairs(body, lane, carried, definitions)
+
+    for name in kept & defs.keys():
+        arithmetic.pop(defs[name], None)
 
     def match(index: int, statement: ast.stmt, assigned: set[str]) -> _Pair | None:
         kind = arithmetic.get(index)
@@ -4369,12 +4479,12 @@ def _pair_lanes(
                 pair_b.target,
                 _at(lane_b[index], f"{pair_b.target} = {parts[1]} * {parts[3]}"),
             )
-        elif pair.kind == "log1p":
+        elif pair.kind in _LIBRARY_PAIRS:
             result.append(
                 _call_statement(
                     lane_a[index],
                     [pair.target, pair_b.target],
-                    LOG1P_PAIR_HELPER,
+                    _LIBRARY_PAIRS[pair.kind],
                     [_as_fp32(pair.operands[0]), _as_fp32(pair_b.operands[0])],
                 )
             )
