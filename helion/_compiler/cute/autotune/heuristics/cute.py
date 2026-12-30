@@ -154,6 +154,7 @@ from ...sweep_values import MIN_SAVED_COST
 from ...sweep_values import _pure_asm_instructions
 from ...tcgen05_config import TCGEN05_GROUPED_DYNAMIC_AB4_STAGE
 from ...tcgen05_config import CuteTcgen05Config
+from ...tcgen05_config import _tcgen05_mma_impl_allowed
 from ...tcgen05_config import facts
 from ...tcgen05_config import repair
 from ...tcgen05_config import seeds
@@ -14774,6 +14775,133 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> list[Config] | None:
         return cls._seed_configs(env, device_ir)
+
+
+def sm107_grouped_offsets_default(
+    env: CompileEnvironment, device_ir: DeviceIR
+) -> Config | None:
+    """A one-CTA N,M worklist for plain BF16 GEMMs over device offsets.
+
+    A rectangular grid visits every packed row for every group, including
+    the masked-out rows. Use the device scheduler to walk just the active
+    tiles. Do not read the offsets here: the same launch must handle a new
+    distribution, including empty groups, on every graph replay.
+
+    The physical K128 proof requires a fresh output and a closed, zero-seeded
+    addmm loop over direct loads. Pair two logical K64 steps without changing
+    the tile size that the kernel observes. This route is independent of the
+    much wider Blackwell grouped search and its host worklists.
+    """
+    spec = env.config_spec
+    state = spec.tcgen05
+    if (
+        spec.target_device_capability != (10, 7)
+        # The planner refuses physical K128 under a forced universal or
+        # warp MMA, where the generic default compiles.
+        or not _tcgen05_mma_impl_allowed()
+        or not state.grouped_ab_k_fusion_supported
+        or not state.grouped_device_worklist_tma_provable
+        or not state.grouped_device_worklist_supported
+        or not state.grouped_worklist_index_reach_proven
+        or not state.grouped_worklist_owns_every_write
+        or state.grouped_offset_m_pair_reopened
+        or not env.settings.static_shapes
+        or env.settings.autotune_config_overrides
+        or len(spec.matmul_facts) != 1
+        or len(device_ir.root_ids) != 1
+    ):
+        return None
+    fact = _tcgen05_grouped_worklist_fact(env)
+    if (
+        fact is None
+        or fact.lhs_dtype != torch.bfloat16
+        or fact.static_m is None
+        or fact.static_m < 256
+        or fact.static_n is None
+        or fact.static_n <= 0
+        or fact.static_n % 128
+        or fact.static_k is None
+        or fact.static_k <= 0
+        or fact.static_k % 128
+        or not all(
+            _block_size_value_reachable(spec, i, n)
+            for i, n in enumerate((256, 128, 64))
+        )
+    ):
+        return None
+    from ...cute_mma import _row_view_tensors_on_one_device
+    from ...cute_mma import _worklist_counts_fit_int32
+    from ...cute_mma import analyze_tcgen05_grouped_worklist
+    from ...cute_mma import worklist_schedule_reads_layout
+
+    analysis = analyze_tcgen05_grouped_worklist(env, device_ir, fact)
+    if (
+        analysis is None
+        or analysis.device_layout_kind != "offsets"
+        or analysis.metadata_tensor.dtype != torch.int32
+        # The launch refuses a tensor on another device than the offsets,
+        # the output included.
+        or not _row_view_tensors_on_one_device(env, device_ir.host_function)
+        or not analysis.metadata_tensor.is_contiguous()
+        or analysis.metadata_tensor.numel() != analysis.seed_facts.groups_hint + 1
+        or not worklist_schedule_reads_layout(env, analysis.metadata_tensor.dtype)
+        or analysis.output_dtype != torch.bfloat16
+        or not analysis.operands_compact
+        or not analysis.immutable_inputs_proved
+        or not analysis.stores_own_tensor_apart_from_layout
+        or analysis.shared_rhs
+        or analysis.operand_row_view
+        or analysis.program
+        or analysis.grouped_epilogue
+        or analysis.a_gather_required
+        or analysis.a_prologue_required
+        or analysis.dual_b
+        or analysis.row_placement
+        or analysis.scatter_add
+    ):
+        return None
+    hints = analysis.seed_facts
+    if (
+        hints.b_major != "k"
+        or hints.groups_hint < 2
+        or 64 in hints.per_element_block_k
+        or not _worklist_counts_fit_int32(
+            hints.groups_hint,
+            fact.static_m,
+            fact.static_n,
+            row_tile=128,
+            column_tile=128,
+        )
+    ):
+        return None
+    footprint = tcgen05_grouped_nm_seed_smem_bytes(
+        groups=hints.groups_hint,
+        source_m_tile=128,
+        block_k=128,
+        cluster_m=1,
+        dtype_bytes=2,
+        output_dtype_bytes=2,
+        ab_stages=2,
+        output_staging=analysis.output_staging,
+    )
+    if (
+        footprint + TCGEN05_GROUPED_NM_SEED_SMEM_HEADROOM
+        > target_facts.per_cta_smem_capacity_bytes(env.device)
+    ):
+        return None
+    return Config(
+        block_sizes=[256, 128, 64],
+        pid_type="persistent_interleaved",
+        tcgen05_cluster_m=1,
+        tcgen05_cluster_n=1,
+        tcgen05_ab_stages=2,
+        tcgen05_acc_stages=2,
+        tcgen05_c_stages=2,
+        tcgen05_num_epi_warps=4,
+        tcgen05_grouped_mode="worklist_nm",
+        tcgen05_grouped_worklist_source_m_tile=128,
+        tcgen05_grouped_ab_tile_k=128,
+    )
 
 
 def grouped_row_union_carrier(

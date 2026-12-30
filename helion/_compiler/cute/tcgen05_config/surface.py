@@ -3064,6 +3064,19 @@ def grouped_mn_search_widths(state: CuteTcgen05Config) -> tuple[int, ...]:
     )
 
 
+def grouped_k128_seed_only(state: CuteTcgen05Config) -> bool:
+    """SM107 offers one grouped seed without opening a worklist search.
+
+    Use the same gate as the physical K field. A different stride of the
+    live offsets can cost a bind its seed without changing the fields that
+    autotune_multi needs to exchange between binds.
+    """
+    return (
+        state.config_spec.target_device_capability == (10, 7)
+        and state.grouped_ab_k_fusion_supported
+    )
+
+
 def flat_fields(
     state: CuteTcgen05Config,
 ) -> dict[str, BlockIdSequence[Any] | ConfigSpecFragment]:
@@ -3105,8 +3118,18 @@ def flat_fields(
             search_choices=fragment.search_choices or fragment.choices,
             original=fragment,
         )
+    grouped_seeds = seeds
+    if grouped_k128_seed_only(state):
+        grouped_seeds = []
+        fields[TCGEN05_GROUPED_MODE_CONFIG_KEY] = EnumFragment(
+            (None, TCGEN05_GROUPED_MODE_WORKLIST_NM), search_choices=(None,)
+        )
+        fields[TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY] = EnumFragment(
+            (None, TCGEN05_GROUPED_WORKLIST_MEDIUM_SOURCE_M_TILE),
+            search_choices=(None,),
+        )
     modes = _compiler_seed_values(
-        seeds,
+        grouped_seeds,
         TCGEN05_GROUPED_MODE_CONFIG_KEY,
         str,
         lambda value: value in TCGEN05_GROUPED_MODES,
@@ -3251,7 +3274,7 @@ def flat_fields(
             )
         )
     source_m_tiles = _compiler_seed_values(
-        seeds,
+        grouped_seeds,
         TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY,
         int,
         lambda value: value in TCGEN05_GROUPED_WORKLIST_DEVICE_SOURCE_M_TILE_CHOICES,
