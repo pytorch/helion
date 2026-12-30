@@ -350,6 +350,27 @@ def _renamed_rows(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     return out
 
 
+# bias[0, :] of a bias of one element has no axis to pair with w's.
+@helion.kernel(autotune_effort="none")
+def _rows_with_one_element_bias(
+    x: torch.Tensor, w: torch.Tensor, bias: torch.Tensor
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile_m in hl.tile(x.size(0)):
+        out[tile_m, :] = x[tile_m, :] * (w[None, None, :] + bias[0, :]).squeeze(0)
+    return out
+
+
+@helion.kernel(autotune_effort="none")
+def _grid_rows_with_one_element_bias(
+    x: torch.Tensor, w: torch.Tensor, bias: torch.Tensor
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for i in hl.grid(x.size(0)):
+        out[i, :] = x[i, :] * (w[None, None, :] + bias[0, :]).squeeze(0).squeeze(0)
+    return out
+
+
 @skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_inserted_axis_after_whole_slice_is_rejected() -> None:
     # Without the axis, equal lengths compare x and t pairwise, and the
@@ -416,6 +437,21 @@ def test_masked_and_copied_whole_reads_keep_their_axes() -> None:
         grad_x, grad_w = _backward(kernel, grad_out, x, w)
         torch.testing.assert_close(grad_x, x_ref.grad)
         torch.testing.assert_close(grad_w, w_ref.grad)
+
+
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_one_element_operand_keeps_the_axes_of_a_whole_read() -> None:
+    # The add pairs no element of w with another, so w meets x only after
+    # the squeezes, in a value of the loop's rank.
+    torch.manual_seed(0)
+    x = torch.randn(4, 32)
+    w = torch.randn(32)
+    bias = torch.randint(0, 5, (1, 1))
+    grad_out = torch.randn(4, 32)
+    for kernel in (_rows_with_one_element_bias, _grid_rows_with_one_element_bias):
+        grad_x, grad_w, _ = _backward(kernel, grad_out, x, w, bias)
+        torch.testing.assert_close(grad_x, grad_out * (w + bias[0]))
+        torch.testing.assert_close(grad_w, (grad_out * x).sum(0))
 
 
 @skipIfRefEager("reads compiler state, which ref mode does not build")

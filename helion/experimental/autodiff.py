@@ -5847,11 +5847,11 @@ def _node_ndim(node: object) -> int | None:
 
 
 # The backward replays the forward's ops on each whole input without the
-# ``None`` axes of its subscript. A value computed from whole loads alone maps
-# to the kinds of its axes in the forward and in that replay, ``True`` for an
-# extent other than 1; the wider axes of the two correspond one to one, in
-# order. ``t[:, None]`` of a ``t`` as long as ``x`` maps to
-# ``((True, False), (True,))``: padded on the left, the replay reads
+# ``None`` axes of its subscript. A value computed from whole loads
+# (``_whole_value_axes``) maps to the kinds of its axes in the forward and in
+# that replay, ``True`` for an extent other than 1; the wider axes of the two
+# correspond one to one, in order. ``t[:, None]`` of a ``t`` as long as ``x``
+# maps to ``((True, False), (True,))``: padded on the left, the replay reads
 # ``(False, True)``, so beside ``x[tile].unsqueeze(0)`` it pairs each element
 # of ``t`` with one of ``x`` where the forward compares every pair.
 # ``w[None, :, None].squeeze(-1)`` maps to ``((False, True), (True,))``, which
@@ -5991,10 +5991,25 @@ def _keeps_axes(target: object) -> bool:
     )
 
 
+def _off_the_tile(node: Node) -> bool:
+    """Whether no axis of a value can line up with a tile, as every axis of
+    ``bias[0, :]`` for a ``bias`` of one element has extent 1. A host
+    tensor is not a value."""
+    return getattr(node.target, "__name__", "") != "_host_tensor" and not any(
+        map(_is_wide, node.meta["val"].shape)
+    )
+
+
+def _read_as_forward(node: Node) -> _WholeAxes:
+    """The axes of a value that the replay reads as the forward does."""
+    kinds = tuple(_is_wide(size) for size in node.meta["val"].shape)
+    return kinds, kinds
+
+
 def _whole_value_axes(
     graph: torch.fx.Graph, loads: dict[Node, _WholeAxes]
 ) -> tuple[dict[Node, _WholeAxes | None], set[Node]]:
-    """Values computed from whole loads alone, with their axes (``_WholeAxes``).
+    """Values computed from whole loads, with their axes (``_WholeAxes``).
 
     Pointwise ops and casts broadcast their operands' axes, and squeezes,
     unsqueezes and reductions over dims replay their dims
@@ -6002,9 +6017,11 @@ def _whole_value_axes(
     gives the forward's axes, and so does another op on values that the
     replay reads as the forward does; after another op, a value whose replay
     lacks axes maps to ``None``, as its axes are no longer known. Rank-0
-    operands, such as ``scale[()]``, bring no axes. Also returns the values
-    that the replay computes otherwise than the forward, as an outer product
-    of two whole loads.
+    operands, such as ``scale[()]``, bring no axes, and operands of another
+    kind that no axis of can line up with a tile (``_off_the_tile``) bring
+    their own, as the replay reads them as the forward does. Also returns
+    the values that the replay computes otherwise than the forward, as an
+    outer product of two whole loads.
     """
     axes: dict[Node, _WholeAxes | None] = dict(loads)
     mismatched: set[Node] = set()
@@ -6012,15 +6029,22 @@ def _whole_value_axes(
         ndim = _node_ndim(node)
         tensors = [a for a in node.all_input_nodes if _node_ndim(a) is not None]
         # A value needs a whole operand and no operand of another kind with
-        # axes of its own.
+        # axes of its own that can line up with a tile.
         if (
             node in axes
             or ndim is None
             or not any(a in axes for a in tensors)
-            or any(a not in axes and _node_ndim(a) for a in tensors)
+            or any(
+                a not in axes and _node_ndim(a) and not _off_the_tile(a)
+                for a in tensors
+            )
         ):
             continue
-        operands = [axes[a] for a in tensors if _node_ndim(a)]
+        operands = [
+            axes[a] if a in axes else _read_as_forward(a)
+            for a in tensors
+            if _node_ndim(a)
+        ]
         known = [op for op in operands if op is not None]
         result: _WholeAxes | None = None
         matches = True
@@ -6087,8 +6111,7 @@ def _drops_padding(meeting: Node, axes: dict[Node, _WholeAxes | None]) -> bool:
         if _node_ndim(a) is None:
             continue
         if a not in axes:
-            kinds = tuple(_is_wide(size) for size in a.meta["val"].shape)
-            operands.append((kinds, kinds))
+            operands.append(_read_as_forward(a))
         elif (operand := axes[a]) is not None:
             operands.append(operand)
         else:
@@ -6150,9 +6173,9 @@ def _load_meeting(
 ) -> _Meeting:
     """Where a whole load's value first meets another tensor.
 
-    Values computed from whole loads alone (``_whole_value_axes``) still
-    count as the load's value; walking the graph in order sees every path to
-    a node before the node. The replay reads such a value otherwise than the
+    Values computed from whole loads (``_whole_value_axes``) still count as
+    the load's value; walking the graph in order sees every path to a node
+    before the node. The replay reads such a value otherwise than the
     forward where it computes it otherwise or does not pad it to the
     forward's shape. With its axes unknown, a value counts as misread when it
     has more axes than the load's ``real`` ones. A squeeze can drop an
@@ -6275,9 +6298,9 @@ def _extract_forward_whole_inputs(
     (``GraphAnalyzer.input_loads``): the replay reads a load after a store
     as the stored value. Maps each such input name to the highest rank of a
     value where one of its loads, or a value computed from whole loads
-    alone, first meets another tensor, at most the subscript's length
-    (``_load_meeting``): ``t[None, :]`` has rank 2, ``w[:]`` rank 1. Every
-    iteration reads all of such a tensor. Unlike
+    (``_whole_value_axes``), first meets another tensor, at most the
+    subscript's length (``_load_meeting``): ``t[None, :]`` has rank 2,
+    ``w[:]`` rank 1. Every iteration reads all of such a tensor. Unlike
     ``_extract_forward_untiled_inputs``, a scalar index such as an
     ``hl.grid`` index keeps a tensor out.
 
