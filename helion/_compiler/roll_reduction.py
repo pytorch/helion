@@ -15,6 +15,7 @@ from ..language._tracing_ops import _for_loop
 from ..language._tracing_ops import _get_symnode
 from ..language._tracing_ops import _host_tensor
 from ..language._tracing_ops import _if
+from ..language._tracing_ops import _while_loop
 from ..language._tracing_ops import is_for_loop_target
 from ..language.creation_ops import full
 from ..language.matmul_ops import dot as hl_dot
@@ -1076,6 +1077,52 @@ class ReductionRoller:
                 reductions
                 and self.has_unrollable_rdim_use(graph, free_ranges=free_ranges)
             )
+        )
+
+    def persistent_reason(self, graph: torch.fx.Graph) -> str | None:
+        """Why no loop over the rdim can run what ``graph`` does along it, or None.  The
+        dim stays persistent for it and keeps its ``reduction_loops`` slot, pinned
+        (``ReductionLoopSpec.pinned``): older versions offered it."""
+        if self.reads_padded_range(graph):
+            return "its reductions read a range padded past its extent"
+        # FlyDSL's persistent reductions read the 64 elements that their threads have, and
+        # fold all 64 of a narrower dim.  Rolling the dim is refused there.
+        backend = CompileEnvironment.current().backend
+        if (
+            backend.max_reduction_threads() is None
+            or backend.walks_wide_persistent_reductions
+        ) and self.reads_a_while_loop(graph):
+            return "a while loop takes or changes a value along it"
+        return None
+
+    def reads_a_while_loop(self, graph: torch.fx.Graph) -> bool:
+        """Whether a ``while`` loop of ``graph`` changes a value along the rdim or uses one
+        from ahead of it, as in ``total = total + row.sum(-1)``.  Rolled, that generates
+        this on Triton, where ``load`` exists only inside the first loop over the chunks:
+
+            for roffset in tl.range(0, 65, _REDUCTION_BLOCK):
+                load = tl.load(...)
+            while while_cond:
+                load_copy = load  # NameError: load is not defined
+                for roffset in tl.range(0, 65, _REDUCTION_BLOCK):
+                    sum_acc = sum_acc + load_copy
+
+        One loop over the chunks around the ``while`` loop is no way out: it would run
+        the ``while`` loop once for each chunk, each time from the first ``step``.  A row
+        that the ``while`` loop loads itself rolls inside it."""
+        from .device_ir import control_flow_child_graph_ids
+        from .device_ir import uses_input
+
+        graphs = self.device_ir.graphs
+        return any(
+            self._count_rdim_axes_in_val(loop.meta.get("val"))
+            or any(
+                self._count_rdim_axes_in_val(placeholder.meta.get("val"))
+                and uses_input(placeholder, graphs.__getitem__)
+                for graph_id in control_flow_child_graph_ids(loop)
+                for placeholder in graphs[graph_id].graph.find_nodes(op="placeholder")
+            )
+            for loop in graph.find_nodes(op="call_function", target=_while_loop)
         )
 
     def has_matmul_with_rdim(self, graph: torch.fx.Graph) -> bool:

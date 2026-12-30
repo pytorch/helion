@@ -3473,14 +3473,14 @@ def codegen_call_with_graph(
 ) -> list[object]:
     """Emit the statements of ``graph`` with ``args`` for its inputs, and return its
     outputs.  ``copies`` receives the variable that each copy is of."""
+    from .device_ir import uses_input
+
     with compile_lock:
         CompileEnvironment.current().backend.prepare_graph_codegen(cg, graph)
         new_args = []
         placeholders = graph.find_nodes(op="placeholder")
         for arg, placeholder in zip(args, placeholders, strict=True):
-            if all(
-                user.target == torch.ops.aten.sym_size.int for user in placeholder.users
-            ):
+            if not uses_input(placeholder, cg.get_graph):
                 # TODO(jansel): we should remove these sym_size-only args from the graph
                 new_args.append(arg)
             elif copy_named_args and isinstance(arg, ast.Name):
