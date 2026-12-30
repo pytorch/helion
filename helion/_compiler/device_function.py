@@ -564,7 +564,13 @@ def constexpr_condition(
     env = CompileEnvironment.current()
     hf = HostFunction.current()
     subs: dict[sympy.Basic, sympy.Basic] = {}
-    for symbol in expr.free_symbols:
+    if tunables:
+        # A Boolean one has no value expression: ``Eq(u0, 1)`` stands for it.
+        for (name, _), value in env.tunable_values.items():
+            if isinstance(value, torch.SymBool):
+                for symbol in value._sympy_().free_symbols & expr.free_symbols:
+                    subs[symbol] = sympy.Integer(bool(config[name]))
+    for symbol in expr.free_symbols - subs.keys():
         if tunables and symbol in env.config_value_expressions:
             subs[symbol] = sympy.Integer(
                 env.config_value_expressions[symbol].evaluate(config)

@@ -10,12 +10,14 @@ element.
 This pass records ``{block_id, divisor, modulus}`` mappings that
 ``cute_reshape._subtile_coord_expr`` expands into block-local coordinates,
 and carries them through the permute/unsqueeze/expand/cast views that may
-sit between the split view and ``hl.split`` (and after ``hl.join``). It is a
-no-op unless one tiled dimension is split exactly.
+sit between the split view and ``hl.split`` (and after ``hl.join``), and
+through the variables of loops and branches (``_Merges``). It is a no-op
+unless one tiled dimension is split exactly.
 """
 
 from __future__ import annotations
 
+import enum
 from itertools import starmap
 import math
 import operator
@@ -29,12 +31,25 @@ from torch.utils._sympy.functions import FloorDiv
 
 from ... import exc
 from ...language import memory_ops
+from ...language._tracing_ops import _for_loop_step
+from ...language._tracing_ops import _if
 from ...language._tracing_ops import _mask_to
+from ...language._tracing_ops import _new_var
+from ...language._tracing_ops import _phi
+from ...language._tracing_ops import _while_loop
+from ...language._tracing_ops import is_for_loop_target
 from ...language.matmul_ops import dot_scaled
 from ...language.view_ops import join as hl_join
 from ...language.view_ops import split as hl_split
 from ...language.view_ops import subscript as hl_subscript
 from ..compile_environment import CompileEnvironment
+from ..device_function import DeviceFunction
+from ..device_function import constexpr_taken_graph_id
+from ..device_ir import IfGraphInfo
+from ..device_ir import RootGraphInfo
+from ..device_ir import control_flow_calls
+from ..device_ir import control_flow_child_graph_ids
+from ..device_ir import merged_statement
 from ..indexing_strategy import is_block_size_index
 from ..rebound_dims import operand_positions
 from ..rebound_dims import rebound_consumer_dims
@@ -45,8 +60,11 @@ from .cute_reshape import CUTE_DIM_LOCAL_COORD_META
 from .cute_reshape import _resolve_dim_block_id
 from .cute_reshape import _resolve_tile_extent
 from .cute_reshape import tensor_dim_block_ids
+from .memory_ops import _cute_constant_along_needs
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from collections.abc import Collection
     from collections.abc import Iterable
     from collections.abc import Sequence
     from typing import Any
@@ -81,13 +99,56 @@ def annotate_view_subtiles(
 ) -> dict[torch.fx.Node, int]:
     """Annotate split-view coordinates and identify the owning output lanes."""
     owners: dict[torch.fx.Node, int] = {}
+    nodes = [node for graph_info in graphs for node in graph_info.graph.nodes]
+    given = {node for node in nodes if CUTE_DIM_LOCAL_COORD_META in node.meta}
+    if not given and all(node.target is not hl_split for node in nodes):
+        return owners
+    merges = _Merges(graphs, config)
+    known: set[torch.fx.Node] = set()
+    # What a pass of a loop gives reaches the next pass.
+    while _annotate(graphs, config, generic, owners, merges, given, known):
+        pass
+    merges.mark_tested()
+    merges.check_chosen()
+    # A loop or an arm with a rolled reduction has its graph under two ids.
+    running = {merges.graphs[graph_id].graph for graph_id in merges.tests_around}
+    never = {info.graph for info in graphs} - running
+    DeviceFunction.current().cute_state.graphs_that_never_run = never
+    return owners
+
+
+def _annotate(
+    graphs: list[GraphInfo],
+    config: Config,
+    generic: bool,
+    owners: dict[torch.fx.Node, int],
+    merges: _Merges,
+    given: set[torch.fx.Node],
+    known: set[torch.fx.Node],
+) -> bool:
+    """Annotate each node whose inputs are ``known``; whether more nodes are now, or a
+    value that a loop or a branch gives or takes got other coordinates."""
     env = CompileEnvironment.current()
+    before, changed = len(known), False
     for graph_info in graphs:
         for node in graph_info.graph.nodes:
-            if node.op != "call_function" or CUTE_DIM_LOCAL_COORD_META in node.meta:
-                continue
             meta: list[object | None] | None = None
-            if is_noop_view(node):
+            if node in merges.sources:
+                changed |= merges.update(node, known)
+                if node not in merges.lanes:
+                    continue
+                meta = merges.coords(node)
+            elif not (
+                control_flow_child_graph_ids(node)
+                or known.issuperset(node.all_input_nodes)
+            ):
+                # The body of a loop comes ahead of the graph that it is in.
+                continue
+            elif node in given or node.op != "call_function":
+                known.add(node)
+                changed |= merges.follow(node)
+                continue
+            elif is_noop_view(node):
                 meta = _source_coord_meta(node)
             elif node.target in _VIEW_TARGETS and _feeds_split(node):
                 meta = _split_subtile_coord_meta(
@@ -105,9 +166,535 @@ def annotate_view_subtiles(
                 meta = _subscript_coord_meta(node)
             else:
                 meta = _pointwise_coord_meta(node)
+            known.add(node)
             if meta is not None:
                 node.meta[CUTE_DIM_LOCAL_COORD_META] = meta
-    return owners
+            else:
+                node.meta.pop(CUTE_DIM_LOCAL_COORD_META, None)
+            if node not in merges.sources:
+                changed |= merges.follow(node)
+    return changed or len(known) > before
+
+
+class _Lane(enum.Enum):
+    """How the threads hold a dim that has no coordinate of an ``hl.split`` view."""
+
+    # By the lane of its own block.
+    OWN = "own"
+    # Every thread holds the same.
+    ANY = "any"
+    # By different coordinates, as the loop or the branch goes.
+    MIXED = "mixed"
+
+
+# The entry of ``CUTE_DIM_LOCAL_COORD_META`` for ``_Lane.MIXED``.
+_MIXED_COORD: dict[object, object] = {"mixed": True}
+# How the threads hold a dim: by the coordinate of a split view, or, as ``(block, k)``,
+# by the ``coord // k`` that ``tile.block_size // k`` elements have.
+_DimLanes = _Lane | dict[object, object] | tuple[int, int]
+# A dim of a test of several elements.
+_Place = tuple[torch.fx.Node, int]
+
+
+class _Merges:
+    """The coordinates of the values that loops and branches take and give.
+
+        v = z[tile, :]                              # OWN
+        if flag[0] > 0:
+            v, _ = hl.split(y[tile, :].reshape([tile, half, 2]))
+        out[tile, :] = v                            # MIXED: refused
+
+    A variable has the coordinate that all values given to it have.  A constant fits
+    any, so ``total`` of ``total = total + left * right`` has the one of the halves.
+
+    A test of several elements decides for each of them, by its own lanes:
+
+        if row[tile, :] > 0:                        # OWN
+            left = left + 1                         # MIXED: refused
+
+    So it counts as one more value of what the statement gives, and what its bodies hold
+    by another coordinate is MIXED there (``mark_tested``).  What it gives without a dim
+    for these elements, each thread has by its own, and what is made of that as well,
+    also a test or the bound of a loop (``chosen_by``, ``check_chosen``)."""
+
+    def __init__(self, graphs: list[GraphInfo], config: Config) -> None:
+        self.config = config
+        # The values that each variable may hold.
+        self.sources: dict[torch.fx.Node, list[torch.fx.Node]] = {}
+        self.lanes: dict[torch.fx.Node, list[_DimLanes]] = {}
+        # The dims of tests by whose elements each thread chose its own value.
+        self.chosen_by: dict[torch.fx.Node, dict[_Place, None]] = {}
+        self.graphs = {info.graph_id: info for info in graphs}
+        # The graphs that ``config`` runs, with the tests of the statements around them.
+        self.tests_around: dict[int, list[torch.fx.Node]] = {}
+        self.add_graphs()
+        live = [self.graphs[graph_id] for graph_id in self.tests_around]
+        for info in live:
+            for node in info.graph.nodes:
+                if node.target in (_new_var, _phi):
+                    is_merge = node.target is _phi
+                    self.add(
+                        node, merged_values(node, config) if is_merge else node.args
+                    )
+                elif node.target is operator.getitem:
+                    self.add_result(node)
+                elif control_flow_child_graph_ids(node):
+                    self.add_arguments(node)
+        # After the arguments: what a pass gives to the next one.
+        for info in live:
+            for phi in info.graph.find_nodes(op="call_function", target=_phi):
+                self.add_carry(phi)
+
+    def add_graphs(self) -> None:
+        """All but those that never run, whose reads never happen."""
+        pending: list[tuple[int, list[torch.fx.Node]]] = [
+            (graph_id, [])
+            for graph_id, info in self.graphs.items()
+            if isinstance(info, RootGraphInfo)
+        ]
+        while pending:
+            graph_id, tests = pending.pop()
+            self.tests_around[graph_id] = tests
+            for statement in control_flow_calls(self.graphs[graph_id].graph):
+                around = [*tests, *tests_of(statement, self.graphs.__getitem__)]
+                pending.extend(
+                    (child, around) for child in graphs_run(statement, self.config)
+                )
+
+    def add(self, node: torch.fx.Node, values: Iterable[object]) -> None:
+        nodes = [value for value in values if isinstance(value, torch.fx.Node)]
+        self.sources.setdefault(node, []).extend(nodes)
+
+    def outputs(self, graph_id: object) -> Sequence[object]:
+        (output,) = self.graphs[cast("int", graph_id)].graph.find_nodes(op="output")
+        return cast("Sequence[object]", output.args[0])
+
+    def add_result(self, node: torch.fx.Node) -> None:
+        """A result of a loop or a branch; none of an arm that ``config`` rules out."""
+        statement, index = node.args
+        assert isinstance(statement, torch.fx.Node)
+        if is_for_loop_target(statement.target):
+            self.add(node, [self.outputs(statement.args[0])[cast("int", index)]])
+        elif statement.target is _while_loop:
+            self.add(node, [self.outputs(statement.args[1])[cast("int", index)]])
+        elif statement.target is _if:
+            info = self.graphs[cast("int", statement.args[1])]
+            assert isinstance(info, IfGraphInfo)
+            assert info.branches_outputs is not None and isinstance(index, int)
+            side = statement.args[1 + index // len(info.branches_outputs)]
+            if side not in self.tests_around:
+                self.add(node, [])
+                return
+            source = info.result_source(statement, index)
+            if isinstance(source, tuple):
+                source = self.outputs(source[0])[source[1]]
+            self.add(node, [source])
+
+    def arguments(self, statement: torch.fx.Node) -> list[tuple[torch.fx.Node, object]]:
+        """The placeholders of the graphs that ``statement`` runs, with what it gives
+        them."""
+        return [
+            pair
+            for graph_id, values in graphs_with_arguments(statement)
+            if graph_id in self.tests_around
+            for pair in zip(
+                self.graphs[graph_id].graph.find_nodes(op="placeholder"),
+                values,
+                strict=True,
+            )
+        ]
+
+    def add_arguments(self, statement: torch.fx.Node) -> None:
+        for placeholder, value in self.arguments(statement):
+            self.add(placeholder, [value])
+
+    def add_carry(self, phi: torch.fx.Node) -> None:
+        loop = merged_statement(phi)
+        if loop is None or passes(loop, self.config) in (0, 1):
+            return
+        for placeholder, value in self.arguments(loop):
+            if value is phi.args[0]:
+                self.add(placeholder, phi.args[1:2])
+
+    def update(self, node: torch.fx.Node, known: set[torch.fx.Node]) -> bool:
+        """Merge the lanes of the ``known`` sources; whether they changed."""
+        sources = [source for source in self.sources[node] if source in known]
+        if not sources:
+            return False
+        lanes = [self.lanes_of(source) for source in sources]
+        changed = self.follow(node, sources)
+        if node.target is operator.getitem:
+            tests = tests_of(
+                cast("torch.fx.Node", node.args[0]), self.graphs.__getitem__
+            )
+            deciding = [p for test in tests if test in known for p in self.places(test)]
+            for place in deciding:
+                if dims := self.dims_like(node, *place):
+                    lanes.append(self.decided(node, *place, dims))
+                else:
+                    changed |= self.choose(node, {place: None})
+        before = self.lanes.get(node)
+        if before is not None:
+            # What differed once stays MIXED: the sum of a MIXED value and a half has no
+            # coordinate, with which the next pass would start again.
+            lanes.append(before)
+        self.lanes[node] = [self.merge(dims) for dims in zip(*lanes, strict=True)]
+        return changed or self.lanes[node] != before
+
+    def places(self, test: torch.fx.Node) -> dict[_Place, None]:
+        """The dims by whose elements ``test`` decides, its own and of the tests that
+        chose it, each as the test and its dim."""
+        own = enumerate(self.lanes_of(test))
+        return self.chosen_by.get(test, {}) | {
+            (test, dim): None for dim, lane in own if lane is not _Lane.ANY
+        }
+
+    @staticmethod
+    def dims_like(node: torch.fx.Node, test: torch.fx.Node, dim: int) -> list[int]:
+        """The dims of ``node`` that are dim ``dim`` of ``test``: the one in its place,
+        or any of its size."""
+        value, tested = node.meta.get("val"), test.meta["val"]
+        if not isinstance(value, torch.Tensor):
+            return []
+        env = CompileEnvironment.current()
+
+        def extent(size: int | torch.SymInt) -> int | torch.SymInt:
+            """``size``, or the 8 elements that ``x[tile, :]`` has as one block."""
+            block = env.get_block_id(size)
+            info = None if block is None else env.block_sizes[block]
+            if info is None or not info.reduction:
+                return size
+            return cast("int | torch.SymInt", info.size)
+
+        same = [
+            place
+            for place, size in enumerate(value.shape)
+            if env.known_equal(extent(tested.shape[dim]), extent(size))
+        ]
+        return [dim] if tested.ndim == value.ndim and dim in same else same
+
+    def decided(
+        self, node: torch.fx.Node, test: torch.fx.Node, dim: int, places: Sequence[int]
+    ) -> list[_DimLanes]:
+        """By which lanes the elements in dim ``dim`` of ``test`` decide about each dim
+        of ``node``, of which ``places`` are that dim."""
+        lane = self.lanes_of(test)[dim]
+        return [
+            lane if place in places else _Lane.ANY
+            for place in range(node.meta["val"].ndim)
+        ]
+
+    @staticmethod
+    def block(size: int | torch.SymInt, lane: _DimLanes) -> int | None:
+        """The block whose lanes hold a dim, if it is known."""
+        env = CompileEnvironment.current()
+        if isinstance(lane, tuple):
+            return lane[0]
+        block = lane["block_id"] if isinstance(lane, dict) else _dim_block_id(env, size)
+        return None if block is None else env.canonical_block_id(cast("int", block))
+
+    def follow(
+        self, node: torch.fx.Node, sources: Iterable[torch.fx.Node] | None = None
+    ) -> bool:
+        """``node`` is one of ``sources``, or made from its operands: it is chosen by
+        what chose them; whether that is new."""
+        if node.target is torch.ops.aten.sym_size.int:
+            return False
+        made_from = node.all_input_nodes if sources is None else sources
+        places = {place: None for n in made_from for place in self.chosen_by.get(n, {})}
+        if sources is None:
+            places = {p: None for p in places if not self.has_elements(node, *p)}
+        return self.choose(node, places)
+
+    def has_elements(self, node: torch.fx.Node, test: torch.fx.Node, dim: int) -> bool:
+        """Whether ``node`` has a number of its own for each element in dim ``dim`` of
+        ``test``, by which a thread chose one of its operands, or is made of all:
+
+            row[tile, :] * more                     # each by the lane that chose it
+            more.expand(8).sum()                    # over the elements"""
+        from ..inductor_lowering import PointwiseLowering
+        from ..inductor_lowering import ReductionLowering
+
+        lowering = node.meta.get("lowering")
+        chosen, others = [], []
+        for operand in node.all_input_nodes:
+            is_chosen = (test, dim) in self.chosen_by.get(operand, {})
+            (chosen if is_chosen else others).append(operand)
+        if isinstance(lowering, ReductionLowering):
+            return all(self.dims_like(operand, test, dim) for operand in chosen)
+        return isinstance(lowering, PointwiseLowering) and any(
+            self.lanes_of(operand)[place] is not _Lane.ANY
+            for operand in others
+            for place in self.dims_like(operand, test, dim)
+        )
+
+    def choose(self, node: torch.fx.Node, places: dict[_Place, None]) -> bool:
+        """Note that ``node`` is chosen by ``places``; whether one is new."""
+        before = self.chosen_by.get(node, {})
+        self.chosen_by[node] = before | places
+        return len(self.chosen_by[node]) > len(before)
+
+    def mark_tested(self) -> None:
+        """Mark each value with a coordinate MIXED that a loop or a branch holds whose
+        test decides by other lanes:
+
+            if row[tile, :] > 0:
+                left, _ = hl.split(x[tile, :].reshape([tile, half, 2]))
+                out[tile, :] = left"""
+        for graph_id, tests in self.tests_around.items():
+            for node in self.graphs[graph_id].graph.nodes:
+                meta = node.meta.get(CUTE_DIM_LOCAL_COORD_META)
+                if isinstance(meta, (list, tuple)):
+                    for place in [p for test in tests for p in self.places(test)]:
+                        meta = [
+                            _MIXED_COORD if is_other else info
+                            for info, is_other in zip(
+                                meta, self.held_otherwise(node, *place), strict=True
+                            )
+                        ]
+                    node.meta[CUTE_DIM_LOCAL_COORD_META] = meta
+
+    def held_otherwise(
+        self, node: torch.fx.Node, test: torch.fx.Node, dim: int
+    ) -> list[bool]:
+        """Whether each dim of ``node`` is held by other lanes than those by which dim
+        ``dim`` of ``test`` decides about it.  Where ``node`` has no such dim, they do
+        not, as ``flags[tile] > 0`` about a half of one row, but for another part of the
+        same block."""
+        held = self.lanes_of(node)
+        places = self.dims_like(node, test, dim)
+        if not places:
+            sizes = node.meta["val"].shape
+            block = self.block(test.meta["val"].shape[dim], self.lanes_of(test)[dim])
+            places = [
+                place
+                for place, lanes in enumerate(zip(sizes, held, strict=True))
+                if block is None or self.block(*lanes) in (None, block)
+            ]
+        both = zip(held, self.decided(node, test, dim, places), strict=True)
+        return [self.merge(lanes) is _Lane.MIXED for lanes in both]
+
+    def check_chosen(self) -> None:
+        """Refuse to read a half beside a value of which each thread has one number,
+        chosen by its element of a test, if that is another one than of the half:
+
+            more = hl.full([], 0.0)
+            if row[tile, :] > 0:
+                more = hl.full([], 1.0)
+            out[tile, :] = left + more"""
+        for graph_id in self.tests_around:
+            for node in self.graphs[graph_id].graph.nodes:
+                if node.op != "call_function" or not _reads_operands(node):
+                    continue
+                read = node.all_input_nodes
+                chosen = [
+                    (n, place) for n in read for place in self.chosen_by.get(n, {})
+                ]
+                for half in filter(view_coord_dims, read if chosen else []):
+                    for value, (test, dim) in chosen:
+                        if any(self.held_otherwise(half, test, dim)):
+                            with node.meta["location"]:
+                                raise exc.BackendUnsupported(
+                                    "cute",
+                                    f"{_target_name(node)} reads {half.name}, a half "
+                                    f"of hl.split, beside {value.name}, which each "
+                                    "thread has by the element that it holds of the "
+                                    f"test {test.name}, another one than of the half; "
+                                    "load the half's elements by their index instead "
+                                    "(x[tile, 2 * hl.arange(n)])",
+                                )
+
+    @staticmethod
+    def merge(lanes: Iterable[_DimLanes]) -> _DimLanes:
+        def held(lane: _DimLanes) -> object:
+            """``lane``, a coordinate as ``(block, k)`` where the dim can have it."""
+            if not isinstance(lane, dict):
+                return lane
+            block, divisor = lane.get("block_id"), lane.get("divisor", 1)
+            assert isinstance(block, int)
+            return CompileEnvironment.current().canonical_block_id(block), divisor
+
+        result: _DimLanes = _Lane.ANY
+        for lane in lanes:
+            if result is _Lane.ANY or (
+                isinstance(result, tuple) and held(lane) == result
+            ):
+                result = lane
+            elif lane is not _Lane.ANY and lane != result and lane != held(result):
+                return _Lane.MIXED
+        return result
+
+    def coords(self, node: torch.fx.Node) -> list[object | None] | None:
+        """The ``CUTE_DIM_LOCAL_COORD_META`` of a variable."""
+        coords: list[object | None] = [
+            _MIXED_COORD
+            if lane is _Lane.MIXED
+            else lane
+            if isinstance(lane, dict)
+            else None
+            for lane in self.lanes[node]
+        ]
+        return coords if any(coords) else None
+
+    def lanes_of(self, node: torch.fx.Node) -> list[_DimLanes]:
+        """How the threads hold each dim of ``node``."""
+        if node in self.sources:
+            return self.lanes[node]
+        value = node.meta.get("val")
+        if not isinstance(value, torch.Tensor):
+            return []
+        meta = node.meta.get(CUTE_DIM_LOCAL_COORD_META)
+        return [
+            _Lane.ANY
+            if self.is_uniform(node, dim)
+            else self.lane(size, meta[dim] if isinstance(meta, (list, tuple)) else None)
+            for dim, size in enumerate(value.shape)
+        ]
+
+    def lane(self, size: int | torch.SymInt, info: object) -> _DimLanes:
+        """How the threads hold a dim of ``size`` elements with the metadata ``info``."""
+        if info is _MIXED_COORD:
+            return _Lane.MIXED
+        if not isinstance(info, dict):
+            return _part_of_a_block(size) or _Lane.OWN
+        # The terms as numbers, or as expressions: comparing two sizes would fix them.
+        env = CompileEnvironment.current()
+        terms: dict[object, object] = {}
+        for key, term in info.items():
+            if isinstance(term, torch.SymInt):
+                number = _resolve_tile_extent(term, env, self.config)
+                term = term.node._expr if number is None else number
+            terms[key] = term
+        return terms
+
+    def is_uniform(self, node: torch.fx.Node, dim: int) -> bool:
+        """Whether each thread has one value for all of dim ``dim`` of ``node``, as
+        ``hl.zeros`` and ``expand`` give it."""
+        pending: list[tuple[object, int]] = [(node, dim)]
+        seen = {*pending}
+        while pending:
+            made, place = pending.pop()
+            assert isinstance(made, torch.fx.Node)
+            if made in self.sources:
+                if self.lanes[made][place] is not _Lane.ANY:
+                    return False
+            elif made.meta["val"].stride(place) != 0:
+                needs = _cute_constant_along_needs(made, place)
+                if needs is None:
+                    return False
+                pending += [need for need in needs if need not in seen]
+                seen.update(needs)
+        return True
+
+
+def graphs_run(statement: torch.fx.Node, config: Config) -> list[int]:
+    """The graphs that the loop or the branch ``statement`` runs under ``config``: not an
+    arm that it rules out, nor the body of a loop with no pass."""
+    if passes(statement, config) == 0:
+        return []
+    taken = None
+    if statement.target is _if:
+        taken = constexpr_taken_graph_id(statement, config, tunables=True)
+    children = control_flow_child_graph_ids(statement)
+    return [child for child in children if taken in (None, child)]
+
+
+def graphs_with_arguments(
+    statement: torch.fx.Node,
+) -> list[tuple[int, Sequence[object]]]:
+    """The graphs that the loop or the branch ``statement`` calls, with what it gives
+    them."""
+    args = statement.args
+    if statement.target is _if:
+        calls = [(args[1], args[3]), (args[2], args[4])]
+    elif statement.target is _while_loop:
+        calls = [(args[0], args[2]), (args[1], args[2])]
+    else:
+        calls = [(args[0], args[3])]
+    return cast("list[tuple[int, Sequence[object]]]", calls)
+
+
+def _part_of_a_block(size: int | torch.SymInt) -> tuple[int, int] | None:
+    """``(block, k)`` for a dim of ``tile.block_size // k`` elements, of which a thread
+    holds the ``coord // k`` of its lane in the block."""
+    env = CompileEnvironment.current()
+    expr = size.node._expr if isinstance(size, torch.SymInt) else None
+    if (
+        isinstance(expr, FloorDiv)
+        and isinstance(expr.args[1], sympy.Integer)
+        and (block_id := env.get_block_id(expr.args[0])) is not None
+    ):
+        return env.canonical_block_id(block_id), int(expr.args[1])
+    return None
+
+
+def part_dims(node: torch.fx.Node, blocks: Collection[int]) -> list[int]:
+    """The dims of ``node`` that the threads hold by a part of the coordinate in one of
+    ``blocks``, canonical block ids."""
+    value = node.meta.get("val")
+    if not isinstance(value, torch.Tensor):
+        return []
+    env = CompileEnvironment.current()
+    meta = node.meta.get(CUTE_DIM_LOCAL_COORD_META) or [None] * value.ndim
+    dims = []
+    for dim, (size, info) in enumerate(zip(value.shape, meta, strict=True)):
+        if info is _MIXED_COORD:
+            # ``check_view_coord_consumers`` refuses its reads.
+            continue
+        if isinstance(info, dict):
+            block = env.canonical_block_id(info["block_id"])
+        else:
+            block, _ = _part_of_a_block(size) or (None, 1)
+        if block in blocks:
+            dims.append(dim)
+    return dims
+
+
+def passes(loop: torch.fx.Node, config: Config) -> int | None:
+    """How often the body of the ``for`` loop ``loop`` runs, if ``config`` makes numbers
+    of its length and its step.  The body of a tile loop counts once for each lane, as a
+    thread may run it."""
+    if not is_for_loop_target(loop.target):
+        return None
+    env = CompileEnvironment.current()
+
+    def values(bounds: object) -> list[object]:
+        given = [
+            bound.meta["val"] if isinstance(bound, torch.fx.Node) else bound
+            for bound in cast("Sequence[object]", bounds)
+        ]
+        return [int(value) if isinstance(value, bool) else value for value in given]
+
+    begins, ends = values(loop.args[1]), values(loop.args[2])
+    steps: list[object] = [1] * len(begins)
+    if loop.target is _for_loop_step:
+        steps = [1 if step is None else step for step in values(loop.args[4])]
+    counts: list[int | None] = []
+    for begin, end, step in zip(begins, ends, steps, strict=True):
+        length = None
+        if isinstance(begin, (int, torch.SymInt)) and isinstance(
+            end, (int, torch.SymInt)
+        ):
+            # ``hl.grid(tile.begin, tile.begin + 2)`` has two, wherever the tile is.
+            length = env.config_value(end - begin, config)
+        stride = env.config_value(step, config)
+        if length is None or (length and not stride):
+            counts.append(None)
+        else:
+            counts.append(max(0, -(-length // stride)) if stride else 0)
+    if 0 in counts:
+        return 0
+    return None if None in counts else math.prod(cast("list[int]", counts))
+
+
+def merged_values(phi: torch.fx.Node, config: Config) -> Sequence[object]:
+    """What the merge ``phi`` may give: not the value from ahead of a loop that has a
+    pass, and nothing else behind one that has none."""
+    loop = merged_statement(phi)
+    count = None if loop is None else passes(loop, config)
+    if count is None:
+        return phi.args
+    return phi.args[1:] if count else phi.args[:1]
 
 
 def _feeds_split(node: torch.fx.Node) -> bool:
@@ -402,8 +989,6 @@ def _compressed_split_store(
     graphs: list[GraphInfo], split: torch.fx.Node, size: object
 ) -> torch.fx.Node | None:
     """A single ordinary output store of the compressed axis, with no other effect."""
-    from ..device_function import DeviceFunction
-    from ..device_ir import RootGraphInfo
     from ..inductor_lowering import PointwiseLowering
     from ..literal_dims import MATMUL_TARGETS
     from .analysis.specialized_mma import _kernel_specialized_mma_impl
@@ -719,6 +1304,15 @@ def view_coord_dims(node: torch.fx.Node) -> list[int]:
     ]
 
 
+def _mixed_dims(node: torch.fx.Node) -> list[int]:
+    """The dims of the variable ``node`` that a loop or a branch gives values with
+    different coordinates."""
+    meta = node.meta.get(CUTE_DIM_LOCAL_COORD_META)
+    if not isinstance(meta, (list, tuple)):
+        return []
+    return [dim for dim, info in enumerate(meta) if info is _MIXED_COORD]
+
+
 # Ops that take a split-view operand without combining it with anything and
 # carry its coordinates to their result (``annotate_view_subtiles``).
 _VIEW_COORD_CARRIERS = frozenset({*_PASS_THROUGH_TARGETS, hl_subscript})
@@ -763,14 +1357,38 @@ def check_view_coord_consumers(cg: CodegenInterface, node: torch.fx.Node) -> Non
     beside a tensor index, where only a dim of one element, which every
     thread holds, is stored at each thread's own lane), and a gather whose
     index dim has it.  Anything else, such as a reduction, scan or matmul
-    over it, a device loop that drops the metadata, or an operand distributed
-    by another block's lane (``a * bias[tile, :]`` after a split of
-    ``x[tile, :]``), would combine elements of different positions.
+    over it, or an operand distributed by another block's lane
+    (``a * bias[tile, :]`` after a split of ``x[tile, :]``), would combine
+    elements of different positions.
+
+    A loop or a branch gives and takes such a value with its coordinates
+    (``_Merges``).  A variable that gets values with different ones is refused
+    where something reads it, and so is a value that a loop or a branch holds
+    by others than its test of several elements.  A test with such a dim is
+    refused: what is done under it is addressed by other coordinates.  Code that the
+    config rules out reads nothing, although it is generated.
     """
     from ..inductor_lowering import PointwiseLowering
 
-    operands = [operand for operand in node.all_input_nodes if view_coord_dims(operand)]
-    if not operands or node.target in (hl_split, torch.ops.aten.sym_size.int):
+    if node.graph in DeviceFunction.current().cute_state.graphs_that_never_run:
+        return
+    read = node.all_input_nodes
+    if control_flow_child_graph_ids(node):
+        read = tests_of(node, cast("GenerateAST", cg).get_graph)
+    elif not _reads_operands(node):
+        return
+    for operand in read:
+        if dims := _mixed_dims(operand):
+            raise exc.BackendUnsupported(
+                "cute",
+                f"{_target_name(node)} reads {operand.name}, whose dims {dims} a loop "
+                "or a branch holds by different lanes: as a half of hl.split, by those "
+                "of the row that it was split from, and as another value given to it, "
+                "or a test of several elements around it; read the half ahead of the "
+                "test, or apart from the other value",
+            )
+    operands = [operand for operand in read if view_coord_dims(operand)]
+    if not operands or node.target is hl_split:
         return
     if node.target in _VIEW_COORD_CARRIERS:
         # A carrier that could not map the dims has no metadata at all.  One
@@ -814,6 +1432,37 @@ def check_view_coord_consumers(cg: CodegenInterface, node: torch.fx.Node) -> Non
     for value_node in (*operands, node):
         if (shared := _value_lane_conflict(cg, value_node)) is not None:
             raise exc.BackendUnsupported("cute", f"{_target_name(node)}: {shared}")
+
+
+def _reads_operands(node: torch.fx.Node) -> bool:
+    """Whether ``node`` reads its operands itself, unlike a copy, a merge, a result of a
+    loop or a branch, and such a statement, whose bodies do."""
+    return not control_flow_child_graph_ids(node) and node.target not in (
+        _new_var,
+        _phi,
+        torch.ops.aten.sym_size.int,
+        operator.getitem,
+    )
+
+
+def tests_of(
+    statement: torch.fx.Node, get_graph: Callable[[int], GraphInfo]
+) -> list[torch.fx.Node]:
+    """What decides which way the loop or the branch ``statement`` goes: a test, or the
+    bounds and steps of a ``for`` loop."""
+    tests: list[object] = []
+    if statement.target is _if:
+        tests = [statement.args[0]]
+    elif statement.target is _while_loop:
+        condition = get_graph(cast("int", statement.args[0]))
+        (output,) = condition.graph.find_nodes(op="output")
+        tests = [*output.all_input_nodes]
+    elif is_for_loop_target(statement.target):
+        ranges = [*statement.args[1:3]]
+        if statement.target is _for_loop_step:
+            ranges.append(statement.args[4])
+        tests = [bound for bounds in ranges for bound in cast("list[object]", bounds)]
+    return [test for test in tests if isinstance(test, torch.fx.Node)]
 
 
 def _only_unbound(stack: torch.fx.Node) -> bool:

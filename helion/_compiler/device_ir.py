@@ -965,12 +965,19 @@ def statements_that_rebind(
             if any(info.result_source(user, index) is start for index in results):
                 yield user
         elif user.target is _tracing_ops._phi and user.args[0] is start:
-            result = user.args[1]
-            if isinstance(result, torch.fx.Node) and result.target is operator.getitem:
-                statement = result.args[0]
-                assert isinstance(statement, torch.fx.Node)
-                if statement.target is not _tracing_ops._if:
-                    yield statement
+            statement = merged_statement(user)
+            if statement is not None:
+                yield statement
+
+
+def merged_statement(phi: torch.fx.Node) -> torch.fx.Node | None:
+    """The loop whose result the merge ``phi`` joins with the value from ahead of it."""
+    result = phi.args[1]
+    if not isinstance(result, torch.fx.Node) or result.target is not operator.getitem:
+        return None
+    statement = result.args[0]
+    assert isinstance(statement, torch.fx.Node)
+    return None if statement.target is _tracing_ops._if else statement
 
 
 def _results_apart(
