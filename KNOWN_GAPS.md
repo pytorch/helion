@@ -10217,6 +10217,9 @@ inputs with two seeds, six element layouts and three loop layouts.
   - A cast of a sum of floats counts as the sum of the casts.
   - An operation on constants that leaves their type, such as one in the
     header of a loop, does not wrap.
+  - A quotient or a remainder of a number that leaves 32 bits counts as that
+    of the number: `(n * 2**26) // 2**24` as `4 * n`, also for `n = 32`, where
+    the product is `-2**31`.
 
   So the element that one thread or lane loads and another one stores can
   look like two elements. This loop moves 256 columns by one place, in place:

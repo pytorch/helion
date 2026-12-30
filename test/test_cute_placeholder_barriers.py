@@ -213,6 +213,21 @@ def _dropout_layer_norm(
         rstd_out[tile_x] = rstd * 0.0006510416666666666
 
 
+_GROUPS, _GROUP = 40, 90
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _normalized_rows_behind_a_pad(x: torch.Tensor, out: torch.Tensor) -> None:
+    # helion.inductor's F.pad(y.view(-1, 40, 90), (0, 6)), y a row of x over its RMS.
+    for tile_x in hl.tile(x.size(0)):
+        rdim = x[tile_x, :].size(1)
+        v = x[tile_x, :]
+        rms = torch.rsqrt(torch.sum(v * v, -1) / 3600.0 + 1e-05)
+        e = hl.arange(rdim)
+        row = 3840 * tile_x.index.reshape([tile_x, 1])
+        out[96 * (e // 90) + row + e % 90] = v * rms.reshape([tile_x, 1])
+
+
 _MIRROR_ROWS, _MIRROR_D = 32, 64
 
 
@@ -727,6 +742,33 @@ def test_the_mask_of_a_dropped_out_row_needs_no_barrier(cpu_only: None) -> None:
     assert "_helion_uniform_gt" not in kernel
 
 
+def _pad_args(device: torch.device | str = "cpu") -> tuple[torch.Tensor, ...]:
+    return (
+        torch.randn(_ROWS, _GROUPS * _GROUP, device=device),
+        torch.zeros(_ROWS * _GROUPS * (_GROUP + 6), device=device),
+    )
+
+
+def _pad_config(packet: int) -> dict:
+    return {
+        "block_sizes": [1],
+        "num_threads": [1, 16],
+        "reduction_loops": [256],
+        "cute_vector_widths": [packet, 1],
+    }
+
+
+@pytest.mark.parametrize("packet", [1, 2, 4])
+def test_a_row_stored_behind_a_pad_needs_no_barrier(
+    cpu_only: None, packet: int
+) -> None:
+    """The element ``e // 90, e % 90`` of the row is one thread's: 2 vector lanes, 16
+    threads and 8 lanes are the digits of ``e`` in a chunk of 256."""
+    kernel = _code(_normalized_rows_behind_a_pad, _pad_args(), _pad_config(packet))
+    assert "// 90" in kernel, kernel
+    assert "cute.arch.sync_threads()" not in kernel, kernel
+
+
 def test_a_resident_sequence_reduction_keeps_the_refusal(cpu_only: None) -> None:
     """``materialize_resident_sequences`` may move statements of the nest, so
     no barrier is placed beside its placeholder."""
@@ -827,3 +869,14 @@ def test_a_row_mirrored_in_place_matches_eager() -> None:
     _, dropped, keep = _run(_mirrored_dropout, args, _MIRROR_CONFIG)
     assert 0 < int(keep.sum()) < keep.numel()
     assert torch.equal(dropped, torch.where(keep, args[1].flip(1), 0.0))
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="runs the kernel")
+def test_a_row_stored_behind_a_pad_matches_eager() -> None:
+    torch.manual_seed(0)
+    x, out = _pad_args(DEVICE)
+    _, padded = _run(_normalized_rows_behind_a_pad, (x, out), _pad_config(2))
+    rows = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-5)
+    expected = torch.nn.functional.pad(rows.view(_ROWS, _GROUPS, _GROUP), (0, 6))
+    torch.testing.assert_close(padded.view_as(expected), expected)
