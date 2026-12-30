@@ -157,8 +157,8 @@ or special register) is one more pure operation on the lane's values, as a
 ``cute.math`` call is.  The call itself is unchanged and stays per lane.
 The compiler's own rounded products are taken without the knob
 (``mul.rn.f32`` and its 16-bit forms, ``scalar_recipe.is_rounded_multiply``):
-``hl._mul_rn``, and a product that a cast rounds ahead of an add.  (Only where every
-launch has the tensors at the residues of the trace, ``fixed_bases``.)
+``hl._mul_rn``, and a product that a cast rounds ahead of an add.  (Only in a kernel
+whose tensors are all arguments of the wrapper, ``fixed_bases``.)
 A loop with either kind of call keeps every mask as the run-time value it is: the
 arm of complete fragments, which elsewhere folds the masks it has proven to
 Python constants, folds none there, and neither does the path of a fragment
@@ -4065,8 +4065,8 @@ def vectorize_affine_tile_lanes(
     docstring).  ``predicated_tensors``: a loop that reads their packets with a
     predicate packs its stores too (``_loaded_vectors``).  ``moved``: the tensors
     that a launch may have at another residue than the trace.  ``fixed_bases``:
-    there are none, the code runs for inputs of these residues only, and every row
-    that the wrapper allocates keeps its length.  ``rounded_products``: a loop with
+    there are none, the code runs for inputs of these residues only, and every tensor
+    is an argument of the wrapper.  ``rounded_products``: a loop with
     ``mul.rn`` takes packets as one with ``*`` does."""
     from ..device_function import ConstExprArg
     from ..device_function import TensorArg

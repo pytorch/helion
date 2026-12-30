@@ -232,10 +232,11 @@ def _scatter_release(
     return out
 
 
-def _column_count_beside_copy(x: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
+def _column_count_beside_copy(
+    x: torch.Tensor, counts: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
     """A column count that is uniform along the row lane loop: the placement
     pass pins it to the first row lane."""
-    out = torch.empty_like(x)
     for tile_e, tile_f in hl.tile(x.shape):
         hl.atomic_add(counts, [tile_f], 1.0)
         out[tile_e, tile_f] = x[tile_e, tile_f]
@@ -546,7 +547,7 @@ def test_vector_atomic_uniform_along_a_lane_loop_runs_in_its_first_lane() -> Non
     counts = torch.zeros(128, dtype=torch.float32)
     code = _codegen(
         _column_count_beside_copy,
-        (x, counts),
+        (x, counts, torch.empty_like(x)),
         block_sizes=[16, 128],
         num_threads=[1, 32],
         cute_vector_widths=[1, 4],

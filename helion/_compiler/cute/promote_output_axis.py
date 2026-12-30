@@ -36,6 +36,7 @@ from ...language.barrier import barrier
 from ...language.constexpr import ConstExpr
 from ...language.constexpr import specialize
 from ...language.tunable_ops import register_block_size
+from ...language.tunable_ops import register_tunable
 from ..ast_extension import ExtendedAST
 from ..ast_extension import LoopType
 from ..ast_extension import create
@@ -47,7 +48,6 @@ from ..indexing_strategy import block_scalar_origin
 from ..indexing_strategy import is_tile_subscript
 from ..indexing_strategy import subscript_tile_info
 from ..inductor_lowering import codegen_call_with_graph
-from ..output_header import SOURCE_MODULE
 from ..tile_dependency import TaskAxis
 from ..type_info import CallableType
 from ..type_info import ConfigFragmentType
@@ -61,15 +61,16 @@ from ..type_info import TensorAttributeType
 from ..type_info import TensorType
 from ..type_info import TileIndexType
 from ..variable_origin import GlobalOrigin
+from ..variable_origin import NameOrigin
 from ..variable_origin import TileBeginOrigin
-from ..variable_origin import WrappedOrigin
-from ._ast_pass_utils import names_written
 from .flat_index_partition import is_flat_column_partition
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Sequence
 
     from ...autotuner.block_id_sequence import BlockIdSequence
+    from ..device_function import DeviceFunction
     from ..device_ir import DeviceIR
     from ..device_ir import GraphInfo
     from ..host_function import HostFunction
@@ -222,8 +223,6 @@ def integer_metadata_callables() -> tuple[object, ...]:
     from ... import cdiv
     from ... import next_power_of_2
     from ..._utils import prev_power_of_2
-    from ...language.tunable_ops import register_block_size
-    from ...language.tunable_ops import register_tunable
 
     return (
         min,
@@ -395,6 +394,167 @@ def read_only_host(
     return statements
 
 
+def _names_only_sizes(host: HostFunction) -> bool:
+    """Whether the wrapper has root loops, names for sizes and a ``return``, and nothing
+    else, as in ::
+
+        n, m = x.shape
+        size = hl.register_block_size(8)
+        for i in hl.tile(n * m // 2, block_size=size):
+            ...
+        return out
+
+    Then every launch has the tensors of its call as they came.  This lists what may
+    stand there and not what may not, as the trace knows only what its own call did:
+    ``limits.fn(x)`` or ``(x.view, x.resize_)[limits.which](shape)`` can change the
+    strides of ``x`` ahead of a later launch."""
+    # (Any other name is the module's, and each call reads it anew.)
+    names = set(host.params.arguments)
+
+    def is_hl(function: ast.AST, *attributes: str) -> bool:
+        return (
+            isinstance(function, ast.Attribute)
+            and function.attr in attributes
+            and isinstance(function.value, ast.Name)
+            and (module := _type_of(function.value)) is not None
+            and isinstance(module.origin, GlobalOrigin)
+            and module.origin.name == "hl"
+        )
+
+    def is_of_argument(node: ast.AST, *attributes: str) -> bool:
+        return (
+            isinstance(node, ast.Attribute)
+            and node.attr in attributes
+            and isinstance(node.value, ast.Name)
+            and isinstance(host.params.arguments.get(node.value.id), torch.Tensor)
+        )
+
+    def is_fragment(node: ast.AST) -> bool:
+        return (
+            isinstance(node, ast.Call)
+            and isinstance(callee := _type_of(node.func), CallableType)
+            and any(callee.value is value for value in _PURE_FRAGMENT_CONSTRUCTORS)
+            and all(map(is_size, _values(node)))
+        )
+
+    def holds_sizes(info: TypeInfo | None) -> bool:
+        if isinstance(info, SequenceType):
+            return all(map(holds_sizes, info.element_types))
+        return isinstance(info, (NumericType, LiteralType))
+
+    def is_size(node: ast.AST | None) -> bool:
+        if isinstance(node, ast.Call):
+            # (No launch makes the calls to ``hl``: the generated wrapper has the value of
+            # the config or of the trace in their place.)
+            if is_hl(node.func, "register_tunable"):
+                return all(is_size(v) or is_fragment(v) for v in _values(node))
+            return (
+                is_hl(node.func, "barrier", "register_block_size", "specialize")
+                or is_of_argument(node.func, *_SIZE_METHODS)
+            ) and all(map(is_size, _values(node)))
+        if isinstance(node, ast.Attribute):
+            return is_of_argument(node, "device", "dtype", "ndim", "shape")
+        if isinstance(node, ast.Name):
+            return node.id in names and holds_sizes(_type_of(node))
+        return isinstance(node, _SIZE_EXPRESSIONS) and all(
+            is_size(part)
+            for part in ast.iter_child_nodes(node)
+            if isinstance(part, ast.expr)
+        )
+
+    for statement in host.body:
+        values: Sequence[ast.expr | None] = ()
+        named: Sequence[ast.expr] = ()
+        if isinstance(statement, ast.For):
+            loop = statement.iter
+            if not isinstance(loop, ast.Call) or not is_hl(loop.func, "tile", "grid"):
+                return False
+            values = _values(loop)
+        elif isinstance(statement, ast.Assign):
+            values, named = [statement.value], statement.targets
+        elif isinstance(statement, ast.AnnAssign):
+            values, named = [statement.value], [statement.target]
+        elif isinstance(statement, ast.Expr):
+            values = [statement.value]
+        elif isinstance(statement, ast.Assert):
+            # (The trace reads the message, too.)
+            values = [v for v in (statement.test, statement.msg) if v is not None]
+        elif isinstance(statement, ast.Return):
+            # (The trace runs it ahead of the proofs, which would read the strides that
+            # ``return x.resize_(shape)`` leaves.)
+            named = () if statement.value is None else [statement.value]
+        else:
+            return False
+        parts = [part for node in named for part in ast.walk(node)]
+        if not all(map(is_size, values)) or not all(
+            isinstance(part, (ast.Name, ast.Tuple, ast.Constant, ast.expr_context))
+            for part in parts
+        ):
+            return False
+        names.update(part.id for part in parts if isinstance(part, ast.Name))
+    return True
+
+
+_SIZE_METHODS = ("dim", "element_size", "is_contiguous", "numel", "size", "stride")
+_SIZE_EXPRESSIONS = (
+    *(ast.Constant, ast.Tuple, ast.List, ast.Subscript, ast.Slice),
+    *(ast.BinOp, ast.UnaryOp, ast.Compare, ast.BoolOp),
+    *(ast.JoinedStr, ast.FormattedValue),
+)
+
+
+def _values(call: ast.Call) -> list[ast.expr]:
+    return [*call.args, *(keyword.value for keyword in call.keywords)]
+
+
+def _type_of(node: ast.AST) -> TypeInfo | None:
+    return node._type_info if isinstance(node, ExtendedAST) else None
+
+
+def argument_test() -> Callable[[torch.Tensor], bool]:
+    """A test of whether every launch passes a tensor that is an argument of the wrapper,
+    as it came.  The key of the binding holds the type of an argument, and as much of its
+    strides and of its alignment as the proof of a packet reads.  It holds nothing of
+    ``out``, ``rows`` and ``x`` here, where the wrapper reads ``limits`` anew at each call
+    and the trace has what it read as literals::
+
+        out = torch.empty(n, dtype=limits.dtype)
+        rows = torch.empty((8, max(limits.n, 64)))
+        x = pair[limits.which]
+    """
+    from ..host_function import HostFunction
+
+    host = HostFunction.current()
+    names_only_sizes = _names_only_sizes(host)
+
+    def is_argument(tensor: torch.Tensor) -> bool:
+        # (The launch passes it by the name of its origin.)
+        origin = host.tensor_to_origin.get(tensor)
+        return (
+            names_only_sizes
+            and isinstance(origin, NameOrigin)
+            and host.params.arguments.get(origin.name) is tensor
+        )
+
+    return is_argument
+
+
+def launches_only_arguments(device_function: DeviceFunction) -> bool:
+    """Whether each tensor of ``device_function`` passes ``argument_test``."""
+    from ..device_function import TensorArg
+
+    return all(
+        map(
+            argument_test(),
+            (
+                argument.fake_value
+                for argument in device_function.arguments
+                if isinstance(argument, TensorArg)
+            ),
+        )
+    )
+
+
 def traced_base_test(env: CompileEnvironment) -> Callable[[torch.Tensor], bool]:
     """A test of whether every launch has a tensor at the residue that the trace has it
     at: an argument of the wrapper or an allocation of its own, in a wrapper that does
@@ -412,125 +572,6 @@ def traced_base_test(env: CompileEnvironment) -> Callable[[torch.Tensor], bool]:
             or env.allocation_is_non_overlapping(tensor)
         )
     )
-
-
-_HELD_ATTRIBUTES = frozenset(
-    {"T", "device", "dtype", "itemsize", "mT", "ndim", "shape"}
-)
-_HELD_EXPRESSIONS = (
-    *(ast.Constant, ast.keyword, ast.Tuple, ast.List, ast.Starred, ast.expr_context),
-    *(ast.BinOp, ast.UnaryOp, ast.Compare, ast.BoolOp, ast.IfExp),
-    *(ast.operator, ast.unaryop, ast.cmpop, ast.boolop, ast.Subscript, ast.Slice),
-)
-
-
-def row_lengths_are_traced() -> bool:
-    """Whether every launch has the rows that the wrapper allocates at the length that
-    the trace has them at.  It does not in ::
-
-        v = x.new_ones((8, 64 + limits.n))
-
-    The wrapper reads ``limits.n`` at each call, the trace has its value as a literal, and
-    the key of the binding does not hold it.  With 65 values in a row, the second row
-    starts off a packet's boundary: a packet of it stops the GPU
-    (``cudaErrorMisalignedAddress``)."""
-    from ..host_function import HostFunction
-
-    host = HostFunction.current()
-    statements = read_only_host(host, integer_metadata_calls=True, allow_barrier=True)
-    if statements is None:
-        return False
-    # The variables with a value that the key does not hold.
-    unheld: set[str] = set()
-
-    def is_held(node: ast.AST) -> bool:
-        """Whether the key holds what ``node`` is computed from: literals, sizes of the
-        arguments, or a symbol of the trace, as the code reads the strides that come from
-        one."""
-        info = _type_of(node)
-        if isinstance(info, NumericType):
-            return True
-        if isinstance(node, ast.Call):
-            inputs = [*node.args, *node.keywords]
-            # (``read_only_host`` knows the function.)
-            if isinstance(_type_of(node.func), TensorAttributeType):
-                called = node.func
-                # (A method can have a name of its own: ``size = x.size; size(1)``.)
-                if isinstance(called, ast.Attribute):
-                    called = called.value
-                inputs.append(called)
-            return all(map(is_held, inputs))
-        if not isinstance(node, (ast.Name, ast.Attribute)):
-            children = ast.iter_child_nodes(node)
-            return isinstance(node, _HELD_EXPRESSIONS) and all(map(is_held, children))
-        origin = None if info is None else info.origin
-        while isinstance(origin, WrappedOrigin):
-            origin = origin.value
-        if isinstance(node, ast.Name) and node.id in unheld or origin is None:
-            return False
-        if isinstance(node, ast.Attribute) and node.attr in _HELD_ATTRIBUTES:
-            return is_held(node.value)
-        if isinstance(origin, GlobalOrigin):
-            # A library has numbers and lists that change as well, such as
-            # ``torch.backends.cudnn.benchmark``, but its types stay.
-            return (
-                origin.name != SOURCE_MODULE
-                and isinstance(info, LiteralType)
-                and isinstance(info.value, torch.dtype)
-            )
-        if isinstance(node, ast.Attribute):
-            return False
-        # Of a list among the arguments the key holds the length, and its numbers are
-        # symbols.
-        return node.id not in host.params.arguments or isinstance(
-            info, (TensorType, LiteralType, SequenceType)
-        )
-
-    for nodes in statements:
-        if not all(is_held(length) for node in nodes for length in _row_lengths(node)):
-            return False
-        # (The statement itself comes ahead of its expressions.)
-        if nodes and isinstance(statement := nodes[0], (ast.Assign, ast.AnnAssign)):
-            if statement.value is not None and not is_held(statement.value):
-                unheld |= names_written(statement)
-    return True
-
-
-def _type_of(node: ast.AST) -> TypeInfo | None:
-    return node._type_info if isinstance(node, ExtendedAST) else None
-
-
-def _row_lengths(node: ast.AST) -> list[ast.expr]:
-    """The expressions that decide the strides of the rows that ``node`` allocates."""
-    if not isinstance(node, ast.Call):
-        return []
-    callee = _type_of(node.func)
-    if isinstance(callee, TensorAttributeType):
-        allocates = callee.attr() in _FRESH_TENSOR_METHODS
-        fills = callee.attr() == "new_full"
-    elif isinstance(callee, CallableType):
-        allocates = any(
-            callee.value is factory
-            for factory in (*_FRESH_FACTORIES, *_FRESH_STRIDED_FACTORIES)
-        )
-        fills = callee.value is torch.full or callee.value is torch.full_like
-    else:
-        return []
-    result = _type_of(node)
-    if not allocates or (isinstance(result, TensorType) and result.proxy().ndim < 2):
-        return []
-    no_sizes = ("dtype", "device", "fill_value", "value")
-    sizes = [
-        # (Behind the size stands the value to fill with.)
-        *(node.args[:1] if fills else node.args),
-        *(word.value for word in node.keywords if word.arg not in no_sizes),
-    ]
-    if sizes and isinstance(sizes[0], (ast.Tuple, ast.List)):
-        first, *others = sizes[0].elts
-        if not isinstance(first, ast.Starred):
-            # The number of rows is in no stride.
-            return [*others, *sizes[1:]]
-    return sizes
 
 
 def _fresh_tensors(

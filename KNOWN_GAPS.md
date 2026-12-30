@@ -8237,6 +8237,81 @@ inputs with two seeds, six element layouts and three loop layouts.
   stand-in layouts for all static-shape kernels.
 - Pinned by: none.
 
+## cute-packets-trust-what-the-wrapper-read
+
+- Area: CuTe packets into or beside a tensor that the wrapper makes, picks or
+  resizes by a value the binding's key does not hold. That is every packet that
+  does not ask `launches_only_arguments()`: those of a kernel's first root loop,
+  of any root loop whose tiles are whole packets, of the rows of a reduction,
+  and those that `cute_asm_packets=True` brings around inline assembly.
+- What is wrong: the trace has that value as a literal, and a later call with
+  another one runs the same code. The key holds a plain number by its type
+  alone, and no attribute of a module
+  (`dispatch-does-not-key-guarded-values`).
+
+  ```python
+  CONFIG = helion.Config(
+      block_sizes=[1, 64], num_threads=[0, 16], cute_vector_widths=[1, 4]
+  )
+
+  @helion.kernel(backend="cute", static_shapes=True, config=CONFIG)
+  def doubled(x: torch.Tensor, n: int) -> torch.Tensor:
+      rows = x.new_zeros((8, 64 + (n > 64)))
+      for i, j in hl.tile([8, 64]):
+          rows[i, j] = 2 * x[i, j]
+      return rows
+  ```
+
+  With an fp32 `x` of `[8, 64]`, `n=16` is right and `n=65` after it stops
+  with `CUDA error: misaligned address`: the second row starts 4 bytes off a
+  packet's boundary. The same loop behind another root loop does so too, and
+  so does `x.new_zeros((8, 64), dtype=limits.dtype)` once `limits.dtype` goes
+  from float32 to bfloat16. With int32, 507 of 512 values are wrong, as the
+  packets hold the bits of floats. With
+  `rows = (x.new_zeros((8, 64)), x)[limits.which]` and a second store
+  `out[i, j] = x[i, j] + 1` in the loop, 507 values of `out` are wrong once
+  `limits.which` is 1: `x` is loaded ahead of the store that then writes it.
+
+  The packets of `rows[i, :].sum(-1)` stop the GPU at `n=65` in the same way,
+  also in a later root loop. So do those of an argument `given` that the
+  wrapper changes with `(given.view, given.resize_)[limits.which](shape)`, once
+  `limits.which` is 1 and `shape` has 65 values in a row.
+  Measured on a B200 with CuTe DSL 4.8.1.
+- Since: on `main` when the entry was added, and at `c8be4f830`.
+- Why deferred: these packets are those of most kernels whose wrapper makes
+  its output, and without them such kernels get slower. A proof of where the
+  wrapper places a tensor does not answer it, since the length, the type or
+  the pick is what the trace read. A test of the layout at the launch has to
+  go around every route that makes packets.
+- Pinned by: none.
+
+## a-pick-between-arguments-launches-on-the-traced-one
+
+- Area: the launch, every backend, where the wrapper picks one of its
+  arguments by a value the binding's key does not hold.
+- What is wrong: with a module `limits`
+
+  ```python
+  @helion.kernel(static_shapes=True)
+  def doubled(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+      rows = (a, b)[limits.which]
+      for i in hl.tile(rows.size(0)):
+          rows[i] = 2 * rows[i]
+      return rows
+  ```
+
+  a call with `limits.which` at 1, after one with 0, returns `b`, as the
+  wrapper reads `limits.which` again. But the kernel runs on `a`: `a` is
+  doubled and `b` stays as it was. `rows = b if limits.which else a` does the
+  same. Measured on a B200 with the CuTe and the Triton backend.
+- Since: on `main` when the entry was added.
+- Why deferred: the picked tensor has the type of the argument, and with it
+  the argument's name, by which the launch passes it
+  (`DeviceFunction.tensor_arg`). A name of its own for each pick changes the
+  launch and the alias facts of every kernel that takes its tensors out of a
+  list, on every backend.
+- Pinned by: none.
+
 ## triton-interpreter-runs-no-exact-libdevice-lowering
 
 - Area: Triton backend under Triton's interpreter (`TRITON_INTERPRET=1`,

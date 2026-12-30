@@ -1055,7 +1055,18 @@ class Config(Mapping[str, object]):
                 facts, among those the staging declines) such a call keeps
                 the loads and stores to single elements, as it always has.
                 A product that rounds on its own, ``mul.rn`` over two
-                registers, needs no option: it moves in packets as ``*`` does.
+                registers, needs no option in a kernel whose tensors are all
+                arguments of the wrapper, if the wrapper has only root loops
+                and names for sizes: it moves in packets as ``*`` does. (Sizes
+                are literals, number arguments, what ``x.shape``,
+                ``x.numel()`` and the like give for an argument, block sizes
+                and tunables that the wrapper registers, and arithmetic on
+                them. Numbers read from globals of the module do not count, as
+                they can change between calls.) In any other kernel,
+                such as one whose wrapper makes the output, it is one of the
+                calls above: a loop that the staging declines and whose last
+                packet can be partial keeps single elements, unless the option
+                is on for other assembly of the kernel.
                 A loop that takes its packets around either kind of call keeps
                 the masks of its loads and stores as the run-time values they
                 are: where a loop without assembly drops a select whose mask
@@ -1072,9 +1083,7 @@ class Config(Mapping[str, object]):
                 an AOT bundle without versions may hold keeps the single
                 elements around both kinds of call, with the option too: the
                 bundle runs the code for inputs at any address, and the
-                packets need an aligned one. A product that rounds on its
-                own keeps them also where a call can place a tensor of the
-                kernel at another address than the traced one did.
+                packets need an aligned one.
             cute_scan_warp_totals: Controls how a scan over more than one warp of
                 threads (``torch.cumsum`` / ``hl.associative_scan`` along a
                 tile axis) carries between its warps. Each warp scans its own

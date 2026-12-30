@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import ast
 import textwrap
-from types import ModuleType
 from typing import TYPE_CHECKING
 from typing import Any
 from unittest.mock import PropertyMock
@@ -154,24 +153,12 @@ def _into_a_part(ids: torch.Tensor, x: torch.Tensor, out: torch.Tensor) -> torch
     return out
 
 
-def _where_positive(
-    ids: torch.Tensor, x: torch.Tensor, out: torch.Tensor
-) -> torch.Tensor:
-    # A lane that would add zero to a sum of its own does not add at all.
-    sums = torch.zeros_like(out)
-    for i in hl.tile(x.size(0)):
-        update = torch.where(x[i, :] > 0, _centered(x[i, :]), 0.0)
-        hl.atomic_add(sums, [ids[i], slice(None)], update)
-    return sums
-
-
 def _read_behind(ids: torch.Tensor, x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
     # A lane reads what it added.
-    seen = torch.empty_like(x)
     for i in hl.tile(x.size(0)):
         hl.atomic_add(out, [i], x[i])
-        seen[i] = out[i]
-    return seen
+        x[i] = out[i]
+    return x
 
 
 def _every_other(ids: torch.Tensor, x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
@@ -185,7 +172,6 @@ def _every_other(ids: torch.Tensor, x: torch.Tensor, out: torch.Tensor) -> torch
     ("fn", "x", "table", "config"),
     [
         (_into_a_part, (16, 128), (5, 128), _config(32)),
-        (_where_positive, (16, 128), (5, 128), _config(32)),
         (_every_other, (16, 128), (640,), _config(32)),
         (_read_behind, (640,), (640,), FORMS["strided_tile"][-1]),
     ],
@@ -278,6 +264,14 @@ def test_what_else_the_lanes_do(statement: str, alone: bool) -> None:
     # what the later lanes do before they add, behind it what the lane itself does.
     assert _packets("{add}\n" + statement) == alone
     assert _packets(statement + "\n{add}") == alone
+
+
+def test_a_lane_that_does_not_add() -> None:
+    # The value of ``torch.where(v > 0, v, 0)`` adds nothing to a sum that starts from
+    # zeros: each lane has a guard of its own, and a packet has one for all.
+    assert _packets("v = packet[lane]\nif v > 0:\n    {add}") == 0
+    assert _packets("if cutlass.Int32(lane) > row:\n    {add}") == 0
+    assert _packets("v = packet[lane]\nif row > 0:\n    {add}") == 1
 
 
 def test_beside_a_packet_of_the_lowering() -> None:
@@ -554,55 +548,35 @@ def test_a_table_off_the_packet_boundary() -> None:
     assert PACKETS[torch.bfloat16] not in code, code
 
 
-# The wrapper below reads its padding at each call, and the trace has it as a literal.
-_limits: Any = ModuleType("limits")
-_limits.padding = 0
-
-
-def _into_padded_rows(ids: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
-    width = x.size(1) + _limits.padding
-    out = torch.zeros([5, width], dtype=x.dtype, device=x.device)
+def _into_new_rows(ids: torch.Tensor, x: torch.Tensor, n: int) -> torch.Tensor:
+    out = torch.zeros([5, 128 + (n > 128)], dtype=x.dtype, device=x.device)
     for i in hl.tile(x.size(0)):
         row = _centered(x[i, :]).to(out.dtype)
         hl.atomic_add(out, [ids[i], hl.arange(128)], row)
     return out
 
 
-def _into_new_rows(ids: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
-    out = torch.zeros([5, x.size(1)], dtype=x.dtype, device=x.device)
-    for i in hl.tile(x.size(0)):
-        row = _centered(x[i, :]).to(out.dtype)
-        hl.atomic_add(out, [ids[i], hl.arange(128)], row)
-    return out
-
-
-@pytest.mark.parametrize(
-    ("fn", "is_packed"), [(_into_new_rows, True), (_into_padded_rows, False)]
-)
-def test_a_table_with_rows_of_a_length_that_can_change(
-    fn: Callable[..., torch.Tensor], is_packed: bool
-) -> None:
-    # The key of the binding does not hold the padding. With 129 values in a row, a packet
-    # of the second row stops the GPU (cudaErrorMisalignedAddress).
-    code = _codegen(fn, _args()[:2], _config(32))
-    assert (PACKETS[torch.bfloat16] in code) == is_packed, code
-    assert (ELEMENT in code) != is_packed, code
+def test_a_table_that_the_wrapper_makes_keeps_its_single_elements() -> None:
+    # Of n the key of the binding holds the type.  With 129 values in a row, a packet of
+    # the second row stops the GPU (cudaErrorMisalignedAddress).
+    code = _codegen(_into_new_rows, (*_args()[:2], 128), _config(32))
+    assert ELEMENT in code, code
+    assert PACKETS[torch.bfloat16] not in code, code
 
 
 @pytest.mark.cuda
 @skipIfNotCUDA()
 def test_cuda_a_table_with_rows_of_another_length() -> None:
-    kernel = helion.kernel(_into_padded_rows, backend="cute", static_shapes=True)
+    kernel = helion.kernel(_into_new_rows, backend="cute", static_shapes=True)
     ids = torch.arange(16, device=DEVICE) % 5
     x = (torch.arange(2048, device=DEVICE).view(16, 128) % 8).to(torch.bfloat16)
-    bound = kernel.bind((ids, x))
+    bound = kernel.bind((ids, x, 128))
     run = bound.compile_config(helion.Config(**_config(32)))
     expected = torch.zeros(5, 128, device=DEVICE).index_add_(0, ids, x.float() - 3.5)
-    for padding in (0, 1):
-        with patch.object(_limits, "padding", padding):
-            assert kernel.bind((ids, x)) is bound
-            out = run(ids, x)
-        assert out.shape == (5, 128 + padding)
+    for n in (128, 129):
+        assert kernel.bind((ids, x, n)) is bound
+        out = run(ids, x, n)
+        assert out.shape == (5, n)
         found = out[:, :128].float()
         torch.testing.assert_close(found, expected, rtol=0, atol=0)
 

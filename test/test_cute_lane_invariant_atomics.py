@@ -221,8 +221,9 @@ def _begin_count_then_copy(x: torch.Tensor, counts: torch.Tensor) -> torch.Tenso
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
-def _col_count_then_copy(x: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
-    out = torch.empty_like(x)
+def _col_count_then_copy(
+    x: torch.Tensor, counts: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
     for tile0, tile1 in hl.tile(x.shape):
         hl.atomic_add(counts, [tile1], 1)
         out[tile0, tile1] = x[tile0, tile1]
@@ -231,9 +232,8 @@ def _col_count_then_copy(x: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _flag_col_count_copy(
-    x: torch.Tensor, counts: torch.Tensor, flag: torch.Tensor
+    x: torch.Tensor, counts: torch.Tensor, out: torch.Tensor, flag: torch.Tensor
 ) -> torch.Tensor:
-    out = torch.empty_like(x)
     for tile0, tile1 in hl.tile(x.shape):
         flag[0] = 1.0
         hl.atomic_add(counts, [tile1], 1)
@@ -1006,9 +1006,9 @@ _PINNED_CASES = [
 def _pinned_args(kernel: object, shape: tuple[int, ...]) -> tuple[torch.Tensor, ...]:
     x = torch.empty(shape)
     if kernel is _flag_col_count_copy:
-        return (x, torch.zeros(shape[1]), torch.zeros(1))
+        return (x, torch.zeros(shape[1]), torch.empty(shape), torch.zeros(1))
     if kernel is _col_count_then_copy:
-        return (x, torch.zeros(shape[1]))
+        return (x, torch.zeros(shape[1]), torch.empty(shape))
     return (x, torch.zeros(1))
 
 
@@ -1707,7 +1707,9 @@ def test_column_count_is_once_per_row_tile(
     x = torch.randn(shape, device=CUDA_DEVICE)
     counts = torch.zeros((shape[1],), device=CUDA_DEVICE)
     flag = torch.zeros((1,), device=CUDA_DEVICE)
-    args = (x, counts, flag) if kernel is _flag_col_count_copy else (x, counts)
+    args = (x, counts, torch.empty_like(x))
+    if kernel is _flag_col_count_copy:
+        args = (*args, flag)
     out = _run(kernel, args, **_NESTED)
     # Two row tiles of four count every column twice.
     torch.testing.assert_close(counts, torch.full_like(counts, 2.0))
