@@ -95,16 +95,17 @@ def _cute_flash_autotune_fragments(
 ) -> dict[str, ConfigSpecFragment]:
     """Memoized ``flash_fragments_from_facts`` for this spec's flash surface.
 
-    The facts (the knob channel included) key the memo, so a spec whose
-    facts a test adjusts never sees stale fragments. The function is
-    resolved through the module attribute on every miss so tests that
+    The facts (the knob channel included) and target capability key the
+    memo, so a spec whose target a test adjusts never sees stale fragments.
+    Resolve the function through the module attribute on every miss so tests that
     ``patch.object`` it still intercept the real computation.
     """
     # Fragment values are shared: they are immutable dataclasses that all
     # callers replace rather than mutate. The mapping is copied because
     # callers merge it into their own field dicts.
     facts = config_spec.flash_facts
-    key = (facts, topology_override, pipeline_family_override)
+    capability = config_spec.target_device_capability
+    key = (facts, topology_override, pipeline_family_override, capability)
     cached = config_spec._cute_flash_fragments_cache.get(key)
     if cached is None:
         from ..cute_flash import flash_fragments_from_facts
@@ -114,7 +115,7 @@ def _cute_flash_autotune_fragments(
             facts,
             topology_override=topology_override,
             pipeline_family_override=pipeline_family_override,
-            target_device_capability=config_spec.target_device_capability,
+            target_device_capability=capability,
         )
         config_spec._cute_flash_fragments_cache[key] = cached
     return dict(cached)
