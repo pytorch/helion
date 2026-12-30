@@ -18,6 +18,9 @@ import torch
 
 import helion
 from helion._compiler.cute.autotune.heuristics import cute_nest_storage
+from helion._compiler.cute.autotune.heuristics.cute_atomic_rows import (
+    CuteAtomicRowsHeuristic,
+)
 from helion._compiler.cute.autotune.heuristics.cute_fallback_tile import (
     CuteFallbackTileHeuristic,
 )
@@ -38,6 +41,12 @@ if TYPE_CHECKING:
 cutlass = pytest.importorskip("cutlass")
 
 NAME = CuteFallbackTileHeuristic.name
+# The kernels below that add whole rows, which get the seed of ``cute_atomic_rows`` too.
+ADDS_ROWS = (
+    "_add_and_two_copies",
+    "_add_and_copy",
+    "_add_a_draw",
+)
 
 
 @pytest.fixture(autouse=True)
@@ -504,20 +513,31 @@ def _assert_taken_as_it_is(bound: BoundKernel, seed: Config) -> None:
         assert taken.config[key] == value, key
 
 
+def _planted(bound: BoundKernel) -> Config:
+    """The seed of a kernel that no other heuristic seeds, but for ``ADDS_ROWS``."""
+    spec = bound.config_spec
+    names = [NAME]
+    if bound.kernel.name in ADDS_ROWS:
+        names.append(CuteAtomicRowsHeuristic.name)
+    assert spec.autotuner_heuristics == names
+    seed, *rows = spec.compiler_seed_configs
+    assert len(rows) == len(names) - 1
+    return seed
+
+
 def _layout(
     bound: BoundKernel,
 ) -> tuple[list[int], list[int], list[int], list[list[int]] | None] | None:
     """The kernel's one seed as ``(block sizes, threads, vector widths, loop
     order)``, each per tile axis in source order; ``None`` for a kernel the
-    heuristic left without one.  Checks that the seed is the whole seed
-    list and the lead seed, and that the search takes it as it is."""
+    heuristic left without one.  Checks that the seed is the kernel's
+    (``_planted``) and the lead seed, and that the search takes it as it is."""
     spec = bound.config_spec
     if NAME not in spec.autotuner_heuristics:
         assert spec.autotuner_lead_seeds == []
         return None
-    (seed,) = spec.compiler_seed_configs
+    seed = _planted(bound)
     assert spec.autotuner_lead_seeds == [seed]
-    assert spec.autotuner_heuristics == [NAME]
     _assert_taken_as_it_is(bound, seed)
     ids = [item.block_id for item in spec.block_sizes]
     config = seed.config
@@ -946,7 +966,7 @@ def test_two_writes_that_may_overlap_take_no_seed() -> None:
     overlapping = cpu_bind(_add_and_two_copies, (x, out, buffer[:, :-1], buffer[:, 1:]))
     assert _layout(overlapping) is None
     assert overlapping.config_spec.compiler_seed_configs == []
-    (seed,) = apart.config_spec.compiler_seed_configs
+    seed = _planted(apart)
     code = overlapping.to_code(overlapping.config_spec.normalized_config(seed))
     (lanes,) = re.findall(r"\n( +)for lane_1 in range\(16\):\n((?:\1 .*\n)+)", code)
     assert lanes[1].count("first.iterator") == lanes[1].count("second.iterator") == 1
@@ -1025,10 +1045,9 @@ def test_a_random_draw_keeps_the_seed() -> None:
     layout = _layout(bound)
     assert layout is not None
     assert layout[:2] == ([64, 16], [64, 1])
-    assert len(bound.config_spec.compiler_seed_configs) == 1
 
 
-def test_a_store_under_a_new_axis_takes_no_seed() -> None:
+def test_a_store_under_a_new_axis_takes_no_fallback_seed() -> None:
     """A ``None`` among a store's subscripts has a position and no entry in
     the store's fact, whose entries the heuristic pairs with the subscripts
     by position: the store would drop out of what the layout reads along
@@ -1044,7 +1063,8 @@ def test_a_store_under_a_new_axis_takes_no_seed() -> None:
     assert layout[2] == [1, 1]
     new_axis = cpu_bind(_add_and_copy_under_a_new_axis, (x, out, strided))
     assert _layout(new_axis) is None
-    assert new_axis.config_spec.compiler_seed_configs == []
+    heuristics = new_axis.config_spec.autotuner_heuristics
+    assert heuristics == [CuteAtomicRowsHeuristic.name]
 
 
 def _own_layout(bound: BoundKernel) -> Config:

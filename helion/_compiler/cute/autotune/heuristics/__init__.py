@@ -182,6 +182,7 @@ from .cute import grouped_row_union_carrier
 from .cute import grouped_row_union_cluster4_carrier
 from .cute import grouped_row_union_paired_clc_carrier
 from .cute import sm107_grouped_offsets_seeds
+from .cute_atomic_rows import CuteAtomicRowsHeuristic
 from .cute_block_scaled import CuteBlockScaledMmaHeuristic
 from .cute_bounded_loop_cache import CuteBoundedLoopCacheHeuristic
 from .cute_column_per_sm import CuteColumnPerSmHeuristic
@@ -1036,6 +1037,15 @@ def postprocess_seed_configs(
         heuristics = env.config_spec.autotuner_heuristics
         if CuteTransposedStoreSeedsHeuristic.name not in heuristics:
             heuristics.append(CuteTransposedStoreSeedsHeuristic.name)
+    # Whole rows in a block for a kernel that updates rows atomically, behind every
+    # other seed (the fallback tile above asks whether the kernel has one).
+    atomic_rows = CuteAtomicRowsHeuristic.get_seed_config(env, device_ir)
+    if atomic_rows is not None:
+        if not configs:
+            # Without a seed a search starts from this config.
+            configs.append(env.config_spec.autotune_reference_config())
+        configs.append(atomic_rows)
+        env.config_spec.autotuner_heuristics.append(CuteAtomicRowsHeuristic.name)
     CuteTransposedStoreSeedsHeuristic.lower_staged_floors(env, device_ir, configs)
     # On dual-B, gathered-A, pointwise A-prologue, and grouped-epilogue binds
     # where at least one worklist seed survived, ``surface.py`` locks
