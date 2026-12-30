@@ -216,6 +216,16 @@ def _tile_long_padded_product(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(autotune_effort="none")
+def _tile_long_padded_scaled(
+    x: torch.Tensor, t: torch.Tensor, s: torch.Tensor
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0), block_size=64):
+        out[tile] = (x[tile] * t[None, :] * s[()]).squeeze(0)
+    return out
+
+
+@helion.kernel(autotune_effort="none")
 def _grid_rows_weighted(x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(x)
     for i in hl.grid(x.size(0)):
@@ -469,6 +479,8 @@ def test_whole_read_along_the_tile_keeps_tile_loads() -> None:
         # where the squeeze drops it as the backward reads t without it.
         (_tile_long_compared, (x, t), "t_tile = t[tile]", grad_out * (x > t)),
         (_tile_long_padded_product, (x, t), "t_tile = t[tile]", grad_out * t),
+        # A rank-0 factor before the squeeze brings no axes.
+        (_tile_long_padded_scaled, (x, t, s), "t_tile = t[tile_0]", grad_out * t * s),
         # Without static shapes, x and out have one symbolic length.
         (_dynamic_tile_long_scaled, (x, s), "x_tile = x[tile_0]", grad_out * s),
         (_dynamic_tile_long_viewed, (x, s), "x_tile = x[tile_0]", grad_out * s),

@@ -6078,7 +6078,8 @@ def _drops_padding(meeting: Node, axes: dict[Node, _WholeAxes | None]) -> bool:
     """Whether the replay computes the values of a pointwise op that meets a
     whole value read without leading axes of extent 1, as it reads
     ``x[tile] > t[None, :]``: every use of the result drops those axes as in
-    the forward, as ``.squeeze(0)`` does, before it meets another tensor."""
+    the forward, as ``.squeeze(0)`` does, before it meets another tensor
+    with axes. A rank-0 one, such as ``s[()]``, brings none."""
     if not _keeps_axes(meeting.target):
         return False
     operands: list[_WholeAxes] = []
@@ -6100,7 +6101,7 @@ def _drops_padding(meeting: Node, axes: dict[Node, _WholeAxes | None]) -> bool:
         if len(node_axes[0]) == len(node_axes[1]):
             continue
         for user in node.users:
-            if [a for a in user.all_input_nodes if _node_ndim(a) is not None] != [node]:
+            if [a for a in user.all_input_nodes if _node_ndim(a)] != [node]:
                 return False
             if user.target in (
                 torch.ops.aten.squeeze.default,
