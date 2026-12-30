@@ -84,9 +84,9 @@ class CuteLowGridClusterHeuristic(AutotunerHeuristic):
       ``CuteColumnPerSmHeuristic`` sizes to the SMs.
     - every reduction over the row a sum, max or min that accumulates in
       fp32, as on the measured rows.  A count of the valid elements beside
-      the sum accumulates in int64: the cluster exchange carries that too
-      (``reduction_emitter.CLUSTER_EXCHANGE_DTYPES``), but this seed was
-      not measured on such a row, which keeps its seeds.
+      the sum accumulates in int64 and a flag in int32: the cluster exchange
+      carries those too (``reduction_emitter.CLUSTER_EXCHANGE_DTYPES``), but
+      this seed was not measured on such rows, which keep their seeds.
     - no argmin or argmax and no atomic.
     - no race between the cluster's CTAs on memory the kernel writes, by
       the rule code generation applies to the seed
@@ -112,9 +112,9 @@ class CuteLowGridClusterHeuristic(AutotunerHeuristic):
     # The cluster is the SM count over the rows.
     CACHE_SPECIALIZATION_FACTS = frozenset({"device_num_sm"})
 
-    # The reductions the cluster exchange combines
-    # (``_cute_grouped_reduce_cluster``).
-    EXCHANGED_REDUCTIONS = ("sum", "max", "min")
+    # The reductions this seed was measured on.  (The cluster exchange,
+    # ``_cute_grouped_reduce_cluster``, combines products and flags too.)
+    MEASURED_REDUCTIONS = ("sum", "max", "min")
     # Two warps: a reduce within one warp never leaves its CTA, and the
     # backend keeps such a config on one CTA.  With rows longer than a CTA's
     # 1024 threads and the knob's clusters of at most 16 a slice has 65
@@ -123,13 +123,13 @@ class CuteLowGridClusterHeuristic(AutotunerHeuristic):
     MIN_THREADS = 64
 
     @classmethod
-    def _exchanges_every_reduction(
+    def _measured_every_reduction(
         cls, env: CompileEnvironment, device_ir: DeviceIR, block_id: int
     ) -> bool:
         """Whether the kernel reduces over ``block_id`` and each of those
-        reductions is a sum, max or min, which the cluster exchange
-        combines, accumulating in float32, as on the measured rows (the
-        exchange also carries int64, which was not measured)."""
+        reductions is a sum, max or min that accumulates in float32, as on the
+        measured rows (the exchange also carries int32 and int64, which were
+        not measured)."""
         # Lowering imports the runtime that registers these heuristics.
         from ....device_ir import ReductionLoopGraphInfo
         from ....inductor_lowering import ReductionLowering
@@ -155,7 +155,7 @@ class CuteLowGridClusterHeuristic(AutotunerHeuristic):
                 )
                 result = node.meta.get("val")
                 if (
-                    lowering.reduction_type not in cls.EXCHANGED_REDUCTIONS
+                    lowering.reduction_type not in cls.MEASURED_REDUCTIONS
                     or not isinstance(value, torch.Tensor)
                     or not isinstance(result, torch.Tensor)
                     or reduction_acc_dtype(lowering.reduction_type, value, result)
@@ -252,7 +252,7 @@ class CuteLowGridClusterHeuristic(AutotunerHeuristic):
         if (
             split is None
             or not cls._reduces_along_rows(env, device_ir, reduction.block_id)
-            or not cls._exchanges_every_reduction(env, device_ir, reduction.block_id)
+            or not cls._measured_every_reduction(env, device_ir, reduction.block_id)
         ):
             return None
         return split
