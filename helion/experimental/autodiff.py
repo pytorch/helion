@@ -6036,6 +6036,52 @@ def _keeps_wide_axes(node: Node) -> bool:
     )
 
 
+def _drops_padding(meeting: Node, axes: dict[Node, _WholeAxes | None]) -> bool:
+    """Whether the replay computes the values of a pointwise op that meets a
+    whole value read without leading axes of extent 1, as it reads
+    ``x[tile] > t[None, :]``: every use of the result drops those axes as in
+    the forward, as ``.squeeze(0)`` does, before it meets another tensor."""
+    if not _keeps_axes(meeting.target):
+        return False
+    operands: list[_WholeAxes] = []
+    for a in meeting.all_input_nodes:
+        if _node_ndim(a) is None:
+            continue
+        if a not in axes:
+            kinds = tuple(_is_wide(size) for size in a.meta["val"].shape)
+            operands.append((kinds, kinds))
+        elif (operand := axes[a]) is not None:
+            operands.append(operand)
+        else:
+            return False
+    pending = [(meeting, _broadcast_whole_axes(operands))]
+    while pending:
+        node, node_axes = pending.pop()
+        if node_axes is None or not _matches_forward(node_axes):
+            return False
+        if len(node_axes[0]) == len(node_axes[1]):
+            continue
+        for user in node.users:
+            if [a for a in user.all_input_nodes if _node_ndim(a) is not None] != [node]:
+                return False
+            if user.target in (
+                torch.ops.aten.squeeze.default,
+                torch.ops.aten.squeeze.dim,
+                torch.ops.aten.squeeze.dims,
+                torch.ops.aten.unsqueeze.default,
+                *_AXIS_REDUCTIONS,
+            ):
+                result, matches = _replayed_axes(user, node_axes)
+                if not matches:
+                    return False
+            elif _keeps_axes(user.target):
+                result = node_axes
+            else:
+                return False
+            pending.append((user, result))
+    return True
+
+
 @dataclass(frozen=True)
 class _Meeting:
     """How the value of a whole load meets other tensors (``_load_meeting``)."""
@@ -6047,8 +6093,11 @@ class _Meeting:
     # The replay computes such a value otherwise, as a sum over an inserted
     # axis.
     computed_otherwise: bool
-    # Some such value is of rank 1 with the load's value as its one wide
-    # axis, as in ``x[tile] * w[:]``: it lines up with a 1-D tile.
+    # Some such value has one axis of an extent other than 1, which is the
+    # load's value's one, as in ``x[tile] * w[:]``, or in
+    # ``(x[tile] > t[None, :]).squeeze(0)`` once its uses drop the axes that
+    # the replay reads ``t`` without (``_drops_padding``): it lines up with
+    # a 1-D tile.
     along_tile: bool
     # Every such value lines up so, through pointwise ops on the load alone.
     only_along_tile: bool
@@ -6093,6 +6142,9 @@ def _load_meeting(
         read = max(_node_ndim(a) or 0 for a in reads)
         rank = read if ndim is None else ndim
         combined = max(combined, rank)
+        # Axes of extent 1, such as the one that t[None, :] puts before the
+        # tile in x[tile] > t[None, :], pair no elements.
+        wide_rank = rank if ndim is None else sum(map(_is_wide, node.meta["val"].shape))
         computed_otherwise = computed_otherwise or node in mismatched
         for a in reads:
             value_axes = axes[a]
@@ -6101,7 +6153,16 @@ def _load_meeting(
                 if value_axes is None
                 else not _matches_forward(value_axes)
             )
-            lines_up = rank == 1 and value_axes is not None and value_axes[0] == (True,)
+            lines_up = (
+                wide_rank == 1
+                and value_axes is not None
+                and value_axes[0].count(True) == 1
+                and _matches_forward(value_axes)
+                and (
+                    len(value_axes[0]) == len(value_axes[1])
+                    or _drops_padding(node, axes)
+                )
+            )
             along_tile = along_tile or lines_up
             only_along_tile = only_along_tile and lines_up and a in pointwise
     return _Meeting(

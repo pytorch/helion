@@ -167,6 +167,22 @@ def _tile_long_squeezed(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(autotune_effort="none")
+def _tile_long_compared(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0), block_size=64):
+        out[tile] = (x[tile] > t[None, :]).squeeze(0) * x[tile]
+    return out
+
+
+@helion.kernel(autotune_effort="none")
+def _tile_long_padded_product(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0), block_size=64):
+        out[tile] = (x[tile] * t[None, :]).squeeze(0)
+    return out
+
+
+@helion.kernel(autotune_effort="none")
 def _grid_rows_weighted(x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(x)
     for i in hl.grid(x.size(0)):
@@ -406,6 +422,7 @@ def test_whole_read_along_the_tile_keeps_tile_loads() -> None:
     x = torch.randn(64)
     w = torch.randint(0, 5, (64,))
     s = torch.tensor(3)
+    t = torch.randn(64)
     grad_out = torch.randn(64)
     for kernel, args, load, grad_x in (
         (_tile_long_weight, (x, w), "w_tile = w[tile]", grad_out * w),
@@ -415,6 +432,10 @@ def test_whole_read_along_the_tile_keeps_tile_loads() -> None:
         (_tile_long_reshaped, (x, w), "w_tile = w[tile]", grad_out * w),
         (_tile_long_unsqueezed, (x, w), "w_tile = w[tile]", grad_out * w),
         (_tile_long_squeezed, (x, w), "w_tile = w[tile]", grad_out * w),
+        # So does an axis of extent 1 that pads the meeting with the tile,
+        # where the squeeze drops it as the backward reads t without it.
+        (_tile_long_compared, (x, t), "t_tile = t[tile]", grad_out * (x > t)),
+        (_tile_long_padded_product, (x, t), "t_tile = t[tile]", grad_out * t),
     ):
         grads, source = _backward_and_source(kernel, grad_out, *args)
         assert load in source
