@@ -295,8 +295,9 @@ def enforce_dot_requirements(
         )
     )
 
-    # Triton only supports 2D dot operations. Constrain each leading axis from
-    # a rank-3 operand to one element so codegen can squeeze it before tl.dot.
+    # The search keeps each leading axis of a rank-3 operand at one element, which
+    # codegen squeezes before tl.dot. (tl.dot takes batches too, and an explicit
+    # config can have them.)
     # Pallas uses jnp.dot_general and handles leading axes natively.
     if (lhs.ndim == 3 or rhs.ndim == 3) and env.backend_name != "pallas":
         leading_dims = []

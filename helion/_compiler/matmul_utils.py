@@ -6,6 +6,7 @@ import sympy
 import torch
 from torch.fx.node import Node
 
+from .._compat import batched_dot_by_a_column_broken
 from .._compat import min_dot_size
 from .._compat import sm100_dot_tmem_lhs_broken
 from .ast_extension import expr_from_string
@@ -249,6 +250,26 @@ def _resolve_dim_size(
     return v
 
 
+def _size_in_every_launch(size: int | torch.SymInt) -> int | None:
+    """The size that a dimension has in the code in every launch.  None where only a
+    launch gives it: for a full slice or a ``block_size=n // 4`` without static shapes.
+    Also for a flattened tile, whose dimensions can all be as wide as the whole tile."""
+    env = CompileEnvironment.current()
+    config = DeviceFunction.current().config
+    symbols = size._sympy_().free_symbols if isinstance(size, torch.SymInt) else ()
+    for block in env.block_sizes:
+        if block.symbol() not in symbols:
+            continue
+        if block.is_flattened(config):
+            return None
+        if block.reduction:
+            assert isinstance(block.size, (int, torch.SymInt))
+            if env.static_kernel_tensor_extent(block.size) is None:
+                # (``config_value`` gives the size of the first call.)
+                return None
+    return env.config_value(size, config)
+
+
 def _dot_lhs_stays_in_smem(node: torch.fx.Node) -> bool:
     """Whether Triton keeps this ``tl.dot`` LHS operand out of tensor memory.
 
@@ -443,6 +464,34 @@ def emit_tl_dot_with_padding(
         and not _dot_lhs_stays_in_smem(lhs_fx_node)
     )
 
+    # Where a warp holds several matrices, Triton 3.9 mixes up the products of
+    #
+    #     tl.dot(a, b)  # [B, M, K] by [B, K, 1]
+    #
+    # (``batched_dot_by_a_column_broken``).  It computes two columns right:
+    #
+    #     tl.split(tl.dot(a, tl.broadcast_to(b, [B, K, 2])))[0][:, :, None]
+    #
+    # Where only a launch gives the sizes, the code has both, and Triton compiles one:
+    #
+    #     ... if b.shape[2] == 1 and b.shape[0] > 4 else tl.dot(a, b)
+    num_warps = device_fn.config.num_warps
+    matrices = columns = None
+    mixes_matrices = (
+        len(lhs_shape_list) == len(rhs_shape_list) == 3
+        and not need_squeeze_dim
+        and env.backend.uses_triton_compiler
+        and batched_dot_by_a_column_broken(env.device)
+        # (Triton multiplies fp32 matrices without the tensor cores for "ieee", and
+        # Gluon also for "tf32x3".  There the second column changes no value.)
+        and (common_dtype != torch.float32 or input_precision != "ieee")
+        and (columns := _size_in_every_launch(rhs_shape_list[-1])) in (1, None)
+        and (
+            (matrices := _size_in_every_launch(lhs_shape_list[0])) is None
+            or matrices > num_warps
+        )
+    )
+
     def emit_dot(
         lhs_final: ast.AST,
         rhs_final: ast.AST,
@@ -450,12 +499,39 @@ def emit_tl_dot_with_padding(
         k_final: int | torch.SymInt | sympy.Expr,
     ) -> ast.AST:
         if not split_m:
-            return _emit_tl_dot(
-                lhs_final,
-                rhs_final,
-                acc=acc_final,
-                input_precision=input_precision,
-                out_dtype=dot_out_dtype,
+
+            def product(rhs: ast.AST, acc: ast.AST | None) -> ast.AST:
+                return _emit_tl_dot(
+                    lhs_final,
+                    rhs,
+                    acc=acc,
+                    input_precision=input_precision,
+                    out_dtype=dot_out_dtype,
+                )
+
+            if not mixes_matrices:
+                return product(rhs_final, acc_final)
+            rhs_final = device_fn.codegen.lift(rhs_final)
+            if acc_final is not None:
+                acc_final = device_fn.codegen.lift(acc_final)
+
+            def twice(x: ast.AST) -> ast.AST:
+                return expr_from_string(
+                    "tl.broadcast_to({x}, [{x}.shape[0], {x}.shape[1], 2])", x=x
+                )
+
+            column = expr_from_string(
+                "tl.split({x})[0][:, :, None]",
+                x=product(twice(rhs_final), acc_final and twice(acc_final)),
+            )
+            if columns == 1 and matrices is not None:
+                return column
+            return expr_from_string(
+                "{column} if {b}.shape[2] == 1 and {b}.shape[0] > "
+                f"{num_warps} else {{product}}",
+                column=column,
+                b=rhs_final,
+                product=product(rhs_final, acc_final),
             )
 
         def split_half(x: ast.AST, last_dim: object, index: int) -> ast.AST:
