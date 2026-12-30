@@ -7636,8 +7636,7 @@ inputs with two seeds, six element layouts and three loop layouts.
   the rdim.
 - What is wrong: the launch keeps no thread for the rdim, but the
   reduction folds as many consecutive lanes as the rdim has elements, so
-  each row reduces its neighbours' values. helion.inductor's amax over
-  `[0, 2]` of an fp64 `[8, 48, 1]` input broadcast over N emits
+  each row reduces its neighbours' values, as in
 
   ```python
   for tile_x in hl.tile(48):

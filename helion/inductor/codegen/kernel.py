@@ -4,6 +4,7 @@ import collections
 import contextlib
 import copy
 from dataclasses import dataclass
+import functools
 from functools import cached_property
 import itertools
 import math
@@ -1187,11 +1188,19 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         # flat (HelionScheduling.create_kernel_choices()).
         no_runs = kwargs.pop("no_runs", False)
         # Whether comparisons keep the tiles that cannot decide them
-        # (compare_high_part()): where the kernel would reduce a value without r
+        # (compare_high_part()), as in a kernel whose x has segments
         # (HelionScheduling.create_kernel_choices()).
         self.keeps_carries = kwargs.pop("keeps_carries", False)
         # Whether a comparison lost one, r + 8*x < 128 being x < 16.
         self.lost_carries = False
+        # Whether a persistent kernel reduces equal values, too, rather than compute
+        # the result from one of them (reduce_one_value()). And whether it has a
+        # reduction over the rdim, and a store along the rdim that is no slice,
+        # out1[hl.arange(rdim) + 512*tmp5.reshape([tile_x, 1])]. See
+        # HelionScheduling.create_kernel_choices().
+        self.keeps_reductions = kwargs.pop("keeps_reductions", False)
+        self.reduces_rdim = False
+        self.scatters_rdim = False
         self.fold: MatmulReduction | None = kwargs.pop("fold", None)
         self.epilogue: MatmulReduction | None = kwargs.pop("matmul_reduction", None)
         # A flat loop that shares its block size with those of other tensors, in one
@@ -3709,6 +3718,11 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         arg, coordinates, shape = self.subscript(
             buffer, index, axes, output=True, spans=spans, gather=gather
         )
+        self.scatters_rdim |= (
+            self.persistent_reduction
+            and "r0_" in axes
+            and not any(":" in coordinate for coordinate in coordinates)
+        )
         dtype = buffer.get_dtype()
         complex_parts = dtype.is_complex
         if complex_parts:
@@ -3939,10 +3953,8 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         if not reduced.isdisjoint(lhs.free_symbols - tiles.free_symbols) and (
             self.mix_order_reduction or self.runs is not None
         ):
-            # The CuTe backend has no thread for an r that no index names.
-            # HelionScheduling.create_kernel_choices() finds a reduction without its
-            # r by a probe, but probes no mix-order kernel, and a kernel over runs
-            # takes no value that is broadcast along them (rdim_runs()).
+            # Under CuTe, a kernel over runs takes no value that is broadcast along
+            # them (rdim_runs()), and a mix-order kernel was not measured without its r.
             return None
         self.lost_carries = True
         return "lt" if less else "ge", (
@@ -4834,6 +4846,31 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         cache_key = (src_dtype, reduction_type, value)
         if cache_key in self.cse.reduction_cache:
             return self.cse.reduction_cache[cache_key]
+        parts = value if isinstance(value, tuple) else (value,)
+        acc_dtype = accumulator_dtype(dtype)
+        if (
+            self.segment is None
+            and not self.reduce_segments
+            and not (self.keeps_reductions and self.persistent_reduction)
+            and reduction_type != "welford_combine"
+            and (
+                self.runs is None
+                or (self.persistent_reduction and reduction_type in REDUCTION_FUNCTIONS)
+            )
+            and not any("r0_" in tile_axes(part.shape) for part in parts)
+        ):
+            result = self.reduce_one_value(
+                reduction_type, [upcast(part) for part in parts], acc_dtype
+            )
+            if not self.persistent_reduction:
+                result = (
+                    tuple(map(self.behind_loop, result))
+                    if isinstance(result, tuple)
+                    else self.behind_loop(result)
+                )
+            self.cse.reduction_cache[cache_key] = cast("Any", result)
+            return result
+        self.reduces_rdim = True
         # A sum or Welford mean of 16-bit values is exact within a binade in
         # any order (exact_binade_sums()); a Welford reduction's centered
         # squares then are 0 over a constant rdim, whose mean is exact. Any
@@ -4848,12 +4885,10 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         elif reduction_type not in ("max", "min", "argmax", "argmin", "any"):
             self.rdim_sums_exact = False
         self.reduces_tuples |= isinstance(value, tuple) and not self.reduce_segments
-        parts = value if isinstance(value, tuple) else (value,)
         self.reduces_broadcast |= not any(
             tuple(tile_axes(part.shape)) == self.axes for part in parts
         )
         values = [self.over_tile_r(upcast(part)) for part in parts]
-        acc_dtype = accumulator_dtype(dtype)
         if reduction_type in ARG_REDUCTIONS:
             result = self.arg_reduce(
                 reduction_type, values[0], accumulator_dtype(src_dtype)
@@ -4885,6 +4920,83 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             result = acc if self.runs is None else self.reduce_runs(fn, acc)
         self.cse.reduction_cache[cache_key] = cast("Any", result)
         return result
+
+    def reduce_one_value(
+        self, reduction_type: str, values: Sequence[CSEVariable], dtype: torch.dtype
+    ) -> CSEVariable | tuple[CSEVariable, ...]:
+        """The reduction of an rdim that holds one value n times, computed from that
+        value. For x.expand(64, 128).sum(-1), x [64, 1]:
+            tmp1 = tmp0 * 128.0
+            tmp2 = tmp1 + 0.0
+        The second line makes 0.0 of -0.0, as a sum does. As a reduction,
+            tmp1 = tmp0.reshape([tile_x, 1]).expand(tile_x, rdim)
+            tmp2 = torch.sum(tmp1, -1)
+        the CuTe backend launches no threads for the rdim, but adds up the values of
+        32 threads, which belong to other rows (KNOWN_GAPS.md,
+        reduction-over-a-broadcast-rdim)."""
+        ops = V.ops
+        value, *weight = values
+        axes = tile_axes(value.shape)
+        n = math.prod(
+            int(self.extents[axis])
+            for axis in ("q_", "r0_")
+            if axis in self.extents and axis not in axes
+        )
+        if reduction_type in ("max", "min", "any") or dtype == torch.bool:
+            result = value
+        elif reduction_type in ARG_REDUCTIONS:
+            # The first of n equal values, as for a row of NaN
+            return ops.constant(0, torch.int64)
+        elif reduction_type == "prod":
+            # By squaring: for n = 5, tmp1 = tmp0 * tmp0, tmp2 = tmp1 * tmp1 and
+            # tmp3 = tmp0 * tmp2. Its rounding error has the bound of a product of n
+            # factors, and pow()'s has not.
+            square = ops.to_dtype(value, dtype)
+            factors = []
+            while n:
+                if n & 1:
+                    factors.append(square)
+                n >>= 1
+                if n:
+                    square = ops.mul(square, square)
+            result = functools.reduce(ops.mul, factors)
+        elif reduction_type == "sum":
+            value = ops.to_dtype(value, dtype)
+            if dtype.is_floating_point:
+                result = ops.add(
+                    ops.mul(value, ops.constant(float(n), dtype)),
+                    ops.constant(0.0, dtype),
+                )
+            else:
+                # The count wraps as the sum does: x.expand(4, 2**33) in int32
+                info = torch.iinfo(dtype)
+                wrapped = (n - info.min) % 2**info.bits + info.min
+                result = ops.mul(value, ops.constant(wrapped, dtype))
+        else:
+            count = ops.constant(float(n), dtype)
+            # 0, or NaN for a value that is not finite, as inf - inf in eager
+            zero = ops.sub(value, value)
+            if reduction_type == "welford_reduce":
+                return ops.add(value, ops.constant(0.0, dtype)), zero, count
+            assert reduction_type == "online_softmax_reduce"
+            total = ops.add(zero, count)
+            return value, ops.mul(weight[0], total) if weight else total
+        if "q_" in axes:
+            result = self.reduce_runs(REDUCTION_FUNCTIONS[reduction_type], result)
+        return result
+
+    def behind_loop(self, value: CSEVariable) -> CSEVariable:
+        """`value`, the same in every block of the loop over tile_r, for the code
+        behind the loop:
+            acc = hl.zeros([tile_x], dtype=torch.float32)
+            for tile_r in hl.tile(4096):
+                ...
+                acc = tmp3"""
+        value = self.dot_operand(self.as_tensor(value), self.outer_axes)
+        assert value.dtype is not None
+        acc = self.accumulator(False, value.dtype)
+        self.compute.writeline(f"{acc} = {value}")
+        return acc
 
     def reduce_parts(
         self, fn: str, values: Sequence[CSEVariable], dtype: torch.dtype
@@ -4934,9 +5046,11 @@ class HelionKernel(SIMDKernel[CSEVariable]):
     def over_tile_r(self, value: CSEVariable) -> CSEVariable:
         """`value`, broadcast over tile_r if it has no tile_r, so that each block
         reduces one copy per lane: tmp1 = tmp0.reshape([tile_x, 1]).expand(tile_x,
-        tile_r). Adding hl.zeros([tile_x, tile_r]) instead would turn -0.0 into
-        0.0, the max of z.expand(64, 300) with z all -0.0. With the runs a tile
-        (rdim_runs()), over tile_q too, where it varies not by run: the sum of
+        tile_r). That is left for values that reduce_one_value() does not take: in a
+        loop over runs, in a segment, and in a kernel that keeps its reductions. Adding
+        hl.zeros([tile_x, tile_r]) instead would turn a maximum of -0.0 into 0.0. With
+        the runs a tile (rdim_runs()), over tile_q too, where it varies not by run: the
+        sum of
         w[None].expand(4, 16, 100) over N and W counts each of the 4 copies,
         which reduce_runs() then sums."""
         dims = [str(dim) for dim in value.shape or ()]

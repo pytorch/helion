@@ -2224,11 +2224,127 @@ def check_group_variances(test: InductorBackendTestCase, backend: str) -> None:
         test.assertEqual(source.count("for tile_r"), 1)
 
 
+def check_rdims_of_one_value(test: InductorBackendTestCase, backend: str) -> None:
+    """Reductions of an rdim that holds one value n times
+    (HelionKernel.reduce_one_value()). As reductions of the rdim, they took the
+    values of the neighboring rows on the CuTe backend, or missed some of the n."""
+
+    def reductions(rows):
+        return (
+            rows.sum(-1),
+            rows.amax(-1),
+            rows.amin(-1),
+            rows.prod(-1),
+            (rows > 0).any(-1),
+            rows.argmax(-1),
+            rows.var(-1),
+            rows.softmax(-1),
+        )
+
+    def used_twice(x):
+        rows = x.expand(64, 128)
+        rows = rows * rows.sum(-1, keepdim=True)
+        return rows.sum(-1)
+
+    def of_integers(x):
+        rows = x.expand(64, 129)
+        return rows.sum(-1), rows.sum(-1, dtype=torch.int8), rows.prod(-1)
+
+    def beside_the_row(x, y):
+        x = x.expand_as(y)
+        return x.sum(-1), y.sum(-1), (x * y).sum(-1)
+
+    def by_index(x, y):
+        # r + 4096 * x < 4096 * 32 as x < 32
+        index = torch.arange(64 * 4096, device=x.device).view(64, 4096)
+        return reductions(torch.where(index < 4096 * 32, x, y))
+
+    def by_run(x):
+        return x.expand(64, 4, 128).sum((1, 2)), x.expand(64, 4, 128).amax((1, 2))
+
+    def over_runs(x, y):
+        x = x.expand(4, 64, 128)
+        return (x * y).sum((0, 2)), x.sum((0, 2)), x.amax((0, 2))
+
+    def updated(x, y, s, m):
+        total = s.expand_as(x).sum(-1, keepdim=True)
+        m.copy_(m + total)
+        return total, m, x + (y * s).sum(-1, keepdim=True), x.sum(0)
+
+    def zeros(x):
+        # 1 / 0.0 is inf, and 1 / -0.0 is -inf.
+        return tuple(1 / x.expand(64, n).sum(-1) for n in (100, 128, 4096))
+
+    def scattered(x, i):
+        rows = x.expand(64, 128)
+        out = torch.zeros(64, 128, device=x.device)
+        return out.index_copy(0, i, rows * rows.sum(-1, keepdim=True)), rows.amax(-1)
+
+    def added(x, i):
+        rows = x.expand(64, 128)
+        out = torch.zeros(64, 128, device=x.device)
+        index = torch.cat((i[32:], i[:32]))
+        total = rows.sum(-1, keepdim=True)
+        return out.index_put((index,), rows * total, accumulate=True)
+
+    x = torch.randint(-2, 3, (64, 1), device=DEVICE).float()
+    special = x.clone()
+    special[:3, 0] = torch.tensor([float("nan"), float("inf"), float("-inf")])
+    y = torch.randint(-2, 3, (64, 128), device=DEVICE).float()
+    with pin_config(block_sizes=[32]):
+        for n in (128, 100):
+            test.compile(
+                lambda x, n=n: reductions(x.expand(64, n)),
+                special,
+                tol=1e-6,
+                backend=backend,
+            )
+        test.compile(used_twice, x, backend=backend)
+        # The sum passes the range of int32, and in int8 the count of 129 is -127.
+        test.compile(of_integers, x.int() * 2**24 + 1, backend=backend)
+        test.compile(beside_the_row, x, y, backend=backend)
+    # A loop over the rdim.
+    test.compile(by_index, special, x + 1, tol=1e-6, backend=backend)
+    # With packets of 4 elements, a thread once added only one of each to the sum of x.
+    packets = {"num_threads": [0, 32], "cute_vector_widths": [1, 4]}
+    pins = packets if backend == "cute" else {}
+    wide = torch.randint(-2, 3, (64, 4096), device=DEVICE).float()
+    with (
+        fresh_cache(),
+        pin_config(block_sizes=[8, 1024], **pins) as pinned,
+        config.patch({"triton.persistent_reductions": False}),
+    ):
+        test.compile(beside_the_row, x, wide, backend=backend)
+    test.assertEqual(len(pinned), 1)
+    test.compile(by_run, x[:, None] + y[:, :4, None], backend=backend)
+    test.compile(over_runs, x, y.expand(4, 64, 128) * 1.0, backend=backend)
+    test.compile(zeros, -torch.zeros(64, 1, device=DEVICE), backend=backend)
+    # With tile_x of 128 or more lanes, a range of 128 without a reduction once took
+    # them, and stored one element of each row.
+    i = torch.randperm(64, device=DEVICE)
+    with (
+        fresh_cache(),
+        pin_config(block_sizes=[128]) as pinned,
+        config.patch(assert_indirect_indexing=False),
+    ):
+        test.compile(scattered, x, i, backend=backend)
+        test.compile(added, x, i, backend=backend)
+    test.assertGreaterEqual(len(pinned), 1)
+    # In a loop that also sums over x, CuTe once added the sum to m 80 times.
+    a, b = torch.randint(-2, 3, (2, 65536, 80), device=DEVICE).float()
+    s, m = a[:, :1] + 1, b[:, :1] + 1
+    expected = updated(a, b, s, m.clone())
+    with config.patch({"triton.mix_order_reduction": True}):
+        sources = test.compile(updated, a, b, s, m, expected=expected, backend=backend)
+    (loop,) = (source for source in sources if "part0 = part0 + " in source)
+    test.assertRegex(loop, r"\bin\d+\[tile_y, tile_x\] = ")
+
+
 def check_index_comparisons(test: InductorBackendTestCase, backend: str) -> None:
     """Comparisons of an index that lose the tiles which cannot decide them
     (HelionKernel.compare_high_part()) select what they did, at pinned configs.
-    Where one alone tells the lanes of an rdim apart, a sum would add its neighbors'
-    values on the CuTe backend: blocks of 32 x have some."""
+    Where one alone tells the lanes of an rdim apart, the rdim holds one value
+    (HelionKernel.reduce_one_value())."""
 
     def lanes(a, b):
         i = torch.arange(384, device=a.device).view(48, 8)
@@ -2284,8 +2400,7 @@ def check_index_comparisons(test: InductorBackendTestCase, backend: str) -> None
         test.compile(runs, *parts, tol=1e-5, backend=backend)
     with pin_config(block_sizes=[32, 16]):
         (source,) = test.compile(moments, a, b, tol=1e-4, backend=backend)
-        # (a kernel that loops over tile_r has threads for it, and takes one mask)
-        test.assertIn(".expand(tile_x, tile_r)", source)
+        test.assertNotIn("torch.sum(", source)
 
     def narrow(a, b):
         y, x = (torch.arange(n, device=a.device) for n in (8, 32))
@@ -5453,6 +5568,9 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
     def test_group_variances(self):
         check_group_variances(self, "cute")
 
+    def test_rdims_of_one_value(self):
+        check_rdims_of_one_value(self, "cute")
+
     def test_index_comparisons(self):
         check_index_comparisons(self, "cute")
 
@@ -6012,7 +6130,7 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
         # it finite, and rdims of equal values (3.0 and 1000.0) whose sums are
         # exact in a block of 963, whose variance is 0.
         # neg_inf_row: softmax of an rdim of -inf is nan, as in eager. broadcast:
-        # the max over a broadcast dim of z, all -0.0, is -0.0. pad: rows of
+        # the max over a broadcast dim of z, all -0.0, is z itself. pad: rows of
         # 304 whose last 4 the mask (hl.arange(rdim) < 300) takes from the pad.
         x = torch.randn(64, 300, device=DEVICE)
         fn = lambda x: (torch.argmax(x, -1), torch.argmin(x, -1))  # noqa: E731
@@ -6053,13 +6171,11 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
             "few": "rdim = in0[tile_x, :].size(1)",
             "welford": " = 963.0\n",
             "neg_inf_row": "tmp0 = in0[tile_x, :]",
-            "broadcast": ".expand(tile_x, rdim)",
+            "broadcast": "torch.signbit(tmp0)",
             "pad": "[hl.arange(rdim) + 300*tile_x.index.reshape([tile_x, 1])]",
         }[case]
         self.assertIn(line, source)
-        self.assertEqual(
-            "rdim" in source, case in ("argmax", "pow2", "few", "broadcast", "pad")
-        )
+        self.assertEqual("rdim" in source, case in ("argmax", "pow2", "few", "pad"))
 
     def test_long_rdim_reduction(self):
         # A sum over an rdim of 4096, past Triton's 1024 for a persistent rdim,
@@ -8366,6 +8482,9 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
     def test_group_variances(self):
         check_group_variances(self, "triton")
 
+    def test_rdims_of_one_value(self):
+        check_rdims_of_one_value(self, "triton")
+
     def test_index_comparisons(self):
         check_index_comparisons(self, "triton")
 
@@ -8572,7 +8691,7 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
         z = torch.full((64, 1), -0.0, device=DEVICE)
         fn = lambda z: torch.signbit(torch.amax(z.expand(64, 300), -1))  # noqa: E731
         (source,) = self.compile(fn, z)
-        self.assertIn(".expand(tile_x, tile_r)", source)
+        self.assertNotIn("torch.amax(", source)
 
     def test_expanded_input(self):
         # A graph input expanded along a dim (stride 0) reads no tile of that

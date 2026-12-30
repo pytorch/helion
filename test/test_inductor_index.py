@@ -1155,19 +1155,17 @@ class TestSplitLowPart(TestCase):
         self.assertIn(" = (tile_x.index + 32*tile_y.index", source)
         self.assertNotIn(" = (tile_y.index).to(torch.int64)", source)
 
-    def test_a_sum_keeps_its_rdim(self):
+    def test_a_comparison_leaves_one_value_in_an_rdim(self):
         # With r + 8*x < 128 as x < 16 the value is the same on all lanes of an
-        # rdim, and the CuTe backend's launch would have no threads for them
-        # (HelionScheduling.create_kernel_choices()).
+        # rdim, and its sum is 8 times the value (HelionKernel.reduce_one_value()).
         def fn(a, b):
             i = torch.arange(384, device=a.device).view(48, 8)
             return torch.where(i < 128, a, b).sum(-1)
 
         b = cuda_tensor(48, 1)
         (source,) = helion_sources(fn, b, b)
-        lane = r"(tmp\d+) = \(hl\.arange\(rdim\) \+ 8\*tile_x"
-        self.assertRegex(source, lane)
-        self.assertNotIn(".expand(tile_x, rdim)", source)
+        self.assertIn(" = 8.0\n", source)
+        self.assertNotIn("torch.sum(", source)
         # Also where another node of the kernel has the index than the one that
         # compares it.
 
@@ -1176,7 +1174,8 @@ class TestSplitLowPart(TestCase):
             return torch.where(i < 128, a, b).sum(-1)
 
         (source,) = helion_sources(apart, b, b)
-        self.assertRegex(source, lane)
+        self.assertIn(" = 8.0\n", source)
+        self.assertNotIn("torch.sum(", source)
         # With an `a` that has the rdim one mask for each rdim is enough.
         (source,) = helion_sources(fn, cuda_tensor(48, 8), b)
         self.assertIn(" = (tile_x.index).to(torch.int64)", source)
