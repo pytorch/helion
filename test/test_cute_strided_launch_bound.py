@@ -29,7 +29,7 @@ from helion._testing.cute_sass import skip_unless_nvdisasm_runs
 import helion.language as hl
 from helion.runtime.cute import sass_check
 
-pytestmark = pytest.mark.cpu_only
+pytestmark = [pytest.mark.cpu_only, pytest.mark.usefixtures("seeds_by_structure")]
 
 if TYPE_CHECKING:
     from collections.abc import Iterator

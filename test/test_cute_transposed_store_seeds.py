@@ -21,6 +21,9 @@ from helion._compiler.cute.autotune.heuristics import postprocess_seed_configs
 from helion._compiler.cute.autotune.heuristics.cute_fallback_tile import (
     CuteFallbackTileHeuristic,
 )
+from helion._compiler.cute.autotune.heuristics.cute_tile_packets import (
+    CuteTilePacketsHeuristic,
+)
 from helion._compiler.cute.autotune.heuristics.cute_transposed_store_seeds import (
     CuteTransposedStoreSeedsHeuristic,
 )
@@ -5667,15 +5670,18 @@ def test_new_seeds_stand_behind_the_fallback_seed() -> None:
         assert spec.autotuner_heuristics == [
             fallback,
             CuteTransposedStoreSeedsHeuristic.name,
+            CuteTilePacketsHeuristic.name,
         ]
-        assert len(spec.compiler_seed_configs) == 3
-        assert spec.autotuner_lead_seeds == spec.compiler_seed_configs
+        # The seeds of plain tiles stand behind them, and do not lead.
+        seeds = spec.autotuner_lead_seeds
+        assert len(seeds) == 3
+        assert spec.compiler_seed_configs == [*seeds, *spec.cute_tile_packet_seeds]
         assert spec.seeds_rest_on_addresses
         spec.unversioned_aot_owner = True
         assert host is not None
         with bound.env:
             again = compiler_seed_configs(bound.env, host.device_ir)
-        assert again == spec.compiler_seed_configs[:1]
+        assert again == seeds[:1]
         assert spec.autotuner_heuristics == [fallback]
 
 

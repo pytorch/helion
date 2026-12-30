@@ -829,6 +829,7 @@ def test_coverage_is_after_every_flash_best_available_return(
     assert len(actual) == len(expected) + (1 if target > 0 else 0)
 
 
+@pytest.mark.usefixtures("seeds_by_structure")
 @skipUnlessBackends(["cute"])
 def test_public_default_full_lfbo_empty_registry_uses_ordinary_source() -> None:
     with tcgen05_target():
