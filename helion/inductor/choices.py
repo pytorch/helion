@@ -60,6 +60,7 @@ from .codegen.kernel import PARTS_KEPT_WHOLE
 from .codegen.kernel import RDIM_SEGMENT_MIN
 from .codegen.kernel import RDIM_SEGMENTS_MAX
 from .codegen.kernel import SPLIT_LAYOUT
+from .codegen.kernel import SPLIT_ONCE
 from .codegen.kernel import UNROLL_RUNS_MAX
 from .codegen.kernel import HelionKernel
 from .codegen.kernel import binade_sums_exact
@@ -3274,14 +3275,28 @@ class HelionChoices(InductorChoices):
                 reduction_numel_hint // layout,
             )
             return layout
-        if split <= 1 or reduction_numel_hint % split == 0:
-            return split
-        divisors = [
-            d
-            for d in sympy.divisors(reduction_numel_hint)
-            if max(2, split // 2) <= d <= 2 * split
-        ]
-        return min(divisors, key=lambda d: abs(d - split), default=split)
+        if split > 1 and reduction_numel_hint % split:
+            divisors = [
+                d
+                for d in sympy.divisors(reduction_numel_hint)
+                if max(2, split // 2) <= d <= 2 * split
+            ]
+            split = min(divisors, key=lambda d: abs(d - split), default=split)
+        outputs = numel_hint * split
+        if (
+            split > 1
+            and node is not None
+            and SPLIT_ONCE in node.meta
+            # Reduction.num_splits() asks no more from 64 outputs per SM on.
+            and outputs < 64 * DeviceProperties.create(device).multi_processor_count
+        ):
+            # Inductor would split the chunks again, for a third kernel: an rdim of 2600
+            # into 20 chunks of 130, and those into 2 of 65. Split it into the 40 at
+            # once.
+            split *= self.reduction_split_factor(
+                device, -(-reduction_numel_hint // split), outputs, inner_reduction
+            )
+        return split
 
     @staticmethod
     def layout_split_pays(reduction_numel: int, numel: int) -> bool:

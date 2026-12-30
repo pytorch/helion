@@ -207,6 +207,25 @@ def mix_order_split(xnumel: int, device: torch.device) -> int | None:
     return None
 
 
+# The splits from which on a second launch pays (splits_partials_sum()). On a GB300
+# 2**14 splits of 32 columns take 11 us in one kernel, and 5 us (CuTe) or 8 us
+# (Triton) in two. With 2**13 splits some numbers of columns got slower.
+MIN_SPLIT_PARTIALS = 2**14
+
+
+def splits_partials_sum(splits: int, r: int, device: torch.device) -> bool:
+    """Whether the sum of a mix-order reduction's [splits, r] partials over the
+    splits is worth more than one launch.
+
+    A block of partials_sum_source()'s kernel takes some of the columns and reads
+    every split of them, one behind the other. With fewer than two columns per SM
+    the SMs are not busy meanwhile, and from some number of splits on this takes
+    longer than a second launch. It is Inductor that splits the reduction, unless
+    the user has turned that off."""
+    sms = DeviceProperties.create(device).multi_processor_count
+    return config.split_reductions and splits >= MIN_SPLIT_PARTIALS and r < 2 * sms
+
+
 def reduced_precision_reductions() -> dict[torch.dtype, tuple[bool, bool]]:
     """torch.backends.cuda.matmul's flag pair for each 16-bit dtype:
     (allow_bf16_reduced_precision_reduction, its _split_k) for bf16, whether

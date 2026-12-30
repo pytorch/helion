@@ -63,6 +63,7 @@ from ..support import factory_names_rdim
 from ..support import indexes_with_int32
 from ..support import names_rdim
 from ..support import split_k_reduction
+from ..support import splits_partials_sum
 from ..support import storage_range
 from .bucketize import search_lookahead
 from .overrides import HelionOverrides
@@ -733,6 +734,9 @@ SPAN_ALIGNMENT = 16
 SPLIT_LAYOUT = "helion_split_layout"
 # The shape of the second Welford kernel. SPLIT_LAYOUT holds the first.
 MATMUL_WELFORD = "helion_matmul_welford"
+# The FX node meta key of a reduction that takes two kernels at most
+# (HelionChoices.reduction_split_factor(), scheduling.define_partials_graph()).
+SPLIT_ONCE = "helion_split_once"
 # The FX node meta key of a BatchNorm over a cat of channels that
 # HelionChoices.parts_stay_persistent() kept as one kernel on the condition
 # that its rdim is one block (HelionKernel.parts_kept_whole()).
@@ -1806,6 +1810,11 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             buf3 = workspace_0[0 : 2304000].view(4500, 512).sum(dim=0).view([512])
         becomes
             buf3 = helion_partials_sum_1(workspace_0[0 : 2304000].view(4500, 512)).view([512])
+        Many splits of few columns are summed by a graph of its own
+        (``splits_partials_sum()``, ``define_partials_graph()``):
+            buf3 = partials_sum_100003_32_cuda0(
+                [workspace_0[0 : 3200096].view(100003, 32)]
+            )[0].view([32])
         A product keeps torch.prod."""
         # A PyTorch whose mix-order codegen asks no kernel for its finishes
         # never calls its caller.
@@ -1823,9 +1832,14 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         }
         if not any(buffer in sums for buffer, _ in finishes):
             return finishes
+        from .scheduling import define_partials_graph
         from .scheduling import define_partials_sum
 
-        name = define_partials_sum(int(nsplit), int(rnumel))
+        splits, r = int(nsplit), int(rnumel)
+        if splits_partials_sum(splits, r, V.graph.get_current_device_or_throw()):
+            call = f"{define_partials_graph(splits, r)}([{{}}])[0]"
+        else:
+            call = f"{define_partials_sum(splits, r)}({{}})"
         stride = f"({nsplit}) * ({rnumel})"
 
         def partials(index: int) -> str:
@@ -1836,7 +1850,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             )
 
         return [
-            (buffer, f"{name}({partials(sums[buffer])})")
+            (buffer, call.format(partials(sums[buffer])))
             if buffer in sums
             else (buffer, expression)
             for buffer, expression in finishes
