@@ -37,6 +37,7 @@ from .execution_plans import VloopSinkLayoutRefused
 from .fragment_dot import WholeTileProductsTooLarge
 from .fragment_mma_dot import FragmentMmaNotApplied
 from .fragment_mma_dot import fragment_mma_off_config
+from .fragment_reshape import PhysicalViewRequired
 from .lane_loops.split import _indexes_by_a_static_size
 from .packet_scans import PacketScanRefused
 from .register_tile_admission import RegisterTileUnsupported
@@ -507,11 +508,15 @@ class CuteRegeneration(RetryPolicy):
       row (a lane loop over several elements, where the lanes of the other scans may
       need none), it is generated again with these lanes
       (``CuteEnvState.packet_scans_disabled``).
+    - A reshape of a padded fragment may have no provable logical layout.
+      Regenerate with that view and the views it meets in physical order,
+      including any operand already emitted before the proof failed.
 
     The retries compose: the register tile is admitted afresh on the knob-off
     pass, and the sink pass runs on the rolled body of a rejected register
     tile.  Each fires at most once per ``generate_ast`` call (its repair
-    switches off what raised it), that of the whole tiles once per root.
+    switches off what raised it), that of the whole tiles once per root and that of
+    a view once per site.
 
     ``run`` starts all of this over, from the first config, where it ends in a refusal
     and an access got a packet that plain arithmetic does not prove, and may generate
@@ -527,6 +532,7 @@ class CuteRegeneration(RetryPolicy):
         VloopSinkLayoutRefused,
         WholeTileProductsTooLarge,
         PacketScanRefused,
+        PhysicalViewRequired,
     )
 
     def _run_without_refused_packets(
@@ -622,6 +628,8 @@ class CuteRegeneration(RetryPolicy):
         scalar_roots = env_state.scalar_whole_tile_roots
         env_state.scalar_whole_tile_roots = frozenset()
         packet_scans_disabled = env_state.packet_scans_disabled
+        physical_views = env_state.physical_view_sites
+        env_state.physical_view_sites = frozenset()
         try:
             yield
         finally:
@@ -630,6 +638,7 @@ class CuteRegeneration(RetryPolicy):
             env_state.vloop_sink_reduction_layout_disabled = layout_disabled
             env_state.scalar_whole_tile_roots = scalar_roots
             env_state.packet_scans_disabled = packet_scans_disabled
+            env_state.physical_view_sites = physical_views
 
     def repair(
         self, signal: BaseException, config: Config, *, caller_graphs: bool
@@ -672,6 +681,11 @@ class CuteRegeneration(RetryPolicy):
         if isinstance(signal, PacketScanRefused):
             log.debug("regenerating with the lanes of the other scans: %s", signal)
             env_state.packet_scans_disabled = True
+            return config
+        if isinstance(signal, PhysicalViewRequired):
+            if signal.site in env_state.physical_view_sites:
+                return None
+            env_state.physical_view_sites |= {signal.site}
             return config
         assert isinstance(signal, VloopSinkLayoutRefused)
         if caller_graphs or env_state.vloop_sink_reduction_layout_disabled:

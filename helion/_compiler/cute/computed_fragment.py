@@ -9,6 +9,8 @@ its loads, contractions, and loop carries are materialized in shared memory.
 from __future__ import annotations
 
 import ast
+from dataclasses import replace
+import functools
 import math
 import operator
 from typing import TYPE_CHECKING
@@ -60,18 +62,25 @@ from .fragment_context import _static_selection_extent
 from .fragment_context import broadcast_reads
 from .fragment_context import subscript_reads
 from .fragment_control_flow import FragmentControlFlow
+from .fragment_domain import rectangular_shape
+from .fragment_domain import reduction_output_domain
 from .fragment_domain import selected_ownership
 from .fragment_dot import FragmentDotEmitter
 from .fragment_dot import WholeTileProductsTooLarge
 from .fragment_expression import FragmentExpression
 from .fragment_launch import fragment_option_fits_shared_block
 from .fragment_launch import uses_shared_barrier
+from .fragment_reshape import RESHAPES
+from .fragment_reshape import PhysicalViewRequired
+from .fragment_reshape import ReshapeArguments
+from .fragment_reshape import physical_view_users
 from .fragment_scan import FragmentScanEmitter
 from .fragment_selection import FragmentSelectionEmitter
 from .fragment_shared_arena import SharedArenaRequest
 from .fragment_shared_arena import plan_shared_arena
 from .full_reduction_owner import fragment_store_destinations
 from .full_reduction_owner import requires_full_reduction_owner
+from .gather_domains import loop_domain_facts
 from .gathered_bf16_dot import gathered_bf16_dot
 from .gathered_launch import GATHERED_SEED_THREADS
 from .gathered_launch import gathered_launch_compatible
@@ -266,6 +275,28 @@ class FragmentOps(GenerateASTFromInductor):
         return self._lift(self._create_cast_expr(x_ast, dtype))
 
     def index_expr(self, expr: sympy.Expr, dtype: torch.dtype) -> str:
+        # Inductor emits a floating IndexingConstant for the divisor of a
+        # mean, and for both divisors of a two-pass variance. The input's
+        # fake size counts padding. Only substitute a proved live length.
+        node = V.current_node
+        if node is not None and dtype.is_floating_point:
+            original = node.meta.get("orig_node", node)
+            extent = self.compiler.statistic_sizes.get(original)
+            if extent is not None:
+                capacity, length = extent
+                # The mean used by variance is in an extra pointwise
+                # buffer. Only the final variance divides by N - correction.
+                # A padded iota may already have supplied the logical size.
+                if node.target is torch.ops.aten.var.correction:
+                    correction = original.kwargs.get("correction", 1)
+                    if correction is None:
+                        correction = 1
+                    if isinstance(correction, (int, float)) and expr == max(
+                        0, capacity - correction
+                    ):
+                        expr = sympy.sympify(max(0, length - correction))
+                elif expr == capacity:
+                    expr = sympy.Integer(length)
         return self._lift(
             self._cast_scalar_ast(expr_from_string(self.compiler.sym(expr)), dtype)
         )
@@ -281,6 +312,25 @@ class FragmentCompiler(
     """The computed-fragment root owner: the graph walk and node dispatch over
     the general-purpose fragment emitters, plus the inductor-backed pointwise
     lowering of a fragment node."""
+
+    def __init__(self, cg: GenerateAST, graphs: list[GraphInfo] | None = None) -> None:
+        super().__init__(cg, graphs)
+        self.statistic_sizes: dict[Node, tuple[int, int]] = {}
+        self.view_shapes: dict[Node, tuple[sympy.Expr, ...]] = {}
+        views = [n for g in self.graphs for n in g.graph.nodes if n.target in RESHAPES]
+        if views:
+            # Helpers can hide the call entirely. Decide these before
+            # emission and reserve regeneration for late layout proofs.
+            self._reshape_arguments = ReshapeArguments(HostFunction.current().body)
+            sites = cute_env_state(self.env).physical_view_sites
+            pending = [
+                n
+                for n in views
+                if n.meta["location"] in sites
+                or self._reshape_arguments.call(n) is None
+            ]
+            if pending:
+                self.physical_views = physical_view_users(self.graphs, views, pending)
 
     def pointwise_read(
         self,
@@ -661,6 +711,15 @@ class FragmentCompiler(
             torch.Tag.pointwise in node.target.tags
             or node.target is torch.ops.aten._to_copy.default
         )
+        # Inductor splits statistics into several buffers. The division
+        # after a sum and the squared deviations before a variance sum are
+        # pointwise, but their FX targets are the reduction or an extra node.
+        original = node.meta.get("orig_node", node)
+        statistic = (
+            isinstance(original.target, torch._ops.OpOverload)
+            and torch.Tag.reduction in original.target.tags
+            and node not in self.physical_views
+        )
         # A bare dtype cast of one staged tile (or of a cheap view of one)
         # reads exactly that tile: the mma lanes may read it in place.
         cheap = (
@@ -674,7 +733,7 @@ class FragmentCompiler(
             and (dependencies[0].cheap or dependencies[0].physical_row is not None)
             and dependencies[0].shape == result_shape
         )
-        return Fragment(
+        result = Fragment(
             self.shape(fake.shape),
             fake.dtype,
             lambda coords: self.pointwise_read(
@@ -688,13 +747,197 @@ class FragmentCompiler(
                     for mask in value.broadcast_domain(coords)
                 )
             )
-            if pointwise_domain and logical_dependencies
+            if logical_dependencies
+            and (pointwise_domain or (statistic and result_shape))
             else None,
             cheap=cheap,
             physical_row=dependencies[0].physical_row if cheap else None,
             tile_reads=broadcast_reads(dependencies, len(result_shape))
             if pointwise_domain and ranges == result_shape
             else None,
+        )
+        if (
+            statistic
+            and len(dependencies) == 1
+            and len(dependencies[0].shape) > len(result_shape)
+        ):
+            # A reduction of a singleton can lower entirely pointwise. Its
+            # input coordinates do not right-align with the kept axes.
+            return self.reduced_fragment(result, node, values)
+        if statistic and not pointwise_domain:
+            return self._guard_reduction_domain(result)
+        return result
+
+    def _guard_reduction_domain(self, value: Fragment) -> Fragment:
+        """Expose new predicates only to readers using logical coordinates.
+
+        A carry retains its initializer's domain and a lazy _mask_to can
+        serve both a dot and a reduction. The node emitting the read selects
+        the predicates, even when the producer was lowered outside the view.
+        """
+        domain = value.logical_domain
+        if not self.physical_views or domain is None:
+            return value
+
+        def read(coords: tuple[str, ...]) -> tuple[OwnershipMask, ...]:
+            # A lazy domain read must run with its consumer as V.current_node.
+            return () if V.current_node in self.physical_views else domain(coords)
+
+        return replace(value, logical_domain=read)
+
+    def reduced_fragment(
+        self, result: Fragment, node: Node, values: dict[Node, object]
+    ) -> Fragment:
+        """A reduction keeps the ownership predicates of its free axes."""
+        lowering = cast("PointwiseLowering | ReductionLowering", node.meta["lowering"])
+        (source,) = lowering.input_nodes(node)
+        value = values[source]
+        if (
+            not isinstance(value, Fragment)
+            or value.logical_domain is None
+            or not value.shape
+            or node in self.physical_views
+        ):
+            return result
+        original = node.meta.get("orig_node", node)
+        statistic = original.target in (
+            torch.ops.aten.mean.dim,
+            torch.ops.aten.mean.default,
+            torch.ops.aten.var.correction,
+        )
+        if not result.shape and not statistic:
+            return result
+        # The sum inside a mean has no dimension arguments of its own.
+        dims = ReductionLowering._get_reduction_dims(original, source.meta["val"])
+        axes = tuple(self.df.new_var("fragment_reduction_axis") for _ in value.shape)
+        if statistic:
+            logical = rectangular_shape(
+                value.domain(axes), dict(zip(axes, value.shape, strict=True))
+            )
+            if logical is not None and len(dims) == 1:
+                dim = dims[0]
+                length = logical[dim]
+                if isinstance(length, int) and length != value.shape[dim]:
+                    self.statistic_sizes[original] = (value.shape[dim], length)
+        if not result.shape:
+            return result
+        domain = reduction_output_domain(
+            value.domain,
+            value.shape,
+            dims,
+            axes=axes,
+            keepdim=len(result.shape) == len(value.shape),
+        )
+        return self._guard_reduction_domain(replace(result, logical_domain=domain))
+
+    @functools.cached_property
+    def _loop_view_shapes(self) -> dict[Node, tuple[sympy.Expr, ...]]:
+        if not any(isinstance(g, ForLoopGraphInfo) for g in self.graphs):
+            return {}
+        # A carry's initializer alone cannot prove its later iterations.
+        return loop_domain_facts(self.env, self.graphs, padded_reshape=True).shapes
+
+    def compact_reshape(
+        self, node: Node, source: Fragment, shape: tuple[int, ...]
+    ) -> Fragment | None:
+        """Read an inferred reshape in the source's logical row-major order.
+
+        Flattening a 4 by 6 load at its physical stride of 8 leaves holes in
+        K that need not line up with those of the other operand of a dot.
+        Keep the allocated shape, but put the padding after the live indices
+        of the inferred dimension.
+        """
+        capacity = math.prod(shape)
+        if not shape or not capacity or node in self.physical_views:
+            return None
+        axes = tuple(self.df.new_var("fragment_view_axis") for _ in source.shape)
+        dense = rectangular_shape(
+            source.domain(axes), dict(zip(axes, source.shape, strict=True))
+        )
+        full_axes = [
+            i for i, length in enumerate(dense or ()) if length == source.shape[i]
+        ]
+        if full_axes:
+            # A broadcast can restore one bound lost in a conditional
+            # while another axis remains unknown. Check every full axis.
+            padded = dense != source.shape
+            domains = self.view_shapes
+            if padded and self._loop_view_shapes:
+                domains = self._loop_view_shapes | domains
+            logical = _fragment_logical_shape(
+                self.env,
+                cast("Node", node.args[0]),
+                scalar_indexed_loads=True,
+                tensor_indexed_loads=True,
+                padded_reshape=padded,
+                proven_domains=domains,
+            )
+            if (
+                logical is None
+                or len(logical) != len(source.shape)
+                or any(
+                    self.static_extent(logical[i]) != source.shape[i] for i in full_axes
+                )
+            ):
+                if (
+                    math.prod(source.shape)
+                    == capacity
+                    == max(shape)
+                    == max(source.shape)
+                ):
+                    # A single axis beside dims of one: its elements keep their places,
+                    # however many of them are padding.
+                    return None
+                raise PhysicalViewRequired(node.meta["location"])
+            if not padded:
+                return None
+        inferred = self._reshape_arguments.shape(node, shape, dense, source.shape)
+        if inferred is None or capacity != math.prod(source.shape):
+            raise PhysicalViewRequired(node.meta["location"])
+        if dense is None or inferred == shape:
+            return None
+        target = inferred
+        if all(isinstance(size, int) for size in target):
+            # A later view can trace a full axis through this view's
+            # transpose even though the original FX shape includes padding.
+            self.view_shapes[node] = tuple(sympy.Integer(size) for size in target)
+        if target == dense and shape == source.shape:
+            return None
+
+        def coordinates(coords: tuple[str, ...]) -> tuple[str, ...]:
+            # Padding only at the end leaves the addresses unchanged. Still
+            # give the next view the proved row bound, even after a transpose.
+            if dense[1:] == source.shape[1:] and target[1:] == shape[1:]:
+                return self.coordinates(self.flatten(coords, shape), source.shape)
+            flat = coords[0]
+            for size, index in zip(target[1:], coords[1:], strict=True):
+                flat = f"({flat}) * ({size}) + ({index})"
+            indices = []
+            for size in reversed(dense):
+                indices.append(f"({flat}) % ({size})")
+                flat = f"({flat}) // ({size})"
+            return tuple(reversed(indices))
+
+        def bounds(coords: tuple[str, ...]) -> tuple[str, ...]:
+            return tuple(
+                f"({coord}) < ({size})"
+                for coord, size, physical in zip(coords, target, shape, strict=True)
+                if size != physical
+            )
+
+        def read(coords: tuple[str, ...]) -> str:
+            value = source.read(self.coordinate_locals(coordinates(coords)))
+            # Unflattening wraps after the last element. Preserve a load's
+            # zero fill even for consumers whose zero mask was optimized out.
+            return f"({value} if {self.predicate(bounds(coords))} else {self.cast('0', source.dtype)})"
+
+        return Fragment(
+            shape,
+            source.dtype,
+            read,
+            source.resident,
+            (source,),
+            logical_domain=bounds,
         )
 
     def graph(
@@ -1082,7 +1325,9 @@ class FragmentCompiler(
                 if logical_inputs
                 else None,
             )
-        if isinstance(node.meta["lowering"], (PointwiseLowering, ReductionLowering)):
+        if isinstance(node.meta["lowering"], ReductionLowering):
+            return self.reduced_fragment(self.pointwise(node, values), node, values)
+        if isinstance(node.meta["lowering"], PointwiseLowering):
             return self.pointwise(node, values)
         if not isinstance(fake, torch.Tensor):
             return fake
@@ -1358,14 +1603,16 @@ class FragmentCompiler(
                 tile_reads=broadcast_reads((source,), len(shape)),
             )
         if target in (
-            torch.ops.aten.view.default,
-            torch.ops.aten.reshape.default,
-            torch.ops.aten._unsafe_view.default,
+            *RESHAPES,
             torch.ops.aten.unsqueeze.default,
             torch.ops.aten.squeeze.default,
             torch.ops.aten.squeeze.dim,
             torch.ops.aten.squeeze.dims,
         ):
+            if target in RESHAPES:
+                compact = self.compact_reshape(node, source, shape)
+                if compact is not None:
+                    return compact
             # Singleton views preserve logical element order. Read through the
             # source recipe so permuted layouts and resident aliases retain
             # their own physical addressing and shared-buffer lifetimes.
@@ -1491,7 +1738,6 @@ def computed_fragment_supported(
         if node.target is _tracing_ops._while_loop
     }
     if while_calls:
-        from .gather_domains import loop_domain_facts
         from .resident_while import resident_while_plan
 
         try:

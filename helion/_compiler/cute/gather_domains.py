@@ -139,14 +139,18 @@ def readonly_capture_bounds(
 
 
 def loop_domain_facts(
-    env: CompileEnvironment, graphs: Sequence[GraphInfo], *, allow_unbound: bool = False
+    env: CompileEnvironment,
+    graphs: Sequence[GraphInfo],
+    *,
+    allow_unbound: bool = False,
+    padded_reshape: bool = False,
 ) -> GatherDomainFacts:
     """Publish a loop's facts only after all sibling backedges agree.
 
     Current call identity, argument order, logical axes and dtype are checked
     together. Nested for trees are transactional: provisional child facts never
-    escape a failed enclosing recurrence. Facts affect admission only; the
-    existing loop snapshots, storage dependencies and barriers are retained.
+    escape a failed enclosing recurrence. A padded reshape uses the same
+    producer rules on both sides of a for loop's capture.
     """
     from .fragment_context import _fragment_logical_shape
 
@@ -177,6 +181,7 @@ def loop_domain_facts(
             tensor_indexed_loads=True,
             pure_inline_asm=True,
             all_axis_reductions=True,
+            padded_reshape=padded_reshape,
             proven_domains=overrides,
         )
 

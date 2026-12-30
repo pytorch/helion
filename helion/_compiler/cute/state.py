@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     from ...runtime.kernel import BoundKernel
     from ..compile_environment import CompileEnvironment
     from ..generate_ast import GenerateAST
+    from ..source_location import SourceLocation
     from .attention_plan import AttentionScorePlan
     from .bf16_kv_attention import Bf16KvAttentionMatch
     from .bf16_kv_attention import Bf16KvAttentionPlan
@@ -277,6 +278,8 @@ class CuteEnvState:
     # ``generate_ast`` while it regenerates a kernel that the lowering refused with
     # such a row in packets (``PacketScanRefused``).
     packet_scans_disabled: bool = False
+    # Views whose live layout was not proved while emitting this kernel.
+    physical_view_sites: frozenset[SourceLocation] = frozenset()
     # ``resident_while_plan``'s memo for the traced graphs, which live as
     # long as the environment (``cute/resident_while.py``).
     resident_while_plans: ResidentWhileMemo = dataclasses.field(default_factory=dict)
