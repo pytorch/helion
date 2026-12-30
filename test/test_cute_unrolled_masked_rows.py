@@ -31,6 +31,7 @@ import torch
 
 import helion
 from helion._compiler.ast_extension import statement_from_string
+from helion._compiler.cute import memory_ops
 from helion._compiler.cute.autotune.heuristics.cute_unrolled_masked_rows import (
     CuteUnrolledMaskedRowHeuristic,
 )
@@ -51,6 +52,8 @@ from helion._compiler.cute.memory_ops import _CuteLaneIndexFacts
 from helion._compiler.cute.persistent_branch_vec import (
     vectorize_branch_local_persistent_fragments,
 )
+from helion._compiler.cute.reduction_emitter import CutePersistentReductionEmitter
+from helion._compiler.cute.state import cute_env_state
 from helion._testing import DEVICE
 from helion._testing import import_example
 from helion._testing.cute_codegen import cpu_bind
@@ -645,6 +648,32 @@ def test_a_refused_unrolled_row_renders_rolled(
     assert "reduction_loops[0] persistent" in warning
     assert "an unrolled masked row" in warning
     assert ("autotune_config_overrides" in warning) is override
+
+
+def test_a_row_refused_with_a_new_packet_stays_in_registers() -> None:
+    # The kernel is generated again without such packets
+    # (``CuteRegeneration.run``) before the row would be rolled.
+    bound, _args = _rms_bound(3136)
+    config = _rms_config(bound, 256, 8)
+    expected = bound.to_code(config)
+    plan = CutePersistentReductionEmitter._plan_unrolled_masked_row
+
+    without_packets: list[bool] = []
+
+    def refuse_packets(*args: Any, **kwargs: Any) -> Any:
+        without_packets.append(cute_env_state(bound.env).proven_packets_disabled)
+        if not without_packets[-1]:
+            memory_ops.note_proven_packet()
+            raise helion.exc.BackendUnsupported("cute", "a new packet")
+        return plan(*args, **kwargs)
+
+    with patch(_PLAN, refuse_packets):
+        assert bound.to_code(config) == expected
+    # Refused once, and only without such packets after that.
+    assert without_packets[:2] == [False, True]
+    assert all(without_packets[1:])
+    assert "for roffset_" not in expected
+    assert not bound._rolled_fallbacks
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")

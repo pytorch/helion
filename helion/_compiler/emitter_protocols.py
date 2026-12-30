@@ -220,6 +220,12 @@ class RetryPolicy:
 
     signals: tuple[type[BaseException], ...] = ()
 
+    def run(self, generate: Callable[[], ast.Module]) -> ast.Module:
+        """The module of ``generate``, which generates the kernel from its first
+        config on, with the repairs of ``repair``.  A backend may call it again
+        where the kernel is refused."""
+        return generate()
+
     def scope(self) -> contextlib.AbstractContextManager[None]:
         return contextlib.nullcontext()
 
