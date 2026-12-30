@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+import torch
 
 from test.test_cute_resident_serial_row_seeds import _bind
 from test.test_cute_resident_serial_row_seeds import _cpu_only  # noqa: F401
@@ -18,8 +19,11 @@ from helion._compiler.cute.autotune.heuristics.cute_resident_reductions import (
     _seed_vector,
 )
 from helion._testing import cpu_render_target
+from helion._testing import patch_target_facts
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_resident_reductions import staged_tensors
+import helion.language as hl
 
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
 
@@ -165,3 +169,74 @@ def test_pipeline_depth_seeds_keep_an_occupancy_coarse_tile() -> None:
         for seed in deeper
     }
     assert groups == {(16, 1), (4, 1), (4, 4)}
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _splits(
+    x: torch.Tensor, out: torch.Tensor, ws: torch.Tensor, least: int, most: int
+) -> None:
+    """``ws`` has a row for each split of ``x``."""
+    split = hl.register_block_size(least, most)
+    for tile_s in hl.tile(x.size(0), block_size=split):
+        part = hl.zeros([x.size(1)], dtype=torch.float32)
+        for tile_r in hl.tile(tile_s.begin, tile_s.end):
+            row = x[tile_r, :]
+            total = torch.sum(row, -1)
+            out[tile_r] = total
+            part = part + torch.sum(row * total[:, None], 0)
+        ws[tile_s.id, :] = part
+
+
+@pytest.mark.parametrize(
+    ("least", "most", "rows", "columns", "coarse", "group"),
+    [
+        # Seven splits of 128 rows and one of 104
+        (128, 128, 1000, 2048, 128, 3),
+        # On 148 SMs a seed asks for tiles of 16 rows, which the kernel does not allow.
+        (128, 128, 2200, 2048, 128, 3),
+        # One split of 64 rows
+        (128, 128, 64, 2048, 64, 3),
+        # Rows of no whole number of packets, whose groups are fitted to the tile
+        (128, 128, 100, 100, 128, 4),
+        # The nearest size that the kernel allows
+        (128, 256, 1000, 2048, 128, 3),
+        # A split of two rows has no room for a group of four.
+        (2, 2, 1000, 2048, None, 0),
+    ],
+)
+def test_seeds_take_a_coarse_tile_that_the_kernel_allows(
+    least: int, most: int, rows: int, columns: int, coarse: int | None, group: int
+) -> None:
+    args = torch.empty(rows, columns), torch.empty(rows), torch.empty(rows, columns)
+    lists = []
+    for num_sm in (128, 148):
+        bound = cpu_bind(_splits, (*args, least, most), num_sm=num_sm)
+        assert bound.host_function is not None
+        device_ir = bound.host_function.device_ir
+        with bound.env, patch_target_facts(num_sm=num_sm):
+            seeds = CuteResidentReductionHeuristic.get_seed_configs(
+                bound.env, device_ir
+            )
+            deeper = CuteResidentReductionHeuristic.pipeline_depth_seed_configs(
+                bound.env, device_ir
+            )
+            carrier = CuteResidentReductionHeuristic.serial_output_carrier(
+                bound.env, device_ir
+            )
+        lists.append([*(seeds or ()), *deeper, *([carrier] if carrier else ())])
+    found, again = ([_geometry(seed) for seed in seeds] for seeds in lists)
+    # The number of SMs does not matter for these tiles.
+    assert found == again
+    assert {tile for tile, *_rest in found} == ({coarse} if coarse else set())
+    if coarse:
+        # The most rows that a seed stages at once
+        assert max(staged for *_rest, staged in found) == group
+        assert {schedule for _tile, _threads, schedule, _staged in found} == {
+            "pipelined",
+            "resident",
+        }
+        assert staged_tensors(bound.to_code(lists[1][0])) == {"x"}
+        # The search starts from them.
+        planted = bound.config_spec.create_config_generation().seed_flat_config_pairs()
+        schedules = [seed.config["cute_reduction_schedule"] for _, seed in planted]
+        assert sum(schedule != "scalar" for schedule in schedules) > 4

@@ -443,13 +443,31 @@ def _coarse_tile(spec: ConfigSpec, plan: _ResidentPlan, coarse: int) -> int:
     """The coarse tile a seed can schedule: ``coarse`` when the row loop
     subdivides the coarse tile (``_rows_subdivide_coarse``), else 1.
 
+    A kernel sets a least coarse tile where something else has a row for each
+    of its tiles, as a workspace of partial sums::
+
+        split = hl.register_block_size(128, 128)
+        for tile_s in hl.tile(x.size(0), block_size=split):
+            for tile_r in hl.tile(tile_s.begin, tile_s.end):
+
+    A seed takes the size nearest to ``coarse`` that such a kernel allows, if
+    that has the four rows that a seed can stage at once.  If not, it asks for
+    ``coarse``, which the kernel allows or not.
+
     A row loop over a dim of its own runs every row of each coarse index, so
     a coarse tile wider than one index wraps the row loop in a lane loop over
     the coarse dim, which the resident lowering does not schedule (it
     refuses the config). Each CTA then takes one coarse index and all of its
     rows.
     """
-    return coarse if _rows_subdivide_coarse(spec, plan) else 1
+    if not _rows_subdivide_coarse(spec, plan):
+        return 1
+    block = spec.block_sizes.block_id_lookup(plan.coarse_block)
+    if block.min_size == 1:
+        return coarse
+    # Fewer rows than the least tile lower max_size alone.
+    nearest = min(max(coarse, block.min_size), block.max_size)
+    return nearest if nearest >= 4 else coarse
 
 
 def _cta_rows(env: CompileEnvironment, plan: _ResidentPlan, coarse: int) -> int | None:
@@ -899,6 +917,9 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
                 seed_vector = _seed_vector(plan.features, threads, vector)
                 if occupancy is None or seed_vector is None:
                     continue
+                if _coarse_tile(spec, plan, occupancy) not in (1, occupancy):
+                    # The kernel does not allow the tile that fills the machine.
+                    continue
                 entry = (occupancy, threads, seed_vector, rows, schedule, fit)
                 if entry not in lattice:
                     lattice.append(entry)
@@ -909,6 +930,7 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
         def add(
             coarse: int, threads: int, vector: int, rows: int, schedule: str, fit: bool
         ) -> None:
+            coarse = _coarse_tile(spec, plan, coarse)
             cta_rows = _cta_rows(env, plan, coarse) if fit else None
             if cta_rows is not None:
                 # The rows past a CTA's would only take masked staging; a split
@@ -922,7 +944,7 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
                     rows //= 2
                 if 2 * rows > staged_rows:
                     return
-            entry = (_coarse_tile(spec, plan, coarse), threads, vector, rows, schedule)
+            entry = (coarse, threads, vector, rows, schedule)
             if entry not in scheduled:
                 scheduled.append(entry)
 
@@ -978,7 +1000,9 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
         ):
             block_sizes = {plan.coarse_block: coarse, plan.row_block: 1}
             if any(
-                not item.min_size <= block_sizes[item.block_id] <= item.max_size
+                not min(item.min_size, item.max_size)
+                <= block_sizes[item.block_id]
+                <= item.max_size
                 for item in spec.block_sizes
             ):
                 continue
