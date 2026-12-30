@@ -5,8 +5,8 @@ from __future__ import annotations
 import torch
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 
-# Both native emitters use the compiler embedded in the pinned CuTe DSL,
-# rather than an external toolkit's ptxas. Keep their hardware domain aligned.
+# Targets shared by local fusion and paged transport. Only local fusion
+# also admits SM107, for the standalone pointwise decode in fuse_native_s2f6.
 NATIVE_S2F6_TARGETS = ((10, 0), (10, 3))
 
 NATIVE_S2F6_ASM = """{
