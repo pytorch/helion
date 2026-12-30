@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import Any
 import unittest
@@ -115,6 +116,9 @@ KERNEL_DEF_PASS_NAMES = [
     "lower_scalar_policy_loads",
     "lower_packet_store_policy",
     "validate_shared_arenas",
+    # Ahead of the pairing, whose numbering of the lanes the hoist does not match; a
+    # config that stages or guards its lanes has it after those passes, below.
+    "hoist_vector_broadcast_loads",
     "pack_half_extremum_folds",
     "pair_lane_math",
     "stage_indexed_row_tiles",
@@ -166,6 +170,25 @@ class TestCutePassPipeline(unittest.TestCase):
         self.assertEqual(
             [entry.name for entry in KERNEL_DEF_PASSES], KERNEL_DEF_PASS_NAMES
         )
+
+    def test_the_broadcast_hoist_runs_once(self) -> None:
+        """Ahead of ``pair_lane_math``, but behind the passes that stage or guard a
+        packet's own loads and stores where one of their options is on."""
+        names = [entry.name for entry in KERNEL_DEF_PASSES]
+        name = "hoist_vector_broadcast_loads"
+        first, second = (at for at, entry in enumerate(names) if entry == name)
+        self.assertLess(first, names.index("pair_lane_math"))
+        self.assertGreater(second, names.index("guard_lanes"))
+        for option, place in {
+            "cute_pair_lane_math": first,
+            "cute_staged_indexed_rows": second,
+            "cute_staged_load": second,
+            "cute_staged_store": second,
+            "cute_guarded_lanes": second,
+        }.items():
+            state: Any = SimpleNamespace(ctx=SimpleNamespace(config={option: True}))
+            runs = [at for at in (first, second) if KERNEL_DEF_PASSES[at].gate(state)]
+            self.assertEqual(runs, [place], option)
 
     def test_requires_provides_form_a_dag(self) -> None:
         # The import-time check accepted the tables; a reorder that breaks a

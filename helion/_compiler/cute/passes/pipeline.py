@@ -455,6 +455,9 @@ class _KernelDefState:
         self.definition = definition
         self.prefix = prefix
         self.param_args = ctx.param_args
+        # The lanes' names for what ``hoist_vector_broadcast_loads`` loads ahead of
+        # them, for ``pair_lane_math``.
+        self.hoisted_lane_values: set[str] = set()
 
 
 class DeviceBodyPass(NamedTuple):
@@ -484,6 +487,23 @@ def _config_flag(key: str) -> Callable[[_DeviceBodyState | _KernelDefState], boo
         return bool(s.ctx.config.get(key, False))
 
     return gate
+
+
+def _stages_or_guards_lanes(s: _KernelDefState) -> bool:
+    """Whether the config stages loads or stores in shared memory or moves lanes under a
+    guard: by the options of the passes between the two places of
+    ``hoist_vector_broadcast_loads``.  Those match a packet's own hoists and the plain
+    loads and stores, so the broadcast loads leave the lane loop after them."""
+    get = s.ctx.config.get
+    return any(
+        get(key, False)
+        for key in (
+            "cute_staged_indexed_rows",
+            "cute_staged_load",
+            "cute_staged_store",
+            "cute_guarded_lanes",
+        )
+    )
 
 
 def _pair_lane_math_on(s: _DeviceBodyState | _KernelDefState) -> bool:
@@ -2189,6 +2209,7 @@ def _pair_lane_math(s: _KernelDefState) -> None:
             if argument.annotation is not None
             and call_path_str(argument.annotation) == constexpr
         ),
+        hoisted=frozenset(s.hoisted_lane_values),
     )
 
 
@@ -2343,6 +2364,7 @@ def _hoist_vector_broadcast_loads(s: _KernelDefState) -> None:
         constexpr_values=ctx.constexpr_values,
         launch=_launch_extents(s),
         new_var=ctx.new_var,
+        hoisted=s.hoisted_lane_values,
     )
 
 
@@ -2962,6 +2984,19 @@ KERNEL_DEF_PASSES: tuple[KernelDefPass, ...] = (
         requires=(RENAMED, "published_scalars_lowered", "register_producers_lowered"),
     ),
     KernelDefPass(
+        "hoist_vector_broadcast_loads",
+        lambda s: not _stages_or_guards_lanes(s),
+        _hoist_vector_broadcast_loads,
+        # Before ``pair_lane_math``: it numbers the lanes ``2 * pair`` and
+        # ``2 * pair + 1``, which the hoist does not match, and would leave the
+        # broadcast loads and their divisions in the lane loop.  The paired lanes select
+        # the hoisted values, and what reads those stays scalar.  Before the two
+        # element-load passes, as below, and before ``hoist_transposed_vector_loads``,
+        # which gives up on a load between its two vector loops: a flattened tile, the
+        # only one this pass matches, has one such loop.
+        requires=(RENAMED,),
+    ),
+    KernelDefPass(
         "pack_half_extremum_folds",
         _pair_lane_math_on,
         _pack_half_extremum_folds,
@@ -3036,7 +3071,7 @@ KERNEL_DEF_PASSES: tuple[KernelDefPass, ...] = (
     ),
     KernelDefPass(
         "hoist_vector_broadcast_loads",
-        _always,
+        _stages_or_guards_lanes,
         _hoist_vector_broadcast_loads,
         # After ``guard_lanes`` so packet hoists and store staging stay intact;
         # before ``predicate_element_loads`` and ``hint_element_loads`` so the
