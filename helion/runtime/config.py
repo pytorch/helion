@@ -946,9 +946,9 @@ class Config(Mapping[str, object]):
                 those with ``hl.rand``, which another pass owns. That
                 staging runs only in a kernel of pointwise facts and takes
                 only a loop of 4, 8 or 16 lanes with ordinary loads, one
-                store apart from them and no packed call (``pack``); what it
-                takes, it takes around unpacked assembly with or without the
-                option. Off by default: in every other loop (rows of a stack
+                store that no other lane loads and no packed call (``pack``);
+                what it takes, it takes around unpacked assembly with or without
+                the option. Off by default: in every other loop (rows of a stack
                 tensor, a packed call, two lanes, a kernel without pointwise
                 facts, among those the staging declines) such a call keeps
                 the loads and stores to single elements, as it always has.

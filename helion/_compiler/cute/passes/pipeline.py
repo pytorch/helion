@@ -959,12 +959,21 @@ def _indexed_lanes(s: _DeviceBodyState) -> dict[str, str]:
 
 
 def _vectorize_affine_tile_lanes(s: _DeviceBodyState) -> None:
+    from ..affine_vector_io import _moved_tensors
     from ..affine_vector_io import vectorize_affine_tile_lanes
 
     copied_rows = _copied_rows(s)
     # The rows of ``cute_indexed_packets`` load packets with a predicate, and store
     # as they do without the option.
     predicated_tensors = _only_loaded(s).keys() if _indexed_lanes(s) else frozenset()
+    moved = _moved_tensors(s.ctx.env, s.fn)
+    # Only then the root loops behind the first one and the updates in place take
+    # packets.  The wrapper of
+    #     v = x.clone().as_strided((400,), (1,), x.storage_offset())
+    # places v at the offset of each call, and the trace has it at 0: a packet that
+    # is aligned there stops the GPU (cudaErrorMisalignedAddress) at the offset 1.
+    # An unversioned AOT bundle runs the code for inputs at any offset.
+    fixed_bases = not moved and not s.ctx.env.config_spec.unversioned_aot_code
     store_tiers = bool(s.ctx.config.get("cute_store_packet_tiers", False))
     # ``cute_pointer_packets`` acts in a kernel with static shapes and
     # ``index_dtype=torch.int32`` only (``register_search_surface`` offers
@@ -1006,6 +1015,8 @@ def _vectorize_affine_tile_lanes(s: _DeviceBodyState) -> None:
             masked_packets=masked_packets,
             copied_rows=copied_rows,
             predicated_tensors=predicated_tensors,
+            moved=moved,
+            fixed_bases=fixed_bases,
         )
     else:
         s.kernel_body = vectorize_affine_tile_lanes(
@@ -1020,6 +1031,8 @@ def _vectorize_affine_tile_lanes(s: _DeviceBodyState) -> None:
             masked_packets=masked_packets,
             copied_rows=copied_rows,
             predicated_tensors=predicated_tensors,
+            moved=moved,
+            fixed_bases=fixed_bases,
         )
 
 

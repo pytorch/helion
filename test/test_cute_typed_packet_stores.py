@@ -688,11 +688,21 @@ def test_flattened_multidim_1d_flat_row_shifted_loads_codegen() -> None:
         code_mask = b_mask.to_triton_code(cfg2)
         assert "ir.VectorType.get([4], cutlass.Uint16.mlir_type)" in code_mask
 
+        # Positive: each lane stores the element that it has loaded.
+        b_inplace = cpu_bind(
+            _flat_row_shifted_inplace,
+            (torch.empty(400, dtype=bf16),),
+            capability=(10, 3),
+        )
+        code_inplace = b_inplace.to_triton_code(cfg2)
+        assert "ir.VectorType.get([4], cutlass.Uint16.mlir_type)" in code_inplace
+        assert "_cute_store_u16_vec(" in code_inplace
+
         # Negative guards: non-multiple shift factor (42), non-multiple inner
         # extent (34), non-uniform lane mask (tile_x < 30), non-uniform
         # unelided tensor bounds check (idx < 318 where 318 % 4 != 0 under
-        # cute_proven_bounds=False), unaligned storage offset (+2), in-place
-        # write, and non-identity loop order must all stay scalar.
+        # cute_proven_bounds=False), unaligned storage offset (+2), and
+        # non-identity loop order must all stay scalar.
         for fn, args, cfg in (
             (
                 _flat_row_shifted_unaligned_factor,
@@ -720,11 +730,6 @@ def test_flattened_multidim_1d_flat_row_shifted_loads_codegen() -> None:
                     torch.empty(500, dtype=bf16)[2:402],
                     torch.empty(8, 36, dtype=bf16),
                 ),
-                cfg2,
-            ),
-            (
-                _flat_row_shifted_inplace,
-                (torch.empty(400, dtype=bf16),),
                 cfg2,
             ),
             (
@@ -780,3 +785,9 @@ def test_flattened_multidim_1d_flat_row_shifted_loads_gpu_numerics() -> None:
     for y in range(1, 7):
         ref_m[y] = in_m[(y - 1) * 40 : (y - 1) * 40 + 36]
     torch.testing.assert_close(out_m, ref_m, rtol=0, atol=0)
+
+    # An update in place: rows of 36 change, the 4 elements between them stay.
+    ref_i = in_m.clone()
+    ref_i.view(10, 40)[:8, :36] += 1.0
+    _flat_row_shifted_inplace.bind((in_m,)).compile_config(cfg_m)(in_m)
+    torch.testing.assert_close(in_m, ref_i, rtol=0, atol=0)
