@@ -4601,6 +4601,7 @@ _CUTE_HEURISTIC_ORDER = (
     "cute_fragment_register_lanes",
     "cute_fragment_register_warp_sums",
     "cute_fragment_wide_cta",
+    "cute_packet_scan",
 )
 
 

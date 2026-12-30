@@ -12353,7 +12353,12 @@ def _(state: CodegenState) -> object:
             value,
             None,
         )
-    if state.fx_node is not None and _cute_load_feeds_sort_or_scan(state.fx_node):
+    if (
+        state.fx_node is not None
+        # (The scan of a row in packets reads no element again.)
+        and not state.device_function.cute_state.lanes.packet_scan_rows
+        and _cute_load_feeds_sort_or_scan(state.fx_node)
+    ):
         from .indexing import CuteSortableLoad
 
         extra_mask_value = state.proxy_arg(2)

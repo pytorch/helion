@@ -863,24 +863,29 @@ def _stored_rows(x: torch.Tensor) -> tuple[torch.Tensor, ...]:
     return f8, e4, e5, b1, i1, u1, i2, i4, u4, i8, u8, partial
 
 
+@pytest.mark.parametrize("schedule", ["resident", "pipelined"])
+def test_rows_stored_as_any_type_move_in_packets(schedule: str) -> None:
+    """As those of fp32 and fp16 do."""
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        bound = _stored_rows.bind((torch.zeros(_SPLITS, _ROWS, 256),))
+        code = bound.to_code(_config(bound, 32, 4, schedule))
+    stored = set(re.findall(r"_cute_resident_store_vector\((\w+),", code))
+    assert stored == {
+        *("f8", "e4", "e5", "b1", "i1", "u1", "i2", "i4", "u4", "i8", "u8", "partial")
+    }
+
+
 @pytest.mark.cuda
 @skipIfNotCUDA()
 @pytest.mark.parametrize("schedule", ["resident", "pipelined"])
 def test_rows_stored_as_any_type_match_eager(schedule: str) -> None:
-    """Outputs of these types move in packets, as those of fp32 and fp16 do."""
     # (two ones in the first row and three in the others, so ``rest - 1`` is 0 for
     # some elements, and each result is exact in every type)
     x = torch.zeros(_SPLITS, _ROWS, 256, device=DEVICE)
     x[..., 5] = x[..., 250] = 1.0
     x[:, 1:, 77] = 1.0
     bound = _stored_rows.bind((x,))
-    config = _config(bound, 32, 4, schedule)
-    code = bound.to_code(config)
-    stored = set(re.findall(r"_cute_resident_store_vector\((\w+),", code))
-    assert stored == {
-        *("f8", "e4", "e5", "b1", "i1", "u1", "i2", "i4", "u4", "i8", "u8", "partial")
-    }
-    *outs, partial = bound.compile_config(config)(x)
+    *outs, partial = bound.compile_config(_config(bound, 32, 4, schedule))(x)
     rest = x.sum(-1, keepdim=True) - x
     for out in outs:
         signed = out.dtype in (torch.int8, torch.int16, torch.int32, torch.int64)

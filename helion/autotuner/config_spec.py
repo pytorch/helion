@@ -1440,6 +1440,9 @@ class ConfigSpec:
         # another dim, so any number of threads can take it, on an axis of its own or
         # on that of another one of them (``plan_axis_partner``).
         self.cute_packed_slices: frozenset[int] = frozenset()
+        # CuTe: the full slices that a kernel scans, where threads can hold runs of
+        # their elements (``cute.packet_scans``).
+        self.cute_packet_scan_block_ids: frozenset[int] = frozenset()
         # Non-reduction tiles that execute simultaneously. Sibling loops and
         # separate roots reuse physical axes during CuTe launch planning.
         # Their paths (``cute_tile_loop_paths``), each with the reduction

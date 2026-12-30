@@ -148,6 +148,7 @@ from ..gathered_panel_layout import RING_STAGES
 from ..gathered_panel_layout import STAGED_VALUE_WIDTHS
 from ..nvfp4_attention_config import NVFP4_ATTENTION_CHOICES
 from ..nvfp4_attention_config import normalize_nvfp4_attention_config
+from ..packet_scans import plan_packet_scan
 from ..packet_store_policy import store_policy_reaches_a_packet
 from ..paged_attention_page_order import MMA_DAG_CLIPPED_PAGE_LEAD_KEY
 from ..paged_attention_page_order import MMA_DAG_PAGE_ORDER_KEY
@@ -4750,7 +4751,9 @@ def _normalize_cute_lane_knobs(
     _normalize_cute_register_runs(config_spec, config)
     _normalize_cute_carry_row_tile_vector(config_spec, config)
     unroll = config.get("cute_lane_unroll", 1)
-    if unroll != 1 and not config.get("cute_vloop_sink"):
+    if _normalize_cute_packet_scan(config_spec, config):
+        pass
+    elif unroll != 1 and not config.get("cute_vloop_sink"):
         if not _cute_config_forms_lane_loop(config_spec, config):
             config["cute_lane_unroll"] = 1
         elif type(unroll) is int:
@@ -4777,6 +4780,26 @@ def _normalize_cute_lane_knobs(
         config_spec, _as_sequence(config.get("cute_vector_widths"))
     ):
         config["cute_store_policy"] = "default"
+
+
+def _normalize_cute_packet_scan(
+    config_spec: ConfigSpec, config: dict[str, object]
+) -> bool:
+    """Whether the config scans a row in packets (``cute/packet_scans.py``).  It then
+    names the packet as the row's vector width, and the packets that a thread takes in a
+    round as ``cute_lane_unroll``.  (The threads stay: where the lowering refuses the
+    layout, the lanes of the other scans run on all of them.)"""
+    if not config_spec.cute_packet_scan_block_ids:
+        return False
+    widths = config_spec.cute_vector_widths
+    for plan in _cute_reduction_plans(config_spec, config):
+        if plan.scan_packets:
+            vectors = _as_sequence(config.get("cute_vector_widths"))
+            vectors[widths.block_id_to_index(plan.block_id)] = plan.row_width
+            config["cute_vector_widths"] = vectors
+            config["cute_lane_unroll"] = plan.scan_packets
+            return True
+    return False
 
 
 def _normalize_cute_register_runs(
@@ -5046,6 +5069,9 @@ class _CuteReductionPlan(NamedTuple):
     # unpadded or not, or several), 1 for scalar lanes and for a row with a
     # slot, rolled or not.
     row_width: int
+    # The packets that a thread takes in a round of a row that is scanned in packets
+    # (``plan_packet_scan``), 0 for every other reduction.
+    scan_packets: int
 
 
 def _cute_reduction_plans(
@@ -5148,9 +5174,17 @@ def _cute_reduction_plans(
         lane_loop = False
         rolled_width = 1
         row_width = vec if unpadded else 1
+        scan_packets = 0
+        packets = config.get("cute_lane_unroll", 1)
         if chunk is not None:
             lanes, rolled_width = looped_reduction_lanes(chunk, threads, vec)
             lane_loop = _unrollable_lanes(lanes)
+        elif not unpadded and (
+            scan := plan_packet_scan(
+                config_spec, block_id, threads, vec, cast("int", packets)
+            )
+        ):
+            threads, row_width, scan_packets, _rounds = scan
         elif (
             not unpadded
             and threads == requested
@@ -5252,6 +5286,7 @@ def _cute_reduction_plans(
                 rolled_width,
                 threads,
                 1 if block_id in rolled else row_width,
+                scan_packets,
             )
         )
         others *= threads
@@ -8693,7 +8728,9 @@ def cute_flat_fields(
             # lanes loads, computes and stores them one after the other, and
             # the unroll issues every lane's loads first.  (Plain tile loads
             # on rows without packets form the same lane loops; the
-            # predicate says why their search stays closed.)
+            # predicate says why their search stays closed.)  And so does a
+            # row scanned in packets: the knob is the packets of a round
+            # (``cute/packet_scans.py``), at the extents without a packet too.
             fields["cute_lane_unroll"] = EnumFragment(
                 _CUTE_LANE_UNROLL_CHOICES,
                 search_choices=_CUTE_LANE_UNROLL_CHOICES
@@ -8702,6 +8739,7 @@ def cute_flat_fields(
                 or cute_lone_row_reduction(config_spec) is not None
                 or carry_row
                 or pointwise_guarded_lane_sites(config_spec)
+                or config_spec.cute_packet_scan_block_ids
                 else (1,),
             )
         # A launch attribute plus one wait, live on every kernel of

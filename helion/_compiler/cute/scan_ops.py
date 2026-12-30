@@ -25,6 +25,10 @@ already loaded and never re-reads global memory:
   strided layout visits chunks in order and carries the previous chunk's total
   across lane steps.  When the axis spans more than one warp the warp totals
   are exchanged through shared memory (two ``sync_threads`` per chunk).
+* **Row held in packets** (``cute/packet_scans.py``): a full slice that the config
+  gives a vector width.  Every thread holds a run of consecutive elements in each
+  round, scans them in its registers, and the same warp scan and exchange combine
+  the threads' totals, once a round.
 * **Reverse scans** mirror the shuffles (``shfl.down``) and, for lane-looped
   axes, ask the tile strategy to visit the lanes in descending order.  A
   lane-looped scan axis that is also *vectorised* (one thread, ``V``-wide
@@ -78,6 +82,7 @@ from .dtypes import CUTLASS_UNSIGNED_DTYPE_NAMES
 from .dtypes import cute_cast_text
 from .dtypes import cute_unsigned_buffer_read
 from .dtypes import cute_unsigned_read
+from .packet_scans import emit_packet_scan
 from .view_ops import refuse_unlisted_forms
 
 if TYPE_CHECKING:
@@ -90,6 +95,7 @@ if TYPE_CHECKING:
     from ..tile_strategy import DeviceGridState
     from ..tile_strategy import DeviceLoopState
     from .indexing import CuteSortableLoad
+    from .packet_scans import PacketScanRow
 
 
 @_decorators.codegen(_associative_scan, "cute")
@@ -504,13 +510,14 @@ def _cute_inline_combine_graph(
 ) -> tuple[list[str], list[str]]:
     """The combine function of a scan for one element (of each stream).
 
-    ``left_vars``/``right_vars`` are the scalar variables that hold the left
-    (accumulator) and the right (incoming) elements.  Returns the lines that
-    compute the function, each behind ``indent``, and the expressions of its
-    results.  Its calls, all elementwise, are lowered as those of the kernel
-    are, so they compute in PyTorch's dtypes, with their keywords, and keep a NaN
-    where it does.
+    ``left_vars``/``right_vars`` are the scalar variables, or places in lists,
+    that hold the left (accumulator) and the right (incoming) elements.  Returns
+    the lines that compute the function, each behind ``indent``, and the
+    expressions of its results.  Its calls, all elementwise, are lowered as those
+    of the kernel are, so they compute in PyTorch's dtypes, with their keywords,
+    and keep a NaN where it does.
     """
+    from ..ast_extension import expr_from_string
     from ..device_ir import HelperFunctionGraphInfo
     from ..inductor_lowering import GraphInterpreter
 
@@ -521,7 +528,7 @@ def _cute_inline_combine_graph(
                 "cute", f"associative_scan combine function: {node.target}"
             )
     # The streams' left elements are the function's first arguments.
-    arguments = [ast.Name(name, ast.Load()) for name in (*left_vars, *right_vars)]
+    arguments = [expr_from_string(value) for value in (*left_vars, *right_vars)]
     body: list[ast.AST] = []
     with state.codegen.set_statements(body):
         interpreter = GraphInterpreter(helper_graph_info.graph, state.codegen)
@@ -958,6 +965,10 @@ class _CuteScanGeometry:
     mask_expr: str | None
     # Loop / grid state whose ``outer_prefix`` receives the carry declarations.
     owner: DeviceGridState | DeviceLoopState
+    # The lane steps are rounds of one loop (``cute/packet_scans.py``, which puts a
+    # barrier before the loop where it runs again): two sets of warp totals that take
+    # turns need one barrier a step, not two.
+    totals_take_turns: bool = False
 
     @property
     def carry_slots(self) -> int:
@@ -1393,6 +1404,16 @@ class _CuteScanEmitter:
         lines = [f"    {line}" for text in body for line in text.split("\n")]
         self.emit("\n".join([header, *lines]))
 
+    @contextlib.contextmanager
+    def capture(self) -> Iterator[list[str]]:
+        """Collect the statements of the block instead of adding them to the kernel."""
+        texts: list[str] = []
+        self._blocks.append(texts)
+        try:
+            yield texts
+        finally:
+            self._blocks.pop()
+
     def stream(self, arg: ast.AST, fake_value: torch.Tensor) -> _CuteScanStream:
         dtype_str = self.env.backend.dtype_str(fake_value.dtype)
         var = self.new_var("scan_value")
@@ -1411,6 +1432,29 @@ class _CuteScanEmitter:
             return f"({function}(cutlass.Int32({expr}), {offset}) != cutlass.Int32(0))"
         return f"{function}({expr}, {offset})"
 
+    def combine(
+        self, streams: list[_CuteScanStream], left: list[str], right: list[str]
+    ) -> list[str]:
+        """What the combine function returns for ``left`` (earlier in scan order) and
+        ``right``, in the dtypes of the streams."""
+        lines, exprs = _cute_inline_combine_graph(
+            self.state, self.helper_graph_info, list(left), list(right), indent=""
+        )
+        for line in lines:
+            self.emit(line)
+        combined: list[str] = []
+        results = _cute_combine_result_dtypes(self.helper_graph_info)
+        for stream, expr, result in zip(streams, exprs, results, strict=True):
+            if result is None or self.env.backend.dtype_str(result) == stream.dtype_str:
+                combined.append(f"{stream.dtype_str}({expr})")
+            else:
+                # The function returned another dtype than its stream's: its
+                # result is converted as ``.to`` converts it (a signed result
+                # that is narrower than an unsigned stream is not
+                # zero-extended).
+                combined.append(cute_cast_text(expr, stream.dtype_str, result))
+        return combined
+
     def merge(
         self,
         streams: list[_CuteScanStream],
@@ -1428,11 +1472,7 @@ class _CuteScanEmitter:
         rows).  Returns the merged per-stream variables and the validity of
         the result (``None`` when no validity is tracked).
         """
-        lines, exprs = _cute_inline_combine_graph(
-            self.state, self.helper_graph_info, list(left), list(right), indent=""
-        )
-        for line in lines:
-            self.emit(line)
+        combined = self.combine(streams, left, right)
         if left_valid is None:
             assert take is not None
             use = take
@@ -1442,19 +1482,8 @@ class _CuteScanEmitter:
             use = self.new_var("scan_use")
             self.emit(f"{use} = ({take}) and ({left_valid})")
         outs: list[str] = []
-        results = _cute_combine_result_dtypes(self.helper_graph_info)
-        for stream, left_var, right_var, expr, result in zip(
-            streams, left, right, exprs, results, strict=True
-        ):
+        for left_var, right_var, merged in zip(left, right, combined, strict=True):
             out = self.new_var("scan_out")
-            if result is None or self.env.backend.dtype_str(result) == stream.dtype_str:
-                merged = f"{stream.dtype_str}({expr})"
-            else:
-                # The function returned another dtype than its stream's: its
-                # result is converted as ``.to`` converts it (a signed result
-                # that is narrower than an unsigned stream is not
-                # zero-extended).
-                merged = cute_cast_text(expr, stream.dtype_str, result)
             if right_valid is None:
                 self.emit(f"{out} = ({merged}) if ({use}) else ({right_var})")
             else:
@@ -1561,18 +1590,20 @@ class _CuteScanEmitter:
         self.store_carry(carry, outs, out_valid)
         return outs
 
-    def emit_thread_split_scan(self, streams: list[_CuteScanStream]) -> list[str]:
-        """``threads`` consecutive lanes hold one chunk: Kogge-Stone warp scan."""
-        geometry = self.geometry
-        threads = geometry.threads
-        group = min(threads, _CUTE_WARP_SIZE)
+    def warp_scan(
+        self,
+        streams: list[_CuteScanStream],
+        inclusive: list[str],
+        inclusive_valid: str | None,
+    ) -> tuple[str, list[str], str | None]:
+        """Scan a value of each lane of the warp, or of the axis if it is shorter
+        (Kogge-Stone).  Returns the lane's place in that group too."""
+        group = min(self.geometry.threads, _CUTE_WARP_SIZE)
         lane = self.new_var("scan_lane")
         if group == _CUTE_WARP_SIZE:
             self.emit(f"{lane} = cutlass.Int32(cute.arch.lane_idx())")
         else:
             self.emit(f"{lane} = cutlass.Int32(cute.arch.thread_idx()[0]) % {group}")
-        inclusive = [stream.value for stream in streams]
-        inclusive_valid = geometry.mask_expr if self.track_valid else None
         kind = "down" if self.reverse else "up"
         distance = 1
         while distance < group:
@@ -1604,6 +1635,28 @@ class _CuteScanEmitter:
                 right_valid=inclusive_valid,
             )
             distance *= 2
+        return lane, inclusive, inclusive_valid
+
+    def last_lane_of_group(self, group: int) -> str:
+        """The warp lane that holds the total of a ``warp_scan`` over ``group`` lanes."""
+        if group == _CUTE_WARP_SIZE:
+            return str(0 if self.reverse else _CUTE_WARP_SIZE - 1)
+        source = self.new_var("scan_source_lane")
+        base = f"(cutlass.Int32(cute.arch.lane_idx()) // {group}) * {group}"
+        self.emit(
+            f"{source} = {base}" if self.reverse else f"{source} = {base} + {group - 1}"
+        )
+        return source
+
+    def emit_thread_split_scan(self, streams: list[_CuteScanStream]) -> list[str]:
+        """``threads`` consecutive lanes hold one chunk: Kogge-Stone warp scan."""
+        geometry = self.geometry
+        threads = geometry.threads
+        lane, inclusive, inclusive_valid = self.warp_scan(
+            streams,
+            [stream.value for stream in streams],
+            geometry.mask_expr if self.track_valid else None,
+        )
         chunk_total: tuple[list[str], str | None] | None = None
         if threads > _CUTE_WARP_SIZE:
             inclusive, inclusive_valid, chunk_total = self.emit_cross_warp(
@@ -1630,16 +1683,7 @@ class _CuteScanEmitter:
             right_valid=inclusive_valid,
         )
         if chunk_total is None:
-            if group == _CUTE_WARP_SIZE:
-                source = str(0 if self.reverse else _CUTE_WARP_SIZE - 1)
-            else:
-                source = self.new_var("scan_source_lane")
-                base = f"(cutlass.Int32(cute.arch.lane_idx()) // {group}) * {group}"
-                self.emit(
-                    f"{source} = {base}"
-                    if self.reverse
-                    else f"{source} = {base} + {group - 1}"
-                )
+            source = self.last_lane_of_group(min(threads, _CUTE_WARP_SIZE))
             new_values: list[str] = []
             for stream, out in zip(streams, outs, strict=True):
                 new = self.new_var("scan_carry_next")
@@ -1671,7 +1715,25 @@ class _CuteScanEmitter:
         inclusive: list[str],
         inclusive_valid: str | None,
     ) -> tuple[list[str], str | None, tuple[list[str], str | None]]:
-        """Exchange per-warp totals through shared memory.
+        """Fold the totals of the warps ahead of each into its scan; also returns the
+        total of the group."""
+        prefix, prefix_valid, total, total_valid = self.exchange_warp_totals(
+            streams, lane, inclusive, inclusive_valid
+        )
+        outs, out_valid = self.merge(
+            streams, prefix, inclusive, prefix_valid, right_valid=inclusive_valid
+        )
+        return outs, out_valid, (total, total_valid if self.track_valid else None)
+
+    def exchange_warp_totals(
+        self,
+        streams: list[_CuteScanStream],
+        lane: str,
+        inclusive: list[str],
+        inclusive_valid: str | None,
+    ) -> tuple[list[str], str, list[str], str]:
+        """Exchange per-warp totals through shared memory.  Returns the fold of those
+        ahead of the warp and whether there are any, and the fold of them all.
 
         Each warp publishes its inclusive total (its last lane in scan order);
         every thread then needs the fold of the totals of the warps preceding
@@ -1703,31 +1765,30 @@ class _CuteScanEmitter:
             refuse_unlisted_forms(self.state.codegen, scans=True)
         geometry = self.geometry
         warps = geometry.threads // _CUTE_WARP_SIZE
+        two_sets = geometry.totals_take_turns and geometry.lane_steps > 1
+        slots = _CUTE_WARP_SIZE * (2 if two_sets else 1)
         buffers: list[str] = []
         for stream in streams:
             pointer = self.new_var("scan_smem_ptr")
             buffer = self.new_var("scan_smem")
-            self.hoist(
-                f"{pointer} = cute.arch.alloc_smem({stream.dtype_str}, {_CUTE_WARP_SIZE})"
-            )
-            self.hoist(f"{buffer} = cute.make_tensor({pointer}, ({_CUTE_WARP_SIZE},))")
+            self.hoist(f"{pointer} = cute.arch.alloc_smem({stream.dtype_str}, {slots})")
+            self.hoist(f"{buffer} = cute.make_tensor({pointer}, ({slots},))")
             buffers.append(buffer)
         valid_buffer: str | None = None
         if inclusive_valid is not None:
             pointer = self.new_var("scan_smem_valid_ptr")
             valid_buffer = self.new_var("scan_smem_valid")
-            self.hoist(
-                f"{pointer} = cute.arch.alloc_smem(cutlass.Int32, {_CUTE_WARP_SIZE})"
-            )
-            self.hoist(
-                f"{valid_buffer} = cute.make_tensor({pointer}, ({_CUTE_WARP_SIZE},))"
-            )
+            self.hoist(f"{pointer} = cute.arch.alloc_smem(cutlass.Int32, {slots})")
+            self.hoist(f"{valid_buffer} = cute.make_tensor({pointer}, ({slots},))")
         warp_in_group = self.new_var("scan_warp")
         self.emit(
             f"{warp_in_group} = cutlass.Int32(cute.arch.thread_idx()[0]) // {_CUTE_WARP_SIZE}"
         )
         cta_warp = self.new_var("scan_cta_warp")
-        self.emit(f"{cta_warp} = cutlass.Int32(cute.arch.warp_idx())")
+        self.emit(
+            f"{cta_warp} = cutlass.Int32(cute.arch.warp_idx())"
+            + f" + {geometry.lane_var} % 2 * {_CUTE_WARP_SIZE}" * two_sets
+        )
         group_warp = self.new_var("scan_group_warp")
         self.emit(f"{group_warp} = {cta_warp} - {warp_in_group}")
         last_lane = 0 if self.reverse else _CUTE_WARP_SIZE - 1
@@ -1758,11 +1819,9 @@ class _CuteScanEmitter:
             streams, lane, buffers, valid_buffer, warp_in_group, group_warp, warps
         )
         # Every thread has read the totals before the next chunk overwrites them.
-        self.emit("cute.arch.sync_threads()")
-        outs, out_valid = self.merge(
-            streams, prefix, inclusive, prefix_valid, right_valid=inclusive_valid
-        )
-        return outs, out_valid, (total, total_valid if self.track_valid else None)
+        if not geometry.totals_take_turns:
+            self.emit("cute.arch.sync_threads()")
+        return prefix, prefix_valid, total, total_valid
 
     def fold_warp_totals(
         self,
@@ -1965,6 +2024,21 @@ def has_associative_scan(device_ir: DeviceIR) -> bool:
     )
 
 
+def _packet_scan_row(
+    state: CodegenState, block_id: int
+) -> tuple[str, PacketScanRow] | None:
+    """The lane loop of a row that is scanned in packets, and its layout."""
+    from ..reduction_strategy import PersistentReductionStrategy
+
+    rows = state.device_function.cute_state.lanes.packet_scan_rows
+    loops = state.codegen.active_device_loops.get(block_id)
+    strategy = loops[-1].strategy if loops else None
+    if not isinstance(strategy, PersistentReductionStrategy):
+        return None
+    lane_var = strategy._synthetic_cute_lane_var
+    return (lane_var, rows[lane_var]) if lane_var in rows else None
+
+
 def _cute_scan_axis_is_unit(size: object) -> bool:
     """Whether the scanned axis statically has exactly one element."""
     from ..compile_environment import CompileEnvironment
@@ -2021,6 +2095,9 @@ def _cute_try_parallel_scan(
     block_id = _resolve_dim_block_id(state.codegen, first, dim)
     if block_id is None:
         return "the scan dim has no block"
+    if (packets := _packet_scan_row(state, block_id)) is not None:
+        value = cast("ast.AST", args[0])
+        return [emit_packet_scan(state, *packets, helper_graph_info, value, first)]
     if reverse and (
         cute_padded_range_length(state.codegen, cast("Node", state.fx_node), block_id)
         is not None

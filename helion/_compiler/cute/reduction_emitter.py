@@ -35,6 +35,7 @@ read through that module at call time (tests patch them there).
 from __future__ import annotations
 
 import ast
+import dataclasses
 from functools import partial
 from itertools import starmap
 import logging
@@ -111,6 +112,8 @@ from .lane_loops.markers import _grouped_warp_reduce_expr
 from .lane_loops.markers import _lane_reduce_marker_expr
 from .math_templates import argreduce_candidate_expr
 from .matmul_fallback import _widen_lane_layout_for_barrier_phases
+from .packet_scans import PacketScanRow
+from .packet_scans import plan_packet_scan
 from .reduce_call import ReduceCall
 from .reduce_call import ReduceScope
 from .reduce_call import runtime_lane_expr
@@ -1376,7 +1379,7 @@ class CutePersistentReductionEmitter(
             # The mask covers the padded slots of its chunks, which need not
             # tile a power of two (``tiled_row_threads``).
             return
-        if self._plan_slice_packets(numel):
+        if self._plan_slice_packets(numel) or self._plan_packet_scan(numel):
             return
         if (
             lane_extent is not None
@@ -1642,18 +1645,30 @@ class CutePersistentReductionEmitter(
         if rounds is None:
             return False
         strategy = self.strategy
+        width = _configured_block_entry(
+            strategy.fn, "cute_vector_widths", strategy.block_index, 1
+        )
+        self._give_packets(
+            numel, width, rounds, rounds * width * strategy._thread_count
+        )
+        return True
+
+    def _give_packets(
+        self, numel: sympy.Expr, width: int, packets: int, elements: int
+    ) -> None:
+        """Lay the row out as ``packets`` packets of ``width`` elements for each thread,
+        ``elements`` for all of them: those past the row are masked."""
+        strategy = self.strategy
         fn = strategy.fn
         block_index = strategy.block_index
-        threads = strategy._thread_count
-        width = _configured_block_entry(fn, "cute_vector_widths", block_index, 1)
         lane_var = fn.new_var(f"synthetic_lane_{block_index}", dce=False)
         strategy._synthetic_cute_lane_var = lane_var
-        strategy._synthetic_cute_lane_extent = rounds * width
+        strategy._synthetic_cute_lane_extent = packets * width
         strategy._cute_reduction_vec_width = width
-        strategy._cute_reduction_vec_chunks = rounds
+        strategy._cute_reduction_vec_chunks = packets
         lanes = fn.cute_state.lanes
         lanes.full_slice_lanes[lane_var] = block_index
-        if rounds * width * threads == int(numel):
+        if elements == int(numel):
             strategy._mask_var = None
             if _block_loads_under_a_mask(fn, block_index):
                 lanes.vector_row_lanes[lane_var] = strategy.index_var(block_index)
@@ -1662,6 +1677,48 @@ class CutePersistentReductionEmitter(
                 strategy._mask_var = fn.new_var(f"mask_{block_index}", dce=True)
             strategy._cute_unrolled_masked_row = True
             lanes.unrolled_masked_row_lanes[lane_var] = strategy.index_var(block_index)
+
+    def _plan_packet_scan(self, numel: sympy.Expr) -> bool:
+        """Give a scanned row to its threads in runs of packets (``cute/packet_scans.py``),
+        or return False to leave it to the cyclic lanes of the other scans."""
+        strategy = self.strategy
+        fn = strategy.fn
+        env = CompileEnvironment.current()
+        block_index = strategy.block_index
+        plan = plan_packet_scan(
+            env.config_spec,
+            env.canonical_block_id(block_index),
+            strategy._thread_count,
+            _configured_block_entry(fn, "cute_vector_widths", block_index, 1),
+            # (Under ``cute_vloop_sink`` too, which sinks no lanes of these rows.)
+            cast("int", fn.config.config.get("cute_lane_unroll", 1)),
+        )
+        if (
+            plan is None
+            or cute_env_state(env).packet_scans_disabled
+            or strategy._unpadded_extent
+            or strategy._cute_axis_partner
+        ):
+            return False
+        threads, width, packets, rounds = plan
+        strategy._thread_count = threads
+        self._give_packets(
+            numel, width, rounds * packets, rounds * packets * width * threads
+        )
+        lane_var = strategy._synthetic_cute_lane_var
+        assert lane_var is not None
+        fn.cute_state.root_plans.packet_scan = True
+        fn.cute_state.lanes.packet_scan_rows[lane_var] = PacketScanRow(
+            index_var=strategy.index_var(block_index),
+            mask_var=strategy._mask_var,
+            size=int(numel),
+            threads=threads,
+            width=width,
+            run=width * packets,
+            rounds=rounds,
+            round_var=fn.new_var("scan_round"),
+            index_type=env.index_type(),
+        )
         return True
 
     def _plan_unrolled_masked_row(self, numel: sympy.Expr) -> bool:
@@ -2075,6 +2132,8 @@ class CutePersistentReductionEmitter(
         axis = strategy._get_thread_axis()
         vec_width = strategy._cute_reduction_vec_width
         chunks = strategy._cute_reduction_vec_chunks
+        # The consecutive elements that a chunk of the lanes gives a thread.
+        run = vec_width
         if vec_width > 1:
             # With exactly one V-wide chunk per thread, blocked and strided
             # layouts coincide: thread ``t`` owns ``[t*V, (t+1)*V)``.
@@ -2091,9 +2150,16 @@ class CutePersistentReductionEmitter(
             )
             context = strategy.lane_context
             context.base_index_var = base_index_var
+            packet_scans = strategy.fn.cute_state.lanes.packet_scan_rows
+            scanned = packet_scans.get(synthetic_lane_var)
+            if scanned is not None:
+                run = scanned.run
+                packet_scans[synthetic_lane_var] = dataclasses.replace(
+                    scanned, base_var=base_index_var
+                )
             base_expr = (
                 f"({strategy._index_init_expr(block_size_var, env.index_type(), block_idx)})"
-                f" * {vec_width}"
+                f" * {run}"
             )
             lane_count = vec_width * chunks
             vec_for = _create_lane_loop(synthetic_lane_var, lane_count, [])
@@ -2123,7 +2189,7 @@ class CutePersistentReductionEmitter(
             # (the branch-local persistent vectorizer widens the markers
             # inside each sunk V-loop; this pass widens none itself).  A
             # loop over several chunks is not one V-loop and is not sunk.
-            if chunks == 1:
+            if chunks == 1 and scanned is None:
                 strategy.fn.cute_state.lanes.vloop_sink_wrappers[synthetic_lane_var] = (
                     CuteVloopWrapperFact(
                         block_id=block_idx,
@@ -2142,9 +2208,9 @@ class CutePersistentReductionEmitter(
                     synthetic_lane_var
                 ] = vec_width
                 index_expr = (
-                    f"{base_index_var} + cutlass.Int32({synthetic_lane_var}"
-                    f" // {vec_width} * {strategy._thread_count * vec_width}"
-                    f" + {synthetic_lane_var} % {vec_width})"
+                    f"{base_index_var} + {env.index_type()}({synthetic_lane_var}"
+                    f" // {run} * {strategy._thread_count * run}"
+                    f" + {synthetic_lane_var} % {run})"
                 )
         else:
             # A scalar synthetic lane over a grid of one-vector tile
@@ -2186,7 +2252,7 @@ class CutePersistentReductionEmitter(
                 )
             index_expr = (
                 f"({strategy._index_init_expr(block_size_var, env.index_type(), block_idx)})"
-                f" + cutlass.Int32({synthetic_lane_var}) * {strategy._thread_count}"
+                f" + {env.index_type()}({synthetic_lane_var}) * {strategy._thread_count}"
             )
             if strategy._cute_resident_reduction:
                 index_expr = feature_index_expression(
@@ -2222,11 +2288,10 @@ class CutePersistentReductionEmitter(
                 # A single chunk needs no term.  The rows of other kernels keep it:
                 # passes read this text (``share_row_invariant_operands``).
                 if chunks > 1 or not self._takes_packets(block_idx):
-                    masked_index = (
-                        f"{masked_index} + cutlass.Int32("
-                        f"{synthetic_lane_var} // {vec_width}"
-                        f" * {strategy._thread_count * vec_width})"
-                    )
+                    chunk = f"{synthetic_lane_var} // {run} * {strategy._thread_count * run}"
+                    if run > vec_width:
+                        chunk += f" + {synthetic_lane_var} % {run} // {vec_width} * {vec_width}"
+                    masked_index = f"{masked_index} + cutlass.Int32({chunk})"
             current_grid.lane_setup_statements.append(
                 statement_from_string(
                     f"{mask_var} = {guard}{masked_index} < {strategy.fn.sympy_expr(numel)}"

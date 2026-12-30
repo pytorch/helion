@@ -43,6 +43,7 @@ from .analysis.elementwise_kernel import slices_in_packets
 from .autotune.flash_surface import enable_cute_flash_gated_search
 from .autotune.flash_surface import enable_cute_flash_search
 from .cute_simt_gemv import simt_gemv_prologue_b_cast_facts
+from .packet_scans import packet_scan_blocks
 from .reduction_lanes import WARP_THREADS
 from .state import CuteSearchFacts
 from .state import cute_env_state
@@ -2421,6 +2422,8 @@ def register_reduction_layout_slots(
     env.config_spec.cute_row_itemsizes = row_itemsizes(env, device_ir)
     if computes_each_element(device_ir):
         env.config_spec.cute_packed_slices = slices_in_packets(env, device_ir)
+    elif scanned:
+        env.config_spec.cute_packet_scan_block_ids = packet_scan_blocks(env, device_ir)
     for rdim in rdims:
         # Reduction lowering materializes output-range blocks even
         # when the range is exactly an already-active tile symbol.

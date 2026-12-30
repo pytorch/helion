@@ -632,6 +632,19 @@ def freeze_pass_context(s: _DeviceBodyState) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _has_packet_scan_rows(s: _DeviceBodyState) -> bool:
+    return bool(s.fn.cute_state.lanes.packet_scan_rows)
+
+
+def _expand_packet_scans(s: _DeviceBodyState) -> None:
+    from ..packet_scans import expand_packet_scans
+
+    lanes = s.fn.cute_state.lanes
+    s.kernel_body = expand_packet_scans(
+        s.kernel_body, lanes.packet_scan_rows, lanes.packet_scans, s.ctx.new_var
+    )
+
+
 def _finalize_shared_reduce_groups(s: _DeviceBodyState) -> None:
     # The strategies' launch shape is final here: size the
     # cross-warp shared reductions for the threads that launch
@@ -1327,6 +1340,8 @@ def _plan_lane_unroll(s: _DeviceBodyState) -> None:
         lane_unroll
         if lane_unroll > 1
         and not (s.sinking and fn.cute_state.lanes.vloop_sink_unrolled)
+        # (There it is the packets of a round.)
+        and not fn.cute_state.lanes.packet_scan_rows
         else 1
     )
     # The vectorized lane loops of a reduced block whose per-lane
@@ -2545,7 +2560,13 @@ DEVICE_BODY_PROLOGUE: tuple[DeviceBodyPass, ...] = (
 )
 
 DEVICE_BODY_PASSES: tuple[DeviceBodyPass, ...] = (
-    # First: the CTA barriers the barrier pass deferred past a persistent
+    # A row scanned in packets has its rounds before a pass looks at its loops.
+    DeviceBodyPass(
+        "expand_packet_scans",
+        _has_packet_scan_rows,
+        _expand_packet_scans,
+    ),
+    # Next: the CTA barriers the barrier pass deferred past a persistent
     # nest's lane reductions (lane_loops/barriers.py), before any pass moves
     # the expanded nest's statements.
     DeviceBodyPass(

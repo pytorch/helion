@@ -2552,6 +2552,9 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
                 "direct affine schedules cannot share a computed fragment root"
             )
         return False
+    if state.lanes.packet_scan_rows and not fragment_schedule_required:
+        # The threads hold the scanned row in packets: its lanes compute what they scan.
+        return False
     if cg.device_function.config.get("cute_reduction_schedule", "scalar") != "scalar":
         # An explicit resident schedule owns its rectangular carries and
         # performs its own complete proof during materialization. Replacing

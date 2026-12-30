@@ -100,6 +100,8 @@ if TYPE_CHECKING:
     from .materialized_fission import MaterializedFissionPlan
     from .nvfp4_attention_sm120 import Nvfp4AttentionMatch
     from .nvfp4_attention_sm120 import Nvfp4AttentionPlan
+    from .packet_scans import PacketScan
+    from .packet_scans import PacketScanRow
     from .parallel_row_sum import RowSumAnchor
     from .register_region import RegisterRegionPlan
     from .resident_reductions import ResidentReductionLayout
@@ -271,6 +273,10 @@ class CuteEnvState:
     # ``generate_ast`` while it regenerates a kernel in which the operand copies
     # of the tensor cores did not fit (``WholeTileProductsTooLarge``).
     scalar_whole_tile_roots: frozenset[int] = frozenset()
+    # The rows that a kernel scans keep the lanes of ``scan_ops``: set by
+    # ``generate_ast`` while it regenerates a kernel that the lowering refused with
+    # such a row in packets (``PacketScanRefused``).
+    packet_scans_disabled: bool = False
     # ``resident_while_plan``'s memo for the traced graphs, which live as
     # long as the environment (``cute/resident_while.py``).
     resident_while_plans: ResidentWhileMemo = dataclasses.field(default_factory=dict)
@@ -896,6 +902,10 @@ class CuteLaneState:
     # variable: the lane's index variable.  The branch-local persistent
     # vectorizer loads their packets predicated, zeros past the row.
     unrolled_masked_row_lanes: dict[str, str] = dataclasses.field(default_factory=dict)
+    # The rows that are scanned in packets, by the variable of their lane loop, and the
+    # scans over them, by their result (``cute/packet_scans.py``).
+    packet_scan_rows: dict[str, PacketScanRow] = dataclasses.field(default_factory=dict)
+    packet_scans: dict[str, PacketScan] = dataclasses.field(default_factory=dict)
     # The lane loops of persistent rows of packets that pad nothing
     # (``cute_vector_widths`` above 1, no row mask) and load along the row
     # under an ``extra_mask`` (the parts of a cat), by lane variable: the
@@ -1183,6 +1193,8 @@ class CuteRootPlans:
     # generic-lowering refusal of that root is then a config failure.
     fragment_capacity_decline: tuple[int, int] | None = None
     fragment_packed_decline: bool = False
+    # The threads hold a scanned row in packets (``cute/packet_scans.py``).
+    packet_scan: bool = False
     # Whole-root BT16 five-factor prepare schedule.  This is installed only
     # after the complete semantic graph and packed workspace ABI match.
     chunk_prepare_plan: CuteChunkPreparePlan | None = None
