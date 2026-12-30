@@ -5,6 +5,7 @@ from dataclasses import FrozenInstanceError
 import json
 import os
 import random
+import struct
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import Mock
@@ -14,8 +15,11 @@ import pytest
 import torch
 
 import helion
+from helion._compiler.cute.autotune.fragment_knobs import _widest_inner_tile
+from helion._compiler.cute.autotune.heuristics.cute_epilogue_fanout import _add_carriers
 from helion._compiler.cute.backend import CuteBackend
 from helion._dist_utils import sync_seed
+from helion._testing import skipIfRefEager
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import tcgen05_target
 from helion._testing.cute_flash import flash_config_spec
@@ -337,6 +341,60 @@ def test_full_neighbors_and_later_random_can_reach_new_modes() -> None:
     )
     random.seed(93)
     assert any(generation.random_config()["coverage_bool"] for _ in range(20))
+
+
+def _scaled(x: torch.Tensor, factors: hl.constexpr) -> torch.Tensor:
+    factor = hl.register_tunable("factor", factors)
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] * factor
+    return out
+
+
+@pytest.mark.parametrize(
+    "bits",
+    ["7ff8000000000001", "fff8000000000002", "7ff0000000000000", "fff0000000000000"],
+    ids=["nan", "negative-nan", "inf", "negative-inf"],
+)
+@skipUnlessBackends(["cute"])
+@skipIfRefEager("reads the compiler's start configs, which ref mode does not make")
+def test_a_search_tries_the_declared_configs_beside_a_nan(bits: str) -> None:
+    def declared(first: float) -> tuple[list[CoverageWitness], list[str], bool]:
+        kernel = helion.kernel(_scaled, backend="cute", autotune_effort="none")
+        with tcgen05_target():
+            bound = kernel.bind((torch.empty(4096), EnumFragment((first, 1.0))))
+            spec = bound.config_spec
+            _rows, outcomes = append_compiler_coverage(
+                [],
+                spec.create_config_generation(),
+                cached_configs=lambda: (),
+                pin=Mock(),
+            )
+            groups = spec.compiler_coverage_groups
+            witnesses = [witness for group in groups for witness in group.witnesses]
+            wider = _widest_inner_tile(spec, witnesses[0].carrier)
+        return witnesses, [entry.outcome for entry in outcomes], wider is not None
+
+    value = struct.unpack("!d", bytes.fromhex(bits))[0]
+    witnesses, outcomes, wider = declared(value)
+    for witness in witnesses:
+        assert struct.pack("!d", witness.carrier.config["factor"]).hex() == bits
+    # As beside a number.  (Each read of a carrier makes a NaN of its own, and two NaNs
+    # are unequal even with the same bits.)
+    assert "added" in outcomes and wider
+    assert (outcomes, wider) == declared(2.0)[1:]
+    sources: list[Config] = []
+    _add_carriers(sources, [witnesses[0], witnesses[0]])
+    assert len(sources) == 1
+
+
+def test_a_witness_of_finite_values_is_spelled_as_plain_json() -> None:
+    # It is a part of the key of the autotune cache.
+    config = Config(block_sizes=[32], factor=-0.0, scale=1e300, flag=True)
+    witness = CoverageWitness(config, True)
+    assert witness._carrier_json == json.dumps(
+        config.config, sort_keys=True, separators=(",", ":")
+    )
 
 
 def test_registry_owns_nested_payload_and_rejects_duplicates() -> None:

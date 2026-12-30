@@ -20,6 +20,9 @@ from typing import Literal
 from typing import cast
 
 from ..config import Config
+from ..config import _python_text
+from ..config import exact_config_json
+from ..config import read_exact_config
 from ..structural_policy import StructuralConfig
 from ..structural_policy import StructuralPolicyError as StructuralPolicyError
 from ..structural_policy import bound_structural_policy as bound_structural_policy
@@ -66,18 +69,12 @@ class CuteStructuralConfig(StructuralConfig):
         ):
             raise TypeError("config must be a mapping with string keys")
         object.__setattr__(self, "policy", policy)
-        object.__setattr__(
-            self,
-            "_config_json",
-            json.dumps(
-                dict(config), sort_keys=True, separators=(",", ":"), allow_nan=False
-            ),
-        )
+        object.__setattr__(self, "_config_json", exact_config_json(config))
 
     @property
     def config(self) -> Config:
         """Return a fresh ordinary Config; nested mutations cannot alter the record."""
-        return Config.from_dict(json.loads(self._config_json))
+        return Config.from_dict(read_exact_config(json.loads(self._config_json)))
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -101,7 +98,7 @@ class CuteStructuralConfig(StructuralConfig):
         config = value["config"]
         if not isinstance(config, Mapping):
             raise StructuralPolicyError("Expected ordinary config knobs in envelope")
-        return cls(config, policy)
+        return cls(read_exact_config(config), policy)
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"))
@@ -118,7 +115,7 @@ class CuteStructuralConfig(StructuralConfig):
 
     def __repr__(self) -> str:
         return (
-            f"helion.CuteStructuralConfig(config=helion.Config.from_dict({json.loads(self._config_json)!r}), "
+            f"helion.CuteStructuralConfig(config=helion.Config.from_dict({_python_text(self.config.config)}), "
             f"policy=helion.CuteStructuralPolicy.from_dict({self.policy.to_dict()!r}))"
         )
 
