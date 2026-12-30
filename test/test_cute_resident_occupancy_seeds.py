@@ -92,6 +92,19 @@ def test_small_row_counts_add_occupancy_seeds_after_the_lattice(kind: str) -> No
             )
 
 
+def test_rows_of_any_length_fill_the_machine() -> None:
+    # 1000 features: no whole number of packets on any whole warp's threads, so the
+    # lattice has no entry for them.  A CTA of 32 rows fills 148 SMs from 4705 rows on.
+    for rows, coarse in ((16, {1}), (256, {2}), (2048, {16}), (8192, {32})):
+        bound, _args = _bind(rows, 1000, kind="layer")
+        assert bound.host_function is not None
+        with bound.env, patch(_UNITS, return_value=148):
+            seeds = CuteResidentReductionHeuristic.get_seed_configs(
+                bound.env, bound.host_function.device_ir
+            )
+        assert {_geometry(seed)[0] for seed in seeds or ()} == coarse
+
+
 def test_large_row_counts_keep_the_lattice_only() -> None:
     bound, _args = _bind(16384, 1024, kind="rms")
     assert bound.host_function is not None

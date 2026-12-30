@@ -729,12 +729,12 @@ def test_a_staged_row_is_whole_copies() -> None:
 def test_tiled_threads_are_the_whole_warps_nearest_256_and_512() -> None:
     assert _tiled_threads(7680) == [256, 512]
     assert _tiled_threads(15872) == [256, 512]
-    # 384 = 12 warps: 192 and 384 threads tile it, 256 and 512 do not.
-    assert _tiled_threads(384) == [192, 384]
+    # 384 = 12 warps: 192 threads tile it, 256 do not, and 384 have one value each.
+    assert _tiled_threads(384) == [192]
     # 3360 = 105 warps, whose divisors give 224 and 480 threads.
     assert _tiled_threads(3360) == [224, 480]
     # One count is the nearest to both; no whole warps tile 1000 features.
-    assert _tiled_threads(96) == [96]
+    assert _tiled_threads(96) == [32]
     assert _tiled_threads(1000) == []
 
 

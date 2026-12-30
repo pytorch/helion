@@ -31,6 +31,9 @@ import torch
 
 import helion
 from helion import exc
+from helion._compiler.cute.autotune.heuristics.cute_resident_reductions import (
+    _any_length_entries,
+)
 from helion._compiler.cute.resident_reduction_runtime import _copy_elements
 from helion._compiler.cute.resident_reduction_runtime import _cute_resident_copy_async
 from helion._compiler.cute.resident_reductions import ResidentPassContext
@@ -390,6 +393,21 @@ def _late_carry(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return out, partial
 
 
+def _short_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """The sums of bf16 rows and columns, neither of which reads the other."""
+    splits, rows, hidden = x.shape
+    sums = torch.empty([splits, rows], dtype=torch.float32, device=x.device)
+    partial = torch.empty([splits, hidden], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(splits):
+        acc = hl.zeros([tile_s, hidden], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            row = x[tile_s, tile_r, :].to(torch.float32)
+            sums[tile_s, tile_r] = torch.sum(row, dim=-1)
+            acc = acc + torch.sum(row, dim=1)
+        partial[tile_s, :] = acc
+    return sums, partial
+
+
 _KERNELS = {
     fn.__name__: helion.kernel(
         fn,
@@ -415,6 +433,7 @@ _KERNELS = {
         _masked_rows,
         _multiplied_rows,
         _late_carry,
+        _short_rows,
     )
 }
 
@@ -432,6 +451,8 @@ def _args(
         return torch.randn(shape, generator=generator).to(dtype).to(device)
 
     shape = (_SPLITS, _ROWS, hidden)
+    if name == "_short_rows":
+        return (rand(*shape, dtype=torch.bfloat16),)
     if name == "_row_moments":
         x = rand(_SPLITS, _ROWS, hidden + 4, dtype=torch.bfloat16)
         x[..., hidden:] = float("inf")
@@ -1661,6 +1682,279 @@ def test_the_window_that_the_features_read(
                 assert 0 <= eval(found.position, names | {"r": r}) < found.count
 
 
+def test_a_row_of_any_length_has_seeds() -> None:
+    # A line of 128 bytes a thread, then a sector of 32: of four rows, of two and of one.
+    assert _any_length_entries(5000, 2) == [
+        (32, 256, 1, 4, "pipelined"),
+        (32, 128, 1, 2, "pipelined"),
+        (32, 64, 1, 1, "pipelined"),
+        (32, 1024, 1, 4, "pipelined"),
+        (32, 512, 1, 2, "pipelined"),
+        (32, 256, 1, 1, "pipelined"),
+        (32, 256, 1, 1, "resident"),
+        (32, 64, 1, 1, "resident"),
+    ]
+    # No more threads than a CTA has, and no fewer than a warp.
+    assert max(entry[1] for entry in _any_length_entries(10000, 4)) == 1024
+    assert min(entry[1] for entry in _any_length_entries(70, 4)) == 32
+    # 32 bytes of four rows would take 1024 threads for these: more than the features.
+    assert max(entry[1] for entry in _any_length_entries(1000, 8)) == 512
+    # Rows of up to 32 have faster layouts than a stage.
+    assert _any_length_entries(32, 4) == []
+
+
+# Rows that packets tile (1024), rows of which they leave a rest (48, 70, 100, 1000), one
+# that no entry of the lattice takes in packets (64), and one that no async copy moves, of
+# an odd number of bf16 values (165).
+@pytest.mark.parametrize(
+    ("name", "hidden"),
+    [
+        ("_centered_rows", 64),
+        ("_centered_rows", 70),
+        ("_centered_rows", 1000),
+        ("_centered_rows", 1024),
+        ("_short_rows", 48),
+        ("_short_rows", 100),
+        ("_short_rows", 165),
+    ],
+)
+def test_the_seeds_render(name: str, hidden: int) -> None:
+    bound = _bind(name, hidden)
+    spec = bound.config_spec
+    # One seed of each schedule and layout.
+    layouts = {
+        tuple(
+            str(seed.config[key])
+            for key in ("cute_reduction_schedule", "num_threads", "cute_vector_widths")
+        ): seed
+        for seed in spec.compiler_seed_configs
+        if seed.config.get("cute_reduction_schedule") in ("pipelined", "resident")
+    }
+    assert layouts
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        for seed in layouts.values():
+            assert "resident_state" in bound.to_code(spec.normalized_config(seed))
+
+
+def _tile_sums(x: torch.Tensor, form: hl.constexpr) -> tuple[torch.Tensor, ...]:
+    """Two sums over the rows of each tile, whose length the config decides."""
+    n = hl.specialize(x.size(1))
+    size = hl.register_block_size(x.size(0))
+    blocks = (x.size(0) + size - 1) // size
+    out = torch.empty_like(x)
+    both = x.new_empty([2, blocks, n], dtype=torch.float32)
+    first = x.new_empty([blocks, n], dtype=torch.float32)
+    second = x.new_empty([blocks, n], dtype=torch.float32)
+    for tile in hl.tile(x.size(0), block_size=size):
+        left = hl.zeros([n], dtype=torch.float32)
+        right = hl.zeros([n], dtype=torch.float32)
+        for row in hl.tile(tile.begin, tile.end):
+            values = x[row, :].to(torch.float32)
+            centered = values - values.mean(-1, keepdim=True)
+            if form == "stored first":
+                out[row, :] = (centered * centered).to(x.dtype)
+            left = left + (centered * values).sum(0)
+            right = right + values.sum(0)
+            if form != "stored first":
+                out[row, :] = (centered * centered).to(x.dtype)
+        if form == "halves":
+            both[0, tile.id, :] = left
+            both[1, tile.id, :] = right
+        else:
+            first[tile.id, :] = left
+            second[tile.id, :] = right
+    return out, both, first, second
+
+
+def _exchanged_tile_sums(
+    x: torch.Tensor, cells: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    """A row reads the element that another row of its tile has exchanged."""
+    n = hl.specialize(x.size(1))
+    size = hl.register_block_size(x.size(0))
+    sums = x.new_empty([(x.size(0) + size - 1) // size, n], dtype=torch.float32)
+    for tile in hl.tile(x.size(0), block_size=size):
+        total = hl.zeros([n], dtype=torch.float32)
+        for row in hl.tile(tile.begin, tile.end):
+            values = x[row, :]
+            hl.atomic_xchg(cells, [row], values.sum(-1))
+            out[row] = cells[row.begin + row.end - 1 - row.index]
+            total = total + values.sum(0)
+        sums[tile.id, :] = total
+    return sums
+
+
+def _viewed_tile_sums(source: torch.Tensor) -> torch.Tensor:
+    """The sums of the tiles of rows that the host code cuts its argument into."""
+    x = source.view(-1, 2048)
+    size = hl.register_block_size(x.size(0))
+    out = x.new_empty([(x.size(0) + size - 1) // size, 2048], dtype=torch.float32)
+    for tile in hl.tile(x.size(0), block_size=size):
+        total = hl.zeros([2048], dtype=torch.float32)
+        for row in hl.tile(tile.begin, tile.end):
+            values = x[row, :]
+            total = total + (values - values.mean(-1, keepdim=True)).sum(0)
+        out[tile.id, :] = total
+    return out
+
+
+def _split_sums(x: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """The sums of each split go into the halves of one tensor."""
+    splits, rows, n = x.shape
+    n = hl.specialize(n)
+    norm = torch.empty([splits, rows], dtype=torch.float32, device=x.device)
+    both = torch.empty([2, splits, n], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(splits):
+        left = hl.zeros([tile_s, n], dtype=torch.float32)
+        right = hl.zeros([tile_s, n], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            values = x[tile_s, tile_r, :]
+            norm[tile_s, tile_r] = (values * values).sum(-1)
+            left = left + values.sum(1)
+            right = right + (values * values).sum(1)
+        both[0, tile_s, :] = left
+        both[1, tile_s, :] = right
+    return norm, both
+
+
+def _known_split_sums(x: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """The rows of a split are a number in the code, whatever ``static_shapes`` says."""
+    splits, rows, n = x.shape
+    rows, n = hl.specialize((rows, n))
+    norm = torch.empty([splits, rows], dtype=torch.float32, device=x.device)
+    partial = torch.empty([splits, n], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(splits):
+        total = hl.zeros([tile_s, n], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            values = x[tile_s, tile_r, :]
+            norm[tile_s, tile_r] = (values * values).sum(-1)
+            total = total + values.sum(1)
+        partial[tile_s, :] = total
+    return norm, partial
+
+
+# (of rows that no thread holds one value of: those have a plain seed as well)
+_BOTH = {"pipelined", "resident"}
+
+
+def _staged_seeds(
+    kernel: Any, args: tuple[object, ...], static: bool
+) -> tuple[Any, list[helion.Config]]:
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        bound = helion.kernel(
+            kernel,
+            backend="cute",
+            static_shapes=static,
+            autotune_effort="none",
+            ignore_warnings=[exc.TensorOperationInWrapper],
+        ).bind(args)
+        return bound, [
+            seed
+            for seed in bound.config_spec.compiler_seed_configs
+            if seed.config.get("cute_reduction_schedule") in _BOTH
+        ]
+
+
+@pytest.mark.parametrize(
+    ("kernel", "args", "static", "schedules"),
+    [
+        (_tile_sums, (torch.empty(300, 1000), "plain"), True, _BOTH),
+        (_tile_sums, (torch.empty(300, 2048), "plain"), False, _BOTH),
+        # The config decides how far apart the halves of the sums are.
+        (_tile_sums, (torch.empty(300, 1000), "halves"), True, set()),
+        (_split_sums, (torch.empty(30, 4, 1000),), True, _BOTH),
+        # There is no second row to fetch ahead of the first.
+        (_tile_sums, (torch.empty(1, 1000), "plain"), True, {"resident"}),
+        # An async copy moves 4 bytes or more: from a row that starts 2 bytes past them it
+        # moves none, nor from a view of an argument, of which the lowering knows nothing.
+        (
+            _tile_sums,
+            (torch.empty(300001, dtype=torch.bfloat16)[1:].view(300, 1000), "plain"),
+            True,
+            {"resident"},
+        ),
+        (_viewed_tile_sums, (torch.empty(300 * 2048),), True, {"resident"}),
+        # A number of rows that the code computes from a tensor of each call has no bound.
+        (_viewed_tile_sums, (torch.empty(300 * 2048),), False, set()),
+        (_split_sums, (torch.empty(30, 4, 2048),), False, set()),
+        (_known_split_sums, (torch.empty(30, 4, 2048),), False, _BOTH),
+    ],
+)
+def test_no_seed_stages_what_the_lowering_does_not_know(
+    kernel: Any, args: tuple[object, ...], static: bool, schedules: set[str]
+) -> None:
+    bound, seeds = _staged_seeds(kernel, args, static)
+    layouts = {
+        (seed.config["cute_reduction_schedule"], str(seed.config["num_threads"])): seed
+        for seed in seeds
+    }
+    assert {schedule for schedule, _threads in layouts} == schedules
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        for seed in layouts.values():
+            code = bound.to_code(bound.config_spec.normalized_config(seed))
+            assert "resident_state" in code
+
+
+def test_no_thread_runs_rows_that_exchange_elements() -> None:
+    """The seeds with one column a thread walk their rows one after another."""
+    args = torch.empty(256, 64), torch.empty(256), torch.empty(256)
+    bound, staged = _staged_seeds(_exchanged_tile_sums, args, True)
+    assert not staged
+    for seed in bound.config_spec.compiler_seed_configs:
+        assert seed.config["block_sizes"][1] == 1
+
+
+def test_no_seed_stages_with_wide_indices() -> None:
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        bound = helion.kernel(
+            _tile_sums,
+            backend="cute",
+            index_dtype=torch.int64,
+            autotune_effort="none",
+            ignore_warnings=[exc.TensorOperationInWrapper],
+        ).bind((torch.empty(300, 2048), "plain"))
+    assert not any(
+        seed.config.get("cute_reduction_schedule") in _BOTH
+        for seed in bound.config_spec.compiler_seed_configs
+    )
+
+
+def test_a_deep_group_of_four_rows_fits_the_shared_memory() -> None:
+    """Four slots of four rows of 4096 fp32 values are 256 KB: more than there is."""
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM, num_sm=148):
+        bound, seeds = _staged_seeds(
+            _tile_sums, (torch.empty(256, 4096), "plain"), True
+        )
+        deep = [s for s in seeds if s.config.get("cute_reduction_pipeline_depth") == 4]
+        assert deep
+        for seed in deep:
+            bound.to_code(bound.config_spec.normalized_config(seed))
+
+
+@pytest.mark.parametrize(
+    ("form", "dtype", "packed"),
+    [
+        ("plain", torch.float32, True),
+        ("plain", torch.bfloat16, True),
+        # The lowering packs no product that a wider type holds.
+        ("plain", torch.float64, False),
+        ("stored first", torch.float32, False),
+    ],
+)
+def test_a_packed_output_is_the_end_of_its_row(
+    form: str, dtype: torch.dtype, packed: bool
+) -> None:
+    """Of a row that updates its sums behind the store of its product there is none."""
+    x = torch.empty(300, 1024, dtype=dtype)
+    bound, seeds = _staged_seeds(_tile_sums, (x, form), True)
+    seeds = [seed for seed in seeds if seed.config.get("cute_reduction_pack_output")]
+    assert bool(seeds) is packed
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        for seed in seeds:
+            code = bound.to_code(bound.config_spec.normalized_config(seed))
+            assert "mul_packed_f32x2" in code
+
+
 def _expected(name: str, args: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, ...]:
     if name == "_centered_rows":
         grad, x, weight, scale = args
@@ -1674,6 +1968,9 @@ def _expected(name: str, args: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, 
             dot,
             torch.stack([(g * x_hat).sum(1), centered.sum(1)]),
         )
+    if name == "_short_rows":
+        x = args[0].float()
+        return x.sum(-1), x.sum(1)
     if name == "_spread_sums":
         (x,) = args
         return x - x.sum(-1, keepdim=True) * 0.5, x.sum(1)
@@ -1846,6 +2143,12 @@ def test_sweeps_match_eager(
     if name in ("_padded_rows", "_reversed_rows", "_permuted_rows"):
         staged = knobs.get("schedule") != "resident"
         assert ("_cute_resident_copy_async(flat" in code) is staged
+    _assert_matches_eager(bound, config, name, args)
+
+
+def _assert_matches_eager(
+    bound: BoundKernel, config: helion.Config, name: str, args: tuple[torch.Tensor, ...]
+) -> None:
     outputs = bound.compile_config(config)(*args)
     for out, expected in zip(outputs, _expected(name, args), strict=True):
         assert out.dtype == expected.dtype and out.shape == expected.shape
@@ -1859,3 +2162,79 @@ def test_sweeps_match_eager(
             rtol=2e-2 if lowp else 2e-4,
             atol=2e-2 if lowp else 2e-4,
         )
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize(
+    ("name", "hidden"),
+    # A row of two types, one of bf16, and one of bf16 that no async copy moves.
+    [("_centered_rows", 70), ("_short_rows", 100), ("_short_rows", 165)],
+)
+def test_the_seeds_of_a_row_of_any_length_match_eager(name: str, hidden: int) -> None:
+    args = _args(name, hidden, DEVICE)
+    bound = _KERNELS[name].bind(args)
+    spec = bound.config_spec
+    seeds = [
+        seed
+        for seed in spec.compiler_seed_configs
+        if seed.config.get("cute_reduction_schedule") in ("pipelined", "resident")
+    ]
+    assert seeds
+    for seed in seeds:
+        _assert_matches_eager(bound, spec.normalized_config(seed), name, args)
+
+
+def _weighted_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """The sums of rows whose weights the wrapper makes without naming their dtype."""
+    splits, rows, hidden = x.shape
+    weights = torch.full(x.shape, 0.7, device=x.device)
+    sums = torch.empty([splits, rows], dtype=torch.float32, device=x.device)
+    partial = torch.empty([splits, hidden], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(splits):
+        acc = hl.zeros([tile_s, hidden], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            weight = weights[tile_s, tile_r, :].to(torch.float32)
+            row = x[tile_s, tile_r, :] * weight
+            sums[tile_s, tile_r] = torch.sum(row, dim=-1)
+            acc = acc + torch.sum(row, dim=1)
+        partial[tile_s, :] = acc
+    return sums, partial
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_a_stage_holds_the_default_dtype_of_its_call() -> None:
+    """A stage has the element type of the trace.  In a call under another default dtype
+    the rows that the wrapper makes have another size, so that call binds again."""
+
+    def kernel_with(**options: object) -> helion.Kernel:
+        return helion.kernel(
+            _weighted_rows,
+            backend="cute",
+            static_shapes=True,
+            ignore_warnings=[
+                helion.exc.FastMathUnused,
+                helion.exc.TensorOperationInWrapper,
+            ],
+            **options,
+        )
+
+    x = torch.ones(3, 5, 256, device=DEVICE)
+    spec = kernel_with(autotune_effort="none").bind((x,)).config_spec
+    seed = next(
+        seed
+        for seed in spec.compiler_seed_configs
+        if seed.config.get("cute_reduction_schedule") == "pipelined"
+    )
+    kernel = kernel_with(config=spec.normalized_config(seed))
+    default = torch.get_default_dtype()
+    try:
+        for dtype in (torch.float32, torch.float16):
+            torch.set_default_dtype(dtype)
+            weight = torch.tensor(0.7, dtype=dtype).item()
+            sums, partial = kernel(x)
+            torch.testing.assert_close(sums, torch.full_like(sums, 256 * weight))
+            torch.testing.assert_close(partial, torch.full_like(partial, 5 * weight))
+    finally:
+        torch.set_default_dtype(default)

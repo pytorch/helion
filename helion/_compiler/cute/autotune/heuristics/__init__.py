@@ -596,6 +596,10 @@ def postprocess_seed_configs(
     configs = add_host_sum_seeds(env, configs)
     configs = add_signed_bitfield_seeds(env, configs)
     configs = interleave_grouped_rna_seeds(dedupe_configs(configs))
+    short_rows = CuteLaneCarryRowHeuristic.short_row_seed_configs(env, device_ir)
+    if short_rows:
+        configs.extend(short_rows)
+        env.config_spec.autotuner_heuristics.append(CuteLaneCarryRowHeuristic.name)
     serial_rows = CuteResidentReductionHeuristic.serial_row_seed_configs(env, device_ir)
     if serial_rows:
         configs.extend(serial_rows)
@@ -674,10 +678,8 @@ def postprocess_seed_configs(
         configs.append(Config.from_dict(cluster.config | {FINALIZER_KEY: 4}))
     serial_output = CuteResidentReductionHeuristic.serial_output_carrier(env, device_ir)
     if serial_output is not None:
-        for row_schedule, packed in (
-            ("serial", False),
-            ("serial_deferred", False),
-            ("serial_deferred", True),
+        for row_schedule, packed in CuteResidentReductionHeuristic.serial_output_modes(
+            env, device_ir
         ):
             values = deepcopy(serial_output.config) | {
                 "cute_reduction_row_schedule": row_schedule
@@ -1576,6 +1578,10 @@ def register_coverage_groups(env: CompileEnvironment, device_ir: DeviceIR) -> No
         record_share_invariant_operand_fires(env, device_ir)
     serial_output = CuteResidentReductionHeuristic.serial_output_carrier(env, device_ir)
     if serial_output is not None:
+        # Both groups own their knob also where no seed shows it: the random configs that
+        # a search starts from keep its default then.  A packed output, say, compiles in
+        # no config of a row that does not end in a product.
+        modes = CuteResidentReductionHeuristic.serial_output_modes(env, device_ir)
         env.config_spec.register_compiler_coverage_group(
             CompilerCoverageGroup(
                 mechanism="cute.resident_row_consumption",
@@ -1585,7 +1591,8 @@ def register_coverage_groups(env: CompileEnvironment, device_ir: DeviceIR) -> No
                 legacy="batched",
                 witnesses=tuple(
                     CoverageWitness(serial_output, mode)
-                    for mode in ("serial", "serial_deferred")
+                    for mode, packed in modes
+                    if not packed
                 ),
             )
         )
@@ -1600,7 +1607,9 @@ def register_coverage_groups(env: CompileEnvironment, device_ir: DeviceIR) -> No
                 key="cute_reduction_pack_output",
                 domain=(False, True),
                 legacy=False,
-                witnesses=(CoverageWitness(deferred, True),),
+                witnesses=tuple(
+                    CoverageWitness(deferred, True) for _mode, packed in modes if packed
+                ),
                 dependencies=(
                     CoverageDependency(
                         "cute.resident_row_consumption",

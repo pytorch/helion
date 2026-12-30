@@ -183,14 +183,18 @@ def test_a_32_bit_row_repeats_the_8_wide_seeds_4_wide(
 
 
 def test_a_staged_twin_fits_the_stage_its_8_wide_entry_does_not() -> None:
-    # 8192 fp32 features: the shared memory holds seven rows, so the 8-wide
-    # entry's group of two rows (four slots) stages one of the two inputs, and its
-    # twin of one row both.
+    # 8192 fp32 features: the shared memory holds seven rows, so a group of two
+    # rows (four slots) stages one of the two inputs.  The seeds take one row, which
+    # stages both.
     bound = _bind(8192, torch.float32)
     one_row = (32, 256, 4, 1, "pipelined")
     assert one_row not in _layouts(bound, packets=False)
     seeds = dict(_seeds(bound))
-    seed, two_rows = seeds[one_row], seeds[32, 256, 8, 2, "pipelined"]
+    assert (32, 256, 8, 2, "pipelined") not in seeds
+    seed = seeds[one_row]
+    two_rows = helion.Config.from_dict(
+        dict(seed.config) | {"cute_reduction_group_rows": 2}
+    )
     with cpu_render_target(reduction_smem_budget_bytes=_SMEM_BYTES):
         assert staged_tensors(bound.to_code(seed)) == {"grad_out", "x"}
         assert staged_tensors(bound.to_code(two_rows)) == {"x"}
