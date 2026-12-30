@@ -666,6 +666,30 @@ def _matmuls_are_zero_seeded_mmas(host: HostFunction) -> bool:
     return True
 
 
+def _uses_a_dot_itself(host: HostFunction, local_names: set[str]) -> bool:
+    """Whether the kernel has the product of an ``hl.dot`` without an accumulator, to add
+    it or for anything else. No tcgen05 program takes such a kernel, where the dot of a
+    plain product has got an accumulator before (``plain_products``)."""
+
+    def accumulates(call: ast.Call) -> bool:
+        # (``*args`` and ``**options`` may hold one.)
+        given = [
+            *(arg for arg in call.args[:2] if isinstance(arg, ast.Starred)),
+            *call.args[2:3],
+            *(k.value for k in call.keywords if k.arg in ("acc", None)),
+        ]
+        return any(
+            not (isinstance(acc, ast.Constant) and acc.value is None) for acc in given
+        )
+
+    return any(
+        isinstance(node, ast.Call)
+        and _global_value(node.func, host, local_names) is hl.dot
+        and not accumulates(node)
+        for node in ast.walk(ast.Module(body=host.body, type_ignores=[]))
+    )
+
+
 def _cp_async_lhs_names(
     env: CompileEnvironment,
     host: HostFunction,
@@ -1388,6 +1412,20 @@ def stage_unaligned_matmul_operands(host: HostFunction) -> bool:
                     disjoint_stageable.append(name)
                     checked_disjoint = True
             stageable = disjoint_stageable
+    # (With more than one product, as attention has them, other programs may take it.)
+    if off_tcgen05 := len(matmuls) == 1 and _uses_a_dot_itself(host, local_names):
+        # No TensorMap reads a copy. The warp MMAs load a copy in 16-byte packets,
+        # and take a partial last tile of 42 FP32 or 130 BF16 columns only from the
+        # rows as they are (``ragged_root_axes``): with a copy of its B,
+        # 500000 x 256 x 42 had no tensor-core config.
+        stageable = [
+            name
+            for name in stageable
+            if tensors[name].size(-1)
+            * tensors[name].element_size()
+            % _TMA_ALIGNMENT_BYTES
+            == 0
+        ]
     eager = [name for name in stageable if stages_by_default(tensors[name].numel())]
     # A left for the cp.async producer that would have been padded: the
     # producer's envelope is then the only fast one (``validate_cp_async_a_config``).
@@ -1411,6 +1449,7 @@ def stage_unaligned_matmul_operands(host: HostFunction) -> bool:
         name
         for names in paired
         if len(matmuls) == 1
+        and not off_tcgen05
         and not (
             tensors[names[0]].ndim == 3 and _stores_batch_in_both_orders(host, tensors)
         )

@@ -3368,6 +3368,9 @@ class CuteBackend(Backend):
             sum-only, then consume).  The 3-pass form's two reductions
             are independent and compile to a more efficient layout on
             the CuTe backend.
+          * ``write_product_for_the_mma`` gives the sum of a plain
+            product ``acc = acc + hl.dot(...)`` to the MMA, the form
+            that the tcgen05 pipeline takes.
           * ``stage_unaligned_matmul_operands`` pads matmul operands whose
             strides or bound base pointers fail the TensorMap proof through
             a host copy so the tcgen05 pipeline keeps its TMA producers.
@@ -3395,6 +3398,10 @@ class CuteBackend(Backend):
         from .flatten_nested_reductions import flatten_nested_reductions
 
         rewritten |= flatten_nested_reductions(hf) > 0
+
+        from .plain_products import write_product_for_the_mma
+
+        rewritten |= write_product_for_the_mma(hf)
 
         # Last: the staging statements it prepends are not part of the pure
         # host preludes the passes above analyze.
