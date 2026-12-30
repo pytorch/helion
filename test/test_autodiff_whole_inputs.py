@@ -371,6 +371,14 @@ def _grid_rows_with_one_element_bias(
     return out
 
 
+@helion.kernel(autotune_effort="none")
+def _rows_times_matrix(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0), w.size(1)], dtype=x.dtype, device=x.device)
+    for tile_m in hl.tile(x.size(0)):
+        out[tile_m, :] = x[tile_m, :] @ w[:, :]
+    return out
+
+
 @skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_inserted_axis_after_whole_slice_is_rejected() -> None:
     # Without the axis, equal lengths compare x and t pairwise, and the
@@ -452,6 +460,19 @@ def test_one_element_operand_keeps_the_axes_of_a_whole_read() -> None:
         grad_x, grad_w, _ = _backward(kernel, grad_out, x, w, bias)
         torch.testing.assert_close(grad_x, grad_out * (w + bias[0]))
         torch.testing.assert_close(grad_w, (grad_out * x).sum(0))
+
+
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_matmul_with_one_column_keeps_its_backward() -> None:
+    # The matmul sums over the one wide axis of w, so the wide axis of its
+    # result, the tile of rows, is not w's.
+    torch.manual_seed(0)
+    x = torch.randn(64, 48)
+    w = torch.randn(48, 1)
+    grad_out = torch.randn(64, 1)
+    grad_x, grad_w = _backward(_rows_times_matrix, grad_out, x, w)
+    torch.testing.assert_close(grad_x, grad_out @ w.T)
+    torch.testing.assert_close(grad_w, x.T @ grad_out)
 
 
 @skipIfRefEager("reads compiler state, which ref mode does not build")

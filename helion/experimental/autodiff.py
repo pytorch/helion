@@ -6155,11 +6155,11 @@ class _Meeting:
     # The replay computes such a value otherwise, as a sum over an inserted
     # axis.
     computed_otherwise: bool
-    # Some such value has one axis of an extent other than 1, which is the
-    # load's value's one, as in ``x[tile] * w[:]``, or in
-    # ``(x[tile] > t[None, :]).squeeze(0)`` once its uses drop the axes that
-    # the replay reads ``t`` without (``_drops_padding``): it lines up with
-    # a 1-D tile.
+    # Some such value, of an op that broadcasts its operands or a store, has
+    # one axis of an extent other than 1, which is the load's value's one, as
+    # in ``x[tile] * w[:]``, or in ``(x[tile] > t[None, :]).squeeze(0)`` once
+    # its uses drop the axes that the replay reads ``t`` without
+    # (``_drops_padding``): it lines up with a 1-D tile.
     along_tile: bool
     # Every such value lines up so, through pointwise ops on the load alone.
     only_along_tile: bool
@@ -6207,6 +6207,10 @@ def _load_meeting(
         # Axes of extent 1, such as the one that t[None, :] puts before the
         # tile in x[tile] > t[None, :], pair no elements.
         wide_rank = rank if ndim is None else sum(map(_is_wide, node.meta["val"].shape))
+        # A matmul sums the wide axis of w in x[tile_m, :] @ w[:, :] away.
+        broadcasts = (
+            _keeps_axes(node.target) or getattr(node.target, "__name__", "") == "store"
+        )
         computed_otherwise = computed_otherwise or node in mismatched
         for a in reads:
             value_axes = axes[a]
@@ -6216,7 +6220,8 @@ def _load_meeting(
                 else not _matches_forward(value_axes)
             )
             lines_up = (
-                wide_rank == 1
+                broadcasts
+                and wide_rank == 1
                 and value_axes is not None
                 and value_axes[0].count(True) == 1
                 and _matches_forward(value_axes)
