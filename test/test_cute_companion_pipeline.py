@@ -60,6 +60,7 @@ from helion._compiler.cute.companion_task_loads import issue_guarded_loads_first
 from helion._compiler.cute.companion_task_loads import keep_rows_in_flight
 from helion._compiler.cute.companion_task_loads import rows_in_flight_refusal
 from helion._compiler.cute.companion_task_loads import skip_rows_that_store_nothing
+from helion._compiler.cute.compile_options import TCGEN05_PERSISTENT_PTXAS_OPTIONS
 from helion._compiler.cute.fragment_epilogue import Tcgen05WorklistWindow
 from helion._compiler.cute.state import cute_env_state
 from helion._compiler.cute.tcgen05.worklist_program_store import _window_position
@@ -2592,7 +2593,10 @@ def test_host_launches_once_with_both_roots_arguments() -> None:
         )
     ((kernel, grid, operands, kwargs),) = launches
     dense, _template, ptrs, offsets, weight = args
-    assert kwargs == {"block": (32, 8 + 4, 1)}
+    assert kwargs == {
+        "block": (32, 8 + 4, 1),
+        "cute_compile_options": f"--ptxas-options='{TCGEN05_PERSISTENT_PTXAS_OPTIONS}'",
+    }
     assert len(grid) == 3
     assert [id(x) for x in operands] == [
         id(x) for x in (offsets, dense, weight, out, offsets, ptrs, dense, state)
@@ -4088,7 +4092,10 @@ def test_movers_of_one_task_space_share_the_tickets() -> None:
         )
     ((operands, kwargs),) = launches
     dense, source, offsets, weight, extra, saved, _capacity = args
-    assert kwargs == {"block": (32, 8 + 2, 1)}
+    assert kwargs == {
+        "block": (32, 8 + 2, 1),
+        "cute_compile_options": f"--ptxas-options='{TCGEN05_PERSISTENT_PTXAS_OPTIONS}'",
+    }
     assert [id(x) for x in operands] == [
         id(x)
         for x in (

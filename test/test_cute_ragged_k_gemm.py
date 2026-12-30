@@ -1941,7 +1941,7 @@ def test_rowless_tiles_leave_the_pipeline_for_the_spare_warp(m: int, n: int) -> 
         "            tcgen05_grouped_selected_sched.advance_to_next_work()\n" in native
     )
     # Warps 0 to 6 have the template's roles in a block of eight.
-    assert "block=(32, 8, 1))" in native
+    assert "block=(32, 8, 1), cute_compile_options=" in native
     spare = "    if cute.arch.make_warp_uniform(cute.arch.warp_idx()) == cutlass.Int32(7):\n"
     assert native.count(spare) == 1 and native.count("cutlass.Int32(7):") == 1
     # The stores have no wait of their own: every thread waits for the

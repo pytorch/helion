@@ -53,6 +53,7 @@ from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.cute.backend import _detect_mma_loop
 from helion._compiler.cute.backend import _loop_may_use_mma
 from helion._compiler.cute.backend import validate_thread_axis_accesses
+from helion._compiler.cute.compile_options import TCGEN05_PERSISTENT_PTXAS_OPTIONS
 from helion._compiler.cute.cute_mma import _TCGEN05_CLUSTER_LEADER_PREDICATE
 from helion._compiler.cute.cute_mma import _build_initial_prefetch_if
 from helion._compiler.cute.cute_mma import _build_kloop_non_pipeline_consumer_if
@@ -3062,7 +3063,9 @@ class TestCuteLowerings(unittest.TestCase):
             code = bound.to_code(cfg)
 
         self.assertIn(
-            "cute_compile_options='--generate-line-info --enable-tvm-ffi'", code
+            f"""cute_compile_options="--ptxas-options='{TCGEN05_PERSISTENT_PTXAS_OPTIONS}' """
+            '--generate-line-info --enable-tvm-ffi"',
+            code,
         )
 
     def test_tcgen05_tvm_ffi_launch_runtime_correctness(self) -> None:

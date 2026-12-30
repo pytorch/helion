@@ -72,6 +72,7 @@ from .analysis.specialized_mma import _kernel_specialized_mma_plan
 from .analysis.specialized_mma import _specialized_mma_root_mn_block_ids
 from .attention_plan import flash_head_dims_supported
 from .cache_policy_loads import PACKET_LOAD_HELPERS
+from .compile_options import TCGEN05_PERSISTENT_PTXAS_OPTIONS
 from .compile_options import config_compile_options
 from .direct_affine_plan import DIRECT_AFFINE_ORDINARY_SCHEDULE
 from .dtypes import cute_cast_text
@@ -6678,9 +6679,11 @@ class CuteBackend(Backend):
         from ..device_function import ConstExprArg
         from ..device_function import DeviceFunction
         from ..host_function import HostFunction
+        from ..program_id import L2GroupingProgramIDs
         from ..reduction_strategy import ReductionStrategy
         from .autotune.config_keys import CUTE_CHUNK_RECURRENCE_REGISTER_CAP_KEY
         from .autotune.config_keys import _cute_chunk_recurrence_config_is_safe
+        from .tcgen05.scheduler_pids import Tcgen05PersistentProgramIDs
 
         device_function = DeviceFunction.current()
         codegen = device_function.codegen
@@ -6759,6 +6762,11 @@ class CuteBackend(Backend):
             # One --ptxas-options flag carries them all (a second would
             # replace the first).
             ptxas_options: list[str] = []
+            pid = device_function.pid
+            if isinstance(pid, L2GroupingProgramIDs):
+                pid = pid.parent_strategy  # Grouping only reorders its tiles.
+            if isinstance(pid, Tcgen05PersistentProgramIDs):
+                ptxas_options.append(TCGEN05_PERSISTENT_PTXAS_OPTIONS)
             recurrence_register_cap = config.get(CUTE_CHUNK_RECURRENCE_REGISTER_CAP_KEY)
             if recurrence_register_cap is not None:
                 recurrence_plan = (
