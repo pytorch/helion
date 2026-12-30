@@ -3267,9 +3267,25 @@ class GraphInterpreter(LoweringContext, Interpreter):
         its variable (KNOWN_GAPS.md, tile-index-written-by-a-loop-or-branch).
         And a kernel that updates a value in place, except for ``clone``, which
         sees no update: it may have to reach the other names, which takes their
-        variable (second-holder-reads-the-rebound-value)."""
+        variable (second-holder-reads-the-rebound-value).
+
+        In the loop over the chunks of a row, CuTe has no statement for a range of the
+        row's columns either: its result is the loop's index, which the loads and the
+        stores in the loop read.  With ``c = c + 1`` in a loop behind
+        ``c = hl.arange(row.size(0))`` they would be three columns too far:
+
+            for roffset_1 in range(0, 65, _REDUCTION_BLOCK_1):
+                rindex_1 = roffset_1 + thread
+                for t in range(3):
+                    rindex_1 = rindex_1 + 1
+                load = x[row, rindex_1]
+
+        So the range needs a variable where a statement rebinds it, and wherever the
+        kernel updates a value in place: that value can be a view of the range, which
+        has the variable of the range."""
         from ..language import tile_index
         from .device_ir import statements_that_part
+        from .device_ir import statements_that_rebind
         from .generate_ast import GenerateAST
 
         codegen = self.cg
@@ -3280,6 +3296,14 @@ class GraphInterpreter(LoweringContext, Interpreter):
         def is_result(value: object) -> bool:
             return isinstance(value, ast.Name) and value.id == result.id
 
+        updates_in_place = HostFunction.current().compiler_state.updates_in_place
+        val = node.meta.get("val")
+        if isinstance(val, torch.Tensor) and any(
+            codegen.rolled_reduction_index_var(size) == result.id for size in val.shape
+        ):
+            return updates_in_place or any(
+                statements_that_rebind(node, codegen.get_graph)
+            )
         if not any(is_result(self.env[arg]) for arg in node.all_input_nodes):
             return False
         others = [other for other, value in self.env.items() if is_result(value)]
@@ -3290,7 +3314,7 @@ class GraphInterpreter(LoweringContext, Interpreter):
                 for statement in statements_that_part(node, other, codegen.get_graph)
             )
             and (
-                not HostFunction.current().compiler_state.updates_in_place
+                not updates_in_place
                 or HostFunction.current().compiler_state.is_kernels_clone(node)
             )
             and all(value.target is not tile_index for value in (node, *others))

@@ -1,9 +1,11 @@
 """A pass that reads a value in place of an equal one leaves both right where a loop or
 a branch assigns the variable of one of them (``merge_equal_values`` and
-``keep_rebound_values`` in ``device_ir.py``)."""
+``keep_rebound_values`` in ``device_ir.py``).  So does the lowering of a range to the
+index of a loop (``GraphInterpreter._shares_a_rebound_variable``)."""
 
 from __future__ import annotations
 
+import ast
 from typing import TYPE_CHECKING
 
 import pytest
@@ -203,6 +205,116 @@ def test_a_value_outlives_what_a_loop_or_a_branch_makes_of_an_equal_one(
 ) -> None:
     x = torch.arange(8 * 32, dtype=torch.float32, device=DEVICE).view(8, 32) % 23
     torch.testing.assert_close(_kernel(fn)(x, 1), KERNELS[fn](x), rtol=0, atol=0)
+
+
+def range_changed_by_a_loop(x: torch.Tensor, flag: int) -> torch.Tensor:
+    """In the loop over a row's chunks a range of its columns is the loop's index, which
+    the load behind the inner loop reads."""
+    out = torch.empty_like(x)
+    for row in hl.tile(x.size(0)):
+        a = x[row, :]
+        columns = hl.arange(a.size(1))
+        for _i in range(3):
+            columns = columns + 1
+        out[row, :] = (columns + x[row, :]).sum(-1)[:, None]
+    return out
+
+
+def range_changed_by_a_branch(x: torch.Tensor, flag: int) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for row in hl.tile(x.size(0)):
+        a = x[row, :]
+        columns = hl.arange(a.size(1))
+        if flag > 0:
+            columns = columns + 3
+        out[row, :] = columns + x[row, :]
+    return out
+
+
+def view_of_a_range_updated_in_a_loop(x: torch.Tensor, flag: int) -> torch.Tensor:
+    """The view has the variable of the range, which the update has to reach."""
+    out = torch.empty_like(x)
+    for row in hl.tile(x.size(0)):
+        a = x[row, :]
+        columns = hl.arange(a.size(1))
+        view = columns.detach()
+        for _i in range(3):
+            view += 1
+        out[row, :] = (columns + x[row, :]).sum(-1)[:, None]
+    return out
+
+
+def view_from_a_branch_updated_in_a_loop(x: torch.Tensor, flag: int) -> torch.Tensor:
+    """The config decides the branch, so only one arm is generated.  The range and its view
+    leave it with one variable."""
+    out = torch.empty_like(x)
+    for row in hl.tile(x.size(0)):
+        a = x[row, :]
+        size = a.size(1)
+        if row.block_size == 1:
+            columns = hl.arange(size)
+            view = columns.detach()
+        else:
+            columns = hl.arange(size) + 1
+            view = columns.detach()
+        for _i in range(3):
+            view += 1
+        out[row, :] = (columns + x[row, :]).sum(-1)[:, None]
+    return out
+
+
+def unchanged_range(x: torch.Tensor, flag: int) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for row in hl.tile(x.size(0)):
+        a = x[row, :]
+        columns = hl.arange(a.size(1))
+        for _i in range(3):
+            a = a + 1
+        out[row, :] = (columns + a + x[row, :]).sum(-1)[:, None]
+    return out
+
+
+def _columns(x: torch.Tensor) -> torch.Tensor:
+    return torch.arange(x.size(1), device=x.device) + x
+
+
+RANGES: dict[Callable, Callable[[torch.Tensor], torch.Tensor]] = {
+    range_changed_by_a_loop: lambda x: (_columns(x) + 3).sum(-1, True).expand_as(x),
+    range_changed_by_a_branch: lambda x: _columns(x) + 3,
+    view_of_a_range_updated_in_a_loop: (
+        lambda x: (_columns(x) + 3).sum(-1, True).expand_as(x)
+    ),
+    view_from_a_branch_updated_in_a_loop: (
+        lambda x: (_columns(x) + 3).sum(-1, True).expand_as(x)
+    ),
+    unchanged_range: lambda x: (_columns(x) + x + 3).sum(-1, True).expand_as(x),
+}
+ROLLED = helion.Config(block_sizes=[1], reduction_loops=[16])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("fn", RANGES, ids=lambda fn: fn.__name__)
+def test_a_changed_range_leaves_the_loads_of_its_row_in_place(fn: Callable) -> None:
+    x = torch.arange(8 * 65, dtype=torch.float32, device=DEVICE).view(8, 65) % 11
+    result = _kernel(fn).bind((x, 1)).compile_config(ROLLED)(x, 1)
+    torch.testing.assert_close(result, RANGES[fn](x), rtol=0, atol=0)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("fn", RANGES, ids=lambda fn: fn.__name__)
+def test_only_the_loop_over_the_chunks_assigns_its_index(fn: Callable) -> None:
+    code = cpu_bind(_kernel(fn), (torch.empty(8, 65), 1)).to_code(ROLLED)
+    assigned = [
+        (ast.unparse(node.targets[0]), ast.unparse(node.value))
+        for node in ast.walk(ast.parse(code))
+        if isinstance(node, ast.Assign)
+    ]
+    (index,) = {value for name, value in assigned if name == "rindex_1"}
+    assert index.startswith("roffset_1 + ")
+    # A range that nothing assigns needs no variable of its own.
+    assert any(value == "rindex_1" for _, value in assigned) == (
+        fn is not unchanged_range
+    )
 
 
 def _int8_sums(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
