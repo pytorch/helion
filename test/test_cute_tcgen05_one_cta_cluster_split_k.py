@@ -116,6 +116,19 @@ def test_thread_owned_selection_and_resident_clusters() -> None:
     assert resident_clusters((10, 3), 152, 16) == 7
 
 
+@pytest.mark.parametrize(
+    "size, measured, fallback", [(4, 46, 47), (8, 22, 21), (16, 8, 10)]
+)
+def test_sm107_resident_clusters(size: int, measured: int, fallback: int) -> None:
+    assert resident_clusters((10, 7), 212, size) == measured
+    # The lookup uses all physical SMs, then caps by the unreserved SMs.
+    assert resident_clusters((10, 7), 208, size, reserved_sms=4) == measured
+    assert resident_clusters((10, 7), 112, size, reserved_sms=100) == 112 // size
+    # Neither the SM count nor the capability alone identifies this device.
+    assert resident_clusters((10, 3), 212, size) == fallback
+    assert resident_clusters((10, 7), 200, size) == resident_clusters(None, 200, size)
+
+
 def test_the_ctas_of_a_cluster_take_the_tile_s_k_slices() -> None:
     """MLA's decode 2112x64x7168 on 64x64 tiles in 4 splits: 33 tiles, one
     (1, 4, 1) cluster each (132 CTAs), 28 of the 112 K tiles per CTA."""
