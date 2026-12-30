@@ -178,6 +178,9 @@ class _ExternalKernelAdapter(_AutotunableKernel):
     ) -> Callable[..., Any]:
         return self.compile_config(config, allow_print=allow_print)
 
+    def run_ref_beside_config(self, args: Sequence[object], config: Config) -> object:
+        raise NotImplementedError("the callable has no reference mode")
+
     def format_kernel_decorator(self, config: Config, settings: Settings) -> str:
         return f"config={config!r}"
 

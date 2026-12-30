@@ -60,17 +60,22 @@ from ..runtime.triton.launcher import HIP_DISPATCH_REFUSED
 from .accuracy import DEFAULT_TOL
 from .accuracy import AccuracyCheck
 from .accuracy import RoundoffLimits
+from .accuracy import TimeLimit
 from .accuracy import assert_close as _assert_close
 from .accuracy import effective_fp8_accuracy
 from .accuracy import entirely_nan
+from .accuracy import float_distance
 from .accuracy import fp4_bytes
+from .accuracy import in_float64
 from .accuracy import is_fp8_dtype
 from .accuracy import poison_cached_device_memory
 from .accuracy import relative_l2_disagreement
 from .accuracy import roundoff_limits
 from .accuracy import same_values
+from .accuracy import step_toward_zero
 from .accuracy import tensor_dtypes
 from .accuracy import unlisted_allocator_backend
+from .accuracy import widened
 from .benchmark_job import AccuracyCheckJob
 from .benchmark_job import AccuracyCheckResult
 from .benchmark_job import BenchmarkJob
@@ -170,6 +175,9 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from collections.abc import Set as AbstractSet
 
+    # Changes some of the arguments ahead of a run.
+    _Move = Callable[[Sequence[torch.Tensor]], None]
+
     from .._compiler.backend import Backend
     from ..runtime.kernel import BoundKernel
     from ..runtime.kernel import CompiledConfig
@@ -250,6 +258,15 @@ _MAX_SAMPLED_BASELINE_DRAWS = 64
 # lowerings differ in accumulation order and bf16 roundings (1e-3 or so), a
 # lowering that lost or misread a term by about 1.
 BASELINE_CONSISTENCY_MAX_RELATIVE_L2 = 0.05
+# An output on which the two disagree further is nothing but rounding errors if it is at
+# most this many times what a rounding step of the inputs changes in it, and at most this
+# squared times what an eager run gives (a sum of 65,536 numbers one after the other has
+# up to 3 times the errors of ``torch.sum``), and at least this squared times what it is
+# in float64.  So many steps are tried (``LocalBenchmarkProvider._differ_by_rounding``).
+_ROUNDING_MARGIN = 4
+_ROUNDING_RUNS = 4
+# How long each run of the kernel's own Python may take for it.
+_EAGER_SECONDS = 5.0
 
 
 def _benchmark_status_succeeded(status: str) -> bool:
@@ -2570,7 +2587,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
 
         A promoted default that runs is checked against the reference: both
         run, and their outputs and mutated arguments must agree to
-        ``BASELINE_CONSISTENCY_MAX_RELATIVE_L2`` in relative L2, or the
+        ``BASELINE_CONSISTENCY_MAX_RELATIVE_L2`` in relative L2, but for outputs
+        that are rounding errors (``_differ_by_rounding``), or the
         search is refused (``exc.AutotuneError``) -- the two are lowerings
         of one kernel over one input, so a difference beyond accumulation
         order means that one of them is wrong, or that the kernel picks one
@@ -2669,11 +2687,13 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             reason = relative_l2_disagreement(
                 promoted, conservative, BASELINE_CONSISTENCY_MAX_RELATIVE_L2
             )
-            if reason is not None:
-                # The config that ran: with smaller block sizes where the
-                # reference config backed off to them.
-                compared = self._last_baseline_config
-                assert compared is not None
+            # The config that ran: with smaller block sizes where the
+            # reference config backed off to them.
+            compared = self._last_baseline_config
+            assert compared is not None
+            if reason is not None and not self._differ_by_rounding(
+                (execution, promoted), (compared, conservative)
+            ):
                 self.kernel.maybe_log_repro(self.log.error, self.args, execution)
                 raise exc.AutotuneError(
                     "The execution default and the autotuning reference config "
@@ -2695,6 +2715,118 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         self._last_baseline_config = execution
         self._host_writes = host_writes
         return promoted
+
+    def _differ_by_rounding(
+        self, first: tuple[Config, object], second: tuple[Config, object]
+    ) -> bool:
+        """Whether two configs disagree on nothing but outputs that are rounding errors::
+
+            d = x - x.mean(-1, True)
+            out = d.sum(-1)  # about 1e-7, and other numbers for each order of the adds
+
+        Such an output is almost zero where the kernel's own Python computes in float64
+        (``_run_eagerly``), and one with a value has it there as well.
+
+        A wrong config has larger errors, though.  So both also run on inputs of which
+        about half moved by one rounding step (``step_toward_zero``).  That changes
+        rounding errors by about their own size, and the larger output may be a few times
+        the smaller change (``_ROUNDING_MARGIN``).  Both can be wrong: it may not be many
+        times what an eager run in fp32 gives either.  An error can be small by chance,
+        above all that of a single number, so the most of several moves counts.
+
+        In each comparison the norm and the largest element have to pass: the one tells a
+        small error in all rows, the other a large one in a single row.
+
+        The check of the candidates has to let the difference pass, too, and each config
+        has to give the same output twice.  Where no input moves, no output counts as
+        rounding errors.  The ranks of a distributed search would have to agree on these
+        runs, which it does not have."""
+        settings = self.settings
+        if (
+            self.kernel.env.process_group_name is not None
+            or settings.autotune_baseline_accuracy_check_fn is not None
+            # Another structure, integers that differ, or a NaN on one side.
+            or relative_l2_disagreement(first[1], second[1], inf) is not None
+        ):
+            return False
+        outputs = [_tensor_operands((result,)) for _, result in (first, second)]
+        apart = [
+            index
+            for index, (a, b) in enumerate(zip(*outputs, strict=True))
+            if relative_l2_disagreement(a, b, BASELINE_CONSISTENCY_MAX_RELATIVE_L2)
+        ]
+        assert apart
+        atol, rtol = settings.autotune_baseline_atol, settings.autotune_baseline_rtol
+        try:
+            for index in apart:
+                _assert_close(
+                    outputs[1][index],
+                    outputs[0][index],
+                    atol=DEFAULT_TOL if atol is None else atol,
+                    rtol=DEFAULT_TOL if rtol is None else rtol,
+                    scale_atol_by_expected_rms=atol is None,
+                )
+        except AssertionError:
+            return False
+
+        def distances(*results: Sequence[torch.Tensor]) -> torch.Tensor:
+            """The norm and the largest element of each output that differs, or of what
+            separates it from that of another run."""
+            rows = [float_distance(*(result[i] for result in results)) for i in apart]
+            return torch.tensor(rows, dtype=torch.float64)
+
+        def rerun(config: Config, move: _Move | None = None) -> list[torch.Tensor]:
+            role = "Baseline config" + (" on inputs that moved" if move else "")
+            run = self._run_baseline_config(config, role, shrink=False, move=move)
+            return _tensor_operands((run,))
+
+        def exceed(amounts: torch.Tensor, limits: torch.Tensor) -> bool:
+            return not (limits.isfinite() & (amounts <= limits)).all()
+
+        configs = [first[0], second[0]]
+        moves = [
+            functools.partial(step_toward_zero, seed=seed)
+            for seed in range(_ROUNDING_RUNS)
+        ]
+        run_eagerly = functools.partial(self._run_eagerly, configs[0])
+        try:
+            low, high = torch.stack([*map(distances, outputs)]).sort(0).values
+            exact = distances(run_eagerly(wide=True))
+            if exceed(_ROUNDING_MARGIN**2 * exact, low):
+                return False
+            for config, output in zip(configs, outputs, strict=True):
+                if distances(output, rerun(config)).any():
+                    return False
+                changes = [distances(output, rerun(config, move)) for move in moves]
+                if exceed(high, _ROUNDING_MARGIN * torch.stack(changes).amax(0)):
+                    return False
+            eager = [distances(run_eagerly(move)) for move in moves]
+            return not exceed(high, _ROUNDING_MARGIN**2 * torch.stack(eager).amax(0))
+        except Exception as error:
+            if _baseline_failure_is_unrecoverable(error):
+                raise
+            failed = error
+        _free_failed_attempt(failed)
+        return False
+
+    def _run_eagerly(
+        self, config: Config, move: _Move | None = None, *, wide: bool = False
+    ) -> list[torch.Tensor]:
+        """The outputs of the kernel's own Python and the arguments that it leaves, as
+        ``_tensor_operands`` has those of ``_run_baseline_config``.  ``wide``: computed
+        ``in_float64``."""
+        # (an inference tensor takes no write elsewhere)
+        with torch.inference_mode(False):
+            args = _clone_args(self.args, None)
+            if move is not None:
+                move(_tensor_operands(args))
+        with TimeLimit(_EAGER_SECONDS):
+            if wide:
+                args = widened(args)
+            with in_float64() if wide else contextlib.nullcontext():
+                output = self.kernel.run_ref_beside_config(args, config)
+        synchronize_device()
+        return _tensor_operands(((output, args),))
 
     def _run_reference_or_sampled_baseline(
         self, reference: Config, tried: Sequence[Config] = ()
@@ -2942,9 +3074,11 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         failures: list[Exception] | None = None,
         refused: list[Exception] | None = None,
         attempted: list[Config] | None = None,
+        move: _Move | None = None,
     ) -> tuple[object, Sequence[object]]:
         """Compile and run ``config`` on cloned arguments for the accuracy
         baseline: ``(output, args)``, the arguments as the run left them.
+        ``move`` changes the tensors among the clones ahead of the run.
         With ``shrink`` (the reference config) a failure a smaller config
         might avoid backs off the block sizes up to
         ``_MAX_REFERENCE_BASELINE_ATTEMPTS`` times; a failure nothing fixes
@@ -2981,6 +3115,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                         new_args = _clone_args(
                             self.args, self.kernel.env.process_group_name
                         )
+                        if move is not None:
+                            move(_tensor_operands(new_args))
                     counters = _leaf_versions(new_args)
                 except Exception as e:
                     self._baseline_out_of_memory |= _baseline_failure_is_oom(e)

@@ -1257,6 +1257,41 @@ class TestAutotunerAccuracy(AutotunerTestCase):
             search.benchmark_provider._baseline_output, (args[0] + args[1]) * scale
         )
 
+    def test_promoted_default_may_differ_by_rounding_errors(self) -> None:
+        """Centered values add up to rounding errors, other ones for each order of the
+        additions.  Two right configs differ by all of the output then, and the search
+        starts nevertheless."""
+
+        @helion.kernel(
+            static_shapes=True,
+            autotune_log_level=0,
+            autotune_benchmark_subprocess=False,
+        )
+        def centered_sum(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([x.size(0)], device=x.device)
+            for tile in hl.tile(x.size(0)):
+                row = x[tile, :]
+                out[tile] = (row - row.mean(-1)[:, None]).sum(-1)
+            return out
+
+        x = torch.randn([256, 96], device=DEVICE)
+        bound = centered_sum.bind((x,))
+        spec = bound.config_spec
+        reference = spec.autotune_reference_config()
+        loops = {**reference.config, "reduction_loops": [8]}
+        spec.compiler_default_config = helion.Config.from_dict(loops)
+        outputs = [
+            bound.compile_config(c)(x) for c in (spec.default_config(), reference)
+        ]
+        self.assertLess(outputs[0].abs().max().item(), 1e-3)
+        self.assertIsNotNone(
+            relative_l2_disagreement(*outputs, BASELINE_CONSISTENCY_MAX_RELATIVE_L2)
+        )
+        search = FiniteSearch(bound, (x,), configs=[reference, spec.default_config()])
+        search._prepare()
+        baseline = search.benchmark_provider._baseline_output
+        self.assertTrue(torch.equal(baseline, outputs[0]))
+
     def test_promoted_default_is_unchecked_when_the_reference_cannot_run(
         self,
     ) -> None:
