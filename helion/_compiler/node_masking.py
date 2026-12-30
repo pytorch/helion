@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from fractions import Fraction
 import functools
 import math
 import operator
@@ -12,13 +13,18 @@ import sympy
 from torch._inductor.bounds import ValueRangeAnalysis
 from torch._inductor.ir import Loops
 from torch._inductor.ir import Reduction
+from torch._inductor.ops_handler import WrapperHandler
 from torch._inductor.virtualized import OpsValue
 from torch._inductor.virtualized import V
+from torch._subclasses.fake_tensor import unset_fake_temporarily
 import torch.fx
 from torch.fx.experimental import proxy_tensor
 from torch.utils import _pytree as pytree
 from torch.utils._sympy.value_ranges import ValueRanges
 
+from ..language._gelu_tanh_approx import _gelu_erf
+from ..language._gelu_tanh_approx import _gelu_tanh_approx
+from ..language._tracing_ops import _constant_tensor
 from ..language._tracing_ops import _if
 from ..language._tracing_ops import _mask_select
 from ..language._tracing_ops import _mask_to
@@ -28,11 +34,15 @@ from ..language._tracing_ops import _while_loop
 from ..language._tracing_ops import is_for_loop_target
 from ..language.creation_ops import full
 from ..language.memory_ops import load
+from ..language.view_ops import subscript
 from .compile_environment import CompileEnvironment
 from .compile_environment import _symint_expr
+from .fill_value import compute_dtype
 from .fill_value import fill_masked_value
+from .fill_value import number_on_device
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Collection
     from collections.abc import Sequence
 
@@ -80,6 +90,46 @@ _RELAYOUT_TARGETS = frozenset({torch.ops.aten.permute.default})
 # shortened DMA can leave its VMEM tail stale.
 PALLAS_DEFERRED_MASK_CONSUMERS_META = "pallas_deferred_mask_consumers"
 
+# Each of these holds the numbers of its input, rounded to its own dtype.
+_SAME_NUMBER_TARGETS = frozenset(
+    {
+        _new_var,
+        subscript,
+        torch.ops.aten._to_copy.default,
+        torch.ops.aten.alias.default,
+        torch.ops.aten.expand.default,
+        torch.ops.aten.lift_fresh_copy.default,
+        torch.ops.aten.permute.default,
+        torch.ops.aten.reshape.default,
+        torch.ops.aten.squeeze.default,
+        torch.ops.aten.squeeze.dim,
+        torch.ops.aten.squeeze.dims,
+        torch.ops.aten.unsqueeze.default,
+        torch.ops.aten.view.default,
+        torch.ops.prims.convert_element_type.default,
+    }
+)
+
+# On an ``hl.dot`` node, the positions of the operands that lost their mask
+# though they may hold inf or NaN past the K tile (``mask_bare_dot_operands``).
+BARE_OPERANDS_META = "bare_dot_operands"
+
+# The position of the number that each of these fills its value with.
+_CONSTANTS = {
+    _constant_tensor: 0,
+    full: 1,
+    torch.ops.aten.full.default: 1,
+    torch.ops.aten.scalar_tensor.default: 0,
+}
+
+# Helion's own nodes for a pointwise function of PyTorch.
+_GELU = {
+    _gelu_erf: torch.ops.aten.gelu.default,
+    _gelu_tanh_approx: functools.partial(
+        torch.ops.aten.gelu.default, approximate="tanh"
+    ),
+}
+
 # On a ``_for_loop`` node, for each carry with a dim on the loop's own blocks
 # (by its index), those of the blocks along which its update reads the tile's
 # lanes (``LaneReads``), in all of it or in a branch of a runtime ``if``, as
@@ -122,6 +172,7 @@ def apply_masking(
     with node.graph.inserting_before(base_node):
         new_node = node.graph.call_function(_mask_to, (node, other), {})
     new_node.meta.update(base_node.meta)
+    new_node.meta.pop("masked_value", None)
     with proxy_tensor.disable_proxy_modes_tracing():
         new_node.meta["val"] = node.meta["val"].clone()
     new_node.meta["lowering"] = APIFuncLowering(_mask_to)
@@ -238,11 +289,20 @@ def remove_unnecessary_masking(graph: torch.fx.Graph) -> None:
                     continue
         else:
             changed = []
-            for user, partner in _dots_zeroed_by_partner(node, masked_value1):
-                if _holds_in_every_pass(partner, holding):
-                    user.replace_input_with(node, input_node)
-                else:
+            backend = CompileEnvironment.current().backend
+            for user, partner, finite in _dots_zeroed_by_partner(node, masked_value1):
+                if not _holds_in_every_pass(partner, holding):
                     changed.append(user)
+                    continue
+                if not finite:
+                    if not backend.masks_dots_after_planning:
+                        continue
+                    bare = [i for i, arg in enumerate(user.args) if arg is node]
+                    user.meta[BARE_OPERANDS_META] = (
+                        *user.meta.get(BARE_OPERANDS_META, ()),
+                        *bare,
+                    )
+                user.replace_input_with(node, input_node)
             if changed:
                 loops = loops or _EnclosingLoops(graph)
                 _mask_along_reduced_blocks(node, changed, loops)
@@ -588,19 +648,95 @@ def _placeholder_sources(
     return sources
 
 
+def _finite_past_tile(operand: torch.fx.Node, k_dim: int) -> bool:
+    """Whether a dot operand is known to be finite in the lanes past its K tile.
+
+    The loads are 0 there.  ``torch.log`` makes that -inf, and the
+    ``torch.exp(s - s_max[:, None])`` of a softmax is ``exp(-s_max)``, which
+    float32 cannot hold if all scores are below -89.  The zeros of the partner
+    do not cancel it: ``0 * inf`` is NaN, and one such lane makes the sum NaN."""
+    env = CompileEnvironment.current()
+    block_id = env.resolve_block_id(operand.meta["val"].size(k_dim))
+    if block_id is None:
+        return False
+    block = frozenset({env.canonical_block_id(block_id)})
+    with (
+        unset_fake_temporarily(),
+        proxy_tensor.disable_proxy_modes_tracing(),
+        torch.device("cpu"),
+    ):
+        number = _number_past_tile(operand, block, {})
+        # The dot may round to TF32. bfloat16 overflows no later than that.
+        return number is not None and bool(number.to(torch.bfloat16).isfinite())
+
+
+def _number_past_tile(
+    node: torch.fx.Node,
+    block: frozenset[int],
+    numbers: dict[torch.fx.Node, torch.Tensor | None],
+) -> torch.Tensor | None:
+    """The number that ``node`` holds in all lanes past the tile of ``block``,
+    rounded to its dtype like on the device, or None if it is not known."""
+    if node in numbers:
+        return numbers[node]
+    numbers[node] = None
+    value = node.meta.get("val")
+    if not isinstance(value, torch.Tensor):
+        return None
+    target = node.target
+    number: object = None
+    if target in _CONSTANTS:
+        number = node.args[_CONSTANTS[target]]
+    elif target in _SAME_NUMBER_TARGETS:
+        number = node.args[0]
+        if isinstance(number, torch.fx.Node):
+            number = _number_past_tile(number, block, numbers)
+    elif target in _GELU or (
+        isinstance(target, torch._ops.OpOverload) and torch.Tag.pointwise in target.tags
+    ):
+        for source in node.all_input_nodes:
+            if _number_past_tile(source, block, numbers) is None:
+                return None
+        args, kwargs = torch.fx.map_arg((node.args, node.kwargs), numbers.__getitem__)
+        try:
+            number = _GELU.get(target, target)(*args, **kwargs)
+        except RuntimeError:  # An integer division by 0, for one.
+            return None
+    # A value without a dim of K holds the same number in the lanes of the
+    # tile and past it, and that is not the 0 of its own padding.
+    # A carry of a ``while`` loop may hold it in the first pass only.
+    elif (
+        _spanned_blocks(node, block)
+        and cached_masked_value(node) is not None
+        and _holds_in_every_pass(node, set())
+    ):
+        number = cached_masked_value(node)
+    if not isinstance(number, (torch.Tensor, int, float)):
+        return None
+    try:
+        rounded = torch.as_tensor(number, dtype=value.dtype)
+    except (RuntimeError, ValueError):  # An integer that the dtype cannot hold.
+        return None
+    if value.dtype.is_floating_point:
+        rounded = rounded.to(compute_dtype(value.dtype))
+        if number_on_device(rounded.item(), rounded.dtype) is None:
+            return None
+    numbers[node] = rounded
+    return rounded
+
+
 def _dots_zeroed_by_partner(
     mask: torch.fx.Node, masked_value: float | bool | None
-) -> list[tuple[torch.fx.Node, torch.fx.Node]]:
+) -> list[tuple[torch.fx.Node, torch.fx.Node, bool]]:
     """The ``hl.dot`` users taking ``mask`` as a matrix whose partner is
-    already 0 past the K tile, so their padded lanes' products are 0 without it,
-    each with that partner.
+    already 0 past the K tile, each with that partner and whether its padded
+    lanes' products are 0 without the mask: not if the operand may hold inf or
+    NaN there.
 
-    That fails only for a lane holding inf or NaN.  A known one (a constant
-    fill) keeps the mask; an unknown value (such as attention's probabilities,
-    multiplied by loaded values) is taken to be finite, as every ``hl.dot``
-    operand was before they were masked, which keeps such matmuls' graphs
-    unchanged.
+    An operand that is known to hold one (a constant fill) keeps the mask on
+    every backend.
     """
+    from ..language.matmul_ops import dot
     from ..language.matmul_ops import dot_operand_indices
 
     if mask.args[1] != 0 or (
@@ -623,16 +759,47 @@ def _dots_zeroed_by_partner(
             continue
         lhs, rhs = (user.args[i] for i in indices)
         if mask is lhs:
-            partner = rhs
+            partner, k_dim = rhs, -1
         elif mask is rhs:
-            partner = lhs
+            partner, k_dim = lhs, -2
         else:
             continue
         if isinstance(partner, torch.fx.Node) and partner.target is _mask_to:
             partner = partner.args[0]
         if isinstance(partner, torch.fx.Node) and cached_masked_value(partner) == 0:
-            dots.append((user, partner))
+            operand = cast("torch.fx.Node", mask.args[0])
+            if operand.meta["val"].dtype.is_floating_point:
+                finite = _finite_past_tile(operand, k_dim)
+            else:
+                # hl.dot_scaled reads integers as the bits of floats, in which
+                # 0x7C is the inf of e5m2. No product of integers is inf or NaN.
+                finite = user.target is dot
+            dots.append((user, partner, finite))
     return dots
+
+
+def mask_bare_dot_operands(
+    graphs: Sequence[GraphInfo],
+    *,
+    reads_live_k: Callable[[torch.fx.Node], bool] | None = None,
+) -> None:
+    """Mask the ``hl.dot`` operands that ``remove_unnecessary_masking`` left
+    bare for ``Backend.masks_dots_after_planning``.  ``reads_live_k`` tells the
+    dots that multiply no lane past the K extent, which need no mask."""
+    from ..language.matmul_ops import dot_operand_indices
+
+    for info in graphs:
+        for node in list(info.graph.nodes):
+            bare = node.meta.pop(BARE_OPERANDS_META, ())
+            # A planner may have copied the meta of a dot to a node it added.
+            if not bare or dot_operand_indices(node) is None:
+                continue
+            if reads_live_k is not None and reads_live_k(node):
+                continue
+            for position in bare:
+                operand = node.args[position]
+                assert isinstance(operand, torch.fx.Node)
+                node.update_arg(position, apply_masking(operand, base_node=node))
 
 
 class LoopCarry(NamedTuple):
@@ -1447,7 +1614,17 @@ def cached_masked_value(
         return None
     if node.op != "call_function":
         return None
-    node.meta["masked_value"] = result = node.meta["lowering"].get_masked_value(node)
+    node.meta["masked_value"] = result = _rounded_masked_value(node)
+    return result
+
+
+def _rounded_masked_value(node: torch.fx.Node) -> float | bool | None:
+    """The masked value that the lowering of ``node`` finds, as its dtype holds it:
+    0.3671875 for a bf16 ``torch.exp(w - 1.0)``, not 0.36787945."""
+    result = node.meta["lowering"].get_masked_value(node)
+    value = node.meta.get("val")
+    if isinstance(result, float) and isinstance(value, torch.Tensor):
+        return number_on_device(result, value.dtype)
     return result
 
 
@@ -1497,7 +1674,7 @@ def _masked_value_sources(node: torch.fx.Node) -> list[torch.fx.Node] | None:
         assert isinstance(source, torch.fx.Node)
         return [source] if source.meta.get("masked_value") == value else []
     if node.op != "placeholder":
-        if node.meta["lowering"].get_masked_value(node) != value:
+        if _rounded_masked_value(node) != value:
             return None
         source = _getitem_source(node) if node.target is operator.getitem else None
         return node.all_input_nodes if source is None else [source]
@@ -1810,6 +1987,47 @@ class MaskedValueAnalysisInductor(ValueRangeAnalysis):
         return ValueRanges.unknown()
 
 
+class _DeviceNumbers(WrapperHandler):
+    """Rounds each number that an analysis computes, as the device does.
+
+    ``w / (w + 1.0 - 0.99999999)`` is 0 / 1e-8 at w = 0 in Python's floats. In
+    fp32 it is 0 / 0, which is NaN.
+
+    A product that is rounded is not known. The device may add to it before it rounds,
+    in one fused multiply-add: ``(w + c) * c - d`` with a c of 1 + 2**-23 and a d of
+    1 + 2**-22 is 2**-46 then, and not 0."""
+
+    def __init__(self, inner: ValueRangeAnalysis, dtype: torch.dtype) -> None:
+        super().__init__(inner)
+        self.dtype = dtype
+
+    def _default(
+        self, name: str, args: tuple[object, ...], kwargs: dict[str, Any]
+    ) -> object:
+        result = super()._default(name, args, kwargs)
+        if (
+            isinstance(result, ValueRanges)
+            and result.is_singleton()
+            and isinstance(result.lower, (float, sympy.Float))
+        ):
+            number = number_on_device(float(result.lower), self.dtype)
+            if number is None or (name == "mul" and not _is_product(number, args)):
+                return ValueRanges.unknown()
+            return ValueRanges.wrap(number)
+        return result
+
+
+def _is_product(number: float, factors: Sequence[object]) -> bool:
+    """Whether ``number`` is the exact product of ``factors``."""
+    exact = Fraction(1)
+    for factor in factors:
+        value = float(cast("ValueRanges[Any]", ValueRanges.wrap(factor)).lower)
+        if not math.isfinite(value):
+            return True
+        exact *= Fraction(value)
+    return not math.isfinite(number) or Fraction(number) == exact
+
+
 def inductor_masked_value(
     lowering: InductorLowering,
     node: torch.fx.Node,
@@ -1845,12 +2063,17 @@ def inductor_masked_value(
         and val.dtype.is_floating_point
         and not CompileEnvironment.current().settings.fast_math
     )
-    with V.set_ops_handler(
-        MaskedValueAnalysisInductor(
-            dict(zip(lowering.input_names, input_ranges, strict=True)),
-            strict_float=strict_float,
-        )
-    ):
+    dtypes = {
+        value.dtype
+        for n in (node, *lowering.input_nodes(node))
+        if isinstance(value := n.meta.get("val"), torch.Tensor)
+    }
+    analysis = MaskedValueAnalysisInductor(
+        dict(zip(lowering.input_names, input_ranges, strict=True)),
+        strict_float=strict_float,
+    )
+    dtype = torch.float64 if torch.float64 in dtypes else torch.float32
+    with V.set_ops_handler(_DeviceNumbers(analysis, dtype)):
         result = call_inner_fn(lowering.buffer.data)
         if result.is_singleton():
             val = result.lower

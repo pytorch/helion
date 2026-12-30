@@ -2221,6 +2221,10 @@ class CuteBackend(Backend):
         return True
 
     @property
+    def masks_dots_after_planning(self) -> bool:
+        return True
+
+    @property
     def lowers_mask_select(self) -> bool:
         return True
 
@@ -3456,6 +3460,7 @@ class CuteBackend(Backend):
         from ..compile_environment import CompileEnvironment
         from ..device_function import DeviceFunction
         from ..device_ir import RootGraphInfo
+        from ..node_masking import mask_bare_dot_operands
         from ..packed_values import refuse_packed_operations
         from .block_scaled_mma import plan_block_scaled
         from .chunk_prepare import plan_chunk_prepare
@@ -3518,6 +3523,7 @@ class CuteBackend(Backend):
                 raise self.unsupported(
                     "direct affine scan requires one compatible single-root region",
                 )
+            mask_bare_dot_operands(graphs)
             annotate_view_subtiles(graphs, config)
             annotate_literal_dims(graphs, config)
             plan_execution(graphs, tile_strategy)
@@ -3590,6 +3596,7 @@ class CuteBackend(Backend):
         plan_fixed_token_rank1_recurrence(graphs, tile_strategy)
         if device_function.cute_state.root_plans.fixed_token_rank1_plan is not None:
             return
+        mask_bare_dot_operands(graphs)
         device_function.cute_state.split_store_owners = annotate_view_subtiles(
             graphs, config, generic=config.get("tcgen05_grouped_mode") is None
         )
