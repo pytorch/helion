@@ -178,6 +178,69 @@ def test_staged_paired_ctas_preserve_rounded_sum() -> None:
     torch.testing.assert_close(out, (v + expected.float()).bfloat16(), atol=0, rtol=0)
 
 
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    config=helion.Config(
+        block_sizes=[256, 64, 64],
+        pid_type="persistent_blocked",
+        tcgen05_ab_stages=3,
+        tcgen05_cluster_m=2,
+    ),
+)
+def _softmax_on_paired_ctas(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0), w.size(1)], dtype=x.dtype, device=x.device)
+    for m, n in hl.tile(out.size()):
+        acc = hl.zeros([m, n], dtype=torch.float32)
+        for k in hl.tile(x.size(1)):
+            acc = torch.addmm(acc, x[m, k], w[k, n])
+        out[m, n] = torch.softmax(acc, -1).to(x.dtype)
+    return out
+
+
+def test_paired_ctas_with_rows_for_one() -> None:
+    _requires_sm100()
+    # The second CTA has rows 128 to 255 of the tile, none of the output's.
+    x = torch.randn((100, 256), device=DEVICE).bfloat16()
+    w = torch.randn((256, 64), device=DEVICE).bfloat16()
+    expected = torch.softmax(x.float() @ w.float(), -1).bfloat16()
+    for _ in range(4):
+        out = _softmax_on_paired_ctas(x, w)
+        torch.testing.assert_close(out, expected, atol=1e-3, rtol=2e-2)
+
+
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    config=helion.Config(
+        block_sizes=[256, 64],
+        pid_type="persistent_blocked",
+        tcgen05_ab_stages=3,
+        tcgen05_cluster_m=2,
+    ),
+)
+def _softmax_by_head_on_paired_ctas(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    size = [w.size(0), x.size(0), w.size(1)]
+    out = torch.empty(size, dtype=x.dtype, device=x.device)
+    for h, m in hl.tile([w.size(0), x.size(0)], block_size=[1, None]):
+        acc = hl.zeros([m, w.size(1)], dtype=torch.float32)
+        for k in hl.tile(x.size(1)):
+            acc = torch.addmm(acc, x[m, k], w[h.begin, :, k].T)
+        out[h.begin, m, :] = torch.softmax(acc, -1).to(x.dtype)
+    return out
+
+
+def test_paired_ctas_store_the_rows_of_their_head() -> None:
+    _requires_sm100()
+    # A head starts 512 rows, two tiles of a pair, behind the one before it.
+    x = torch.randn((512, 256), device=DEVICE).bfloat16()
+    w = torch.randn((4, 64, 256), device=DEVICE).bfloat16()
+    expected = torch.softmax(x.float() @ w.float().mT, -1).bfloat16()
+    for _ in range(4):
+        out = _softmax_by_head_on_paired_ctas(x, w)
+        torch.testing.assert_close(out, expected, atol=1e-3, rtol=2e-2)
+
+
 @pytest.mark.parametrize("side", [False, True])
 @pytest.mark.parametrize("n_major", [False, True])
 def test_full_width_sum_paired_ctas(side: bool, n_major: bool) -> None:
