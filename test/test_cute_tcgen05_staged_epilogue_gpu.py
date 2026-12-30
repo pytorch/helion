@@ -243,6 +243,21 @@ def test_paired_ctas_store_the_rows_of_their_head() -> None:
         torch.testing.assert_close(out, expected, atol=1e-3, rtol=2e-2)
 
 
+def test_default_tile_of_a_short_product() -> None:
+    """TMA fills the rows of the tile behind the matrix, and no thread stores them."""
+    _requires_sm100()
+    x = torch.randint(-1, 2, (100, 512), device=DEVICE).bfloat16()
+    w = torch.randint(-1, 2, (128, 512), device=DEVICE).bfloat16()
+    buf = torch.full((128, 128), torch.inf, dtype=x.dtype, device=DEVICE)
+    out = buf[:100]
+    bound = staged_row_sum_into._bind_isolated((x, w, out))
+    bound.compile_config(bound.config_spec.default_config())(x, w, out)
+    y = (x.float() @ w.float().T).bfloat16().float()
+    expected = (y - y.sum(1, keepdim=True)).bfloat16()
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+    assert (buf[100:] == torch.inf).all()
+
+
 @pytest.mark.parametrize("side", [False, True])
 @pytest.mark.parametrize("n_major", [False, True])
 def test_full_width_sum_paired_ctas(side: bool, n_major: bool) -> None:

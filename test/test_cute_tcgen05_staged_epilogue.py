@@ -495,23 +495,56 @@ def test_full_width_store_one_cta_search(pid_type: str) -> None:
 
 
 @pytest.mark.parametrize("side", [False, True])
-@pytest.mark.parametrize("block_k", [16, 64, None])
-def test_full_width_store_scalar_fallback(side: bool, block_k: int | None) -> None:
+@pytest.mark.parametrize("block_k", [16, 64])
+def test_full_width_store_scalar_fallback(side: bool, block_k: int) -> None:
     with gb300_target(), forbid_cuda_work():
-        m = 64 if block_k is None else 16384
-        x = torch.empty((m, 512), dtype=torch.bfloat16)
+        x = torch.empty((16384, 512), dtype=torch.bfloat16)
         wt = torch.empty((128, 512), dtype=torch.bfloat16).T
         bk = full_width_store._bind_isolated((x, wt, side))
-        config = (
-            bk.config_spec.default_config()
-            if block_k is None
-            else helion.Config(block_sizes=[64, block_k], pid_type="flat")
-        )
+        config = helion.Config(block_sizes=[64, block_k], pid_type="flat")
         code = bk.to_code(config)
         assert "_BLOCK_SIZE_0 = 64" in code
         assert "dot_product_0 = " in code
         assert "_lane_acc = " in code
         assert "tcgen05_st_row" not in code
+
+
+def _bf16(*shape: int) -> torch.Tensor:
+    return torch.empty(shape, dtype=torch.bfloat16)
+
+
+@pytest.mark.parametrize(
+    ("kernel", "args"),
+    [
+        # Refused on 64 rows: "staged epilogue requires thread or warp_pair ownership
+        # (bm>=128)".
+        (staged_row_sum_into, (_bf16(100, 512), _bf16(128, 512), _bf16(100, 128))),
+        # On 64 rows the threads took these products one by one.
+        (full_width_store, (_bf16(100, 512), _bf16(128, 512).T, False)),
+    ],
+)
+def test_default_tile_reduces_the_rows_of_a_short_product(
+    kernel: helion.Kernel, args: tuple[object, ...]
+) -> None:
+    with gb300_target(), forbid_cuda_work():
+        bound = kernel._bind_isolated(args)
+        config = bound.config_spec.default_config()
+        code = bound.to_code(config)
+    # Two lanes share a row of a 64-row tile, and the epilogue needs one per row.
+    assert config.block_sizes[0] == 128
+    assert "tcgen05_st_row" in code
+
+
+def test_small_blocks_of_a_small_product_stay_with_the_threads() -> None:
+    """tcgen05 has no tile of one row that reduces it, and saved configs have such
+    blocks. tcgen05_shape_rejected() keeps this size off tcgen05, which would refuse
+    them."""
+    with gb300_target(), forbid_cuda_work():
+        bound = staged_row_sum_into._bind_isolated(
+            (_bf16(4, 64), _bf16(64, 64), _bf16(4, 64))
+        )
+        code = bound.to_code(helion.Config(block_sizes=[1, 16]))
+    assert "TmemAllocator" not in code
 
 
 @pytest.mark.parametrize("side", [False, True])
