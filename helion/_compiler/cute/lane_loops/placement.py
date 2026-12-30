@@ -143,7 +143,6 @@ from .._ast_pass_utils import assigned_name
 from .._ast_pass_utils import deep_clone
 from .._ast_pass_utils import tensor_roots_may_alias
 from .barriers import add_thread_barriers
-from .barriers import is_barrier
 from .markers import _HELION_LANE_REDUCE_MARKER
 from .markers import HELION_LANE_KEPT_ATTR
 from .markers import HELION_REDUCTION_VLOOP_ATTR
@@ -188,6 +187,7 @@ from .statements import _tensor_accesses
 from .statements import _tensor_names
 from .statements import _uniform_lanes_of
 from .statements import _writes_an_unnamed_tensor
+from .statements import is_barrier
 from .statements import read_placeholders
 
 if TYPE_CHECKING:
@@ -2321,7 +2321,9 @@ def place_register_tile_accesses(
     slice_lanes: Collection[str],
     renames: Mapping[str, str],
     disjoint: Collection[frozenset[str]],
-    axis_sizes: Mapping[int, int],
+    axis_sizes: Mapping[int, int | None],
+    *,
+    waits: bool,
 ) -> list[ast.AST]:
     """Place a slice wrapped around a single vector of rows.
 
@@ -2345,7 +2347,12 @@ def place_register_tile_accesses(
             )
         ):
             placed = _place_register_tile(
-                deep_clone(stmt), renames, disjoint, axis_sizes, result
+                deep_clone(stmt),
+                renames,
+                disjoint,
+                axis_sizes,
+                result,
+                waits=waits,
             )
             if placed is not None:
                 result.extend(placed)
@@ -2358,8 +2365,10 @@ def _place_register_tile(
     columns: ast.For,
     renames: Mapping[str, str],
     disjoint: Collection[frozenset[str]],
-    axis_sizes: Mapping[int, int],
+    axis_sizes: Mapping[int, int | None],
     prefix: list[ast.AST],
+    *,
+    waits: bool,
 ) -> list[ast.AST] | None:
     rows = columns.body[1]
     assert isinstance(rows, ast.For)
@@ -2461,6 +2470,7 @@ def _place_register_tile(
                 definitions=[*prefix, base, *ahead],
                 masks=frozenset(),
                 scalar_loads=scalar_loads,
+                waits=waits,
             )
         except exc.BackendUnsupported:
             # This is a candidate schedule. The incoming nest is still

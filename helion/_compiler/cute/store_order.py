@@ -50,13 +50,14 @@ from ..device_ir import control_flow_parent_entries
 from ..host_function import HostFunction
 from ..inductor_lowering import ReductionLowering
 from ..literal_dims import MATMUL_TARGETS
-from ..rebound_dims import VIEW_TARGETS
 from ..tile_dependency import loop_carried
 from ..variable_origin import BlockSizeOrigin
 from .dependence import FULL
+from .dependence import RESHAPES
 from .dependence import SAME_VALUE
 from .dependence import Dependence
 from .dependence import is_elementwise
+from .dependence import long_dims
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -73,13 +74,6 @@ if TYPE_CHECKING:
 _ELEMENT = frozenset({"element"})
 _TILE = frozenset({"tile"})
 _NONE: frozenset[str] = frozenset()
-
-# The same values in other dims, in the same order.
-_RESHAPES = VIEW_TARGETS | {
-    torch.ops.aten.squeeze.default,
-    torch.ops.aten.squeeze.dim,
-    torch.ops.aten.squeeze.dims,
-}
 
 
 def mark_unordered_stores(
@@ -179,7 +173,7 @@ def _number(store: torch.fx.Node) -> tuple[str, object] | None:
     """The number that ``store`` writes everywhere, as text, and its type; None for any other value."""
     value = store.args[2]
     while isinstance(value, torch.fx.Node) and (
-        value.target in (SAME_VALUE | _RESHAPES) - {_tracing_ops._mask_to}
+        value.target in (SAME_VALUE | RESHAPES) - {_tracing_ops._mask_to}
         or value.target is view_ops.subscript
     ):
         value = value.args[0]
@@ -267,16 +261,6 @@ class _Body(Dependence[str]):
             return 0
         return sum(bool(self._of(size)) for size in value.shape)
 
-    @staticmethod
-    def _long_dims(value: object) -> list[object]:
-        """The sizes of the dims of ``value`` that are not one."""
-        assert isinstance(value, torch.Tensor)
-        sizes = [
-            _tracing_ops._val_to_sympy(size) if isinstance(size, torch.SymInt) else size
-            for size in value.shape
-        ]
-        return [size for size in sizes if size != 1]
-
     def _number(
         self, value: torch.SymInt | torch.SymFloat | torch.SymBool
     ) -> frozenset[str]:
@@ -316,13 +300,13 @@ class _Body(Dependence[str]):
             return self._of(node.args[1])
         if target in SAME_VALUE:
             return self._of(node.args[0])
-        if target is view_ops.subscript or target in _RESHAPES:
+        if target is view_ops.subscript or target in RESHAPES:
             # A dim with the elements of the tile that is cut or merged gives a
             # value that depends on the tile's size.
             source = cast("torch.fx.Node", node.args[0])
             before = source.meta.get("val")
             if (self._own_dims(before) or self._own_dims(value)) and (
-                self._long_dims(before) != self._long_dims(value)
+                long_dims(before) != long_dims(value)
             ):
                 return _TILE
             index = node.args[1] if target is view_ops.subscript else None

@@ -13,6 +13,7 @@ import sympy
 import torch
 
 import helion
+from helion import exc
 from helion._compiler.compile_environment import CompileEnvironment
 from helion._compiler.cute import lane_cluster_split
 from helion._compiler.cute.reduction_emitter import CuteLoopedReductionEmitter
@@ -1038,16 +1039,20 @@ _TILE_LOOP_CLUSTER = helion.Config(
         # A device loop inside the split loop runs such a store once per
         # step, each time in the CTA whose slice the mask or the test selects
         # then: CTA 0 stores step 0's value, CTA 1 step 1's, unordered.
+        # After the race check CuTe refuses the config (None): a thread runs
+        # both steps for one column before the next column.  That keeps the
+        # order of these two stores, but not with the two columns swapped, and
+        # the barrier pass does not tell the two kernels apart.
         pytest.param(
             _tile_loop_masked_flag_per_step,
             (torch.empty(8, 8192),),
-            False,
+            None,
             id="split-masked-store-per-step",
         ),
         pytest.param(
             _tile_loop_first_column_flag_per_step,
             (torch.empty(8, 8192),),
-            False,
+            None,
             id="split-branch-store-per-step",
         ),
         # Unmasked, a row store of a value that spans the split axis runs
@@ -1064,7 +1069,7 @@ _TILE_LOOP_CLUSTER = helion.Config(
         pytest.param(
             _tile_loop_masked_valued_flag_per_step,
             (torch.empty(8, 8192),),
-            False,
+            None,
             id="split-masked-valued-store-per-step",
         ),
         # The split loop inside a device loop whose index moves its begin: a
@@ -1119,7 +1124,7 @@ _TILE_LOOP_CLUSTER = helion.Config(
     ],
 )
 def test_tile_loop_cluster_declines_cross_cta_races(
-    kernel: Any, args: tuple[torch.Tensor, ...], clustered: bool
+    kernel: Any, args: tuple[torch.Tensor, ...], clustered: bool | None
 ) -> None:
     """The cluster split of a lane-looped tile axis shares the check."""
     _assert_cluster_split(kernel, args, _TILE_LOOP_CLUSTER, clustered)
@@ -1323,12 +1328,13 @@ def _assert_cluster_split(
     kernel: Any,
     args: tuple[torch.Tensor, ...],
     config: helion.Config,
-    clustered: bool,
+    clustered: bool | None,
     *,
     checked: bool = True,
 ) -> None:
     """With ``checked``, the race check also runs and decides: a decline by
-    an earlier legality check does not pass for one by the race check."""
+    an earlier legality check does not pass for one by the race check.
+    ``clustered`` None: the split is declined, and then the config refused."""
     bound = cpu_bind(
         helion.kernel(
             kernel, backend="cute", static_shapes=True, autotune_effort="none"
@@ -1346,9 +1352,14 @@ def _assert_cluster_split(
         patch.object(lane_cluster_split, "cluster_split_races", recorded),
         patch(f"{CuteLoopedReductionEmitter.__module__}.cluster_split_races", recorded),
     ):
-        source = bound.to_code(bound.config_spec.normalized_config(config))
-    assert ("_cute_grouped_reduce_cluster(" in source) is clustered
-    assert ("_helion_cute_cluster_shape" in source) is clustered
+        normalized = bound.config_spec.normalized_config(config)
+        if clustered is None:
+            with pytest.raises(exc.BackendUnsupported, match="the lanes' passes"):
+                bound.to_code(normalized)
+        else:
+            source = bound.to_code(normalized)
+            assert ("_cute_grouped_reduce_cluster(" in source) is clustered
+            assert ("_helion_cute_cluster_shape" in source) is clustered
     if checked:
         assert verdicts, "the race check did not run"
-        assert any(verdicts) is not clustered, verdicts
+        assert any(verdicts) is not bool(clustered), verdicts

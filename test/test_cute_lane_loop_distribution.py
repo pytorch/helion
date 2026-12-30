@@ -54,6 +54,7 @@ from helion._compiler.ast_read_writes import HELION_ATOMIC_UNIFORM_LANES_ATTR
 from helion._compiler.ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
 from helion._compiler.ast_read_writes import HELION_RAW_BARRIER_TENSORS_ATTR
 from helion._compiler.ast_read_writes import HELION_UNORDERED_STORES_ATTR
+from helion._compiler.ast_read_writes import HELION_VEC_LANE_OF_ATTR
 from helion._compiler.ast_read_writes import ReadWrites
 from helion._compiler.cute.address_maps import AddressMaps
 from helion._compiler.cute.address_maps import _tighter
@@ -70,6 +71,7 @@ from helion._compiler.cute.lane_loops.markers import _create_lane_loop
 from helion._compiler.cute.lane_loops.markers import _lane_reduce_marker_expr
 from helion._compiler.cute.lane_loops.placement import check_full_nest
 from helion._compiler.cute.lane_loops.placement import place_kept_lane_loops
+from helion._compiler.cute.lane_loops.placement import place_register_tile_accesses
 from helion._compiler.cute.lane_loops.statements import LOGGER_NAME
 from helion._compiler.cute.lane_loops.statements import LanePlacement
 from helion._compiler.cute.lane_loops.statements import LaneScope
@@ -100,12 +102,13 @@ concat2d_dim1_simple = import_example("concatenate").concat2d_dim1_simple
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Collection
+    from collections.abc import Iterable
     from collections.abc import Sequence
 
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
 
 
-def _generate(kernel: object, args: tuple[torch.Tensor, ...], **config: object) -> str:
+def _generate(kernel: object, args: tuple[object, ...], **config: object) -> str:
     with mock_cuda_unavailable():
         bound = cpu_bind(kernel, args)
         return bound.to_code(helion.Config.from_dict(config))
@@ -137,6 +140,13 @@ def _pointer(tensor: str, *terms: str) -> str:
             for dim, term in enumerate(terms)
         )
         + ")"
+    )
+
+
+def _atomic_add(tensor: str, index: str) -> str:
+    return (
+        f"cute.arch.atomic_add(({tensor}.iterator + cute.crd2idx(({index},), "
+        f"{tensor}.layout)).llvm_ptr, val=1.0, sem='relaxed')"
     )
 
 
@@ -5819,11 +5829,13 @@ def _repeated_loop_nest(
     definitions: str = "",
     *,
     unordered: bool = False,
+    axis_sizes: dict[int, int] | None = None,
 ) -> list[str]:
     """The kinds of the row lane loop's items after the pass, the device loop ``body`` among them.
 
     The row lane loop runs eight lanes on one thread
-    (``_threaded_column_scopes``); the columns are one per thread.
+    (``_threaded_column_scopes``); the columns are one per thread
+    (``axis_sizes``).
     ``regions`` are recorded on the first load or store call of the body
     statements at the given positions, ``constants`` are the block-size
     constants' values and ``definitions`` statements around the nest,
@@ -5850,7 +5862,7 @@ def _repeated_loop_nest(
         [placement],
         [scope],
         rename_groups={},
-        axis_sizes={0: 64},
+        axis_sizes=axis_sizes or {0: 64},
         definitions=[*ast.parse(definitions).body, *scope.setup],
         masks=frozenset(),
         constants=constants,
@@ -5931,6 +5943,60 @@ def _repeated_loop_nest(
             True,
             id="invariant_store_alone",
         ),
+        # The guard picks another thread in another lane and iteration, and each
+        # stores its own number.
+        pytest.param(
+            f"r = {_pointer('rows', 'cute.arch.thread_idx()[0]')}.load()\n"
+            "if lane_0 * 64 + tile_offset_2 == 2 * cute.arch.thread_idx()[0]:\n"
+            f"    {_pointer('out', 'r')}.store(cute.arch.thread_idx()[0])\n",
+            False,
+            id="guard_that_picks_the_thread",
+        ),
+        # The lane and the iteration pick a thread, each by a test of its own.
+        pytest.param(
+            "if cute.arch.thread_idx()[0] == 32 * lane_0 and"
+            " 2 * cute.arch.thread_idx()[0] + tile_offset_2 == 64:\n"
+            f"    {_pointer('out', '0')}.store(cute.arch.thread_idx()[0])\n",
+            False,
+            id="tests_of_the_lane_and_of_the_iteration",
+        ),
+        # Every thread that stores in one iteration does so in all of them.
+        pytest.param(
+            "if cute.arch.thread_idx()[0] == 32 * lane_0:\n"
+            f"    {_pointer('out', '0')}.store(tile_offset_2)\n",
+            True,
+            id="test_of_the_lane_alone",
+        ),
+        # The next lane stores the two of the first iteration behind the one that the
+        # first lane leaves in the last iteration.
+        pytest.param(
+            f"if lane_0 == 0: {_pointer('out', '0')}.store(1)\n"
+            f"if tile_offset_2 == 0: {_pointer('out', '0')}.store(2)\n",
+            False,
+            id="test_of_the_lane_then_of_the_iteration",
+        ),
+        pytest.param(
+            f"if lane_0 == 0: {_pointer('out', '0')}.store(1)\n"
+            f"{_pointer('out', '0')}.store(2)\n",
+            True,
+            id="test_of_the_lane_then_a_store_of_all",
+        ),
+        # The next lane stores the two of the first iteration behind the one of the
+        # last iteration, since the later iterations store their twos elsewhere.
+        pytest.param(
+            f"if lane_0 == 0: {_pointer('out', '0')}.store(1)\n"
+            f"{_pointer('out', 'tile_offset_2')}.store(2)\n",
+            False,
+            id="test_of_the_lane_then_a_store_that_moves",
+        ),
+        # The thread that stores in the next lane has other elements.
+        pytest.param(
+            "if cute.arch.thread_idx()[0] == 32 * lane_0:\n"
+            f"    {_pointer('out', '2 * cute.arch.thread_idx()[0] + tile_offset_2')}"
+            ".store(tile_offset_2)\n",
+            False,
+            id="test_of_the_lane_and_an_address_of_the_thread",
+        ),
     ],
 )
 def test_device_loop_repeated_per_lane_is_checked_through_its_address_mappings(
@@ -5952,6 +6018,95 @@ def test_device_loop_repeated_per_lane_is_checked_through_its_address_mappings(
     else:
         with pytest.raises(exc.BackendUnsupported, match="lanes' passes interleave"):
             _repeated_loop_nest(body)
+
+
+_EXCHANGE_AT_THE_NEXT_ROW = """\
+step = 0
+while step < 2:
+    cute.arch.atomic_exch(
+        (x.iterator + cute.crd2idx(((lane_0 + step) % 8,), x.layout)).llvm_ptr,
+        val=step + 1,
+        sem="relaxed",
+    )
+    step = step + 1
+"""
+
+
+@pytest.mark.parametrize(
+    ("body", "size", "accepted"),
+    [
+        # Each element should end as the last round's 2.  Lane by lane the elements 1 to
+        # 7 end as 1: the next lane's first round comes behind this lane's last one.
+        pytest.param(_EXCHANGE_AT_THE_NEXT_ROW, 256, False, id="while_in_one_round"),
+        pytest.param(_EXCHANGE_AT_THE_NEXT_ROW, 128, False, id="while_in_two_rounds"),
+        # One exchange a lane, which the program orders no more than the lanes.
+        pytest.param(
+            "cute.arch.atomic_exch("
+            "(x.iterator + cute.crd2idx((rows[lane_0],), x.layout)).llvm_ptr, "
+            'val=lane_0, sem="relaxed")\n',
+            256,
+            True,
+            id="one_round",
+        ),
+        pytest.param(
+            "cute.arch.atomic_exch("
+            "(x.iterator + cute.crd2idx((rows[lane_0],), x.layout)).llvm_ptr, "
+            'val=lane_0, sem="relaxed")\n',
+            128,
+            False,
+            id="two_rounds",
+        ),
+    ],
+)
+def test_lanes_keep_the_order_of_the_rounds_of_an_exchange(
+    body: str, size: int, accepted: bool
+) -> None:
+    constants = {"_BLOCK_SIZE_2": size}
+    if accepted:
+        kinds = _repeated_loop_nest(body, constants=constants, axis_sizes={0: 1})
+        assert kinds == ["stmt"]
+        return
+    with pytest.raises(exc.BackendUnsupported, match="lanes' passes interleave"):
+        _repeated_loop_nest(body, constants=constants, axis_sizes={0: 1})
+
+
+@pytest.mark.parametrize("rounds", [1, 2])
+def test_a_while_loop_around_an_exchange_of_one_round_is_seen(rounds: int) -> None:
+    # The same exchange, with the ``while`` loop around the ``for`` loop.
+    exchange = _EXCHANGE_AT_THE_NEXT_ROW.splitlines()[2:7]
+    lines = ["step = 0", "while step < 2:", f"    for k in range(0, {rounds}, 1):"]
+    lines += [f"    {line}" for line in exchange]
+    lines.append("    step = step + 1")
+    scope = _threaded_column_scopes()[0]
+    lanes = LanePlacement("lane_0", [*ast.parse("\n".join(lines)).body])
+    with pytest.raises(exc.BackendUnsupported, match="lanes' passes interleave"):
+        add_thread_barriers(
+            [lanes],
+            [scope],
+            rename_groups={},
+            axis_sizes={0: 1},
+            definitions=[*scope.setup],
+            masks=frozenset(),
+        )
+
+
+@pytest.mark.parametrize(("tie", "accepted"), [("tx == ty and ", False), ("", True)])
+def test_a_test_can_tie_two_thread_axes_of_a_repeated_loop(
+    tie: str, accepted: bool
+) -> None:
+    # Of 2 x 2 threads the lane picks the column and the iteration the row.  A thread
+    # of the next lane can take the row of the last one, unless a test ties the two.
+    body = (
+        f"if tx == lane_0 and {tie}64 * ty + tile_offset_2 == 64:\n"
+        f"    {_pointer('out', '0')}.store(ty)\n"
+    )
+    for axis, name in enumerate(("tx", "ty")):
+        body = body.replace(name, f"cute.arch.thread_idx()[{axis}]")
+    if accepted:
+        assert _repeated_loop_nest(body, axis_sizes={0: 2, 1: 2}) == ["stmt"]
+        return
+    with pytest.raises(exc.BackendUnsupported, match="lanes' passes interleave"):
+        _repeated_loop_nest(body, axis_sizes={0: 2, 1: 2})
 
 
 def test_helper_call_in_a_device_loop_repeated_per_lane_rejects_the_config() -> None:
@@ -6286,6 +6441,870 @@ def test_a_store_through_an_unknown_index_ends_its_iteration_with_a_barrier(
         )
         expected = ["stmt"] * 3 + ["sync"] * (closed and case == "ordered")
         assert _kinds(items) == expected, (case, _kinds(items))
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "barrier"),
+    [
+        # Thread 40 stores a one, perhaps after thread 0 stored a two.
+        pytest.param("x.store(1)", "if t0 < 32: x.store(2)", True, id="some"),
+        pytest.param(
+            "if t0 < 32: x.store(1)", "if t0 < 16: x.store(2)", True, id="fewer"
+        ),
+        # Every thread that stores a one stores a two after it.
+        pytest.param("if t0 < 32: x.store(1)", "x.store(2)", False, id="all"),
+        pytest.param(
+            "if t0 < 32: x.store(1)", "if t0 < 32: x.store(2)", False, id="same"
+        ),
+        pytest.param("x.store(1)", "if flag: x.store(2)", False, id="uniform"),
+        # Thread 40 reads what thread 0 has to store before.
+        pytest.param("if t0 < 32: x.store(1)", "w = x.load()", True, id="read"),
+        pytest.param(
+            "if t0 < 32: x.store(1)", "w = x.load() if t0 < 32 else 0", False, id="own"
+        ),
+        # The mask has another value at the second store.
+        pytest.param(
+            "m = t0 < 32\nif m: x.store(1)",
+            "m = t0 < 16\nif m: x.store(2)",
+            True,
+            id="mask",
+        ),
+        # A branch decides which value the mask has.
+        pytest.param(
+            "m = False\nif t0 < 32: m = True\nx.store(1)",
+            "if m: x.store(2)",
+            True,
+            id="mask_of_a_branch",
+        ),
+        pytest.param(
+            "m = False\nif flag: m = True\nx.store(1)",
+            "if m: x.store(2)",
+            False,
+            id="mask_of_a_uniform_branch",
+        ),
+        # So does it which element a thread stores.
+        pytest.param(
+            f"j = 0\nif t0 < 32: j = 1\n{_pointer('x', 'j')}.store(1)",
+            f"{_pointer('x', '1 - j')}.store(2)",
+            True,
+            id="address_of_a_branch",
+        ),
+        pytest.param(
+            f"j = 0\nif flag: j = 1\n{_pointer('x', 'j')}.store(1)",
+            f"{_pointer('x', '1 - j')}.store(2)",
+            False,
+            id="address_of_a_uniform_branch",
+        ),
+    ],
+)
+def test_a_store_that_some_threads_skip_gets_a_barrier(
+    first: str, second: str, barrier: bool
+) -> None:
+    # Each case has tests of its own around the two accesses; none launches.
+    source = re.sub(
+        r"\bx(?=\.store|\.load)", _pointer("x", "0"), f"{first}\n{second}\n"
+    )
+    source = re.sub(r"\bt0\b", "cute.arch.thread_idx()[0]", source)
+    items: list[ast.AST | LanePlacement] = list(ast.parse(source).body)
+    count = len(items)
+    add_thread_barriers(
+        items,
+        [],
+        rename_groups={},
+        axis_sizes={0: 64},
+        definitions=[],
+        masks=frozenset(),
+    )
+    assert _kinds(items).count("sync") == barrier, _kinds(items)
+    assert len(items) == count + barrier
+
+
+@pytest.mark.parametrize(
+    ("test", "value", "barrier"),
+    [
+        # Another thread stores in each iteration.
+        ("t0 == 32 * i", "i", True),
+        ("t0 < 32 * i", "i", True),
+        # The same threads store in all iterations.
+        ("t0 < 32", "i", False),
+        ("i > 2", "i", False),
+        # All of them store one value, so any can be the last.
+        ("t0 == 32 * i", "1", False),
+        ("t0 == 32 * i", "LOAD(5)", False),
+        ("t0 == 32 * i", "LOAD(i)", True),
+        ("t0 == 32 * i", "t0", True),
+    ],
+)
+def test_a_store_that_other_threads_make_in_the_next_iteration(
+    test: str, value: str, barrier: bool
+) -> None:
+    source = f"if {test}:\n    {_pointer('x', '0')}.store({value})\n"
+    source = re.sub(
+        r"LOAD\((\w)\)", lambda match: f"{_pointer('w', match[1])}.load()", source
+    )
+    source = re.sub(r"\bi\b", "tile_offset_2", source)
+    source = re.sub(r"\bt0\b", "cute.arch.thread_idx()[0]", source)
+    items: list[ast.AST | LanePlacement] = list(ast.parse(source).body)
+    add_thread_barriers(
+        items,
+        [],
+        rename_groups={},
+        axis_sizes={0: 64},
+        definitions=[],
+        masks=frozenset(),
+        loop_variables=frozenset({"tile_offset_2"}),
+        loop_body=items,
+        loop_headers=[_loop_header("for tile_offset_2 in range(8)")],
+    )
+    assert _kinds(items) == ["stmt"] + ["sync"] * barrier, _kinds(items)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _shifted_stores_beside_a_sum(
+    x: torch.Tensor, v: torch.Tensor, w: torch.Tensor, y: torch.Tensor
+) -> None:
+    # The last iteration of ``i`` to reach a column stores it.
+    for b in hl.tile(v.size(1)):
+        for q in hl.grid(4):
+            y[b, q] = w[b, q, :].sum(-1)
+        for i in hl.grid(8):
+            x[b.begin, b.index - b.begin + 2 * i] = v[i, b]
+
+
+def test_a_loop_beside_a_reduction_is_checked_across_its_lanes() -> None:
+    # One thread walks eight elements, each through the whole loop over ``i``: its
+    # second element would store over the first one's last store.  The lane split
+    # of the sum does not order that.
+    args = (
+        torch.empty(64, 80),
+        torch.empty(8, 64),
+        torch.empty(64, 4, 64),
+        torch.empty(64, 4),
+    )
+    with pytest.raises(exc.BackendUnsupported, match="lanes' passes interleave"):
+        _generate(
+            _shifted_stores_beside_a_sum,
+            args,
+            block_sizes=[8],
+            num_threads=[1, 32],
+            cute_lane_layouts=["strided"] * 4,
+        )
+
+
+@pytest.mark.parametrize(
+    ("beside", "barrier"),
+    [
+        # The store is one of any loop, whatever the atomic of another tensor is.
+        (("hits", "x"), True),
+        (("hits",), False),
+        # Two adds commute, but not with a store, and what they return tells the order.
+        (("x_atomic",), False),
+        (("x_atomic", "x"), True),
+        (("x_ticket",), True),
+    ],
+)
+def test_an_atomic_does_not_exempt_a_store_beside_it(
+    beside: tuple[str, ...], barrier: bool
+) -> None:
+    # Two threads store one element of ``x`` in two iterations of the outer loop.
+    lines = {
+        "hits": _atomic_add("hits", "t0"),
+        "x": f"{_pointer('x', 'r')}.store(tile_offset_2)",
+        "x_atomic": _atomic_add("x", "r"),
+        "x_ticket": f"old = {_atomic_add('x', 'r')}",
+    }
+    body = [f"r = {_pointer('rows', '64 * tile_offset_2 + t0')}.load()"]
+    body += [lines[name] for name in beside]
+    source = "for tile_offset_3 in range(0, 2, 1):\n" + textwrap.indent(
+        "\n".join(body), "    "
+    )
+    source = re.sub(r"\bt0\b", "cute.arch.thread_idx()[0]", source)
+    items: list[ast.AST | LanePlacement] = list(ast.parse(source).body)
+    add_thread_barriers(
+        items,
+        [],
+        rename_groups={},
+        axis_sizes={0: 64},
+        definitions=[],
+        masks=frozenset(),
+        loop_variables=frozenset({"tile_offset_2"}),
+        loop_body=items,
+        loop_headers=[_loop_header("for tile_offset_2 in range(2)")],
+    )
+    assert _kinds(items) == ["stmt"] + ["sync"] * barrier, _kinds(items)
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "barrier"),
+    [
+        # Thread 32 adds before thread 0 exchanges: the one it added is gone.
+        ("atomic_exch", "atomic_add", True),
+        ("atomic_add", "atomic_max", True),
+        ("atomic_add", "atomic_add", False),
+        # The program fixes what they return: the second add comes behind all first ones.
+        ("atomic_add", "old = atomic_add", True),
+        ("old = atomic_xor", "atomic_xor", True),
+        # Whoever comes last leaves the same value only if both store it.
+        ("atomic_exch", "atomic_exch", False),
+        ("atomic_exch", "atomic_exch of t0", True),
+        ("atomic_cas of 1, cmp=0", "atomic_cas of 1, cmp=0", False),
+        ("atomic_cas of 1, cmp=0", "atomic_cas of 2, cmp=1", True),
+    ],
+)
+def test_two_atomics_of_one_element_are_ordered_unless_they_commute(
+    first: str, second: str, barrier: bool
+) -> None:
+    # Each case is another operation, or another reason for an order.
+    def call(text: str, index: str) -> str:
+        operation, _of, value = text.removeprefix("old = ").partition(" of ")
+        line = _atomic_add("x", index).replace("atomic_add", operation)
+        if value:
+            line = line.replace("val=1.0", f"val={value}")
+        if text.startswith("old = "):
+            line = f"old = {line}\n{_pointer('y', 't0')}.store(old)"
+        return line
+
+    source = f"{call(first, 't0')}\n{call(second, '(t0 + 32) % 64')}\n"
+    source = re.sub(r"\bt0\b", "cute.arch.thread_idx()[0]", source)
+    for waits in (False, True):
+        items: list[ast.AST | LanePlacement] = list(ast.parse(source).body)
+        add_thread_barriers(
+            items,
+            [],
+            rename_groups={},
+            axis_sizes={0: 64},
+            definitions=[],
+            masks=frozenset(),
+            waits=waits,
+        )
+        # Threads that wait for one another would hang at the barrier.
+        expected = 1 if barrier and not waits else 0
+        assert _kinds(items).count("sync") == expected, (waits, _kinds(items))
+
+
+_ROW, _COLUMN = "cute.arch.thread_idx()[0]", "cute.arch.thread_idx()[1]"
+# Two accesses of ``a`` need a barrier by the older rules.  In all bodies but
+# ``_STORE_BESIDE_AN_ATOMIC`` one of the newer rules stands between them, too.  With one
+# tensor as ``a`` and ``b`` that one does not do: a store to ``b`` comes behind it.
+_SKIPPED_STORE = f"""
+flag = {_pointer("flags", _ROW)}.load()
+{_pointer("a", _COLUMN)}.store(3)
+{_pointer("b", _COLUMN)}.store(1)
+if flag > 4:
+    {_pointer("b", _COLUMN)}.store(5)
+{_atomic_add("a", _COLUMN)}
+"""
+_SKIPPED_STORE_IN_ROUNDS = f"""
+flag = {_pointer("flags", _ROW)}.load()
+{_pointer("a", f"({_COLUMN} + k) % 4")}.store(k)
+{_pointer("b", _COLUMN)}.store(1)
+if flag > 4:
+    {_pointer("b", _COLUMN)}.store(5)
+"""
+# The older rules take the loop for no plain store of a constant, as it holds an atomic.
+_STORE_BESIDE_AN_ATOMIC = f"""
+{_pointer("a", _COLUMN)}.store(3)
+value = {_pointer("b", _COLUMN)}.load()
+for r in range(2):
+    {_pointer("a", "0")}.store(5)
+    {_atomic_add("n", "0")}
+"""
+# One thread hands its value to all, which the older rules do not know.
+_VALUE_FROM_SHARED_MEMORY = f"""
+buffer = cute.make_tensor(cute.arch.alloc_smem(cutlass.Int32, 4), (4,))
+if {_COLUMN} == 0:
+    buffer[0] = {_pointer("flags", _COLUMN)}.load()
+cute.arch.sync_threads()
+shared = buffer[0]
+{_pointer("a", "0")}.store(3)
+{_pointer("b", "0")}.store(3)
+if {_COLUMN} < 2:
+    {_pointer("b", "0")}.store(5)
+if {_COLUMN} >= 2:
+    {_pointer("a", "0")}.store(shared)
+"""
+# Several rows may share each element of ``x``.
+_ROWS_OF_THE_LAUNCH = f"""
+{_pointer("a", _COLUMN)}.store(3)
+value = {_pointer("x", _COLUMN)}.load()
+{_pointer("x", _COLUMN)}.store(value + 1)
+{_pointer("b", _COLUMN)}.store(5)
+other = {_pointer("a", f"3 - {_COLUMN}")}.load()
+"""
+
+
+# The older rules order no two statements that hold atomics.  The loop is one also with
+# the barriers that the newer rules place in it.
+_ATOMICS_IN_A_LOOP = f"""
+{_pointer("a", _COLUMN)}.store(3)
+{_atomic_add("n", _COLUMN)}
+for k in range(2):
+    {_atomic_add("n", f"3 - {_COLUMN}")}
+    {_atomic_add("n", _COLUMN).replace("atomic_add", "atomic_max")}
+{_pointer("b", _COLUMN)}.store(5)
+{_atomic_add("a", f"3 - {_COLUMN}")}
+"""
+
+
+def _barriers_of_threads(
+    items: list[ast.AST | LanePlacement],
+    axis_sizes: dict[int, int | None],
+    *,
+    loop: ast.For | None = None,
+    waits: bool = False,
+) -> str:
+    """The pass over ``items``, or over the body of a device loop: a dot for each statement, a bar for each barrier, and the body of a loop in parentheses."""
+    add_thread_barriers(
+        items,
+        [],
+        rename_groups={},
+        axis_sizes=axis_sizes,
+        definitions=[],
+        masks=frozenset(),
+        loop_variables=frozenset([] if loop is None else [ast.unparse(loop.target)]),
+        loop_body=None if loop is None else items,
+        loop_headers=[] if loop is None else [loop],
+        waits=waits,
+    )
+
+    def shape(nodes: Iterable[object]) -> str:
+        return "".join(
+            f"({shape(node.body)})"
+            if isinstance(node, ast.For)
+            else "|"
+            if isinstance(node, ast.AST) and is_barrier(node)
+            else "."
+            for node in nodes
+        )
+
+    return shape(items)
+
+
+@pytest.mark.parametrize(
+    ("source", "rows", "in_loop", "older", "both"),
+    [
+        (_SKIPPED_STORE, 16, False, "....|.", "...|.|."),
+        (_SKIPPED_STORE_IN_ROUNDS, 16, True, "....|", "...|.|"),
+        (_STORE_BESIDE_AN_ATOMIC, 16, False, "..|(..)", "..|(..)"),
+        (_VALUE_FROM_SHARED_MEMORY, 1, False, "..|....|.", "..|...|.|."),
+        (_ROWS_OF_THE_LAUNCH, None, False, "....|.", "..|..|."),
+        (_ATOMICS_IN_A_LOOP, 1, False, "..(..).|.", "..|(.|.|).|."),
+    ],
+    ids=["skipped", "rounds", "atomic", "shared_memory", "launch", "nested"],
+)
+def test_the_barriers_of_the_newer_rules_come_on_top_of_the_others(
+    source: str, rows: int | None, in_loop: bool, older: str, both: str
+) -> None:
+    for waits, expected in ((True, older), (False, both)):
+        items: list[ast.AST | LanePlacement] = list(ast.parse(source).body)
+        around = ast.parse("for k in range(3): pass").body[0] if in_loop else None
+        for loop in items:
+            # A loop in the body has had its own barriers before.
+            if isinstance(loop, ast.For):
+                body = cast("list[ast.AST | LanePlacement]", loop.body)
+                _barriers_of_threads(body, {0: rows, 1: 4}, loop=loop, waits=waits)
+        assert isinstance(around, ast.For | None)
+        kinds = _barriers_of_threads(items, {0: rows, 1: 4}, loop=around, waits=waits)
+        assert kinds == expected, (waits, kinds)
+
+
+@pytest.mark.parametrize("waits", [False, True])
+def test_the_most_threads_of_an_axis_bound_an_address(waits: bool) -> None:
+    # Only the launch knows how many of the at most 1,024 threads there are along the
+    # first axis.  In no case do two threads have one element.
+    items: list[ast.AST | LanePlacement] = list(
+        ast.parse(
+            f"""
+index = {_ROW} + 1024 * {_COLUMN}
+if {_pointer("flags", "index")}.load() > 0:
+    value = {_pointer("x", "index")}.load()
+    {_pointer("x", "index")}.store(value + 1)
+"""
+        ).body
+    )
+    assert _barriers_of_threads(items, {0: None, 1: 32}, waits=waits) == ".."
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _add_behind_a_skipped_store(a: torch.Tensor, b: torch.Tensor, x: torch.Tensor):
+    for i in hl.grid(a.size(0)):
+        row = x[i, :].sum(-1)
+        for c in hl.tile(a.size(1)):
+            a[i, c] = 3
+            b[i, c] = 1
+            if row > 4:
+                b[i, c] = 5
+            hl.atomic_add(a, [i, c], 1)
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_an_add_behind_a_skipped_store_through_another_argument() -> None:
+    # Without the barrier behind the branch 100 of 100 launches were wrong on a GB300.
+    a = torch.zeros(512, 16, dtype=torch.int32, device=CUDA_DEVICE)
+    x = torch.ones(512, 64, dtype=torch.int32, device=CUDA_DEVICE)
+    _run(_add_behind_a_skipped_store, (a, a, x), block_sizes=[8])
+    assert (a == 6).all()
+
+
+@pytest.mark.parametrize(
+    ("dtype", "barrier"), [(torch.int32, True), (torch.float32, False)]
+)
+def test_adds_through_views_of_two_dtypes_are_ordered(
+    dtype: torch.dtype, barrier: bool
+) -> None:
+    # An add to the bits of a one gives another number than an add to zero, then a one.
+    source = f"{_atomic_add('words', 't0')}\n{_atomic_add('x', '(t0 + 32) % 64')}\n"
+    source = re.sub(r"\bt0\b", "cute.arch.thread_idx()[0]", source)
+    items: list[ast.AST | LanePlacement] = list(ast.parse(source).body)
+    add_thread_barriers(
+        items,
+        [],
+        rename_groups={"words": "x"},
+        axis_sizes={0: 64},
+        definitions=[],
+        masks=frozenset(),
+        tensor_dtypes={"x": torch.float32, "words": dtype},
+    )
+    assert _kinds(items).count("sync") == barrier, _kinds(items)
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "accepted"),
+    [
+        # Two tickets for each lane.  All of them stay different.
+        ("atomic_add", "atomic_add", True),
+        # The largest value, read back, would miss the lanes behind.
+        ("atomic_max", "atomic_max", False),
+        # So would a count that an add of zero reads back.
+        ("atomic_add", "atomic_add of 0", False),
+    ],
+)
+def test_two_atomics_of_a_lane_that_return_a_value(
+    first: str, second: str, accepted: bool
+) -> None:
+    def call(text: str, name: str) -> str:
+        operation, _of, value = text.partition(" of ")
+        line = _atomic_add("x", "k").replace("atomic_add", operation)
+        return f"{name} = {line.replace('1.0', value or '1.0')}"
+
+    scope = _threaded_column_scopes()[0]
+    source = "\n".join(
+        [
+            f"k = {_pointer('keys', 'indices_0')}.load()",
+            call(first, "a"),
+            call(second, "b"),
+            f"{_pointer('y', 'indices_0')}.store(a + b)",
+        ]
+    )
+    lanes = LanePlacement("lane_0", [*ast.parse(source).body])
+
+    def run() -> None:
+        add_thread_barriers(
+            [lanes],
+            [scope],
+            rename_groups={},
+            axis_sizes={},
+            definitions=[*scope.setup],
+            masks=frozenset(),
+        )
+
+    if accepted:
+        run()
+        return
+    with pytest.raises(exc.BackendUnsupported, match="across the lanes"):
+        run()
+
+
+@pytest.mark.parametrize(
+    ("ahead", "index", "last", "behind", "accepted"),
+    [
+        ("pass", "k", "pass", "pass", True),
+        # Lane 0 would take its second ticket from the counter of lane 7, ahead of it.
+        ("pass", "k", "KEY.store(7 - k)", "pass", False),
+        ("pass", "KEY.load()", "KEY.store(7 - k)", "pass", False),
+        ("p = KEY", "p.load()", "KEY.store(7 - indices_0)", "pass", False),
+        # The key stays the same in the loop.
+        ("k = KEY.load()", "k", "pass", "KEY.store(7 - k)", True),
+    ],
+)
+def test_a_lane_takes_a_ticket_in_each_iteration(
+    ahead: str, index: str, last: str, behind: str, accepted: bool
+) -> None:
+    body = [
+        "k = KEY.load()" if ahead == "pass" else "pass",
+        f"ticket = {_atomic_add('x', index)}",
+        f"{_pointer('out', 'indices_0', 'tile_offset_2')}.store(ticket)",
+        last,
+    ]
+    lines = [ahead, "for tile_offset_2 in range(0, 2, 1):", *(f"    {b}" for b in body)]
+    source = "\n".join([*lines, behind]).replace("KEY", _pointer("keys", "indices_0"))
+    scope = _threaded_column_scopes()[0]
+    lanes = LanePlacement("lane_0", [*ast.parse(source).body])
+
+    def run() -> None:
+        add_thread_barriers(
+            [lanes],
+            [scope],
+            rename_groups={},
+            axis_sizes={},
+            definitions=[*scope.setup],
+            masks=frozenset(),
+        )
+
+    if accepted:
+        run()
+        assert _kinds(lanes.items) == ["stmt"] * 3
+        return
+    with pytest.raises(exc.BackendUnsupported, match="accesses x in an order"):
+        run()
+
+
+@pytest.mark.parametrize(
+    ("index", "accepted"),
+    [
+        # Lane 0 adds to the element of lane 7 before that lane loads it.
+        ("7 - indices_0", False),
+        ("indices_0", True),
+    ],
+)
+def test_an_element_that_all_lanes_share_hides_no_other(
+    index: str, accepted: bool
+) -> None:
+    lines = [
+        f"old = {_pointer('x', 'indices_0')}.load()",
+        f"{_pointer('out', 'indices_0')}.store(old)",
+        "for tile_offset_2 in range(0, 2, 1):",
+        f"    {_atomic_add('x', '8')}",
+        f"    {_atomic_add('x', index)}",
+    ]
+    scope = _threaded_column_scopes()[0]
+    lanes = LanePlacement("lane_0", [*ast.parse("\n".join(lines)).body])
+
+    def run() -> None:
+        add_thread_barriers(
+            [lanes],
+            [scope],
+            rename_groups={},
+            axis_sizes={},
+            definitions=[*scope.setup],
+            masks=frozenset(),
+        )
+
+    if accepted:
+        run()
+        assert _kinds(lanes.items) == ["stmt"] * 3
+        return
+    with pytest.raises(exc.BackendUnsupported, match="across the lanes"):
+        run()
+
+
+@pytest.mark.parametrize("waits", [False, True])
+@pytest.mark.parametrize(
+    ("first", "second", "accepted"),
+    [
+        # The next lane's exchange would take the sum of the lane before away, also in a
+        # kernel that takes a lock somewhere else.
+        ("atomic_exch(indices_0)", "atomic_add(1)", False),
+        ("atomic_exch(indices_0)", "atomic_add(indices_0)", True),
+        ("atomic_add(indices_0)", "atomic_add(1)", True),
+        # The first lane's exchange comes ahead of all adds.
+        ("if lane_0 == 0: atomic_exch(1)", "atomic_add(indices_0)", True),
+        ("atomic_add(indices_0)", "if lane_0 == 0: atomic_exch(1)", False),
+    ],
+)
+def test_two_atomics_of_a_lane_loop_are_refused_unless_they_commute(
+    first: str, second: str, accepted: bool, waits: bool
+) -> None:
+    def call(text: str) -> str:
+        *test, atomic = text.partition("atomic_")
+        operation, index = atomic.removesuffix(")").split("(")
+        call = _atomic_add("x", index).replace("atomic_add", f"atomic_{operation}")
+        return f"{test[0]}{call}"
+
+    scope = _threaded_column_scopes()[0]
+    lanes = LanePlacement("lane_0", [*ast.parse(f"{call(first)}\n{call(second)}").body])
+
+    def run() -> None:
+        add_thread_barriers(
+            [lanes],
+            [scope],
+            rename_groups={},
+            axis_sizes={},
+            definitions=[*scope.setup],
+            masks=frozenset(),
+            waits=waits,
+        )
+
+    if accepted:
+        run()
+        assert _kinds(lanes.items) == ["stmt", "stmt"]
+        return
+    with pytest.raises(exc.BackendUnsupported, match="across the lanes"):
+        run()
+
+
+@pytest.mark.parametrize("ahead", ["pass", "while flag: flag = lock.load()"])
+def test_two_atomics_behind_a_loop_that_may_wait_run_in_the_order_of_the_lanes(
+    ahead: str,
+) -> None:
+    # The thread may have taken a lock, which it releases and takes again in each lane.
+    scope = _threaded_column_scopes()[0]
+    calls = [_atomic_add("x", "1"), _atomic_add("x", "1").replace("_add", "_exch")]
+    lanes = LanePlacement("lane_0", [*ast.parse("\n".join(calls)).body])
+
+    def run() -> None:
+        add_thread_barriers(
+            [lanes],
+            [scope],
+            rename_groups={},
+            axis_sizes={},
+            definitions=[*scope.setup, *ast.parse(ahead).body],
+            masks=frozenset(),
+            waits=True,
+        )
+
+    if ahead != "pass":
+        run()
+        assert _kinds(lanes.items) == ["stmt", "stmt"]
+        return
+    with pytest.raises(exc.BackendUnsupported, match="across the lanes"):
+        run()
+
+
+@pytest.mark.parametrize("waits", [False, True])
+@pytest.mark.parametrize(("flag", "accepted"), [("indices_0", False), ("flag", True)])
+def test_a_branch_that_picks_the_element_of_a_lane(
+    flag: str, accepted: bool, waits: bool
+) -> None:
+    # The first lane stores a one to x[1] and a two to x[0].  The second lane stores
+    # its one over that two, also where the threads wait for one another.
+    source = (
+        f"j = 0\nif {flag} == 0: j = 1\n"
+        f"{_pointer('x', 'j')}.store(1)\n{_pointer('x', '1 - j')}.store(2)\n"
+    )
+    scope = _threaded_column_scopes()[0]
+    lanes = LanePlacement("lane_0", [*ast.parse(source).body])
+
+    def run() -> None:
+        add_thread_barriers(
+            [lanes],
+            [scope],
+            rename_groups={},
+            axis_sizes={},
+            definitions=[*scope.setup],
+            masks=frozenset(),
+            waits=waits,
+        )
+
+    if accepted:
+        run()
+        return
+    with pytest.raises(exc.BackendUnsupported, match="across the lanes"):
+        run()
+
+
+def _reduced(name: str, value: str, group: int) -> str:
+    marker = _lane_reduce_marker_expr(value, "sum", "cutlass.Float32(0)", group)
+    return f"{name} = cutlass.Float32({marker})\n"
+
+
+# A sum is one value on all threads, whether its input is or not.  The fourteen cases
+# take a few milliseconds each.
+@pytest.mark.parametrize("value", ["1", "2 * t0 - 31"])
+@pytest.mark.parametrize(
+    ("first", "second", "refused"),
+    [
+        # Each store of the sum is the leader's.
+        ("x[0].store(s + 1)", "x[0].store(s)", False),
+        # Thread 31 has the first element of these, or is picked by the program.
+        ("x[31 - t0].store(s + 1)", "x[0].store(s)", True),
+        ("if t0 == 31: x[0].store(s + 1)", "x[0].store(s)", True),
+        # So has it through another name of the tensor.
+        ("alias[31 - t0].store(s + 1)", "alias[0].store(s)", True),
+        # The leader alone makes a store at the sum, of a value computed from it, or
+        # behind a branch on it.
+        ("x[0].store(1)", "x[s].store(2)", True),
+        ("k_1 = s + 1\nx[0].store(7)", "x[0].store(k_1)", True),
+        ("k = 1\nif s > 5: k = 2\nx[0].store(7)", "x[0].store(k)", True),
+    ],
+)
+def test_only_the_leader_stores_what_depends_on_a_reduction(
+    first: str, second: str, refused: bool, value: str
+) -> None:
+    # The leader is thread 0.  As the reduction split has it, it alone makes a store
+    # that depends on the sum, unless each thread has an element or a test of its own.
+    source = re.sub(
+        r"\b(x|alias)\[(.*?)\]",
+        lambda match: _pointer(match[1], match[2]),
+        f"{first}\n{second}",
+    )
+    source = f"v = {value}\n{_reduced('s', 'v', 32)}{source}"
+    source = source.replace("t0", "cute.arch.thread_idx()[0]")
+    items: list[ast.AST | LanePlacement] = list(ast.parse(source).body)
+
+    def run() -> None:
+        add_thread_barriers(
+            items,
+            [],
+            # The last pass renames ``k_1``, but the split still sees it.
+            rename_groups={"alias": "x", "k_1": "k"},
+            axis_sizes={0: 32},
+            definitions=[],
+            masks=frozenset(),
+        )
+
+    if refused:
+        with pytest.raises(exc.BackendUnsupported, match="cannot be placed"):
+            run()
+        return
+    run()
+    assert "sync" not in _kinds(items), _kinds(items)
+
+
+@pytest.mark.parametrize(("start", "refused"), [("indices_0", True), ("flag", False)])
+def test_a_renamed_index_beside_a_reduction_over_the_lanes(
+    start: str, refused: bool
+) -> None:
+    # The loop leaves its last ``j_1`` in ``j``.  Where that is the lane, the second
+    # lane stores its one over the two of the first.
+    marker = _lane_reduce_marker_expr(
+        "v", "sum", "cutlass.Float32(0)", 1, owner_lane="lane_0"
+    )
+    source = (
+        "j = 0\n"
+        f"for tile_offset_2 in range(0, 1, 1):\n    j_1 = j + {start}\n"
+        f"v = 1\ns = cutlass.Float32({marker})\n"
+        f"{_pointer('x', 'j')}.store(1)\n{_pointer('x', 'j + 1')}.store(2)\n"
+    )
+    scope = _threaded_column_scopes()[0]
+    lanes = LanePlacement("lane_0", [*ast.parse(source).body])
+
+    def run() -> None:
+        add_thread_barriers(
+            [lanes],
+            [scope],
+            rename_groups={"j_1": "j"},
+            axis_sizes={},
+            definitions=[*scope.setup],
+            masks=frozenset(),
+        )
+
+    if not refused:
+        run()
+        return
+    with pytest.raises(exc.BackendUnsupported, match="across the lanes"):
+        run()
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "refused"),
+    [("total", "s", True), ("s", "total", False), ("total", "total + 1", False)],
+)
+def test_all_threads_store_the_sum_of_a_loop_behind_it(
+    first: str, second: str, refused: bool
+) -> None:
+    # The loop reduces in lanes of its own, so behind it no leader guards ``total``.
+    marker = _lane_reduce_marker_expr(
+        "w", "sum", "cutlass.Float32(0)", 32, owner_lane="lane_2"
+    )
+    source = (
+        "total = 0\n"
+        "for tile_offset_2 in range(0, 16, 16):\n"
+        "    for lane_2 in range(16):\n"
+        "        w = 1\n"
+        f"        part = cutlass.Float32({marker})\n"
+        "    total = total + part\n"
+        f"v = 1\n{_reduced('s', 'v', 32)}"
+        f"{_pointer('x', '0')}.store({first})\n{_pointer('x', '0')}.store({second})\n"
+    )
+    items = _lane_reduce_body(source, {"lane_2": "lane_2"})
+
+    def run() -> None:
+        add_thread_barriers(
+            items,  # pyrefly: ignore [bad-argument-type]
+            [],
+            rename_groups={},
+            axis_sizes={0: 32},
+            definitions=[],
+            masks=frozenset(),
+        )
+
+    if refused:
+        with pytest.raises(exc.BackendUnsupported, match="cannot be placed"):
+            run()
+        return
+    run()
+    assert not any(map(is_barrier, items))
+
+
+@pytest.mark.parametrize(
+    ("groups", "first", "refused"),
+    [
+        ((16, 32), "0", True),
+        ((32, 16), "0", True),
+        ((32, 32), "0", False),
+        # Each thread has an element of its own, and thread 31 has the first one.
+        ((32, 32), "31 - v", True),
+    ],
+)
+def test_the_leaders_of_two_reductions_can_be_other_threads(
+    groups: tuple[int, int], first: str, refused: bool
+) -> None:
+    # Thread 16 leads a group of 16 and none of 32.  The barrier that orders its
+    # store has no place ahead of the reduction split.
+    lines = ["v = cute.arch.thread_idx()[0]"]
+    for name, group in zip("ab", groups, strict=True):
+        lines.append(_reduced(name, "v", group))
+    lines += [f"{_pointer('x', first)}.store(a)", f"{_pointer('x', '0')}.store(b)"]
+    items: list[ast.AST | LanePlacement] = list(ast.parse("\n".join(lines)).body)
+
+    def run() -> None:
+        add_thread_barriers(
+            items,
+            [],
+            rename_groups={},
+            axis_sizes={0: 32},
+            definitions=[],
+            masks=frozenset(),
+        )
+
+    if refused:
+        with pytest.raises(exc.BackendUnsupported, match="cannot be placed"):
+            run()
+        return
+    run()
+    assert "sync" not in _kinds(items), _kinds(items)
+
+
+@pytest.mark.parametrize(
+    ("test", "barrier"), [("t0 == 32", True), ("t0 >= 32", True), ("True", False)]
+)
+def test_a_thread_that_the_program_picks_is_no_leader(test: str, barrier: bool) -> None:
+    # Each thread stores its own element, then some of them the first one.  Beside a
+    # reduction the last store is thread 0's, but only if thread 0 makes it.
+    source = (
+        "for tile_offset_2 in range(0, 16, 16):\n"
+        "    for lane_2 in range(16):\n"
+        f"        v = {_pointer('w', 'lane_2')}.load()\n"
+        f"        total = cutlass.Float32({_reduce_marker('lane_2')})\n"
+    )
+    stores = (
+        f"{_pointer('x', 't0')}.store(1)\nif {test}:\n    {_pointer('x', '0')}.store(2)"
+    )
+    items: list[ast.AST | LanePlacement] = [
+        *_lane_reduce_body(source, {"lane_2": "lane_2"}),
+        *ast.parse(re.sub(r"\bt0\b", "cute.arch.thread_idx()[0]", stores)).body,
+    ]
+    add_thread_barriers(
+        items,
+        [],
+        rename_groups={},
+        axis_sizes={0: 64},
+        definitions=[],
+        masks=frozenset(),
+    )
+    assert _kinds(items) == ["stmt", "stmt"] + ["sync"] * barrier + ["stmt"]
 
 
 def test_packets_include_the_hoisted_vector_load() -> None:
@@ -6912,6 +7931,22 @@ def test_metadata_queries_of_a_tensor_view_are_no_accesses() -> None:
     # so the calls around them, unknown to the pass, touch no tensor and the
     # branch holds no pair to order.
     assert _root_body_kinds(_EPILOGUE_FRAGMENT_SIZING) == ["stmt"]
+
+
+@pytest.mark.parametrize(
+    "array",
+    ["make_rmem_tensor_like(part)", "make_fragment_like(part, cutlass.Float32)"],
+)
+def test_a_register_array_shaped_like_a_tensor_is_the_threads_own(array: str) -> None:
+    # An MMA copies its operand to registers under a test of the thread.
+    body = """\
+if cutlass.Int32(cute.arch.thread_idx()[0]) < 2:
+    regs = cute.ARRAY
+    for _i in range(cute.size(regs)):
+        regs[_i] = part[_i]
+    total = regs[0] + regs[1]
+"""
+    assert _root_body_kinds(body.replace("ARRAY", array)) == ["stmt"]
 
 
 def test_pointer_inside_an_unknown_call_in_a_branch_rejects_the_config() -> None:
@@ -9731,6 +10766,716 @@ def test_a_store_through_loaded_rows_matches_reference() -> None:
     torch.testing.assert_close(x, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(
+    ("leader", "slot", "barriers"),
+    [
+        # The first thread of each row hands the row its own value, by which some rows
+        # make the second store and others do not.
+        ("cute.arch.thread_idx()[0] == 0", "cute.arch.thread_idx()[1]", 2),
+        # One thread hands its value to all.
+        (
+            "cute.arch.thread_idx()[0] == 0 and cute.arch.thread_idx()[1] == 0",
+            "cutlass.Int32(0)",
+            1,
+        ),
+    ],
+    ids=["row", "all"],
+)
+def test_a_value_from_shared_memory_varies_along_the_axes_of_its_slot(
+    leader: str, slot: str, barriers: int
+) -> None:
+    source = f"""
+buffer = cute.make_tensor(cute.arch.alloc_smem(cutlass.Int32, 4), (4,))
+if {leader}:
+    buffer[{slot}] = {_pointer("flags", "cute.arch.thread_idx()[1]")}.load()
+cute.arch.sync_threads()
+shared = buffer[{slot}]
+{_pointer("x", "0")}.store(1)
+if shared > 0:
+    {_pointer("x", "0")}.store(2)
+"""
+    items: list[ast.AST | LanePlacement] = list(ast.parse(source).body)
+    add_thread_barriers(
+        items,
+        [],
+        rename_groups={},
+        axis_sizes={0: 16, 1: 4},
+        definitions=[],
+        masks=frozenset(),
+    )
+    assert _kinds(items).count("sync") == barriers, _kinds(items)
+
+
+@pytest.mark.parametrize("body", ["own", "any", "row"])
+def test_the_stores_between_a_store_and_a_load_are_looked_up_once(body: str) -> None:
+    """32 stores of the same elements on all threads, then 32 loads.
+
+    - "own": each load reads the element of one store.
+    - "any": each load can read all of them (``x[(t + k) % 32]``).
+    - "row": 32 stores of row 0 stand in between.  They can meet the first ones, whose
+      row only the launch knows, but not the loads of row 1.
+
+    To ask for each pair of a store and a load which stores meet both took 17,000
+    comparisons for "any" and 85,000 for "row".
+    """
+    count = 32
+    bounds = [sympy.Integer(k) for k in range(count + 1)]
+    cells = [(bounds[k], bounds[k + 1]) for k in range(count)]
+    whole = (bounds[0], bounds[count])
+    lines: list[tuple[str, tuple[object, ...]]] = []
+    if body == "row":
+        for k in range(count):
+            lines.append((f"{_pointer('x', 'r', str(k))}.store(1)", (None, cells[k])))
+        for k in range(count):
+            between = _pointer("x", "0", f"(cute.arch.thread_idx()[0] + {k}) % 32")
+            lines.append((f"{between}.store(2)", (cells[0], whole)))
+        for k in range(count):
+            load = _pointer("x", "1", f"(cute.arch.thread_idx()[0] + {k}) % 32")
+            lines.append((f"value_{k} = {load}.load()", (cells[1], whole)))
+    else:
+        for k in range(count):
+            lines.append((f"{_pointer('x', str(k))}.store(1)", (cells[k],)))
+        for k in range(count):
+            term = (
+                str(k) if body == "own" else f"(cute.arch.thread_idx()[0] + {k}) % 32"
+            )
+            region = cells[k] if body == "own" else whole
+            lines.append((f"value_{k} = {_pointer('x', term)}.load()", (region,)))
+    items: list[ast.AST | LanePlacement] = list(itertools.starmap(_tagged, lines))
+    with patch.object(
+        lane_barriers, "_disjoint", wraps=lane_barriers._disjoint
+    ) as compared:
+        add_thread_barriers(
+            items,
+            [],
+            rename_groups={},
+            axis_sizes={0: 32},
+            definitions=[],
+            masks=frozenset(),
+        )
+    pairs = len(lines) * (len(lines) - 1) // 2
+    assert 0 < compared.call_count < 4 * pairs
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _store_again_on_some_threads(x: torch.Tensor) -> None:
+    for b, c in hl.tile([x.size(0), 1024], block_size=[1, 1024]):
+        x[b, 0] = 1.0
+        value = torch.full([b, c], 2.0, dtype=x.dtype, device=x.device)
+        some = c.index[None, :] < 32
+        hl.store(x, [b.index[:, None], 0], value, extra_mask=some)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _store_on_other_threads_in_each_iteration(x: torch.Tensor) -> None:
+    # The upper half of the threads stores a one, then the lower half a two.
+    for b, c in hl.tile([x.size(0), 1024], block_size=[1, 1024]):
+        for i in hl.grid(2):
+            one = torch.full([b, c], 1.0, dtype=x.dtype, device=x.device)
+            half = ((c.index + 512 * i) % 1024)[None, :] >= 512
+            hl.store(x, [b.index[:, None], 0], one * (i + 1), extra_mask=half)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _load_behind_two_stores(x: torch.Tensor, y: torch.Tensor) -> None:
+    for r, c in hl.tile([x.size(0), 2048], block_size=[1, 2048]):
+        x[r, 0] = 1.0
+        x[r, 0] = 2.0
+        y[r, c] = x[r, 0][:, None].expand(r, c)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _load_behind_a_store(x: torch.Tensor, y: torch.Tensor) -> None:
+    for r, c in hl.tile([x.size(0), 2048], block_size=[1, 2048]):
+        x[r, 0] = 2.0
+        x[r, 1] = 1.0
+        y[r, c] = x[r, 0][:, None].expand(r, c)
+
+
+_TWO_STORES = "x[0].store(1)\nx[0].store(2)\n"
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        # The one of another thread can come behind this thread's own two.
+        (f"{_TWO_STORES}w = x[0].load()", "stmt stmt sync stmt"),
+        (f"{_TWO_STORES}if t0 < 32: w = x[0].load()", "stmt stmt sync if"),
+        (
+            "x[0].store(1)\nif t0 > 5: x[0].store(2)\nw = x[0].load()",
+            "stmt sync if sync stmt",
+        ),
+        # Each store has the value that the load finds.
+        ("x[0].store(1)\nw = x[0].load()", "stmt stmt"),
+        (
+            "x[0].store(1)\nx[1].store(2)\nw = x[0].load()\ny[t0].store(w)",
+            "stmt stmt stmt stmt",
+        ),
+        # A thread that has its own element loads what it has stored.
+        ("x[t0].store(1)\nx[t0].store(2)\nw = x[t0].load()", "stmt stmt stmt"),
+    ],
+)
+def test_a_load_behind_two_stores_gets_a_barrier(body: str, expected: str) -> None:
+    source = re.sub(
+        r"\b([xy])\[(.*?)\]", lambda match: _pointer(match[1], match[2]), body
+    )
+    source = source.replace("t0", "cute.arch.thread_idx()[0]")
+    items: list[ast.AST | LanePlacement] = list(ast.parse(source).body)
+    add_thread_barriers(
+        items,
+        [],
+        rename_groups={},
+        axis_sizes={0: 64},
+        definitions=[],
+        masks=frozenset(),
+    )
+    kinds = zip(_kinds(items), items, strict=True)
+    found = ["if" if isinstance(item, ast.If) else kind for kind, item in kinds]
+    assert " ".join(found) == expected
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _load_in_a_branch_behind_two_stores(
+    x: torch.Tensor, y: torch.Tensor, flag: torch.Tensor
+) -> None:
+    for r, c in hl.tile([x.size(0), 1024], block_size=[1, 1024]):
+        x[r, 0] = 1.0
+        x[r, 0] = 2.0
+        if flag[0] > 0:
+            y[r, c] = x[r, 0][:, None].expand(r, c)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _load_of_the_iteration_before(
+    x: torch.Tensor, y: torch.Tensor, flag: torch.Tensor
+) -> None:
+    for r, c in hl.tile([x.size(0), 1024], block_size=[1, 1024]):
+        for _i in hl.grid(3):
+            if flag[0] > 0:
+                y[r, c] = x[r, 0][:, None].expand(r, c)
+            x[r, 0] = 1.0
+            x[r, 0] = 2.0
+
+
+@pytest.mark.parametrize(
+    ("kernel", "barriers"),
+    [(_load_in_a_branch_behind_two_stores, 1), (_load_of_the_iteration_before, 2)],
+)
+def test_a_load_in_a_branch_waits_for_the_stores_ahead_of_it(
+    kernel: helion.Kernel, barriers: int
+) -> None:
+    args = (torch.empty(16, 2), torch.empty(16, 1024), torch.empty(2))
+    code = _generate(kernel, args)
+    function = _kernel_function(code)
+    assert len(_barriers(function)) == barriers, code
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    "kernel", [_load_in_a_branch_behind_two_stores, _load_of_the_iteration_before]
+)
+def test_a_load_in_a_branch_behind_two_stores_matches_reference(
+    kernel: helion.Kernel,
+) -> None:
+    flag = torch.ones(2, device=CUDA_DEVICE)
+    for _ in range(_RUNS):
+        x = torch.full((512, 2), 2.0, device=CUDA_DEVICE)
+        y = torch.zeros(512, 1024, device=CUDA_DEVICE)
+        kernel(x, y, flag)
+        assert torch.equal(y, torch.full_like(y, 2.0))
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _load_behind_two_stores_beside_sums(
+    x: torch.Tensor, y: torch.Tensor, w: torch.Tensor
+) -> None:
+    for r, c in hl.tile([x.size(0), 2048], block_size=[1, 2048]):
+        for k in hl.tile(w.size(1), block_size=64):
+            x[r, 1] = w[r, k].sum(-1)
+        x[r, 0] = 1.0
+        x[r, 0] = 2.0
+        y[r, c] = x[r, 0][:, None].expand(r, c)
+
+
+@pytest.mark.parametrize(
+    ("kernel", "ends"),
+    [
+        (_load_behind_two_stores, True),
+        (_load_behind_a_store, False),
+        (_load_behind_two_stores_beside_sums, True),
+    ],
+)
+def test_a_lane_waits_before_it_stores_an_older_value_again(
+    kernel: helion.Kernel, ends: bool
+) -> None:
+    args = (torch.empty(16, 2), torch.empty(16, 2048), torch.empty(16, 128))
+    code = _generate(
+        kernel, args[: 2 + (kernel is _load_behind_two_stores_beside_sums)]
+    )
+    (lanes,) = _loops(_kernel_function(code), "lane_1")
+    assert sum(map(is_barrier, lanes.body)) == 1 + ends, code
+    assert is_barrier(lanes.body[-1]) == ends, code
+
+
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    cute_region_fission=False,
+)
+def _product_of_a_product(
+    x: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    c: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    for r in hl.tile(x.size(0), block_size=16):
+        for k in hl.tile(a.size(1), block_size=16):
+            c[r, k] = x[r, :] @ a[:, k]
+        for n in hl.tile(b.size(1), block_size=16):
+            total = hl.zeros([r, n])
+            for k in hl.tile(b.size(0), block_size=16):
+                total = torch.addmm(total, c[r, k], b[k, n])
+            out[r, n] = total
+
+
+def test_a_lane_with_a_row_of_its_own_waits_for_no_other_lane() -> None:
+    # Each lane is a row.  All threads store the row of ``c`` in a loop, and then load
+    # it.  The next lane stores another row, so none waits at the end of a lane.
+    args = tuple(torch.empty(128, 128) for _ in range(5))
+    code = _generate(_product_of_a_product, args)
+    (rows,) = _loops(_kernel_function(code), "lane_0")
+    assert any(map(is_barrier, rows.body)), code
+    assert not is_barrier(rows.body[-1]), code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _store_on_other_lanes_in_each_iteration(x: torch.Tensor) -> None:
+    for b, c in hl.tile([x.size(0), 2048], block_size=[1, 2048]):
+        for i in hl.grid(2):
+            one = torch.full([b, c], 1.0, dtype=x.dtype, device=x.device)
+            half = ((c.index + 1024 * i) % 2048)[None, :] >= 1024
+            hl.store(x, [b.index[:, None], 0], one * (i + 1), extra_mask=half)
+
+
+def test_a_lane_that_skips_the_last_store_of_a_loop_is_rejected() -> None:
+    # Of the two columns of a thread one stores in the first iteration and the other
+    # in the second.  Each lane runs both, so the first store can come last.
+    with pytest.raises(exc.BackendUnsupported, match="lanes' passes interleave"):
+        _generate(_store_on_other_lanes_in_each_iteration, (torch.empty(16, 16),))
+
+
+_TILE_SIZE = 1024
+
+
+@helion.kernel(backend="cute", static_shapes=False, autotune_effort="none")
+def _two_stores_with_a_constant_size(x: torch.Tensor, columns: torch.Tensor) -> None:
+    for row, tile in hl.tile([x.size(0), 1024], block_size=[1, _TILE_SIZE]):
+        zero = tile.index[None, :].to(x.dtype) * 0
+        x[row.index[:, None], columns[0, tile][None, :]] = zero
+        x[row.index[:, None], columns[1, tile][None, :]] = zero + 1
+
+
+@helion.kernel(backend="cute", static_shapes=False, autotune_effort="none")
+def _two_stores_with_an_argument_for_the_size(
+    x: torch.Tensor, columns: torch.Tensor, size: int
+) -> None:
+    for row, tile in hl.tile([x.size(0), 1024], block_size=[1, size]):
+        zero = tile.index[None, :].to(x.dtype) * 0
+        x[row.index[:, None], columns[0, tile][None, :]] = zero
+        x[row.index[:, None], columns[1, tile][None, :]] = zero + 1
+
+
+@pytest.mark.parametrize(
+    ("kernel", "size"),
+    [
+        (_two_stores_with_a_constant_size, ()),
+        (_two_stores_with_an_argument_for_the_size, (1024,)),
+    ],
+)
+def test_the_threads_of_an_axis_that_only_the_launch_sizes_are_ordered(
+    kernel: helion.Kernel, size: tuple[int, ...]
+) -> None:
+    args = (torch.empty(16, 1024), torch.empty(2, 1024, dtype=torch.int32), *size)
+    with mock_cuda_unavailable():
+        bound = cpu_bind(kernel, args)
+        code = bound.to_code(bound.config_spec.default_config())
+    first, second = (match.start() for match in re.finditer(r"\.store\(", code))
+    assert first < code.index("cute.arch.sync_threads()") < second, code
+    assert "block=_cute_checked_block_dims((_BLOCK_SIZE_1, 1, 1))" in code
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    ("kernel", "size"),
+    [
+        (_two_stores_with_a_constant_size, ()),
+        (_two_stores_with_an_argument_for_the_size, (1024,)),
+    ],
+)
+def test_the_last_store_wins_on_an_axis_that_only_the_launch_sizes(
+    kernel: helion.Kernel, size: tuple[int, ...]
+) -> None:
+    column = torch.arange(1024, device=CUDA_DEVICE, dtype=torch.int32)
+    x = torch.full((512, 1024), -1.0, device=CUDA_DEVICE)
+    kernel(x, torch.stack([column, column ^ 512]), *size)
+    assert torch.equal(x, torch.ones_like(x))
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _grid_that_counts_down_in_the_second_loop(x: torch.Tensor, y: torch.Tensor) -> None:
+    for row in hl.tile(8):
+        for column in hl.tile(8):
+            for part in hl.tile(0, 4, block_size=2):
+                y[row, column] = x[row, column] + part.begin
+            for part in hl.tile(0, 4, block_size=2):
+                for step in hl.grid(2, -1, -1):
+                    y[row, column] = x[row, column] + part.begin + step
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _grid_with_an_argument_for_the_step(
+    x: torch.Tensor, y: torch.Tensor, size: int
+) -> None:
+    for row, column in hl.tile([8, 64]):
+        for step in hl.grid(0, 8, size):
+            if x[row, column] > step:
+                y[row, column] = y[row, column] - 1
+
+
+def test_the_step_of_a_grid_is_no_number_of_threads() -> None:
+    # No other thread has the element, and no barrier could stand in the branch.
+    code = _generate(
+        _grid_with_an_argument_for_the_step,
+        (torch.empty(8, 64), torch.empty(8, 64), 2),
+        block_sizes=[8, 32],
+    )
+    assert "block=(8, 32, 1)" in code, code
+    assert "cute.arch.sync_threads()" not in code, code
+
+
+def test_a_grid_that_counts_down_behind_three_tiles_has_one_thread() -> None:
+    # Each tile has an axis of the launch.  The grid would be the fourth, and its step
+    # of -1 stands where another loop has the number of its threads.
+    code = _generate(
+        _grid_that_counts_down_in_the_second_loop,
+        (torch.empty(8, 8), torch.empty(8, 8)),
+        block_sizes=[8, 8],
+    )
+    assert "block=(8, 8, 1)" in code, code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _atomics_under_a_lock(
+    x: torch.Tensor, lock: torch.Tensor, rows: torch.Tensor
+) -> None:
+    for i in hl.tile(rows.size(0), block_size=64):
+        row = rows[i]
+        while hl.atomic_cas(lock, [row], 0, 1) == 1:
+            pass
+        hl.atomic_xchg(x, [row], 1)
+        hl.atomic_add(x, [row], 1)
+        hl.atomic_xchg(lock, [row], 0)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _atomics_under_a_lock_in_two_lanes(
+    x: torch.Tensor, lock: torch.Tensor, rows: torch.Tensor
+) -> None:
+    for i in hl.tile(rows.size(0), block_size=2048):
+        row = rows[i]
+        while hl.atomic_cas(lock, [row], 0, 1) == 1:
+            pass
+        hl.atomic_xchg(x, [row], 1)
+        hl.atomic_add(x, [row], 1)
+        hl.atomic_xchg(lock, [row], 0)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _masked_store_under_a_lock(
+    x: torch.Tensor, lock: torch.Tensor, rows: torch.Tensor
+) -> None:
+    for i in hl.tile(rows.size(0), block_size=64):
+        row = rows[i]
+        while hl.atomic_cas(lock, [row], 0, 1) == 1:
+            pass
+        x[0] = 1
+        hl.store(x, [0], 2, extra_mask=i.index < 32)
+        hl.atomic_xchg(lock, [row], 0)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _loops_with_an_atomic_under_a_lock(
+    x: torch.Tensor, lock: torch.Tensor, rows: torch.Tensor
+) -> None:
+    for i in hl.tile(rows.size(0), block_size=64):
+        row = rows[i]
+        while hl.atomic_cas(lock, [row], 0, 1) == 1:
+            pass
+        for _ in hl.grid(2):
+            x[row] = 1
+            hl.atomic_add(rows, [i], 1)
+        for _ in hl.grid(2):
+            x[row] = 2
+            hl.atomic_add(rows, [i], 1)
+        hl.atomic_xchg(lock, [row], 0)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _update_under_a_lock_with_a_constant_size(
+    x: torch.Tensor, lock: torch.Tensor, rows: torch.Tensor
+) -> None:
+    for i in hl.tile(rows.size(0), block_size=_TILE_SIZE):
+        row = rows[i]
+        while hl.atomic_cas(lock, [row], 0, 1) == 1:
+            pass
+        x[row] = x[row] + 1
+        hl.atomic_xchg(lock, [row], 0)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _atomics_in_turn(x: torch.Tensor, lock: torch.Tensor, rows: torch.Tensor) -> None:
+    # The first 32 threads go first, and tell the others through ``rows``.
+    for i in hl.tile(64, block_size=64):
+        row = i.index % 32
+        while lock[row] != i.index // 32:
+            pass
+        hl.atomic_xchg(x, [row], 1)
+        hl.atomic_add(x, [row], 1)
+        hl.atomic_xchg(rows, [row], i.index // 32 + 1)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _atomics_in_turn_after_a_load(
+    x: torch.Tensor, lock: torch.Tensor, rows: torch.Tensor
+) -> None:
+    # The body of the loop loads again what the condition tests.
+    for i in hl.tile(64, block_size=64):
+        row = i.index % 32
+        seen = lock[row]
+        while seen != i.index // 32:
+            seen = lock[row]
+        hl.atomic_xchg(x, [row], 1)
+        hl.atomic_add(x, [row], 1)
+        hl.atomic_xchg(rows, [row], i.index // 32 + 1)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _atomics_behind_a_counted_loop(
+    x: torch.Tensor, lock: torch.Tensor, rows: torch.Tensor
+) -> None:
+    for i in hl.tile(64, block_size=64):
+        step = hl.zeros([], dtype=torch.int32)
+        while step < rows[1]:
+            hl.atomic_add(lock, [i], 1)
+            step = step + 1
+        hl.atomic_xchg(x, [i], 1)
+        hl.atomic_add(x, [i.index ^ 32], 1)
+
+
+@pytest.mark.parametrize(
+    ("kernel", "barriers"),
+    [
+        (_atomics_under_a_lock, 0),
+        (_atomics_under_a_lock_in_two_lanes, 0),
+        (_masked_store_under_a_lock, 0),
+        (_loops_with_an_atomic_under_a_lock, 0),
+        (_update_under_a_lock_with_a_constant_size, 0),
+        (_atomics_in_turn, 0),
+        (_atomics_in_turn_after_a_load, 0),
+        # This loop waits for no thread, although an atomic is in it.
+        (_atomics_behind_a_counted_loop, 1),
+    ],
+)
+def test_threads_that_wait_for_one_another_get_no_new_barrier(
+    kernel: helion.Kernel, barriers: int
+) -> None:
+    # The thread that holds the lock would wait at the barrier for the threads that
+    # wait for the lock.  ``lock`` and ``rows`` can share a storage only as two views of
+    # one tensor.
+    x, buffer, rows = (torch.empty(size, dtype=torch.int32) for size in (64, 64, 4096))
+    shared = kernel in (_atomics_in_turn, _atomics_in_turn_after_a_load)
+    args = (x, buffer[:], buffer[:] if shared else rows)
+    with mock_cuda_unavailable():
+        bound = cpu_bind(kernel, args)
+        code = bound.to_code(bound.config_spec.default_config())
+    assert len(_barriers(_kernel_function(code))) == barriers, code
+
+
+@pytest.mark.parametrize("waits", [False, True])
+@pytest.mark.parametrize(
+    "body",
+    [
+        "j = 0\nif t0 < 32: j = 1\nx[j].store(1)\nx[1 - j].store(2)",
+        "x[0].store(1)\nif t0 < 32: x[0].store(2)",
+        "x[0].store(1)\nx[0].store(2)\nif t0 < 32: w = x[0].load()",
+    ],
+)
+def test_no_store_gets_a_new_barrier_where_threads_wait(body: str, waits: bool) -> None:
+    source = re.sub(r"\bx\[(.*?)\]", lambda match: _pointer("x", match[1]), body)
+    source = source.replace("t0", "cute.arch.thread_idx()[0]")
+    items: list[ast.AST | LanePlacement] = list(ast.parse(source).body)
+    add_thread_barriers(
+        items,
+        [],
+        rename_groups={},
+        axis_sizes={0: 64},
+        definitions=[],
+        masks=frozenset(),
+        waits=waits,
+    )
+    assert _kinds(items).count("sync") == (not waits), _kinds(items)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _update_under_a_lock_on_two_axes(
+    x: torch.Tensor, lock: torch.Tensor, rows: torch.Tensor
+) -> None:
+    for i, j in hl.tile([rows.size(0), 8], block_size=[_TILE_SIZE, 8]):
+        spot = (i.index[:, None] & 7) * 8 + j.index[None, :]
+        while hl.atomic_cas(lock, [spot], 0, 1) == 1:
+            pass
+        x[i, 0] = x[i, 0] + 1
+        hl.atomic_xchg(lock, [spot], 0)
+
+
+def test_a_lock_beside_a_race_on_an_axis_that_only_the_launch_sizes_is_rejected() -> (
+    None
+):
+    # The eight threads of the second axis race on ``x`` and get a barrier.  The other
+    # axis brings more threads to it, which may wait for the lock.
+    args = (
+        torch.empty(4096, 2, dtype=torch.int32),
+        torch.empty(64, dtype=torch.int32),
+        torch.empty(4096, dtype=torch.int32),
+    )
+    with mock_cuda_unavailable():
+        bound = cpu_bind(_update_under_a_lock_on_two_axes, args)
+        with pytest.raises(exc.BackendUnsupported, match="the body combines threads"):
+            bound.to_code(bound.config_spec.default_config())
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _exchange_then_add(x: torch.Tensor) -> None:
+    for r, c in hl.tile([x.size(0), 1024], block_size=[1, 1024]):
+        hl.atomic_xchg(x, [r.index[:, None], c.index[None, :]], 1)
+        beside = (c.index + 512) % 1024
+        hl.atomic_add(x, [r.index[:, None], beside[None, :]], 1)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _largest_of_a_tile_read_back(
+    x: torch.Tensor, y: torch.Tensor, v: torch.Tensor
+) -> None:
+    for i in hl.tile(v.size(0), block_size=64):
+        hl.atomic_max(x, [i.begin], v[i])
+        y[i] = hl.atomic_max(x, [i.begin], v[i])
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _bits_then_a_one(x: torch.Tensor) -> None:
+    # The bits make 2**-126 of each zero, which the one swallows.
+    words = x.view(torch.int32)
+    for i in hl.tile(x.size(0), block_size=64):
+        hl.atomic_add(words, [i], 1 << 23)
+        hl.atomic_add(x, [i.begin + (i.index - i.begin + 32) % 64], 1.0)
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_atomics_wait_for_those_of_the_whole_tile() -> None:
+    v = torch.arange(65536, device=CUDA_DEVICE, dtype=torch.int32)
+    x, y = torch.zeros(2, 65536, device=CUDA_DEVICE, dtype=torch.int32)
+    _largest_of_a_tile_read_back(x, y, v)
+    assert torch.equal(y, v | 63)
+    ones = torch.zeros(65536, device=CUDA_DEVICE)
+    _bits_then_a_one(ones)
+    assert torch.equal(ones, torch.ones_like(ones))
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_an_add_stays_behind_the_exchange_of_its_element() -> None:
+    x = torch.zeros(512, 1024, device=CUDA_DEVICE, dtype=torch.int32)
+    _exchange_then_add(x)
+    assert torch.equal(x, torch.full_like(x, 2))
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _store_beside_an_atomic(
+    x: torch.Tensor, p: torch.Tensor, v: torch.Tensor, hits: torch.Tensor
+) -> None:
+    for r, c in hl.tile([x.size(0), 1024], block_size=[1, 1024]):
+        for i in hl.grid(2):
+            for k in hl.grid(2):
+                x[r.index[:, None], k, p[i, c][None, :]] = v[i, c][None, :]
+                hl.atomic_add(hits, [c], 1)
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_a_store_beside_an_atomic_matches_reference() -> None:
+    column = torch.arange(1024, device=CUDA_DEVICE, dtype=torch.int32)
+    x = torch.full((256, 2, 1024), -1.0, device=CUDA_DEVICE)
+    hits = torch.zeros(1024, device=CUDA_DEVICE, dtype=torch.int32)
+    v = torch.arange(2.0, device=CUDA_DEVICE)[:, None].expand(2, 1024).contiguous()
+    _store_beside_an_atomic(x, torch.stack([column, column ^ 512]), v, hits)
+    assert torch.equal(x, torch.ones_like(x))
+    assert torch.equal(hits, torch.full_like(hits, 4 * 256))
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _store_two_sums(x: torch.Tensor, n: torch.Tensor) -> None:
+    # One thread of four warps leads the second sum, one of each warp the first.
+    for i in hl.tile(16):
+        x[i] = n[i, 0][:, None].expand(-1, 16).sum(-1)
+        x[i] = n[i, 0][:, None].expand(-1, 8).sum(-1)
+
+
+def test_the_leader_of_a_reduction_stores_after_the_other_threads() -> None:
+    args = (torch.empty(16, dtype=torch.int64), torch.empty(16, 1, dtype=torch.int32))
+    code = _generate(_store_two_sums, args, block_sizes=[16])
+    function = _kernel_function(code)
+    stores = [
+        index
+        for index, statement in enumerate(function.body)
+        if isinstance(statement, ast.If) and ".store(" in ast.unparse(statement)
+    ]
+    assert len(stores) == 2, ast.unparse(function)
+    between = function.body[stores[0] : stores[1]]
+    assert any(map(is_barrier, between)), ast.unparse(function)
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_the_second_of_two_sums_stays() -> None:
+    n = torch.arange(1, 17, device=CUDA_DEVICE, dtype=torch.int32)[:, None]
+    x = torch.zeros(16, device=CUDA_DEVICE, dtype=torch.int64)
+    _store_two_sums(x, n)
+    assert torch.equal(x, 8 * n[:, 0].to(torch.int64))
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    "kernel",
+    [_store_again_on_some_threads, _store_on_other_threads_in_each_iteration],
+    ids=lambda kernel: kernel.name,
+)
+def test_the_last_store_of_some_threads_matches_reference(
+    kernel: helion.Kernel,
+) -> None:
+    # Without the barrier every launch was wrong.
+    x = torch.zeros(512, 16, device=CUDA_DEVICE)
+    expected = x.clone()
+    expected[:, 0] = 2.0
+    kernel(x)
+    torch.testing.assert_close(x, expected, rtol=0, atol=0)
+
+
 @pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_a_store_at_a_carried_offset_matches_reference() -> None:
@@ -11430,13 +13175,6 @@ def test_update_beside_an_atomic_left_to_the_lane_split_is_checked() -> None:
     )
 
 
-def _atomic_add(tensor: str, index: str) -> str:
-    return (
-        f"cute.arch.atomic_add(({tensor}.iterator + cute.crd2idx(({index},), "
-        f"{tensor}.layout)).llvm_ptr, val=1.0, sem='relaxed')"
-    )
-
-
 # A store through a pointer of unknown origin (a stack tensor's member).
 _MAKE_PTR_STORE = (
     "(cute.make_ptr(cutlass.Float32, cutlass.Int64(addr), cute.AddressSpace.gmem)"
@@ -12719,3 +14457,48 @@ def test_columns_reversed_in_place(kernel: helion.Kernel) -> None:
     bound = kernel.bind((x, offsets))
     bound.compile_config(helion.Config.from_dict(_REVERSE_CONFIG))(x, offsets)
     assert torch.equal(x, expected)
+
+
+@pytest.mark.parametrize("waits", [False, True])
+def test_the_lanes_of_a_slice_get_no_new_barrier_in_a_kernel_that_can_hang(
+    waits: bool,
+) -> None:
+    """``x[t, 0] = 1; x[t, 0] = 2; x[t, :] = x[t, 0][:, None]`` for a vector of rows ``t``.
+
+    The slice's lane loop goes inside the rows (``place_register_tile_accesses``), where
+    the threads need a barrier between the load and the store of the row.  The one of
+    another thread can also come behind this thread's two, ahead of the load, so there is
+    another barrier.  A kernel that could hang with it does without (``waits``).
+    """
+    pointer = (
+        "x.iterator + cutlass.Int32(row) * cutlass.Int32(x.layout.stride[0]) + "
+        "cutlass.Int32({}) * cutlass.Int32(x.layout.stride[1])"
+    )
+    first, cell = pointer.format("0"), pointer.format("column")
+    (loop,) = ast.parse(
+        f"""
+for column_lane in cutlass.range_constexpr(8):
+    column = cutlass.Int32(cute.arch.thread_idx()[0]) + cutlass.Int32(column_lane) * 4
+    for row_lane in cutlass.range_constexpr(1):
+        base = first_row + cutlass.Int32(row_lane) * 8
+        for vector_lane in cutlass.range_constexpr(8):
+            row = base + cutlass.Int32(vector_lane)
+            ({first}).store(cutlass.Float32(1))
+            ({first}).store(cutlass.Float32(2))
+            value = ({first}).load()
+            ({cell}).store(cutlass.Float32(value))
+"""
+    ).body
+    assert isinstance(loop, ast.For)
+    rows = loop.body[1]
+    assert isinstance(rows, ast.For)
+    setattr(loop, HELION_LANE_LOOP_VAR_ATTR, "column_lane")
+    setattr(rows, HELION_LANE_LOOP_VAR_ATTR, "row_lane")
+    setattr(rows.body[1], HELION_VEC_LANE_OF_ATTR, "row_lane")
+    (placed,) = place_register_tile_accesses(
+        [loop], ["column_lane"], {}, [], {0: 4}, waits=waits
+    )
+    assert isinstance(placed, ast.For)
+    assert isinstance(placed.target, ast.Name)
+    assert placed.target.id == "row_lane"
+    assert sum(map(is_barrier, ast.walk(placed))) == 2 - waits, ast.unparse(placed)

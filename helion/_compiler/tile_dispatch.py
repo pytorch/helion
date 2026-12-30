@@ -1641,6 +1641,14 @@ class TileStrategyDispatch:
         names it.
         """
         axes: dict[int, str] = {}
+        for axis, _block_id, expr in self.symbolic_thread_blocks():
+            axes.setdefault(axis, expr)
+        return axes
+
+    def symbolic_thread_blocks(self) -> list[tuple[int, int, str]]:
+        """The blocks whose thread extent is only known at launch, each as its
+        launch axis, its id and the extent's expression."""
+        blocks: list[tuple[int, int, str]] = []
         for strategy in self.strategies:
             base_axis = self.thread_axis_for_strategy(strategy)
             if base_axis is None:
@@ -1654,8 +1662,8 @@ class TileStrategyDispatch:
                     or self.thread_extent_for_block_id(block_id) is not None
                 ):
                     continue
-                axes.setdefault(base_axis + local_axis, expr)
-        return axes
+                blocks.append((base_axis + local_axis, block_id, expr))
+        return blocks
 
     def _strategy_thread_axis(
         self,

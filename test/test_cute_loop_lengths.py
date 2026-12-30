@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import ast
 import functools
+from unittest.mock import patch
 
 import pytest
 import torch
 
 import helion
 from helion import exc
+from helion._compiler.cute.lane_loops import barriers
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
 from helion._testing.cute_thread_model import execute_thread_program
@@ -1001,3 +1003,384 @@ def test_the_view_of_a_bool_is_refused() -> None:
     # ``cute.arch.alloc_smem`` fails for the type: the launch raised a TypeError.
     with pytest.raises(exc.BackendUnsupported, match="view.dtype of a bool"):
         _code(_the_byte_of_a_comparison)
+
+
+# Kernels that one more barrier can hang.
+
+
+def _two_updates(a, x, i, c):
+    """The threads' maxima, then their adds: right only with a barrier between them."""
+    hl.atomic_max(a, [i, 0], hl.load(x, [i, c]))
+    hl.atomic_add(a, [i, 0], 1)
+
+
+@helion.kernel(**_KERNEL)
+def _updates_in_a_loop_over_what_they_change(a, ids, x, out):
+    # One thread can load the length before another one's update, and one behind it.
+    for i in hl.grid(8):
+        for c in hl.tile(8):
+            for _ in hl.grid(a[i, 0]):
+                _two_updates(a, x, i, c)
+    return a
+
+
+@helion.kernel(**_KERNEL)
+def _updates_behind_a_wait_indexed_by_the_same_tensor(a, ids, x, out):
+    # The condition loads ``place`` again, too.  (No update changes it: they are at the
+    # first element of a row.)
+    place = a[0, 1]
+    for i in hl.grid(8):
+        for c in hl.tile(8):
+            while ids[place] < c.index % 4:
+                pass
+            _two_updates(a, x, i, c)
+    return a
+
+
+@helion.kernel(**_KERNEL)
+def _updates_behind_a_wait_for_packed_values(a, ids, x, out):
+    packed = a.view(torch.bfloat16)
+    for i in hl.grid(8):
+        for c in hl.tile(8):
+            while hl.load_bfloat16_x16_to_float16(packed, c.index)[0] > 1:
+                pass
+            _two_updates(a, x, i, c)
+    return a
+
+
+@helion.kernel(**_KERNEL)
+def _updates_behind_a_sum_that_threads_skip(a, ids, x, out):
+    # The sum over a warp waits for the threads that would wait between the updates.
+    for i in hl.grid(8):
+        for c in hl.tile(8):
+            total = x[i, 0].to(torch.int64) * 0
+            if ids[c] > 1:
+                total = x[i, :].sum(-1)
+            out[i, c] = total
+            _two_updates(a, x, i, c)
+    return a
+
+
+@helion.kernel(**_KERNEL)
+def _updates_behind_a_scan_that_threads_skip(a, ids, x, out):
+    for i in hl.grid(8):
+        for c in hl.tile(8):
+            if ids[i] > a[i, 0]:
+                out[i, c] = torch.cumsum(x[i, c], -1)
+            _two_updates(a, x, i, c)
+    return a
+
+
+@helion.kernel(**_KERNEL)
+def _updates_behind_a_sum_of_all_threads(a, ids, x, out):
+    for i in hl.grid(8):
+        for c in hl.tile(8):
+            total = x[i, 0].to(torch.int64) * 0
+            if ids[i] > 1:
+                total = x[i, :].sum(-1)
+            out[i, c] = total
+            _two_updates(a, x, i, c)
+    return a
+
+
+@helion.kernel(**_KERNEL)
+def _updates_behind_a_sum_under_a_reshaped_condition(a, ids, x, out):
+    # All threads take one side: the tile's elements hold the number of the row.
+    for i in hl.grid(8):
+        for c in hl.tile(8):
+            total = x[i, 0].to(torch.int64) * 0
+            if ids[i].expand(c).view(1, -1).squeeze(0) > 1:
+                total = x[i, :].sum(-1)
+            out[i, c] = total
+            _two_updates(a, x, i, c)
+    return a
+
+
+@helion.kernel(**_KERNEL)
+def _updates_behind_a_length_from_ahead(a, ids, x, out):
+    # The loop loads nothing again, so no thread waits in it for another one.
+    for i in hl.grid(8):
+        for c in hl.tile(8):
+            left = a[i, 0]
+            while left > 0:
+                left = left - 1
+            _two_updates(a, x, i, c)
+    return a
+
+
+@helion.kernel(**_KERNEL)
+def _updates_behind_a_loop_that_combines_nothing(a, ids, x, out):
+    # The length of a row is one number, and each thread keeps its value as a float.
+    for i in hl.grid(8):
+        for c in hl.tile(8):
+            step = ids[c]
+            while step > 0:
+                bits = x[i, (c.index + step) % x.size(1)].view(torch.float32)
+                out[i, c] = bits.view(torch.int32)
+                step = step - 1
+            _two_updates(a, x, i, c)
+    return a
+
+
+@helion.kernel(**_KERNEL)
+def _updates_behind_a_search(a, ids, x, out):
+    # The inner branch gives each thread a value of its own.
+    for i in hl.grid(8):
+        for c in hl.tile(8):
+            low, high = ids[c] * 0, ids[c] * 0 + x.size(1)
+            while low < high:
+                if x[i, (low + high) // 2] < ids[c]:
+                    low = (low + high) // 2 + 1
+                else:
+                    high = (low + high) // 2
+            out[i, c] = low
+            _two_updates(a, x, i, c)
+    return a
+
+
+@helion.kernel(**_KERNEL)
+def _updates_behind_a_column_beside_a_row(a, ids, x, out):
+    for i in hl.grid(8):
+        for c in hl.tile(8):
+            if ids[c] > 1:
+                row = x[i, c][None, :] + ids[i]
+                out[i, c] = row.squeeze(0)
+            _two_updates(a, x, i, c)
+    return a
+
+
+@helion.kernel(**_KERNEL)
+def _updates_behind_a_view_with_a_dim_of_one(a, ids, x, out):
+    for i in hl.grid(8):
+        for c in hl.tile(8):
+            if ids[c] > 1:
+                row = x[i, c].view(1, -1) + ids[i]
+                out[i, c] = row.squeeze(0)
+            _two_updates(a, x, i, c)
+    return a
+
+
+@helion.kernel(**_KERNEL)
+def _updates_behind_packed_values(a, ids, x, out):
+    # Each thread loads sixteen values and keeps the third.
+    packed = x.view(torch.bfloat16)
+    for i in hl.grid(8):
+        for c in hl.tile(8):
+            if ids[c] > 1:
+                values = hl.load_bfloat16_x16_to_float16(packed, c.index)
+                out[i, c] = values[2].to(torch.int32)
+            _two_updates(a, x, i, c)
+    return a
+
+
+@helion.kernel(**_KERNEL)
+def _updates_behind_a_gelu(a, ids, x, out):
+    for i in hl.grid(8):
+        for c in hl.tile(8):
+            if ids[c] > 1:
+                value = torch.nn.functional.gelu(x[i, c].to(torch.float32))
+                out[i, c] = value.to(torch.int32)
+            _two_updates(a, x, i, c)
+    return a
+
+
+@helion.kernel(**_KERNEL)
+def _updates_behind_a_copy_of_a_register(a, ids, x, out):
+    copy = "mov.b32 $0, $1;"
+    for i in hl.grid(8):
+        for c in hl.tile(8):
+            if ids[c] > 1:
+                out[i, c] = hl.inline_asm_elementwise(
+                    copy, "=r,r", [x[i, c]], torch.int32, True, 1
+                )
+            _two_updates(a, x, i, c)
+    return a
+
+
+# One kernel for each way in which a barrier can hang, and for each branch or loop that
+# resembles one.
+@pytest.mark.parametrize(
+    ("kernel", "barriers"),
+    [
+        (_updates_in_a_loop_over_what_they_change, 0),
+        (_updates_behind_a_wait_indexed_by_the_same_tensor, 0),
+        (_updates_behind_a_wait_for_packed_values, 0),
+        (_updates_behind_a_sum_that_threads_skip, 0),
+        (_updates_behind_a_scan_that_threads_skip, 0),
+        (_updates_behind_a_sum_of_all_threads, 1),
+        (_updates_behind_a_sum_under_a_reshaped_condition, 1),
+        (_updates_behind_a_length_from_ahead, 1),
+        (_updates_behind_a_loop_that_combines_nothing, 1),
+        (_updates_behind_a_search, 1),
+        (_updates_behind_a_column_beside_a_row, 1),
+        (_updates_behind_a_view_with_a_dim_of_one, 1),
+        (_updates_behind_packed_values, 1),
+        (_updates_behind_a_gelu, 1),
+        (_updates_behind_a_copy_of_a_register, 1),
+    ],
+)
+def test_a_kernel_gets_no_new_barrier_that_can_hang_it(kernel, barriers) -> None:
+    code = _code(kernel)
+    between = code[
+        code.index("cute.arch.atomic_max") : code.index("cute.arch.atomic_add")
+    ]
+    assert between.count("cute.arch.sync_threads()") == barriers, code
+
+
+@helion.kernel(**_KERNEL)
+def _updates_on_one_thread(a, ids, x, out):
+    for i in hl.grid(8):
+        for c in hl.tile(8):
+            if c.index == 1:
+                hl.atomic_max(a, [i, 0], x[i, c])
+                hl.atomic_add(a, [i, 0], ids[c])
+    return a
+
+
+@helion.kernel(**_KERNEL)
+def _tickets_on_the_two_sides_of_a_branch(a, ids, x, out):
+    for i in hl.grid(8):
+        for c in hl.tile(8):
+            if ids[c] > 1:
+                out[i, c] = hl.atomic_add(a, [i, 0], x[i, c])
+            else:
+                out[i, c] = -hl.atomic_add(a, [i, 0], x[i, c])
+    return a
+
+
+@pytest.mark.parametrize(
+    "kernel", [_updates_on_one_thread, _tickets_on_the_two_sides_of_a_branch]
+)
+def test_two_updates_where_no_barrier_can_stand_are_not_refused(kernel) -> None:
+    code = _code(kernel)
+    assert not _barriers_inside(code, ast.If, 1), code
+
+
+@helion.kernel(**_KERNEL)
+def _a_ticket_then_a_loop_of_a_length_for_each_thread(a, ids, x, out):
+    for i in hl.grid(8):
+        out[i, 0] = x[i, :].sum(-1)
+        for c in hl.tile(8):
+            ticket = hl.atomic_add(a, [i, 0], c.index * 0 + 1)
+            for _ in hl.grid(ids[c]):
+                x[i, c] = ticket
+    return out
+
+
+def test_a_ticket_that_one_thread_draws_is_one_value_on_all_threads() -> None:
+    """The sum has a thread axis, so its first thread draws the ticket for all of them::
+
+        if cute.arch.thread_idx()[0] == 0:
+            _atomic_prev = cute.arch.atomic_add(...)
+        ...
+            _atomic_prev_smem[cutlass.Int32(0)] = _atomic_prev
+        cute.arch.sync_threads()
+        _atomic_prev_0 = _atomic_prev_smem[cutlass.Int32(0)]
+
+    Taken for a value of each thread's own, it was a race of the stores in the loop,
+    where no barrier can stand, and the kernel was refused.
+    """
+    code = _code(_a_ticket_then_a_loop_of_a_length_for_each_thread)
+    assert "_atomic_prev_smem" in code
+    # The tiles are the outer loop, which all threads run equally often.
+    assert not _barriers_inside(code, ast.For, 2), code
+
+
+@helion.kernel(**_KERNEL)
+def _eight_shifts(a, ids, x, out):
+    for i in hl.grid(8):
+        for c in hl.tile(8):
+            a[i, c] = a[i, (c.index + 1) % 8] + 1
+            a[i, c] = a[i, (c.index + 2) % 8] + 1
+            a[i, c] = a[i, (c.index + 3) % 8] + 1
+            a[i, c] = a[i, (c.index + 4) % 8] + 1
+            a[i, c] = a[i, (c.index + 5) % 8] + 1
+            a[i, c] = a[i, (c.index + 6) % 8] + 1
+            a[i, c] = a[i, (c.index + 7) % 8] + 1
+            a[i, c] = a[i, (c.index + 3) % 8] + 1
+    return a
+
+
+@helion.kernel(**_KERNEL)
+def _eight_stores_then_eight_loads(a, ids, x, out):
+    for i in hl.grid(8):
+        for c in hl.tile(8):
+            a[i, 0] = 1
+            a[i, 1] = 1
+            a[i, 2] = 1
+            a[i, 3] = 1
+            a[i, 4] = 1
+            a[i, 5] = 1
+            a[i, 6] = 1
+            a[i, 7] = 1
+            total = a[i, 0] + a[i, 1] + a[i, 2] + a[i, 3]
+            out[i, c] = total + a[i, 4] + a[i, 5] + a[i, 6] + a[i, 7]
+    return out
+
+
+@pytest.mark.parametrize("kernel", [_eight_shifts, _eight_stores_then_eight_loads])
+def test_each_pair_of_accesses_is_compared_a_bounded_number_of_times(kernel) -> None:
+    """The stores between two accesses count only where a store that is the same on all
+    threads and a later load can meet.
+
+    Read for every pair, they made the work grow with the third power of the body: 64
+    lines as in the first kernel took 105 s to compile, and 6 s without them.
+    """
+    with patch.object(barriers, "_disjoint", wraps=barriers._disjoint) as compared:
+        _code(kernel)
+    pairs = 16 * 15 // 2
+    assert 0 < compared.call_count < 4 * pairs
+
+
+@helion.kernel(**_KERNEL)
+def _exchanges_at_loaded_columns(a, ids, x, out):
+    for i in hl.grid(8):
+        for c in hl.tile(8):
+            hl.atomic_xchg(a, [i, ids[c]], x[i, c])
+    return a
+
+
+@helion.kernel(**_KERNEL)
+def _swaps_at_loaded_columns(a, ids, x, out):
+    for i in hl.grid(8):
+        for c in hl.tile(8):
+            hl.atomic_cas(a, [i, ids[c]], 0, x[i, c])
+    return a
+
+
+@pytest.mark.parametrize(
+    "kernel", [_exchanges_at_loaded_columns, _swaps_at_loaded_columns]
+)
+@pytest.mark.parametrize(("size", "barriers"), [(8, 0), (4, 1)])
+def test_exchanges_of_two_tiles_take_a_barrier(
+    kernel: object, size: int, barriers: int
+) -> None:
+    # Two of the columns can be one.  A loop with one tile has no other tile's exchange
+    # to wait for.
+    assert _barriers_inside(_code(kernel, (size,)), ast.For, 1) == barriers
+
+
+@helion.kernel(**_KERNEL)
+def _a_store_and_a_load_under_one_mask_in_a_branch(a, ids, x, out):
+    for i in hl.grid(8):
+        for c in hl.tile(8):
+            some = c.index < 4
+            if ids[c] > 1:
+                two = torch.full([c], 2, dtype=a.dtype, device=a.device)
+                hl.store(a, [i, 0], two, extra_mask=some)
+                out[i, c] = hl.load(a, [i, 0], extra_mask=some)
+    return out
+
+
+def test_a_thread_that_loads_only_what_it_has_stored_needs_no_barrier() -> None:
+    """The threads of the mask store the element that they load, and the value is one::
+
+        if v_1:
+            a[...].store(2)
+        load = a[...].load() if v_1 else 0
+
+    With the load taken for one of all threads, the others would need a barrier in the
+    branch on ``ids``, where none can stand, and the kernel would be refused.
+    """
+    code = _code(_a_store_and_a_load_under_one_mask_in_a_branch)
+    assert not _barriers_inside(code, ast.If, 1), code

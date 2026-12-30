@@ -72,7 +72,6 @@ from ..persistent_branch_vec import _binding_write_roots
 from ..register_tile_admission import RegisterTileOptions
 from ..register_tile_admission import RegisterTileUnsupported
 from ..scalar_integer import _pointer_root_name
-from .barriers import is_barrier
 from .markers import _CUTE_THREAD_VARYING_INTRINSICS
 from .markers import _CUTE_UNIFORM_GLOBAL_NAMES
 from .markers import _HELION_LANE_REDUCE_MARKER
@@ -123,6 +122,7 @@ from .statements import _depends
 from .statements import _held_pointer_tensors
 from .statements import _is_device_loop
 from .statements import _plain_accesses
+from .statements import is_barrier
 from .statements import runs_once_outside_lane
 from .tile_trips import HELION_TILE_TRIP_NEST_ATTR
 from .tile_trips import TileTripNest

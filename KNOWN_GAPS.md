@@ -10583,6 +10583,9 @@ inputs with two seeds, six element layouts and three loop layouts.
   of 512 x 17 on B200, 7680 of 8704 elements differ in each of 40
   launches, with `static_shapes` and without. At `num_threads [64, 16]`
   the result is a race.
+
+  Atomics through two such views, and views of another element size
+  (`x.view(torch.int64)`), are compared by subscript in the same way.
 - Since: on `main` when the entry was added (the two stores reproduced at
   `377b8f286` and at `a5e5b3a09`, with the same counts; the load and the
   store at `a5e5b3a09`).
@@ -10600,6 +10603,253 @@ inputs with two seeds, six element layouts and three loop layouts.
   lanes) and of
   `test/test_cute_tile_vec_stored.py::test_two_stores_that_may_overlap_take_no_seed`
   (the config's code holds both stores in one pass over the lanes).
+
+## cute-lane-loop-runs-masked-accesses-lane-by-lane
+
+- Area: CuTe lane loops of several lanes per thread
+  (`helion/_compiler/cute/lane_loops/`), for two accesses of one element by
+  different lanes, one of them a store, where each has a mask or a test of
+  the lane's own index or one address does not depend on the lane. Also
+  two atomics that take tickets from one counter.
+- What is wrong: a thread runs both accesses for one lane before the next
+  lane, where the program makes the first one for the whole tile. The lane
+  that stores can come ahead of a lane that has to load before it.
+
+  ```python
+  for r, c in hl.tile([x.size(0), 8192], block_size=[1, 8192]):
+      old = hl.load(x, [r.index[:, None], 0], extra_mask=(c.index >= 0)[None, :])
+      y[r, c] = old + 3
+      hl.store(x, [r.index[:, None], 0], old + 1, extra_mask=(c.index == 0)[None, :])
+  ```
+
+  Each column should read what `x` held before. On a B200 with 512 rows of
+  fp32, the untuned config was wrong in 100 of 100 launches, and so were 20
+  random configs. Two masked stores were wrong in 8 of 21 configs, the
+  untuned one not among them. Beside a reduction over the lanes, the side of
+  a branch that does not have the reduction runs lane by lane, too.
+
+  A lane also takes both of its tickets before the next lane takes one.
+
+  ```python
+  for i in hl.tile(256, block_size=256):
+      add = v[i]
+      a[i] = hl.atomic_add(n, [0], add)
+      b[i] = hl.atomic_add(n, [0], add)
+  ```
+
+  With zeros in the first half of `v` and ones in the second, `b` should be
+  128 or more in the first half, as the program takes all of `a` first. With
+  128 threads and strided lanes, on a B200, the least was 0 in each of 50
+  launches.
+- Since: on `main` when the entry was added.
+- Why deferred: a refusal takes configs that are right today, untuned ones
+  among them. The fix is to split the lane loop between the two statements,
+  which changes the code of loops that work and needs the CuTe GPU lanes
+  and timings.
+- Pinned by: the tickets, by
+  `test/test_cute_warp_atomic.py::test_a_thread_takes_the_tickets_of_two_elements`.
+
+## cute-barrier-between-taking-and-releasing-a-lock
+
+- Area: CuTe backend, the barriers that `add_thread_barriers`
+  (`helion/_compiler/cute/lane_loops/barriers.py`) places in a kernel whose
+  threads wait for one another in a `while` loop.
+- What is wrong: the thread that holds a lock waits at the barrier for the
+  threads that wait for the lock.
+
+  ```python
+  for i in hl.tile(rows.size(0), block_size=64):
+      row = rows[i]
+      while hl.atomic_cas(lock, [row], 0, 1) == 1:
+          pass
+      x[row] = x[row] + 1
+      hl.atomic_xchg(lock, [row], 0)
+  ```
+
+  Two threads of a block can have equal rows, so the load and the store of
+  `x` count as a race, and the untuned config puts a barrier between them,
+  ahead of the release. That is read from the generated code. The kernel
+  was not launched, as it would block the GPU.
+- Since: on `main` when the entry was added.
+- Why deferred: the pass does not know which accesses a lock protects. A
+  refusal takes locks that no two threads of a block share, which work.
+- Pinned by: none.
+
+## cute-races-where-one-more-barrier-can-hang
+
+- Area: CuTe backend, a kernel that one more block-wide barrier can hang
+  (`another_barrier_can_hang`, `helion/_compiler/cute/loop_lengths.py`): a
+  `while` loop whose condition loads again, in each iteration, what the
+  kernel writes, a `for` loop whose length comes from such a tensor, or a
+  sum or a scan over threads in a branch or loop that others may skip. An
+  operation that `_Values._combined` does not know counts as such a sum.
+- What is wrong: `add_thread_barriers` leaves some races there without a
+  barrier and without a refusal: a store that some threads skip or whose
+  address a branch picks, a load behind two stores, two atomics that do not
+  commute, a store beside an atomic, and accesses along an axis that only
+  the launch sizes. Behind a `while` loop or around one, two lanes of a
+  thread may also make two atomics in the wrong order. The races stay where
+  no thread waits for another one, too, as here.
+
+  ```python
+  for r, c in hl.tile([y.size(0), 1024], block_size=[1, 1024]):
+      while y[r, c] < 3:
+          y[r, c] = y[r, c] + 1
+      x[r, 0] = 1.0
+      hl.store(x, [r.index[:, None], 0], hl.full([r, c], 2.0),
+               extra_mask=c.index[None, :] < 32)
+  ```
+
+  Each row of `x` should end as two. On a B200 with 512 rows, the untuned
+  config left a one in up to 501 of them in each of 100 launches.
+- Since: on `main` when the entry was added.
+- Why deferred: where a thread does wait for another one, as for a lock,
+  the barrier hangs a kernel that works today. A refusal takes such
+  kernels as well. To tell them apart takes a proof that each thread alone
+  writes what its condition or length loads, or that all threads of a warp
+  come to the sum. The address maps compare the accesses of one body, and
+  these are in several graphs.
+- Pinned by: the locks, by
+  `test/test_cute_lane_loop_distribution.py::test_threads_that_wait_for_one_another_get_no_new_barrier`,
+  and the others by
+  `test/test_cute_loop_lengths.py::test_a_kernel_gets_no_new_barrier_that_can_hang_it`.
+
+## cute-two-updates-where-no-barrier-can-stand
+
+- Area: CuTe backend, two atomics on one element that do not commute, such
+  as a maximum and an add, or whose old values the kernel uses, where no
+  block-wide barrier can stand between them: in a branch or loop that some
+  threads may skip, on the two sides of a branch, or as one atomic in two
+  iterations of such a loop.
+- What is wrong: the program makes the first one for the whole tile and
+  then the second. Without a barrier the threads make them in any order.
+
+  ```python
+  for i in hl.grid(n.size(0)):
+      for c in hl.tile(v.size(1), block_size=256):
+          if v[i, c] > 0:
+              hl.atomic_max(n, [i], v[i, c])
+              hl.atomic_add(n, [i], one[c])
+  ```
+
+  With int32 10 in columns 0 to 63 of `v`, 20 in columns 128 to 191 and
+  zeros elsewhere, ones in `one` and zeros in `n`, each row of `n` should
+  end as 148. On a B200 with 4096 rows, the untuned config left 138 in up
+  to 22 of them in each of 50 launches.
+
+  Here the two halves of a tile take turns on the same elements.
+
+  ```python
+  for t in hl.grid(x.size(0) // 64):
+      for i in hl.tile(64, block_size=64):
+          seen = hl.zeros([i])
+          for k in hl.grid(late[i]):
+              seen = seen + v[(i.index + k * 4099) % 65536]
+          for j in hl.grid(lengths[i]):
+              old = hl.atomic_add(x, [64 * t + p[j, i]], 1)
+              out[t, j, i] = old + (seen < 0).to(torch.int32)
+  ```
+
+  `x` and `v` have 65536 elements, zeros and ones. `p[0]` holds 0 to 63 and
+  `p[1]` the same with the halves swapped, `lengths` a 2 for each element, and
+  `late` 300 for the second half, which so comes late. `out[:, 0]` should be
+  zero. On a B200, untuned, up to half of it was not in each of 50 launches.
+- Since: on `main` when the entry was added.
+- Why deferred: a refusal takes kernels that are right, such as one whose
+  branch `if c.index == 1:` sends one thread to both. The order takes a
+  branch that ends at the barrier and a second one on the same condition
+  for the rest, and in place of such a loop one that all threads run as
+  often as the longest. Both change every barrier in a branch or loop.
+- Pinned by: the code of the branches, by
+  `test/test_cute_loop_lengths.py::test_two_updates_where_no_barrier_can_stand_are_not_refused`,
+  and of a loop, by
+  `test/test_cute_loop_lengths.py::test_such_a_loop_that_needs_no_barrier_has_none`.
+
+## cute-store-in-a-loop-of-a-length-per-thread
+
+- Area: CuTe backend, a store in a `for` loop whose length differs from
+  thread to thread, or in a `while` loop, where several threads of a tile
+  store to one element and the value changes from iteration to iteration.
+  Also a store or an atomic in a `while` loop where several lanes of one
+  thread do so. The pass refuses some of these: an atomic that a `for` loop
+  inside the tile runs, and a store that two ordered rounds of such a loop
+  may make to one element.
+- What is wrong: the program makes the store of all elements once for each
+  iteration. The threads run the iterations at their own speed, so a slow
+  one can store its first value behind the last value of another.
+
+  ```python
+  for i in hl.grid(a.size(0)):
+      for c in hl.tile(64, block_size=64):
+          for k in hl.grid(lengths[c]):
+              a[i, 0] = k
+  ```
+
+  `a` has 512 rows, and `lengths` is 3 for the first half of the elements
+  and 1 for the second. Each row should end as 2. On a GB300, untuned, 291
+  to 465 rows ended as 0 in each of 50 launches. With 3 for all elements
+  all rows were right.
+
+  A thread runs a `while` loop to its end for one lane, and then for the
+  next one.
+
+  ```python
+  for i in hl.grid(8):
+      for c in hl.tile(8):
+          step = ids[0] * 0
+          while step < 2:
+              a[i, (c.index + step) % 8] = x[i, c] + 100 * step
+              step = step + 1
+  ```
+
+  Each element should end as its left neighbour in `x` plus 100. With
+  `ids[0] = 0` and int32 `x`, on a GB300, it did with 8 threads and not with
+  4, 2 or 1, in 20 of 20 launches each. `hl.atomic_xchg` in place of the
+  store is the same. With a `for` loop in place of the `while` loop these
+  configs are refused.
+- Since: on `main` when the entry was added.
+- Why deferred: a barrier in the loop would wait for the threads that have
+  left it. A refusal takes kernels that are right, such as one in which a
+  single thread runs the loop. The order takes a loop that all threads run
+  as often as the longest, each with its store under a condition, which
+  changes every such loop. For the lanes of a `while` loop the pass takes
+  the loop apart like a branch, and compares its statements once. To pair
+  its iterations takes the values that they carry.
+- Pinned by: none.
+
+## cute-barrier-pass-keeps-the-addresses-of-one-name
+
+- Area: CuTe backend, `add_thread_barriers`
+  (`helion/_compiler/cute/lane_loops/barriers.py`), for a device loop that
+  uses two names of one tensor, beside another access of it.
+- What is wrong: the pass takes the loop as one statement and keeps the
+  addresses of the last name only (`modelled`). Here it sees `x[t]` and not
+  the element through `alias`, and puts no barrier ahead of the loop.
+
+  ```python
+  alias = x[: x.size(0)]
+  for t in hl.tile(old.size(0), block_size=64):
+      step, seen = hl.zeros([t], dtype=torch.int32), hl.zeros([t])
+      while step < late[t]:
+          seen = seen + v[(t.index + step * 4099) % 65536]
+          step = step + 1
+      old[t] = x[t] + (seen < 0).to(torch.int32)
+      for _ in hl.grid(2):
+          hl.atomic_add(alias, [t.begin + (t.index - t.begin + 32) % 64], 1)
+          hl.atomic_add(x, [t], 1)
+  ```
+
+  All tensors have 65536 elements: int32 zeros in `x`, fp32 ones in `v`, and
+  in `late` 300 for the first half of each tile and zero for the rest, so
+  half of the threads come late. `old` should be zero. On a B200, untuned, up
+  to half of it was not in each of 50 launches. With `x` in place of `alias`
+  a barrier stands ahead of the loop, and all were right.
+- Since: on `main` when the entry was added.
+- Why deferred: with the addresses of both names, a kernel in which threads
+  wait for one another got a barrier that can hang it. And two names can be
+  compared only once both views are placed in their buffer
+  (cute-lane-loop-runs-accesses-lane-by-lane).
+- Pinned by: none.
 
 ## rolled-sweep-interleaves-overlapping-views
 
@@ -11385,9 +11635,10 @@ inputs with two seeds, six element layouts and three loop layouts.
 ## cute-cross-thread-reduction-under-a-per-thread-branch
 
 - Area: CuTe backend, a cross-thread reduction (warp shuffles or the
-  shared-memory two-stage combine), a scan over several warps or an
-  exchange through shared memory (`hl.split`) inside an `if` or `while`
-  that threads take differently, at every pid type. The warp shuffles also
+  shared-memory two-stage combine), a scan over several warps, an
+  exchange through shared memory (`hl.split`) or an atomic with one update
+  for the whole tile inside an `if` or `while` that threads take
+  differently, at every pid type. The warp shuffles and the atomic also
   inside a `for` loop that threads run a different number of times.
 - What is wrong: the `if` becomes a per-thread branch with the combine
   inside, so only threads whose element takes the branch reach it. The
@@ -11426,6 +11677,11 @@ inputs with two seeds, six element layouts and three loop layouts.
   For fp32 `w` of 8 x 4 at `block_sizes=[8]`, the loop holds
   `cute.arch.warp_reduction_sum` over the one warp of the block, and lanes
   with a zero in `ids` skip it. CPU render, not run on a GPU.
+
+  An atomic with one update for the tile is made by its first thread, or by
+  none if that thread skips it. With `if c.index == 1:` around
+  `hl.atomic_add(n, [i], 1)`, for `c` in `hl.tile(8)`, all of `n` stayed zero
+  on a B200.
 - Since: on `main` when the entry was added.
 - Why deferred: no pass proves that every thread of a warp or block
   reaches a combine, and `_every_thread_names_within` does not follow

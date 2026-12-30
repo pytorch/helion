@@ -1060,7 +1060,9 @@ def _guard_cute_atomic_expr(
         )
     )
     if broadcast:
-        _cute_broadcast_leader_value(state, result_var, target_dtype, leader_axes)
+        result_var = _cute_broadcast_leader_value(
+            state, result_var, target_dtype, leader_axes
+        )
     return expr_from_string(result_var)
 
 
@@ -1083,8 +1085,11 @@ def _cute_leader_broadcast_hazard(state: CodegenState) -> str | None:
 
 def _cute_broadcast_leader_value(
     state: CodegenState, value_var: str, dtype: str, leader_axes: set[int]
-) -> None:
-    """Give every thread the ``value_var`` of its leader along ``leader_axes``.
+) -> str:
+    """The name that holds, on every thread, the ``value_var`` of its leader along ``leader_axes``.
+
+    It is a new one: ``value_var`` is also assigned under a test of the thread, by which
+    the barrier pass takes it for a value of each thread's own.
 
     The leader writes the value into a shared-memory slot indexed by its
     linear thread id (its own coordinates, zero along the leader axes), a
@@ -1102,16 +1107,18 @@ def _cute_broadcast_leader_value(
         stride += f" * cutlass.Int32(cute.arch.block_dim()[{axis}])"
     slot = " + ".join(terms) or "cutlass.Int32(0)"
     buffer = state.device_function.new_var("_atomic_prev_smem")
+    result = state.device_function.new_var("_atomic_prev", dce=True)
     leader = _cute_leader_predicate(leader_axes)
     size = MAX_THREADS_PER_BLOCK
     for statement in (
         f"{buffer} = cute.make_tensor(cute.arch.alloc_smem({dtype}, {size}), ({size},))",
         f"if {leader}:\n    {buffer}[{slot}] = {value_var}",
         _CUTE_BLOCK_BARRIER,
-        f"{value_var} = {cute_unsigned_buffer_read(f'{buffer}[{slot}]', dtype)}",
+        f"{result} = {cute_unsigned_buffer_read(f'{buffer}[{slot}]', dtype)}",
         _CUTE_BLOCK_BARRIER,
     ):
         state.codegen.add_statement(statement_from_string(statement))
+    return result
 
 
 def _cute_tensor_index_leader_predicate(

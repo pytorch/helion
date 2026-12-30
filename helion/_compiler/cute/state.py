@@ -322,8 +322,9 @@ class CuteCodegenState:
     # emptied when the host wrapper does not bake the tensor layouts
     # (``CuteBackend.finalize_host_statements``).
     tma_l2_prefetches: list[ast.If] = dataclasses.field(default_factory=list)
-    # The loops that threads run a different number of times, and the branches that the
-    # tiles of a CTA take differently (``loop_lengths.py``).
+    # The loops that threads run a different number of times, the branches that the tiles
+    # of a CTA take differently, and whether one more barrier can hang the kernel
+    # (``loop_lengths.py``).
     divergent_calls: DivergentCalls | None = None
     uses_matmul: bool = False
     # Count declarations, not False-to-True transitions: an unrelated
