@@ -77,6 +77,7 @@ from ..flash_knobs import FLASH_BWD_TABLE_STEPS_KEY
 from ..flash_knobs import FLASH_BWD_TWO_CTA_KEY
 from ..flash_knobs import FLASH_EARLY_PROLOGUE_LOADS_KEY
 from ..flash_knobs import FLASH_LEGACY_E2E_CONFIG_KEYS
+from ..flash_knobs import FLASH_O_OVER_Q_KEY
 from ..flash_knobs import FLASH_ROW_SUM_SCHEDULE_KEY
 from ..flash_knobs import flash_legacy_e2e_params
 from ..flash_knobs import fold_flash_ws_inactive_values
@@ -1449,9 +1450,13 @@ def sm107_flash_leads(spec: ConfigSpec, seeds: Sequence[Config]) -> list[Config]
 
     At BF16 head width 128, compare flat and persistent launches of the
     dense two-CTA resident body. For causal attention the CLC body won at
-    short lengths. The stateful body with early loads and row sums
-    scheduled after the acquire won at 4096.
-    Keep the original launch first and the autotune-off default unchanged.
+    short lengths and the 16-head stateful body won at 4096 tokens.
+    At 4608 and 4864 tokens, the faster stateful schedule varied with batch
+    size. The eight-head schedule beat CLC at all four measured batch sizes,
+    so compare it with the 16-head schedule even in a two-trial search.
+    The sweep covered up to 8192 tokens. At longer lengths this order
+    holds wherever the locality heuristic still offers eight heads.
+    Keep the untuned default unchanged.
     """
     if spec.target_device_capability != (10, 7) or not spec.cute_flash_search_enabled:
         return []
@@ -1510,6 +1515,30 @@ def sm107_flash_leads(spec: ConfigSpec, seeds: Sequence[Config]) -> list[Config]
                     FLASH_ROW_SUM_SCHEDULE_KEY: "post_acquire",
                 },
             )
+            # At 36 or more 128-token KV tiles, compare the two stateful
+            # schedules first. Reuse the narrower seed only where the
+            # locality heuristic already offers it. Keep CLC for a third trial.
+            if facts.num_kv is not None and facts.num_kv >= 36 and len(leads) == 2:
+                clc, wide = leads
+                narrow = wide.config | {
+                    FLASH_CAUSAL_LPT_SWIZZLE_KEY: 8,
+                    FLASH_SOFTMAX_REGS_KEY: 152,
+                    FLASH_EARLY_PROLOGUE_LOADS_KEY: False,
+                }
+                for seed in seeds:
+                    if (
+                        seed.get(FLASH_CAUSAL_LPT_SWIZZLE_KEY)
+                        != narrow[FLASH_CAUSAL_LPT_SWIZZLE_KEY]
+                        or seed.get(FLASH_SOFTMAX_REGS_KEY)
+                        != narrow[FLASH_SOFTMAX_REGS_KEY]
+                    ):
+                        continue
+                    try:
+                        candidate = spec.normalized_config(seed)
+                    except (InvalidConfig, BackendUnsupported):
+                        continue
+                    if candidate.config == narrow:
+                        return [seed, wide, clc]
     elif not facts.is_causal and facts.standard_dense_output:
         for persistent in (False, True):
             add(
@@ -1521,6 +1550,40 @@ def sm107_flash_leads(spec: ConfigSpec, seeds: Sequence[Config]) -> list[Config]
                 {FLASH_PERSISTENT_KEY: persistent, FLASH_ROWMAX_KEY: "software"},
             )
     return leads
+
+
+def sm107_flash_kv_lead(spec: ConfigSpec, lead: Config) -> Config:
+    """Prefer a deeper KV pipeline for an SM107 stateful causal lead.
+
+    Reuse the query slots for output after the last QK read. Four stages
+    worked well for the eight-head schedule. Use five for the 16-head
+    schedule from 32 batch-heads. On smaller grids keep three, since
+    five lost at 16 batch-heads. Retain the original lead if the resolver
+    cannot realize exactly the two requested changes.
+    """
+    facts = spec.flash_facts
+    if not facts.is_causal or facts.num_kv is None or facts.num_kv < 32:
+        return lead
+    try:
+        # The locality seed may be sparse. Read its canonical values.
+        parent = spec.normalized_config(lead)
+        if parent.get(FLASH_SOFTMAX_LOWERING_KEY) != "resident_stateful":
+            return lead
+        width = parent.get(FLASH_CAUSAL_LPT_SWIZZLE_KEY)
+        if width == 8:
+            depth = 4
+        elif width == 16 and facts.num_bh is not None and facts.num_bh >= 32:
+            depth = 5
+        else:
+            return lead
+        requested = parent.config | {
+            FLASH_O_OVER_Q_KEY: True,
+            FLASH_KV_STAGE_KEY: depth,
+        }
+        candidate = spec.normalized_config(requested)
+    except (InvalidConfig, BackendUnsupported):
+        return lead
+    return candidate if candidate.config == requested else lead
 
 
 def prepare_config_generation_overrides(
