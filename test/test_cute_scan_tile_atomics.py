@@ -234,7 +234,7 @@ def _scatter_release(
 
 def _column_count_beside_copy(x: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
     """A column count that is uniform along the row lane loop: the placement
-    pass pins it to the first row lane, so it must stay a scalar atomic."""
+    pass pins it to the first row lane."""
     out = torch.empty_like(x)
     for tile_e, tile_f in hl.tile(x.shape):
         hl.atomic_add(counts, [tile_f], 1.0)
@@ -538,10 +538,10 @@ def test_vector_atomic_declines_unaligned_release_and_per_lane_sites() -> None:
     assert re.search(r"if v_\d+:\n\s+" + re.escape(SCALAR_ATOMIC), code), code
 
 
-def test_vector_atomic_declines_an_atomic_uniform_along_a_lane_loop() -> None:
-    # ``counts[tile_f]`` does not vary with the row lane loop; the lane-loop
-    # placement pins that atomic to the loop's first lane, which the flush
-    # protocol cannot express (it would reduce once per row iteration).
+def test_vector_atomic_uniform_along_a_lane_loop_runs_in_its_first_lane() -> None:
+    # ``counts[tile_f]`` does not vary with the row lane loop: the lane-loop
+    # placement pins its adds to the loop's first lane, where the packet
+    # (``atomic_packets.py``) stays.
     x = torch.randn(64, 128, dtype=torch.float32)
     counts = torch.zeros(128, dtype=torch.float32)
     code = _codegen(
@@ -551,9 +551,8 @@ def test_vector_atomic_declines_an_atomic_uniform_along_a_lane_loop() -> None:
         num_threads=[1, 32],
         cute_vector_widths=[1, 4],
     )
-    assert VECTOR_ATOMIC not in code
-    assert SCALAR_ATOMIC in code
-    assert "lane_0 == 0" in code, code
+    assert SCALAR_ATOMIC not in code, code
+    assert re.search(r"if lane_0 == 0:\n\s+" + re.escape(VECTOR_ATOMIC), code), code
 
 
 def _add_to_a_row_that_changes(

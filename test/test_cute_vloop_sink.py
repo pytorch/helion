@@ -401,14 +401,13 @@ def _column_sum_and_count(x: torch.Tensor, count: torch.Tensor) -> torch.Tensor:
     return out
 
 
-def test_a_one_block_atomic_flushes_as_a_vector_only_beside_a_sink(
+def test_a_one_block_atomic_adds_in_packets_with_and_without_a_sink(
     cpu_only: None,
 ) -> None:
-    """The wrapper the knob records for the sink also lets a one-block
-    tile's atomic flush its V lanes as one vector atomic, as an N-D tile's
-    always may.  Without a reduction to sink the knob-on code is the
-    knob-off code, scalar atomics included; beside a sunk column sum the
-    counter's atomic becomes a vector atomic."""
+    """The lanes of a one-block tile add in one vector atomic, as those of an
+    N-D tile do: without a reduction to sink the knob-on code is the knob-off
+    code.  Beside a column sum the counter's atomic becomes a vector atomic
+    where the sum is sunk; the lanes that hold a whole sum keep theirs."""
     with patch_target_facts(capability=(10, 0)):
         x = torch.empty(4096, dtype=torch.float32)
         code = _both(
@@ -418,7 +417,7 @@ def test_a_one_block_atomic_flushes_as_a_vector_only_beside_a_sink(
             num_threads=[128],
             cute_vector_widths=[4],
         )
-        assert "_cute_red_add_f32_vec(" not in code
+        assert "_cute_red_add_f32_vec(" in code
         columns = (torch.empty(3000, 512, dtype=torch.float32), torch.empty(512))
         code = _cpu_code(
             _column_sum_and_count,
@@ -1499,7 +1498,8 @@ def _two_rows_args(device: str, shared: bool = False) -> tuple[torch.Tensor, ...
 
 def _memory_order(loop: ast.For, bases: dict[str, str]) -> list[str]:
     """The loads, stores, atomics and barriers of ``loop``, line by line, with
-    their tensors (``bases``: those of the base pointers)."""
+    their tensors (``bases``: those of the base pointers).  ``packet_add`` is one
+    atomic add for all vector lanes."""
     found = []
     for node in ast.walk(loop):
         if not isinstance(node, ast.Call):
@@ -1508,9 +1508,11 @@ def _memory_order(loop: ast.For, bases: dict[str, str]) -> list[str]:
         access = match_packet_access(node)
         if kind == "sync_threads":
             found.append((node.lineno, "barrier"))
-        elif access is not None or kind.startswith("atomic"):
+        elif access is not None or kind.startswith(("atomic", "_cute_red_add_")):
             pointer = node.args[0] if access is None else access.pointer
             name = ast.unparse(pointer).lstrip("(").split(" ")[0].split(".")[0]
+            if kind.startswith("_cute_red_add_"):
+                kind = "packet_add"
             kind = kind if access is None else access.kind
             found.append((node.lineno, f"{kind} {bases.get(name, name)}"))
     return [text for _, text in sorted(found)]
@@ -1553,13 +1555,13 @@ def _memory_order(loop: ast.For, bases: dict[str, str]) -> list[str]:
             _add_ahead_of_a_load,
             False,
             "packet x, packet z",
-            "packet u, atomic_add y, packet u, flush out",
+            "packet u, packet_add y, packet u, flush out",
         ),
         (
             _add_ahead_of_a_load,
             True,
             "packet x",
-            "packet u, atomic_add y, packet u, packet z, flush out",
+            "packet u, packet_add y, packet u, packet z, flush out",
         ),
         (
             _acquire_ahead_of_a_load,

@@ -59,6 +59,7 @@ DEVICE_BODY_PASS_NAMES = [
     "bounded_cache_cache",
     "peel_vector_tails",
     "vectorize_affine_tile_lanes",
+    "pack_lane_adds",
     "merge_literal_offset_loads",
     "fuse_fp4_pair_dot",
     "merge_sibling_v_loops",

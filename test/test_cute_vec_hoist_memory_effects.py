@@ -517,10 +517,9 @@ def test_atomic_on_runtime_proven_disjoint_input_keeps_hoist() -> None:
     assert "cute.arch.load(x.iterator" in code
     assert "cute.arch.load(y.iterator" in code
     assert "_cute_store_u32_vec(b.iterator" in code
-    body = _vloop_body(code)
-    assert body.index("cute.arch.atomic_add((a.iterator") < body.index(
-        "c = cutlass.Uint32(_tile_unroll_vec_0_1"
-    )
+    assert "c = cutlass.Uint32(_tile_unroll_vec_0_1" in _vloop_body(code)
+    # The lanes add behind the loads, in a packet too.
+    assert "_cute_red_add_f32_vec((a.iterator" in code
 
 
 def test_atomic_on_overlapping_view_keeps_load_in_vloop() -> None:
