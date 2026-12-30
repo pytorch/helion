@@ -75,6 +75,7 @@ from ....utils import normalize_slice
 from ... import flat_gather_lane
 from ... import jam_grid_lanes
 from ... import target_facts
+from ...affine_vector_io import PACKET_DTYPES
 from ...analysis.elementwise_kernel import computes_each_element
 from ...analysis.match_common import node_tensor
 from ...cutedsl_compat import cp_async_supported
@@ -273,6 +274,7 @@ from ..search_surface import packet_tile_storage_order
 from ..search_surface import predicated_element_loads_offered
 from .cute_nest_storage import accesses_traced_tensors
 from .cute_nest_storage import addresses_are_traced
+from .cute_nest_storage import host_tensor_accesses
 from .cute_nest_storage import proven_apart
 
 log = logging.getLogger(__name__)
@@ -8670,7 +8672,7 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
         host_function = device_ir.host_function
         assert host_function is not None
         with host_function:
-            return integer if accesses_traced_tensors(env, device_ir) else None
+            return integer if accesses_traced_tensors(device_ir) else None
 
     @staticmethod
     def _tile_slab_loads(
@@ -17023,6 +17025,75 @@ def _tile_layout(seed: Config) -> tuple[str, ...]:
     )
 
 
+def _packs_an_uneven_tile(
+    env: CompileEnvironment, device_ir: DeviceIR, block_ids: Sequence[int]
+) -> bool:
+    """Whether a tile over ``block_ids``, flattened if they are several, takes packets
+    although its lanes do not divide its elements.  ``vectorize_affine_tile_lanes``
+    makes them, at Int32 offsets.  It leaves a loop alone that accesses a tensor of any
+    other dtype, such as ``torch.int64``, or one that a launch may have at another
+    address, and packs all of its stores or nothing.  A store has a packet if it steps
+    by one from lane to lane: over several axes one into the whole of a dense tensor,
+    not into the rows of ``out[:, :1021]``.  (Nor has one into a tensor that begins
+    between two packets, such as ``out[1:]``.  This does not look at the address, as no
+    start config of an even length does.)"""
+    from ...promote_output_axis import traced_tensor_test
+
+    accesses = host_tensor_accesses(device_ir)
+    if (
+        accesses is None
+        or device_ir.host_function is None
+        or env.index_dtype is not torch.int32
+    ):
+        return False
+    spec = env.config_spec
+    extents = tuple(
+        spec.block_sizes.block_id_lookup(block_id).size_hint for block_id in block_ids
+    )
+    dense = [
+        (block_id, math.prod(extents[axis + 1 :]))
+        for axis, block_id in enumerate(block_ids)
+    ]
+    stores = [fact for fact in spec.memory_op_facts if fact.kind == "store"]
+    accessed = collections.Counter(fact.tensor_name for fact in spec.memory_op_facts)
+
+    def steps_by_one(fact: MemoryOpFact) -> bool:
+        steps = [*zip(fact.subscript_block_ids, fact.subscript_strides, strict=True)]
+        if len(dense) == 1:
+            return dense[0] in steps
+        return steps == dense and fact.ndim == len(dense)
+
+    with device_ir.host_function:
+        return (
+            # (The last offset fits an Int32.)
+            math.prod(extents) < 1 << 31
+            and all(
+                tensor.dtype in PACKET_DTYPES for tensor in accesses.tensors.values()
+            )
+            and all(map(traced_tensor_test(), accesses.tensors.values()))
+            and bool(stores)
+            and all(map(steps_by_one, stores))
+            # (``x[i, j] = x[i, j] + 1`` over ``[1, 75]`` is refused if it is flattened.
+            # The address has no index of the first axis, ``offsets % 75`` alone, so
+            # the lanes at 0 and at 75 seem to update one element.)
+            and not (
+                extents[0] == 1
+                and any(accessed[store.tensor_name] > 1 for store in stores)
+            )
+            # (The flat offset takes fixed strides.  ``hl.specialize(x.shape)`` fixes the
+            # sizes of an argument alone: a later call can have other strides.)
+            and (
+                len(dense) == 1
+                or all(
+                    isinstance(tensor.stride(dim), int)
+                    or env.known_stride(tensor, dim) is not None
+                    for tensor in accesses.tensors.values()
+                    for dim in range(tensor.ndim)
+                )
+            )
+        )
+
+
 class CutePointwiseVecHeuristic(AutotunerHeuristic):
     """Seed config for PURE pointwise kernels (add, gelu, cast, ...).
 
@@ -17031,9 +17102,9 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
     with ``V`` sized to a 16-byte load (8 for 16-bit dtypes, 4 for fp32).
     A stride-one axis too small for ``NT * V`` elements shares the tile
     and threads with its flatten group, distributed from the innermost
-    axis outward. Odd inner extents also flatten when the total extent is
-    vector-divisible. Both flattened and N-D grids use the tile_unroll
-    vec-hoist protocol.
+    axis outward. Odd inner extents also flatten, and an odd total extent
+    leaves its last elements out of the packets. Both flattened and N-D grids
+    use the tile_unroll vec-hoist protocol.
 
     Fires on the presence of ``PointwiseElementwiseFact`` (built only in
     the absence of reduction/matmul/accumulator facts, so it never claws a
@@ -17107,7 +17178,7 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
         # tile adds its register tiles after them, and a kernel whose loads
         # all gather along its stride-1 axis its one-element tiles: those
         # take no packets, so they are planted whether or not the tile
-        # family, whose packets must divide the extent, has any seed.
+        # family, whose packets need a store that steps by one, has any seed.
         seeds = cls._tile_seed_configs(env, device_ir)
         for family in (
             cls._lane_gather_seed_configs(env, device_ir),
@@ -17341,8 +17412,7 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
         (``loads_gather_along``; a kernel with a direct load of the row
         streams it in packets and keeps its packet seeds) and one store lays
         out all the tiles, at every extent of that axis: a thread takes one
-        element, so nothing has to divide the row (the tile family's
-        packets must, and has no seed for a row of odd length).
+        element, so nothing has to divide the row.
 
         ResNet's padded 3x3 stride-2 max pooling over ``[512, 112, 112]``
         bf16 (better-benchmark's pointwise_ef561a2def29), kernel time in its
@@ -17495,7 +17565,7 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
             env, device_ir, vec_block, cls.NT * full_vec
         ):
             return []
-        # Power-of-two vector widths must divide the actual extent.
+        # A packet that divides the extent.  Where none does, see ``uneven`` below.
         vec = math.gcd(full_vec, extent)
         flatten_group = next(
             (
@@ -17520,19 +17590,40 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
         # Flatten when one axis cannot supply a full CTA of vector packets.
         narrow = fragments[vec_block].high < cls.NT * full_vec
         flatten = vec <= 1 or (flatten_group is not None and narrow and not index_group)
+        uneven = False
         tile_ids = [vec_block]
         if flatten:
-            if flatten_group is None:
+            if flatten_group is not None:
+                extent = math.prod(
+                    spec.block_sizes.block_id_lookup(bid).size_hint
+                    for bid in flatten_group.block_ids
+                )
+                vec = math.gcd(full_vec, extent)
+                if vec <= 1 and any(
+                    _cute_static_block_extent(env, bid) is None
+                    for bid in flatten_group.block_ids
+                ):
+                    # The flat offset below takes static sizes.
+                    return []
+                if narrow:
+                    tile_ids = list(flatten_group.block_ids)
+            elif len(candidates) > 1:
                 return []
-            extent = math.prod(
-                spec.block_sizes.block_id_lookup(bid).size_hint
-                for bid in flatten_group.block_ids
-            )
-            vec = math.gcd(full_vec, extent)
+            if vec <= 1:
+                # No packet divides an odd number of elements.  The tile stores
+                # whole packets and its last elements one by one
+                # (``CuteLaneState.uneven_tiles``).
+                uneven = _packs_an_uneven_tile(
+                    env,
+                    device_ir,
+                    [vec_block] if flatten_group is None else flatten_group.block_ids,
+                )
+                if not uneven:
+                    return []
+                spec.seeds_rest_on_addresses = True
+                vec = full_vec
             if vec <= 1:
                 return []
-            if narrow:
-                tile_ids = list(flatten_group.block_ids)
         bs_low = math.prod(fragments[bid].low for bid in tile_ids)
         bs_high = math.prod(fragments[bid].high for bid in tile_ids)
         nt, unroll = cls.NT, cls.UNROLL
@@ -17863,7 +17954,7 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
         plain_packets: list[dict[str, Any]] = []
         for threads in (128, 256):
             for packet_width in (4, 8):
-                if extent % packet_width or (
+                if (extent % packet_width and not uneven) or (
                     len(candidates) > 1 and packet_width > full_vec
                 ):
                     continue

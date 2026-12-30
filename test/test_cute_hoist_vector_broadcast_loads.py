@@ -951,9 +951,13 @@ def test_cuda_hoisted_broadcast_expr_chain_bit_exact() -> None:
         if expect_hoisted_rsqrt:
             assert code.count("cute.math.rsqrt") == 2
         else:
-            # Tail-masked ("lt") loads keep downstream rsqrt inside the loop.
+            # 8 lanes do not divide 13 * 37 * 49 elements.  Whole packets take both
+            # values of the rsqrt ahead of their loop.  The last elements have masked
+            # ("lt") loads, which keep it inside.
             assert "_hoist_" in code
-            assert code.count("cute.math.rsqrt") == 1
+            packets, last = code.split("        else:\n")
+            assert packets.count("cute.math.rsqrt") == 2
+            assert last.count("cute.math.rsqrt") == 1
         bound.compile_config(cfg)(a0, mean, var, weight, bias, out)
         # Compare bitwise against the same CuTe kernel without loop flattening
         # (same CuTe rsqrt/fma rounding, no broadcast hoisting) as well as close

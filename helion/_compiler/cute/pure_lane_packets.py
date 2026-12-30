@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 
 from .affine_vector_io import _Access
 from .affine_vector_io import _accesses
+from .affine_vector_io import _calls_lane_assembly
 from .affine_vector_io import _Decline
 from .affine_vector_io import _Vectorizer
 from .persistent_branch_vec import _binding_write_roots
@@ -34,6 +35,7 @@ if TYPE_CHECKING:
     from collections.abc import Set as AbstractSet
 
     from .cache_policy_loads import CachePolicy
+    from .state import UnevenTile
 
 _PACKET_GLOBALS = _GLOBALS | {"ir"}
 _PTX_ARITHMETIC = frozenset(
@@ -294,6 +296,7 @@ class _PacketVectorizer(_Vectorizer):
         packet_policies: Mapping[str, CachePolicy | None] | None = None,
         renames: Mapping[str, str] | None = None,
         fixed_bases: bool = False,
+        uneven_tiles: Mapping[str, UnevenTile] | None = None,
     ) -> None:
         super().__init__(
             body,
@@ -313,6 +316,7 @@ class _PacketVectorizer(_Vectorizer):
             packet_policies=packet_policies,
             renames=renames,
             fixed_bases=fixed_bases,
+            uneven_tiles=uneven_tiles,
         )
         self.read_counts = Counter(
             node.id
@@ -325,7 +329,7 @@ class _PacketVectorizer(_Vectorizer):
             for statement in body
         )
 
-    def accesses(self, body: list[ast.stmt]) -> list[_Access]:
+    def accesses(self, body: list[ast.stmt], lane: str) -> list[_Access]:
         return _accesses(body, _pure_packet_call)
 
     def memory_width(self, width: int, itemsize: int) -> int:
@@ -405,6 +409,19 @@ class _PacketVectorizer(_Vectorizer):
         if not self.candidate_loop(original):
             return None
         assert isinstance(original.target, ast.Name)
+        if original.target.id in self.uneven_tiles and not _calls_lane_assembly(
+            original
+        ):
+            # The affine vectorizer packs this loop alone.  This class checks an
+            # alignment that the other one proves, and the other one would then pack the
+            # element loop behind the check again, for a branch that nothing reaches:
+            #     if base + 3 < 1023 and base % 4 == 0:  packets
+            #     elif base + 3 < 1023:  packets
+            #     else:  elements
+            # A loop with ``hl.inline_asm_elementwise`` stays with this class: without
+            # ``cute_asm_packets`` the other one takes no assembly but rounded products
+            # such as ``mul.rn.bf16``.
+            return None
         writes = _binding_write_roots(original)
         inside = Counter(
             node.id
@@ -415,7 +432,7 @@ class _PacketVectorizer(_Vectorizer):
             return None
         available = {original.target.id}
         try:
-            sites = self.accesses(original.body)
+            sites = self.accesses(original.body, original.target.id)
             if sum(site.store for site in sites) != 1:
                 return None
             for statement in original.body:

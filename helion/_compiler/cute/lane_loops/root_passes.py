@@ -399,9 +399,7 @@ def sink_root_vector_loops(codegen: GenerateAST) -> None:
             # The static block sizes: the chunk-base proofs read their
             # factors.
             constexpr_values=static_constexpr_values(codegen),
-            # (An unversioned AOT bundle runs the code for arguments at any address.)
-            traced_tensors=launches_traced_tensors(codegen.device_function)
-            and not CompileEnvironment.current().config_spec.unversioned_aot_code,
+            traced_tensors=launches_traced_tensors(codegen.device_function),
         )
         cute_state.lanes.vloop_sink_unrolled = unrolled
     if not fired and cute_state.lanes.vloop_sink_shaped_code:

@@ -154,6 +154,7 @@ def test_generated_philox_callback_preserves_float_and_induction_kinds():
             cute_state=SimpleNamespace(
                 explicit_rng_seed_exprs={"cutlass.Int64(seed)"},
                 element_packet_policies={},
+                lanes=SimpleNamespace(uneven_tiles={}),
             ),
             codegen=SimpleNamespace(module_statements=[]),
         )

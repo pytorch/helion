@@ -342,16 +342,18 @@ class CuteFallbackTileHeuristic(AutotunerHeuristic):
     2.00 over 19).
 
     Not timed: the relative-position bias, whose benchmark target is not
-    run (another kernel of it faults on the device).  The recorded searches
+    run (another kernel of it faults on the device). The recorded searches
     of that kernel have no trial of the seed's form, a packet of the heads
     on each of 64 threads along the keys; their best configs keep the nest
     unflattened with 16 threads on the keys and 8 on the heads, and read
-    about 1/18 of the default config.  Nor any nest outside the benchmark:
-    a scan of plain pointwise nests found those with an odd extent without
-    a seed (1-D of four dtypes, 2-D of 32- and 64-bit integers).  The ones
-    that get a seed here have their threads where the floors put them, an
-    element to a thread, which two of the 24 kernels have timed (2.5 and
-    4.6, against 5.0 and 7.2 with the default config).
+    about 1/18 of the default config. Nor any nest outside the benchmark: a
+    scan of plain pointwise nests found those with an odd extent without a
+    seed if a tensor has none of the ``affine_vector_io.PACKET_DTYPES``,
+    such as one of bytes or of 64-bit integers (the others have
+    ``cute_pointwise_vec`` seeds). The ones that get a seed here have their
+    threads where the floors put them, an element to a thread, which two of
+    the 24 kernels have timed (2.5 and 4.6, against 5.0 and 7.2 with the
+    default config).
 
     No seed for a kernel that is not one nest of tiles with static extents,
     a thread and a vector slot on every axis and a load or a store along

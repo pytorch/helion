@@ -870,6 +870,17 @@ class CuteFlashState:
     flex_bwd_probed: bool = False
 
 
+@dataclasses.dataclass(frozen=True)
+class UnevenTile:
+    """A tile whose elements its vector lanes do not divide.  One over several axes has
+    a flat ``offset``, from which each lane makes ``indices`` into the ``extents``:
+    ``indices_1 = offsets_0_1 % 31`` and ``indices_0 = offsets_0_1 // 31``."""
+
+    offset: str | None = None
+    indices: tuple[str, ...] = ()
+    extents: tuple[int, ...] = ()
+
+
 @dataclasses.dataclass
 class CuteLaneState:
     """Lane loops, thread axes and the launch shape (``cute_state.lanes``)."""
@@ -936,6 +947,10 @@ class CuteLaneState:
     # The variables that tell whether a chunk of a rolled full slice lies inside
     # it (``LaneLoopContext.chunk_full_var``).
     whole_chunk_flags: set[str] = dataclasses.field(default_factory=set)
+    # The tiles whose elements their vector lanes do not divide, by lane variable.
+    # Such a tile stores whole packets and its last elements one by one, beside loads
+    # that may stay elements (``vectorize_affine_tile_lanes``).
+    uneven_tiles: dict[str, UnevenTile] = dataclasses.field(default_factory=dict)
     # Persistent-reduction lane loops walking several V-wide chunks per
     # thread, by lane variable: V.  The branch-local persistent vectorizer
     # places one packet per chunk in them.
