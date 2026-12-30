@@ -1025,6 +1025,7 @@ class FragmentControlFlow(FragmentContext):
             self.synchronize()
         incoming_pending = self.pending_local_atomics.copy()
         branches: list[list[ast.AST]] = []
+        arms: list[list[Fragment]] = [[], []]
         for side in range(2):
             if composed_tree is not None:
                 self.pending_local_atomics = incoming_pending.copy()
@@ -1061,6 +1062,7 @@ class FragmentControlFlow(FragmentContext):
                     )
                     assert isinstance(source, Fragment)
                     self.copy(source, target)
+                    arms[side].append(source)
                 self.held.pop()
             branches.append(body or [ast.Pass()])
         statement = statement_from_string(f"if {test}:\n    pass")
@@ -1075,4 +1077,5 @@ class FragmentControlFlow(FragmentContext):
         self.held.pop()
         if local_inputs is not None:
             self.held.pop()
+        merged = self.with_common_lengths(node, merged, arms)
         return [*merged, *merged]

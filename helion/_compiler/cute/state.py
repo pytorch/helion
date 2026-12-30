@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     from ...runtime.kernel import BoundKernel
     from ..compile_environment import CompileEnvironment
     from ..generate_ast import GenerateAST
+    from ..source_location import SourceLocation
     from ..tile_strategy import DeviceGridState
     from ..tile_strategy import DeviceLoopState
     from .attention_plan import AttentionScorePlan
@@ -284,6 +285,8 @@ class CuteEnvState:
     # turned behind a reader of a stored row, which had taken them to run upward: set by
     # ``generate_ast`` while it regenerates such a kernel (``LanesTurned``).
     turned_lane_loops: frozenset[tuple[int, int]] = frozenset()
+    # Views whose live layout was not proved while emitting this kernel.
+    physical_view_sites: frozenset[SourceLocation] = frozenset()
     # ``resident_while_plan``'s memo for the traced graphs, which live as
     # long as the environment (``cute/resident_while.py``).
     resident_while_plans: ResidentWhileMemo = dataclasses.field(default_factory=dict)
