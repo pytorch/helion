@@ -1029,7 +1029,8 @@ class GenerateAST(NodeVisitor, CodegenInterface):
         tile_strategy = getattr(self.device_function, "tile_strategy", None)
         if tile_strategy is None:
             return sizes
-        for strategy in getattr(tile_strategy, "strategies", []):
+        # Loops over one registered block size run on one strategy, listed for each.
+        for strategy in dict.fromkeys(getattr(tile_strategy, "strategies", [])):
             if strategy.thread_axes_used() <= 0:
                 continue
             base_axis = tile_strategy.thread_axis_for_strategy(strategy)

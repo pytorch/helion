@@ -733,6 +733,79 @@ def test_cuda_device_loops_of_three_roots_match_eager() -> None:
         torch.testing.assert_close(out.float(), ref, rtol=2e-2, atol=2e-1)
 
 
+@helion.kernel(backend="cute", static_shapes=True)
+def _three_fills(
+    x0: torch.Tensor,
+    x1: torch.Tensor,
+    x2: torch.Tensor,
+) -> None:
+    n = x0.size(0)
+    size = hl.register_block_size(4096)
+    for i in hl.tile(n, block_size=size):
+        x0[i] = 0
+    for i in hl.tile(n, block_size=size):
+        x1[i] = 0
+    for i in hl.tile(n, block_size=size):
+        x2[i] = 0
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _six_fills(
+    x0: torch.Tensor,
+    x1: torch.Tensor,
+    x2: torch.Tensor,
+    x3: torch.Tensor,
+    x4: torch.Tensor,
+    x5: torch.Tensor,
+) -> None:
+    n = x0.size(0)
+    size = hl.register_block_size(4096)
+    for i in hl.tile(n, block_size=size):
+        x0[i] = 0
+    for i in hl.tile(n, block_size=size):
+        x1[i] = 0
+    for i in hl.tile(n, block_size=size):
+        x2[i] = 0
+    for i in hl.tile(n, block_size=size):
+        x3[i] = 0
+    for i in hl.tile(n, block_size=size):
+        x4[i] = 0
+    for i in hl.tile(n, block_size=size):
+        x5[i] = 0
+
+
+def test_root_loops_over_one_block_ask_for_the_thread_axes_once_each() -> None:
+    """Each root loop asks for the thread axes of the launch. When the answer was put
+    together from all root loops each time, 128 zero fills took 13 s to render, and 4 s
+    since."""
+
+    def calls(kernel: helion.Kernel, roots: int) -> tuple[int, int]:
+        axis = TileStrategyDispatch.thread_axis_for_strategy
+        layout = TileStrategyDispatch._root_branches
+        with (
+            patch.object(
+                TileStrategyDispatch,
+                "thread_axis_for_strategy",
+                autospec=True,
+                side_effect=axis,
+            ) as axes,
+            patch.object(
+                TileStrategyDispatch,
+                "_root_branches",
+                autospec=True,
+                side_effect=layout,
+            ) as layouts,
+        ):
+            bound = cpu_bind(kernel, tuple(torch.empty(8192) for _ in range(roots)))
+            bound.to_code(bound.config_spec.default_config())
+        return axes.call_count, layouts.call_count
+
+    axes_of_three, layouts_of_three = calls(_three_fills, 3)
+    axes_of_six, layouts_of_six = calls(_six_fills, 6)
+    assert 0 < axes_of_six <= 2 * axes_of_three
+    assert 0 < layouts_of_six == layouts_of_three
+
+
 def test_a_sibling_loop_sits_above_its_reduction() -> None:
     """The rows and the columns that their amax reads take two thread axes.
     On one axis a thread would only compare the elements of a diagonal."""
