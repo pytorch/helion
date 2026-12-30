@@ -7713,6 +7713,36 @@ inputs with two seeds, six element layouts and three loop layouts.
   option had to agree.
 - Pinned by: none.
 
+## cute-transposed-copy-seed-lost-for-registered-blocks-of-one
+
+- Area: CuTe, the start configs of a transposed copy
+  (`CuteCoalescedTransposeCopyHeuristic`, `block_swizzle`) whose batch, `k` or
+  `q` block is registered as (1, 1), and its untuned default.
+- What is wrong: `get_seed_configs` names no size for such a block, and
+  `_seq_config_list` ends in `NotImplementedError`. `rank_compiler_seed_configs`
+  catches that, so the kernel loses these seeds, and the default with them, with
+  only a debug log. No value is wrong.
+
+  ```python
+  one = hl.register_block_size(1, 1)
+  two = hl.register_block_size(1, 1)
+  for g, k, r in hl.tile([768, 16, 32], block_size=[one, two, None]):
+      out[g, k, r, :] = x[g, r, k, :].transpose(1, 2)
+  ```
+
+  For int8 `x` of `[768, 32, 16, 16]` the default stores without the rewrite.
+  With `block_size=[1, 1, None]` it has 32 rows in 32 threads, 8 tiles a block
+  and the rewrite (bound on a CPU at `main` 93d5a17b6). Over 60 random
+  copies of 3 to 48 MB on an H100, tensors that start at a 16-byte boundary run
+  at 2.02x with the seed as their default.
+- Since: on `main` when the entry was added.
+- Why deferred: The repair, a size of 1 for these blocks, changes the default.
+  Where a tensor starts one element behind such a boundary, the rewrite does not
+  run, and the ordinary body runs in its layout: 0.72x over the same 60 copies,
+  and 200 to 3,461 us in the worst. Literal blocks of 1 have that today (0.64x).
+  So the default needs a layout for these tensors first, with timings.
+- Pinned by: none.
+
 ## ref-eager-block-sized-accumulator-beside-a-clipped-tile
 
 - Area: Ref-eager mode (`HELION_INTERPRET=1`, `helion.RefMode.EAGER`),

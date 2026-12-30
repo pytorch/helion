@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import pytest
 import torch
 
@@ -14,6 +16,9 @@ from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import gb300_target
 import helion.language as hl
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 pytestmark = pytest.mark.cpu_only
 
@@ -324,6 +329,45 @@ def test_negative_guards_reject_e5m2_and_shifted_origin() -> None:
             helion.Config(**{**seed_p.config, "pid_type": "persistent_blocked"})
         )
         assert "_cute_ctc_stg_u32x4(" not in bk_p.to_code(pers_cfg)
+
+
+def _swizzle_batches(x: torch.Tensor, out: torch.Tensor, one: int) -> None:
+    batch = hl.register_block_size(one, one)
+    for g, k, r in hl.tile([3, 16, 32], block_size=[batch, 1, None]):
+        out[g, k, r, :] = x[g, r, k, :].transpose(1, 2)
+
+
+def _swizzle_planes(x: torch.Tensor, out: torch.Tensor, one: int) -> None:
+    plane = hl.register_block_size(one, one)
+    for k, r in hl.tile([16, 32], block_size=[1, None]):
+        for q in hl.tile(4, block_size=plane):
+            out[k.id, r, q.id, :] = x[q.begin, r, k.id, :]
+
+
+@pytest.mark.parametrize(
+    ("fn", "shapes"),
+    [
+        (_swizzle_batches, ((3, 32, 16, 16), (3, 16, 32, 16))),
+        (_swizzle_planes, ((4, 32, 16, 4), (16, 32, 4, 4))),
+    ],
+)
+def test_block_swizzle_takes_tiles_of_one_element(
+    fn: Callable[[torch.Tensor, torch.Tensor, int], None],
+    shapes: tuple[tuple[int, ...], ...],
+) -> None:
+    """The rewritten body copies one batch in a block and every plane. With tiles of 4
+    batches the launch has no blocks for the others, and it once left two of three out."""
+    args = (*(torch.empty(shape, dtype=torch.uint8) for shape in shapes), 1)
+    kernel = helion.kernel(fn, backend="cute", static_shapes=True)
+    with gb300_target(), forbid_cuda_work():
+        bound = cpu_bind(kernel, args)
+        for size in (1, 4):
+            # The block registered as (1, 1) comes first.
+            config = helion.Config(
+                block_sizes=[size, 32], num_threads=[1, 32, 1], cute_tiles_per_block=8
+            )
+            source = bound.to_code(config)
+            assert ("_cute_ctc_stg_u32x4(" in source) is (size == 1)
 
 
 @pytest.mark.cuda
