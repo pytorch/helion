@@ -52,6 +52,8 @@ from helion._compat import requires_torch_version
 from helion._compat import shape_env_size_hint
 from helion._compat import supports_torch_compile_fusion
 from helion._compat import supports_torch_compile_template_lowering
+from helion._compiler._dynamo.config_digest import CONFIGS_AND_SETTINGS
+from helion._compiler._dynamo.config_digest import configs_and_settings
 from helion._compiler._dynamo.storage_guards import guard_other_frame_inputs
 from helion._compiler._dynamo.storage_guards import guarded_spans_separate
 from helion._compiler._dynamo.storage_guards import tensor_argument_source
@@ -2435,6 +2437,7 @@ def _infer_output_spec(
             _HOST_SEMANTIC_FINGERPRINT: host_semantic_fingerprint,
             _HOST_SEMANTIC_INPUT_NORMALIZATION: host_semantic_input_normalization,
             _REQUIRES_ISOLATED_LOWERING: requires_isolated_lowering,
+            CONFIGS_AND_SETTINGS: configs_and_settings(kernel),
         }
         if _capture_device_host_alias_writes(
             bound, args, mutated_inputs, spec=resultless
@@ -2650,6 +2653,7 @@ def _infer_output_spec(
         _HOST_SEMANTIC_FINGERPRINT: host_semantic_fingerprint,
         _HOST_SEMANTIC_INPUT_NORMALIZATION: host_semantic_input_normalization,
         _REQUIRES_ISOLATED_LOWERING: requires_isolated_lowering,
+        CONFIGS_AND_SETTINGS: configs_and_settings(kernel),
     }
     if repeated_results:
         returning["repeated_outputs"] = repeated_results

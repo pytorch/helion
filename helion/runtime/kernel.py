@@ -2999,7 +2999,9 @@ class Kernel(Generic[_R]):
         # They have a lock of their own: a lowering of Inductor asks for one with
         # Dynamo's compile lock held, for which an eager bind may wait that holds
         # ``_bind_lock``.
-        self._fresh_selections: OrderedDict[Hashable, Config] = OrderedDict()
+        self._fresh_selections: OrderedDict[Hashable, tuple[Config, bool]] = (
+            OrderedDict()
+        )
         self._fresh_selections_lock = threading.Lock()
         self._warned_fresh_selection = False
         self._warned_uncovered_specializations: set[str] = set()
@@ -6102,8 +6104,9 @@ class Kernel(Generic[_R]):
 
             for bound_kernel, compiled in selected:
                 bound_kernel.compile_config(compiled)
+            set_aside = force and self._selects_given_config()
             for bound_kernel, compiled in selected:
-                bound_kernel.set_config(compiled)
+                bound_kernel._install_config(compiled, was_set=set_aside)
         for bound_kernel, selection_key in fresh_bounds:
             bound_kernel._remember_fresh_selection(selection_key)
         return returned
@@ -6383,6 +6386,15 @@ class Kernel(Generic[_R]):
         the configs aside."""
         return not (force or self.settings.force_autotune) and bool(self.configs)
 
+    def _has_a_set_config(self) -> bool:
+        """Whether calls can run a config that is not the kernel's own: one from
+        ``set_config``, or from a search that set the given configs aside."""
+        with self._fresh_selections_lock:
+            selections = [*self._fresh_selections.values()]
+        bounds = list(self._bound_kernels.values())
+        in_place = [bound._config_in_place for bound in bounds]
+        return any(was_set for _, was_set in [*selections, *in_place])
+
     def reset(self) -> None:
         """
         Clears the cache of bound kernels, meaning subsequent calls will
@@ -6538,7 +6550,10 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         except RecursionError as error:
             raise kernel._endless_read(error) from error
         self._run: Callable[..., _R] | None = None
-        self._config: Config | None = None
+        # The config in place, and whether the application set it past the kernel's own
+        # ones (``Kernel._has_a_set_config``).  One attribute, so that a reader in
+        # another thread gets both of one call.
+        self._config_in_place: tuple[Config | None, bool] = (None, False)
         self._compiler_seed_specialization_extractors: tuple[
             _CompilerSeedSpecializationExtractor, ...
         ] = ()
@@ -7816,45 +7831,46 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
     def _remember_fresh_selection(self, key: Hashable | None) -> None:
         from ..autotuner.base_cache import should_skip_cache
 
-        if self._config is None or should_skip_cache():
+        config, was_set = self._config_in_place
+        if config is None or should_skip_cache():
             return
         if key is None:
             if self.env.requires_fresh_binding or self.env.has_opaque_fragment_inputs:
                 self._warn_fresh_selection()
             return
-        if _immutable_fragment_key(self._config.config) is None:
+        if _immutable_fragment_key(config.config) is None:
             self._warn_fresh_selection()
             return
         with self.kernel._fresh_selections_lock:
             if self._reset_generation != self.kernel._reset_generation:
                 return
             selections = self.kernel._fresh_selections
-            selections[key] = copy.deepcopy(self._config)
+            selections[key] = copy.deepcopy(config), was_set
             selections.move_to_end(key)
             if len(selections) > _FRESH_SELECTION_CACHE_SIZE:
                 selections.popitem(last=False)
 
-    def _retained_fresh_selection(self) -> Config | None:
+    def _retained_fresh_selection(self) -> tuple[Config | None, bool]:
+        """What ``_remember_fresh_selection`` kept, as ``_config_in_place`` has it."""
         from ..autotuner.base_cache import should_skip_cache
 
+        nothing = None, False
         if self.settings.force_autotune or should_skip_cache():
-            return None
+            return nothing
         key = self._fresh_selection_key
         if key is None:
-            return None
+            return nothing
         with self.kernel._fresh_selections_lock:
             if self._reset_generation != self.kernel._reset_generation:
-                return None
+                return nothing
             selections = self.kernel._fresh_selections
-            config = selections.get(key)
-            if config is not None:
-                selections.move_to_end(key)
-                config = copy.deepcopy(config)
-        if config is not None and self.env.backend.can_reuse_autotune_result(
-            self.config_spec, config
-        ):
-            return config
-        return None
+            if key not in selections:
+                return nothing
+            selections.move_to_end(key)
+            config, was_set = copy.deepcopy(selections[key])
+        if self.env.backend.can_reuse_autotune_result(self.config_spec, config):
+            return config, was_set
+        return nothing
 
     def autotune(
         self,
@@ -7898,9 +7914,11 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         # (``_extend_descriptor_specializations``), which code generation
         # reads as well.
         with self._compiling_for(normalized_args):
-            if not force and (config := self._retained_fresh_selection()) is not None:
-                self.set_config(config)
-                return config
+            if not force:
+                config, was_set = self._retained_fresh_selection()
+                if config is not None:
+                    self._install_config(config, was_set=was_set)
+                    return config
             ephemeral = self.env.backend.make_ephemeral_cache()
             ctx = ephemeral if ephemeral is not None else contextlib.nullcontext()
             try:
@@ -7926,7 +7944,8 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             else:
                 if ephemeral is not None:
                     self.env.backend.finalize_ephemeral_cache(self, config)
-                self.set_config(config)
+                set_aside = force and self.kernel._selects_given_config()
+                self._install_config(config, was_set=set_aside)
                 self._remember_fresh_selection(selection_key)
                 return config
         # Past the handler, which holds what the failed search allocated.
@@ -7970,10 +7989,23 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         Args:
             config: The configuration to set.
         """
+        self._install_config(config, was_set=True)
+
+    @property
+    def _config(self) -> Config | None:
+        return self._config_in_place[0]
+
+    @_config.setter
+    def _config(self, config: Config | None) -> None:
+        self._config_in_place = config, config is not None
+
+    def _install_config(self, config: ConfigLike, *, was_set: bool = False) -> None:
+        """``set_config`` for Helion's own calls, which install the kernel's own config or
+        what a search found."""
         requested_config = config
         config = self._normalize_config(config)
         self._run = self.env.backend.guard_launches(self, self.compile_config(config))
-        self._config = config
+        self._config_in_place = config, was_set
         repro_config = (
             requested_config
             if isinstance(requested_config, StructuralConfig)
@@ -8812,9 +8844,12 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         """
         if self._config is not None:
             return  # Already have a config
-        if (config := self._retained_fresh_selection()) is not None:
-            self.set_config(config)
-        elif (config := self._implicit_config()) is not None:
+        config, was_set = self._retained_fresh_selection()
+        if config is not None:
+            self._install_config(config, was_set=was_set)
+        elif self._config is not None:
+            return  # From another thread, whose set_config() stays one.
+        elif (config := self._user_provided_config()) is not None:
             with measure("BoundKernel.set_config"):
                 self._set_implicit_config(config)
         else:
@@ -8826,7 +8861,7 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         default. A backend that allows falling back even from that default
         uses the autotuning reference instead. Never retry an explicit config."""
         try:
-            self.set_config(config)
+            self._install_config(config)
         except (exc.InvalidConfig, exc.BackendUnsupported) as error:
             if not (
                 self.kernel._fixed_config_kind() == "default"
@@ -8845,7 +8880,7 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             log.warning(
                 f"The default config failed to compile ({error}); using:\n\t{decorator}"
             )
-            self.set_config(reference)
+            self._install_config(reference)
 
     # pyrefly: ignore [bad-return]
     def run_ref(self, *args: object) -> _R:
@@ -8879,16 +8914,17 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         """
         if self.env.requires_fresh_binding:
             rebound = self.kernel.bind(args)
+            config, was_set = self._config_in_place
             if not rebound.env.requires_fresh_binding:
                 # This specialization can be shared with ordinary kernel calls.
                 # Its own selected config must survive a call through a fresh bound.
-                if rebound._config is None and self._config is not None:
-                    rebound.set_config(self._config)
+                if rebound._config is None and config is not None:
+                    rebound._install_config(config, was_set=was_set)
                 return rebound(*args)
-            if self._config is not None:
+            if config is not None:
                 # Preserve explicit set_config/autotune choices, but compile
                 # them against the new trace rather than copying its launcher.
-                rebound.set_config(self._config)
+                rebound._install_config(config, was_set=was_set)
             return rebound._call_with_bound_args(*args)
         return self._call_with_bound_args(*args)
 
@@ -8972,8 +9008,8 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                     return rebound(*args)
                 if self._run is None:
                     if is_ref_mode_enabled(self.kernel.settings):
-                        if (config := self._implicit_config()) is not None:
-                            self._config = config
+                        if self._config is None:
+                            self._config_in_place = self._user_provided_config(), False
                         return self.run_ref(*args)
                     # With the defaults that the call leaves out: the
                     # extractors of the signature read by position.

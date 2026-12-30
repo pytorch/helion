@@ -1,18 +1,51 @@
 from __future__ import annotations
 
+from collections import UserList
+from collections import defaultdict
+import enum
+import functools
+import math
+import os
+from unittest.mock import NonCallableMagicMock
+from unittest.mock import patch
+
+import numpy as np
 import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.symbolic_shapes import DimDynamic
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 import helion
+from helion._compiler._dynamo import config_digest
+from helion._compiler._dynamo.variables import infer_output_spec
 from helion._testing import DEVICE
 from helion._testing import RefEagerTestBase
 from helion._testing import TestCase
+from helion._testing import cpu_render_target
 from helion._testing import onlyBackends
 from helion._testing import skipIfPallas
 from helion._testing import skipIfRefEager
 import helion.language as hl
+from helion.runtime.kernel import BoundKernel
+
+
+class _Warps(enum.IntEnum):
+    TWO = 2
+    FOUR = 4
+
+
+class _Sizes(list):
+    """A list of the user's own class."""
+
+
+class _Name(str):
+    """A string of the user's own class."""
+
+    __slots__ = ()
+
+
+class _Count(int):
+    """An integer of the user's own class."""
 
 
 @onlyBackends(["triton", "cute"])
@@ -165,8 +198,6 @@ class TestInferFakeImpl(TestCase):
 
     @skipIfRefEager("infer_output_spec requires host_function")
     def test_infer_output_spec_remaps_symbols(self):
-        from helion._compiler._dynamo.variables import infer_output_spec
-
         k = helion.kernel(static_shapes=False, autotune_effort="none")(_k_add)
         (x, y), mode = _make_backed_fake_tensors((7, 13), (7, 13))
         with mode:
@@ -182,9 +213,290 @@ class TestInferFakeImpl(TestCase):
                 self.assertIs(out_s.node.shape_env, inp_s.node.shape_env)
 
     @skipIfRefEager("infer_output_spec requires host_function")
-    def test_infer_output_spec_multi_output(self):
-        from helion._compiler._dynamo.variables import infer_output_spec
+    def test_the_spec_differs_with_the_configs_and_settings(self):
+        defaults = {
+            "autotune_config_overrides": {},
+            "autotune_effort": "quick",
+            "autotune_force_persistent": False,
+            "fast_math": False,
+            "force_autotune": False,
+        }
 
+        def spec(**options):
+            kernel = helion.kernel(_k_add, static_shapes=True, **defaults | options)
+            x = torch.zeros(8, 8)
+            return infer_output_spec(kernel, (x, x))
+
+        def check(atol):
+            return helion.autotuner.AccuracyCheck(atol=atol, rtol=0.0)
+
+        def tuner(*args, **kwargs):
+            raise NotImplementedError
+
+        a, b = helion.Config(block_sizes=[2, 4]), helion.Config(block_sizes=[4, 4])
+        specs = [
+            spec(),
+            spec(config=a),
+            spec(config=b),
+            spec(configs=[a, b]),
+            spec(configs=[b, a]),
+            spec(autotune_config_overrides={"block_sizes": [2, 4]}),
+            spec(autotune_effort="none"),
+            spec(autotune_force_persistent=True),
+            spec(autotune_baseline_accuracy_check_fn=check(1e-2)),
+            spec(autotune_baseline_accuracy_check_fn=check(1e-3)),
+            spec(config=a, autotuner_fn=tuner),
+            spec(fast_math=True),
+        ]
+        for variable in (
+            "HELION_AOT_MODE",
+            "HELION_CUTE_FLASH_E2E_OFFSET",
+            "HELION_DISABLE_MERGE_VLOOPS",
+        ):
+            with patch.dict(os.environ, {variable: "this test's"}):
+                specs.append(spec())
+        with patch.object(config_digest, "helion_key", lambda: "another Helion"):
+            specs.append(spec())
+        for i, one in enumerate(specs):
+            assert all(one != other for other in specs[:i])
+
+    @skipIfRefEager("infer_output_spec requires host_function")
+    def test_the_spec_is_the_same_in_every_process(self):
+        def spec(kernel):
+            x = torch.zeros(8, 8)
+            return infer_output_spec(kernel, (x, x))
+
+        def kernel(config=None, **settings):
+            return helion.kernel(
+                _k_add,
+                static_shapes=True,
+                config=config,
+                force_autotune=False,
+                **settings,
+            )
+
+        def of_options(**options):
+            return spec(kernel(helion.Config(**options)))
+
+        # Another seed, and an equal check.
+        one, other = (
+            kernel(
+                autotune_random_seed=seed,
+                autotune_baseline_accuracy_check_fn=helion.autotuner.AccuracyCheck(
+                    atol=1e-2, rtol=0.0
+                ),
+            )
+            for seed in range(2)
+        )
+        assert spec(one) == spec(other)
+        # A search can change these.
+        one.settings.autotune_precompile = None
+        one.settings.autotune_compile_timeout += 1
+        one.settings.autotune_benchmark_subprocess = False
+        assert spec(one) == spec(other)
+        # The same config, with its options in another order.
+        options = [("block_sizes", [np.int64(4), 4]), ("num_warps", np.int64(4))]
+        one, other = (
+            helion.Config.from_dict(dict(o)) for o in (options, options[::-1])
+        )
+        assert spec(kernel(one)) == spec(kernel(other))
+        # Each made twice, as by two processes.
+        specs = [
+            [
+                of_options(num_warps=_Warps.TWO),
+                of_options(num_warps=_Warps.FOUR),
+                of_options(pid_type=np.str_("flat")),
+                of_options(block_sizes=torch.Size([2, 4])),
+                of_options(factor=math.nan),
+                of_options(factor=-math.nan),
+                of_options(factor=np.int8(0)),
+                of_options(factor=np.int16(0)),
+                of_options(factor={2: "a", 4: "b"}),
+                of_options(factor={4: "b", 2: "a"}),
+            ]
+            for _ in range(2)
+        ]
+        assert specs[0] == specs[1]
+        assert all(one not in specs[0][:i] for i, one in enumerate(specs[0]))
+
+    def test_an_unknown_setting_counts_by_whether_there_is_one(self):
+        def digest(**options):
+            defaults = {"autotune_effort": "quick", "force_autotune": False}
+            kernel = helion.kernel(_k_add, **defaults | options)
+            return config_digest.configs_and_settings(kernel)
+
+        a, b = helion.Config(num_warps=2), helion.Config(num_warps=4)
+        check = helion.autotuner.AccuracyCheck(atol=1e-2, rtol=0.0)
+        for name, one, other in (
+            ("autotune_baseline_fn", torch.add, torch.sub),
+            ("autotune_baseline_accuracy_check_fn", check.__call__, lambda a, b: None),
+            ("autotune_benchmark_fn", lambda *args: [], lambda *args: [1.0]),
+            ("autotune_config_filter", lambda config: config, lambda config: None),
+            ("autotune_seed_configs", UserList([a]), UserList([b])),
+        ):
+            one, other = {name: one}, {name: other}
+            for configs in (None, [a, b]):
+                assert digest(**one, configs=configs) == digest(
+                    **other, configs=configs
+                )
+                assert digest(**one, configs=configs) != digest(configs=configs)
+            if name != "autotune_seed_configs":
+                # Nothing calls it.
+                assert digest(**one, config=a) == digest(config=a)
+        assert digest(autotune_baseline_accuracy_check_fn=check, config=a) == digest(
+            config=a
+        )
+
+    def test_what_only_logs_is_not_in_the_digest(self):
+        def digest(**settings):
+            settings |= {"autotune_effort": "quick", "ref_mode": helion.RefMode.OFF}
+            return config_digest.configs_and_settings(helion.kernel(_k_add, **settings))
+
+        for name, one, other in (
+            ("autotune_log", "job_1.csv", "job_2.csv"),
+            ("autotune_log_details", False, True),
+            ("autotune_log_level", 0, 20),
+            ("autotune_log_search_space", False, True),
+            ("autotune_log_search_space_path", "job_1.json", "job_2.json"),
+            ("autotune_log_search_space_verbose", False, True),
+            ("autotune_progress_bar", False, True),
+            ("print_output_code", False, True),
+            ("print_repro", False, True),
+        ):
+            assert digest(**{name: one}) == digest(**{name: other}), name
+
+        def digest_under(name, value):
+            with patch.dict(os.environ, {name: value}):
+                return digest()
+
+        for name in (
+            "HELION_AOT_VERBOSE",
+            "HELION_AUTOTUNER_TRITON_FAILURE_DUMP_DIR",
+            "HELION_CUTE_LAUNCH_SHAPE_LOG",
+        ):
+            assert digest_under(name, "1") == digest_under(name, "2"), name
+        name = "HELION_CUTE_MMA_IMPL"
+        assert digest_under(name, "1") != digest_under(name, "2")
+
+    def test_an_object_in_a_config_is_for_one_compile(self):
+        class Auto(enum.Enum):
+            AUTO = "auto"
+
+            def __index__(self):
+                return 2
+
+        class AutoStr(str, enum.Enum):
+            AUTO = "auto"
+
+            def __index__(self):
+                return 2
+
+        with_itself = helion.Config(num_warps=2)
+        with_itself.config["factor"] = [with_itself]
+        for config in (
+            helion.Config(factor=object()),
+            helion.Config(num_warps=Auto.AUTO),
+            helion.Config(num_warps=AutoStr.AUTO),
+            helion.Config(block_sizes=_Sizes([2, 4])),
+            helion.Config(num_warps=_Count(2)),
+            with_itself,
+        ):
+            kernel = helion.kernel(_k_add, config=config, force_autotune=False)
+            digests = [config_digest.configs_and_settings(kernel) for _ in range(2)]
+            assert digests[0] != digests[1]
+
+        # Among the settings it counts as one, and what is beside it by its value. So does
+        # a value of a subclass.
+        def digest(**overrides):
+            precision = overrides.pop("precision", "tf32")
+            as_mapping = overrides.pop("as_mapping", dict)
+            kernel = helion.kernel(
+                _k_add,
+                autotune_effort="quick",
+                force_autotune=False,
+                dot_precision=precision,
+                autotune_config_overrides=as_mapping(overrides),
+                autotune_seed_configs=with_itself,
+            )
+            return config_digest.configs_and_settings(kernel)
+
+        settings = (
+            {"num_warps": Auto.AUTO, "factor": 2},
+            {"num_warps": Auto.AUTO, "factor": 3},
+            {"factor": 2},
+            {"num_warps": _Count(2)},
+            {"num_warps": _Count(4)},
+            {"block_sizes": _Sizes([2, 4])},
+            {"block_sizes": _Sizes([4, 4])},
+            {"as_mapping": functools.partial(defaultdict, int), "factor": 2},
+            {"as_mapping": functools.partial(defaultdict, int), "factor": 3},
+            {"precision": _Name("tf32")},
+            {"precision": _Name("ieee")},
+        )
+        digests = [digest(**one) for one in settings]
+        assert digests == [digest(**one) for one in settings]
+        assert len(set(digests)) == len(digests)
+        # An object of another class that says it is an int counts as an object.
+        claims_int = NonCallableMagicMock(spec=int)
+        assert digest(num_warps=claims_int) == digest(num_warps=Auto.AUTO)
+
+    @skipIfRefEager("infer_output_spec requires host_function")
+    def test_no_process_finds_the_code_of_a_config_that_was_set(self):
+        x = torch.zeros(8, 8)
+        a, b = helion.Config(block_sizes=[2, 4]), helion.Config(block_sizes=[4, 4])
+
+        def is_shared(kernel):
+            specs = [infer_output_spec(kernel, (x, x)) for _ in range(2)]
+            return specs[0] == specs[1]
+
+        with (
+            cpu_render_target(),
+            patch.object(BoundKernel, "compile_config", lambda *_: lambda *_: None),
+        ):
+            for configs in ([a], [a, b], None):
+                kernel = helion.kernel(
+                    _k_add,
+                    static_shapes=True,
+                    configs=configs,
+                    autotune_effort="quick",
+                    force_autotune=False,
+                )
+                bound = kernel.bind((x, x))
+                spec = infer_output_spec(kernel, (x, x))
+
+                def search(*args, bound=bound, **kwargs):
+                    # As a tuner of the user may try a config.
+                    bound.set_config(a)
+                    return b
+
+                with patch.object(bound.env.backend, "autotune", search):
+                    # The call runs the kernel's own config, or the one that is faster.
+                    kernel(x, x)
+                    assert bound._config is not None
+                    assert infer_output_spec(kernel, (x, x)) == spec
+                    bound.set_config(b)
+                    assert not is_shared(kernel)
+                    # What the search finds takes its place.
+                    bound.autotune((x, x), force=False)
+                    assert infer_output_spec(kernel, (x, x)) == spec
+                    # This search sets the given configs aside, if there are any.
+                    bound.autotune((x, x), force=True)
+                    assert is_shared(kernel) == (configs is None)
+
+                # Another thread's, while a first call looks for a config.
+                kernel.reset()
+                bound = kernel.bind((x, x))
+
+                def set_meanwhile(bound=bound):
+                    bound.set_config(b)
+                    return None, False
+
+                with patch.object(bound, "_retained_fresh_selection", set_meanwhile):
+                    kernel(x, x)
+                assert not is_shared(kernel)
+
+    @skipIfRefEager("infer_output_spec requires host_function")
+    def test_infer_output_spec_multi_output(self):
         k = helion.kernel(static_shapes=False, autotune_effort="none")(_k_add_scale)
         (x, y), mode = _make_backed_fake_tensors((7, 13), (7, 13))
         with mode:

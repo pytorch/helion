@@ -1346,7 +1346,8 @@ class TestPreparedCall(RefEagerTestDisabled, TestCase):
                     pool.submit(bound._remember_fresh_selection, None).result(timeout=2)
                 with patch.object(type(bound), "_fresh_selection_key", "key"):
                     selection = pool.submit(bound._retained_fresh_selection)
-                    self.assertEqual(selection.result(timeout=2), bound._config)
+                    kept = selection.result(timeout=2)
+                    self.assertEqual(kept, bound._config_in_place)
             finally:
                 release_lock.set()
             holder.result(timeout=5)
