@@ -554,55 +554,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   measurements.
 - Pinned by: none.
 
-## staged-load-offer-splits-autotune-multi-by-shape
-
-- Area: CuTe search space field `cute_staged_load`
-  (`transposed_load_sites`) and `Kernel.autotune_multi`, for
-  static-shape transposing kernels.
-- What is wrong: `transposed_load_sites` compares stride-1 tiles of a
-  load and a store. These sets are equal where every dim but one has
-  size 1, so the field is offered at some shapes only. The structural
-  fingerprints then differ, and `autotune_multi` compares exactly these
-  and raises `InvalidAPIUsage` for the two shapes together.
-
-  ```python
-  import torch
-
-  import helion
-  from helion._testing.cute_codegen import cpu_bind
-  import helion.language as hl
-
-
-  @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
-  def from_channels_last(x: torch.Tensor) -> torch.Tensor:
-      n, plane, channels = x.shape
-      out = torch.empty([n, channels, plane], dtype=x.dtype, device=x.device)
-      for tile_n, tile_s, tile_c in hl.tile([n, plane, channels]):
-          out[tile_n, tile_c, tile_s] = x[tile_n, tile_s, tile_c].permute(0, 2, 1)
-      return out
-
-
-  wide = cpu_bind(from_channels_last, (torch.empty(4, 48, 96, dtype=torch.bfloat16),))
-  flat = cpu_bind(from_channels_last, (torch.empty(4, 1, 1, dtype=torch.bfloat16),))
-  a = wide.config_spec.structural_fingerprint()
-  b = flat.config_spec.structural_fingerprint()
-  print(a == b, [row[0] for row in a if row not in b])  # False ['cute_staged_load']
-  ```
-
-  Measured on the CPU, the pair differs by the `cute_staged_load` entry
-  alone. The `autotune_multi` call itself was not run, since it needs an
-  accelerator. Over 74 shapes of ten kinds, 26 of 398 same-kind pairs
-  differ, all by that entry.
-- Since: "[cutedsl] Stage a CTA's transposed loads in a swizzled
-  shared-memory image" (#4945), which added the knob and its offer.
-- Why deferred: At `[4, 1, 1]` strides cannot tell a transposed layout
-  from a copy. A subscript-order rule adds the field to working
-  permuted-view copies and still leaves stride-transposed kernels split,
-  so judging it needs measurements.
-- Pinned by: none. `test/test_cute_transposed_store_seeds.py`'s
-  `_fingerprint`, which leaves the field out of the fingerprints that its
-  tests compare across shapes, names this entry.
-
 ## reference-mode-tile-index-narrow-index-dtype
 
 - Area: Reference mode (`HELION_INTERPRET=1`) `RefTile.index`, with
@@ -7719,8 +7670,8 @@ inputs with two seeds, six element layouts and three loop layouts.
 ## cute-seed-opens-search-knobs-at-some-extents
 
 - Area: CuTe search space (`cute_flat_fields`) of a pointwise kernel with
-  an outer-invariant operand along its contiguous axis, and
-  `Kernel.autotune_multi`.
+  an outer-invariant operand along its contiguous axis, or of a sum over a
+  slice, and `Kernel.autotune_multi`.
 - What is wrong: The search varies `cute_vloop_sink` and `cute_lane_unroll`
   only when a seed sets them, and
   `CutePointwiseVecHeuristic._broadcast_hoist_seeds` fits some extents
@@ -7737,11 +7688,30 @@ inputs with two seeds, six element layouts and three loop layouts.
   so `ConfigSpec.structural_fingerprint` differs and `autotune_multi` over
   both shapes raises `InvalidAPIUsage` ("structurally compatible ConfigSpec
   instances"). bf16 behaves the same.
+
+  A sum over a slice has the same where only one of two bindings has a
+  transposed input:
+
+  ```python
+  for tile_y, tile_x in hl.tile(out.size()):
+      row = a[tile_y, tile_x, :].float() + b[tile_y, tile_x, :].float()
+      out[tile_y, tile_x] = torch.sum(row, -1)
+  ```
+
+  With bf16 `a` of `[4, 96, 128]`, a `b` like it and `b =
+  torch.empty(4, 128, 96, dtype=torch.bfloat16).mT` differ in `cute_vloop_sink`
+  and `cute_lane_unroll`, which `cute_strided_reduction_sites` opens for the
+  second, and in `cute_grid_lane_jam`, which a seed of the second opens. fp16
+  and fp32 behave the same. int32 and fp64 differ in `cute_grid_lane_jam` alone.
 - Since: on `main` when the entry was added.
 - Why deferred: Opening or closing the knobs at every extent changes what
   searches time and choose for working kernels, and needs a census and
   timings. Comparing `choices` alone in `autotune_multi` makes the joint
   search depend on arg set order, which is the user's decision.
+  `cute_staged_load` does depend on it (`multi_shape_optional_fields`).
+  `autotune_multi` took bindings of a sum with and without a transposed output
+  together before sums had that option, and would refuse them now if the
+  option had to agree.
 - Pinned by: none.
 
 ## ref-eager-block-sized-accumulator-beside-a-clipped-tile

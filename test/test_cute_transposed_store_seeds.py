@@ -29,6 +29,7 @@ from helion._testing import onlyBackends
 from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfNotCUDA
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import multi_shape_fingerprint
 from helion._testing.cute_grid_lane_jam_kernels import centered_rows
 from helion._testing.cute_grid_lane_jam_kernels import centered_rows_transposed
 from helion.autotuner.config_generation import ConfigGeneration
@@ -3007,10 +3008,7 @@ def test_the_rolled_seed_takes_the_lanes_the_jam_stores_as_a_packet(
         bound = cpu_bind(_centered_rows_transposed, args)
         (seed,) = _rolled_seeds(bound)
         assert seed["block_sizes"] == [lanes]
-        assert (
-            bound.config_spec.structural_fingerprint()
-            == reference.config_spec.structural_fingerprint()
-        )
+        assert multi_shape_fingerprint(bound) == multi_shape_fingerprint(reference)
         code = _rolled_code(bound, seed)
     # The lanes' stores are one packet.
     assert _transposed_stores(code) == ((1, 0) if lanes > 1 else (0, 1))
@@ -3222,19 +3220,6 @@ _SEARCHED = ("enum", "False", "True", "search", "False", "True")
 _NO_UNROLL = ("enum", "1", "2", "4", "8", "16", "search", "1")
 
 
-def _fingerprint(spec: ConfigSpec) -> tuple[tuple[str | int, ...], ...]:
-    """``spec``'s structural fingerprint without the entry of
-    ``cute_staged_load``, which is offered where a load runs along another
-    tile than a store (``transposed_load_sites``): that test reads the
-    extents, so where every dim inside the batch dims has extent 1 the knob
-    is not offered, and ``autotune_multi`` refuses such a shape beside
-    another (KNOWN_GAPS.md, ``staged-load-offer-splits-autotune-multi-by-shape``).
-    The fields the batched structure opens read none."""
-    return tuple(
-        row for row in spec.structural_fingerprint() if row[0] != "cute_staged_load"
-    )
-
-
 # Channels-last activations: rows of 96 channels, then 60 channels and 50
 # positions (no packet and no block divide them), 24 channels beside rows of
 # 289 positions, rows of 2100, and one position, one channel or one of each
@@ -3254,7 +3239,7 @@ def test_a_batched_layout_change_offers_the_staged_store_at_every_shape() -> Non
     """The kernel's structure opens ``cute_staged_store`` and, for several
     packets of the load's tile per thread, ``cute_vloop_sink``, and leaves
     ``cute_lane_unroll`` as it was, with one search space at every shape
-    apart from ``cute_staged_load`` (``_fingerprint``)."""
+    apart from ``cute_staged_load`` (``multi_shape_fingerprint``)."""
     with cpu_render_target():
         bounds = [
             cpu_bind(_from_channels_last, (torch.empty(shape, dtype=torch.bfloat16),))
@@ -3266,9 +3251,7 @@ def test_a_batched_layout_change_offers_the_staged_store_at_every_shape() -> Non
             assert search["cute_staged_store"] == ()
             assert search["cute_vloop_sink"] == _SEARCHED
             assert search["cute_lane_unroll"] == _NO_UNROLL
-            assert _fingerprint(bound.config_spec) == _fingerprint(
-                bounds[0].config_spec
-            )
+            assert multi_shape_fingerprint(bound) == multi_shape_fingerprint(bounds[0])
             spec = bound.config_spec
             config = spec.normalized_config(
                 helion.Config(
@@ -3415,17 +3398,17 @@ def _site_call(
 @pytest.mark.parametrize("kind", list(_SITE_SHAPES))
 def test_the_search_space_is_the_same_at_every_shape(kind: str) -> None:
     """``autotune_multi`` takes a kernel's shapes together only when their
-    search spaces are equal (it compares ``structural_fingerprint``): every
-    shape of ``_SITE_SHAPES`` is a site, with one fingerprint per kernel
-    apart from ``cute_staged_load`` (``_fingerprint``), whatever the strides
-    its tensors bind to there, a broadcast input's stride of 0 among them."""
+    search spaces are equal (it compares ``multi_shape_fingerprint``): every
+    shape of ``_SITE_SHAPES`` is a site, with one fingerprint per kernel,
+    whatever the strides its tensors bind to there, a broadcast input's stride
+    of 0 among them."""
     with cpu_render_target():
         fingerprints = set()
         for shape in _SITE_SHAPES[kind]:
             kernel, args = _site_call(kind, shape)
-            spec = cpu_bind(kernel, args).config_spec
-            assert spec.cute_staged_batched_store_sites, shape
-            fingerprints.add(_fingerprint(spec))
+            bound = cpu_bind(kernel, args)
+            assert bound.config_spec.cute_staged_batched_store_sites, shape
+            fingerprints.add(multi_shape_fingerprint(bound))
         assert len(fingerprints) == 1
 
 

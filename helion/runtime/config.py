@@ -914,7 +914,8 @@ class Config(Mapping[str, object]):
                 fp32, int16 or int32 tensors, without a matmul, and
                 elsewhere rejected (an explicit False is dropped).
             cute_staged_load: Stage transposed loads and uncoalesced scalar
-                stores of a pointwise kernel through shared-memory images of
+                stores of a pointwise kernel, or of one that reduces over a
+                slice, through shared-memory images of
                 each block's footprint: for staged inputs, the block copies
                 each box into shared memory with coalesced 16-, 8-, or 4-byte
                 packets (or bank-padded scalars when the row stride or masked
@@ -932,7 +933,7 @@ class Config(Mapping[str, object]):
                 store image, meets at a flush barrier, and flushes coalesced 16-
                 or 8-byte packets back to global memory (narrower flushes are
                 declined).  The values loaded, computed, and stored match the
-                knob-off code.  Applied
+                knob-off code but for FMA contraction.  Applied
                 where the generated kernel is proven to read or bijectively
                 write an exact rectangular box (unmasked, or with proven
                 upper-bound masks) of each staged tensor with no alias
@@ -946,10 +947,27 @@ class Config(Mapping[str, object]):
                 aligned shared-memory image bytes per staged tensor (including
                 scalar row padding when applied).
                 Off by default; offered to the autotuner on kernels with
-                static shapes that load a tensor contiguous along another tile
-                than a store (bf16, fp16, fp32, int16 or int32 loads), without
-                a matmul, and elsewhere rejected (an explicit False is
-                dropped).
+                static shapes and without a matmul that load a tensor (bf16,
+                fp16, fp32, int16 or int32) contiguous along another tile than
+                a store, or that reduce over a slice of tensors contiguous
+                along different dims, one of them of these dtypes. Beside a
+                reduction the kernel needs one root loop and no atomic. Ahead
+                of the loop, and for its sizes, the host code may hold only
+                literals, tensor arguments with their sizes, strides, dtypes
+                and devices, their views by the methods ``view``, ``reshape``,
+                ``flatten``, ``t``, ``transpose``, ``permute``, ``squeeze``,
+                ``unsqueeze`` and ``detach``, ``torch.promote_types``, and new
+                tensors by ``torch.empty``, ``zeros``, ``ones`` and ``full``
+                with a ``dtype`` or by their ``_like`` forms: no subscript
+                (``x.size(0)``, not ``x.shape[0]``), no arithmetic and no
+                comparison (``assert x.size(0) == n``). Behind the loop it may
+                only read its tensors. Each launch runs this code again, and
+                other code could place a tensor elsewhere than the binding has
+                it.
+                Dropped from the config of another kernel with static shapes
+                and without a matmul, so that bindings with different strides
+                can share one config, and elsewhere rejected (an explicit
+                False is dropped).
             cute_wide_packet_hints: Carry the ``l2_last`` / ``l1_l2_first`` /
                 ``l1_l2_last`` load eviction policies onto 32-byte CuTe packets
                 (``cute_vector_widths`` 8 for fp32, 16 for bf16/fp16) through

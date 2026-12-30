@@ -392,6 +392,15 @@ def with_index_type(
     )
 
 
+def multi_shape_fingerprint(
+    bound_kernel: BoundKernel[Any],
+) -> tuple[tuple[str | int, ...], ...]:
+    """What ``Kernel.autotune_multi`` compares of two bindings without overrides."""
+    spec = bound_kernel.config_spec
+    optional = spec.search_surface.multi_shape_optional_fields(spec)
+    return tuple(row for row in spec.structural_fingerprint() if row[0] not in optional)
+
+
 def cpu_bind_in_outer_trace(
     kernel: Kernel[object], args: Sequence[object]
 ) -> BoundKernel[object]:

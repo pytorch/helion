@@ -2386,11 +2386,27 @@ def _stage_cta_loads(s: _KernelDefState) -> None:
     renamed = s.ctx.rename_groups
     env = s.ctx.env
     arguments = _staged_pass_arguments(s)
+    # (An unversioned AOT bundle launches the code for inputs at any address.)
+    addresses_are_traced = not env.config_spec.unversioned_aot_code and all(
+        map(traced_base_test(env), arguments["tensors"].values())
+    )
+    reductions = env.config_spec.cute_transposed_sum_sites
+    if reductions:
+        from ..smem_footprint import kernel_smem_footprint
+
+        if env.config_spec.unversioned_aot_code:
+            return
+
+        def reduction_smem() -> int | None:
+            # A sum over several warps keeps its partials in shared memory, too.
+            used = kernel_smem_footprint(s.definition, s.ctx.constexpr_values, s.fn.pid)
+            return None if used.high is None else used.high + used.padding
+
+        arguments["reduction_smem"] = reduction_smem
     stage_cta_loads(
         s.definition.body,
-        # (An unversioned AOT bundle launches the code for inputs at any address.)
-        addresses_are_traced=not env.config_spec.unversioned_aot_code
-        and all(map(traced_base_test(env), arguments["tensors"].values())),
+        addresses_are_traced=addresses_are_traced,
+        reductions=reductions,
         packet_policies={
             renamed.get(name, name): policy
             for name, policy in s.fn.cute_state.element_packet_policies.items()

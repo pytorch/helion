@@ -1059,6 +1059,22 @@ def _captured_stage() -> tuple[tuple[ast.stmt, ...], dict[str, Any]]:
     )
 
 
+def test_a_store_ahead_of_the_loop_that_fills_the_image_stays() -> None:
+    """The image of ``x`` holds one trip of the loop at a time. The stores in front
+    of the loop are in none of its trips, and cannot go through an image that each
+    trip writes back."""
+    source = """
+r = cutlass.Int32(cute.arch.thread_idx()[0])
+c = cutlass.Int32(cute.arch.thread_idx()[1])
+(out.iterator + r * 32 + c).store(cutlass.BFloat16(0))
+for i in range(2):
+    value = (x.iterator + i * 512 + r * 32 + c).load()
+"""
+    code = _staged_body(source, (8, 4, 1))
+    assert "value = (_cta_image_" in code
+    assert "(out.iterator + r * 32 + c).store(cutlass.BFloat16(0))" in code
+
+
 def _stages(*extra: str, **overrides: Any) -> bool:
     """Whether ``stage_cta_loads`` stages the captured body with the
     statements ``extra`` appended and ``overrides`` for its arguments."""
