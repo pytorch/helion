@@ -142,6 +142,15 @@ def _tile_long_centered(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(autotune_effort="none")
+def _tile_long_centered_scan(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0), block_size=64):
+        v = w[:] - w[:].mean()
+        out[tile] = torch.cumsum(x[tile] * v, 0)
+    return out
+
+
+@helion.kernel(autotune_effort="none")
 def _tile_long_and_counted(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(x)
     for tile in hl.tile(x.size(0), block_size=64):
@@ -529,6 +538,22 @@ def test_whole_read_the_backward_cannot_replay_is_rejected(case: str) -> None:
     }[case]
     with pytest.raises(helion.exc.AutodiffNotSupported, match=error):
         _backward(kernel, torch.ones_like(args[0]), *args)
+
+
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_whole_read_along_the_tile_in_a_scan_without_tiles() -> None:
+    # The backward of the scan tiles no axis and loads all of w, so it takes
+    # the mean over all of w, as the forward's one tile does.
+    torch.manual_seed(0)
+    x = torch.randn(64)
+    w = torch.randn(64)
+    grad_out = torch.randn(64)
+    x_ref = x.clone().requires_grad_(True)
+    w_ref = w.clone().requires_grad_(True)
+    torch.cumsum(x_ref * (w_ref - w_ref.mean()), 0).backward(grad_out)
+    grad_x, grad_w = _backward(_tile_long_centered_scan, grad_out, x, w)
+    torch.testing.assert_close(grad_x, x_ref.grad)
+    torch.testing.assert_close(grad_w, w_ref.grad)
 
 
 @skipIfRefEager("reads compiler state, which ref mode does not build")

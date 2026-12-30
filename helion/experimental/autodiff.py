@@ -3294,6 +3294,7 @@ class FXToHelionConverter:
         forward_untiled_inputs: frozenset[str] = frozenset(),
         forward_whole_inputs: Mapping[str, int] | None = None,
         forward_misread_inputs: Mapping[str, str] | None = None,
+        forward_tile_aligned_inputs: frozenset[str] = frozenset(),
         has_root_matmul: bool = False,
         bw_module: torch.fx.GraphModule | None = None,
         init_specs: list | None = None,
@@ -3340,6 +3341,11 @@ class FXToHelionConverter:
             raise exc.AutodiffNotSupported(
                 f"{refused[0]!r}, which the forward loads whole, {misread[refused[0]]}"
             )
+        # convert() refuses these once it knows whether the backward tiles
+        # the loop.
+        self._tile_aligned_reads = sorted(
+            forward_tile_aligned_inputs & self._read_inputs
+        )
 
         self.tensor_shapes: dict[str, tuple[int, ...]] = {
             m.tensor_name: tuple(input_tensors[i].shape)
@@ -3477,6 +3483,16 @@ class FXToHelionConverter:
     def _is_extra_axis_whole_input(self, name: str, iter_ndim: int) -> bool:
         """Return True when ``name`` is loaded whole along an axis outside the loop."""
         return self.forward_whole_inputs.get(name, 0) > iter_ndim
+
+    def _refuse_tile_aligned_reads(self) -> None:
+        """Refuse a read input whose whole read lines up with the tile, for a
+        backward that tiles the loop: it can read the input neither by tile
+        nor whole beside a tile (``_extract_forward_whole_inputs``)."""
+        if self._tile_aligned_reads:
+            raise exc.AutodiffNotSupported(
+                f"{self._tile_aligned_reads[0]!r}, which the forward loads whole, "
+                "lines up with the tile, but the backward cannot read it by tile"
+            )
 
     def _loop_whole_inputs(self, iter_ndim: int) -> frozenset[str]:
         """Inputs that each iteration of a 1-D tile loop reads whole.
@@ -3765,6 +3781,7 @@ class FXToHelionConverter:
 
         # Multi-tile-loop bw FX (has scan_op nodes) uses a separate lowering.
         if _has_scan_nodes(self.backward_graph):
+            self._refuse_tile_aligned_reads()
             return _convert_scan_op_bw_to_helion(
                 backward_graph=self.backward_graph,
                 bw_module=getattr(self, "bw_module", None),
@@ -3923,6 +3940,10 @@ class FXToHelionConverter:
             and (iter_ndim >= 2 or has_reverse_scan)
             and len(self._full_slice_dims) > 0
         )
+        # Without a tiled dim, as in a vector scan, the backward reads every
+        # input whole in one program.
+        if not self._use_reduction_kernel_path or self._tiled_dims:
+            self._refuse_tile_aligned_reads()
 
         # A single-loop matmul must be differentiated through the reduction path:
         # it tiles only the loop dim(s), keeps the contraction dim whole, loads
@@ -6246,7 +6267,7 @@ def _same_in_every_iteration(forward_graph: torch.fx.Graph) -> bool:
 
 def _extract_forward_whole_inputs(
     forward_graph: torch.fx.Graph, input_loads: set[Node]
-) -> tuple[dict[str, int], dict[str, str]]:
+) -> tuple[dict[str, int], dict[str, str], frozenset[str]]:
     """Input tensors whose every load subscript is only ``:`` and ``None``.
 
     Only ``input_loads`` count, the loads that read an input placeholder
@@ -6268,10 +6289,11 @@ def _extract_forward_whole_inputs(
     Also returns why the backward would read an input otherwise than the
     forward, for ``FXToHelionConverter`` to refuse it where the backward
     reads its values: a ``None`` after a sliced axis, which the backward
-    reads the tensor without, as ``t[:, None]`` beside ``x[tile]``; a value
-    computed over an inserted axis, as ``t[None, :].sum(0)``; or a whole
-    read that lines up with the tile but stays whole, which the backward
-    can read neither by tile nor whole.
+    reads the tensor without, as ``t[:, None]`` beside ``x[tile]``, or a
+    value computed over an inserted axis, as ``t[None, :].sum(0)``. And
+    returns the inputs with a whole read that lines up with the tile but
+    stays whole, which a backward that tiles the loop can read neither by
+    tile nor whole.
     """
     loads = [
         (name, sub_list, load)
@@ -6295,6 +6317,7 @@ def _extract_forward_whole_inputs(
     only_along_tile: dict[str, bool] = {}
     max_load_ndim: dict[str, int] = {}
     misread_inputs: dict[str, str] = {}
+    tile_aligned: set[str] = set()
     for name, sub_list, load in loads:
         whole[name] = whole.get(name, True) and load in whole_loads
         if load not in whole_loads:
@@ -6346,15 +6369,13 @@ def _extract_forward_whole_inputs(
         ):
             whole[name] = False
         else:
-            misread_inputs.setdefault(
-                name, "lines up with the tile, but the backward cannot read it by tile"
-            )
+            tile_aligned.add(name)
     if _same_in_every_iteration(forward_graph):
         # The backward replays one iteration, which reads no input whole
         # beside another.
-        return {}, misread_inputs
+        return {}, misread_inputs, frozenset(tile_aligned)
     ranks = {name: max_load_ndim[name] for name, full in whole.items() if full}
-    return ranks, misread_inputs
+    return ranks, misread_inputs, frozenset(tile_aligned)
 
 
 def _validate_supported_reductions(forward_graph: torch.fx.Graph) -> None:
@@ -7541,8 +7562,8 @@ def backward(
         compute_graph, input_mappings, compute_output_shapes, host_output_shapes = (
             analyzer.extract_computation_graph()
         )
-        forward_whole_inputs, forward_misread_inputs = _extract_forward_whole_inputs(
-            fwd_graph, analyzer.input_loads
+        forward_whole_inputs, forward_misread_inputs, forward_tile_aligned_inputs = (
+            _extract_forward_whole_inputs(fwd_graph, analyzer.input_loads)
         )
 
         target_ndims = tuple(len(s) for s in compute_output_shapes)
@@ -7721,6 +7742,7 @@ def backward(
             forward_untiled_inputs=forward_untiled_inputs,
             forward_whole_inputs=forward_whole_inputs,
             forward_misread_inputs=forward_misread_inputs,
+            forward_tile_aligned_inputs=forward_tile_aligned_inputs,
             has_root_matmul=has_root_matmul,
             bw_module=bw_module,
             init_specs=analyzer.init_specs,
