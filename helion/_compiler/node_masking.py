@@ -2017,11 +2017,11 @@ class _DeviceNumbers(WrapperHandler):
         return result
 
 
-def _is_product(number: float, factors: Sequence[object]) -> bool:
+def _is_product(number: float, factors: Sequence[Any]) -> bool:
     """Whether ``number`` is the exact product of ``factors``."""
     exact = Fraction(1)
     for factor in factors:
-        value = float(cast("ValueRanges[Any]", ValueRanges.wrap(factor)).lower)
+        value = float(ValueRanges.wrap(factor).lower)
         if not math.isfinite(value):
             return True
         exact *= Fraction(value)

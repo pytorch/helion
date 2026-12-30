@@ -26,6 +26,7 @@ import textwrap
 import threading
 import time
 import types
+import warnings
 
 import pytest
 
@@ -2348,6 +2349,96 @@ def test_isolated_rerun_keeps_caller_options_and_overrides_isolation(
         assert job.argv.count(f"--junitxml={job.junit}") == 1
 
 
+def test_internal_error_is_a_crash_without_an_isolation_selector(tmp_path):
+    report = tmp_path / "report.xml"
+    report.write_text(
+        '<testsuite><testcase classname="pytest" name="internal">'
+        '<error message="internal error"/></testcase></testsuite>'
+    )
+    for code in (0, 3):
+        result = _result("broken", [], returncode=code)
+        result.junit = run_tests.read_junit(report)
+        assert result.crashed
+        assert "pytest internal error" in result.describe()
+        assert result.tests == 0
+        assert not run_tests.failure_keys([result])
+        assert run_tests.summarize(tmp_path, [result], None, None)[1] == 1
+
+    result = _result("broken", [], returncode=1)
+    result.junit = run_tests.read_junit(report)
+    result.junit.outcomes["test/a.py::test_f"] = "failed"
+    keys = run_tests.failure_keys([result])
+    assert len(keys) == 1
+    assert result.crashed
+    assert run_tests.summarize(tmp_path, [result], {keys[0]: "passed"}, None)[1] == 1
+
+
+@pytest.mark.parametrize("code", [1, 2, 5])
+def test_prefixed_collection_reports_have_no_item_to_rerun(tmp_path, code):
+    skipped = code == 5
+    report = tmp_path / "report.xml"
+    entry = (
+        '<skipped message="collection skipped"/>'
+        if skipped
+        else '<error message="collection failure"/>'
+    )
+    report.write_text(
+        '<testsuite><testcase classname="ci" name="test.broken">'
+        f"{entry}</testcase></testsuite>"
+    )
+    result = _result("job", [], returncode=code)
+    result.junit = run_tests.read_junit(report)
+    if code == 1:  # xdist reports collection errors as ordinary failures.
+        assert not result.crashed
+        assert "collection error" in result.describe()
+    assert result.tests == 0
+    assert not run_tests.failure_keys([result])
+    assert result.junit.collection_errors == ([] if skipped else ["test.broken"])
+    assert run_tests.summarize(tmp_path, [result], None, None)[1] == (
+        3 if skipped else 1
+    )
+
+
+def test_class_collection_error_retains_its_module(tmp_path):
+    report = tmp_path / "report.xml"
+    report.write_text(
+        '<testsuite><testcase classname="test.test_agent_scripts" name="TestClass">'
+        '<error message="collection failure"/></testcase>'
+        '<testcase classname="pytest" name="internal">'
+        '<error message="collection failure"/></testcase></testsuite>'
+    )
+    parsed = run_tests.read_junit(report)
+    assert not parsed.internal_error
+    assert parsed.collection_errors == ["test.test_agent_scripts.TestClass", "internal"]
+
+
+def test_xdist_transports_cutlass_warnings_without_importing_the_dsl(monkeypatch):
+    pytest.importorskip("xdist")
+    from xdist.remote import serialize_warning_message
+    from xdist.workermanage import unserialize_warning_message
+
+    class DSLWarning(Warning):
+        __module__ = "cutlass.fixture"
+
+    message = warnings.WarningMessage(
+        DSLWarning("slow loop"), DSLWarning, "kernel.py", 12
+    )
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    test_conftest.pytest_warning_recorded(message)
+    assert message.category is DSLWarning
+    monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw1")
+    test_conftest.pytest_warning_recorded(message)
+    received = unserialize_warning_message(serialize_warning_message(message))
+    assert received.category is Warning
+    assert str(received.message) == "cutlass.fixture.DSLWarning: slow loop"
+    assert (received.filename, received.lineno) == ("kernel.py", 12)
+    ordinary = warnings.WarningMessage(
+        UserWarning("unchanged"), UserWarning, "other.py", 9
+    )
+    test_conftest.pytest_warning_recorded(ordinary)
+    assert ordinary.category is UserWarning
+
+
 def test_read_junit_counts_outcomes_and_node_ids(tmp_path):
     report = tmp_path / "report.xml"
     report.write_text(
@@ -2870,7 +2961,7 @@ def test_initial_job_owns_junit_path_despite_caller_override(
     caller_report = tmp_path / "caller.xml"
     # Exercise both pytest option spellings/forms without replacing its parser.
     override = (
-        [f"--junit-xml={caller_report}"]
+        [f"--junit-xml={caller_report}", "--junitprefix=ci"]
         if fails
         else ["--junitxml", str(caller_report)]
     )
@@ -2884,6 +2975,9 @@ def test_initial_job_owns_junit_path_despite_caller_override(
     )
     assert run_dir is not None
     assert result == int(fails)
+    # Reports without item properties (e.g. worker crashes) still need
+    # the unprefixed classname for the runner's fallback selector.
+    assert 'classname="ci.' not in (run_dir / "cute-cpu.xml").read_text()
     node = f"{external}::test_result"
     expected = {node: "failed" if fails else "passed"}
     assert run_tests.read_junit(run_dir / "cute-cpu.xml").outcomes == expected
