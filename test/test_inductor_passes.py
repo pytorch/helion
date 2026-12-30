@@ -401,6 +401,7 @@ class TestTunerProcess(TestCase):
             0,
             "pci",
             {},
+            torch.float32,
             {},
             "",
             None,
@@ -441,13 +442,21 @@ class TestTunerProcess(TestCase):
         baseline.__cause__ = loading
         for error in (loading, baseline):
             for behind in (1, 0):
-                search = SimpleNamespace(behind=behind, environ=dict(os.environ))
+                search = SimpleNamespace(
+                    behind=behind,
+                    environ=dict(os.environ),
+                    default_dtype=torch.get_default_dtype(),
+                )
                 with patch.object(tuner, "_search", side_effect=error):
                     restored = tuner._reply(search).restore()
                 self.assertIs(type(restored), PreludeRefused if behind else type(error))
                 self.assertIn("CUDA out of memory.", str(restored.__cause__))
         # Any other failure behind a call is the kernel's own.
-        search = SimpleNamespace(behind=1, environ=dict(os.environ))
+        search = SimpleNamespace(
+            behind=1,
+            environ=dict(os.environ),
+            default_dtype=torch.get_default_dtype(),
+        )
         with patch.object(tuner, "_search", side_effect=helion.exc.InvalidConfig("x")):
             restored = tuner._reply(search).restore()
         self.assertIs(type(restored), helion.exc.InvalidConfig)

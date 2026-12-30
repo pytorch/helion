@@ -1691,6 +1691,23 @@ class TestBenchmarkWorkerFailureModes(unittest.TestCase):
             linecache.cache.pop(origin_file, None)
             _INLINE_SOURCE_MODULES.pop(origin_name, None)
 
+    def test_loaded_function_runs_under_the_default_dtype_of_its_compile(self) -> None:
+        # ``torch.ones(n)`` in the wrapper of a candidate makes in the worker what
+        # the kernel was traced with in the parent.
+        self.addCleanup(torch.set_default_dtype, torch.get_default_dtype())
+        torch.set_default_dtype(torch.float64)
+        spec = _serialize_compiled_fn(textwrap.dedent)
+        self.assertIs(spec.default_dtype, torch.float64)
+        torch.set_default_dtype(torch.float32)
+        spec = dataclasses.replace(
+            spec,
+            function_name="call",
+            source_code="import torch\ndef call():\n    return torch.ones(2)\n",
+        )
+        fn = _load_compiled_fn(spec)
+        self.addCleanup(_unload_compiled_fn, fn)
+        self.assertIs(fn().dtype, torch.float64)
+
     def test_benchmark_job_does_not_reclassify_post_load_failure(self) -> None:
         fn_spec = SerializedCompiledFunction(
             function_name="call",

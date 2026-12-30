@@ -56,6 +56,7 @@ from ..runtime.kernel import _FloatValueKey
 from ..runtime.kernel import _FragmentSetValueKey
 from ..runtime.kernel import _FragmentValueKey
 from ..runtime.kernel import _resolve_index_widths
+from ..runtime.kernel import _without_default_dtype
 from ..runtime.structural_policy import StructuralConfig
 from ..runtime.structural_policy import StructuralPolicyError
 from ..runtime.structural_policy import bound_structural_policy
@@ -2030,14 +2031,14 @@ class AOTAutotuneCache(AutotuneCacheBase):
         normalized_args = torch.utils._pytree.tree_map_only(
             torch.Tensor, snapshot, normalized_args
         )
-        # Reuse the recorded custom key without re-running user code.
+        # Reuse the recorded custom key without re-running user code. The default
+        # dtype is no metadata of the inputs, and the key of a binding from another
+        # mode holds it (``Kernel._default_dtype_key``).
         saved = self.kernel._base_spec_key
-        if (
-            self.kernel.kernel._base_specialization_key(
-                normalized_args, custom_key=saved[-1]
-            )
-            != saved
-        ):
+        present = self.kernel.kernel._base_specialization_key(
+            normalized_args, custom_key=saved[-1]
+        )
+        if _without_default_dtype(present) != _without_default_dtype(saved):
             raise exc.InvalidAPIUsage(
                 "Standalone inputs no longer match the static bound input metadata"
             )

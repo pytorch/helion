@@ -596,6 +596,29 @@ class TestPreparedCall(RefEagerTestDisabled, TestCase):
         torch.testing.assert_close(first, x + 1)
         torch.testing.assert_close(second, other + 1)
 
+    def test_call_under_another_default_dtype_is_another_program(self) -> None:
+        @helion.kernel(autotune_effort="none")
+        def thirds(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            ones = torch.ones([x.size(0)], device=x.device)
+            out = torch.empty([x.size(0)], device=x.device)
+            tenths = torch.empty([x.size(0)], dtype=torch.float64, device=x.device)
+            for i in hl.tile(x.size(0)):
+                out[i] = ones[i] / 3.0
+                tenths[i] = (x[i] * 0.1).to(torch.float64)
+            return out, tenths
+
+        x = torch.arange(64, dtype=torch.int32, device=DEVICE)
+        self.addCleanup(torch.set_default_dtype, torch.get_default_dtype())
+        for dtype in (torch.float32, torch.float64, torch.float16, torch.float32):
+            torch.set_default_dtype(dtype)
+            out, tenths = thirds(x)
+            self.assertIs(out.dtype, dtype)
+            tolerances = {"rtol": 2 * torch.finfo(dtype).eps, "atol": 0}
+            torch.testing.assert_close(out, torch.ones_like(out) / 3.0, **tolerances)
+            torch.testing.assert_close(
+                tenths, (x * 0.1).to(torch.float64), **tolerances
+            )
+
     def test_callable_argument_uses_prepared_call(self) -> None:
         """Callable arguments (score-modifier style hooks) key by code object,
         so repeat calls skip ``bind()``; a different function re-dispatches."""

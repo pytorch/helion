@@ -1836,9 +1836,12 @@ class BaseSearch(BaseAutotuner):
             inner_kernel, "_base_specialization_key"
         ):
             return hardware, None
+        from ..runtime.kernel import _without_default_dtype
         from .base_cache import _field_text
 
-        spec_key = inner_kernel._base_specialization_key(self.args)
+        spec_key = _without_default_dtype(
+            inner_kernel._base_specialization_key(self.args)
+        )
         # Compare in the exact form put() stores: the str of the raw key as
         # it outlives the process (``_field_text``). Normalizing the key as
         # an object tree is not equivalent: pytree rebuilds torch.Size as a
