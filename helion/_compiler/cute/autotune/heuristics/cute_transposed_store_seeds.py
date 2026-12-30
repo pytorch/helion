@@ -47,6 +47,7 @@ from ..search_surface import explicit_reduction_chunk
 from ..search_surface import guarded_lanes_offered
 from ..search_surface import predicated_element_loads_offered
 from .cute import _cached_sweep_values
+from .cute import _device_num_sm
 from .cute import _seq_config_list
 from .cute_nest_storage import host_tensor_accesses
 from .cute_nest_storage import lanes_may_reorder
@@ -268,6 +269,15 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
             if floor is not None and item.autotuner_min == floor[0]:
                 item.autotuner_min = floor[1]
         spec.cute_staged_lowered_floors = ()
+        if not env.settings.disable_autotuner_heuristics and any(
+            store.batch
+            and isinstance(extent := env.block_sizes[store.contiguous].size, int)
+            and extent >= 16
+            for store in cls._gathered_stores(env, device_ir)
+        ):
+            # The extra seeds of 4 or 8 batches a CTA (``_gathered_staged_store_seeds``)
+            # need two waves of CTAs on the SMs.
+            return frozenset({"device_num_sm"})
         return frozenset()
 
     @classmethod
@@ -1609,6 +1619,8 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         if isinstance(store_extent, int) and 2 <= store_extent < 16:
             return cls._gathered_linear_staged_store_seeds(env, device_ir, store)
         store_itemsize = store_dtype.itemsize
+        # The kernels that pass here and have a batch dim are keyed on the SM count
+        # (``register_facts``).
         if not isinstance(store_extent, int) or store_extent < 16:
             return []
         flush_width = cls._staged_store_flush_width(env, device_ir, store)
@@ -1684,7 +1696,8 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
                 batch_spec = spec.block_sizes.block_id_lookup(inner_batch)
                 batch_frag = batch_spec._fragment(spec)
                 batch_extent = batch_spec.size_hint
-                min_grid = num_compute_units() * 2
+                # 128 SMs without a device to ask
+                min_grid = (_device_num_sm(env) or 128) * 2
                 for want_batch in (4, 8):
                     if (
                         want_batch <= sizes[inner_batch]

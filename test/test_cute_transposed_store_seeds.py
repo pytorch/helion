@@ -4878,6 +4878,26 @@ def test_gathered_mod_transpose_relabels_and_seeds_multi_batch() -> None:
         assert {1, 4, 8} <= gen_batches
 
 
+def test_the_sms_of_the_kernels_device_decide_on_multi_batch_seeds() -> None:
+    """Four of 1120 batches a CTA are 280 CTAs: two waves on 128 SMs, not on 148."""
+    args = (
+        torch.empty((131072, 64), dtype=torch.bfloat16),
+        torch.empty((1120, 64, 16), dtype=torch.bfloat16),
+    )
+    batches = {}
+    for num_sm in (128, 148):
+        # The CPU arguments stand for a device's: ``Kernel.bind`` keys them on that
+        # device's SM count.
+        with cpu_render_target(fake_device_sm_count=num_sm, num_sm=num_sm):
+            seeds = _gathered_mod_transpose.bind(args).config_spec.compiler_seed_configs
+        batches[num_sm] = {
+            seed.config["block_sizes"][0]
+            for seed in seeds
+            if seed.config.get("cute_staged_load") is True
+        }
+    assert batches == {128: {1, 4}, 148: {1}}
+
+
 def test_load_interpreter_warp_offset_guards_mult_and_cta_symbols() -> None:
     """``_LoadInterpreter._eval_warp_offset`` must not zero a thread-varying
     product when the other factor is an unknown CTA-uniform expression, and

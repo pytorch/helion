@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-from unittest.mock import patch
-
 import pytest
 
 from test.test_cute_resident_serial_row_seeds import _bind
 from test.test_cute_resident_serial_row_seeds import _cpu_only  # noqa: F401
 
+import helion
 from helion._compiler.cute.autotune.heuristics.cute_resident_reductions import (
     CuteResidentReductionHeuristic,
 )
@@ -18,11 +17,11 @@ from helion._compiler.cute.autotune.heuristics.cute_resident_reductions import (
 from helion._compiler.cute.autotune.heuristics.cute_resident_reductions import (
     _seed_vector,
 )
+from helion._testing import cpu_render_target
 from helion._testing import skipUnlessBackends
+from helion._testing.cute_codegen import cpu_bind
 
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
-
-_UNITS = "helion._compiler.cute.autotune.heuristics.cute_resident_reductions.num_compute_units"
 
 
 def _geometry(config: object) -> tuple[int, int, str, int]:
@@ -36,17 +35,50 @@ def _geometry(config: object) -> tuple[int, int, str, int]:
 
 
 def test_occupancy_coarse_fills_the_machine_only_when_the_lattice_does_not() -> None:
-    with patch(_UNITS, return_value=148):
-        # 256 rows: 32 per CTA is 8 CTAs; one CTA per SM wants 2 rows.
-        assert _occupancy_coarse(256, 32) == 2
-        assert _occupancy_coarse(256, 16) == 2
-        # 1024 rows: 7 per SM rounds up to 8, still below 32.
-        assert _occupancy_coarse(1024, 32) == 8
-        # 4096 rows already keep 128 CTAs busy at 32 rows; nothing to add.
-        assert _occupancy_coarse(4096, 32) is None
-        assert _occupancy_coarse(0, 32) is None
-    with patch(_UNITS, return_value=1):
-        assert _occupancy_coarse(256, 32) is None
+    # 256 rows: 32 per CTA is 8 CTAs; one CTA per SM wants 2 rows.
+    assert _occupancy_coarse(256, 32, 148) == 2
+    assert _occupancy_coarse(256, 16, 148) == 2
+    # 1024 rows: 7 per SM rounds up to 8, still below 32.
+    assert _occupancy_coarse(1024, 32, 148) == 8
+    # 4096 rows already keep 128 CTAs busy at 32 rows; nothing to add.
+    assert _occupancy_coarse(4096, 32, 148) is None
+    assert _occupancy_coarse(0, 32, 148) is None
+    assert _occupancy_coarse(256, 32, 1) is None
+    # No device to fill
+    assert _occupancy_coarse(256, 32, None) is None
+
+
+def test_the_sms_of_the_kernels_device_decide() -> None:
+    model, args = _bind(2200, 1024)
+    bounds, tiles = [], {}
+    for num_sm in (128, 148):
+        # The CPU arguments stand for a device's: ``Kernel.bind`` keys them on that
+        # device's SM count.
+        with cpu_render_target(fake_device_sm_count=num_sm, num_sm=num_sm):
+            bound = model.kernel.bind(args)
+            assert bound.host_function is not None
+            with bound.env:
+                seeds = CuteResidentReductionHeuristic.get_seed_configs(
+                    bound.env, bound.host_function.device_ir
+                )
+        bounds.append(bound)
+        tiles[num_sm] = {_geometry(seed)[0] for seed in seeds or ()}
+    assert bounds[0] is not bounds[1]
+    # 2200 rows are 138 CTAs of 16.
+    assert tiles == {128: {32}, 148: {32, 16}}
+
+
+def test_without_seeds_the_sms_are_no_part_of_the_key() -> None:
+    model, args = _bind(2200, 1024)
+    for disabled in (False, True):
+        kernel = helion.kernel(
+            model.kernel.fn,
+            backend="cute",
+            static_shapes=True,
+            disable_autotuner_heuristics=disabled,
+        )
+        facts = cpu_bind(kernel, args).env.compiler_fact_specialization_facts
+        assert ("device_num_sm" in facts) is not disabled
 
 
 def test_seed_vector_prefers_the_lattice_width_then_the_exact_quotient() -> None:
@@ -64,7 +96,7 @@ def test_seed_vector_prefers_the_lattice_width_then_the_exact_quotient() -> None
 def test_small_row_counts_add_occupancy_seeds_after_the_lattice(kind: str) -> None:
     bound, _args = _bind(256, 1024, kind=kind)
     assert bound.host_function is not None
-    with bound.env, patch(_UNITS, return_value=148):
+    with bound.env:
         seeds = CuteResidentReductionHeuristic.get_seed_configs(
             bound.env, bound.host_function.device_ir
         )
@@ -98,7 +130,7 @@ def test_rows_of_any_length_fill_the_machine() -> None:
     for rows, coarse in ((16, {1}), (256, {2}), (2048, {16}), (8192, {32})):
         bound, _args = _bind(rows, 1000, kind="layer")
         assert bound.host_function is not None
-        with bound.env, patch(_UNITS, return_value=148):
+        with bound.env:
             seeds = CuteResidentReductionHeuristic.get_seed_configs(
                 bound.env, bound.host_function.device_ir
             )
@@ -108,7 +140,7 @@ def test_rows_of_any_length_fill_the_machine() -> None:
 def test_large_row_counts_keep_the_lattice_only() -> None:
     bound, _args = _bind(16384, 1024, kind="rms")
     assert bound.host_function is not None
-    with bound.env, patch(_UNITS, return_value=148):
+    with bound.env:
         seeds = CuteResidentReductionHeuristic.get_seed_configs(
             bound.env, bound.host_function.device_ir
         )
@@ -119,7 +151,7 @@ def test_large_row_counts_keep_the_lattice_only() -> None:
 def test_pipeline_depth_seeds_keep_an_occupancy_coarse_tile() -> None:
     bound, _args = _bind(256, 1024, kind="layer")
     assert bound.host_function is not None
-    with bound.env, patch(_UNITS, return_value=148):
+    with bound.env:
         deeper = CuteResidentReductionHeuristic.pipeline_depth_seed_configs(
             bound.env, bound.host_function.device_ir
         )
