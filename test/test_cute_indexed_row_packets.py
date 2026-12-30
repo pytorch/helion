@@ -28,6 +28,10 @@ from helion._compiler.ast_extension import expr_from_string
 from helion._compiler.cute import chunk_lanes
 from helion._compiler.cute import fuse_two_pass_loads
 from helion._compiler.cute import memory_ops
+from helion._compiler.cute.autotune.heuristics.cute_indexed_row_packets import (
+    indexed_row_packet_seed_configs,
+)
+from helion._compiler.cute.autotune.search_surface import _cute_reduction_plans
 from helion._compiler.cute.chunk_lanes import LaneChunk
 from helion._compiler.cute.chunk_lanes import lane_form
 from helion._compiler.cute.chunk_lanes import one_truth
@@ -666,6 +670,140 @@ def test_every_grid_of_tiles_loads_packets() -> None:
     )
     code = bound.to_code(config)
     assert "arch.load(x.iterator" in code and "arch.load(y.iterator" in code
+
+
+def _rolled_lanes(spec: Any, seed: helion.Config) -> int:
+    """The vector lanes in which ``seed`` rolls the row of ``_row``: 1 where it holds the
+    row in registers or has a thread for each element of the chunk."""
+    (plan,) = _cute_reduction_plans(spec, spec.normalized_config(seed).config)
+    return plan.rolled_width
+
+
+@pytest.mark.parametrize("form", ["transposed", "cat"])
+def test_a_rolled_seed_is_seeded_again_with_predicated_packets(form: str) -> None:
+    # With one of the two options these seeds keep a load or a select per lane, and
+    # no other family sets both.
+    bound = cpu_bind(_row, (*_args(torch.bfloat16), _FORMS.index(form)))
+    spec = bound.config_spec
+    options = {"cute_indexed_packets": True, "cute_guarded_lanes": True}
+    twins = [
+        seed.config
+        for seed in spec.compiler_seed_configs
+        if options.items() <= seed.config.items()
+    ]
+    older = spec.compiler_seed_configs[: -len(twins)]
+    assert not any(seed.config.get(key) for seed in older for key in options)
+    # One for each older seed that rolls the row in more than two lanes, behind all of
+    # them.  (With two lanes the options gained nothing: ``cute_indexed_row_packets``.)
+    rolled = [seed.config for seed in older if _rolled_lanes(spec, seed) > 2]
+    assert rolled and twins == [seed | options for seed in rolled]
+    assert "cute_indexed_row_packets" in spec.autotuner_heuristics
+    code = bound.to_code(spec.normalized_config(helion.Config.from_dict(twins[0])))
+    packets, elements = _loads(code)
+    assert packets and not elements
+    # The mask of a cat is its packet's predicate.  The transposed row needs none.
+    predicated = len(re.findall(r"_cute_load_v\d+b_if\(x\.iterator", code))
+    assert predicated == (packets if form == "cat" else 0)
+
+
+def test_a_row_that_no_packet_can_read_is_not_seeded_again() -> None:
+    # ``x[4096 * y + gather[r]]``: the loaded index takes any value from one column to
+    # the next, so both options would leave the code as it is.
+    bound = cpu_bind(_row, (*_args(torch.bfloat16), _FORMS.index("gathered-row")))
+    spec = bound.config_spec
+    assert {"cute_indexed_packets", "cute_guarded_lanes"} <= spec._flat_fields().keys()
+    assert any(_rolled_lanes(spec, seed) > 2 for seed in spec.compiler_seed_configs)
+    assert "cute_indexed_row_packets" not in spec.autotuner_heuristics
+    assert not any(
+        seed.config.get("cute_indexed_packets") for seed in spec.compiler_seed_configs
+    )
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _wide_row(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
+    for tile_y in hl.tile(4):
+        row = 8192 * tile_y.index[:, None] + hl.arange(w[:].size(0))[None, :]
+        out[tile_y] = (x[row] * w[None, :]).sum(-1)
+
+
+@pytest.mark.parametrize(
+    ("x_type", "w_type", "seeded"),
+    [
+        (torch.bfloat16, torch.float32, True),
+        (torch.int8, torch.float32, False),
+        (torch.float32, torch.int8, False),
+        (torch.float32, torch.float64, False),
+    ],
+)
+def test_a_row_with_a_load_of_no_packets_is_not_seeded_again(
+    x_type: torch.dtype, w_type: torch.dtype, seeded: bool
+) -> None:
+    # Whichever of its two tensors it is.
+    args = (torch.zeros(4 * 8192, dtype=x_type), torch.zeros(4096, dtype=w_type))
+    spec = cpu_bind(_wide_row, (*args, torch.zeros(4))).config_spec
+    options = {"cute_indexed_packets", "cute_guarded_lanes"}
+    assert options <= spec._flat_fields().keys()
+    assert any(_rolled_lanes(spec, seed) > 2 for seed in spec.compiler_seed_configs)
+    assert ("cute_indexed_row_packets" in spec.autotuner_heuristics) is seeded
+
+
+def test_a_seed_without_lanes_is_not_seeded_again() -> None:
+    # 1024 threads take a chunk of 1024 an element each, whatever width the seed names.
+    args = (torch.zeros(4 * 8192), torch.zeros(4096), torch.zeros(4))
+    spec = cpu_bind(_wide_row, args).config_spec
+    twins = [
+        seed
+        for seed in spec.compiler_seed_configs
+        if seed.config.get("cute_indexed_packets")
+    ]
+    without = []
+    for seed in spec.compiler_seed_configs[: -len(twins)]:
+        config = spec.normalized_config(seed).config
+        named = config["reduction_loops"], config["cute_vector_widths"][0]
+        if named == ([1024], 4) and _rolled_lanes(spec, seed) == 1:
+            without.append(seed.config)
+    assert without
+    options = {"cute_indexed_packets": True, "cute_guarded_lanes": True}
+    assert not any(seed | options == twin.config for seed in without for twin in twins)
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _sums_of_two_rows(
+    x: torch.Tensor, w: torch.Tensor, y: torch.Tensor, a: torch.Tensor, b: torch.Tensor
+) -> None:
+    for tile_y in hl.tile(4):
+        row = 8192 * tile_y.index[:, None] + hl.arange(w[:].size(0))[None, :]
+        a[tile_y] = (x[row] * w[None, :]).sum(-1)
+    for tile_z in hl.tile(4):
+        b[tile_z] = y[tile_z, :].sum(-1)
+
+
+def test_a_seed_that_rolls_only_a_plain_row_is_not_seeded_again() -> None:
+    # The row of ``x`` can load in packets through its index.  The row of ``y`` is
+    # read as it is, so both options change nothing in a seed that rolls that one.
+    out = torch.zeros(4)
+    x, w, y = torch.zeros(4 * 8192), torch.zeros(4096), torch.zeros(4, 2048)
+    bound = cpu_bind(_sums_of_two_rows, (x, w, y, out, out.clone()))
+    spec = bound.config_spec
+    seeds = []
+    for rolled in (4096, 2048):
+        (row,) = (b.block_id for b in bound.env.block_sizes if b.size == rolled)
+        config = spec.default_config()
+        for name, unset, value in (
+            ("reduction_loops", None, 512),
+            ("num_threads", 0, 64),
+            ("cute_vector_widths", 1, 4),
+        ):
+            slots = getattr(spec, name)
+            config.config[name] = [unset] * len(slots)
+            config.config[name][slots.block_id_to_index(row)] = value
+        seeds.append(config)
+    with bound.env:
+        twins = indexed_row_packet_seed_configs(
+            bound.env, bound.host_function.device_ir, seeds
+        )
+    options = {"cute_indexed_packets": True, "cute_guarded_lanes": True}
+    assert [twin.config for twin in twins] == [seeds[0].config | options]
 
 
 def test_the_seeds_have_knob_on_twins() -> None:

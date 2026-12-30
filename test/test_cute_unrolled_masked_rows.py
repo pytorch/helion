@@ -1253,7 +1253,14 @@ def test_a_wide_padded_row_gets_the_unrolled_seeds_after_the_others() -> None:
         ([1], 256, 1, "register"),
     ]
     spec = bound.config_spec
-    assert spec.compiler_seed_configs[-len(seeds) :] == seeds
+    # (Behind them only the rolled seeds again, their masked rows as packets.)
+    older = [
+        seed
+        for seed in spec.compiler_seed_configs
+        if not seed.config.get("cute_indexed_packets")
+    ]
+    assert older[-len(seeds) :] == seeds
+    assert spec.compiler_seed_configs[: len(older)] == older
     generation = spec.create_config_generation()
     for seed in seeds:
         normalized = spec.normalized_config(seed)
