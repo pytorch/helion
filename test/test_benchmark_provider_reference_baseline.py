@@ -16,6 +16,7 @@ import re
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 import traceback
 from types import SimpleNamespace
@@ -142,6 +143,13 @@ class _Spec:
             return None
         sizes[sizes.index(max(sizes))] //= 2
         return helion.Config(**dict(config.config, block_sizes=sizes))
+
+    def halve_block_sizes(self, config: helion.Config) -> helion.Config | None:
+        sizes = config.config["block_sizes"]
+        if max(sizes) <= 1:
+            return None
+        halved = [max(size // 2, 1) for size in sizes]
+        return helion.Config(**dict(config.config, block_sizes=halved))
 
 
 def _cannot_launch(config: helion.Config) -> None:
@@ -2323,6 +2331,8 @@ def _pool_provider(
     args: tuple[object, ...] | None = None,
     classify: Callable[[Exception], str] = lambda error: "raise",
     refused: int = 0,
+    launch: Callable[[int], None] = lambda size: None,
+    process_group_name: str | None = None,
     **settings: Any,
 ) -> tuple[LocalBenchmarkProvider, list[int], _Log]:
     """A provider of ``args`` (four zeros by default) built as a search
@@ -2334,7 +2344,7 @@ def _pool_provider(
     and adds those compiled to ``compiled``.  A compiled config is a plain
     callable, which reaches no Triton launch a fork precompile could
     intercept.  Code generation refuses the first ``refused`` configs with
-    ``InvalidConfig``."""
+    ``InvalidConfig``.  ``launch`` gets the block size of each run and can fail it."""
     ran: list[int] = []
     log = _Log()
     generated = 0
@@ -2350,6 +2360,7 @@ def _pool_provider(
 
         def run(x: torch.Tensor, *callbacks: Callable[[], _Record]) -> torch.Tensor:
             assert all(callback().tensor is x for callback in callbacks)
+            launch(size)
             ran.append(size)
             return x + size
 
@@ -2367,11 +2378,14 @@ def _pool_provider(
     kernel = SimpleNamespace(
         compile_config=compile_config,
         settings=provider_settings,
-        env=SimpleNamespace(process_group_name=None, device=torch.device("cpu")),
+        env=SimpleNamespace(
+            process_group_name=process_group_name, device=torch.device("cpu")
+        ),
         format_kernel_decorator=lambda config, settings: f"@helion.kernel({config})",
         maybe_log_repro=lambda *args, **kwargs: None,
         written_arg_indices=lambda args: frozenset(),
         possibly_written_arg_indices=lambda args: frozenset(),
+        takes_launcher=True,
     )
     provider = LocalBenchmarkProvider(
         kernel=kernel,  # pyrefly: ignore[bad-argument-type]
@@ -3104,6 +3118,38 @@ def test_precompile_releases_cyclic_copies_before_shrink_and_run(
     assert alive == ([0, 0, 0, 1] if mode == "fork" else [0, 0, 1])
 
 
+def test_the_compile_ahead_frees_its_copies_before_the_launch_makes_its_own(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Only the collector frees a record whose callback returns the record.
+    record = _Record(torch.zeros(4))
+    record.callback = lambda: record
+    config = helion.Config(block_sizes=[8])
+    provider, ran, _ = _pool_provider(
+        _Spec(config.config, config.config),
+        args=(record.tensor, record.callback),
+        autotune_precompile=None,
+    )
+    provider.mutated_arg_indices = [0]
+    monkeypatch.setattr(benchmark_provider_module.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(benchmark_provider_module, "synchronize_device", lambda: None)
+    compiles = iter([RuntimeError("PassManager::run failed"), None])
+    monkeypatch.setattr(
+        benchmark_provider_module, "_triton_compile", lambda *args: next(compiles)
+    )
+    monkeypatch.setattr(
+        provider, "_validate_against_baseline", lambda *args: False, raising=False
+    )
+    provider.settings.autotune_accuracy_check = True
+    fn = provider.kernel.compile_config(config)
+    ran.clear()
+    alive = _clones_alive_at_each_clone(
+        monkeypatch, lambda: [provider._benchmark_function(config, fn) for _ in "ab"]
+    )
+    # The step's for a config that fails to compile, then the step's and the launch's.
+    assert (ran, alive) == ([8], [0, 0, 0])
+
+
 def test_failed_spawn_save_releases_the_shape_matched_copy(tmp_path: Path) -> None:
     config = helion.Config(block_sizes=[8])
     record = _Record(torch.zeros(4))
@@ -3151,6 +3197,200 @@ def test_fork_preparation_preserves_the_callers_exception() -> None:
             assert handled.__traceback__ is not None
         finally:
             provider.cleanup()
+
+
+def test_a_reference_past_the_deadline_halves_all_of_its_block_sizes() -> None:
+    # Each attempt past the deadline waits it out, so the next one has a tile of a
+    # fourth of the elements. Halved one at a time, four attempts would end at [8, 16].
+    spec = _Spec({"block_sizes": [32, 32]}, {"block_sizes": [32, 32]})
+    tried = []
+
+    def create(**kwargs: Any) -> PrecompileFuture:
+        tried.append(kwargs["config"].block_sizes)
+        if tried[-1] == [4, 4]:
+            return _skip_precompile(**kwargs)
+        return _timed_out_precompile(**kwargs)
+
+    with patch.object(PrecompileFuture, "create", side_effect=create):
+        provider, ran, _log = _pool_provider(
+            spec, autotune_precompile="fork", autotune_compile_timeout=60
+        )
+    try:
+        assert tried == [[32, 32], [16, 16], [8, 8], [4, 4]] and ran == [4]
+    finally:
+        provider.cleanup()
+
+
+def _on_two_ranks(build: Callable[[int], Any]) -> list[Any]:
+    """What ``build(rank)`` gives, or raises, on two ranks. They are threads whose
+    gathers meet, so each has to gather as often as the other."""
+    meet = threading.Barrier(2, timeout=30)
+    slots: list[object] = [None, None]
+    results: list[Any] = [None, None]
+    own = threading.local()
+
+    def all_gather_object(
+        obj: object, process_group_name: str | None = None
+    ) -> list[object]:
+        slots[own.rank] = obj
+        meet.wait()
+        gathered = [*slots]
+        meet.wait()
+        return gathered
+
+    def run(rank: int) -> None:
+        own.rank = rank
+        try:
+            results[rank] = build(rank)
+        except Exception as e:
+            results[rank] = e
+
+    module = benchmark_provider_module
+    with (
+        patch.object(module, "all_gather_object", all_gather_object),
+        patch.object(module.dist, "is_initialized", lambda: True),
+    ):
+        ranks = [threading.Thread(target=run, args=(rank,)) for rank in range(2)]
+        for thread in ranks:
+            thread.start()
+        for thread in ranks:
+            thread.join()
+    return results
+
+
+def test_every_rank_backs_off_when_a_launch_fails_on_one_rank() -> None:
+    # Halved after the compile past the deadline, the second config runs out of memory
+    # on one rank. If that rank tried the third one alone, its gathers would meet those
+    # of a rank that is done with the baseline.
+    spec = _Spec({"block_sizes": [32, 32]}, {"block_sizes": [32, 32]})
+
+    def create(**kwargs: Any) -> PrecompileFuture:
+        if kwargs["config"].block_sizes == [32, 32]:
+            return _timed_out_precompile(**kwargs)
+        return _skip_precompile(**kwargs)
+
+    def build(rank: int) -> tuple[LocalBenchmarkProvider, list[int], _Log]:
+        attempts = 0
+
+        def launch(size: int) -> None:
+            nonlocal attempts
+            attempts += 1
+            if rank == 0 and attempts == 1:
+                raise torch.OutOfMemoryError("CUDA out of memory")
+
+        return _pool_provider(
+            spec,
+            classify=lambda error: "skip",
+            launch=launch,
+            process_group_name="ring",
+            autotune_precompile="fork",
+            autotune_compile_timeout=60,
+        )
+
+    with patch.object(PrecompileFuture, "create", side_effect=create):
+        ranks = _on_two_ranks(build)
+    for rank, result in enumerate(ranks):
+        assert not isinstance(result, Exception), result
+        provider, ran, log = result
+        try:
+            assert ran == ([16] if rank == 0 else [16, 16])
+            assert provider._last_baseline_config.block_sizes == [8, 16]
+            assert ("on a peer rank" in log.warnings[-2]) is (rank == 1)
+        finally:
+            provider.cleanup()
+
+
+def test_every_rank_leaves_a_default_that_one_rank_cannot_launch() -> None:
+    # The execution default has no smaller config. Else one rank would judge the
+    # candidates by the reference config, and the other by the default.
+    spec = _Spec(
+        {"block_sizes": [32], "mode": "simt"}, {"block_sizes": [64], "mode": "mma"}
+    )
+
+    def build(rank: int) -> tuple[LocalBenchmarkProvider, list[int], _Log]:
+        def launch(size: int) -> None:
+            if rank == 0 and size == 64:
+                raise torch.OutOfMemoryError("CUDA out of memory")
+
+        return _pool_provider(
+            spec,
+            classify=lambda error: "skip",
+            launch=launch,
+            process_group_name="ring",
+            autotune_precompile="fork",
+        )
+
+    with patch.object(PrecompileFuture, "create", side_effect=_skip_precompile):
+        ranks = _on_two_ranks(build)
+    for rank, result in enumerate(ranks):
+        assert not isinstance(result, Exception), result
+        provider, ran, log = result
+        try:
+            assert ran == ([32] if rank == 0 else [64, 32])
+            assert provider._last_baseline_config.block_sizes == [32]
+            assert ("on a peer rank" in log.warnings[-1]) is (rank == 1)
+        finally:
+            provider.cleanup()
+
+
+def test_every_rank_stops_when_one_cannot_copy_the_arguments() -> None:
+    # A smaller config copies the same arguments. No rank launches the kernel alone.
+    spec = _Spec({"block_sizes": [32, 32]}, {"block_sizes": [32, 32]})
+    clone, left = benchmark_provider_module._clone_args, threading.local()
+    ran: list[int] = []
+
+    def clone_args(*args: Any, **kwargs: Any) -> Any:
+        left.copies -= 1
+        if left.copies < 0:
+            raise torch.OutOfMemoryError("CUDA out of memory")
+        return clone(*args, **kwargs)
+
+    def build(rank: int) -> object:
+        # The first copy is the precompile's.
+        left.copies = 1 if rank == 0 else 2
+        return _pool_provider(
+            spec,
+            classify=lambda error: "skip",
+            launch=ran.append,
+            process_group_name="ring",
+            autotune_precompile="fork",
+        )
+
+    with (
+        patch.object(PrecompileFuture, "create", side_effect=_skip_precompile),
+        patch.object(benchmark_provider_module, "_clone_args", clone_args),
+    ):
+        own, on_the_peer = _on_two_ranks(build)
+    assert isinstance(own, torch.OutOfMemoryError) and not ran
+    assert isinstance(on_the_peer, helion.exc.AutotuneError)
+    assert str(on_the_peer) == "on a peer rank, OutOfMemoryError: CUDA out of memory"
+
+
+def test_a_reference_whose_compile_crashes_halves_one_block_size() -> None:
+    # Only a compile past the deadline costs all of it. After any other failure, the
+    # next config is the largest of the smaller ones.
+    spec = _Spec({"block_sizes": [32, 32]}, {"block_sizes": [32, 32]})
+    tried = []
+
+    def create(**kwargs: Any) -> PrecompileFuture:
+        tried.append(kwargs["config"].block_sizes)
+        if tried[-1] == [32, 32]:
+            return _timed_out_precompile(**kwargs)
+        if tried[-1] == [16, 16]:
+            crashed = PrecompileFuture.skip(kwargs["ctx"], kwargs["config"], False)
+            crashed.died_without_result = True
+            crashed.exit_signal = signal.SIGSEGV
+            return crashed
+        return _skip_precompile(**kwargs)
+
+    with patch.object(PrecompileFuture, "create", side_effect=create):
+        provider, ran, _log = _pool_provider(
+            spec, autotune_precompile="fork", autotune_compile_timeout=60
+        )
+    try:
+        assert tried == [[32, 32], [16, 16], [8, 16]] and ran == [16]
+    finally:
+        provider.cleanup()
 
 
 def test_a_reference_past_the_deadline_at_every_block_size_tries_no_samples() -> None:

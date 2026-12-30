@@ -249,74 +249,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   range compile to, in
   `test/test_cute_selection_network.py::test_topk_store_keeps_its_code_where_no_thread_has_an_unplaced_flag`.
 
-## cute-surplus-threads-on-a-narrower-root-row
-
-- Area: CuTe backend, several root loops, an unreduced full slice on a
-  thread axis that another root makes wider, static shapes.
-- What is wrong: root loops share one launch, the per-axis maximum of
-  their thread shapes. A full slice lays its row on T threads of one axis
-  and indexes it `thread_idx()[axis] + lane * T`. Where another root makes
-  that axis wider, the threads from T on run the row's statements too,
-  each from its own thread index, and nothing holds them off. A tile keeps
-  its thread mask under a wider launch; a reduction strategy does not: the
-  persistent one elides the mask of a static power-of-two extent, the
-  rolled one that of a multiple of its trip, and the launch check
-  (`_reject_multi_root_reduction_surplus`,
-  `helion/_compiler/cute/backend.py`) refuses only the rows that a
-  reduction reduces. With `x`, `first` of 10 x 32, `y`, `second` of
-  64 x 16, static shapes and the default config:
-
-  ```python
-  for r in hl.tile(x.size(0)):
-      first[r, :] = x[r, :] * 2
-  for s in hl.tile(y.size(0)):
-      second[s, :] = y[s, :] * 2
-  ```
-
-  the launch is `block=(32, 1, 1)`, and the second root indexes its row by
-  `indices_3 = cutlass.Int32(cute.arch.thread_idx()[0])` without a mask.
-  Threads 16 to 31 load and store columns 16 to 31 of a 16-column row: the
-  next row's elements, with that row's own values, so that `second` is
-  eager's, and behind the last row 16 elements outside `y` and outside
-  `second`. On a CPU model of the launch (every thread of every block
-  runs the generated code, the tensors in sentinel buffers) 1,024 loads
-  and 1,024 stores have a column past the row, 16 of each are no element
-  of their tensor, and 16 sentinel elements behind `second` are
-  overwritten. A store into part of a wider output is wrong as well: with
-  `x`, `first` of 2 x 32, `y` of 3 x 16, `second` of 3 x 24 and
-  `second[s, 4 : y.size(1) + 4] = y[s, :] * 2` in the second loop, 20 of
-  the 72 elements of `second` differ from eager's on that model, in
-  columns that the statement does not name.
-
-  On that model, at the commit that adds this entry, over kernels of two
-  and three root loops with such rows
-  (shapes, block sizes, thread counts, rolled rows, vector widths,
-  atomics, statements of other kinds, values with a literal dim; 20,135
-  cases, 16,266 of which compile): 3,385 have an access with a coordinate
-  outside its dim, each of them an access outside its tensor, 2,830 a
-  store outside it; 2,887 of them store eager's values and 498 do not.
-  The model runs the blocks, and the threads of a block, in a fixed
-  order. In 367 of the 2,887 (and in 188 of the 498) an element of an
-  output is stored by several threads with unequal values, and the
-  value that stays is the one this order leaves, eager's in the 367; on
-  a device the order of the stores would decide such an element.
-  `cute-free-range-load-stored-along-a-symbolic-slice` has one such
-  kernel with its stores. None of these kernels was run on a device:
-  each has an access outside its tensor.
-  Over `torch.topk` stores under an `extra_mask` beside another root
-  (2,900 cases, 1,431 of which compile): 270, each with an access outside
-  its tensor, 33 with a store outside it, 7 with other values than
-  eager's. Every one of these cases has static shapes and is out of
-  bounds on `main` as well. The counts are those of the commit that adds
-  this entry; `main` has 3,642 and 284 such cases, and the others are
-  refused at that commit.
-- Since: on `main` when this entry was added.
-- Why deferred: Holding the threads off needs the kernel generated,
-  judged by the launch check and generated again with a mask. The mask is
-  right only under some statement kinds, so working kernels get other
-  code and some right ones are refused.
-- Pinned by: none.
-
 ## cute-two-rows-of-one-root-on-one-thread-axis
 
 - Area: CuTe backend, several root loops, one root with two full slices
@@ -356,13 +288,12 @@ inputs with two seeds, six element layouts and three loop layouts.
   `hl.full([tile, 16, 4], 0.5).sum(-1) + w[tile, :]` in that kernel
   stores eager's values.
 
-  On that model, over kernels of two and three root loops (the 20,135
-  cases of `cute-surplus-threads-on-a-narrower-root-row`), 997 cases that
-  compile store other values than eager's for this reason, on `main` and
-  on the stack that adds this entry: 609 in bounds (198 with static and
-  411 with symbolic shapes) and 388 with static shapes that also have an
-  access outside their tensor, the threads past a narrower row of that
-  entry.
+  On that model, over 20,135 kernels of two and three root loops with
+  full slices of different lengths, 997 cases that compile store other
+  values than eager's for this reason, on `main` and on the stack that
+  adds this entry: 609 in bounds (198 with static and 411 with symbolic
+  shapes) and 388 with static shapes that also had an access outside
+  their tensor at that commit, from threads past a narrower row.
 - Since: on `main` when this entry was added.
 - Why deferred: Rows that meet only in a value constant along both are
   right and must keep compiling, so a refusal needs a dataflow analysis
@@ -568,12 +499,16 @@ inputs with two seeds, six element layouts and three loop layouts.
 ## cute-standalone-module-reads-again-behind-an-alias
 
 - Area: CuTe lowerings that read a loaded tensor again (`hl.split`,
-  reshape between threads, matmul K loop), in the standalone
-  ahead-of-time module where `storage_facts_enforced` is false.
-- What is wrong: These lowerings ask `_tensor_written_anywhere`, which
-  treats two arguments as two memories where the binding proved it. A
-  bound kernel binds again for an aliased call, but the module checks no
-  call and runs the same code.
+  reshape between threads, matmul K loop, a sort, a top-k and the serial
+  fallback of a scan), in the standalone ahead-of-time module where
+  `storage_facts_enforced` is false.
+- What is wrong: The first three ask `_tensor_written_anywhere`, which
+  treats two arguments as two memories where the binding proved it. A bound
+  kernel binds again for an aliased call, but the module checks no call and
+  runs the same code. A sort, a top-k and a scan do not use that proof in the
+  module (`_stores_before_reread`): they read their row again where only
+  another argument is stored to, and are refused where the row also needs a
+  copy.
 
   ```
   for rows in hl.tile(x.size(0)):  # x is n x 2
@@ -591,9 +526,11 @@ inputs with two seeds, six element layouts and three loop layouts.
 - Why deferred: Without the binding's proof, a stored argument could alias the
   load. Rejecting every config that rereads an operand would rule out many
   working configs. Of 40 random configs of a 64 x 64 matmul, 9 in fp32 and 29
-  in
-  int32 read an operand again. A fix needs call checks like
-  `_standalone_validate_aliases`.
+  in int32 read an operand again. A sort that copies its row for each store to
+  another argument would be right on one thread only: nothing orders the copy
+  and the stores of other threads
+  (`cute-static-shapes-leave-overlapping-arguments-unordered`). A fix needs call
+  checks like `_standalone_validate_aliases`.
 - Pinned by: none.
 
 ## cute-free-range-load-stored-along-a-symbolic-slice
@@ -622,55 +559,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   working kernels to other thread axes, which needs device timing
   measurements.
 - Pinned by: none.
-
-## staged-load-offer-splits-autotune-multi-by-shape
-
-- Area: CuTe search space field `cute_staged_load`
-  (`transposed_load_sites`) and `Kernel.autotune_multi`, for
-  static-shape transposing kernels.
-- What is wrong: `transposed_load_sites` compares stride-1 tiles of a
-  load and a store. These sets are equal where every dim but one has
-  size 1, so the field is offered at some shapes only. The structural
-  fingerprints then differ, and `autotune_multi` compares exactly these
-  and raises `InvalidAPIUsage` for the two shapes together.
-
-  ```python
-  import torch
-
-  import helion
-  from helion._testing.cute_codegen import cpu_bind
-  import helion.language as hl
-
-
-  @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
-  def from_channels_last(x: torch.Tensor) -> torch.Tensor:
-      n, plane, channels = x.shape
-      out = torch.empty([n, channels, plane], dtype=x.dtype, device=x.device)
-      for tile_n, tile_s, tile_c in hl.tile([n, plane, channels]):
-          out[tile_n, tile_c, tile_s] = x[tile_n, tile_s, tile_c].permute(0, 2, 1)
-      return out
-
-
-  wide = cpu_bind(from_channels_last, (torch.empty(4, 48, 96, dtype=torch.bfloat16),))
-  flat = cpu_bind(from_channels_last, (torch.empty(4, 1, 1, dtype=torch.bfloat16),))
-  a = wide.config_spec.structural_fingerprint()
-  b = flat.config_spec.structural_fingerprint()
-  print(a == b, [row[0] for row in a if row not in b])  # False ['cute_staged_load']
-  ```
-
-  Measured on the CPU, the pair differs by the `cute_staged_load` entry
-  alone. The `autotune_multi` call itself was not run, since it needs an
-  accelerator. Over 74 shapes of ten kinds, 26 of 398 same-kind pairs
-  differ, all by that entry.
-- Since: "[cutedsl] Stage a CTA's transposed loads in a swizzled
-  shared-memory image" (#4945), which added the knob and its offer.
-- Why deferred: At `[4, 1, 1]` strides cannot tell a transposed layout
-  from a copy. A subscript-order rule adds the field to working
-  permuted-view copies and still leaves stride-transposed kernels split,
-  so judging it needs measurements.
-- Pinned by: none. `test/test_cute_transposed_store_seeds.py`'s
-  `_fingerprint`, which leaves the field out of the fingerprints that its
-  tests compare across shapes, names this entry.
 
 ## reference-mode-tile-index-narrow-index-dtype
 
@@ -1995,6 +1883,86 @@ inputs with two seeds, six element layouts and three loop layouts.
   `test/test_scalar_printer.py`
   (`test_the_floor_division_of_float_scalars_stays_refused`, CuTe).
 
+## caches-miss-an-edited-function-of-the-settings
+
+- Area: every backend, a kernel with a function among its settings:
+  `autotune_config_filter`, `autotune_baseline_fn`, `autotune_benchmark_fn`,
+  an `autotuner_fn` of its own, or an accuracy check that is no
+  `AccuracyCheck`. Two caches: Inductor's on disk, for a compiled function
+  that calls the kernel (`helion/_compiler/_dynamo/config_digest.py`), and
+  Helion's own, of search results (`helion/autotuner/local_cache.py`).
+  Inductor's cache treats every other setting alike that holds a value
+  Helion does not know, such as `autotune_seed_configs` in a sequence that
+  is no list or tuple.
+- What is wrong: after an edit of the function, or of something that it
+  reads, the caches still answer with what the old one led to. With
+  `autotune_config_filter=lambda config: config if config["num_warps"] == n
+  else None`, one process with `n = 2` and a later one with `n = 4`, the
+  later one still runs two warps. For a searched kernel,
+  an eager call does so by Helion's cache, and a compiled function by
+  Inductor's. With two given configs the eager call takes the right one, and
+  the compiled function does not. Measured on an H100, Triton. Helion's cache
+  notices an edit within the kernel's decorator, whose text is in its key. A
+  CuTe flash search does not use that cache where the kernel has a filter, a
+  benchmark function or an accuracy check of the user's own, and it knows a
+  baseline function by its code, or does not use the cache where it cannot.
+- Since: on `main` when the entry was added.
+- Why deferred: nothing tells whether a Python function has changed. It can
+  read objects, modules, files and variables of the environment. To take each
+  one as changed makes every process compile and search again, and a process
+  that may not search (`HELION_DISALLOW_AUTOTUNING=1`) fails where it finds
+  the code of an earlier one today.
+- Pinned by: `test_an_unknown_setting_counts_by_whether_there_is_one`
+  (`test/test_custom_op.py`), for Inductor's cache.
+
+## compiled-function-misses-an-edited-aot-heuristic
+
+- Area: every backend, a kernel that takes its config from a heuristic file
+  of the AOT cache (`helion.aot_kernel`,
+  `autotune_cache="AOTAutotuneCache"` or
+  `autotuner_fn=AOTAutotuneCache[...]`), called in a function that
+  `torch.compile` compiles. Inductor's cache on disk finds the function by
+  a digest (`helion/_compiler/_dynamo/config_digest.py`), which has the
+  variables that name the file's directory, but neither the file nor a
+  function that the kernel has as `key=`.
+- What is wrong: after an edit of the file, later processes still run the
+  code of the old one. With a kernel that returns `x + f` for a tunable
+  `f`, one process with a heuristic that selects `f = 2` and a later one
+  with `f = 3`, the later one adds 2 in the compiled function and 3 in an
+  eager call. Measured on a B200, Triton and CuTe. Another case by reading.
+  A binding keeps its config, and an `aot_kernel` in evaluate mode the
+  plain heuristic that it read first. Where a process changes
+  `HELION_AOT_DATA_DIR` between an eager call and the compile, the code has
+  the config of the first directory and the digest of the second.
+- Since: on `main` when the entry was added.
+- Why deferred: the digest would have to be that of the contents which the
+  config came from. A process selects a config in an eager call or at the
+  lowering, keeps the module of a plain heuristic, and reads one under a
+  structural policy each time. An edit between the capture and the lowering
+  would put the code of one version under the digest of the other.
+- Pinned by: none.
+
+## two-filters-share-a-search-result
+
+- Area: every backend, Helion's cache of search results
+  (`helion/autotuner/local_cache.py`) and the identifiers of
+  `HELION_AOT_MODE=collect`, for a kernel with an `autotune_config_filter`
+  or an `autotune_benchmark_fn`. A CuTe flash search with one does not use
+  that cache, but it does collect.
+- What is wrong: the key says that there is such a function, but not which.
+  One kernel function wrapped twice, with `autotune_config_filter=lambda
+  config: config if config["num_warps"] == n else None` for an `n` of 2 and
+  of 4, has one entry. The second one runs the two warps that its filter
+  drops, in the same process or in a later one. Measured on an H100, Triton.
+- Since: on `main` when the entry was added.
+- Why deferred: scoped out of the change that listed it, which left what
+  `main` has as well to changes of their own. The key could have the
+  fingerprint of the function (`_python_function_cache_policy`), and its
+  presence where there is none. That fingerprint holds the file of the
+  function, so any edit of the file would tune the kernel again.
+- Pinned by: `test_a_filter_and_a_benchmark_function_have_keys_of_their_own`
+  (`test/test_accuracy_check_cache_banks.py`).
+
 ## float-scalar-rounding-without-libdevice
 
 - Area: rounding of float scalars to integers in device code, TileIR and
@@ -2273,11 +2241,109 @@ inputs with two seeds, six element layouts and three loop layouts.
   where PyTorch has that helper); none for the reader that is no
   rounding, and none for the numbers that miss Python's.
 
+## integer-of-a-tunable-sum-rounds-another-number
+
+- Area: an integer or a condition that a device loop computes from a float
+  sum with a tunable that it declares, on every backend that compiles one.
+  Also a float sum in a nested loop that reads such an integer from outside.
+- What is wrong: the code has the number of SymPy's expression, which adds
+  the constants of the sum first. Python adds from left to right.
+
+  ```python
+  for tile in hl.tile(x.size(0)):
+      h = hl.register_tunable("h", EnumFragment(choices=(-0.3, 0.1)))
+      out[0, tile] = x[tile] * math.ceil(h + 0.1 + 2.2)
+      v = x[tile]
+      if h + 0.1 + 2.2 > 2.0:
+          v = v + 1
+      out[1, tile] = v
+  ```
+
+  For `h = -0.3` and an int32 `x` of ones, Python has 2 and 1. CuTe and
+  Triton store 3 and 2 on a GB300. By CuTe's code, `x[n]` and `hl.tile(n)`
+  for that `n` read element 3 and three elements. A float that the loop
+  computes from the integer, as `math.ceil(h + 0.1 + 2.2) + 0.5`, is right.
+  In a nested loop that has the integer from outside it is right only if
+  the outer loop computes the same sum. The nested loop has the integer as
+  text, and adds the terms in the order of the text, also where the integer
+  itself is right.
+
+  ```python
+  for row in hl.tile(x.size(0)):
+      g = hl.register_tunable("g", EnumFragment(choices=(0.4, 0.2)))
+      n = hl.register_tunable("n", EnumFragment(choices=(3, 5)))
+      whole = math.floor(n * 0.29 * 100)
+      for column in hl.tile(x.size(1)):
+          out[row, column] = x[row, column] * ((g + whole) + g)
+  ```
+
+  For `n = 3` and an fp64 `x` of ones, Python has 86.80000000000001, with
+  86 for the integer. CuTe has the 86 and stores 86.8 on a GB300. A wrong
+  integer also changes a sum that it drops out of, as in
+  `(whole + g) - whole` with `whole = math.floor((h + 1.0) - h) + n`.
+- Since: on `main` when this entry was added.
+- Why deferred: the code has such an integer in many places, and each one
+  prints the expression by itself: the range of a loop, an index, a
+  condition, an exponent. To correct one of them alone would give one name
+  two numbers. A nested loop does not know which operation of the outer
+  loop made the integer, and two of them can have one expression.
+- Pinned by: none.
+
+## float-sum-with-an-argument-adds-in-another-order
+
+- Area: a float sum of tunables that a device loop declares and of a scalar
+  argument of the kernel, on CuTe and Triton. Other backends were not
+  checked.
+- What is wrong: the code adds the terms in the order that SymPy prints
+  them, and `h + h` as `2 * h`. Python adds from left to right.
+
+  ```python
+  def scale(x: torch.Tensor, out: torch.Tensor, m: int):
+      for row in hl.tile(x.size(0)):
+          h = hl.register_tunable("h", EnumFragment(choices=(0.1, 0.7)))
+          g = hl.register_tunable("g", EnumFragment(choices=(-1.1, 0.4)))
+          out[row, :] = x[row, :] * (((h + g) + h) + m)
+  ```
+
+  For `m = 1` and an fp64 `x` of ones, Python has 0.09999999999999998.
+  CuTe stores 0.09999999999999987 on a GB300. Triton's code has the same
+  terms, with the tunables as fp32 (`triton-float-tunable-read-as-fp32-
+  beside-fp64`), and stores 0.10000000149011612. With a float argument the
+  terms come in the same order, and the argument itself is read as an fp32
+  (`float-arguments-read-as-fp32`).
+- Since: on `main` when this entry was added.
+- Why deferred: only the launch knows the argument, so the code has to hold
+  the sum. To keep the order of the source it would have to be lowered from
+  the graph, operation by operation, in place of its expression, which
+  changes the text of every such number.
+- Pinned by: none.
+
+## float-sum-without-its-tunable-folded
+
+- Area: a float sum in which a tunable that the device loop declares
+  cancels, on every backend that compiles one.
+- What is wrong: the code has the number that SymPy's expression has
+  without the tunable. Python adds the numbers of the config.
+
+  ```python
+  for tile in hl.tile(x.size(0)):
+      h = hl.register_tunable("h", EnumFragment(choices=(0.3, 0.7)))
+      out[tile] = x[tile] * ((h + 0.1) - h)
+  ```
+
+  For `h = 0.3` Python has 0.10000000000000003. CuTe and Triton multiply an
+  fp64 `x` by 0.1 on a GB300.
+- Since: on `main` when this entry was added.
+- Why deferred: such a sum is a constant to PyTorch, whose trace puts its
+  number into the graph and keeps no node for the sum. Helion would have to
+  trace the arithmetic of floats by itself.
+- Pinned by: none.
+
 ## float-sum-of-an-int-quotient-folded
 
 - Area: host scalar expressions in device code, every backend that
   compiles them. A sum of float constants with the quotient of two `int`
-  kernel arguments.
+  kernel arguments, or with the index of a grid loop.
 - What is wrong: SymPy adds the constants of a sum, so `(q + c) - c` is
   `q`, where IEEE arithmetic rounds the sum first.
 
@@ -2293,6 +2359,17 @@ inputs with two seeds, six element layouts and three loop layouts.
   multiplier is 1.5 where Python has 2.0, in Triton's CPU interpreter,
   CuTe's thread simulator and `pallas-interpret`. Metal's code was read,
   not run. A float argument in place of `n / m` keeps Python's number.
+
+  A sum with a grid index folds the same way, alone or with a tunable:
+
+  ```python
+  for i in hl.grid(8):
+      h = hl.register_tunable("h", EnumFragment(choices=(-0.3, 0.1)))
+      out[i] = i + ((h + 9007199254740992.0) - 9007199254740988.0)
+  ```
+
+  With `h = -0.3` and an fp64 `out`, Python has 4.0 in row 0. On a B200,
+  CuTe and Triton store 3.700000047683716.
 - Since: on `main` when this entry was added.
 - Why deferred: the fold is SymPy's, on PyTorch's symbolic float, so
   Helion has no local correction. Keeping Python's rounding needs a value
@@ -3085,34 +3162,71 @@ inputs with two seeds, six element layouts and three loop layouts.
   element. The first kernel, the loop-carried one and the block of 1
   are pinned by none.
 
-## cute-shape-op-moves-a-tile-dim-to-another-tile
+## cute-row-at-an-index-of-static-size-without-its-mask
 
-- Area: CuTe backend, `expand` (`aten_lowering.codegen_expand_cute`),
-  `reshape` and `view` (`cute_reshape.codegen_cute_reshape`) in a root
-  of two tiles of the same literal block size.
-- What is wrong: Tracing accepts a shape op that puts one tile's dim
-  where the other tile's dim stands. The CuTe code keeps the operand's
-  per-thread value, which follows the first tile's coordinate.
+- Area: CuTe loads and stores of a row at an index tensor in which the row's
+  dim has a static size, with sums and means of the loaded row, and of what is
+  0 where the load is (`v * 2`, `v - w`, `v * w`). Such an index has an
+  `hl.arange` that broadcasts, `view` or `unsqueeze` of one, `hl.full([i, 6], 2)`
+  of a tile `i` and fewer than 16 columns, or one address that `expand` spreads
+  over the row. (A shape of numbers alone is padded as a whole:
+  `padded-static-extent-typed-as-its-lane-count`.) A range in an index of one
+  dim is affected where a sum in chunks (`reduction_loops`) stands behind the
+  loop that loads the row. The default config and searched ones. The code of the
+  staged schedules (`resident_reductions.py`) runs no lane past a row and is
+  right, but a config that names one gets the ordinary code where the row has one
+  element a thread.
+- What is wrong: A row can run on more lanes than it has elements. The sum
+  leaves its own mask out, because a load gives 0 in the lanes past the row.
+  But the load finds the row's mask by the sizes in its index
+  (`_cute_combined_mask`, `helion/_compiler/cute/emitters/memory_access.py`):
+  a slice has the size of the sum's block, a static size is only a number, and
+  a range is looked for behind an index of one dim (`cute_arange_index_source`).
+  So these lanes load what lies at their address, and the sum adds it.
 
   ```python
-  for lane, row in hl.tile([32, x.size(0)], block_size=[32, 32]):
-      t = x[row, lane]
-      out[row, lane] = lane.index[:, None].expand_as(t) + t * 0
+  for i in hl.tile(7):
+      out[i] = x[hl.arange(48) + 64 * i.index[:, None]].sum(-1)
   ```
 
-  Eager stores `lane.index[r]` at `[r, c]`. The CuTe code stores the
-  lane's coordinate `indices_0`, so only the diagonal is right.
-  `torch.broadcast_to`, `reshape`, `view` and a gather from the
-  registers of a warp fail alike, and Triton renders the kernel right.
-  Rendered on CPU on origin/main (c6ac8d2f4) with a [32, 32] Int32
-  input, nothing ran on a GPU.
-- Since: on `main` when this entry was added.
-- Why deferred: These lowerings do not know which tile each result dim
-  stands for. A fix moves the value between threads
-  (`cute_reshape.codegen_cute_rebound_exchange`) or refuses, which
-  changes right kernels that compile today and needs suite comparison
-  with device runs.
-- Pinned by: none.
+  With 448 values `x` = 1, 2, 3, ... the first sum is 2080 for 1176 on a GB300
+  (`main` 18fd45b6e, default config). It is right with `hl.arange(48)[None, :]`,
+  whose dim gets the size of the block, with `.amax(-1)`, and on Triton. The
+  address is checked at its upper end only: where the range is subtracted, the
+  lanes past it can read in front of `x`.
+
+  A store takes the mask of the first block of that length that has one and that
+  no dim before has taken. If the range's dim comes ahead of a tile's as long,
+  whose last part is not full, that is the tile's mask, and the lanes past the row
+  store too:
+
+  ```python
+  at = splits * rows * hl.arange(34).unsqueeze(1).unsqueeze(2) + row
+  flat[at] = t.permute(2, 0, 1)  # t is [s, r, 34], row [1, s, r]
+  ```
+
+  With 34 splits, 4 of them a tile, and rows on 64 threads, 3,060 elements behind
+  `flat` were written on a GB300 (`main` d8314c0eb). The `hl.full` and the sum in
+  chunks were run on a CPU model of the threads only.
+
+  In the ordinary schedule, where a thread holds several columns of a row, a
+  column sum beside sums that depend on each other is refused if a load, store or
+  atomic of the kernel has an index tensor with a dim of static size other than 1
+  (`_indexes_by_a_static_size`, `helion/_compiler/cute/lane_loops/split.py`). So is
+  every loop of such a kernel that gets through the split of a lane loop only because
+  `torch.fmax` and `torch.fmin` of FP32 and the exact GELU are pure
+  (`CuteRegeneration.run`, `helion/_compiler/cute/kernel_generators.py`). With
+  `torch.maximum` in their place it compiles, and its sum can be wrong.
+- Since: present on `main` when listed.
+- Why deferred: A mask by the size alone is not enough. It has to hold for the
+  lanes of a rolled sum, whose loop is not open at the load. An index of one
+  address for all lanes takes none, so that a value that is the same in every
+  thread stays so, and its sum has to keep a mask of its own instead. And a
+  range has to be followed through views and loads. That changes the generated
+  code of loads that are right today, whose times have to be measured.
+- Pinned by: none. `test_dependent_sums_decline_an_index_of_static_size` in
+  `test/test_cute_lane_carry_nest.py` and `test/test_cute_doubted_helpers.py` hold the
+  refusals.
 
 ## one-tiles-index-tensor-at-two-dims-indexes-by-block
 
@@ -5010,125 +5124,25 @@ inputs with two seeds, six element layouts and three loop layouts.
   is right.
 - Pinned by: `test/test_triton_loop_starts.py::test_a_snippet_beyond_arithmetic_keeps_the_code_of_its_kernel`.
 
-## triton-tuple-scan-can-lose-a-later-tile-extent
-
-- Area: Triton reverse tuple scans that mix a padded-width operand with a
-  tile-extent operand.
-- What is wrong: in `hl.tile(5, block_size=8)`, scan
-  `(hl.full([5], 2, torch.int32), x[tile] + 2)` in reverse, multiplying
-  the first slot and summing the second. With five input ones, the last
-  live pair can be `(16, 9)` rather than `(2, 3)`. Two distinct tiles
-  over five values likewise produce `(16, 9, 9)` when the two later
-  slots are summed. In contrast, scanning factories declared as `[8]`
-  and `[tile.block_size]` really has eight values. Its position four must
-  give `(16, 12)` for fills two and three and must not be truncated to
-  `(2, 3)`.
-- Since: the known missing bound and the correct full-width control
-  reproduce on GB300 at `cf3ff1757` and with the literal scan
-  correction. The 4,096-row two-tile control has identical results on
-  those revisions.
-- Why deferred: A tile's live extent and its full block size can share one
-  fake symbol. A repair must carry the source distinction through tuple
-  operands and match bounds of separately generated tiles. Borrowing a
-  later symbol's predicate broke the correct eight-value program on GB300.
-- Pinned by: `test/test_associative_scan.py::TestAssociativeScan::test_declared_block_size_in_tuple_scan_keeps_its_full_width`
-  protects the previously correct eight-lane case.
-
 ## triton-scalar-view-rank-in-scan-combines
 
-- Area: rank-changing views in multidimensional Triton scans, callbacks
-  that require a vector trace, and scans and reductions with varying
-  intermediate lanes. The compiler can fold views of uniform values in
-  callbacks traced on scalars, including expanded scalars and constant fills.
-- What is wrong: use this combine in a reverse `hl.associative_scan` over
-  float32 `[2, 3, 4]` with block size 4:
-
-  ```python
-  def combine(a, b):
-      weights = torch.arange(1, 3, device=b.device).view(2, 1)
-      return (a.unsqueeze(0) * b * weights)[0, 0]
-  ```
-
-  Selecting the product with weight 1 should give `[24, 12, 4]`.
-  Binding for the CPU interpreter or B200 raises `InductorLoweringError`
-  because `aten.select.int` returned a `ReinterpretView` where the
-  lowering expects a storage box.
-
-  In a 2-by-2 int32 tile scan along dim 1, even a simple
-  `return (a.unsqueeze(0) * b).squeeze(0)` fails native Triton
-  compilation on B200. The helper treats a scalar as a block.
-
-  The combine is traced on one row, so its arithmetic has the dtypes of
-  one row whatever the tile holds. With `v = a | b`, a scan of int32
-  `[256, 1]` along dim 1 by `(v.byte() | v.squeeze(0)).int()` ends in 1 on
-  Triton. In eager it does so for a tile of one row, where the `squeeze`
-  drops the dim, and ends in 257 for two rows. The arms of a `torch.where`
-  are left to Triton's own promotion instead:
-  `torch.where(v == 0, v.byte(), v.squeeze(0)).int()` ends in 257, which is
-  right for two rows, and wrong for a tile or tail of one, where eager
-  gives 1.
-- Since: reproduced on main `2a0362bc2` and with uniform views folded, the
-  scans of `[256, 1]` at `161507efc` in Triton's CPU interpreter.
-- Why deferred: the combine receives scalar slots. A varying vector like
-  `weights` cannot be represented by one scalar. Handling these graphs
-  takes a lowering that tracks which element each consumer reads through
-  indexing, broadcasting and reshaping, or supports vector temporaries
-  inside Triton's scalar combine region. A multidimensional scan passes
-  slices in reference mode. Their extents depend on the tile and its
-  tail. Treating a whole slice as one element can change whether
-  `squeeze(0)` removes an axis and therefore which dtype wins. In a
-  scan of two rows of `[256, 1]`, folding a squeeze of one arm of a
-  `where` changed both final values from 257 to 1. Correct folding needs
-  the slice shapes for each configuration and tail.
-- Pinned by: none for varying lanes. The uniform case is covered by
-  `test/test_padded_range_reduction.py::test_uniform_views_preserve_scalar_promotion`.
-
-## triton-interpreter-bfloat16-custom-comparison-and-constant
-
-- Area: CPU `TRITON_INTERPRET=1` bfloat16 comparisons and constants in
-  custom combines and in `torch.max` and `torch.min` over a dim (Triton
-  3.8.0, triton-xpu 3.7.2).
-- What is wrong: Reverse-scanning bf16 `[-1, -2, -3]` with
-  `return torch.where(a > b, a, b)` compares unsigned storage words and
-  gives `[-3, -3, -3]`, expected `[-1, -2, -3]`. An `hl.reduce` over
-  `[-1, -2, -3, -4]` with the `unsqueeze` and `squeeze` form gives -4 in
-  the interpreter and -1 on B200. `return a + b + 1.0` fails at
-  `tl.full([], 1.0, tl.bfloat16)` because the builder has no `get_bf16`.
-  `torch.max(x[rows, :], -1)` on a bf16 `x` fails the same way on its
-  identity constant, persistent and rolled. Triton 3.9's interpreter
-  makes the constant and matches eager.
-- Since: both scan forms reproduce with PyTorch 2.14/Triton 3.8 on main
-  `cf3ff1757` and with the scalar and array word-arithmetic fixes.
-- Why deferred: A full fix needs bf16 comparisons with the backend's
-  unordered NaN and signed-zero rules, plus typed-constant construction
-  and mixed-operand promotion per interpreter version. The word path
-  covers only addition, subtraction and multiplication of two physical
-  bf16 operands.
-- Pinned by: none. The three-word results and builder exception were
-  reproduced in the real CPU interpreter.
-  `test/test_max_min_dim.py::test_triton_values_and_indices_match_eager`
-  checks the code of its two bfloat16 cases and compiles it, and skips
-  their interpreter run where the builder has no `get_bf16`
-  (`skip_unless_interpreter_has_bfloat16_constants`).
-
-## triton-interpreter-widens-bfloat16-subnormals-wrongly
-
-- Area: CPU `TRITON_INTERPRET=1` widening of bfloat16 to fp32 in generated
-  casts, fp32 reductions and `torch.max` and `torch.min` values.
-- What is wrong: The interpreter's `cast_impl` and `_convert_float`
-  convert bf16 subnormals wrongly. `out[tile] = x[tile].to(torch.float32)`
-  maps the words 0x0001, 0x0002, 0x0004 and 0x0040 to 0.0, 0x8001 to -0.0,
-  and 0x0003 to 2**-127 where 3 times 2**-133 is expected. Normals are
-  right. `torch.amax(x[rows, :], -1)` of `[-1.0, 2**-133]` gives 0.0 where
-  eager gives 2**-133. `torch.max` gives the same wrong value with eager's
-  index 1. Measured in Triton 3.9's CPU interpreter.
-- Since: on `main` when this entry was added.
-- Why deferred: Combine variants, covered selections, and the extrema and
-  argreduce helpers already widen storage words themselves. Replacing
-  every other emitted cast, including Inductor's upcasts of loads and
-  reduction operands, changes generated code of kernels that are right on
-  the GPU. The fix belongs in Triton's interpreter.
-- Pinned by: none.
+- Area: dtype promotion after a rank-changing view in a multidimensional
+  Triton scan combine. The varying-lane and scalar indexing failures
+  previously listed here are fixed.
+- What is wrong: scan int32 rows `[256, 1]` along dim 1 with two rows per
+  tile. Set `v = a | b` in the combine. Eager ends in 257 on both rows
+  of a full tile and 1 on a single row or tail, where `v.squeeze(0)`
+  removes the row dimension. Triton ends in 1 for every row with
+  `(v.byte() | v.squeeze(0)).int()` and 257 for every row with
+  `torch.where(v == 0, v.byte(), v.squeeze(0)).int()`.
+- Since: reproduced at `161507efc` and on `main` at `21ea95a4c` in
+  Triton's CPU interpreter, including a three-row input. At the latter
+  revision both results hold with dtype assertions on or off.
+- Why deferred: tracing on a single row fixes arithmetic dtypes too
+  early, while Triton promotes the two arms of `where` itself. A correct
+  lowering must track the live slice rank for each configuration and tail.
+- Pinned by: `test/test_padded_range_reduction.py::test_scalar_combine_inputs_preserve_eager_promotion`
+  checks the full two-row `where` case. No pin for the wrong results.
 
 ## triton-singleton-tail-value-is-not-broadcast-to-every-write
 
@@ -5150,41 +5164,6 @@ inputs with two seeds, six element layouts and three loop layouts.
 - Pinned by: none. The nonzero five-element example was reproduced on
   GB300 and compared with reference execution.
 
-## triton-saved-reduction-chunk-does-not-slice-a-stack-selector
-
-- Area: Triton reduction rolling over a materialized `torch.stack`.
-- What is wrong: In an eight-element tile of fp32 ones, set
-  `v = x[tile]+1` and store `torch.stack((v,v,v)).prod(0)`. With
-  `reduction_loops=[2]`, SM103a reports ShapeMismatch between the two-row
-  rolled operand and the full four-row selector.
-- Since: main as of `1c9e9cbc7`.
-- Why deferred: The fix needs coordinated slicing or root-local
-  persistence across the reduction roller, factories and index
-  expressions. Pinning a whole shared slot can push an independent
-  32768-by-64 row sum past Triton's maximum tensor size.
-- Pinned by: none for this saved chunk on this revision.
-
-## generated-kernel-name-can-shadow-a-backend-helper
-
-- Area: Generated module names in CuTe, Triton and Gluon.
-- What is wrong: The device function is named `_helion_<kernel>`, and a
-  backend may import a native helper under the same identifier. Render
-  `helion._testing.cute_worklist_program.gated.fn` as `tc_prog`, bound
-  with static shapes and 32-bit indices to
-  `(*operands(n=512, width=256), "swiglu")` on GB300. The grouped default
-  imports the program runtime as `_helion_tc_prog` and also defines
-  `_helion_tc_prog`, so the epilogue applies `.lanes_hold` to the device
-  function. `_helion_tc_place` and Gluon's `_helion_ring` share the
-  scheme. The evidence is the generated source.
-- Since: the generated program above has both bindings at 797a4f555.
-- Why deferred: Precompile workers, materialized-fission children and
-  launch wrappers reconstruct the device name, so renaming changes
-  generated modules across backends. Rejecting duplicates is too broad,
-  since an ordinary-pointer kernel named `tensor_descriptor` runs today.
-  `cross_loop_codegen.py` also matches Gluon's alias by name.
-- Pinned by: none for the remaining program case. The generated source
-  reproducer above shows the collision.
-
 ## second-holder-reads-the-rebound-value
 
 - Area: code generation for the merge behind a loop or branch (`_phi` in
@@ -5193,7 +5172,9 @@ inputs with two seeds, six element layouts and three loop layouts.
   at the default config: a loop or branch that rebinds a name of a tensor
   whose value has a second holder, in a kernel whose device code updates
   a tensor in place (`CompilerState.updates_in_place`): any, also in a
-  function that it calls. And, in any kernel, a `while` loop that rebinds a
+  function that it calls. In such a kernel also a `while` loop whose body
+  swaps or rotates values behind a branch or a loop, of different tensors
+  too. And, in any kernel, a `while` loop that rebinds a
   name of a tensor and that has a read of another name that holds the same
   tensor, itself or in a container (a tuple, a list or a dict). That goes by
   the source of the loop: a read in an arm that the config rules out counts,
@@ -5273,6 +5254,33 @@ inputs with two seeds, six element layouts and three loop layouts.
   a view of the clone is a result as well, and an update of either has to
   reach the other, so the two have to be told from `total` together.
 
+  In such a kernel, a `while` loop whose body swaps two values behind a
+  branch or a loop is wrong too. With `x` fp32 of 64 elements and `flag` a
+  one-element tensor:
+
+  ```python
+  for tile in hl.tile(x.size(0)):
+      a, b = x[tile], x[tile] + 10
+      other = x[tile] + 0.0
+      other += 1
+      step = hl.full([], 0, dtype=torch.int32)
+      while step < 3:
+          if flag[0] > 0:
+              a, b = a + 1, b + 2
+          a, b = b, a
+          step = step + 1
+      out[0, tile], out[1, tile], out[2, tile] = a, b, other
+  ```
+
+  With ones for `x` and `flag`, `a` and `b` are 7 and 6 on both backends (an
+  H100), where eager mode has 16 and 5: each pass starts with `b = a`. Without
+  `other += 1` the two results get variables of their own
+  (`WhileLoopGraphInfo._move_results`). A kernel with an update keeps them as
+  they are, as two names of a loop may hold one tensor there, `a = b.detach()`
+  in place of the swap. The merges then make one variable of the copies that
+  the body has of them, also the merges of a later or an outer loop, and an
+  update of either copy has to reach the other.
+
   And an update in place can miss a name that eager mode updates. With `x`
   fp32 of 64 elements:
 
@@ -5327,7 +5335,9 @@ inputs with two seeds, six element layouts and three loop layouts.
   records which name each statement reads, where the tracer goes by the
   tensor, and that answers `b is a` as eager mode does.
 - Pinned by: `test/test_control_flow.py::TestControlFlowJoins::test_an_update_in_place_leaves_shared_variables_alone`
-  (a kernel that updates in place keeps one variable).
+  (a kernel that updates in place keeps one variable), and
+  `test_a_while_loop_moves_no_value_where_a_tensor_is_updated_in_place` in
+  the same class.
 
 ## tile-index-written-by-a-loop-or-branch
 
@@ -5497,6 +5507,78 @@ inputs with two seeds, six element layouts and three loop layouts.
   `second-holder-reads-the-rebound-value` wrong that are right today, and
   each guard for them proved incomplete.
 - Pinned by: none.
+
+## loop-beside-an-update-in-place
+
+- Area: kernels whose names share variables (`CompilerState.names_share_variables`):
+  something updates a value in place, or a `while` loop changes a tensor that it reads
+  by two names (second-holder-reads-the-rebound-value). There a loop or a branch that
+  changes any value: `ReductionRoller.start_new_graph` where a reduction rolls (Triton
+  and CuTe, with `reduction_loops` set or by the default config: at 64 rows CuTe from 33
+  to 256 columns and above 1,024, Triton on an H100 above 16,384), `merge_equal_values`
+  (CuTe) and `DeviceIR.keep_rebound_values` (CuTe, and Triton with `epilogue_subtile`).
+- What is wrong: What is read behind the loop or the branch can have the new value for
+  the old one. With `x` fp32 ones of 64 x 65, on a GB300:
+
+  ```python
+  for row in hl.tile(x.size(0)):
+      first = x[row, 0] + 0.0
+      first += 1
+      v = x[row, :]
+      p = v - v.amax(-1, keepdim=True)
+      q = v - v.amax(-1, keepdim=True)
+      a, b = v, v * 2
+      before = b * 4
+      for _ in range(3):
+          b = a * 0.5
+          a = a + 1
+      later = b + before
+      for _ in range(2):
+          p, q = p * 2, q + 1
+      out[0, row] = a.sum(-1) + first
+      out[1, row] = later.sum(-1)
+      rows[row, :] = p + q * 3
+  ```
+
+  - The sweep of the second sum runs the first loop again. It loses `a = a + 1` and
+    computes `before` from the new `b`: `out[1]` is 162.5 for 617.5, on both backends
+    with `block_sizes=[1], reduction_loops=[16]` and on CuTe at the default config.
+  - CuTe computes `p` and `q` once and gives them one variable: `rows` is 8 for 6 at
+    both configs. The loop may also be what updates a value: `p` and `q` two sums
+    `v.sum(-1)` over 32 ones and `for _ in range(2): p += 1` make `p + q` 68 for 66.
+
+  A rewrite can let a later node read a value from ahead of the loop. With `x` fp32 and
+  `y` fp16, ones of 64 x 64:
+
+  ```python
+  for i, j in hl.tile([x.size(0), x.size(1)]):
+      first = x[i, j] + 0.0
+      first += 1
+      a, c = y[i, j], x[i, j] * 3
+      wide, total = a.float(), x[i, j] * 2 + c
+      for _ in range(2):
+          a, c = a + 1, c + 1
+      out[0, i, j] = (wide * y[i, j].float()).half() + a
+      out[1, i, j] = total
+      out[2, i, j] = c + first
+  ```
+
+  - CuTe multiplies `a` in place of `wide`: `out[0]` is 6 for 4 at the default config.
+  - With `block_sizes=[16, 16], epilogue_subtile=2` the pieces of the second store
+    compute `total` from the new `c`: `out[1]` is 7 for 5 on both backends.
+
+  Without the updates in place all of these are right.
+- Since: on `main` when this entry was added.
+- Why deferred: In such a kernel two names of one value have one variable: an update in
+  place has to reach both, and of a `while` loop the graph does not tell which name the
+  body read. So a view of `q` reads what the loop gives `q`
+  (second-holder-reads-the-rebound-value), and with a variable of its own for `p` or
+  `q` kernels go wrong that are right today because the two errors cancel, as
+  `same = q[:, :]` ahead of `if flag > 0: q = -p` and `p - same` behind it. Nothing
+  tells yet which names an update has to reach.
+- Pinned by: none. `test_a_repeated_loop_in_a_kernel_with_an_update_in_place` and
+  `test_a_while_loop_that_reads_a_tensor_by_two_names_stays_as_it_is` hold kernels of
+  both kinds that are right.
 
 ## rolled-reduction-bound-by-a-for-loop-or-a-branch
 
@@ -5752,9 +5834,7 @@ inputs with two seeds, six element layouts and three loop layouts.
   reaches the rows that do not select it. Finite values are exact as
   numbers; a `-0.0` loses its sign: gathered or stored, it comes out
   `+0.0`, the sum of its product and the `+0.0` products of the other
-  rows. (A store whose target an inner loop stages can compute a value
-  that is not finite from finite tensors in a padding lane of its
-  block: `pallas-index-tensor-store-writes-its-padding-lanes`.)
+  rows.
 
   Measured on upstream main at a2f18c2d0 under `pallas-interpret` (JAX's
   interpret mode on the CPU) against eager PyTorch, fp32, default config.
@@ -5861,162 +5941,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   The check that remembers the carry's window, the table's last column,
   fixes the first form and breaks two kernels that are right today.
   Fixing out-of-order groups is a redesign of the carry.
-- Pinned by: none.
-
-## pallas-inner-loop-staging-misses-branch-accesses
-
-- Area: Pallas inner loops lowered by `fori_loop` or `emit_pipeline`
-  with an `if` in the body (`tracing_ops._classify_loop_tensors`).
-- What is wrong: a wrong result without an error.
-
-  ```python
-  # out, x, y: float32, 128 x 256; block_sizes=[128, 128]; flag = 1
-  for tm in hl.tile(out.size(0)):
-      for tn in hl.tile(out.size(1)):
-          if flag > 0:
-              y[tm, tn] = out[tm, tn] * 2.0
-          out[tm, tn] = x[tm, tn]
-  ```
-
-  Under `fori_loop` every element of `y` differs from eager's `out * 2`
-  (32,768 of 32,768, half of them NaN), with static and with dynamic
-  shapes. So does the kernel with its store written
-  `hl.store(out, [tm, tn], x[tm, tn], extra_mask=True)` (static shapes),
-  which upstream main at 9252655f2 refuses and the commit that adds this
-  entry compiles as the plain store. And with the body
-
-  ```python
-          y[tm, tn] = out[tm, tn] + x[tm, tn]
-          if flag > 0:
-              out[tm, tn] = y[tm, tn] + 1.0
-  ```
-
-  the branch's store does not reach `out`: every element differs from
-  eager's `out + x + 1` under `fori_loop`, where `out` comes back as it
-  was passed in, and on upstream main at 9f249f95a under `emit_pipeline`
-  with static shapes as well.
-
-  `_classify_loop_tensors` files a tensor as loaded or stored by the
-  load and store nodes of the loop's own graph. The arms of an `if` are
-  graphs of their own, which it does not read. A tensor that the loop's
-  statements only store gets a scratch that is copied out after the body
-  and never filled, so the branch's load reads what the scratch held
-  (NaN in the first block under the interpreter, the previous block's
-  store in the second). A tensor that they only load is staged as an
-  input, and the branch's store into it is never copied out. With
-  `flag = 0` both kernels are right, and so is a branch that stores a
-  tensor which the loop's statements leave alone
-  (`y[tm, tn] = x[tm, tn] * 2.0` in the branch of the first kernel).
-  Under `emit_pipeline` the first kernel raises under the interpreter
-  (`ValueError: Did not ask for inval to be discharged but it was`).
-  On upstream main at ecab55893 a tensor that the loop's statements
-  or an arm load before they store it stays on the outer BlockSpec under
-  `emit_pipeline`
-  (`tracing_ops._emit_pipeline_read_before_write_storages` reads the
-  arms): with static shapes both kernels raise that error there, with
-  either `flag`, and with dynamic shapes the first kernel is right.
-
-  A branch that loads or stores the loop's own window or the tile's rows
-  whole, 40 cells (four such bodies and one without a branch; `flag` 0
-  and 1; the two loop types; static and dynamic shapes): on upstream
-  main at 9f249f95a 10 are wrong, each with `flag = 1`; 14 are right and
-  16 raise. On upstream main at ecab55893 and at the commit that adds
-  this entry 8 are wrong, each under `fori_loop` with `flag = 1`; 18 are
-  right and 14 raise.
-
-  A store with a `None` in its subscript in such a loop, among the
-  loop's statements or in the branch, is declined by name
-  (`BackendUnsupported`,
-  `tracing_ops._decline_new_axis_write_beside_a_branch`: an inner loop
-  whose own statements hold an `if` while a graph below them, the
-  branch's arms or a loop nested in it, holds a load, a store or an
-  atomic) rather than added to the kernels that reach the defect. On
-  upstream main at 9f249f95a such a store raises JAX's
-  ``Invalid shape for `swap` ``, because the value kept the new axis.
-  The form is declined as a whole: with `flag = 0`, and where the branch
-  touches no tensor of the loop's statements, such a kernel would be
-  right.
-
-  A store of a scalar of another dtype is not declined. With an int
-  argument `n` and a float32 `out`, the first kernel with
-  `out[tm, tn] = n` for its store raises JAX's
-  ``Invalid dtype for `swap` `` on upstream main at 9f249f95a; the store
-  converts the scalar now, the kernel compiles, and under `fori_loop`
-  with `flag = 1` `y` is wrong in every element (with `flag = 0` it is
-  right).
-- Since: on `main` when this entry was added.
-- Why deferred: The fix is new staging rules. The classification must
-  compare each arm's access with the window the loop stages, and a trial
-  without that compare broke a kernel that is right today with a
-  broadcasting shape error. The added `fori_loop` DMA transfers must be
-  judged on a TPU.
-- Pinned by: `test_new_axis_store_in_an_inner_loop_with_a_branch` of
-  test/test_pallas_subscript_stores.py holds the refusal of the store
-  through a new axis. No test holds the wrong result.
-
-## pallas-index-tensor-store-writes-its-padding-lanes
-
-- Area: Pallas one-hot store through an index tensor
-  (`emit_scatter_store` in `helion/_compiler/pallas/gather.py`) in an
-  inner loop that `fori_loop` or `emit_pipeline` lowers and that stages
-  the target.
-- What is wrong: The tile's block has 128 lanes for 127 index elements,
-  and the padded lane loads 0 for index and value. For a staged target
-  the one-hot has no mask for that lane, so it writes 0 to row 0 as the
-  row's last writer.
-
-  ```python
-  # out: float32, 128 x 4, every element 7; idx = arange(1, 128) (int32);
-  # values: float32, 127 x 4; block_sizes=[128, 128],
-  # pallas_loop_type="fori_loop"
-  for tile in hl.tile(idx.size(0)):
-      for tile_n in hl.tile(out.size(1)):
-          out[idx[tile], tile_n] = values[tile, tile_n]
-  ```
-
-  Eager leaves row 0 at 7. The kernel returns 0 there (4 of 512 elements)
-  with static and dynamic shapes, and under `emit_pipeline` with static
-  shapes as well. A value computed as `1.0 / values[tile, tile_n]` is
-  infinite in the padded lane and makes the named rows NaN. Unstaged
-  targets mask the lane. Measured under `pallas-interpret`, and nothing
-  ran on a TPU.
-- Since: on `main` when this entry was added.
-- Why deferred: Masking the lane exposes the unfilled scratch or buffer
-  (`pallas-index-tensor-store-in-an-inner-loop-loses-unnamed-rows`). In
-  a trial the same kernel with a target of zeros, right today, got NaN
-  in row 0. The mask must land with that entry's staging fix, which
-  takes a TPU to judge.
-- Pinned by: `test_store_through_an_index_tensor_in_an_inner_loop` of
-  test/test_pallas_mask_select.py holds the kernel above with a target
-  of zeros, and that its lanes are not masked.
-
-## pallas-index-tensor-store-in-an-inner-loop-loses-unnamed-rows
-
-- Area: Pallas one-hot store through an index tensor
-  (`gather.emit_scatter_store`) in an inner loop lowered by `fori_loop`
-  or `emit_pipeline`. Measured under `pallas-interpret`, no TPU run.
-- What is wrong: Silent wrong result. Rows of the target that no index
-  names lose their value.
-
-  ```python
-  # out: float32, 256 x 4, every element 7; idx: int32, the 128 even
-  # rows; values: float32, 128 x 4; block_sizes=[128, 128],
-  # pallas_loop_type="fori_loop"
-  for tile in hl.tile(idx.size(0)):
-      for tile_n in hl.tile(out.size(1)):
-          out[idx[tile], tile_n] = values[tile, tile_n]
-  ```
-
-  The 128 named rows hold `values` and the other 128 come back NaN (512
-  of 1,024 elements), with static and dynamic shapes. The same kernel
-  under `emit_pipeline` with static shapes is also wrong in 512
-  elements. `_classify_loop_tensors` files the target as stored only, so
-  the scratch or output buffer is never filled. `unroll` is right.
-- Since: on `main` when this entry was added.
-- Why deferred: The fix is in inner-loop staging, not the scatter. A
-  `fori_loop` needs one more transfer per iteration and an
-  `emit_pipeline` target must leave the pipeline, which needs a TPU to
-  judge. A refusal would reject kernels whose index names every row.
 - Pinned by: none.
 
 ## pallas-tile-loop-over-part-of-a-dim
@@ -6230,36 +6154,6 @@ inputs with two seeds, six element layouts and three loop layouts.
 - Pinned by: `test_a_clipped_slice_keeps_its_traced_length` of
   test/test_pallas_gather_tile_mask.py, which holds the kernel's 0 in row
   1 under the three loop types.
-
-## pallas-dma-gather-not-masked-by-its-tiles
-
-- Area: Pallas backend on a TPU, an indirect load in the DMA lowering
-  (`pallas_indirect_access_mode="dma"`, `DmaGatherPlan`) with a
-  computed index.
-- What is wrong: Found by code reading only. Nothing was run, because
-  interpret mode admits no DMA access. `codegen.load_expr` returns the
-  scratch buffer without the mask of the load's tiles, and a computed
-  index skips the block-size divisibility check in
-  `dma_access_admission`.
-
-  ```python
-  # table3: float32, 256 x 8 x 128; idx: int32, 100 entries
-  # static_shapes=True, block_sizes=[32],
-  # pallas_indirect_access_mode="dma"
-  for tile_m in hl.tile(idx.size(0)):
-      rows = idx[tile_m] + 1
-      out[:, :] = out[:, :] + table3[rows, :, :].sum(0)
-  ```
-
-  The last tile holds 4 indices and 28 lanes past them. Where `idx` is
-  padded with zeros, `rows` is 1 there and the sum would take table row
-  1 28 times more than eager does. Whether this kernel is planned in
-  DMA mode is not known.
-- Since: on `main` when this entry was added.
-- Why deferred: It takes a TPU to see whether the kernel reaches the
-  DMA gather, and then to judge a select behind the scratch read
-  without changing kernels that are right today.
-- Pinned by: none.
 
 ## pallas-int-argument-arithmetic-wraps-at-32-bits
 
@@ -7290,38 +7184,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   `test_a_table_scaled_value_of_rank_two_is_refused_by_its_plan_pin` (the
   fourth).
 
-## cute-gemm-scaled-by-a-tile-scalar-default-refused
-
-- Area: CuTe tcgen05 matcher and store code generation on tcgen05
-  targets, for a plain GEMM scaled by a table entry at a tile scalar or
-  stored into one plane of a rank 3 output.
-- What is wrong: A plain GEMM that stores
-  `(acc * scale[tile_m.begin]).to(out.dtype)` is a tcgen05 candidate, but
-  its default (`[256, 256, 64]`, `persistent_interleaved`) and 12 seeds
-  are refused at the store ("does not yet emit per-block-id indices and
-  masks"), so it fails under `autotune_effort="none"`. This is bound
-  without a device for B200 and GB300 (BF16, 512 x 256 and 256 x 512).
-  `Config(block_sizes=[256, 256, 64], pid_type="flat")` renders the
-  generic lowering, and no config computes a wrong result. A GEMM that
-  stores `out[0, tile_m, tile_n]` or `out[tile_m.end, tile_m, tile_n]`
-  (B200, BF16 256 x 256, output 257 x 256 x 256) has its default and 6
-  seeds refused ("tcgen05 matmul store requires the exact zero-offset
-  output tile axes").
-- Since: on `main` at `a157afaba` when the entry was added.
-- Why deferred: `analyze_cute_mma_node` asks a store analysis only of
-  batched and doubly transposed contractions, and asking it of plain ones
-  needs a census of GEMM kernels that render today without one. A check
-  for the second kernel, tried uncommitted, changes its defaults and
-  drops PDL from working configs, which a device must judge.
-- Pinned by: `test/test_cute_gemm_scaled_by_a_tile_scalar.py`,
-  `test_a_gemm_scaled_by_a_tile_scalar_is_refused_under_its_default_pin`
-  (the candidate, the default and the seeds refused, the config that
-  renders the generic lowering) and, for the second kernel,
-  `test_a_gemm_stored_into_one_plane_is_refused_under_its_default_pin`
-  (no store analysis, the candidate, the default and the first seed
-  refused, the config that renders the generic lowering and its store at
-  the plane that the source names).
-
 ## cute-gather-rereads-loaded-tiles
 
 - Area: CuTe `torch.gather` after a write through an alias of the source.
@@ -7359,50 +7221,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   aliases the source. In eager PyTorch, save `snapshot = x.clone()`
   before the write and gather from it outside the kernel. For tile-local
   indices, [gather each tile separately](docs/backends.md#cute-dsl).
-- Pinned by: none.
-
-## cute-serial-scan-rereads-stored-source
-
-- Area: CuTe `hl.cumsum` and `hl.associative_scan` of a loaded tile under
-  a config that takes the serial fallback (`_cute_codegen_serial_scan`,
-  such as a blocked lane layout with several elements per thread), in a
-  kernel that stores to the scanned tensor.
-- What is wrong: The fallback computes each prefix by reading the tile
-  from memory again at the scan, so a store that reaches the source first
-  replaces loaded values.
-
-  ```python
-  import torch
-  import helion
-  import helion.language as hl
-
-  @helion.kernel(
-      backend="cute",
-      static_shapes=True,
-      config=helion.Config(block_sizes=[1, 256], num_threads=[1, 64]),
-  )
-  def cumsum_in_place(x):
-      m, n = x.shape
-      for row in hl.tile(m):
-          for col in hl.tile(n):
-              x[row, col] = hl.cumsum(x[row, col], dim=1)
-      return x
-
-  print(cumsum_in_place(torch.ones(4, 256, device="cuda"))[0])
-  ```
-
-  Each row should hold 1 to 256. On a B200, 764 of 1024 elements were
-  wrong, because each thread's second lane reads prefixes that its first
-  lane stored. A variant that zeroes `x` between the load and an
-  out-of-place `hl.cumsum(saved, dim=1)` had all 1024 elements of `out`
-  wrong. Both are right with `num_threads=[1, 256]` and with
-  `cute_lane_layouts=["blocked", "strided"]`, which take the register
-  scan.
-- Since: On main at `377b8f286` when the entry was added.
-- Why deferred: The loaded values sit in other lanes and threads, and
-  scanning them needs a pass that the register scan lacks for this
-  layout. Keeping the reread needs the store proof that
-  `cute-gather-rereads-loaded-tiles` waits for.
 - Pinned by: none.
 
 ## linear-attention-delta-rule-bf16-backward
@@ -7624,10 +7442,10 @@ inputs with two seeds, six element layouts and three loop layouts.
   configs with a `cute_vector_widths` entry above 1.
 - What is wrong: the pass checks only some statements of a vector lane
   loop, and a loop it leaves alone keeps a per-lane reduce whose result
-  is read as the tile's. Three kernels over fp32 `x` of 16 x 126 at
+  is read as the tile's. Two kernels over fp32 `x` of 16 x 126 at
   `block_sizes [4, 128]`, `num_threads [0, 32]`,
   `cute_vector_widths [1, 4]` follow. In the column loop set `v = x[tile_m,
-  tile_n]`. Initialize per-row `total`, `top` and `count` with
+  tile_n]`. Initialize per-row `total` and `top` with
   `hl.zeros([tile_m])` before that loop and store them afterwards.
 
   ```python
@@ -7638,8 +7456,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   x[tile_m, tile_n] = v + 1
   total = v.sum(-1)
   top = v.amax(-1)
-  # counts the lanes with a positive element, not the tiles
-  count = count + torch.any(v > 0, dim=-1)
   ```
 
   `_per_lane_reduce_escape()` also misses other spellings. `KEEP` is the
@@ -7733,8 +7549,7 @@ inputs with two seeds, six element layouts and three loop layouts.
   the rdim.
 - What is wrong: the launch keeps no thread for the rdim, but the
   reduction folds as many consecutive lanes as the rdim has elements, so
-  each row reduces its neighbours' values. helion.inductor's amax over
-  `[0, 2]` of an fp64 `[8, 48, 1]` input broadcast over N emits
+  each row reduces its neighbours' values, as in
 
   ```python
   for tile_x in hl.tile(48):
@@ -7757,139 +7572,6 @@ inputs with two seeds, six element layouts and three loop layouts.
 - Why deferred: making the launch and the emitter agree changes launch
   planning for every reduction strategy. Their generated code and timing
   for working kernels need measurements of their own.
-- Pinned by: none.
-
-## rolled-graph-subscripts-unresolved
-
-- Area: `DeviceIRAnalysis.memory_op_facts` per-subscript fields for ops
-  in the rolled graph of a full slice's loop, read by the coalescing
-  axes and the CuTe heuristics and store policies.
-- What is wrong: in the rolled graph a subscript computed outside the
-  loop is a placeholder, and the fields read it instead of what the
-  enclosing graph passes in. For
-
-  ```
-  for tile in hl.tile(out.size(0)):
-      out[tile, :] = x[2 * tile.index, :]   # x: [8192, 96] bf16
-  ```
-
-  the load has `subscript_affine_block_ids == (0, None)` in graph 0 and
-  `(None, None)` in its rolled copy, so the copy looks like a
-  full-extent op (786432 elements against a 96-element row). This was
-  reproduced bind only. `pointwise_fact` takes `max_op_slab_numel` from
-  ops outside rolled graphs, so the starvation cap does not read the
-  copy.
-- Since: on `main` when the entry was added.
-- Why deferred: resolving the placeholder as `_placeholder_resolver`
-  does changes these fields for every such kernel, and with them the
-  coalescing axes, CuTe seeds and store policies. It needs a census and
-  timings on every backend.
-- Pinned by: `test/test_autotuner_heuristics.py::TestPointwiseGatheredSlab::test_rolled_copy_of_an_op_reads_its_index_in_the_enclosing_graph`.
-
-## pointwise-seed-grid-axes-uncounted
-
-- Area: Triton pointwise seed on sm100, the residency term of
-  `_warps_for_sm100`, for kernels with an `hl.grid` axis or a masked
-  last tile.
-- What is wrong: the term counts programs as
-  `total_numel // tile_numel`, which omits an `hl.grid` axis, counts a
-  nested `hl.tile` as programs and drops a masked last tile.
-  `max_op_slab_numel` charges the grid axis as untiled fan-out, which
-  lifts the starvation cap. Bind only, B200 model.
-
-  ```
-  for i in hl.grid(ids.size(0)):            # 4096 ids
-      for tile_d in hl.tile(table.size(1)):  # table: [32768, 1024] bf16
-          out[i, tile_d] = table[ids[i], tile_d]
-  ```
-
-  This launches 4096 programs but the term counts 1024 // 4 = 256 and
-  the seed is `([4], 16)`. `table[ids[tile_t], tile_d]` with 6144 ids of
-  a `[12288, 513]` table launches 1536 programs and counts 769, with
-  seed `([4, 1024], 8)`.
-- Since: on `main` when the entry was added. The row lookups reach it since
-  the sm100 warps rule caps only their lanes term.
-- Why deferred: reading the launched grid (`_launch_grid`) changes the
-  warps of every sm100 pointwise kernel with a grid axis or masked tile,
-  including cells the seed was tuned on. Judging it takes timings.
-- Pinned by: `test/test_autotuner_heuristics.py::TestPointwiseGatheredSlab::test_rows_behind_a_loaded_index_get_no_lane_warps_on_b200`
-  (`"grid index on the last dim"`, 768 programs counted for 4 launched).
-
-## pointwise-seed-tunable-region-lanes
-
-- Area: Triton pointwise seed on sm100 (`_warps_for_sm100`) for a gather
-  whose region is sized by a registered tunable.
-- What is wrong: `gather_numel` is `None` for such a region, so
-  `pointwise_fact` charges the whole table as `max_op_slab_numel` and
-  the starvation cap does not bound the warps. For
-
-  ```
-  width = hl.register_tunable("width", PowerOfTwoFragment(1, 64, 8))
-  for tile_t in hl.tile(ids.size(0)):        # 64 ids
-      cols = hl.arange(width)
-      out[tile_t.index[:, None], cols[None, :]] = table[
-          ids[tile_t][:, None], cols[None, :]  # table: [8192, 64] bf16
-      ]
-  ```
-
-  `max_op_slab_numel` is 524288 and the seed is `([2], 16)`, which is 16
-  warps for a program of 16 elements at the default width. Bind only.
-- Since: on `main` when the entry was added.
-- Why deferred: counting the region at the tunable's default also
-  shrinks the slab, and `BLOCK_FLOOR` then puts all 64 tokens in one
-  `[64]` tile, one program for 148 SMs (bind only). The fix waits on a
-  row-axis floor change that needs timings on every target.
-- Pinned by: `test/test_autotuner_heuristics.py::TestPointwiseGatheredSlab::test_rows_behind_a_loaded_index_get_no_lane_warps_on_b200`
-  (`"rows of a tunable width"`).
-
-## pointwise-slab-counts-rolled-copies
-
-- Area: `DeviceIRAnalysis.pointwise_fact` fields `slab_numel` and
-  `sfu_ops`, read by the Triton pointwise seed's budgets and warps on
-  every target.
-- What is wrong: `slab_numel` sums the ops of a full slice's rolled
-  graph with the originals, though a config runs one of the two. For
-  `out[tile, :] = x[2 * tile.index, :]` with `x` of `[8192, 96]` bf16,
-  `slab_numel` is 576 where the load and store add 288. `sfu_ops` walks
-  the rolled graphs too. `torch.cos(torch.sin(table[ids[tile_t], :]))`
-  counts 4 where a config runs 2, which crosses `SFU_W8` (3), and 4096
-  ids of a `[4096, 512]` table get `([8], 8)` on B200.
-- Since: on `main` when the entry was added.
-- Why deferred: dropping the copies halves the slab of every pointwise
-  kernel with a full slice and moves their tiles on sm90, sm100 and
-  sm120, and their warps where a transcendental is present. Judging it
-  takes timings.
-- Pinned by: `test/test_autotuner_heuristics.py::TestPointwiseGatheredSlab::test_rolled_copy_of_an_op_reads_its_index_in_the_enclosing_graph`
-  (`slab_numel == 576`).
-
-## compiler-seeds-ranked-outside-the-host-function
-
-- Area: Triton `BoundKernel._rank_compiler_seeds`, for kernels with a
-  tile whose block size stays symbolic outside the tunables (derived
-  from a registered block size, an int argument, or an unspecialized
-  input size).
-- What is wrong: the ranking does not enter the host function, which
-  resolving such a block needs (`_full_block_map`). The heuristic raises
-  `NoCurrentFunction`, logged at debug level, and the binding gets no
-  seed from it. With a row sum of `x` in a first loop and
-
-  ```python
-  rows = hl.register_block_size(2, 4)
-  for t in hl.tile(cols.size(0), block_size=rows // 2):
-      c = cols[t]
-      dst[c, c, :] = y[c, c, :] * 2
-  ```
-
-  in a second, bound under sm90, `ConfigSpec.seeds` holds no compiler
-  default, so the autotune-off default is the base default config. With
-  the host function entered, `TritonReductionHeuristic.get_seed_config`
-  returns `block_sizes [4]`, `reduction_loops [None, 4096]` for `x` of
-  4 x 128 and `y` of 2 x 2 x 9000. The matmul seeds were not measured.
-- Since: on `main` when the entry was added.
-- Why deferred: entering the host function turns these seeds on, which
-  changes autotune-off defaults and search seeds on sm90 and sm100. That
-  needs timings and a check of each heuristic's sizing against such
-  blocks.
 - Pinned by: none.
 
 ## whole-kept-axis-passes-the-triton-tensor-limit
@@ -7950,8 +7632,8 @@ inputs with two seeds, six element layouts and three loop layouts.
 ## cute-seed-opens-search-knobs-at-some-extents
 
 - Area: CuTe search space (`cute_flat_fields`) of a pointwise kernel with
-  an outer-invariant operand along its contiguous axis, and
-  `Kernel.autotune_multi`.
+  an outer-invariant operand along its contiguous axis, or of a sum over a
+  slice, and `Kernel.autotune_multi`.
 - What is wrong: The search varies `cute_vloop_sink` and `cute_lane_unroll`
   only when a seed sets them, and
   `CutePointwiseVecHeuristic._broadcast_hoist_seeds` fits some extents
@@ -7968,11 +7650,30 @@ inputs with two seeds, six element layouts and three loop layouts.
   so `ConfigSpec.structural_fingerprint` differs and `autotune_multi` over
   both shapes raises `InvalidAPIUsage` ("structurally compatible ConfigSpec
   instances"). bf16 behaves the same.
+
+  A sum over a slice has the same where only one of two bindings has a
+  transposed input:
+
+  ```python
+  for tile_y, tile_x in hl.tile(out.size()):
+      row = a[tile_y, tile_x, :].float() + b[tile_y, tile_x, :].float()
+      out[tile_y, tile_x] = torch.sum(row, -1)
+  ```
+
+  With bf16 `a` of `[4, 96, 128]`, a `b` like it and `b =
+  torch.empty(4, 128, 96, dtype=torch.bfloat16).mT` differ in `cute_vloop_sink`
+  and `cute_lane_unroll`, which `cute_strided_reduction_sites` opens for the
+  second, and in `cute_grid_lane_jam`, which a seed of the second opens. fp16
+  and fp32 behave the same. int32 and fp64 differ in `cute_grid_lane_jam` alone.
 - Since: on `main` when the entry was added.
 - Why deferred: Opening or closing the knobs at every extent changes what
   searches time and choose for working kernels, and needs a census and
   timings. Comparing `choices` alone in `autotune_multi` makes the joint
   search depend on arg set order, which is the user's decision.
+  `cute_staged_load` does depend on it (`multi_shape_optional_fields`).
+  `autotune_multi` took bindings of a sum with and without a transposed output
+  together before sums had that option, and would refuse them now if the
+  option had to agree.
 - Pinned by: none.
 
 ## ref-eager-block-sized-accumulator-beside-a-clipped-tile
@@ -8361,8 +8062,9 @@ inputs with two seeds, six element layouts and three loop layouts.
 ## aot-export-serves-other-input-classes
 
 - Area: AOT standalone export in compile mode (`HELION_AOT_MODE=compile`),
-  Triton and CuTe, dynamic exports and the static export's base pointer
-  residue.
+  Triton and CuTe, dynamic exports and, of the static export, the base
+  pointer residue and the default dtype. In that mode also the calls in
+  process under another default dtype, on every backend.
 - What is wrong: a dynamic export without a structural policy holds the
   code of one binding, the one whose compile-mode call exported last, and
   sends every call to it. Its dispatcher checks the index width and the
@@ -8445,6 +8147,15 @@ inputs with two seeds, six element layouts and three loop layouts.
   generated source; no device ran them. The static export keys a variant
   by dtype, shape and stride, so it launches the packet kernel for the
   `[64, 64]` view two bytes into its storage as well.
+
+  The default dtype, any export. `out[i] = (x[i] * 0.1).to(torch.float64)`
+  for an int32 `x`, exported under float32 and called under
+  `torch.set_default_dtype(torch.float64)`, differs from eager in 2,554 of
+  3,000 elements with Triton and in 2,574 with CuTe (B200), with static
+  dispatch keys and without. In process the call has a binding of its own,
+  except in compile mode where the config comes from the AOT cache or a
+  custom `autotuner_fn`: such a call may write a file, and runs the program
+  of the first call (`Kernel._default_dtype_key`).
 
   Under a structural policy the export keeps a variant for each class of
   the runtime input specializations and raises `ValueError` ("No standalone
@@ -8549,7 +8260,8 @@ inputs with two seeds, six element layouts and three loop layouts.
 
 - Area: CuTe packet base-pointer proofs in `memory_ops.py`
   (`cute_tensor_base_is_aligned`, `tensor_proven_base_alignment`,
-  `tensor_has_specialized_base_alignment`), static-shape wrappers that
+  `tensor_has_specialized_base_alignment`) and `resident_reductions.py`
+  (`proven_resident_tensor_alignments`), static-shape wrappers that
   place a tensor by a run-time input value.
 - What is wrong: the wrapper computes with each call's tensors while the
   trace reads stand-ins at storage offset 0.
@@ -8679,107 +8391,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   stand-in layouts for all static-shape kernels.
 - Pinned by: none.
 
-## kernel-named-like-a-builtin-breaks-its-generated-code
-
-- Area: generated modules, exports and AOT standalone files for a kernel or
-  parameter named like a Python builtin, every backend.
-- What is wrong: a generated module defines its kernel at module level
-  under the kernel's own name. Every other load of that name which Python,
-  or a library that compiles a function of the module, looks up in the
-  module gets the kernel in place of the builtin: in the host code and the
-  device code that the compiler writes, in text that the user gives
-  `hl.inline_triton`, in the helpers that the standalone CuTe export
-  carries ahead of the kernel and in the dispatchers of the AOT standalone
-  files, and in the functions of the Pallas launcher that the pure-JAX
-  module carries at module level. (The launcher and the tensor-map helpers
-  that a dependency-free Triton export inlines, and the launcher of the
-  Pallas torch standalone, bind the builtins they read in their own
-  scope.) A parameter of that name does the same to the loads inside the
-  host function. Each kernel below runs under names that are no builtin's.
-  Measured on a B200, on main at `20a27a1f3`:
-  - In the process, CuTe. `@helion.kernel(autotune_effort="none",
-    static_shapes=True) def max(x, y)` with `m, k = x.size()`,
-    `k2, n = y.size()`,
-    `out = torch.empty([m, n], dtype=x.dtype, device=x.device)`, in
-    `for tile_m, tile_n in hl.tile([m, n])` the statements
-    `acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)` and
-    `out[tile_m, tile_n] = acc` around a `for tile_k in hl.tile(k)` with
-    `acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])`, called
-    on two 512 x 512 bfloat16 tensors, raises
-    `AttributeError: 'int' object has no attribute 'size'` in its host
-    function, whose launch grid is `min(..., max(1, _NUM_SM // 2))`; so it
-    does named `min`. Named `type` it raises
-    `TypeError: type() missing 1 required positional argument: 'y'` while
-    CuTe DSL compiles the device function, named `range`
-    `TypeError: range() takes 2 positional arguments but 3 were given`, and
-    named `locals` `TypeError: locals() missing 2 required positional
-    arguments: 'x' and 'y'`: the DSL's preprocessor writes loads of these
-    names into the functions that it compiles. Under a plain name with a
-    third parameter `max` or `min`, which nothing reads, and called with
-    `3` for it, the kernel raises `TypeError: 'int' object is not callable`
-    in the same grid expression.
-  - In the process, Triton. `def float(x)` with `m, n = x.size()`,
-    `out = torch.empty([m], dtype=x.dtype, device=x.device)` and, in
-    `for tile_m in hl.tile(m)`, the statements
-    `acc = hl.full([tile_m], -math.inf, dtype=x.dtype)` and
-    `out[tile_m] = acc` around a `for tile_n in hl.tile(n)` with
-    `acc = torch.maximum(acc, x[tile_m, tile_n].amax(-1))`, raises
-    `CompilationError: AttributeError("'constexpr' object has no attribute
-    'size'")` (under CuTe `AttributeError: 'str' object has no attribute
-    'size'`): the device code writes the identity as `float('-inf')`.
-    `def getattr(x)` with `out = torch.empty_like(x)` and, in
-    `for tile in hl.tile(x.size(0))`, `value = x[tile]` and
-    `out[tile] = hl.inline_triton("{0}.to(getattr({0}, 'dtype'))", [value],
-    value)` raises `CompilationError: TypeError('getattr() takes 1
-    positional argument but 2 were given')`. A kernel named `min` whose
-    `hl.grid(lo, hi)` has bounds loaded from tensors under
-    `pid_type="persistent_blocked"` (the device code clips a worker's first
-    program id with `min`), and one named `len` that returns two values
-    from `hl.inline_triton` (the device code checks their count with
-    `len`), raise `CompilationError` as well.
-  - Exported. The standalone CuTe export of `def zip(x, y)` that stores
-    `x[tile] + y[tile]`, run in an interpreter without helion, fails with
-    `TypeError: zip() got an unexpected keyword argument 'strict'` in
-    `_standalone_validate_args`. The AOT standalone file of the kernel
-    named `tuple` with a static dispatch key fails in its dispatcher
-    (`TypeError: missing a required argument: 'y'`), and the structural
-    writer's file of the kernel named `int` raises
-    `ValueError: AOT key returned an invalid config index`.
-  - Under the Pallas interpreter (on the CPU of an MI350 host). The
-    pure-JAX module of the add kernel named `len`, `set`, `enumerate` or
-    `sorted` fails with `ValueError: zip() argument 2 is shorter than
-    argument 1`: the launcher functions it carries at module level
-    (`_pallas_prepare_args`, `_pallas_tensor_pos_map`) call the kernel's
-    own entry in place of the builtin.
-- Since: on `main` when the entry was added.
-- Why deferred: the fix needs a scoping pass over every generated module,
-  both exporters and both AOT writers, with a per-backend builtin table. It
-  is about two thousand lines, and five review rounds each found further
-  cases.
-- Pinned by: none.
-
-## kernel-named-like-a-triton-import-breaks-its-device-code
-
-- Area: Triton backend generated module for a kernel named like a
-  `TritonBackend.library_imports` module (`tl_math`, `libdevice`,
-  `triton_helpers`, ...).
-- What is wrong: the host function `def tl_math(x, ...)` replaces the
-  import, so the device function's `tl_math.sin(...)` resolves to it and
-  raises `RuntimeError: Unsupported function referenced: <function tl_math
-  at ...>`. The repro is `out[tile] = torch.sin(x[tile])` on 64 float32
-  values with `autotune_effort="none"`, measured on MI350 (ROCm 7.0.2,
-  triton-rocm 3.9.0). A kernel named `libdevice` fails the same way for exp
-  without `fast_math`. `assert_no_conflicts` does not check the kernel's
-  own name. Under the name `helion_triton_helpers`, a rolled argmax raises
-  `AttributeError: 'function' object has no attribute 'integer_full'` in
-  the interpreter.
-- Since: on `main` when the entry was added.
-- Why deferred: a fix must alias every module reference in lowering text,
-  Inductor's `TritonOverrides` included, or rename the host function
-  everywhere it is looked up by kernel name. Refusing such names would
-  reject kernels that run today.
-- Pinned by: none.
-
 ## triton-interpreter-runs-no-exact-libdevice-lowering
 
 - Area: Triton backend under Triton's interpreter (`TRITON_INTERPRET=1`,
@@ -8887,10 +8498,12 @@ inputs with two seeds, six element layouts and three loop layouts.
   relinquish, relinquish. Measured on a GB300 under [128, 128, 16], the
   two products at K=32 are right on 128 CTAs and do not return within 60 s
   on 1024 or 8192. At K=36 they do not return within 30 s on 128 or 1024
-  CTAs. One product inside `while i < count[0]:` under [128, 128, 64] is
-  off by up to 160 with `count[0]` 2 and exact with 1. No cause is
-  established. A TMEM deadlock between two CTAs on one SM is inferred for
-  K=32 only.
+  CTAs. No cause is established. A TMEM deadlock between two CTAs on one SM
+  is inferred for K=32 only. One product in a loop also allocates in every
+  pass, after it freed the TMEM of the last one. No failure of that is known:
+  on a GB300, 18 kernels with a `for`, a `while` or two nested loops were
+  right under all 1,745 configs that ran, at three to seven sizes (73 more
+  were refused).
 - Since: on `main` when the entry was added.
 - Why deferred: one shared allocation per CTA is a redesign of the TMEM
   lifecycle in code shared by every tcgen05 kernel, so it changes kernels
@@ -9171,7 +8784,8 @@ inputs with two seeds, six element layouts and three loop layouts.
   `tcgen05_grouped_full_allocation_a=True` causes refusal. After either
   attempt, it has 640 in place of `A_packed_size_0`. The later code is
   right under its guards, but an autotune search can time code that a
-  fresh process does not generate for the stored config.
+  fresh process does not generate for the stored config. A kernel that is
+  generated twice (`CuteRegeneration.run`) has the later code at once.
 - Since: on `main` when the entry was added.
 - Why deferred: undoing a specialization needs a transaction over at
   least fifteen mostly private torch ShapeEnv attributes, its caches and
@@ -9239,29 +8853,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   memoizes by storage object. That redesigns argument copying for every
   backend and needs CUDA hardware to judge.
 - Pinned by: none.
-
-## dot-zero-partner-can-leak-nonfinite-padding
-
-- Area: Triton and CuTe masking of an incomplete K tile passed to
-  `hl.dot`.
-- What is wrong: take a 16×31 fp32 `a` filled with `2**127`, a device
-  `scale` holding the same value, and a 31×16 `b` of ones. Over 16×16
-  output tiles, a K tile of `block_size=32` computes
-  `hl.dot(2 * (scale[0] - a[m, k]), b[k, n], acc=acc)`. The live left
-  inputs are zero, but the inactive lane can overflow and multiply
-  infinity by the right input's zero. On GB300 all 256 outputs can be NaN
-  where zero is expected. A logical K of 32 with a scale of 128 gave the
-  expected values.
-- Since: reproduced on pristine main `3bf38e354` on GB300 using floating
-  tensor inputs only. It also reproduces on e55a682f4 when an ordinary
-  byte read selects the dot; no unsigned pointer-table read is present.
-- Why deferred: masking every operand with runtime-unknown padding changes
-  tensor-core specialization in the working FlexAttention and BT16 KDA
-  recurrence kernels. Validating their alternate schedules and performance
-  needs a separate compiler change.
-- Pinned by: `test_render_d256_cooperative_pair_load_warp` and
-  `test_render_extra_k_slot_deepens_the_k_ring_alone` cover two working
-  schedules affected by that general change.
 
 ## cute-raw-unsigned-member-joins-use-the-native-carrier
 
@@ -10264,17 +9855,20 @@ inputs with two seeds, six element layouts and three loop layouts.
 
 - Area: CuTe persistent reductions (`lane_loops/split.py` accumulate
   pass), float32 sums, configs with many lanes per thread. At the
-  default config an rdim of 8192 gives each thread 256 lanes.
+  default config an rdim of 8192 gives each thread 256 lanes. Rows under
+  `cute_reduction_schedule` "resident" and "pipelined"
+  (`resident_reductions.py`) add up the same way without
+  `cute_reduction_local_tree`.
 - What is wrong: a thread sums its lanes as a chain, `acc = acc + v`,
   where stock Inductor's Triton kernel folds in a tree. A chain of equal
-  values rounds from the third add, so a constant rdim's sum is inexact
+  values can round from the third add, so a constant rdim's sum is inexact
   where stock's is exact. Measured with welford_vs_stock on GB300
   (default config, float32, 10 seeds), a LayerNorm over [64, 8192] with
   constant rdims gives y 255 float32 spacings off the bias and a nonzero
   variance, while stock and eager are exact. A BatchNorm over
   [32, 512, 7, 7] of 1000 + 0.01x gives 22829 spacings against stock's
-  21243. Within one binade, 16-bit values sum exactly in fp32. This hides the
-  constant reduction dimension in the bf16 sweep.
+  21243. Within one binade, up to 8192 fp16 or 65536 bf16 values sum exactly
+  in fp32. This hides the constant reduction dimension in the bf16 sweep.
 - Since: on `main` (a5e5b3a09) when this entry was added. helion.inductor's
   rules that make power-of-two and BatchNorm-over-a-cat rdims one block
   (`HelionScheduling.rolls_factory_rdim()`,
@@ -10288,15 +9882,47 @@ inputs with two seeds, six element layouts and three loop layouts.
   every persistent kernel.
 - Pinned by: none.
 
+## cute-looped-sums-chain
+
+- Area: the CuTe backend's reductions in a loop over `tile_r`, float32 sums, at
+  configs whose loop takes many trips: at the default block of 32 elements, 256
+  trips for a rdim of 8192.
+- What is wrong: each trip adds the sum of its block to one accumulator,
+
+      for tile_offset_1 in range(cutlass.Int32(0), cutlass.Int32(8192), ...):
+          sum_1 = cutlass.Float32(_cute_grouped_reduce_warp(tmp0, 'sum', ...))
+          acc = acc_copy_0 + sum_1
+
+  a chain of 256 adds, as cute-persistent-lane-sums-chain has over a thread's
+  lanes. `x.flip(-1).sum(-1)` of 512 float32 rows on a GB200, default config,
+  error against float64 in float32 spacings, mean / worst:
+
+  | Rows | CuTe | Triton | Stock Inductor |
+  | --- | ---: | ---: | ---: |
+  | 2048, each constant | 4.5 / 14 | 0 / 0 | 0 / 0 |
+  | 8192, each constant | 20 / 54 | 0 / 0 | 0.5 / 2 |
+  | 32768, each constant | 79 / 239 | 0 / 0 | 2.4 / 8 |
+  | 8192, uniform random | 2.1 / 12 | 0.4 / 1.5 | 0.4 / 1.5 |
+
+  Without the flip the kernel reads each row as one block, and CuTe is as close as
+  stock.
+- Since: on `main` (4a18d02be) when this entry was added. helion.inductor loops over
+  a rdim past 1024 that no input names, as here the flipped one.
+- Why deferred: the fix keeps several partial sums across trips, or gives the default
+  config larger blocks for a long rdim. Either changes the generated code and the
+  timing of every looped reduction, and needs its own measurement over them.
+- Pinned by: none.
+
 ## cute-ptxas-lost-spill
 
 - Area: the CuTe backend with ptxas 13.4.59, which nvidia-cutlass-dsl 4.8.1 and
   4.9.0 embed, at -O2 and -O3 (its default), for a kernel whose values do not
   fit in its registers. ptxas then saves registers to the stack: `nvdisasm -c`
   marks the instructions `(*"SpillRefill"*)`. Configs come there by many
-  threads a CTA, wide vector lanes, `cute_reduction_reloads="register"`, and
-  what lowers the register limit (`cute_min_blocks_per_mp`,
-  `cute_pipeline_row_packets`). Many kernels that spill are right.
+  threads a CTA, wide vector lanes, `cute_reduction_reloads="register"`, a long
+  row on few threads under `cute_reduction_schedule`, and what lowers the
+  register limit (`cute_min_blocks_per_mp`, `cute_pipeline_row_packets`). Many
+  kernels that spill are right.
 - What is wrong: ptxas can overwrite a value that such a kernel still needs.
   The values are then wrong in the same elements in every launch. The PTX is
   right. On a B200 this kernel, on float16 `torch.randn` inputs x [32, 64,
@@ -10345,6 +9971,30 @@ inputs with two seeds, six element layouts and three loop layouts.
       LDL.LU R11, [R1]                             // another value, in R11
       FMUL2 R14, R14.F32x2.HI_LO, R10.F32x2.HI_LO  // first read of the pair
 
+  This loop, on int32 x and int64 y [5, 7, 8192] of -2 to 2, keeps 1024 fp32
+  values in the registers of a thread under `cute_reduction_schedule="resident"`
+  with 32 threads, vectors of 4 and `cute_reduction_reloads="register"`:
+
+  ```python
+  for s in hl.tile(x.size(0)):
+      acc = hl.zeros([s, x.size(2)], dtype=torch.float32)
+      acc2 = hl.zeros([s, x.size(2)], dtype=torch.float32)
+      for r in hl.tile(x.size(1)):
+          row = (x[s, r, :].to(torch.float32)) * y[s, r, :].to(torch.float32)
+          row = row - torch.sum(row, dim=-1, keepdim=True)
+          a[s, r, :] = (row * 1.0)
+          b[s, r, :] = (row * 2.0)
+          c[s, r, :] = (row * 3.0).to(torch.int32)
+          acc = acc + row.sum(1)
+          acc2 = acc2 + (row * x[s, r, :].to(torch.float32)).sum(1)
+      p[0, s, :] = acc
+      p[1, s, :] = acc2
+  ```
+
+  On a GB300 one of the 256 columns of each thread is wrong at -O2 and -O3, and
+  none at -O0 and -O1 from the same PTX. In its disassembly one reloaded pair
+  has a half that is overwritten unread.
+
   The accuracy check of a search (`Settings.autotune_accuracy_check`) rejects
   a config whose wrong values it sees. A config that somebody names is not
   checked.
@@ -10363,51 +10013,28 @@ inputs with two seeds, six element layouts and three loop layouts.
 
 ## kernel-timer-trace-falls-one-event-short-under-load
 
-- Area: the kernel timer in `helion/autotuner/benchmarking.py`, which
-  reads the CUDA activity trace (`_traced_flush_events`,
-  `_do_bench_kernel_durations`) and backs better-benchmark's
-  `--cold-timer trace`, NVIDIA devices.
-- What is wrong: a profiling session's trace sometimes comes back one
-  event short, and the timer refuses it.
-  `test_a_trace_cold_round_reads_a_graph_from_the_kernel_trace` in the
-  GPU lane's form (`HELION_BACKEND=triton pytest -n 11 -m '(not cpu_only or
-  cuda) and not slow' test/test_better_benchmark.py`), beside a
-  CPU-heavy job on a 184-core H100 host, failed 1 of 10 runs on
-  `origin/main` and 1 of 10 with the change adding this entry. Errors
-  were "the CUDA activity trace shows 3 events for two flushed markers"
-  or "kernel timer could not split 399 trace events into 100 flushed
-  calls" (`KernelTraceUnreadable`). Serially without the extra job it
-  passed 10 of 10 on each tree. Whether CUPTI, Kineto or torch.profiler
-  drops the event is not known.
-- Since: on `main` when the entry was added; the test came with fc994c57a
-  (#4642), the window's split with 5737deda5 (#4347).
-- Why deferred: a fix must find the cause in the profiler's activity
-  collection or add a retry or warm-up session. Either changes the
-  autotuner's kernel timer, and judging it takes repeated GPU runs under
-  load.
-- Pinned by: none; the test above fails when a trace comes back short.
-
-## pallas-nested-dma-scratch-binds-outer
-
-- Area: Pallas `_find_dma_scratch_loop`
-  (`helion/_compiler/pallas/codegen.py`), nested `fori_loop` or load-only
-  and store-only `emit_pipeline` loops that DMA-route one tensor.
-- What is wrong: the first active loop that routes the tensor is chosen.
-  An outer loop stores `out[tile_m, :] = x[tile_m, :] + 1.0` and an inner
-  loop stores `out[tile_m, tile_n] = out[tile_m, tile_n] + 2.0`. The inner
-  accesses bind to the outer scratch while the inner DMA moves its own
-  scratch, so the kernel silently returns `x + 5`, not `x + 3`. Stores
-  with a `None` subscript into such a tensor are declined with
-  `BackendUnsupported`.
-- Since: on `main` at `300037a6d` (already documented in
-  `_find_dma_scratch_loop`'s TODO and `@unittest.expectedFailure`).
-- Why deferred: choosing the innermost loop reads HBM before the outer
-  scratch is flushed and gives `x + 1`. A fix needs loop-scope-aware
-  `_tile_pattern_code` and `_classify_loop_tensors` that scans nested
-  loops, changing indexing across pipelined kernels.
-- Pinned by: `test/test_pallas.py`,
-  `TestPallas.test_fori_loop_nested_same_tensor_scratch_miscompiles`
-  (`@unittest.expectedFailure`).
+- Area: NVIDIA CUDA activity traces in `helion/autotuner/benchmarking.py`,
+  outside the cold timer's repeated graph replays behind a pin release.
+- What is wrong: A profiler session can lose an activity under load
+  (3 of 4 or 399 of 400 events on H100, `main` 4c10a917f). Simulating
+  the loss with `stand_in_trace` on `main` 161507efc, dropping a marker
+  from two runs of [flush, marker, work] or [flush, work, marker] cached
+  a failed calibration for that sequence or general prelude. A missing
+  marker also made windows with sequence work, a general prelude,
+  `grad_to_none`, ordinary fixed repetitions or a single-call probe
+  unreadable. Multi-kernel calls can silently read short in both adaptive
+  and fixed windows. Drop the last B from three [flush, marker, A, B]
+  calls with A taking 1 us, a 10 ns gap and B taking 3 us, and
+  `_kernel_trace_samples` gives 1 us for the last call instead of 4.01 us.
+- Since: present on `main` when listed. The window split came with
+  5737deda5 (#4347).
+- Why deferred: Ordinary calls and preludes can legitimately vary their
+  launches. A retry can repeat side effects or exceed a fixed call budget.
+  Distinguishing lost activities from real variation needs a reliable
+  signal from the profiler or independent launch accounting. The cause of
+  the loss in the profiler remains unknown.
+- Pinned by: `test_kernel_timer_bounds_retries_of_short_windows` checks
+  that fixed calls and single-call probes are not repeated.
 
 ## inductor-var-mean-nonfinite-mean
 
@@ -10683,6 +10310,83 @@ inputs with two seeds, six element layouts and three loop layouts.
   unknown value in both indices counts as two.
 - Pinned by: none.
 
+## cute-loop-length-reads-typed-constants-as-integers
+
+- Area: `_serial_span()` in `helion/_compiler/cute/interchanged_store_dce.py`,
+  the proof of how many rows a loop inside a lane loop has at most. The CuTe
+  backend uses it where the rows' loop runs outside the lanes.
+- What is wrong: a constant with a cast to a type that holds it counts as a
+  Python integer, and sums and comparisons with it as ones of integers. The
+  DSL computes them in the type of the constants, and wraps. So the proof
+  takes this loop of 257 rows for one row:
+
+  ```
+  for s in hl.tile(1):
+      zero = torch.full((), 0, dtype=torch.uint8, device=x.device)
+      one = torch.full((), 1, dtype=torch.uint8, device=x.device)
+      for r in hl.tile(s.begin, s.begin + 2 + (zero - one).to(torch.int32)):
+          ...
+  ```
+
+  With a sum over 768 columns and one over the rows in the loop, at 96 threads
+  of 8 lanes, the kernel is right (GB300, `main` at 59b792de0), for each row
+  has elements of its own in the tensor that it stores. A wrong value takes
+  rows that share elements; the one kernel tried with such rows is refused
+  for another reason.
+- Since: on `main` when the entry was added.
+- Why deferred: a cast says nothing about the type of a sum, so the proof has
+  to follow the DSL's types through arithmetic, comparisons and names. Three
+  attempts that did so for constants alone left forms that the proof read
+  wrongly, and others that `main` compiles were refused.
+- Pinned by: none.
+
+## cute-enclosing-lane-loop-repeats-accesses
+
+- Area: CuTe, a tile or slice lane loop around a reduction lowered in an
+  inner lane loop. Where neither placement in one pass nor the two passes
+  of `lane_loops/placement.py` can schedule the body, the enclosing loop
+  keeps its original order. This includes a readback across a barrier
+  with more inputs to save than the two passes can unroll.
+- What is wrong: the enclosing loop can repeat a per-tile access after
+  a per-lane update of the same element. For example, at
+  `block_sizes=[n]`, `num_threads=[1, 1]`, with scalar lanes,
+
+  ```python
+  @helion.kernel(backend="cute", static_shapes=True)
+  def readback(x: torch.Tensor, y: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+      for tile in hl.tile(x.size(0)):
+          out[tile.begin] = y[tile.begin, :].sum(-1)
+          out[tile] = x[tile] + out[tile.begin]
+      return out
+
+  n = 128
+  buf = torch.arange(1.0, 2 * n + 1)
+  x, out = buf[:n], buf[n:]
+  y = torch.ones(n, 16)
+  ```
+
+  On the CPU thread model (`execute_thread_program`), at both 128 and
+  1024, the first lane stores 17 and each subsequent lane stores the
+  sum, 16, back over it. Only the first element differs from eager.
+  With `x[0] = 0` the repeated store leaves the correct value.
+- Since: reproduced on `origin/main` at c6a76869d with the same inputs
+  and first-element errors. There the enclosing loop ran unchecked.
+- Why deferred: the two arguments share storage. The compiler cannot
+  move the barrier and readback across the load of x on the assumption
+  that their elements are apart. For overlapping views the final stores
+  can change later lanes' inputs, so even moving just the initial store
+  out of the loop is insufficient. The two-pass schedule keeps the
+  inputs in trace-time lists for up to 64 lanes per thread
+  (`_MAX_UNROLLED_LANES`). Splitting that list into chunks would let the
+  first chunk overwrite a later chunk's inputs. A general solution needs
+  storage for live values across the entire tile, with a plan for their
+  types, lifetimes and scratch space when they exceed the thread's
+  register budget. Unrolling an arbitrarily wide tile can exhaust the
+  compiler, and rejecting the shape would break working calls.
+- Pinned by: `test_wide_readback_keeps_a_working_config` in
+  test/test_cute_lane_loop_distribution.py checks that the zero case
+  still works. No test requires a wrong value.
+
 ## cute-lane-loop-runs-accesses-lane-by-lane
 
 - Area: CuTe lane loops of several scalar lanes per thread
@@ -10724,6 +10428,9 @@ inputs with two seeds, six element layouts and three loop layouts.
   of 512 x 17 on B200, 7680 of 8704 elements differ in each of 40
   launches, with `static_shapes` and without. At `num_threads [64, 16]`
   the result is a race.
+
+  Atomics through two such views, and views of another element size
+  (`x.view(torch.int64)`), are compared by subscript in the same way.
 - Since: on `main` when the entry was added (the two stores reproduced at
   `377b8f286` and at `a5e5b3a09`, with the same counts; the load and the
   store at `a5e5b3a09`).
@@ -10741,6 +10448,325 @@ inputs with two seeds, six element layouts and three loop layouts.
   lanes) and of
   `test/test_cute_tile_vec_stored.py::test_two_stores_that_may_overlap_take_no_seed`
   (the config's code holds both stores in one pass over the lanes).
+
+## cute-lane-loop-runs-masked-accesses-lane-by-lane
+
+- Area: CuTe lane loops of several lanes per thread
+  (`helion/_compiler/cute/lane_loops/`), for two accesses of one element by
+  different lanes, one of them a store, where each has a mask or a test of
+  the lane's own index or one address does not depend on the lane. Also
+  two atomics that take tickets from one counter.
+- What is wrong: a thread runs both accesses for one lane before the next
+  lane, where the program makes the first one for the whole tile. The lane
+  that stores can come ahead of a lane that has to load before it.
+
+  ```python
+  for r, c in hl.tile([x.size(0), 8192], block_size=[1, 8192]):
+      old = hl.load(x, [r.index[:, None], 0], extra_mask=(c.index >= 0)[None, :])
+      y[r, c] = old + 3
+      hl.store(x, [r.index[:, None], 0], old + 1, extra_mask=(c.index == 0)[None, :])
+  ```
+
+  Each column should read what `x` held before. On a B200 with 512 rows of
+  fp32, the untuned config was wrong in 100 of 100 launches, and so were 20
+  random configs. Two masked stores were wrong in 8 of 21 configs, the
+  untuned one not among them. Beside a reduction over the lanes, the side of
+  a branch that does not have the reduction runs lane by lane, too.
+
+  A lane also takes both of its tickets before the next lane takes one.
+
+  ```python
+  for i in hl.tile(256, block_size=256):
+      add = v[i]
+      a[i] = hl.atomic_add(n, [0], add)
+      b[i] = hl.atomic_add(n, [0], add)
+  ```
+
+  With zeros in the first half of `v` and ones in the second, `b` should be
+  128 or more in the first half, as the program takes all of `a` first. With
+  128 threads and strided lanes, on a B200, the least was 0 in each of 50
+  launches.
+- Since: on `main` when the entry was added.
+- Why deferred: a refusal takes configs that are right today, untuned ones
+  among them. The fix is to split the lane loop between the two statements,
+  which changes the code of loops that work and needs the CuTe GPU lanes
+  and timings.
+- Pinned by: the tickets, by
+  `test/test_cute_warp_atomic.py::test_a_thread_takes_the_tickets_of_two_elements`.
+
+## cute-barrier-between-taking-and-releasing-a-lock
+
+- Area: CuTe backend, the barriers that `add_thread_barriers`
+  (`helion/_compiler/cute/lane_loops/barriers.py`) places in a kernel whose
+  threads wait for one another in a `while` loop.
+- What is wrong: the thread that holds a lock waits at the barrier for the
+  threads that wait for the lock.
+
+  ```python
+  for i in hl.tile(rows.size(0), block_size=64):
+      row = rows[i]
+      while hl.atomic_cas(lock, [row], 0, 1) == 1:
+          pass
+      x[row] = x[row] + 1
+      hl.atomic_xchg(lock, [row], 0)
+  ```
+
+  Two threads of a block can have equal rows, so the load and the store of
+  `x` count as a race, and the untuned config puts a barrier between them,
+  ahead of the release. That is read from the generated code. The kernel
+  was not launched, as it would block the GPU.
+- Since: on `main` when the entry was added.
+- Why deferred: the pass does not know which accesses a lock protects. A
+  refusal takes locks that no two threads of a block share, which work.
+- Pinned by: none.
+
+## cute-races-where-one-more-barrier-can-hang
+
+- Area: CuTe backend, a kernel that one more block-wide barrier can hang
+  (`another_barrier_can_hang`, `helion/_compiler/cute/loop_lengths.py`): a
+  `while` loop whose condition loads again, in each iteration, what the
+  kernel writes, a `for` loop whose length comes from such a tensor, or a
+  sum or a scan over threads in a branch or loop that others may skip. An
+  operation that `_Values._combined` does not know counts as such a sum.
+- What is wrong: `add_thread_barriers` leaves some races there without a
+  barrier and without a refusal: a store that some threads skip or whose
+  address a branch picks, a load behind two stores, two atomics that do not
+  commute, a store beside an atomic, accesses along an axis that only
+  the launch sizes, and the packets of a row that `reduction_loops` rolls
+  and several threads run. Behind a `while` loop or around one, two lanes of a
+  thread may also make two atomics in the wrong order. The races stay where
+  no thread waits for another one, too, as here.
+
+  ```python
+  for r, c in hl.tile([y.size(0), 1024], block_size=[1, 1024]):
+      while y[r, c] < 3:
+          y[r, c] = y[r, c] + 1
+      x[r, 0] = 1.0
+      hl.store(x, [r.index[:, None], 0], hl.full([r, c], 2.0),
+               extra_mask=c.index[None, :] < 32)
+  ```
+
+  Each row of `x` should end as two. On a B200 with 512 rows, the untuned
+  config left a one in up to 501 of them in each of 100 launches.
+
+  The threads of `c` run the update of a whole row here.
+
+  ```python
+  size = hl.register_block_size(64)
+  for i, c in hl.tile([33, 256], block_size=[size, 256]):
+      while hl.atomic_cas(lock, [i, c], 0, 1) == 1:
+          pass
+      hl.atomic_xchg(lock, [i, c], 0)
+      x[i, :] = x[i, :] - y[i, :]
+  ```
+
+  With `block_sizes [64]`, `num_threads [16, 64]`, `reduction_loops [256]`
+  and `cute_vector_widths` of 4, up to 8,340 of the 8,448 elements of `x` were
+  wrong in each of 100 launches on a B200. With widths of 1 and 256 threads
+  for `c` the row gets a barrier and was right in 100 launches.
+- Since: on `main` when the entry was added.
+- Why deferred: where a thread does wait for another one, as for a lock,
+  the barrier hangs a kernel that works today. A refusal takes such
+  kernels as well. To tell them apart takes a proof that each thread alone
+  writes what its condition or length loads, or that all threads of a warp
+  come to the sum. The address maps compare the accesses of one body, and
+  these are in several graphs.
+- Pinned by: the locks, by
+  `test/test_cute_lane_loop_distribution.py::test_threads_that_wait_for_one_another_get_no_new_barrier`
+  and, for packets, `test_packets_of_a_row_behind_a_lock_get_no_barrier`
+  there, and the others by
+  `test/test_cute_loop_lengths.py::test_a_kernel_gets_no_new_barrier_that_can_hang_it`.
+
+## cute-two-updates-where-no-barrier-can-stand
+
+- Area: CuTe backend, two atomics on one element that do not commute, such
+  as a maximum and an add, or whose old values the kernel uses, where no
+  block-wide barrier can stand between them: in a branch or loop that some
+  threads may skip, on the two sides of a branch, or as one atomic in two
+  iterations of such a loop.
+- What is wrong: the program makes the first one for the whole tile and
+  then the second. Without a barrier the threads make them in any order.
+
+  ```python
+  for i in hl.grid(n.size(0)):
+      for c in hl.tile(v.size(1), block_size=256):
+          if v[i, c] > 0:
+              hl.atomic_max(n, [i], v[i, c])
+              hl.atomic_add(n, [i], one[c])
+  ```
+
+  With int32 10 in columns 0 to 63 of `v`, 20 in columns 128 to 191 and
+  zeros elsewhere, ones in `one` and zeros in `n`, each row of `n` should
+  end as 148. On a B200 with 4096 rows, the untuned config left 138 in up
+  to 22 of them in each of 50 launches.
+
+  Here the two halves of a tile take turns on the same elements.
+
+  ```python
+  for t in hl.grid(x.size(0) // 64):
+      for i in hl.tile(64, block_size=64):
+          seen = hl.zeros([i])
+          for k in hl.grid(late[i]):
+              seen = seen + v[(i.index + k * 4099) % 65536]
+          for j in hl.grid(lengths[i]):
+              old = hl.atomic_add(x, [64 * t + p[j, i]], 1)
+              out[t, j, i] = old + (seen < 0).to(torch.int32)
+  ```
+
+  `x` and `v` have 65536 elements, zeros and ones. `p[0]` holds 0 to 63 and
+  `p[1]` the same with the halves swapped, `lengths` a 2 for each element, and
+  `late` 300 for the second half, which so comes late. `out[:, 0]` should be
+  zero. On a B200, untuned, up to half of it was not in each of 50 launches.
+- Since: on `main` when the entry was added.
+- Why deferred: a refusal takes kernels that are right, such as one whose
+  branch `if c.index == 1:` sends one thread to both. The order takes a
+  branch that ends at the barrier and a second one on the same condition
+  for the rest, and in place of such a loop one that all threads run as
+  often as the longest. Both change every barrier in a branch or loop.
+- Pinned by: the code of the branches, by
+  `test/test_cute_loop_lengths.py::test_two_updates_where_no_barrier_can_stand_are_not_refused`,
+  and of a loop, by
+  `test/test_cute_loop_lengths.py::test_such_a_loop_that_needs_no_barrier_has_none`.
+
+## cute-packets-of-a-row-in-a-loop-that-threads-may-leave
+
+- Area: CuTe rows that `reduction_loops` rolls in a `while` loop, and two
+  accesses of which at least one is a packet (`cute_vector_widths` above 1).
+- What is wrong: no barrier can stand in a loop that threads may leave at
+  different times. Two element accesses that need one there are refused. With
+  a packet the two are neither ordered nor refused, and the threads that run
+  one row race.
+
+  ```python
+  for i in hl.tile(33):
+      total = hl.zeros([i])
+      for c in hl.tile(256):
+          total = total + y[i, c].sum(-1)
+      out[i] = total
+      step = hl.zeros([], dtype=torch.int32)
+      while step < 1:
+          x[i, :] = x[i, :] - y[i, :]
+          step = step + 1
+  ```
+
+  At `block_sizes [64, 128]`, `num_threads [16, 64]`, `reduction_loops [256]`
+  and `cute_vector_widths [2, 2, 2]`, up to 4,159 of the 8,448 elements of `x`
+  were wrong in each of 100 launches on a B200. Flags under
+  `cute_bool_byte_packets` load as a packet and are stored one by one:
+  `x[i, :] = torch.logical_not(x[i, :])` in that loop is wrong as well, in a
+  CPU model of the threads.
+
+  So is a row at a loaded index that a tile has twice:
+
+  ```python
+  for i in hl.tile(256):
+      step = hl.zeros([], dtype=torch.int32)
+      while step < 1:
+          x[rows[i], :] = x[rows[i], :] + y[i, :]
+          step = step + 1
+  ```
+
+  With zeros in `x`, ones in `y` (both 256 x 256) and each row eight times in
+  a tile of `rows`, at `block_sizes [64]`, `num_threads [64, 4]`,
+  `reduction_loops [256]` and `cute_vector_widths [2, 2]`, up to 7,424 of the
+  8,192 elements of these rows were not one in each of 100 launches.
+
+  The pass leaves the packets out in a branch and in an `hl.grid` loop of a
+  length per thread too. The rows tried there had no packets and were refused.
+- Since: on `main` when the entry was added.
+- Why deferred: a refusal takes kernels that are right, such as one whose loop
+  `while step + c.index < 1:` lets a single thread run each row, or whose
+  `rows` is a permutation. To tell them apart, the pass would have to know which
+  threads run the loop, and it checks the row before the loop is complete. The
+  order takes a loop that all threads run as often as the longest
+  (cute-two-updates-where-no-barrier-can-stand).
+- Pinned by: `test/test_cute_lane_loop_distribution.py::test_packets_of_a_row_in_a_while_loop_get_no_barrier`.
+
+## cute-store-in-a-loop-of-a-length-per-thread
+
+- Area: CuTe backend, a store in a `for` loop whose length differs from
+  thread to thread, or in a `while` loop, where several threads of a tile
+  store to one element and the value changes from iteration to iteration.
+  Also a store or an atomic in a `while` loop where several lanes of one
+  thread do so. The pass refuses some of these: an atomic that a `for` loop
+  inside the tile runs, and a store that two ordered rounds of such a loop
+  may make to one element.
+- What is wrong: the program makes the store of all elements once for each
+  iteration. The threads run the iterations at their own speed, so a slow
+  one can store its first value behind the last value of another.
+
+  ```python
+  for i in hl.grid(a.size(0)):
+      for c in hl.tile(64, block_size=64):
+          for k in hl.grid(lengths[c]):
+              a[i, 0] = k
+  ```
+
+  `a` has 512 rows, and `lengths` is 3 for the first half of the elements
+  and 1 for the second. Each row should end as 2. On a GB300, untuned, 291
+  to 465 rows ended as 0 in each of 50 launches. With 3 for all elements
+  all rows were right.
+
+  A thread runs a `while` loop to its end for one lane, and then for the
+  next one.
+
+  ```python
+  for i in hl.grid(8):
+      for c in hl.tile(8):
+          step = ids[0] * 0
+          while step < 2:
+              a[i, (c.index + step) % 8] = x[i, c] + 100 * step
+              step = step + 1
+  ```
+
+  Each element should end as its left neighbour in `x` plus 100. With
+  `ids[0] = 0` and int32 `x`, on a GB300, it did with 8 threads and not with
+  4, 2 or 1, in 20 of 20 launches each. `hl.atomic_xchg` in place of the
+  store is the same. With a `for` loop in place of the `while` loop these
+  configs are refused.
+- Since: on `main` when the entry was added.
+- Why deferred: a barrier in the loop would wait for the threads that have
+  left it. A refusal takes kernels that are right, such as one in which a
+  single thread runs the loop. The order takes a loop that all threads run
+  as often as the longest, each with its store under a condition, which
+  changes every such loop. For the lanes of a `while` loop the pass takes
+  the loop apart like a branch, and compares its statements once. To pair
+  its iterations takes the values that they carry.
+- Pinned by: none.
+
+## cute-barrier-pass-keeps-the-addresses-of-one-name
+
+- Area: CuTe backend, `add_thread_barriers`
+  (`helion/_compiler/cute/lane_loops/barriers.py`), for a device loop that
+  uses two names of one tensor, beside another access of it.
+- What is wrong: the pass takes the loop as one statement and keeps the
+  addresses of the last name only (`modelled`). Here it sees `x[t]` and not
+  the element through `alias`, and puts no barrier ahead of the loop.
+
+  ```python
+  alias = x[: x.size(0)]
+  for t in hl.tile(old.size(0), block_size=64):
+      step, seen = hl.zeros([t], dtype=torch.int32), hl.zeros([t])
+      while step < late[t]:
+          seen = seen + v[(t.index + step * 4099) % 65536]
+          step = step + 1
+      old[t] = x[t] + (seen < 0).to(torch.int32)
+      for _ in hl.grid(2):
+          hl.atomic_add(alias, [t.begin + (t.index - t.begin + 32) % 64], 1)
+          hl.atomic_add(x, [t], 1)
+  ```
+
+  All tensors have 65536 elements: int32 zeros in `x`, fp32 ones in `v`, and
+  in `late` 300 for the first half of each tile and zero for the rest, so
+  half of the threads come late. `old` should be zero. On a B200, untuned, up
+  to half of it was not in each of 50 launches. With `x` in place of `alias`
+  a barrier stands ahead of the loop, and all were right.
+- Since: on `main` when the entry was added.
+- Why deferred: with the addresses of both names, a kernel in which threads
+  wait for one another got a barrier that can hang it. And two names can be
+  compared only once both views are placed in their buffer
+  (cute-lane-loop-runs-accesses-lane-by-lane).
+- Pinned by: none.
 
 ## rolled-sweep-interleaves-overlapping-views
 
@@ -10883,6 +10909,136 @@ inputs with two seeds, six element layouts and three loop layouts.
   a component packet's, in
   `test/test_cute_component_packets.py::test_group_refusal_accepts_a_whole_group`.
 
+## cute-early-packet-reads-ahead-of-a-store
+
+- Area: CuTe tile loops, and rows that `reduction_loops` rolls, that load a
+  packet without a predicate and store to the same memory
+  (`pipeline_inner_loads`).
+- What is wrong: the first packet of a trip is loaded one trip ahead, before
+  the statements of the trip ahead of it run. Nothing asks whether these store
+  to the elements it loads, so it holds the values from before the store. (The
+  further packets of `cute_pipeline_row_packets` do ask, and a packet with a
+  predicate rides only where the kernel never writes its tensor.) At
+  `block_sizes [1, 64]`, `num_threads [1, 16]`, `cute_vector_widths [1, 4]`,
+  with an fp32 `x` of 8 x 256:
+
+  ```python
+  for ty in hl.tile(4, block_size=rows):
+      total = hl.zeros([ty])
+      for tx in hl.tile(256, block_size=cols):
+          v = x[ty, tx]
+          total = total + v.sum(1)
+          hl.store(
+              x,
+              [ty.index[:, None], tx.index[None, :] + 64],
+              v + 1,
+              extra_mask=(tx.index + 64 < 256)[None, :],
+          )
+      out[ty] = total
+  ```
+
+  Each trip should load what the one before it stored. On a B200 all four sums
+  are wrong in each of 20 launches, with `static_shapes` and without, also
+  where the store goes to a view of `x` that is a second argument.
+
+  The rows of a tensor can overlap as well. With `x = memory.as_strided((4,
+  1024), (256, 1))` and `x[ty, tx] = v + 1` as the store, at `block_sizes [4,
+  256]`, `num_threads [0, 64]`, three of four sums are wrong in each of 20
+  launches: another thread stores what the next packet of a row loads.
+
+  An update in place whose rows are apart, `x[ty, tx] = f(x[ty, tx])`, is right.
+- Since: on `main` when the entry was added.
+- Why deferred: the pass would have to prove that a store and the next packet
+  touch different elements: by their addresses in one row, by the strides
+  between rows and by the offsets of views. To wait for every store to the
+  tensor instead would take the early loads from updates in place, which work
+  today, and only timings can judge that.
+- Pinned by: none.
+
+## cute-overlapping-views-left-unordered
+
+- Area: CuTe backend, two accesses, one of them a store, through two names
+  of one storage: two views that the host code makes, a device pointer
+  (`hl.stacktensor_like`), or one tensor whose rows overlap
+  (`x.as_strided((3, 64), (32, 1))`). A load behind a store inside an `if`
+  or `while`, and a store behind a load or another store anywhere.
+- What is wrong: `mark_intra_loop_raw_barriers` places no barrier in a
+  branch and none ahead of a store, and the thread-barrier pass compares
+  subscripts alone. It takes `a[i, c]` and `ahead[i, c]` for one element, so
+  the config gets neither a barrier nor a refusal, and a thread can load
+  its neighbour's element before that one stores it.
+
+  ```python
+  ahead = a[:, 1:]
+  for i in hl.grid(8):
+      for c in hl.tile(7):
+          if x[i, c] > 3:
+              a[i, c] = x[i, c]
+              out[i, c] = ahead[i, c]
+  ```
+
+  CPU render at `block_sizes=[8]`, with and without `static_shapes`; not
+  run on a GPU. Without the branch the walk places a barrier, but not where
+  the two statements stand the other way round, nor between two stores.
+- Since: on `main` when the entry was added.
+- Why deferred: a barrier hangs where threads take the branch differently,
+  and a refusal takes kernels that are right, such as one that uses
+  `a[:, :4]` and `a[:, 4:]`. The walk, the thread barriers and the lane
+  loops would have to compare where two views lie in the storage.
+- Pinned by: none.
+
+## cute-ranked-row-beside-a-store-through-another-name
+
+- Area: CuTe backend, a sort, a top-k or the serial fallback of a scan of a
+  row, in a loop that stores to the row's memory through another name: a view
+  that the host code makes, a tensor that it picks (`y = x if first > 0 else
+  z`), `y = torch.from_dlpack(x)` as a second argument, or another row of an
+  argument whose rows overlap.
+- What is wrong: these lowerings read their row again for each element, or
+  copy it once if the loop stores to it. The thread barriers compare
+  subscripts alone, so nothing orders either one and the store of another
+  thread through another view. At `block_sizes=[1]`, `num_threads=[1, 8]`
+  each row of `out` should hold the sorted row of `right`, and 5 of the 32
+  elements differ, or 25 if the threads run in the opposite order:
+
+  ```python
+  right, below = x[:, 16:], x[1:, 8:]
+  for row in hl.tile(4):  # x is 8 x 32
+      value, _ = torch.sort(right[row + 1, 8:], dim=-1)
+      below[row, 12:20] = 0
+      out[row, :] = value
+  ```
+
+  A tensor that the host code picks and the DLPack pair are two memories to
+  the trace, and the row is not even copied. With
+  `y = torch.from_dlpack(x)`, `y[row, column], _ =
+  torch.sort(x[row, column], dim=-1)` in nested tile loops has 8,058 of 8,192
+  elements wrong on a B200 at `block_sizes=[1, 64]`, `num_threads=[1, 1]`.
+  Nor is a row whose elements another row of the same argument holds: with
+  symbolic strides the proof takes two rows for apart. With
+  `x = torch.arange(1.0, 25.0).unfold(0, 16, 8)` this returns zeros on one
+  thread, not 9 to 16:
+
+  ```python
+  for row in hl.tile(1):
+      loaded = x[row, 8:]
+      x[row + 1, :8] = 0  # the same eight elements
+      out[row, :], _ = torch.sort(loaded, dim=-1)
+  ```
+
+  The first and the last were run in the CPU thread model
+  (`helion/_testing/cute_thread_model.py`). A plain load in place of the sort
+  has no barrier in the first case either
+  (`cute-overlapping-views-left-unordered`).
+- Since: on `main` when the entry was added.
+- Why deferred: the barriers and the lane loops would have to compare where
+  two names lie in the storage; to refuse such pairs takes kernels that are
+  right, such as one that uses `a[:, :4]` and `a[:, 4:]`. A copy for a name
+  that the trace holds for another memory would be right on one thread only,
+  and could be left inside of the loop over the thread's elements. The row
+  stride of the overlapping argument is a symbol, as that of a padded one is.
+- Pinned by: none.
+
 ## cute-static-shapes-leave-overlapping-arguments-unordered
 
 - Area: CuTe barrier walk for tensor arguments that share storage, with
@@ -10923,6 +11079,11 @@ inputs with two seeds, six element layouts and three loop layouts.
       dst[tile_m, :] = (-x[tile_m, :].to(torch.float32)).to(dst.dtype)
       out[tile_m] = torch.sum(x[tile_m, :].to(torch.float32), dim=-1)
   ```
+
+  A sort, a top-k and the serial fallback of a scan read their row again from
+  memory for each element, so a store through the other argument can come ahead of
+  a read on one thread too
+  (`cute-ranked-row-beside-a-store-through-another-name` has a case).
 
   Both are right with real tensors without `static_shapes`. The outer
   trace case was rendered on CPU and not run on a device.
@@ -11021,68 +11182,184 @@ inputs with two seeds, six element layouts and three loop layouts.
   on NVIDIA, where it has to be measured.
 - Pinned by: none.
 
-## retimed-device-fault-stays-a-finalist
+## torch-compile-keeps-the-first-outcome-of-a-host-decision
 
-- Area: autotuner fault records across hybrid search stages or best-of-K
-  trials, for backends without a generated source hash whose compiled
-  callable does not support weak references.
-- What is wrong: after an isolated remeasurement reports a device fault,
-  a different config that compiles to the same callable can be timed
-  again in a fresh search. Use a provider whose
-  `generated_source_hash(fn)` returns `None` and one shared callable of
-  this class.
-
-  ```python
-  class Entry:
-      __slots__ = ("kernel",)
-
-      def __call__(self, *args):
-          return self.kernel(*args)
-  ```
-
-  If trial one faults on block 32 and trial two compiles block 64 to the
-  same object, block 32 is excluded and block 64 can run. A repeated
-  fault can leave the caller's device context unusable. This case is
-  simulated. Within one search the callable is recognized by identity.
-- Since: on `main` at `aba75086d`, independent trials shared no fault
-  record, even for identical configs.
-- Why deferred: a strong reference across trials keeps the trial's
-  compiled kernels and device allocations alive, and an object ID can be
-  reused. The backend or provider must supply a durable identity.
-- Pinned by: none. `test_trial_faults_share_aliases_without_retaining_callables`
-  in `test/test_autotuner_rebenchmark.py` checks the weak-reference case.
-
-## torch-compile-freezes-compound-output-hints
-
-- Area: `infer_output_spec` in `helion/_compiler/_dynamo/variables.py`,
-  dynamic inputs without a tensor-bearing container, on every backend
-  that captures the Helion higher-order operator.
-- What is wrong: compile `lambda x: call(x)` with
-  `torch.compile(dynamic=True, fullgraph=True)`, where `call` runs
-  `out, count = rows(x, [8])` and returns `out + count`.
+- Area: Dynamo's capture of a kernel call with dynamic inputs, on every
+  backend that captures the Helion higher-order operator and with every
+  graph backend. The kernel's host code runs in the bind of the capture
+  (`Kernel._bind_isolated`), where a comparison of sizes is taken at the
+  hints and recorded in Helion's ShapeEnv alone; `infer_output_spec` in
+  `helion/_compiler/_dynamo/variables.py` gives the caller no guard for
+  it. One form is narrower. A call with a tensor-bearing container
+  fixes the sizes that its compound results read
+  (`_guard_unfaithful_results`): a capture whose result reads the decided
+  size compiles once per size, with the right sizes and numbers in its
+  results, and a capture on a constant arm leaves no guard (third case
+  below). And one form is outside this gap: a comparison of host code
+  on a size that a capture rebuilt for another kernel's result (its
+  `m // 2` rows), with sizes, strides and numbers of the arguments,
+  none of them data-dependent. It is a guard of the caller, and fixes
+  the size as well where the Inductor lowering's placeholder would
+  decide otherwise (`_decided_against_placeholders`). Over
+  data-dependent rows of another kernel's result the decision keeps its
+  outcome like any other.
+- What is wrong: host code that decides on an input size (the builtin
+  `min` or `max` of a size, a comparison or an `int()` of a size in a
+  helper that the kernel calls) decides at the sizes of the captured
+  call. The caller gets the result of that outcome and no guard, so a
+  later call with the other outcome reuses the graph. Compile
+  `lambda x: call(x)` with `torch.compile(dynamic=True, fullgraph=True)`,
+  where `call` runs this kernel as `out, count = head(x)` and returns
+  `out + count`.
 
   ```python
   @helion.kernel(static_shapes=False, autotune_effort="none")
-  def rows(x, dims):
-      assert x.size(1) == dims[0]
+  def head(x):
       out = torch.empty_like(x)
       for t in hl.tile(x.size()):
           out[t] = x[t] + 1
-      return out, x.size(0) + 1
+      return out, min(x.size(0), 5) + 1
   ```
 
-  On a B200 with Triton and PyTorch 2.17, a 3-by-8 call and then a 4-by-8
-  call of consecutive floats from 0 both return 5 at the first element,
-  with the eager graph backend and with Inductor. The second should
-  return 6. Capture keeps the first hint of a compound expression.
-- Since: reproduced at `3e1c3deaf`.
-- Why deferred: guarding every such dimension can specialize dynamic
-  graphs on each batch size. Keeping the results symbolic needs traceable
-  expressions for the scalar return and symbolic strides and sizes across
-  the supported PyTorch versions (PR #5639).
-- Pinned by: none for the non-container form. The container equivalent
-  is in `test_container_and_separate_constant_with_compound_result`
-  in `test/test_torch_compile.py`.
+  For a tensor of `n` zeros the first element should be `min(n, 5) + 2`.
+  On a B200 with Triton and PyTorch 2.17, each case in a process of its
+  own:
+  - The eager graph backend, lengths 3 and then 7: 5 and then 9, in one
+    compile. The second call should return 7: capture took
+    `x.size(0) + 1` for the count. Lengths 7 and then 3: 7 twice, where
+    capture took the constant 6.
+  - Inductor, lengths 7 and then 3: 7 twice. With lengths 3 and then 7
+    the first call is refused ("Helion kernel trace or compile
+    environment differed between Dynamo capture and Inductor lowering"):
+    the lowering binds the placeholder 64 for a dynamic size and decides
+    the other way there.
+  - The same kernel body over `items[0]`, called as `head_of([x])`,
+    lengths 3, 7 and then 4: 5, 7 and 7 in two compiles, with both
+    graph backends. Length 3 fixes the size that the count reads;
+    length 7 takes the constant, which no guard follows, and length 4
+    reuses that graph.
+  - Rows that the caller's ShapeEnv does not back,
+    `torch._dynamo.decorators.mark_unbacked(x, 0)` before the call or
+    `head(x[x >= 0])`: length 3 returns 7 at the first call with the
+    eager and aot_eager graph backends. The bind decides on such a size
+    at a made-up value. Inductor refuses as above.
+- Since: on `main` when the entry was added. At `161507efc` the cases
+  give the same values, with two differences. `head(x[x >= 0])` fails
+  there (`NameError: name 'u0' is not defined` with the eager graph
+  backend); the `mark_unbacked` form returns 7 for length 3 there too.
+  And a compound result was the value of the first call there, under no
+  guard, where it is rebuilt over the caller's sizes now: the eager
+  graph backend with lengths 3 and then 7 returned 5 twice. That value
+  hid this gap where the correct value of a later call happened to
+  equal it. Four such pairs of calls, right at `161507efc` and wrong
+  at the second call now, with the count the kernel returns. With both
+  graph backends: `min(x.size(0), x.size(1)) + 1` for shapes (3, 7) and
+  then (7, 3) returns 8 for 4, and `max(x.size(0) // 2, 4)` for lengths
+  9 and then 6 returns 3 for 4. With the eager graph backend, where
+  Inductor refuses the first call at both commits:
+  `min(x.size(0), 5) + 1` for lengths 5 and then 7 returns 8 for 6, and
+  that count of `x[1:]`, a size that is compound in the caller, for
+  lengths 6 and then 8 returns 8 for 6. Two forms that failed at the
+  first call at `161507efc` compile now with the eager graph backend
+  and keep an outcome in the same way; Inductor refuses their first
+  call as above. A kernel that returns `min(x.size(0), 16)`, called on
+  `x[1:]` (`Unexpected type in sourceless builder` there), returns 8,
+  24 and 10 for lengths 9, 25 and 11, the second for 16. A kernel that
+  returns `min(x.size(0), cap) + 1`, called with `cap=x.size(1)`
+  (`unsupported argument type: SymInt` there), returns 9, 25 and 9 for
+  shapes (8, 16), (24, 16) and (8, 16), the second for 17.
+- Why deferred: the decision has to become a guard of the caller, by
+  replaying the comparisons that Helion's ShapeEnv recorded on the
+  caller's sizes (the guard of an equality that held names a symbol
+  that the bind replaced, which no input size carries afterwards), and
+  the Inductor lowering, which binds a placeholder for each dynamic
+  size, has to take the same decision. Fixing each decided size instead
+  was tried: a kernel that only bounds a loop with `min(n, 64)`, which
+  compiles once today and is right below the cap, then compiles once
+  per size, and `fullgraph=True` fails at Dynamo's recompile limit on
+  the ninth.
+  Fixing the sizes that a compound result reads beside a decision was
+  tried too: the later capture that its guard brings about can decide
+  otherwise than the lowering's placeholder, and Inductor then refuses
+  a call that reused the first graph before (`max(x.size(0) // 2, 4)`
+  at 6 rows after 9). Lowering at the sizes of
+  the captured call allocates example tensors as large as the inputs,
+  and a later call on the other side of the decision then runs code
+  that was generated for the first one. A decision on a data-dependent
+  size has no guard to become: refusing each one also refuses the loop
+  bound `min(n, 4096)` over such rows, which is right today with the
+  eager and aot_eager graph backends.
+- Pinned by: none for a decision that no guard follows. The container
+  form whose result reads the decided size is in
+  `test_container_call_fixes_sizes_of_compound_results`, a decision
+  that only bounds a loop, which compiles once, in
+  `test_dynamic_shapes_host_code_on_another_kernels_rows`, and the
+  guarded decision on another kernel's rows, with the loop bound over
+  data-dependent rows that keeps its outcome, in
+  `test_dynamic_shapes_host_decision_on_rebuilt_rows_is_guarded`, all in
+  `test/test_torch_compile.py`.
+
+## torch-compile-makes-up-the-size-of-a-result-over-data-dependent-rows
+
+- Area: `infer_output_spec` in `helion/_compiler/_dynamo/variables.py`
+  (`_remap_or_resolve`), on PyTorch 2.15 and later with the eager and
+  aot_eager graph backends: the size of a result tensor that reads a
+  data-dependent size of the caller through a remainder of floats that
+  may have lost a trunc (`_float_remainder`). That is every remainder
+  of floats except one under `round`, or under a floor with a positive
+  divisor. One under `math.ceil` counts, also where the kernel wrote no
+  trunc. Inductor refuses the call ("trace or compile environment
+  differed").
+- What is wrong: SymPy drops a trunc around such a remainder without a
+  trace, so capture cannot tell whether the expression still has the
+  kernel's value. It does not rebuild the size over the caller's sizes,
+  and no guard fixes a data-dependent size. The graph gets the size at
+  a made-up value of the data-dependent size. The kernel computes the
+  right tensor when it runs, and a caller that reads the tensor's size
+  gets the made-up number.
+
+  ```python
+  def bucket_rows(rows):
+      return math.trunc(rows / 2 % 2.0) + 2
+
+  @helion.kernel(static_shapes=False, autotune_effort="none")
+  def bucket(x):
+      out = x.new_zeros([bucket_rows(x.size(0))])
+      for t in hl.tile(out.size(0)):
+          out[t] = out[t] + 1
+      return out
+
+  def sized(x):
+      y = bucket(x[x >= 0])
+      return y, y.size(0)
+
+  with torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True):
+      compiled = torch.compile(
+          sized, dynamic=True, fullgraph=True, backend="eager"
+      )
+      print([compiled(torch.arange(float(n), device="cuda"))[1] for n in (6, 7, 8)])
+  ```
+
+  On a B200 with Triton and PyTorch 2.17 this prints `[2, 2, 2]`. The
+  tensors have 3, 3 and 2 ones, which is right, so the first two sizes
+  should be 3. With `math.ceil` in place of `math.trunc` the tensors
+  have 3, 4 and 2 ones and the sizes are `[2, 2, 2]` as well. The
+  aot_eager graph backend and PyTorch 2.15.0 give the same.
+- Since: on `main` when the entry was added: `161507efc` prints the
+  same for both, also on PyTorch 2.14.1, where this code prints
+  `[3, 3, 2]`, and `[3, 4, 2]` with `math.ceil`: a trunc stays in the
+  expression there, and capture rebuilds the size.
+- Why deferred: a trunc is lost in SymPy before capture sees the
+  expression (torch's `Mod` and `PythonMod` claim an integer for float
+  operands). What is left has another value wherever the remainder is
+  not whole, and does not say whether a trunc was there:
+  `math.ceil(math.trunc(r))` and `math.ceil(r)` leave the same
+  expression. A fix outside torch needs a symbol of the caller for
+  the size that the graph defines from the result tensor, which capture
+  does not have for a kernel's result: it refuses a kernel whose own
+  result size is data-dependent for that reason. Refusing this call too
+  would refuse the programs that use only the tensor, which are right.
+- Pinned by: none.
 
 ## torch-compile-loses-the-leaves-of-container-arguments
 
@@ -11332,8 +11609,11 @@ inputs with two seeds, six element layouts and three loop layouts.
 ## cute-cross-thread-reduction-under-a-per-thread-branch
 
 - Area: CuTe backend, a cross-thread reduction (warp shuffles or the
-  shared-memory two-stage combine) inside an `if` on a per-element tensor
-  value, at every pid type.
+  shared-memory two-stage combine), a scan over several warps, an
+  exchange through shared memory (`hl.split`) or an atomic with one update
+  for the whole tile inside an `if` or `while` that threads take
+  differently, at every pid type. The warp shuffles and the atomic also
+  inside a `for` loop that threads run a different number of times.
 - What is wrong: the `if` becomes a per-thread branch with the combine
   inside, so only threads whose element takes the branch reach it. The
   shuffles name lanes that skip them, and the barriers wait for threads
@@ -11352,6 +11632,30 @@ inputs with two seeds, six element layouts and three loop layouts.
   `_cute_grouped_reduce_shared_two_stage`, and at `num_threads=[2, 16]`
   it is `_cute_grouped_reduce_warp`. A uniform `if row.begin == 0:` guard
   around the store renders the same way. Not run on a GPU.
+
+  The condition can also be one number that differs by thread, as `n > 0`
+  behind `if c.index == 1: n = n + 2`. Where a `for` loop has a different
+  length on each thread, or a condition differs between the tiles that
+  `cute_tiles_per_block` puts side by side, a barrier refuses the config
+  (`cute/loop_lengths.py`), but the shuffles stay:
+
+  ```python
+  for i in hl.grid(8):
+      for c in hl.tile(8):
+          total = w[i, 0] * 0
+          for _ in hl.grid(ids[c]):
+              total = total + w[i, :].sum(-1)
+          out[i, c] = total
+  ```
+
+  For fp32 `w` of 8 x 4 at `block_sizes=[8]`, the loop holds
+  `cute.arch.warp_reduction_sum` over the one warp of the block, and lanes
+  with a zero in `ids` skip it. CPU render, not run on a GPU.
+
+  An atomic with one update for the tile is made by its first thread, or by
+  none if that thread skips it. With `if c.index == 1:` around
+  `hl.atomic_add(n, [i], 1)`, for `c` in `hl.tile(8)`, all of `n` stayed zero
+  on a B200.
 - Since: on `main` when the entry was added.
 - Why deferred: no pass proves that every thread of a warp or block
   reaches a combine, and `_every_thread_names_within` does not follow
@@ -11441,6 +11745,41 @@ inputs with two seeds, six element layouts and three loop layouts.
   setting for each compile, under the compile lock, and keep a launcher for each
   architecture. Judging that takes a machine with two.
 - Pinned by: none.
+
+## autotune-with-a-process-group-compiles-through-triton
+
+- Area: autotuning after `torch.distributed.init_process_group`, on every backend
+  whose kernels do not compile through Triton (CuTe, Pallas, Metal, FlyDSL), of
+  - a kernel with a process group: one that it names (`hl.ProcessGroupName`), or that
+    of all ranks, which a kernel gets with a symmetric-memory argument, with
+    `distributed=True` or `HELION_DISTRIBUTED=1`, and every kernel gets on a PyTorch
+    without `torch.distributed._symmetric_memory.is_symm_mem_tensor`;
+  - a kernel with `hl.remote_barrier`, `hl.make_async_remote_copy`, a store through
+    `hl.stacktensor_like`, or inline assembly with an effect.
+- What is wrong: the search ends in `NoConfigFound` before it launches the kernel:
+
+      dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+
+      @helion.kernel(backend="cute")
+      def double(x, group: hl.ProcessGroupName):
+          out = torch.empty_like(x)
+          for tile in hl.tile(x.size(0)):
+              out[tile] = x[tile] * 2
+          return out
+
+      double(torch.ones(256, device="cuda"), dist.group.WORLD.group_name)
+
+  With Triton the ranks compile each config ahead of its launch, and one that fails on
+  a rank is skipped on all.
+- Since: on `main` when this entry was added.
+- Why deferred: without that step a rank learns of its own failure in the launch only,
+  while the others wait for it in the next exchange. They need another way to agree
+  on a failed config, in each of the search's steps that launches one. For a kernel
+  that writes through pointers see `autotune-runs-store-through-device-pointers`.
+- Pinned by: `test_a_kernel_is_tuned_in_a_program_with_torch_distributed`
+  (`test_autotuner_compile_ahead.py`) and
+  `test_a_launch_that_a_rank_must_not_make_alone_is_refused`
+  (`test_precompile_shim.py`).
 
 ## autotune-baseline-fn-leaves-a-written-argument-alone
 
@@ -11570,3 +11909,153 @@ inputs with two seeds, six element layouts and three loop layouts.
   reductions. That needs searches of those kernels before and after.
 - Pinned by: `test_cute_flash_bwd_row_mma.py` and `test_cute_pdl.py` compare
   whole modules with and without `cute_pdl` and expect no count.
+
+## cute-reduction-in-a-serial-loop-inside-the-lanes
+
+- Area: the CuTe backend, a reduction over a dim of a tile in a device loop
+  inside the tile, where a thread holds several of the tile's elements
+  (`CuteReductionEmitter._lane_reduce_marker_unsupported`); a half of `hl.split`
+  with one element a row too (`x[rows, :].reshape([rows, 1, 2])`).
+- What is wrong: the lanes of a thread run around the device loop, so the
+  reduction has the elements of one lane only:
+
+  ```python
+  for rows, cols in hl.tile([n, d]):
+      v = x[rows, cols]
+      for _ in range(2):
+          v = v - v.sum(0, keepdim=True)
+      out[rows, cols] = v
+  ```
+
+  `x = torch.arange(32.0).view(8, 4)` at `block_sizes=[4, 4]`,
+  `num_threads=[2, 4]`: column 0 of the first tile is 0, 0, 0, 0 for 48, 52,
+  56, 60, on an H100. `mean` and `amax` are wrong too, on a B200, and so is a
+  result that the loop stores. With a thread per row they are right.
+- Since: on `main` when this entry was added.
+- Why deferred: with a `_helion_lane_reduce` marker there, all of these are
+  right or refused. But sums that are right today are then refused: `acc = acc +
+  x[r, tile].sum(0)` in a loop inside `for tile in hl.tile(m)`, where `acc` adds
+  up the lanes' shares. To tell them apart, the passes that place the lane
+  loops have to know which results a loop around the lanes adds up.
+- Pinned by: none.
+
+## rolled-branch-runs-once-per-chunk
+
+- Area: `ReductionRoller`, every backend, a branch that uses a row in one of its
+  arms, with `reduction_loops` set (the default for long rows).
+- What is wrong: the loop over the row's chunks runs the whole `if`, so the other
+  arm runs once a chunk as well. What it does not do along the row it does again:
+
+  ```
+  for r in hl.tile(y.size(0), block_size=1):
+      if x[0, 0] < 0:
+          y[r, :] = y[r, :] * 2
+      else:
+          hl.atomic_add(p, [0, 1], 1.0)
+  ```
+
+  With 5 rows of 24 columns and `reduction_loops=[8]`, `p[0, 1]` is 15 for 5
+  (GB300, Triton and CuTe, `main` at c7a9c07a9). An arm that stores a number it
+  loaded is wrong as well where the loop changes that number between two trips:
+  `p[r, 0] = y[r, 3]`, with `y[r, :] = y[r, :] + 1` behind the `if`, is off by
+  one on Triton. CuTe refuses that one. The default config of these rows is right.
+- Since: on `main` when the entry was added.
+- Why deferred: many such arms are right, because doing them again changes nothing
+  (a store of a number, a maximum). Which ones takes the loads and stores of each
+  path through the branch, and those of the whole loop. A row that stays
+  persistent instead does not compile on Triton above 2**20 columns.
+- Pinned by: none.
+
+## cute-stack-takes-one-member-beside-as-many-rows
+
+- Area: the CuTe backend's lowering of `torch.stack` (`cute/cute_reshape.py`), for a
+  stack along a row in a tile of as many rows as the stack has members.
+- What is wrong: each column takes the member of its own place. The place is looked
+  up by the length of the stack among all blocks, and the tile has that length too.
+  So no thread is taken for it, and every column gets the first member:
+
+  ```
+  for r in hl.tile(x.size(0)):
+      p[r, :] = torch.stack([x[r, 3], x[r, 2], x[r, 1], x[r, 0]], dim=1)
+  ```
+
+  With 4 x 4 of fp32, 12 of the 16 elements of `p` are wrong at the default config,
+  with 8 members and rows 56 of 64, with 16 of each 240 of 256 (GB300, `main` at
+  c7a9c07a9). With 3 or 32 rows it is right.
+- Since: on `main` when the entry was added.
+- Why deferred: the place in the stack has to follow the row that the store writes,
+  which the lowering of the stack does not see. That needs a coordinate that the two
+  share, as ranges have one.
+- Pinned by: none.
+
+## tril-counts-rows-from-the-start-of-its-tile
+
+- Area: `torch.tril` and `torch.triu` of the rows of a tile. Seen on Triton and CuTe;
+  the decomposition that gives it is shared by every backend.
+- What is wrong: PyTorch's decomposition compares the columns with
+  `torch.arange(rows)`. The rows are those of one tile, so each tile counts from 0:
+
+  ```
+  for r in hl.tile(x.size(0)):
+      p[r, :] = torch.tril(x[r, :], 0)
+  ```
+
+  With 512 x 512 ones the default config gives 130,048 wrong elements on Triton and
+  122,880 on CuTe (H100, `main` at c7a9c07a9), `torch.triu` as many. With one tile of
+  all rows both are right.
+- Since: on `main` when the entry was added.
+- Why deferred: the fix belongs into the decomposition, which every backend uses. It
+  has to add the start of the tile to the number of the row, so it changes the code of
+  kernels that are right today as well, those with one tile of all rows, on Pallas and
+  Metal too. To judge that takes a TPU and a Mac. The change that found the defect is one
+  of the reduction loops and does not touch the tracing.
+- Pinned by: none.
+
+## cute-ptxas-lost-quotient
+
+- Area: the CuTe backend on GB300 (sm_103a) with ptxas 13.4.59, which
+  nvidia-cutlass-dsl 4.8.1 and 4.9.0 embed, at -O2 and -O3 (its default),
+  for a thread that runs 32 lanes without a loop and splits a flat index
+  into `i // 385` and `i % 385`.
+- What is wrong: some lanes store to a wrong column. The PTX is right. This
+  kernel, with `static_shapes=True`,
+
+      for m, n in hl.tile([385, 511]):
+          value = x[m, n].to(torch.float32)
+          largest = torch.maximum(value, y[n, m].T)
+          out0[m, n] = largest
+          out1[m, n] = largest > 0
+          out2[m, n] = (-value).to(torch.int32).to(torch.uint8)
+
+  has a column-major float64 x, a row-major float32 y, and row-major outputs
+  of float32, bool and uint8. At `block_sizes=[128, 256]`,
+  `num_threads=[4, 256]`, `loop_orders=[[1, 0]]`, `flatten_loops=[True]`,
+  `cute_vector_widths=[16, 16]`, `cute_lane_unroll=16`,
+  `cute_proven_bounds=True` and `cute_fmnmx_extrema=True`, about 24,800
+  elements of out0, 18,500 of out1 and 24,300 of out2 are wrong, of 196,735
+  each, for normal random inputs times 40, on `main` at 829f652d5 with
+  either DSL. At -O1 and -O0 (`cute_ptxas_opt_level`) all launches were
+  right. In four of the 32 lanes ptxas computes the column again before the
+  store, but without its multiplication, and shifts the remainder instead:
+
+      // PTX, i = 32 * thread + lane
+      mul.hi.u32 %r156, %r155, 1427937179
+      shr.u32    %r39, %r156, 7            // n = i // 385
+      mul.lo.s32 %r157, %r39, 385
+      sub.s32    %r38, %r155, %r157        // m = i % 385
+
+      // -O3
+      IMAD.HI.U32 R14, R15, 0x551c979b, RZ
+      SHF.R.U32.HI R14, RZ, 0x7, R14       // i // 385
+      IMAD R14, R14, -0x181, R15           // m
+      SHF.R.U32.HI R16, RZ, 0x7, R14       // m >> 7, stored as n
+
+  `cute-ptxas-lost-spill` is another event: there a value loaded back from
+  the stack is overwritten.
+- Since: on `main` when the entry was added; seen at ebd2f0080 as well. The
+  default config is right, and a search drops the config when its outputs
+  differ from the default's. A config that somebody names is not checked.
+- Why deferred: the defect is in ptxas. -O1 is right here, but it changes the
+  code and the timing of every CuTe kernel. A form of `//` and `%` that keeps
+  ptxas from computing the quotient again has not been tried.
+- Pinned by: none.

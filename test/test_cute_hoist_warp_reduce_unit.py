@@ -105,6 +105,81 @@ class TestHoistWarpReduceRunningSum(TestCase):
             _run(src, running_sums=set(), input_dtypes={"p": "cutlass.Float32"})
         )
 
+    def test_a_minimum_folds_like_a_maximum(self) -> None:
+        # CuTe has no warp_reduction_min: the emitters pass the minimum to
+        # cute.arch.warp_reduction. Left in the loop, its result is the
+        # minimum of one element of each thread, and each lane's.
+        src = """
+        for vec_lane_1 in cutlass.range_constexpr(4):
+            v = cutlass.Float32(_v0[vec_lane_1])
+            amin = cutlass.Float32(cute.arch.warp_reduction(v, _cute_nan_min, threads_in_group=32))
+            acc_1 = acc + amin
+        """
+        body = ast.parse(_run(src, input_dtypes={"v": "cutlass.Float32"})).body
+        (loop,) = [n for n in body if isinstance(n, ast.For)]
+        self.assertNotIn("warp_reduction", ast.unparse(loop))
+        self.assertIn("_helion_vfold_acc_0 = cute.arch.fmin(", ast.unparse(loop))
+        reduce, add = [ast.unparse(n) for n in body[body.index(loop) + 1 :]]
+        self.assertEqual(
+            reduce,
+            "amin = cutlass.Float32(cute.arch.warp_reduction("
+            "_helion_vfold_acc_0, _cute_nan_min, threads_in_group=32))",
+        )
+        self.assertEqual(add, "acc_1 = acc + amin")
+
+    def test_a_product_folds_over_the_lanes(self) -> None:
+        src = """
+        for vec_lane_1 in cutlass.range_constexpr(4):
+            v = cutlass.Float32(_v0[vec_lane_1])
+            prod = cutlass.Float32(cute.arch.warp_reduction(v, lambda a, b: a * b, threads_in_group=32))
+            acc_1 = acc * prod
+        """
+        body = ast.parse(_run(src, input_dtypes={"v": "cutlass.Float32"})).body
+        text = [ast.unparse(n) for n in body]
+        self.assertEqual(text[0], "_helion_vfold_acc_0 = cutlass.Float32(1)")
+        self.assertIn("_helion_vfold_acc_0 = _helion_vfold_acc_0 * ", text[1])
+        self.assertNotIn("warp_reduction", text[1])
+        self.assertIn("warp_reduction(_helion_vfold_acc_0, lambda a, b: a * b", text[2])
+        self.assertEqual(text[3], "acc_1 = acc * prod")
+
+    def test_an_integer_sum_over_several_warps_folds_as_int64(self) -> None:
+        # The input is a conversion there, which only fp32 ones took.
+        src = """
+        for vec_lane_1 in cutlass.range_constexpr(4):
+            v = cutlass.Int32(_v0[vec_lane_1])
+            total = cutlass.Int64(_cute_grouped_reduce_shared_two_stage(cutlass.Int64(v), 'sum', cutlass.Int64(0), lane, lane, 0, pre=1, group_span=128))
+            acc_1 = acc + total
+        """
+        init, loop, reduce, _add = (ast.unparse(n) for n in ast.parse(_run(src)).body)
+        acc = init.split(" = ")[0]
+        self.assertEqual(init, f"{acc} = cutlass.Int64(0)")
+        self.assertIn(f"{acc} = {acc} + cutlass.Int64(v)", loop)
+        self.assertNotIn("reduce", loop)
+        self.assertIn(f"shared_two_stage({acc}, 'sum'", reduce)
+
+    def test_an_any_folds_its_mask_as_int32(self) -> None:
+        # The emitter records Int32 for the mask of a direct reduce. A grouped
+        # one converts it by name.
+        direct = "cute.arch.warp_reduction(m, lambda a, b: a | b, threads_in_group=32)"
+        grouped = (
+            "_cute_grouped_reduce_shared_two_stage(cutlass.Int32(m), 'any', "
+            "cutlass.Int32(0), lane, lane, 0, pre=1, group_span=128)"
+        )
+        for call in (direct, grouped):
+            src = f"""
+            for vec_lane_1 in cutlass.range_constexpr(4):
+                m = cutlass.Boolean(_v0[vec_lane_1])
+                any_1 = cutlass.Boolean({call})
+                acc_1 = acc + any_1
+            """
+            body = ast.parse(_run(src, input_dtypes={"m": "cutlass.Int32"})).body
+            init, loop, reduce, _add = (ast.unparse(n) for n in body)
+            acc = init.split(" = ")[0]
+            self.assertEqual(init, f"{acc} = cutlass.Int32(0)")
+            self.assertIn(f"{acc} = {acc} | cutlass.Int32(", loop)
+            self.assertNotIn("reduc", loop)
+            self.assertIn(f"({acc}, ", reduce)
+
     def test_store_elements_ride_in_the_fold_loop(self) -> None:
         # A where's result stored after the loop and summed: the elements of
         # the store are computed in the fold loop, in their order, and the

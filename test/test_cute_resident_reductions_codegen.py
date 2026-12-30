@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import re
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import cast
@@ -16,11 +17,13 @@ from helion._compiler.cute.autotune.heuristics.cute_resident_reductions import (
     CuteResidentReductionHeuristic,
 )
 from helion._compiler.cute.resident_reductions import proven_resident_tensor_alignments
+from helion._compiler.cute.resident_reductions import proven_resident_tensor_extents
 from helion._compiler.cute.smem_footprint import kernel_smem_footprint
 from helion._compiler.device_function import DeviceFunction
 from helion._compiler.device_function import TensorArg
 from helion._testing import cpu_render_target
 from helion._testing import import_example
+from helion._testing import patch_target_facts
 from helion._testing.binding_state import with_binding_state
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import mock_cuda_unavailable
@@ -28,6 +31,8 @@ from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from helion.autotuner.config_spec import ConfigSpec
 
 pytestmark = pytest.mark.cpu_only
@@ -65,6 +70,7 @@ def test_original_normalization_seeds_survive_search_and_emit_resident_pipeline(
 ) -> None:
     kernel, args = _kernel_and_arguments(kind, dtype, static_shapes=static_shapes)
     with (
+        patch_target_facts(num_sm=148),
         mock_cuda_unavailable(),
         patch("torch.cuda._lazy_init", side_effect=AssertionError("CPU-only test")),
         patch(
@@ -100,7 +106,7 @@ def test_original_normalization_seeds_survive_search_and_emit_resident_pipeline(
         assert {g for g in geometries if g[0][0] >= 16} == lattice
         # 64 rows leave most SMs idle at 16-32 rows per CTA: the same thread /
         # row-group / schedule choices are repeated at an occupancy-filling
-        # coarse tile (one row per CTA for a 128-SM device).
+        # coarse tile (one row per CTA for 148 SMs).
         occupancy = {g for g in geometries if g[0][0] < 16}
         assert occupancy
         assert {g[1:] for g in occupancy} <= {g[1:] for g in lattice}
@@ -140,18 +146,17 @@ def test_original_normalization_seeds_survive_search_and_emit_resident_pipeline(
 
 
 @pytest.mark.parametrize(
-    ("capability", "optin_bytes", "wide_stage_renders"),
-    [((8, 0), 166912, False), ((9, 0), 232448, True)],
+    ("capability", "optin_bytes", "tensors_of_two_rows"),
+    [((8, 0), 166912, 1), ((9, 0), 232448, 2)],
 )
 def test_a_staged_row_group_keeps_to_the_static_shared_memory_of_its_target(
-    capability: tuple[int, int], optin_bytes: int, wide_stage_renders: bool
+    capability: tuple[int, int], optin_bytes: int, tensors_of_two_rows: int
 ) -> None:
     # The stage is static shared memory.  Below sm_90 libNVVM compiles 48 KiB
-    # of it, whatever a block opts in to (166912 bytes on an A100): the
-    # per-block check refuses a stage past that, where the DSL's compile
-    # would fail.  The two slots of two tensors' 4096 BF16 features are
-    # 32 KiB for one row and 64 KiB for a two-row group, and two staged
-    # scalars a row add 16 and 32 bytes.
+    # of it, whatever a block opts in to (166912 bytes on an A100): the DSL's
+    # compile fails for a stage past that.  The two slots of two tensors' 4096
+    # BF16 features are 32 KiB for one row and 64 KiB for a two-row group, of
+    # which the stage holds one tensor there.
     kernel, args = _kernel_and_arguments(
         "layer_norm", torch.bfloat16, static_shapes=True
     )
@@ -168,23 +173,29 @@ def test_a_staged_row_group_keeps_to_the_static_shared_memory_of_its_target(
         )
 
         def staged(threads: int, group_rows: int) -> helion.Config:
-            return next(
+            seed = next(
                 seed
                 for seed in seeds
                 if seed.config["cute_reduction_schedule"] == "pipelined"
                 and max(seed.num_threads) == threads
-                and seed.config["cute_reduction_group_rows"] == group_rows
+            )
+            # (a seed's group is one whose tensors the shared memory all holds)
+            assert seed.config["cute_reduction_group_rows"] == (
+                2 if tensors_of_two_rows == 2 and threads == 256 else 1
+            )
+            return helion.Config.from_dict(
+                seed.config | {"cute_reduction_group_rows": group_rows}
             )
 
-        assert "_cute_resident_copy_async" in bound.to_code(staged(128, 1))
-        if wide_stage_renders:
-            assert "_cute_resident_copy_async" in bound.to_code(staged(256, 2))
-        else:
-            with pytest.raises(
-                helion.exc.BackendUnsupported,
-                match="65568 bytes of shared memory, over the 49152-byte",
-            ):
-                bound.to_code(staged(256, 2))
+        for threads, group_rows, tensors in (
+            (128, 1, 2),
+            (256, 2, tensors_of_two_rows),
+        ):
+            code = bound.to_code(staged(threads, group_rows))
+            copied = re.findall(
+                r"_cute_resident_copy_async\((\w+), .* \+ resident_stage_column", code
+            )
+            assert len(set(copied)) == tensors, copied
 
 
 @pytest.mark.parametrize(("rows", "counted"), [(0, False), (4, True)])
@@ -245,6 +256,7 @@ def test_narrow_features_seed_one_8_wide_vector_per_thread(kind: str) -> None:
     # one row that 64 rows get (a larger group would only stage masked rows).
     kernel, args = _kernel_and_arguments(kind, torch.bfloat16, hidden=256)
     with (
+        patch_target_facts(num_sm=148),
         mock_cuda_unavailable(),
         patch(
             "helion._compiler.cute.thread_budget.shared_memory_budget_bytes",
@@ -294,9 +306,12 @@ def test_narrow_features_seed_one_8_wide_vector_per_thread(kind: str) -> None:
             assert "_cute_resident_copy_async" in code
 
 
-def _carrier_twins(spec: ConfigSpec) -> dict[tuple[str, bool], helion.Config]:
+def _carrier_twins(
+    spec: ConfigSpec, *, product: bool
+) -> dict[tuple[str, bool], helion.Config]:
     """The serial output carrier's row-schedule twins among the compiler
-    seeds (the carrier itself is never one), by row schedule and packing."""
+    seeds (the carrier itself is never one), by row schedule and packing: a
+    packed one of a row that ends in a ``product``."""
     twins = {
         (
             seed.config["cute_reduction_row_schedule"],
@@ -308,7 +323,7 @@ def _carrier_twins(spec: ConfigSpec) -> dict[tuple[str, bool], helion.Config]:
     assert set(twins) == {
         ("serial", False),
         ("serial_deferred", False),
-        ("serial_deferred", True),
+        *([("serial_deferred", True)] if product else []),
     }
     return twins
 
@@ -382,7 +397,7 @@ def test_rows_in_their_own_dim_seed_one_coarse_index_per_cta() -> None:
             and max(seed.config["cute_vector_widths"]) == 8
         }
         assert set(vector_rows) == {4, 2}
-        twins = _carrier_twins(spec)
+        twins = _carrier_twins(spec, product=False)
         generation = ConfigGeneration(spec)
         surviving = [config for _flat, config in generation.seed_flat_config_pairs()]
         for seed in (*base, *depth, *twins.values()):
@@ -412,14 +427,17 @@ def test_rows_in_their_own_dim_seed_one_coarse_index_per_cta() -> None:
             code = bound.to_code(spec.normalized_config(seed))
             assert "resident_state" in code
             assert "_cute_resident_sums" in code
-        # The packed twin pairs the row output's terminal FP32 product, and
-        # this RMSNorm's output ends in a sum: the lowering refuses the twin,
-        # as it does the examples' rms_norm_bwd's (the LayerNorm form below
-        # packs at the same coarse tile).
+        # A packed output pairs the row output's terminal FP32 product, and
+        # this RMSNorm's output ends in a sum: the lowering refuses it, so no
+        # twin has it, as none of the examples' rms_norm_bwd (the LayerNorm
+        # form below packs at the same coarse tile).
+        packed = twins["serial_deferred", False].config | {
+            "cute_reduction_pack_output": True
+        }
         with pytest.raises(
             helion.exc.BackendUnsupported, match="independent FP32 carries"
         ):
-            bound.to_code(spec.normalized_config(twins["serial_deferred", True]))
+            bound.to_code(spec.normalized_config(helion.Config.from_dict(packed)))
         # 32768 coarse indices give the grid an occupancy floor above one,
         # which the plan lowered: re-applying it raises the floor again.
         floor = coarse.autotuner_min
@@ -443,16 +461,16 @@ def test_rows_in_their_own_dim_seed_one_coarse_index_per_cta() -> None:
 
 
 def test_rows_in_their_own_dim_keep_the_floor_without_a_resident_seed() -> None:
-    # 128 features: no lattice or 8-wide entry tiles them, the carrier wants
-    # a multiple of 512 and the serial-row family does not lower resident in
-    # this form, so no resident seed takes one coarse index per CTA, and the
-    # coarse block keeps the occupancy floor its 32768 indices give it.
+    # Rows of up to 32 features get no staged seed, the carrier wants a multiple
+    # of 512 and the serial-row family does not lower resident in this form: no
+    # resident seed takes one coarse index per CTA, and the coarse block keeps
+    # the occupancy floor its 32768 indices give it.
     splits = 32768
     args = (
         torch.empty((), dtype=torch.bfloat16),
-        torch.empty(128),
+        torch.empty(32),
         torch.empty((splits, 4)),
-        torch.empty((splits, 4, 128), dtype=torch.bfloat16),
+        torch.empty((splits, 4, 32), dtype=torch.bfloat16),
     )
     with mock_cuda_unavailable():
         bound = cpu_bind(_split_rows_rms_norm_bwd, args)
@@ -506,11 +524,9 @@ def test_rows_in_their_own_dim_keep_the_floor_with_heuristics_disabled() -> None
         assert coarse._fragment(spec).low > 1
 
 
-def test_rows_in_their_own_dim_keep_the_floor_for_one_row_splits() -> None:
-    # A split of one row matches the plan and gets one-index-per-CTA seeds,
-    # but the lowering proves none of their carries ("could not prove
-    # rectangular independent FP32 carries"): the coarse block keeps the
-    # occupancy floor its 32768 indices give it.
+def test_a_split_of_one_row_has_no_stage() -> None:
+    # Nothing is fetched ahead of the only row, and the lowering refuses such a
+    # stage: every seed runs the row unstaged, at one coarse index per CTA.
     splits = 32768
     args = (
         torch.empty((), dtype=torch.bfloat16),
@@ -529,12 +545,18 @@ def test_rows_in_their_own_dim_keep_the_floor_for_one_row_splits() -> None:
         host = bound.host_function
         assert host is not None
         spec = bound.config_spec
-        assert CuteResidentReductionHeuristic.get_seed_configs(
+        seeds = CuteResidentReductionHeuristic.get_seed_configs(
             bound.env, host.device_ir
         )
+        assert seeds
+        assert {seed.config["cute_reduction_schedule"] for seed in seeds} == {
+            "resident"
+        }
+        for seed in seeds:
+            assert "resident_state" in bound.to_code(spec.normalized_config(seed))
         coarse = spec.block_sizes.block_id_lookup(0)
         assert coarse.occupancy_floor is not None
-        assert coarse._fragment(spec).low == coarse.occupancy_floor[1] > 1
+        assert coarse._fragment(spec).low == 1
 
 
 def test_rows_in_their_own_dim_seed_one_row_groups_for_empty_splits() -> None:
@@ -646,11 +668,19 @@ def test_rows_in_their_own_dim_pack_a_terminal_product() -> None:
     ):
         bound = cpu_bind(_split_rows_layer_norm_bwd, args)
         spec = bound.config_spec
-        for (_schedule, packed), seed in _carrier_twins(spec).items():
+        for (_schedule, packed), seed in _carrier_twins(spec, product=True).items():
             assert seed.block_sizes == [1, 1]
             code = bound.to_code(spec.normalized_config(seed))
             assert "resident_state" in code
             assert "_cute_resident_sums" in code
+            # (``cute_pair_lane_math`` pairs the product of the others.)
+            code = bound.to_code(
+                spec.normalized_config(
+                    helion.Config.from_dict(
+                        seed.config | {"cute_pair_lane_math": False}
+                    )
+                )
+            )
             assert ("cute.arch.mul_packed_f32x2" in code) is packed
 
 
@@ -672,11 +702,10 @@ def test_resident_knobs_reject_unproved_config_values() -> None:
             )
 
 
-@pytest.mark.parametrize("offset,alignment", [(0, 16), (1, 2), (2, 4), (4, 8), (8, 16)])
-def test_fresh_allocation_view_alignment_accounts_for_storage_offset(
-    offset: int, alignment: int
-) -> None:
-    tensor = torch.empty(32, dtype=torch.float16)[offset:]
+def _with_fresh_tensor(
+    proof: Callable[[DeviceFunction], dict[str, int]], tensor: torch.Tensor
+) -> int:
+    """What ``proof`` shows of ``tensor``, allocated by the kernel's wrapper."""
     function = cast(
         "DeviceFunction", SimpleNamespace(arguments=[TensorArg("view", tensor, None)])
     )
@@ -686,4 +715,23 @@ def test_fresh_allocation_view_alignment_accounts_for_storage_offset(
         )
     )
     with patch.object(CompileEnvironment, "current", return_value=env):
-        assert proven_resident_tensor_alignments(function) == {"view": alignment}
+        return proof(function)["view"]
+
+
+@pytest.mark.parametrize("offset,alignment", [(0, 16), (1, 2), (2, 4), (4, 8), (8, 16)])
+def test_fresh_allocation_view_alignment_accounts_for_storage_offset(
+    offset: int, alignment: int
+) -> None:
+    tensor = torch.empty(32, dtype=torch.float16)[offset:]
+    assert _with_fresh_tensor(proven_resident_tensor_alignments, tensor) == alignment
+
+
+@pytest.mark.parametrize("size,extent", [((2, 3, 16), 96), ((2, 0, 16), 0)])
+def test_an_empty_tensor_has_no_element_in_bounds(
+    size: tuple[int, ...], extent: int
+) -> None:
+    """The strides of an empty (2, 0, 16) are (16, 16, 1). A stage would copy
+    16 elements from it ahead of a mask that is false in every row."""
+    assert _with_fresh_tensor(proven_resident_tensor_extents, torch.empty(size)) == (
+        extent
+    )

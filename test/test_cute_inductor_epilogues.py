@@ -30,6 +30,7 @@ from helion._testing.cute_dense_tcgen05 import cpu_codegen_target
 from helion._testing.cute_inductor_epilogues import INDUCTOR_EPILOGUES
 from helion._testing.cute_inductor_epilogues import InductorEpilogue
 from helion._testing.cute_inductor_epilogues import inductor_epilogue_args
+from helion._testing.cute_inductor_epilogues import masked_mm_into
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.effort_profile import get_effort_profile
 from helion.autotuner.surrogate_pattern_search import LFBOTreeSearch
@@ -220,8 +221,10 @@ def test_where_needs_a_tensor_condition(condition: str) -> None:
     else:
         column = torch.empty((4096, 1), dtype=torch.bfloat16).expand(4096, 2048)
         bound = _column_condition_mm._bind_isolated((a, b, column, out))
-    with pytest.raises(exc.BackendUnsupported, match="non-whitelisted"):
-        bound.to_code(bound.config_spec.default_config())
+    spec = bound.config_spec
+    assert not spec.tcgen05.search_enabled
+    for config in (spec.default_config(), spec.compiler_seed_configs[0]):
+        assert "out.iterator" in bound.to_code(config)
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
@@ -313,6 +316,28 @@ def test_zero_dim_constant_rounds_to_a_16_bit_result_type() -> None:
     code = bound.to_code(bound.config_spec.default_config())
     assert "* 0.10009765625" in code
     assert "* 0.1)" not in code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _bf16_integer_mm(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
+    """``(x @ w) * hl.full([], 257)`` with a BF16 constant, which holds 256."""
+    m, k = a.shape
+    n = b.shape[1]
+    for rows, cols in hl.tile((m, n)):
+        acc = hl.zeros((rows, cols), dtype=torch.float32)
+        for inner in hl.tile(k):
+            acc = torch.addmm(acc, a[rows, inner], b[inner, cols])
+        out[rows, cols] = acc * hl.full([], 257, dtype=torch.bfloat16)
+
+
+def test_zero_dim_constant_holds_its_16_bit_value() -> None:
+    """The product is FP32, so nothing else rounds the constant. Folding the
+    number as written multiplied by 257."""
+    args = [torch.empty(512, 512, dtype=torch.bfloat16) for _ in range(2)]
+    bound = _bf16_integer_mm._bind_isolated((*args, torch.empty(512, 512)))
+    code = bound.to_code(bound.config_spec.default_config())
+    assert "tcgen05_acc_pipeline" in code
+    assert "* 256.0" in code and "* 257" not in code
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
@@ -447,6 +472,68 @@ def test_per_row_mask_reads_its_byte_as_nonzero() -> None:
     )
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _vector_masks_mm(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    rows: torch.Tensor,
+    cols: torch.Tensor,
+    out: torch.Tensor,
+    fill: hl.constexpr,
+) -> None:
+    m, k = a.shape
+    n = b.shape[1]
+    for i, j in hl.tile((m, n)):
+        acc = hl.zeros((i, j), dtype=torch.float32)
+        for r in hl.tile(k):
+            acc = torch.addmm(acc, a[i, r], b[r, j])
+        row, col = rows[i][:, None], cols[j]
+        if fill:
+            v = torch.where(row == 1, 0.5, torch.where(col != 0, acc, -1.0))
+        else:
+            v = acc * row.to(torch.float32) * col.to(torch.float32)
+        out[i, j] = v.to(out.dtype)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "fill"),
+    (
+        (torch.bool, False),
+        (torch.bool, True),
+        (torch.uint8, False),
+        (torch.int8, True),
+        (torch.int32, False),
+        (torch.int64, True),
+    ),
+)
+def test_masks_of_rows_and_columns_stay_on_tcgen05(
+    dtype: torch.dtype, fill: bool
+) -> None:
+    """A padding mask has one value per row, a vocabulary mask one per column,
+    either boolean or of any integer type. A product reads the row's value once.
+    A select needs a tensor, so the row's value fills a fragment."""
+    bound = _vector_masks_mm._bind_isolated(
+        (
+            torch.empty((2048, 768), dtype=torch.bfloat16),
+            torch.empty((768, 4096), dtype=torch.bfloat16),
+            torch.empty(2048, dtype=dtype),
+            torch.empty(4096, dtype=dtype),
+            torch.empty((2048, 4096), dtype=torch.bfloat16),
+            fill,
+        )
+    )
+    code = bound.to_code(bound.config_spec.default_config())
+    assert "tcgen05_acc_pipeline" in code
+    row_scalar = re.search(
+        r"tcgen05_(?:aux_loaded|colvec_scalar_full)(?:_\d+)* = "
+        r"tcgen05_tTR_gAux_grouped(?:_\d+)*\[\(?0, 0, 0, ",
+        code,
+    )
+    assert (row_scalar is None) == fill
+    if dtype is torch.int64:
+        assert ("== cutlass.Int64(1)" in code) == fill
+
+
 def test_boolean_mask_on_tma_store_edge_tiles_reads_its_int8_storage() -> None:
     """The hybrid TMA-store epilogue copies an exact-shape operand of its SIMT
     edge tiles through a copy atom of the operand's type, and a Boolean atom
@@ -477,6 +564,30 @@ def test_boolean_mask_on_tma_store_edge_tiles_reads_its_int8_storage() -> None:
     assert "_edge_atom" not in code
     assert re.search(r"cute\.make_rmem_tensor\([^\n]*, cutlass\.Int8\)", code)
     assert re.search(r"= tcgen05_aux_rmem(?:_\d+)*\.load\(\) != 0$", code, re.MULTILINE)
+
+
+def test_boolean_mask_of_whole_tiles_reads_its_int8_storage() -> None:
+    """Threads that store whole tiles themselves read the mask in place, as the
+    Int8 of its storage. CUTLASS wants a Boolean there: "cond must be Boolean type,
+    but got Int8"."""
+    args = (
+        torch.empty((256, 1024), dtype=torch.bfloat16),
+        torch.empty((1024, 128), dtype=torch.bfloat16),
+        torch.empty((256, 128), dtype=torch.bool),
+        torch.empty((256, 128), dtype=torch.bfloat16),
+    )
+    bound = masked_mm_into._bind_isolated(args)
+    code = bound.to_code(
+        helion.Config(
+            block_sizes=[128, 64, 64],
+            pid_type="flat",
+            tcgen05_ab_stages=4,
+            tcgen05_c_store_mode="direct",
+        )
+    )
+    assert re.search(
+        r"= tcgen05_tTR_gAux_subtile_0\.load\(\) != 0$", code, re.MULTILINE
+    )
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")

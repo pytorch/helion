@@ -78,6 +78,11 @@ def build_handoff_prompt(manifest: Mapping[str, Any]) -> str:
                 if case.get("alias_signature") is not None
                 else {}
             ),
+            **(
+                {"default_dtype": case["default_dtype"]}
+                if case.get("default_dtype", "float32") != "float32"
+                else {}
+            ),
             # Only the peak scaling is shown: older and default prompts are
             # unchanged.
             **(

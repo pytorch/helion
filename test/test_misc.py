@@ -2776,7 +2776,9 @@ class TestMisc(RefEagerTestBase, TestCase):
 
         @helion.kernel(autotune_effort="none")
         def test_tile_end(x: torch.Tensor) -> torch.Tensor:
-            out = torch.zeros_like(x, dtype=torch.int32)
+            # The last tile ends behind the last element.
+            shape = [n + 1 for n in x.shape]
+            out = torch.zeros(shape, dtype=torch.int32, device=x.device)
             for tile_m, tile_n in hl.tile(x.size()):
                 out[tile_m.end, tile_n.end] = 1
             return out
@@ -2785,7 +2787,8 @@ class TestMisc(RefEagerTestBase, TestCase):
         config = helion.Config(block_sizes=[16, 16])
         test_tile_end.bind((x,)).to_triton_code(config)
         result = test_tile_end.bind((x,)).compile_config(config)(x)
-        self.assertEqual(result.sum().item(), 12)
+        self.assertEqual(result.sum().item(), 16)
+        self.assertTrue(result[16::16, 16::16].all())
 
         @helion.kernel(autotune_effort="none")
         def test_tile_id(x: torch.Tensor) -> torch.Tensor:
@@ -5003,6 +5006,26 @@ class TestUnsignedScalarLoads(TestCase):
                     )
                     torch.testing.assert_close(actual, x.long(), rtol=0, atol=0)
                     torch.testing.assert_close(x, before, rtol=0, atol=0)
+
+
+@helion.kernel
+def _clamped_without_infinities(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for i, j in hl.tile(x.size()):
+        out[i, j] = torch.nan_to_num(x[i, j].float().clamp(-1000.1, 1000.1).half())
+    return out
+
+
+@onlyBackends(["triton", "cute"])
+class TestInfinityComparisons(TestCase):
+    def test_nan_to_num_of_a_clamped_value(self) -> None:
+        inf = float("inf")
+        special = [inf, -inf, float("nan"), 0.0, -0.0, 65504.0, -65504.0, 1000.5]
+        x = torch.randn([64, 65], dtype=torch.float16, device=DEVICE)
+        x[:, :8] = torch.tensor(special, dtype=torch.float16, device=DEVICE)
+        _, result = code_and_output(_clamped_without_infinities, (x,))
+        expected = torch.nan_to_num(x.float().clamp(-1000.1, 1000.1).half())
+        assert torch.equal(result.view(torch.int16), expected.view(torch.int16))
 
 
 if __name__ == "__main__":

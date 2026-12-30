@@ -93,10 +93,13 @@ from .matmul_utils import emit_cute_serial_mm_from_load_views
 from .matmul_utils import emit_cute_serial_scalar_mm_from_loads
 from .matmul_utils import emit_cute_synthetic_lane_fold_mm
 from .memory_ops import _cute_constant_along_needs
+from .memory_ops import bool_byte_source
 from .memory_ops import is_raw_e4m3fn_load_value
+from .memory_ops import preserve_bool_byte
 from .state import cute_codegen_state
 from .synthetic_axes import allocate_arange_coord
 from .tcgen05_constants import TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY
+from .tile_packing import packed_grid_block
 from .uniform_comparison import match_uniform_magnitude
 
 if TYPE_CHECKING:
@@ -240,7 +243,7 @@ def codegen_where_cute(ctx: LoweringContext, node: Node) -> object:
             )
             if carrier is not None:
                 expr = expr_from_string(f"{carrier}({{value}})", value=expr)
-            if output.dtype is torch.float8_e4m3fn and is_raw_e4m3fn_load_value(source):
+            if is_raw_e4m3fn_load_value(source, ctx.cg.device_function):
                 return expr_from_string(
                     "({value}).bitcast(cutlass.Float8E4M3FN)", value=expr
                 )
@@ -338,6 +341,10 @@ def codegen_view_dtype_cute(ctx: LoweringContext, node: Node) -> object:
     from .cute_reshape import _flat_index_from_coords
     from .cute_reshape import _get_dim_local_coord
     from .cute_reshape import _get_tile_shape
+    from .cute_reshape import _tile_smem_load
+    from .cute_reshape import _tile_smem_masks
+    from .cute_reshape import _tile_smem_storage
+    from .cute_reshape import _tile_smem_store
 
     tensor = map_arg(node.args[0], lambda arg: _env_arg(ctx, arg))
     assert isinstance(tensor, ast.AST)
@@ -359,20 +366,52 @@ def codegen_view_dtype_cute(ctx: LoweringContext, node: Node) -> object:
     env = CompileEnvironment.current()
     src_dtype_str = env.backend.dtype_str(input_val.dtype)
     tgt_dtype_str = env.backend.dtype_str(target_dtype)
-    if input_val.dtype != torch.bool and target_dtype != torch.bool:
-        # Lowerings can keep low-precision arithmetic in FP32 registers. Round
-        # to the tensor's declared dtype before reinterpreting its bits.
-        # Each thread retains ownership, including replicated physical axes.
-        return expr_from_string(
-            f"{src_dtype_str}({{_inp}}).bitcast({tgt_dtype_str})", _inp=tensor
-        )
 
     from ..generate_ast import GenerateAST
 
     cg = ctx.cg
     assert isinstance(cg, GenerateAST)
+    if input_val.dtype is not torch.bool:
+        # Round widened arithmetic to its declared dtype. E4M3 loads already
+        # carry eight bits, as Uint8 for plain loads and Float8E4M3FN for
+        # pointer tables. Float8E4M3FN(Uint8(1)) would change 0x01 to 0x38.
+        if not (
+            input_val.dtype is torch.float8_e4m3fn
+            and is_raw_e4m3fn_load_value(input_node, cg.device_function)
+        ):
+            tensor = expr_from_string(f"{src_dtype_str}({{_inp}})", _inp=tensor)
+        if target_dtype is not torch.bool:
+            return expr_from_string(f"({{_inp}}).bitcast({tgt_dtype_str})", _inp=tensor)
+        # A later view(int8) must see 0x80 as -128 even though its predicate is true.
+        raw = expr_from_string("({_inp}).bitcast(cutlass.Uint8)", _inp=tensor)
+        return preserve_bool_byte(cg, node, raw)
+
+    if target_dtype is torch.bool:
+        return tensor
+    if (
+        source := bool_byte_source(input_node, ctx.env, cg.device_function)
+    ) is not None:
+        byte = cute_codegen_state(cg).bool_storage_bytes.get(source)
+        if byte is None:
+            raise exc.BackendUnsupported(
+                "cute", "view.dtype without the original bool byte"
+            )
+        if target_dtype is torch.uint8:
+            return expr_from_string(byte)
+        return expr_from_string(f"{byte}.bitcast({tgt_dtype_str})")
+
     df = cg.device_function
     config = df.config
+    if (
+        cg.divergent_control_flow_depth > 0
+        or packed_grid_block(env.config_spec, config) is not None
+    ):
+        # Some threads may miss the barrier below, and the shared memory is that of one
+        # tile, which the tiles side by side would overwrite.
+        byte = expr_from_string(
+            "cutlass.Uint8(1) if {_inp} else cutlass.Uint8(0)", _inp=tensor
+        )
+        return expr_from_string(f"({{_byte}}).bitcast({tgt_dtype_str})", _byte=byte)
 
     shape = _get_tile_shape(input_val, env, config)
     if not shape:
@@ -388,6 +427,8 @@ def codegen_view_dtype_cute(ctx: LoweringContext, node: Node) -> object:
     coords = [_get_dim_local_coord(cg, input_val, i) for i in range(len(shape))]
     flat = _flat_index_from_coords(coords, shape) if coords else "cutlass.Int32(0)"
 
+    mask, _ = _tile_smem_masks(cg, flat, flat)
+    src_dtype_str = _tile_smem_storage(input_val.dtype)
     cg.add_statement(
         statement_from_string(
             f"{smem_ptr} = cute.arch.alloc_smem({src_dtype_str}, {numel})"
@@ -396,11 +437,11 @@ def codegen_view_dtype_cute(ctx: LoweringContext, node: Node) -> object:
     cg.add_statement(
         statement_from_string(f"{smem} = cute.make_tensor({smem_ptr}, ({numel},))")
     )
-    cg.add_statement(
-        statement_from_string(
-            f"{smem}[{flat}] = {src_dtype_str}({{_inp}})", _inp=tensor
-        )
+    stage = statement_from_string(
+        f"{smem}[{flat}] = {src_dtype_str}({{_inp}})", _inp=tensor
     )
+    for stmt in _tile_smem_store(mask, [stage]):
+        cg.add_statement(stmt)
     cg.add_statement(statement_from_string("cute.arch.sync_threads()"))
     cg.add_statement(
         statement_from_string(
@@ -409,7 +450,8 @@ def codegen_view_dtype_cute(ctx: LoweringContext, node: Node) -> object:
     )
 
     result = df.new_var("view_dtype_value")
-    cg.add_statement(statement_from_string(f"{result} = {smem_recast}[{flat}]"))
+    read = _tile_smem_load(mask, tgt_dtype_str, f"{smem_recast}[{flat}]")
+    cg.add_statement(statement_from_string(f"{result} = {read}"))
     return expr_from_string(result)
 
 
@@ -1728,7 +1770,7 @@ def _emit_cute_rank_sort(
         axis,
         descending,
         out_pos,
-        select_if=None if k is None else f"{out_pos} < {k}",
+        k=k,
     )
     for statement in statements:
         ctx.cg.add_statement(statement_from_string(statement))
@@ -2056,9 +2098,8 @@ def codegen_topk_cute(ctx: LoweringContext, node: Node) -> object:
     input_node = node.args[0]
     assert isinstance(input_node, Node)
     input_tensor = input_node.meta["val"]
-    load = _env_arg(ctx, input_node)
-    if not isinstance(load, CuteSortableLoad):
-        load = input_node.meta.get("cute_sortable_load")
+    loaded = _env_arg(ctx, input_node)
+    load = input_node.meta.get("cute_sortable_load")
     if not isinstance(load, CuteSortableLoad):
         raise exc.BackendUnsupported("cute", "torch.topk input")
     if not topk_outputs_keep_sort_lanes(node):
@@ -2068,9 +2109,10 @@ def codegen_topk_cute(ctx: LoweringContext, node: Node) -> object:
             "elements are held on the lanes of the sorted input dim",
         )
     if k == 1 and CompileEnvironment.current().known_equal(input_tensor.shape[-1], 1):
-        # A singleton keeps its original masked load and has index zero. Its
-        # size-one axis has no block owner or sorting coordinates to publish.
-        return load.expr, expr_from_string("cutlass.Int64(0)")
+        # A singleton keeps the value that its masked load gave and has index
+        # zero. Its size-one axis has no block owner or sorting coordinates to
+        # publish.
+        return loaded, expr_from_string("cutlass.Int64(0)")
     result = _emit_cute_rank_sort(
         ctx, node, load, input_tensor, descending=largest, k=k
     )

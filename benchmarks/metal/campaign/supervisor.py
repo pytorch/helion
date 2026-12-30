@@ -48,6 +48,7 @@ CAMPAIGN = Path(__file__).resolve().parent
 REPO_ROOT = CAMPAIGN.parents[2]
 # Files every worker runs, in every track's fingerprint.
 PROTOCOL_SOURCES = (
+    "../thermal.py",
     "protocol.py",
     "trace.py",
     "cbtrace.m",

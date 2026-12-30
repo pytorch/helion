@@ -34,6 +34,7 @@ from .reduction_strategy import ReductionStrategy
 from .tile_strategy import BlockSizeTileStrategy
 from .tile_strategy import CompactedShape
 from .tile_strategy import DeviceLoopState
+from .tile_strategy import FlattenedTileStrategy
 from .tile_strategy import PerThreadNDTileStrategy
 from .tile_strategy import TileStrategy
 from .tile_strategy import compacted_dim_groups
@@ -131,6 +132,7 @@ class TileStrategyDispatch:
         self.strategies: list[TileStrategy] = []
         self.block_id_to_strategy = BlockIDStrategyMapping()
         self._root_loop_ids: list[set[tuple[int, ...]]] | None = None
+        self._root_strategy_branches: list[list[TileStrategy]] | None = None
         self._collective_sibling_thread_axes: dict[TileStrategy, int] = {}
         backend = CompileEnvironment.current().backend
         self._tile_loop_paths = backend.tile_loop_paths(fn)
@@ -373,6 +375,7 @@ class TileStrategyDispatch:
                     self.strategies[index] = strategy
         self.strategies.append(strategy)
         self.block_id_to_strategy[tuple(block_ids)] = strategy
+        self._root_strategy_branches = None
 
     def _add_reduction_strategies(self, fn: DeviceFunction, config: Config) -> None:
         # Make the dispatcher (with tile strategies already registered)
@@ -812,7 +815,14 @@ class TileStrategyDispatch:
             branches = branched if branched is not None else [self.strategies]
             return self._branch_by_tile_loops(branches)
 
-        return self._branch_by_tile_loops(self._root_branches())
+        # Every root asks for the thread axis of every strategy, so the branches are
+        # kept. The graphs and loop paths behind them are fixed, and registering a
+        # strategy resets them.
+        if self._root_strategy_branches is None:
+            self._root_strategy_branches = self._branch_by_tile_loops(
+                self._root_branches()
+            )
+        return self._root_strategy_branches
 
     def _root_branches(self) -> list[list[TileStrategy]]:
         """Each grid root's strategy and the loop strategies it runs.
@@ -1192,8 +1202,15 @@ class TileStrategyDispatch:
         )
 
     def collective_sibling_thread_axis(self, target: TileStrategy) -> int | None:
-        """Return the explicit axis override for an independent collective sibling."""
-        return self._collective_sibling_thread_axes.get(target)
+        """The axis of a loop beside a collective matmul, above the reductions.
+
+        ``_normalize_collective_sibling_threads`` picks the axis before the
+        kernel has reduction strategies. For ``out[row] = amax(x[row, :])`` in
+        a loop of its own it picks 0, which the amax takes as well: each
+        thread would then compare the elements (0, 0), (1, 1), ... alone.
+        """
+        axis = self._collective_sibling_thread_axes.get(target)
+        return None if axis is None else axis + self.reserved_reduction_axes()
 
     def thread_axis_for_strategy(
         self, target: TileStrategy, root_grid: TileStrategy | None = None
@@ -1253,10 +1270,10 @@ class TileStrategyDispatch:
             return None
         if (
             target.thread_axes_used() == 0
-            or target not in self._cross_root_strategies()
             # Where sibling loops share thread axes, each root's body lays
             # the loop out after its own grid (``_branches_of``).
             or CompileEnvironment.current().backend.shares_sibling_thread_axes()
+            or target not in self._cross_root_strategies()
         ):
             return self._thread_axis_in_branch(
                 target, branches[0], reserved_axes, reduction_axis_first
@@ -1490,6 +1507,27 @@ class TileStrategyDispatch:
                     return size
         return None
 
+    def threaded_block_ids(self) -> set[int]:
+        """The blocks whose elements several threads share out, in any loop over them."""
+        found: set[int] = set()
+        for strategy in self.strategies:
+            if isinstance(strategy, ReductionStrategy):
+                if strategy._reduction_thread_count() > 1:
+                    found.update(strategy.block_ids)
+                continue
+            shared = {
+                block_id
+                for block_id, _axis, size, _expr in self._iter_strategy_thread_axes(
+                    strategy
+                )
+                if size != 1
+            }
+            if shared and isinstance(strategy, FlattenedTileStrategy):
+                # The threads walk one index, which gives those of all its blocks.
+                shared.update(strategy.block_ids)
+            found |= shared
+        return found
+
     def has_surplus_threads_for_strategy(self, strategy: TileStrategy) -> bool:
         """Whether the launch may run any of a strategy's thread axes wider
         than the strategy requested.
@@ -1619,7 +1657,15 @@ class TileStrategyDispatch:
         names it.
         """
         axes: dict[int, str] = {}
-        for strategy in self.strategies:
+        for axis, _block_id, expr in self.symbolic_thread_blocks():
+            axes.setdefault(axis, expr)
+        return axes
+
+    def symbolic_thread_blocks(self) -> list[tuple[int, int, str]]:
+        """The blocks whose thread extent is only known at launch, each as its
+        launch axis, its id and the extent's expression."""
+        blocks: list[tuple[int, int, str]] = []
+        for strategy in dict.fromkeys(self.strategies):
             base_axis = self.thread_axis_for_strategy(strategy)
             if base_axis is None:
                 continue
@@ -1632,8 +1678,8 @@ class TileStrategyDispatch:
                     or self.thread_extent_for_block_id(block_id) is not None
                 ):
                     continue
-                axes.setdefault(base_axis + local_axis, expr)
-        return axes
+                blocks.append((base_axis + local_axis, block_id, expr))
+        return blocks
 
     def _strategy_thread_axis(
         self,

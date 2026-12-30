@@ -35,7 +35,7 @@ from helion._testing.metal_fragment import views_epilogue
 import helion.language as hl
 
 # Metal codegen only: other backends' CPU lanes skip the module.
-pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["metal"])]
+pytestmark = [pytest.mark.cpu_only, pytest.mark.m5, skipUnlessBackends(["metal"])]
 
 
 @helion.kernel(backend="metal", static_shapes=True)

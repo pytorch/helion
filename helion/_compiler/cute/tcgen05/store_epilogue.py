@@ -22,12 +22,14 @@ from typing import cast
 import torch
 
 from .... import exc
+from ...._utils import cdiv
 from ...ast_extension import expr_from_string
 from ...ast_extension import statement_from_string
 from ...compile_environment import CompileEnvironment
 from ...compile_environment import FixedBlockSizeSource
 from ...indexing_strategy import exact_tile_block_ids
 from ..aux_tensor import batched_rowvec_stride_aligned
+from ..aux_tensor import one_store_reads
 from ..cute_epilogue import epilogue_chain_prefers_rolled_subtile_loop
 from ..cutedsl_compat import emit_pipeline_advance
 from ..dense_gemm import _additive_aux
@@ -53,6 +55,9 @@ from ..epilogue_fanout import (
     store_protocol_supported as fanout_store_protocol_supported,
 )
 from ..epilogue_fanout import suffix_used_load_nodes
+from ..overwritten_inputs import STORE_STEP
+from ..pdl_release import DEFAULT_SMEM_PER_SM
+from ..pdl_release import resident_ctas_per_sm
 from ..pipeline_smem import tcgen05_priced_epilogue_tile
 from ..split_k_exchange import SPLIT_K_ADDEND_FRAGMENT
 from ..split_k_exchange import SPLIT_K_ADDEND_SUBTILE
@@ -72,6 +77,7 @@ from ..tcgen05_constants import TCGEN05_ACC_WAIT_PLACEMENT_BEFORE_SUBTILE_LOOP
 from ..tcgen05_constants import TCGEN05_ACC_WAIT_PLACEMENT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_ACC_WAIT_PLACEMENT_SUBTILE_LOOP
 from ..tcgen05_constants import TCGEN05_AUX_FRAGMENT_HOIST_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_AUX_FRAGMENT_HOIST_MAX_BYTES_PER_THREAD
 from ..tcgen05_constants import TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_AUX_LOAD_PLACEMENT_POST_ACC_WAIT
 from ..tcgen05_constants import TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT
@@ -95,6 +101,8 @@ from ..tcgen05_constants import TCGEN05_EPILOGUE_LAYOUT_SPLIT_FIRST_T2R
 from ..tcgen05_constants import TCGEN05_MERGE_ROOTS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_ROW_LOOKAHEAD_SLOTS
 from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_N
+from ..tcgen05_constants import tcgen05_ab_smem_bytes_per_cta
+from ..tcgen05_constants import tcgen05_aux_fragment_bytes_per_thread
 from ..tcgen05_constants import tcgen05_default_epilogue_tile_size
 from ..tcgen05_constants import tcgen05_grouped_worklist_epilogue_shape
 from ..tcgen05_constants import tcgen05_grouped_worklist_store_shape
@@ -105,7 +113,10 @@ from ..tcgen05_epilogue_rounds import Tcgen05EpilogueRoundNames
 from ..tcgen05_epilogue_rounds import Tcgen05LastTileStagingNames
 from ..tcgen05_epilogue_rounds import render_last_tile_staging
 from ..tcgen05_epilogue_rounds import render_round_subtile_loop
+from ..thread_budget import REGISTERS_PER_SM
+from .knobs import int_knob
 from .merged_phase_sync import emit_epi_sync_lines
+from .pointwise_epilogue import narrow_integer_cast
 from .row_reduction import canonical_store_and_rider_aux_leaves
 from .row_reduction_epilogue import Tcgen05RowReductionRiders
 from .row_reduction_epilogue import tcgen05_rides_embeddable
@@ -118,6 +129,8 @@ from .rowvec_hoist import render_hoisted_rowvec_tile_view_lines
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Collection
+    from collections.abc import Mapping
     from collections.abc import Sequence
 
     import sympy
@@ -594,8 +607,8 @@ def _tile_coordinates(
     253 static columns divide into one tile of 256 with stride zero. Tile 1
     would get the columns of tile 0, pass ``cC[0, 0][1] < 253`` and store over
     them. With 512 columns it starts at 256 and stores nothing. CuTe DSL 4.9.0
-    also folds ``cutlass.Int32(253)``, and a ``cutlass.select_`` of constants,
-    into a static extent.
+    treats ``cutlass.Int32(253)``, and a ``cutlass.select_`` of constants, the
+    same way unless the number of the tile is a Python integer.
     """
     return (
         f"cute.local_tile(cute.make_identity_tensor(({grid[0]}, {grid[1]})), "
@@ -1063,6 +1076,164 @@ def _staged_simt_store_lines(
     return setup, tile_setup, write, f"if {epi_active}:\n" + store
 
 
+def _loop_barrier_to_drop(
+    state: CodegenState, stores: Collection[torch.fx.Node]
+) -> ast.stmt | None:
+    """The barrier behind the K loop, where the epilogue of ``stores`` can
+    start without it, and None elsewhere.
+
+    The epilogue warps do nothing in the K loop of a flat kernel. With the
+    barrier they read a bias only once the last MMA has been issued::
+
+        for tile_offset_2 in range(...):  # the TMA warp and the MMA warp
+            ...
+        cute.arch.sync_threads()
+        cute.autovec_copy(tcgen05_tTR_gAux_grouped_0, tcgen05_aux_rmem_full_0)
+        tcgen05_acc_pipeline.consumer_wait(tcgen05_acc_consumer_state)
+
+    Without it they read the bias meanwhile. The accumulator is all that the
+    epilogue takes from the other warps, and its pipeline orders that. The
+    epilogue of a role-local kernel runs without a barrier for the same reason.
+
+    The barrier stays where the tile writes memory besides ``stores``: for
+    ``b[n] = c; out[m, n] = acc + b[n]`` it orders the read of ``b`` after the
+    write. It also stays where a statement between the loop and the store does
+    more than define a value."""
+    from ..cute_mma import write_beside_collective_matmul
+
+    barrier = state.device_function.cute_state.tcgen05.loop_barrier
+    statements = state.codegen.statements_stack[-1]
+    behind = next(
+        (i for i, statement in enumerate(statements) if statement is barrier), None
+    )
+    if (
+        barrier is None
+        or behind is None
+        or not all(
+            isinstance(statement, ast.Assign)
+            and all(isinstance(target, ast.Name) for target in statement.targets)
+            for statement in statements[behind + 1 :]
+        )
+        or write_beside_collective_matmul(state.codegen.codegen_graphs, stores)
+        is not None
+    ):
+        return None
+    return barrier
+
+
+def _rolls_store_subtiles(
+    value: CuteTcgen05StoreValue,
+    chains: Collection[Tcgen05UnaryEpilogueChain | None],
+    *,
+    is_two_cta: bool,
+    epi_tile_bits: int,
+) -> bool:
+    """Whether a TMA store loops over its subtiles without unrolling. A heavy
+    epilogue of four or more would thrash the L1 instruction cache. Two (e.g.
+    128x128 on a pair with (64, 64) subtiles) fit in it, and overlap subtile 0's
+    store with subtile 1's activation math."""
+    if not any(epilogue_chain_prefers_rolled_subtile_loop(chain) for chain in chains):
+        return False
+    subtiles = _store_subtiles(
+        value, is_two_cta=is_two_cta, epi_tile_bits=epi_tile_bits
+    )
+    return subtiles is None or subtiles > 2
+
+
+def _store_subtiles(
+    value: CuteTcgen05StoreValue, *, is_two_cta: bool, epi_tile_bits: int
+) -> int | None:
+    """How many subtiles the epilogue loops over, where codegen knows."""
+    rows = value.bm // 2 if is_two_cta else value.bm
+    if value.has_explicit_epilogue_tile:
+        assert value.explicit_epi_tile_m is not None
+        assert value.explicit_epi_tile_n is not None
+        tile = value.explicit_epi_tile_m, value.explicit_epi_tile_n
+    elif tcgen05_is_two_cta_m128(is_two_cta=is_two_cta, bm=value.bm):
+        # 2-CTA bm=128 emits CuTe's no-source epilogue tile
+        # (``tcgen05_two_cta_m128_epilogue_tile_expr``).
+        tile = tcgen05_priced_epilogue_tile(
+            bm=value.bm,
+            bn=value.bn,
+            output_dtype_bytes=epi_tile_bits // 8,
+            output_column_major=value.output_column_major,
+        )
+    elif not value.output_column_major:
+        # All other default-tile families emit CuTe's with-source tile
+        # (matching ``tcgen05_static_subtile_count`` below).
+        tile = tcgen05_default_epilogue_tile_size(
+            value.bm, value.bn, elem_width_d=epi_tile_bits, elem_width_c=epi_tile_bits
+        )
+    else:
+        return None
+    return (rows // tile[0]) * (value.bn // tile[1])
+
+
+# Registers a thread of a flat epilogue has beside the operands it holds. With 32
+# values it had 60 and with 64 it had 92 (GB300).
+_EPILOGUE_REGISTERS = 28
+
+
+def _an_sm_holds_aux_tiles(
+    value: CuteTcgen05StoreValue,
+    config: Mapping[str, object],
+    operands: int,
+    *,
+    epi_tile_bits: int,
+) -> bool:
+    """Whether the CTAs of a flat launch that share an SM have the registers to hold
+    their tiles of ``operands`` tensors.
+
+    A thread that holds the BF16 bias of a 128 x 64 x 16 tile has 92, and three CTAs
+    fit. 2176 x 2048, K = 512 has four for each SM of a GB300, and the last ones waited
+    for the first: 25.9 instead of 16.1 us. 1024 x 2048 has two: 14.6 instead of 15.1.
+    """
+    epi_threads = 32 * value.epi_warp_count
+    # A warp more issues the MMAs, and one the TMA loads.
+    threads = epi_threads + 64
+    held = operands * (value.bm * value.bn // epi_threads)
+    if not value.use_tma_store_epilogue and (
+        _store_subtiles(value, is_two_cta=False, epi_tile_bits=epi_tile_bits) == 1
+    ):
+        # One SIMT copy stores the tile, so all of it is in registers anyway.
+        held = 0
+    ctas = _ctas_on_an_sm(value, config, threads)
+    return ctas * threads * (_EPILOGUE_REGISTERS + held) <= REGISTERS_PER_SM
+
+
+def _ctas_on_an_sm(
+    value: CuteTcgen05StoreValue, config: Mapping[str, object], threads: int
+) -> int:
+    """How many CTAs of a flat launch share an SM: as many as their operand rings
+    and ``threads`` leave room for, and no more than the grid has. A grid or a
+    device that is not known at compile time does not limit them."""
+    from ..tcgen05_config import facts
+
+    spec = CompileEnvironment.current().config_spec
+    state = spec._cute_tcgen05_config
+    # A kernel of several products records no dtype.
+    dtype = state.matmul_input_dtype or torch.bfloat16
+    ring = tcgen05_ab_smem_bytes_per_cta(
+        bm=value.bm,
+        bn=value.bn,
+        bk=value.bk,
+        dtype_bytes=dtype.itemsize,
+        ab_stages=int_knob(config, "tcgen05_ab_stages", 2),
+        cluster_m=1,
+    )
+    fit = min(DEFAULT_SMEM_PER_SM // ring, resident_ctas_per_sm(threads, 0))
+    extents = state.matmul_compile_time_static_extents
+    tiles = facts._matmul_config_tiles(state, dict(config))
+    if extents is None or tiles is None or spec.num_sm <= 0:
+        return fit
+    sizes = (*extents[:2], *tiles[:2])
+    if not all(isinstance(size, int) for size in sizes):
+        return fit
+    m, n, bm, bn = cast("tuple[int, int, int, int]", sizes)
+    ctas = state.matmul_leading_work_multiplier * cdiv(m, bm) * cdiv(n, bn)
+    return min(fit, cdiv(ctas, spec.num_sm))
+
+
 def _codegen_cute_store_tcgen05_tile(
     state: CodegenState,
     tensor: torch.Tensor,
@@ -1309,9 +1480,10 @@ def _codegen_cute_store_tcgen05_tile(
         df.cute_state.tcgen05.emitted_row_reduction_stores.update(
             sink.store for sink in riders
         )
-    # The first store of an accumulator owns the matmul's one-shot teardown
-    # (the drain and the TMEM free).
-    owns_matmul_teardown = not is_secondary_store
+    # The matmul's one-shot teardown: the drain and the TMEM free.
+    owns_matmul_teardown = df.cute_state.owns_tcgen05_teardown(
+        tcgen05_value, is_secondary=is_secondary_store, is_final=is_final_store
+    )
     if tcgen05_value.member_major:
         # Member-major tiles run one member's store per tile (guarded by the
         # tile's member index), so each store waits for the accumulator and
@@ -1319,6 +1491,8 @@ def _codegen_cute_store_tcgen05_tile(
         is_secondary_store = False
         is_final_store = True
     has_store_fanout = is_secondary_store or not is_final_store
+    one_store_loop = bool(tcgen05_value.one_store_loop)
+    store_step = f"        {STORE_STEP}\n" if one_store_loop else ""
     fanout_plan = None
     fanout_store_index = 0
     fanout_live_aux_load_nodes: frozenset[torch.fx.Node] | None = None
@@ -1452,6 +1626,8 @@ def _codegen_cute_store_tcgen05_tile(
     def _cast_to_target(expr: str) -> str:
         if d_is_bool_storage and not d_bool_source_is_boolean:
             return f"(({expr}).to(cutlass.Float32) != 0.0).to({target_dtype})"
+        if tensor.dtype in (torch.uint8, torch.int8, torch.int16):
+            return narrow_integer_cast(expr, tensor.dtype, tensor=True)
         return f"({expr}).to({target_dtype})"
 
     # Every store of the accumulator walks the matmul plan's subtiles
@@ -1720,6 +1896,8 @@ def _codegen_cute_store_tcgen05_tile(
     )
     tcgen05_source_bm = tcgen05_value.source_tile_m
     tcgen05_source_bn = tcgen05_value.source_tile_n
+    tcgen05_aux_bm = tcgen05_value.bm if tcgen05_nm_store else tcgen05_source_bm
+    tcgen05_aux_bn = tcgen05_value.bn if tcgen05_nm_store else tcgen05_source_bn
     tile_coord_m = (
         "cutlass.Int32(0)"
         if segment_store
@@ -1793,6 +1971,17 @@ def _codegen_cute_store_tcgen05_tile(
         )
         tile_coord_m = f"({m_index}) // cutlass.Int32({tcgen05_source_bm})"
         static_tile_coord_m = tile_coord_m
+        if grid_m_size.isdecimal() and int(grid_m_size) <= tcgen05_source_bm:
+            # A 256-row tile of a [100, 256] output has no row in its second
+            # half. Coordinates over 100 rows would give it the rows of the
+            # first half (``_tile_coordinates``). It would store rows 128 to
+            # 227, past the output or into another matrix of a batch. Take
+            # them from both halves:
+            #     cC = cute.local_tile(
+            #         cute.make_identity_tensor((256, 256)), (128, 256), (1, 0)
+            #     )
+            #     cute.elem_less(cC[0, 0], (100, 256))  # false, for row 128
+            grid_m_size = str(tcgen05_m_subtile_count * tcgen05_source_bm)
     elif tcgen05_m_subtile_count > 1:
         # Advance ``m_index`` and ``tile_coord_m`` per subtile so both the TMA
         # store and any SIMT / direct-store bounds check address subtile 1's
@@ -2224,7 +2413,7 @@ def _codegen_cute_store_tcgen05_tile(
                 aux_dtype_bits=rec.aux_dtype_bits,
                 broadcast_axis=rec.broadcast_axis,
                 epi_warp_count=tcgen05_value.epi_warp_count,
-                bn=tcgen05_value.bn,
+                bn=tcgen05_aux_bn,
                 aux_extent=rec.aux_extent,
             )
         )
@@ -2248,7 +2437,7 @@ def _codegen_cute_store_tcgen05_tile(
             rec.expr,
             aux_dtype_bits=rec.aux_dtype_bits,
             epi_warp_count=tcgen05_value.epi_warp_count,
-            bn=tcgen05_value.bn if tcgen05_nm_store else tcgen05_source_bn,
+            bn=tcgen05_aux_bn,
             aux_extent=rec.aux_extent,
         )
 
@@ -2260,7 +2449,7 @@ def _codegen_cute_store_tcgen05_tile(
 
         return tcgen05_rowvec_stage_copy_shape(
             epi_warp_count=tcgen05_value.epi_warp_count,
-            bn=tcgen05_value.bn if tcgen05_nm_store else tcgen05_source_bn,
+            bn=tcgen05_aux_bn,
             aux_extent=rec.aux_extent,
         )
 
@@ -2341,6 +2530,68 @@ def _codegen_cute_store_tcgen05_tile(
         and not tcgen05_value.output_column_major
         and epilogue_chain is not None
         and epilogue_chain.has_hoistable_colvec_subtree
+    )
+
+    # What a flat kernel's epilogue reads besides the accumulator overlaps the
+    # K loop once the barrier behind the loop is gone. All of a thread's share
+    # of the tile does, where it has the registers to hold that share.
+    #
+    # A TMA store's whole tiles load two 16-bit elements into a register, and a
+    # load under a predicate puts each in its own:
+    #
+    #     if cute.elem_less(_coord, (1500, 2048)):
+    #         tcgen05_aux_rmem_1[_edge_i] = tcgen05_tTR_gAux_subtile_1[_edge_i]
+    #
+    # Two BF16 operands of these 1500 x 2048 on 128 x 64 tiles are 256 bytes a
+    # thread. Holding them took a thread from 96 registers to 226 and an SM from
+    # three CTAs to one: 31.8 us instead of 24.9 on GB300.
+    loop_barrier = (
+        None
+        if tcgen05_value.use_role_local_epi or not aux_steps_in_chain
+        else _loop_barrier_to_drop(
+            state, tcgen05_value.output_stores or (cast("torch.fx.Node", store_node),)
+        )
+    )
+    rolls_subtiles = tcgen05_value.use_tma_store_epilogue and _rolls_store_subtiles(
+        tcgen05_value,
+        (epilogue_chain, *(fanout_plan.chains if fanout_plan is not None else ())),
+        is_two_cta=tcgen05_lifecycle.is_two_cta,
+        epi_tile_bits=epi_tile_bits,
+    )
+    holds_aux_tile = (
+        loop_barrier is not None
+        and fanout_plan is None
+        # Registers have no index known only at run time. ptxas keeps the tile
+        # on the stack if the loop picks a subtile of it:
+        #
+        #     for _tcgen05_subtile in cutlass.range(..., unroll=1):
+        #         tcgen05_aux_loaded_0 = tcgen05_aux_rmem_full_0[
+        #             None, None, None, _tcgen05_subtile].load()
+        #
+        # A GELU over 16384 x 3072, K = 768, on 128 x 128 x 16 tiles took 184.5
+        # instead of 161.7 us (GB300).
+        and not rolls_subtiles
+        and _an_sm_holds_aux_tiles(
+            tcgen05_value,
+            state.device_function.config,
+            len(aux_steps_in_chain),
+            epi_tile_bits=epi_tile_bits,
+        )
+        and sum(
+            tcgen05_aux_fragment_bytes_per_thread(
+                bm=tcgen05_value.bm,
+                bn=tcgen05_value.bn,
+                itemsize=max(
+                    1 if tcgen05_value.use_tma_store_epilogue else 4,
+                    cast("torch.fx.Node", step.load_node.args[0])
+                    .meta["val"]
+                    .element_size(),
+                ),
+                epi_warps=tcgen05_value.epi_warp_count,
+            )
+            for step in aux_steps_in_chain
+        )
+        <= TCGEN05_AUX_FRAGMENT_HOIST_MAX_BYTES_PER_THREAD
     )
 
     aux_step_records: list[_AuxStepRecord] = []
@@ -2481,6 +2732,30 @@ def _codegen_cute_store_tcgen05_tile(
                         )
                         and tcgen05_value.use_tma_store_epilogue
                     )
+                    or (
+                        holds_aux_tile
+                        # A thread on one row reads one element of a column
+                        # (``colvec_scalar_full``).
+                        and not (
+                            aux_step.broadcast_axis == 2
+                            and tcgen05_colvec_fragment_single_m_row
+                        )
+                        and aux_step.colvec_row_reduce is None
+                        # ``pre_acc_wait`` stages a row of these tiles in
+                        # shared memory instead, which overlaps the K loop too:
+                        # the search has both.
+                        and not (
+                            tcgen05_aux_load_placement
+                            == TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT
+                            and aux_step.broadcast_axis in (0, 1)
+                            and tcgen05_epi_tile_m >= _TCGEN05_TMEM_DATAPATH_M
+                        )
+                        and tcgen05_value.use_tma_store_epilogue
+                        and not tcgen05_value.partial_output_tma_store
+                        and not tcgen05_value.output_column_major
+                        and not tcgen05_value.transposed_output
+                        and not grouped_epilogue
+                    )
                     or _exact_shape_aux_fragment_hoisted(
                         # With several epilogue warp groups the per-group
                         # fragment is hoisted through the subtile ring below.
@@ -2496,6 +2771,10 @@ def _codegen_cute_store_tcgen05_tile(
                         (
                             use_full_tile_bm256_broadcast_aux
                             or can_hoist_colvec_scalar_full
+                            or (
+                                loop_barrier is not None
+                                and tcgen05_colvec_fragment_single_m_row_hoist
+                            )
                             or (
                                 has_colvec_row_reduce
                                 and tcgen05_colvec_fragment_single_m_row_hoist
@@ -2589,8 +2868,6 @@ def _codegen_cute_store_tcgen05_tile(
     # Pyrefly does not preserve the non-None ``tcgen05_value`` narrowing
     # inside the nested source-formatter closures, so keep local
     # string aliases for attributes the closures read.
-    tcgen05_aux_bm = tcgen05_value.bm if tcgen05_nm_store else tcgen05_source_bm
-    tcgen05_aux_bn = tcgen05_value.bn if tcgen05_nm_store else tcgen05_source_bn
     tcgen05_aux_thr_mma = tcgen05_value.thr_mma
     tcgen05_aux_epi_tidx = tcgen05_value.epi_tidx
     tcgen05_aux_epi_active = tcgen05_lifecycle.epi_active
@@ -2707,8 +2984,8 @@ def _codegen_cute_store_tcgen05_tile(
     # values in some permutation. The matmul plan's
     # ``aux_single_store_value`` gate (in ``cute_mma`` and the
     # ``program_id`` role-local-while admission) only allocates
-    # the producer-side pipeline when every descriptor shares
-    # one ``store_value_node``, so the multi-store fan-out
+    # the producer-side pipeline when one store reads every
+    # descriptor (``one_store_reads``), so the multi-store fan-out
     # wedge (producer commits to rings the per-store consumer
     # never releases) cannot occur — the productive body
     # closes its gate at MMA-codegen time and the consumer
@@ -2780,7 +3057,12 @@ def _codegen_cute_store_tcgen05_tile(
         # releases its own subset, leaving the unmatched rings
         # uncommitted and deadlocking the producer once a CTA
         # wraps the pipeline depth.
-        and len({d.store_value_node for d in staged_aux_descriptors}) <= 1
+        and (
+            # The epilogue fills its own ring in the loop of each store.
+            len({d.store_value_node for d in staged_aux_descriptors}) <= 1
+            if aux_epilogue_issued
+            else one_store_reads(staged_aux_descriptors)
+        )
     )
     if use_aux_smem_source:
         assert aux_pipeline_plan_obj is not None
@@ -2840,6 +3122,31 @@ def _codegen_cute_store_tcgen05_tile(
             df.new_var(f"tcgen05_aux_next_tma_gmem_part_{ring_idx}")
             for ring_idx in range(len(epi_tma_rings))
         ]
+
+    def _epi_tma_aux_subtile(position: str, *, next_tile: bool = False) -> str:
+        """The subtile that the epilogue reads at ``position`` of a tile.
+
+        Two accumulators of 256 columns overlap beside 128 columns of A in
+        TMEM. The epilogue then reads every other tile backwards
+        (``tma_store_subtile_loop_header``)::
+
+            _tcgen05_subtile = (
+                cutlass.Int32(tcgen05_subtile_count - 1) - _tcgen05_ord
+                if tcgen05_acc_consumer_state.phase == cutlass.Int32(0)
+                else _tcgen05_ord
+            )
+
+        and h of ``(x * s) @ w + h`` must arrive in that order. The refill
+        ``if _tcgen05_subtile + 2 < tcgen05_subtile_count`` loads nothing at
+        the last two subtiles, which such a tile reads first: its third wait
+        never ended."""
+        if not acc_overlap_active:
+            return f"cutlass.Int32({position})"
+        return (
+            f"(cutlass.Int32({subtile_count} - 1) - cutlass.Int32({position}) "
+            f"if {tcgen05_acc_stage_index_expr} == cutlass.Int32({int(next_tile)}) "
+            f"else cutlass.Int32({position}))"
+        )
 
     def _epi_tma_aux_issue_lines(
         indent: str, subtile_expr: str, gmem_parts: list[str] | None = None
@@ -2919,7 +3226,9 @@ def _codegen_cute_store_tcgen05_tile(
             )
         stage_count = aux_pipeline_plan_obj.stage_count
         issue = "".join(
-            _epi_tma_aux_issue_lines("        ", "cutlass.Int32(_tcgen05_aux_prefetch)")
+            _epi_tma_aux_issue_lines(
+                "        ", _epi_tma_aux_subtile("_tcgen05_aux_prefetch")
+            )
         )
         # The previous tile issued these stages in its last refills
         # (``_epi_tma_aux_refill_source``) when this tile is its successor.
@@ -3075,11 +3384,11 @@ def _codegen_cute_store_tcgen05_tile(
         issue = "".join(
             _epi_tma_aux_issue_lines(
                 indent + "        ",
-                f"cutlass.Int32(_tcgen05_subtile + {stage_count})",
+                _epi_tma_aux_subtile(f"{subtile_ord_var} + {stage_count}"),
             )
         )
         source = (
-            f"{indent}if _tcgen05_subtile + {stage_count} < {subtile_count}:\n"
+            f"{indent}if {subtile_ord_var} + {stage_count} < {subtile_count}:\n"
             f"{indent}    if {tcgen05_value.warp_idx} == cutlass.Int32(0):\n"
             f"{issue}"
         )
@@ -3102,8 +3411,11 @@ def _codegen_cute_store_tcgen05_tile(
         next_issue = "".join(
             _epi_tma_aux_issue_lines(
                 indent + "        ",
-                f"cutlass.Int32(_tcgen05_subtile + min({stage_count}, "
-                f"{subtile_count}) - {subtile_count})",
+                _epi_tma_aux_subtile(
+                    f"{subtile_ord_var} + min({stage_count}, "
+                    f"{subtile_count}) - {subtile_count}",
+                    next_tile=True,
+                ),
                 gmem_parts=epi_tma_next_gmem_parts,
             )
         )
@@ -3851,9 +4163,18 @@ def _codegen_cute_store_tcgen05_tile(
         # Fringe tiles of a ragged destination with a proven static layout:
         # store whole per-thread chunks (the ``num_bits`` vector the interior
         # tiles use) under one predicate per chunk, and only the chunks that
-        # straddle the N edge element by element. A per-element loop
+        # straddle the N edge in smaller pieces. A per-element loop
         # scattered every warp store over 32 rows (one sector each): bf16
         # 1000^3 spent 45 us in 15 fringe tiles.
+        #
+        # The pieces are the powers of two that add up to the columns left.
+        # Of 701 bf16 columns, whole chunks store 696, then
+        #
+        #     cute.copy(<4 elements>, ..., pred=<column 696>)
+        #     cute.copy(<1 element>, ..., pred=<column 700>)
+        #
+        # A store per element, five for each row, took 3.95 us for a
+        # 500 x 701 x 512 product. These two take 3.45 us.
         vector = f"({num_bits} // {target_dtype}.width)"
         edge_src = df.new_var("tcgen05_edge_src")
         edge_dst = df.new_var("tcgen05_edge_dst")
@@ -3864,6 +4185,25 @@ def _codegen_cute_store_tcgen05_tile(
         tail_coord = df.new_var("tcgen05_edge_tail_coord")
         tail_pred = df.new_var("tcgen05_edge_tail_pred")
         tail_atom = df.new_var("tcgen05_edge_tail_atom")
+        tail = "".join(
+            f"{indent}if cutlass.const_expr({width} < {vector}):\n"
+            f"{indent}    {tail_atom} = cute.make_copy_atom(cute.nvgpu.CopyR2GOp(), {target_dtype}, "
+            f"num_bits_per_copy={width} * {target_dtype}.width, "
+            f"l1c_evict_priority=cute.nvgpu.CacheEvictionPriority.NO_ALLOCATE)\n"
+            f"{indent}    {tail_src} = cute.logical_divide({src}, cute.make_layout({width}))\n"
+            f"{indent}    {tail_dst} = cute.logical_divide({dst}, cute.make_layout({width}))\n"
+            f"{indent}    {tail_coord} = cute.logical_divide({ttr_cc_subtile}, cute.make_layout({width}))\n"
+            f"{indent}    {tail_pred} = cute.make_rmem_tensor({tail_src}.shape, cutlass.Boolean)\n"
+            f"{indent}    for _edge_i in range(cute.size({tail_src}.shape[1])):\n"
+            f"{indent}        _coord = {tail_coord}[0, _edge_i]\n"
+            f"{indent}        _chunk_pred = {_edge_vector_predicate_expr('_coord', str(width))} "
+            f"and _coord[1] >= {n_size_static // (2 * width) * (2 * width)}\n"
+            f"{indent}        for _edge_j in range({width}):\n"
+            f"{indent}            {tail_pred}[_edge_j, _edge_i] = _chunk_pred\n"
+            f"{indent}    cute.copy({tail_atom}, {tail_src}, {tail_dst}, pred={tail_pred})\n"
+            for width in (8, 4, 2, 1)
+            if n_size_static & width
+        )
         return (
             _simt_edge_coord_subtile_source(indent)
             + f"{indent}{edge_src} = cute.logical_divide({src}, cute.make_layout({vector}))\n"
@@ -3878,18 +4218,7 @@ def _codegen_cute_store_tcgen05_tile(
             f"{indent}    for _edge_j in range({vector}):\n"
             f"{indent}        {edge_pred}[_edge_j, _edge_i] = _chunk_pred\n"
             f"{indent}cute.copy({simt_atom}, {edge_src}, {edge_dst}, pred={edge_pred})\n"
-            f"{indent}if cutlass.const_expr({n_size_static} % {vector} != 0):\n"
-            f"{indent}    {tail_atom} = cute.make_copy_atom(cute.nvgpu.CopyR2GOp(), {target_dtype}, "
-            f"num_bits_per_copy={target_dtype}.width, "
-            f"l1c_evict_priority=cute.nvgpu.CacheEvictionPriority.NO_ALLOCATE)\n"
-            f"{indent}    {tail_src} = cute.logical_divide({src}, cute.make_layout(1))\n"
-            f"{indent}    {tail_dst} = cute.logical_divide({dst}, cute.make_layout(1))\n"
-            f"{indent}    {tail_coord} = cute.logical_divide({ttr_cc_subtile}, cute.make_layout(1))\n"
-            f"{indent}    {tail_pred} = cute.make_rmem_tensor((1, {tail_src}.shape[1]), cutlass.Boolean)\n"
-            f"{indent}    for _edge_i in range(cute.size({tail_src}.shape[1])):\n"
-            f"{indent}        _coord = {tail_coord}[0, _edge_i]\n"
-            f"{indent}        {tail_pred}[0, _edge_i] = {_edge_tail_predicate_expr('_coord', vector)}\n"
-            f"{indent}    cute.copy({tail_atom}, {tail_src}, {tail_dst}, pred={tail_pred})\n"
+            + tail
         )
 
     def _simt_edge_logical_divide_copy_source(
@@ -4372,7 +4701,8 @@ def _codegen_cute_store_tcgen05_tile(
                         [
                             (
                                 f"{rec.aux_rmem_full} = cute.make_rmem_tensor("
-                                f"{rec.ttr_aux_grouped}.shape, {rec.aux_dtype})"
+                                f"{rec.ttr_aux_grouped}.shape, "
+                                f"{rec.edge_rmem_dtype})"
                             ),
                             (
                                 f"cute.autovec_copy({rec.ttr_aux_grouped}, "
@@ -4831,12 +5161,12 @@ def _codegen_cute_store_tcgen05_tile(
                 lines.append(_emit_broadcast_aux(rec))
                 continue
             if rowvec_stage is None and unconditional_full_tile:
+                loaded = rec.mask_value(f"{rec.ttr_aux_subtile}.load()")
                 lines.append(
                     f"{prelude_indent}{rec.ttr_aux_subtile} = "
                     f"{rec.ttr_aux_grouped}"
                     f"[(None, None, None, cutlass.Int32(_tcgen05_subtile))]\n"
-                    f"{prelude_indent}{rec.aux_loaded} = "
-                    f"{rec.ttr_aux_subtile}.load()\n"
+                    f"{prelude_indent}{rec.aux_loaded} = {loaded}\n"
                 )
                 continue
             if rowvec_stage is None and (
@@ -4900,7 +5230,7 @@ def _codegen_cute_store_tcgen05_tile(
                     f"{prelude_indent}{rec.aux_loaded} = {rec.aux_rmem}.load()\n"
                 )
                 continue
-            if rec.broadcast_axis == 2:
+            if rec.broadcast_axis == 2 and rec.aux_rmem_full is None:
                 # Column-vector (per-row) aux: a rank-2 ``(m, n)`` operand
                 # broadcast over N (its value depends only on the row m). When
                 # a thread's fragment is within a single M row the per-row value
@@ -4976,10 +5306,12 @@ def _codegen_cute_store_tcgen05_tile(
                         + _emit_broadcast_aux(rec)
                     )
                 else:
-                    lines.append(
-                        f"{prelude_indent}{rec.aux_loaded} = "
+                    held = (
                         f"{rec.aux_rmem_full}"
-                        f"[(None, None, None, cutlass.Int32(_tcgen05_subtile))].load()\n"
+                        "[(None, None, None, cutlass.Int32(_tcgen05_subtile))].load()"
+                    )
+                    lines.append(
+                        f"{prelude_indent}{rec.aux_loaded} = {rec.mask_value(held)}\n"
                     )
                 continue
             # Both remaining cases -- rowvec / leading-broadcast aux
@@ -5029,6 +5361,7 @@ def _codegen_cute_store_tcgen05_tile(
         coord_layout: str = "ttr",
         unconditional_full_tile: bool = False,
         bind_runtime_scalars: bool = True,
+        aux_expr_with_loads: bool = True,
     ) -> tuple[str, str, str]:
         """Return ``(early_aux_prelude, late_prelude, assignment_rhs)``.
 
@@ -5229,11 +5562,13 @@ def _codegen_cute_store_tcgen05_tile(
                 else df.new_var("tcgen05_chain_step")
             )
             rendered_step = expr_step.render_with_hoisted_aux(loaded, aux_expr)
-            return (
-                early_aux_prelude + aux_expr_prelude,
-                prelude_load + f"{prelude_indent}{final_expr} = {rendered_step}\n",
-                _cast_to_target(final_expr),
-            )
+            step = prelude_load + f"{prelude_indent}{final_expr} = {rendered_step}\n"
+            if aux_expr_with_loads:
+                early_aux_prelude += aux_expr_prelude
+            else:
+                # The loads run in a loop of their own (``hold_simt_aux``).
+                step = aux_expr_prelude + step
+            return early_aux_prelude, step, _cast_to_target(final_expr)
         if fanout_plan is not None and coord_layout == "trs":
             fanout_chain = render_fanout_chain(
                 epilogue_chain, loaded, df.new_var, prelude_indent, aux_locals_by_expr
@@ -5777,12 +6112,11 @@ def _codegen_cute_store_tcgen05_tile(
         # of the vector, as are the tile and subtile column offsets).
         return f"{coord}[0] < {m_size} and {coord}[1] + {vector} <= {n_size}"
 
-    def _edge_tail_predicate_expr(coord: str, vector: str) -> str:
-        # Elements of the one chunk per row that straddles the N edge.
-        return (
-            f"cute.elem_less({coord}, ({m_size}, {n_size})) and "
-            f"({coord}[1] // {vector}) * {vector} + {vector} > {n_size}"
-        )
+    # get_tmem_load_op rejects a wider destination than the accumulator.
+    # For acc.double() load the FP32 fragment through a second descriptor
+    # and keep the FP64 one for the register-to-shared copy and TMA store.
+    widens = tensor.dtype.itemsize > torch.float32.itemsize
+    tmem_desc = df.new_var("tcgen05_load_desc") if widens else kernel_desc
 
     def store_common_setup(
         gmem_tensor: str,
@@ -5832,6 +6166,11 @@ def _codegen_cute_store_tcgen05_tile(
                 f"{epi_tile} = {epi_tile_expr}"
             ),
         ]
+        if widens:
+            static_setup.append(
+                f"{tmem_desc} = type('Tcgen05LoadDesc', (type({kernel_desc}),), "
+                "{'c_dtype': cutlass.Float32})()"
+            )
         tile_setup: list[str] = []
         if include_full_tile:
             tile_setup.append(f"{full_tile} = {full_tile_expr}")
@@ -6306,17 +6645,6 @@ def _codegen_cute_store_tcgen05_tile(
             ),
         )
     )
-    if fragment_epilogue is not None and fragment_epilogue.changes_shape:
-        simt_early_aux = simt_late_prelude = ""
-        simt_acc_vec_rhs = ""
-    else:
-        simt_early_aux, simt_late_prelude, simt_acc_vec_rhs = _splice_acc_vec(
-            ttr_racc,
-            "        ",
-            force_simt_edge_aux=simt_edge_only,
-            unconditional_full_tile=direct_full_tile_store,
-        )
-    simt_acc_vec_prelude = simt_early_aux + simt_late_prelude
     # SIMT auxiliary loads are independent of the accumulator. Edge-only
     # stores always issue them early; full-tile SIMT stores do so when the
     # placement config explicitly requests it. In either case their GMEM
@@ -6328,9 +6656,58 @@ def _codegen_cute_store_tcgen05_tile(
                 tcgen05_aux_load_placement == TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT
                 and not tcgen05_value.use_tma_store_epilogue
             )
+            or (holds_aux_tile and not tcgen05_value.use_tma_store_epilogue)
         )
         and bool(aux_steps_in_chain)
         and not is_secondary_store
+    )
+    # A flat kernel's epilogue warps issue them while the K loop runs
+    # (``_loop_barrier_to_drop``), so every subtile's comes before the wait
+    # where a thread can hold them all:
+    #
+    #     for _tcgen05_subtile in cutlass.range(tcgen05_subtile_count, ...):
+    #         if tcgen05_epi_active:
+    #             tcgen05_aux_loaded_0 = ...
+    #             tcgen05_aux_held_0[None, None, None, _tcgen05_subtile].store(
+    #                 tcgen05_aux_loaded_0)
+    #     for _tcgen05_subtile in cutlass.range(tcgen05_subtile_count, ...):
+    #         if tcgen05_epi_active:
+    #             tcgen05_aux_loaded_0 = tcgen05_aux_held_0[...].load()
+    #             if _tcgen05_subtile == 0:
+    #                 tcgen05_acc_pipeline.consumer_wait(...)
+    #
+    # In one loop, subtile 1's would wait for the K loop and for subtile 0.
+    # 32 x 256, K = 512, a bias, GB300: 3.63 us in one loop, 3.49 in two.
+    hold_simt_aux = (
+        prefetch_simt_aux
+        and holds_aux_tile
+        and tcgen05_m_subtile_count == 1
+        and all(
+            rec.expr.colvec_row_reduce is None
+            # The direct store reads a mask into no fragment of its own.
+            and not (rec.is_boolean_mask and direct_full_tile_store)
+            for rec in aux_step_records
+        )
+    )
+    if fragment_epilogue is not None and fragment_epilogue.changes_shape:
+        simt_early_aux = simt_late_prelude = ""
+        simt_acc_vec_rhs = ""
+    else:
+        simt_early_aux, simt_late_prelude, simt_acc_vec_rhs = _splice_acc_vec(
+            ttr_racc,
+            "        ",
+            force_simt_edge_aux=simt_edge_only,
+            unconditional_full_tile=direct_full_tile_store,
+            aux_expr_with_loads=not hold_simt_aux,
+        )
+    simt_acc_vec_prelude = simt_early_aux + simt_late_prelude
+    simt_held_aux = (
+        {
+            df.new_var(f"tcgen05_aux_held_{aux_idx}"): rec
+            for aux_idx, rec in enumerate(aux_step_records)
+        }
+        if hold_simt_aux
+        else {}
     )
     simt_acc_wait = (
         "        if _tcgen05_subtile == 0:\n"
@@ -6617,11 +6994,12 @@ def _codegen_cute_store_tcgen05_tile(
             else ""
         ) + "cutlass.Int32(_tcgen05_local)"
     elif tcgen05_value.role_local_tile_counter:
-        if tcgen05_subtile_count > 1:
-            # The role-local tile counter advances once per WORK tile; fold
-            # the paired-subtile index in so the C-ring parity stays
-            # continuous across the two drained subtiles regardless of
-            # subtile_count parity.
+        # An all-TMA store counts work tiles, so include the paired subtile.
+        # A hybrid store increments the counter inside the _tcgen05_msub
+        # loop on each TMA path and skips the SIMT path. Counting msub again
+        # starts the second half at 3 * subtiles instead of 1 * subtiles,
+        # reusing a C stage before producer_acquire has drained its store.
+        if tcgen05_subtile_count > 1 and not tcgen05_value.tma_store_full_tiles_only:
             tma_c_buffer_expr = (
                 f"{tcgen05_value.role_local_tile_counter} * "
                 f"cutlass.Int32({tcgen05_subtile_count}) * "
@@ -6654,7 +7032,9 @@ def _codegen_cute_store_tcgen05_tile(
                 f"{tcgen05_value.role_local_tile_counter} * "
                 f"cutlass.Int32({subtile_count}) + cutlass.Int32({subtile_ord_var})"
             )
-    simt_store_edge_coord_preloaded = simt_edge_only and bool(aux_steps_in_chain)
+    simt_store_edge_coord_preloaded = (
+        simt_edge_only and bool(aux_steps_in_chain) and not hold_simt_aux
+    )
     staged_store_setup: list[str] = []
     staged_store_tile_setup: list[str] = []
     staged_store_phase = ""
@@ -6845,6 +7225,32 @@ def _codegen_cute_store_tcgen05_tile(
             store_copy_lines=edge_copy_lines,
         )
 
+    held_subtile = "[(None, None, None, cutlass.Int32(_tcgen05_subtile))]"
+    simt_held_aux_loop = (
+        [
+            *(
+                f"{held} = cute.make_rmem_tensor("
+                f"{rec.ttr_aux_grouped}.shape, {rec.edge_rmem_dtype})"
+                for held, rec in simt_held_aux.items()
+            ),
+            f"for _tcgen05_subtile in cutlass.range({subtile_count}, unroll_full=True):\n"
+            f"    if {tcgen05_lifecycle.epi_active}:\n"
+            f"{simt_early_aux}"
+            + "\n".join(
+                f"        {held}{held_subtile}.store("
+                + (f"{rec.aux_rmem}.load()" if rec.is_boolean_mask else rec.aux_loaded)
+                + ")"
+                for held, rec in simt_held_aux.items()
+            ),
+        ]
+        if hold_simt_aux
+        else []
+    )
+    simt_held_aux_loads = "".join(
+        f"        {rec.aux_loaded} = {rec.mask_value(f'{held}{held_subtile}.load()')}\n"
+        for held, rec in simt_held_aux.items()
+    )
+
     simt_store_body_core = [
         *simt_static_store_setup,
         *staged_store_setup,
@@ -6865,7 +7271,7 @@ def _codegen_cute_store_tcgen05_tile(
         (
             f"{tiled_copy_t2r}, {ttr_tacc_base}, {ttr_racc} = "
             "cutlass.utils.gemm.sm100.epilogue_tmem_copy_and_partition("
-            f"{kernel_desc}, {tcgen05_value.epi_tidx}, {tacc}, {tcgc_planned}, {epi_tile}, {tcgen05_lifecycle.is_two_cta!s})"
+            f"{tmem_desc}, {tcgen05_value.epi_tidx}, {tacc}, {tcgc_planned}, {epi_tile}, {tcgen05_lifecycle.is_two_cta!s})"
         ),
         f"{thr_copy_t2r} = {tiled_copy_t2r}.get_slice({tcgen05_value.epi_tidx})",
         f"{tcgc_epi} = cute.flat_divide({tcgc_planned}, {epi_tile})",
@@ -6932,6 +7338,7 @@ def _codegen_cute_store_tcgen05_tile(
         *simt_edge_aux_atom_setup,
         f"{subtile_count} = cutlass.const_expr(cute.size({ttr_tacc}.shape, mode=[3]){member_share})",
         *([simt_rider_setup.rstrip("\n")] if simt_rider_setup else []),
+        *simt_held_aux_loop,
         (
             _split_k_cluster_thread_exchange_loop()
             if split_k_cluster_thread_store
@@ -6962,7 +7369,12 @@ def _codegen_cute_store_tcgen05_tile(
                     if direct_store_align_bytes is not None
                     else ""
                 )
-                + (f"{simt_early_aux}{simt_acc_wait}" if prefetch_simt_aux else "")
+                + (
+                    (simt_held_aux_loads if hold_simt_aux else simt_early_aux)
+                    + simt_acc_wait
+                    if prefetch_simt_aux
+                    else ""
+                )
                 + (
                     f"        cute.copy({tiled_copy_t2r}, {ttr_tacc_mn}, {ttr_racc})\n"
                     if chain_reads_accumulator
@@ -6994,6 +7406,7 @@ def _codegen_cute_store_tcgen05_tile(
                         f"                {tcgen05_lifecycle.acc_pipeline}.consumer_release({tcgen05_lifecycle.acc_consumer_state})\n"
                     )
                 )
+                + store_step
                 + f"{simt_store_copy_source}"
                 + staged_store_phase
                 + simt_rider_stores
@@ -7608,57 +8021,7 @@ def _codegen_cute_store_tcgen05_tile(
         )
         tma_store_subtile_body_extra_indent = ""
     else:
-        _prefer_rolled = epilogue_chain_prefers_rolled_subtile_loop(epilogue_chain) or (
-            fanout_plan is not None
-            and any(
-                epilogue_chain_prefers_rolled_subtile_loop(chain)
-                for chain in fanout_plan.chains
-            )
-        )
-        _unroll_subtiles = 4
-        if _prefer_rolled:
-            _unroll_rows = (
-                tcgen05_value.bm // 2
-                if tcgen05_lifecycle.is_two_cta
-                else tcgen05_value.bm
-            )
-            if tcgen05_value.has_explicit_epilogue_tile:
-                assert tcgen05_value.explicit_epi_tile_m is not None
-                assert tcgen05_value.explicit_epi_tile_n is not None
-                _u_m = tcgen05_value.explicit_epi_tile_m
-                _u_n = tcgen05_value.explicit_epi_tile_n
-                _unroll_subtiles = (_unroll_rows // _u_m) * (tcgen05_value.bn // _u_n)
-            elif tcgen05_is_two_cta_m128(
-                is_two_cta=tcgen05_lifecycle.is_two_cta, bm=tcgen05_value.bm
-            ):
-                # 2-CTA bm=128 emits CuTe's no-source epilogue tile
-                # (``tcgen05_two_cta_m128_epilogue_tile_expr``).
-                _u_m, _u_n = tcgen05_priced_epilogue_tile(
-                    bm=tcgen05_value.bm,
-                    bn=tcgen05_value.bn,
-                    output_dtype_bytes=epi_tile_bits // 8,
-                    output_column_major=tcgen05_value.output_column_major,
-                )
-                _unroll_subtiles = (_unroll_rows // _u_m) * (tcgen05_value.bn // _u_n)
-            elif not tcgen05_value.output_column_major:
-                # All other default-tile families emit CuTe's with-source tile
-                # (matching ``tcgen05_static_subtile_count`` above).
-                _u_m, _u_n = tcgen05_default_epilogue_tile_size(
-                    tcgen05_value.bm,
-                    tcgen05_value.bn,
-                    elem_width_d=epi_tile_bits,
-                    elem_width_c=epi_tile_bits,
-                )
-                _unroll_subtiles = (_unroll_rows // _u_m) * (tcgen05_value.bn // _u_n)
-        # Keep rolled loops for 4+ subtiles to avoid L1 I-cache thrashing on
-        # heavy transcendentals; a 2-subtile epilogue (e.g. 128x128 2-CTA with
-        # (64, 64) subtiles) fits in I-cache unrolled and overlaps subtile 0's
-        # TMA store with subtile 1's activation math.
-        subtile_unroll_arg = (
-            "unroll=1"
-            if (_prefer_rolled and _unroll_subtiles > 2)
-            else "unroll_full=True"
-        )
+        subtile_unroll_arg = "unroll=1" if rolls_subtiles else "unroll_full=True"
         tma_store_subtile_loop_header = (
             (
                 f"assert cutlass.const_expr(({subtile_count} * {acc_overlap_cols}) % {acc_total_cols} == 0 "
@@ -8008,9 +8371,11 @@ def _codegen_cute_store_tcgen05_tile(
         )
         carrier = trs_racc
         store_target = trs_rd
-        register_store = f"        {store_target}.store({acc_vec})\n" + textwrap.indent(
-            packet_tail_source("_tcgen05_subtile", ttr_rd), "        "
-        )
+        register_store = f"        {store_target}.store({acc_vec})\n"
+        if not one_store_loop:
+            register_store += textwrap.indent(
+                packet_tail_source("_tcgen05_subtile", ttr_rd), "        "
+            )
         worklist_nm_identity_store = bool(
             grouped_worklist_epilogue is None
             and worklist_nm_segment_valid_m_bound
@@ -8228,11 +8593,24 @@ def _codegen_cute_store_tcgen05_tile(
         # the barrier inside the leader branch alone makes all R2S writes
         # visible to the async-proxy TMA store while letting non-issuer warps
         # skip ``MEMBAR.ALL.CTA``.
+        #
+        # A load can still be on its way when its warp arrives at the barrier. The
+        # copy to SMEM needs its value. So where one loop stores all outputs, all
+        # copies come before the first TMA store. An update of three FP32
+        # tensors of [1024, 512] otherwise read new values in 16 of 400 runs.
+        packet_tail_store = (
+            textwrap.indent(packet_tail_source("_tcgen05_subtile", ttr_rd), "        ")
+            if one_store_loop
+            else ""
+        )
         return (
+            f"{store_step}"
             f"{late_later_subtile_acquire}"
             f"        {epilog_sync_barrier}.arrive_and_wait()\n"
             f"        {c_buffer} = {c_buffer_group_offset}({tma_c_buffer_expr}) % cutlass.Int32({tcgen05_c_stage_count})\n"
             f"        cute.copy({tiled_copy_r2s}, {trs_rd}, {trs_sd}[(None, None, None, {c_buffer})])\n"
+            f"{store_step}"
+            f"{packet_tail_store}"
             f"        {epilog_sync_barrier}.arrive_and_wait()\n"
             f"        if {epi_leader_predicate}:\n"
             "            cute.arch.fence_view_async_shared()\n"
@@ -9208,7 +9586,7 @@ def _codegen_cute_store_tcgen05_tile(
             (
                 f"{tiled_copy_t2r}, {ttr_tacc_base}, {ttr_racc} = "
                 "cutlass.utils.gemm.sm100.epilogue_tmem_copy_and_partition("
-                f"{kernel_desc}, {tcgen05_aux_epi_tidx}, {tacc}, "
+                f"{tmem_desc}, {tcgen05_aux_epi_tidx}, {tacc}, "
                 f"{tcgc_planned}, {epi_tile}, {tcgen05_lifecycle.is_two_cta!s})"
             ),
             *(
@@ -9953,12 +10331,13 @@ def _codegen_cute_store_tcgen05_tile(
             edge_main_stmt = statement_from_string(
                 "if True:\n" + textwrap.indent(edge_store_body_source, "    ")
             )
-            df.cute_state.register_tcgen05_per_tile_stmts(
-                [sync_before_stmt, full_main_stmt, edge_main_stmt, sync_after_stmt]
-            )
+            bodies: list[ast.AST] = [full_main_stmt, edge_main_stmt]
+            if one_store_loop:
+                bodies = df.cute_state.share_tcgen05_store_loop(tcgen05_value, bodies)
+            tile_stmts = [sync_before_stmt, *bodies, sync_after_stmt] if bodies else []
+            df.cute_state.register_tcgen05_per_tile_stmts(tile_stmts)
             df.cute_state.register_tcgen05_epi_role_full_edge_stmts(
-                full_tile_stmts=[full_main_stmt],
-                edge_tile_stmts=[edge_main_stmt],
+                full_tile_stmts=bodies[:1], edge_tile_stmts=bodies[1:]
             )
             # `cute.arch.alloc_smem` is a CuTe DSL static allocation even
             # though it is represented as a statement. Keeping the descriptor,
@@ -9975,10 +10354,7 @@ def _codegen_cute_store_tcgen05_tile(
             main_stmts = [
                 *tma_store_hoisted_stmts,
                 *tma_store_role_invariant_stmts,
-                sync_before_stmt,
-                full_main_stmt,
-                edge_main_stmt,
-                sync_after_stmt,
+                *tile_stmts,
             ]
         else:
             sync_before_stmt = statement_from_string("cute.arch.sync_threads()")
@@ -10045,7 +10421,7 @@ def _codegen_cute_store_tcgen05_tile(
                 exchange = tcgen05_value.split_k_exchange.replace(
                     SPLIT_K_STORE_T2R_PARTITION,
                     "cutlass.utils.gemm.sm100.epilogue_tmem_copy_and_partition("
-                    f"{kernel_desc}, {tcgen05_aux_epi_tidx}, {tacc}, "
+                    f"{tmem_desc}, {tcgen05_aux_epi_tidx}, {tacc}, "
                     f"{SPLIT_K_SLAB_PARTITION}, {epi_tile}, "
                     f"{tcgen05_lifecycle.is_two_cta!s})",
                 )
@@ -10069,16 +10445,13 @@ def _codegen_cute_store_tcgen05_tile(
                 main_stmt = statement_from_string(
                     store_guard + textwrap.indent("\n".join(store_body_core), "    ")
                 )
-            df.cute_state.register_tcgen05_per_tile_stmts(
-                [sync_before_stmt, main_stmt, sync_after_stmt]
-            )
-            df.cute_state.register_tcgen05_epi_role_stmts([main_stmt])
-            main_stmts = [
-                *tma_store_hoisted_stmts,
-                sync_before_stmt,
-                main_stmt,
-                sync_after_stmt,
-            ]
+            bodies = [main_stmt]
+            if one_store_loop:
+                bodies = df.cute_state.share_tcgen05_store_loop(tcgen05_value, bodies)
+            tile_stmts = [sync_before_stmt, *bodies, sync_after_stmt] if bodies else []
+            df.cute_state.register_tcgen05_per_tile_stmts(tile_stmts)
+            df.cute_state.register_tcgen05_epi_role_stmts(bodies)
+            main_stmts = [*tma_store_hoisted_stmts, *tile_stmts]
     else:
         if tcgen05_m_subtile_count > 1:
             # The cp.async-A flat kernel's M-paired tile drains its two
@@ -10089,14 +10462,20 @@ def _codegen_cute_store_tcgen05_tile(
                 + textwrap.indent("\n".join(store_body_core), "    ")
             ]
         store_body = [
-            "cute.arch.sync_threads()",
+            *(() if loop_barrier is not None else ("cute.arch.sync_threads()",)),
             *store_body_core,
             "cute.arch.sync_threads()",
         ]
+        if loop_barrier is not None:
+            state.codegen.statements_stack[-1].remove(loop_barrier)
         main_stmt = statement_from_string(
             "if True:\n" + textwrap.indent("\n".join(store_body), "    ")
         )
         main_stmts = [main_stmt]
+        if one_store_loop:
+            main_stmts = df.cute_state.share_tcgen05_store_loop(
+                tcgen05_value, main_stmts
+            )
     # Pipeline drain + TMEM dealloc are one-shot cleanup. They must run
     # AFTER all tiles have been processed (in the persistent path) and
     # naturally land at the end of the kernel in the non-persistent path.
@@ -10110,8 +10489,8 @@ def _codegen_cute_store_tcgen05_tile(
         # The lifecycle teardown places the tail against the TMEM dealloc.
         tma_store_post_loop_tail = tma_store_pipeline_tail
     if not owns_matmul_teardown:
-        # The matmul drain + TMEM-free teardown is one-shot and owned by the
-        # primary store. Each separately hoisted output pipeline still needs
+        # The matmul drain + TMEM-free teardown is one-shot and owned by
+        # another store. Each separately hoisted output pipeline still needs
         # its own drain before the kernel returns.
         post_loop_stmts = (
             [statement_from_string(tma_store_post_loop_tail)]

@@ -1882,6 +1882,12 @@ class TestRenderPool(TestCase):
         assert pool is not None
         self.assertEqual(pool.jobs, 1)
         pool.close()
+        # One config alone has a worker where the search asks for it.
+        self.assertIsNone(provider._render_ahead(configs[:1]))
+        provider.renders_one_in_worker = True
+        pool = provider._render_ahead(configs[:1])
+        assert pool is not None
+        pool.close()
 
     def test_adaptive_timeout_and_cache_key_ignore_the_workers(self) -> None:
         bound, args = _make_bound(

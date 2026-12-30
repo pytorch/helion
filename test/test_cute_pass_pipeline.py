@@ -47,8 +47,10 @@ DEVICE_BODY_PROLOGUE_NAMES = [
 ]
 
 DEVICE_BODY_PASS_NAMES = [
+    "expand_packet_scans",
     "insert_deferred_barriers",
     "finalize_shared_reduce_groups",
+    "hoist_indexed_row_bases",
     "fuse_two_pass_loads",
     "unroll_proved_warp_rows",
     "drop_scratch_stores",
@@ -58,6 +60,7 @@ DEVICE_BODY_PASS_NAMES = [
     "bounded_cache_cache",
     "peel_vector_tails",
     "vectorize_affine_tile_lanes",
+    "pack_lane_adds",
     "merge_literal_offset_loads",
     "fuse_fp4_pair_dot",
     "merge_sibling_v_loops",

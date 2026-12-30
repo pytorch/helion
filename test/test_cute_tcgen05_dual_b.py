@@ -506,6 +506,19 @@ def test_dual_b_seeded_variants_clc_bk128_and_split_k() -> None:
                 assert s.config["block_sizes"][2] <= 64
 
 
+def test_dual_b_repaired_seeds_keep_the_stacked_b_layout() -> None:
+    with gb300_target(), patch_target_facts(num_sm=152), forbid_cuda_work():
+        x = torch.empty(278, 2048, dtype=torch.bfloat16)
+        g, u = torch.empty(2, 512, 2048, dtype=x.dtype).unbind()
+        bound = _glu_silu._bind_isolated((x, g, u))
+        seeds = ConfigGeneration(bound.config_spec).seed_flat_config_pairs()
+        assert seeds
+        for _, config in seeds:
+            src = bound.to_code(config)
+            assert "cute.gemm(" in src, config
+            assert "dot_acc" not in src
+
+
 def test_dual_b_preact_codegen_and_smem_cap() -> None:
     with gb300_target(), patch_target_facts(num_sm=152), forbid_cuda_work():
         x = torch.empty(8192, 1024, dtype=torch.bfloat16)
@@ -1820,6 +1833,22 @@ def test_dual_b_swapped_decode_clamp_and_aux_sm100() -> None:
                 k_bf(x_bf, wg_bf, wu_bf), ref_bf, atol=2e-2, rtol=2e-2
             )
 
+    # Rows that fill their tiles and rows that do not, on the default. The products of
+    # whole numbers are exact.
+    for m in (16, 32, 48):
+        x_int, g_int, u_int = (
+            torch.randint(-1, 2, (rows, k), device=DEVICE).to(torch.bfloat16)
+            for rows in (m, n, n)
+        )
+        products = (x_int.float() @ g_int.float().T, x_int.float() @ u_int.float().T)
+        ref = (products[0].relu() * products[1]).to(torch.bfloat16)
+        for kernel, weights in (
+            (_glu_relu, (g_int, u_int)),
+            (_products_of_views, (g_int.T, u_int.T)),
+        ):
+            out = kernel(x_int, *weights)
+            torch.testing.assert_close(out, ref, rtol=0, atol=0)
+
     for m in (256, 16):
         x_bf = torch.randn(m, k, device=DEVICE, dtype=torch.bfloat16) * 0.5
         g_ref = (x_bf @ wg_bf.T).to(torch.bfloat16).float()
@@ -2037,6 +2066,60 @@ def test_dual_b_swap_partial_n_chunk_aux_smem_and_acc_declines() -> None:
         ast.parse(src_mem)
         assert src_mem.count("cute.gemm(") == 1
         assert "tma_atom_b_m1" in src_mem
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _products_of_views(
+    x: torch.Tensor, g: torch.Tensor, u: torch.Tensor
+) -> torch.Tensor:
+    out = torch.empty([x.size(0), g.size(1)], dtype=x.dtype, device=x.device)
+    for tile_y, tile_x in hl.tile(out.size()):
+        acc, acc1 = hl.zeros([tile_y, tile_x]), hl.zeros([tile_y, tile_x])
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_y, tile_r]
+            acc = torch.addmm(acc, row, g[tile_r, tile_x])
+            acc1 = torch.addmm(acc1, row, u[tile_r, tile_x])
+        out[tile_y, tile_x] = (torch.relu(acc) * acc1).to(x.dtype)
+    return out
+
+
+@pytest.mark.parametrize(
+    "rows, tile, view",
+    (
+        (8, 8, False),
+        (12, 8, False),
+        (24, 16, False),
+        (32, 32, False),
+        (48, 32, False),
+        (32, 32, True),
+        (48, 32, True),
+    ),
+)
+def test_two_products_of_few_rows_run_on_tensor_cores(
+    rows: int, tile: int, view: bool
+) -> None:
+    """Without tuning, threads multiplied:
+
+        block_sizes=[16, 64, 16], pid_type="flat"
+
+    12, 24 and 48 rows leave a part of the last tile empty. There the search made the
+    persistent CTAs of each seed flat. With weights w that a kernel reads as
+    w.T[tile_r, tile_x], no seed was persistent."""
+    kernel = _products_of_views if view else _glu_silu
+    with gb300_target(), forbid_cuda_work():
+        x, w = (
+            torch.empty((rows, 1024)).bfloat16(),
+            torch.empty((1024, 1024)).bfloat16(),
+        )
+        g, u = (q.T if view else q for q in (w, torch.empty_like(w)))
+        bound = kernel._bind_isolated((x, g, u))
+        assert bound.config_spec.tcgen05.swap_ab
+        default = bound.config_spec.default_config()
+        seeds = ConfigGeneration(bound.config_spec).seed_flat_config_pairs()
+        assert len(seeds) >= 2
+        sources = [bound.to_code(config) for _, config in ((None, default), *seeds[:2])]
+    assert default.block_sizes[0] == tile
+    assert all("cute.gemm(" in source for source in sources)
 
 
 def test_dual_b_epi32_rolled_packed_bf16_and_fallback_cluster_codegen() -> None:

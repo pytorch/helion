@@ -54,6 +54,21 @@ def scalar_arith(x: torch.Tensor, scale: float) -> torch.Tensor:
     return out
 
 
+@helion.kernel(autotune_effort="none")
+def boolean_sums(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    out = torch.zeros([4, x.size(0)], dtype=torch.int32, device=x.device)
+    for tile in hl.tile(x.size(0)):
+        a, b = x[tile] > 0, y[tile] > 0
+        out[0, tile] = torch.add(a, b, alpha=2).int()
+        out[1, tile] = torch.add(a, b, alpha=-1).int()
+        out[2, tile] = torch.add(a, b, alpha=0).int()
+        # (A mask has to be a boolean.)
+        mask = torch.add(a, b, alpha=False)
+        ones = hl.full([tile], 1, dtype=torch.int32)
+        hl.store(out, [3, tile], ones, extra_mask=mask)
+    return out
+
+
 @helion.kernel(static_shapes=False, autotune_effort="none")
 def scalar_carry(x: torch.Tensor, eps: float) -> torch.Tensor:
     m, n = x.shape
@@ -199,6 +214,16 @@ class TestScalarFloatOpmath(TestCase):
                 torch.testing.assert_close(out, expected, rtol=0, atol=0)
                 if dtype != torch.float32:
                     self.assertFalse(torch.equal(expected[0], expected[5]))
+
+    def test_a_scaled_sum_of_booleans_is_an_or(self) -> None:
+        """The scale is a boolean too: ``alpha=2`` made a 2 or a 3 of the sum."""
+        x = torch.tensor([0, 0, 1, 1], device=DEVICE)
+        y = torch.tensor([0, 1, 0, 1], device=DEVICE)
+        _, out = code_and_output(boolean_sums, (x, y))
+        either = ((x > 0) | (y > 0)).int()
+        first = x.int()
+        want = torch.stack([either, either, first, first])
+        self.assertEqual(out.tolist(), want.tolist())
 
     def test_scalar_stays_float32_in_half_math(self) -> None:
         """Each op rounds only its result to the 16-bit dtype, bit for bit

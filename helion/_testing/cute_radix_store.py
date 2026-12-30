@@ -130,6 +130,34 @@ def short_head_split_mm(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> 
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def seq77_head_split_mm(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
+    """A 77-token head split (CLIP's text encoder): no 64-row box fits."""
+    m, k = a.shape
+    n = b.shape[1]
+    for tile_y, tile_x in hl.tile([m, n]):
+        acc = hl.zeros([tile_y, tile_x], dtype=torch.float32)
+        for tile_r in hl.tile(k):
+            acc = torch.addmm(acc, a[tile_y, tile_r], b[tile_r, tile_x])
+        y = _rows(tile_y)
+        x = _cols(tile_x)
+        out[y // 77, x // 64, y % 77, x % 64] = acc.to(torch.bfloat16)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def narrow_head_split_mm(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
+    """Heads of 16 columns, narrower than a store box."""
+    m, k = a.shape
+    n = b.shape[1]
+    for tile_y, tile_x in hl.tile([m, n]):
+        acc = hl.zeros([tile_y, tile_x], dtype=torch.float32)
+        for tile_r in hl.tile(k):
+            acc = torch.addmm(acc, a[tile_y, tile_r], b[tile_r, tile_x])
+        y = _rows(tile_y)
+        x = _cols(tile_x)
+        out[y // 512, x // 16, y % 512, x % 16] = acc.to(torch.bfloat16)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def pure_view_mm(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
     """A fused view without a permute: the destination is row-major [M, N]."""
     m, k = a.shape
@@ -375,14 +403,15 @@ def head_split_args(
     k: int = 256,
     *,
     seq: int = SEQ,
+    head: int = HEAD,
     device: torch.device | str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """``a`` K-major, ``b`` K-major (NT) and the [batch, heads, seq, 64] output."""
-    m, n = batch * seq, heads * HEAD
+    """``a`` K-major, ``b`` K-major (NT) and the [batch, heads, seq, head] output."""
+    m, n = batch * seq, heads * head
     return (
         torch.randn((m, k), dtype=torch.bfloat16, device=device),
         torch.randn((n, k), dtype=torch.bfloat16, device=device).T,
-        torch.empty((batch, heads, seq, HEAD), dtype=torch.bfloat16, device=device),
+        torch.empty((batch, heads, seq, head), dtype=torch.bfloat16, device=device),
     )
 
 

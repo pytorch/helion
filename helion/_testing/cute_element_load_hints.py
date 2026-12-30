@@ -121,6 +121,8 @@ def element_load_helper_ir(dtype_names: Sequence[str]) -> tuple[str, int]:
     from helion._compiler.cute.element_policy_loads import element_policy_load_if
 
     class Address:
+        alignment = 8
+
         def __init__(self, value: object) -> None:
             self.value = value
 

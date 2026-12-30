@@ -47,10 +47,13 @@ if TYPE_CHECKING:
     import torch
     from torch.fx.node import Node
 
+    from ... import exc
     from ...runtime.config import Config
     from ...runtime.kernel import BoundKernel
     from ..compile_environment import CompileEnvironment
     from ..generate_ast import GenerateAST
+    from ..tile_strategy import DeviceGridState
+    from ..tile_strategy import DeviceLoopState
     from .attention_plan import AttentionScorePlan
     from .bf16_kv_attention import Bf16KvAttentionMatch
     from .bf16_kv_attention import Bf16KvAttentionPlan
@@ -94,10 +97,14 @@ if TYPE_CHECKING:
     from .gdn_recurrence import CuteGdnRecurrencePlan
     from .host_partial_sums import PartialSumStatement
     from .host_remainder_fills import RemainderFill
+    from .idle_blocks import IdleTest
     from .iota_utils import FreeArangeLanes
+    from .loop_lengths import DivergentCalls
     from .materialized_fission import MaterializedFissionPlan
     from .nvfp4_attention_sm120 import Nvfp4AttentionMatch
     from .nvfp4_attention_sm120 import Nvfp4AttentionPlan
+    from .packet_scans import PacketScan
+    from .packet_scans import PacketScanRow
     from .parallel_row_sum import RowSumAnchor
     from .register_region import RegisterRegionPlan
     from .resident_reductions import ResidentReductionLayout
@@ -137,6 +144,11 @@ class CuteSearchFacts:
 class CuteEnvState:
     """``CompileEnvironment.backend_state`` of the CuTe backend."""
 
+    # None until asked; (None,) if no seed rendered for this binding.
+    unsearched_seed: tuple[Config | None] | None = None
+    # For an untuned gather, whether two of its threads may meet at one element
+    # (``CutePointwiseMinBlocksHeuristic``). None for any other kernel.
+    gather_lanes_may_meet: bool | None = None
     # An unsigned pointer-table word is consumed numerically in this bind.
     uses_unsigned_member_values: bool = False
     # A member or virtual integer stack can change previously live indices.
@@ -254,10 +266,24 @@ class CuteEnvState:
     # ``vloop_sink_reduction_layout_disabled`` meanwhile.
     vloop_sink_reduction_layout_planned: bool = False
     vloop_sink_reduction_layout_disabled: bool = False
+    # How often an access got what only one of a tensor that the kernel never writes
+    # gets (``memory_ops.note_proven_packet``), and whether none may get it: a kernel
+    # that is refused after such a note is generated once more without
+    # (``CuteRegeneration.run``).
+    proven_packets_noted: int = 0
+    proven_packets_disabled: bool = False
     # Roots whose products over whole tiles stay in the scalar loop: set by
     # ``generate_ast`` while it regenerates a kernel in which the operand copies
     # of the tensor cores did not fit (``WholeTileProductsTooLarge``).
     scalar_whole_tile_roots: frozenset[int] = frozenset()
+    # The rows that a kernel scans keep the lanes of ``scan_ops``: set by
+    # ``generate_ast`` while it regenerates a kernel that the lowering refused with
+    # such a row in packets (``PacketScanRefused``).
+    packet_scans_disabled: bool = False
+    # The loops over a thread's lanes (``scan_ops._around_in_the_lanes``) that a scan
+    # turned behind a reader of a stored row, which had taken them to run upward: set by
+    # ``generate_ast`` while it regenerates such a kernel (``LanesTurned``).
+    turned_lane_loops: frozenset[tuple[int, int]] = frozenset()
     # ``resident_while_plan``'s memo for the traced graphs, which live as
     # long as the environment (``cute/resident_while.py``).
     resident_while_plans: ResidentWhileMemo = dataclasses.field(default_factory=dict)
@@ -285,6 +311,20 @@ class CuteCodegenState:
     gather_device_range_guards: dict[
         int, tuple[ast.AST | None, dict[str, int | None]]
     ] = dataclasses.field(default_factory=dict)
+    # The storage byte behind a boolean load or dtype view.
+    bool_storage_bytes: dict[torch.fx.Node, str] = dataclasses.field(
+        default_factory=dict
+    )
+    # The lane loops that a sort, a top-k or a scan of a stored row takes to run upward
+    # (``scan_ops._lanes_find_the_loaded_row``): the owner, the variable and the key.
+    ascending_lanes: list[
+        tuple[DeviceGridState | DeviceLoopState, str, tuple[int, int]]
+    ] = dataclasses.field(default_factory=list)
+    # The errors of row copies that nothing orders with a store to another tensor
+    # (``scan_ops._stores_before_reread``), raised at the end of their root.
+    unordered_row_copies: list[exc.BackendUnsupported] = dataclasses.field(
+        default_factory=list
+    )
     # Original offset and bounds of a source read replayed by a pointer-table copy.
     table_load_coordinates: dict[torch.fx.Node, tuple[str, str | None]] = (
         dataclasses.field(default_factory=dict)
@@ -302,10 +342,17 @@ class CuteCodegenState:
         int, dict[str, tuple[int | None, int | None, int | None]]
     ] = dataclasses.field(default_factory=dict)
     wrapper_plans: list[dict[str, object]] = dataclasses.field(default_factory=list)
+    # The storages that the kernel only loads from, None until the first question
+    # (``memory_ops._cute_only_loaded``).
+    storages_never_written: frozenset[torch.UntypedStorage] | None = None
     # The TMA-load warps' bulk L2 prefetches (``cute_mma._build_tma_l2_prefetch``),
     # emptied when the host wrapper does not bake the tensor layouts
     # (``CuteBackend.finalize_host_statements``).
     tma_l2_prefetches: list[ast.If] = dataclasses.field(default_factory=list)
+    # The loops that threads run a different number of times, the branches that the tiles
+    # of a CTA take differently, and whether one more barrier can hang the kernel
+    # (``loop_lengths.py``).
+    divergent_calls: DivergentCalls | None = None
     uses_matmul: bool = False
     # Count declarations, not False-to-True transitions: an unrelated
     # matmul path must not inherit a register chain's shape-bake exemption.
@@ -503,6 +550,10 @@ class CuteTcgen05State:
     pending_paired_stores: dict[Node, list[FanoutStore]] = dataclasses.field(
         default_factory=dict
     )
+    # The epilogues that wait for the last store of their loop.
+    pending_store_loops: dict[int, list[ast.AST]] = dataclasses.field(
+        default_factory=dict
+    )
     fanout_shared_rings: dict[Node, FanoutSharedRing] = dataclasses.field(
         default_factory=dict
     )
@@ -545,6 +596,10 @@ class CuteTcgen05State:
     # CTA's last tile in the drained A ring (``cute_mma``'s
     # ``tcgen05_last_tile_staging``); "" when no store does.
     epi_last_tile_next_work: str = ""
+    # The barrier behind a K loop that all warps share, which a store that
+    # orders itself after the loop takes out again
+    # (``store_epilogue._loop_barrier_to_drop``).
+    loop_barrier: ast.stmt | None = None
     fragment_epilogue_plan: Tcgen05FragmentEpiloguePlan | None = None
     # Rejected proofs are stable for this per-config codegen state. Keep
     # the tile shape in the key so callers cannot accidentally reuse a
@@ -660,7 +715,6 @@ class CuteTcgen05State:
     grouped_pre_rows: Tcgen05GroupedPreRowsSpec | None = None
     grouped_a_coop_fwd_role_stmt_ids: set[int] = dataclasses.field(default_factory=set)
     prologue_xform_role_stmt_ids: set[int] = dataclasses.field(default_factory=set)
-    prologue_xform_role_pdl_wait: bool = False
     prologue_coop_fwd_role_stmt_ids: set[int] = dataclasses.field(default_factory=set)
     prologue_suppressed_nodes: set[Node] = dataclasses.field(default_factory=set)
     # Verified side K-reduction handoff and suppressed root/loop nodes
@@ -835,12 +889,13 @@ class CuteLaneState:
     vloop_sink_stores: dict[str, CuteVloopStoreFact] = dataclasses.field(
         default_factory=dict
     )
-    # The hoisted tile packets loaded by a predicated load, which leaves
-    # zeros where the packet's guard fails (``LanePacketEmitter.hoist_load``
-    # under ``cute_guarded_lanes``): their lanes take no select against the
-    # mask.  Each with the load it is where that guard is known to hold, as
-    # a template over its ``{pointer}`` (``guarded_lanes`` renders it for a
-    # packet whose whole predicate the guard of its store implies).
+    # The hoisted packets of a tile or a rolled row loaded by a predicated load,
+    # which leaves zeros where the packet's guard fails
+    # (``LanePacketEmitter.hoist_load`` under ``cute_guarded_lanes``): their
+    # lanes take no select against the mask.  Each with the load it is where
+    # that guard is known to hold, as a template over its ``{pointer}``
+    # (``guarded_lanes`` renders it for a packet whose whole predicate the
+    # guard of its store implies).
     zero_filled_packets: dict[str, str] = dataclasses.field(default_factory=dict)
     # The hoisted packets of a looped reduction whose lanes take no select
     # although their guard turns threads off: no consumer observes those
@@ -864,6 +919,10 @@ class CuteLaneState:
     # variable: the lane's index variable.  The branch-local persistent
     # vectorizer loads their packets predicated, zeros past the row.
     unrolled_masked_row_lanes: dict[str, str] = dataclasses.field(default_factory=dict)
+    # The rows that are scanned in packets, by the variable of their lane loop, and the
+    # scans over them, by their result (``cute/packet_scans.py``).
+    packet_scan_rows: dict[str, PacketScanRow] = dataclasses.field(default_factory=dict)
+    packet_scans: dict[str, PacketScan] = dataclasses.field(default_factory=dict)
     # The lane loops of persistent rows of packets that pad nothing
     # (``cute_vector_widths`` above 1, no row mask) and load along the row
     # under an ``extra_mask`` (the parts of a cat), by lane variable: the
@@ -872,6 +931,9 @@ class CuteLaneState:
     # guarded packets predicated, zeros where the guard fails: a part of a cat
     # a channel does not read issues no load.
     vector_row_lanes: dict[str, str] = dataclasses.field(default_factory=dict)
+    # The other lane loops of such rows, which load along the row through an index
+    # (``cute_indexed_packets``): the same for the tensors that the kernel only loads.
+    indexed_row_lanes: dict[str, str] = dataclasses.field(default_factory=dict)
     # ``cute_vloop_sink`` shaped the code ahead of the sink (it kept the
     # vectorized grid axis on thread x, or respelled a flattened tile's index
     # for it); when no V-loop is sunk after all, codegen restarts with the
@@ -894,6 +956,11 @@ class CuteLaneState:
     multi_phase_lane_reduce_layouts: list[tuple[str, dict[int, int]]] = (
         dataclasses.field(default_factory=list)
     )
+    # The launch axis and the threads of each sum over K that the threads of a
+    # tile share, e.g. (0, 8) for
+    #     acc = base + warp_reduction_sum(dot_acc, threads_in_group=8)
+    # A launch with another width there would add other products.
+    matmul_sum_threads: list[tuple[int, int]] = dataclasses.field(default_factory=list)
     # SIMT reduction-kernel thread-block cluster width (from the
     # ``cute_cluster_n`` config knob, applied by
     # ``PerThreadNDTileStrategy`` when a lane-looped axis is split
@@ -1100,6 +1167,9 @@ class CuteLaneState:
     # miscompiled (the mma_dag emitter's hinted ``cp.async`` packets);
     # emitted as the kernel's ``_helion_cute_sass_checks`` attribute.
     sass_checks: tuple[str, ...] = ()
+    # The tests that end the blocks without work of each root loop, for the
+    # finished program (``idle_blocks.insert_idle_tests``).
+    idle_tests: list[IdleTest] = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass
@@ -1140,6 +1210,8 @@ class CuteRootPlans:
     # generic-lowering refusal of that root is then a config failure.
     fragment_capacity_decline: tuple[int, int] | None = None
     fragment_packed_decline: bool = False
+    # The threads hold a scanned row in packets (``cute/packet_scans.py``).
+    packet_scan: bool = False
     # Whole-root BT16 five-factor prepare schedule.  This is installed only
     # after the complete semantic graph and packed workspace ABI match.
     chunk_prepare_plan: CuteChunkPreparePlan | None = None

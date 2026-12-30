@@ -203,6 +203,8 @@ from .cute_grouped_rna import CuteGroupedRnaHeuristic
 from .cute_grouped_rna import interleave_grouped_rna_seeds
 from .cute_host_paired_sum import CuteHostPairedSumHeuristic
 from .cute_host_paired_sum import add_host_sum_seeds
+from .cute_indexed_row_packets import CuteIndexedRowPacketsHeuristic
+from .cute_indexed_row_packets import indexed_row_packet_seed_configs
 from .cute_integer_loop_reduction import CuteIntegerLoopReductionHeuristic
 from .cute_integer_loop_reduction import register_integer_loop_reduction_coverage
 from .cute_l2_row_swizzle import register_l2_row_swizzle_coverage
@@ -226,6 +228,7 @@ from .cute_mma_dag import CuteMmaDagHeuristic
 from .cute_mxfp8_epilogue_coverage import register_mxfp8_epilogue_coverage
 from .cute_nvfp4_attention import CuteNvfp4AttentionHeuristic
 from .cute_packed_operand import register_packed_operand_coverage
+from .cute_packet_scans import CutePacketScanHeuristic
 from .cute_privatize_atomics import CutePrivatizeAtomicsHeuristic
 from .cute_radix_selection import CuteRadixSelectionHeuristic
 from .cute_radix_selection import register_radix_selection_coverage
@@ -270,6 +273,7 @@ from .cute_topk_coarse_keys import register_topk_coarse_keys_coverage
 from .cute_topk_coarse_keys import register_topk_key_recovery_coverage
 from .cute_transposed_slab_reduction import CuteTransposedSlabReductionHeuristic
 from .cute_transposed_store_seeds import CuteTransposedStoreSeedsHeuristic
+from .cute_transposed_sum_seeds import CuteTransposedSumSeedsHeuristic
 from .cute_unrolled_masked_rows import CuteUnrolledMaskedRowHeuristic
 from .cute_unrolled_masked_rows import unrolled_masked_row_seed_configs
 from .cute_warp_atomic import CuteWarpAtomicHeuristic
@@ -337,6 +341,7 @@ _CUTE_HEURISTIC_CLASSES: tuple[AutotunerHeuristicType, ...] = (
     CuteRolledClusterLadderHeuristic,
     CuteMaskedRolledClusterHeuristic,
     CuteScanTileHeuristic,
+    CutePacketScanHeuristic,
     CuteTileVecHeuristic,
     CuteTileVecWarpReduceHeuristic,
     CuteTileVecWarpPerRowHeuristic,
@@ -400,6 +405,7 @@ _CUTE_HEURISTIC_CLASSES: tuple[AutotunerHeuristicType, ...] = (
     CuteStridedReductionHeuristic,
     CutePrivatizeAtomicsHeuristic,
     CuteTransposedStoreSeedsHeuristic,
+    CuteTransposedSumSeedsHeuristic,
     CuteLaneCarryRowHeuristic,
     CuteSegmentRootRowHeuristic,
     CuteRowRunsHeuristic,
@@ -596,6 +602,10 @@ def postprocess_seed_configs(
     configs = add_host_sum_seeds(env, configs)
     configs = add_signed_bitfield_seeds(env, configs)
     configs = interleave_grouped_rna_seeds(dedupe_configs(configs))
+    short_rows = CuteLaneCarryRowHeuristic.short_row_seed_configs(env, device_ir)
+    if short_rows:
+        configs.extend(short_rows)
+        env.config_spec.autotuner_heuristics.append(CuteLaneCarryRowHeuristic.name)
     serial_rows = CuteResidentReductionHeuristic.serial_row_seed_configs(env, device_ir)
     if serial_rows:
         configs.extend(serial_rows)
@@ -674,10 +684,8 @@ def postprocess_seed_configs(
         configs.append(Config.from_dict(cluster.config | {FINALIZER_KEY: 4}))
     serial_output = CuteResidentReductionHeuristic.serial_output_carrier(env, device_ir)
     if serial_output is not None:
-        for row_schedule, packed in (
-            ("serial", False),
-            ("serial_deferred", False),
-            ("serial_deferred", True),
+        for row_schedule, packed in CuteResidentReductionHeuristic.serial_output_modes(
+            env, device_ir
         ):
             values = deepcopy(serial_output.config) | {
                 "cute_reduction_row_schedule": row_schedule
@@ -1005,6 +1013,24 @@ def postprocess_seed_configs(
         if reload_seed is not None:
             configs.append(reload_seed)
             env.config_spec.autotuner_heuristics.append(CuteWideRowReloadHeuristic.name)
+    # The seeds that roll a row read through an index or under a mask, again with
+    # its loads as packets under a predicate, after every family that rolls one.
+    indexed_rows = indexed_row_packet_seed_configs(env, device_ir, configs)
+    if indexed_rows:
+        configs.extend(indexed_rows)
+        env.config_spec.autotuner_heuristics.append(CuteIndexedRowPacketsHeuristic.name)
+    # More tiles and register transposes for some layout changes, behind every seed that
+    # a kernel had, the fallback's too.  They lead its search behind the leads it had.
+    later = env.config_spec.seeds.later_seeds
+    layout_changes = [seed for seed in later if seed not in configs]
+    if layout_changes:
+        configs.extend(layout_changes)
+        env.config_spec.seeds_rest_on_addresses = True
+        leads = env.config_spec.autotuner_lead_seeds
+        leads.extend(seed for seed in later if seed not in leads)
+        heuristics = env.config_spec.autotuner_heuristics
+        if CuteTransposedStoreSeedsHeuristic.name not in heuristics:
+            heuristics.append(CuteTransposedStoreSeedsHeuristic.name)
     CuteTransposedStoreSeedsHeuristic.lower_staged_floors(env, device_ir, configs)
     # On dual-B, gathered-A, pointwise A-prologue, and grouped-epilogue binds
     # where at least one worklist seed survived, ``surface.py`` locks
@@ -1207,6 +1233,30 @@ def register_pair_lane_math_coverage(env: CompileEnvironment) -> None:
     )
 
 
+def register_idle_blocks_coverage(env: CompileEnvironment) -> None:
+    """Cover ``cute_end_idle_blocks``, on by default, on the first compiler
+    seeds whose launches take it, with the knob off.
+
+    How many blocks are idle is a matter of the data.  Ending them pays where
+    lists are shorter than the tiles allow for: on a GB300 SGLang's prefill
+    router, which has tiles over the queries of all eight requests for each of
+    them, went from 21.0 to 9.3 us, and FlashLib's scan of 4,096 lists from
+    116.4 to 66.3.  A block that has work waits for its list's length first;
+    four launches whose lists fill their blocks kept their time within 0.5%.
+    The witnesses are for a launch where that wait costs more.
+    """
+    if env.config_spec.cute_idle_block_sites:
+        from ...idle_blocks import may_end_idle_blocks
+
+        _register_knob_witnesses(
+            env,
+            key="cute_end_idle_blocks",
+            mechanism="cute.end_idle_blocks",
+            carries=lambda seed: may_end_idle_blocks(seed.config),
+            witness=False,
+        )
+
+
 def register_uniform_lane_compares_coverage(env: CompileEnvironment) -> None:
     """Cover ``cute_uniform_lane_compares`` on the first compiler seeds that
     have vector lanes.
@@ -1330,6 +1380,28 @@ def register_guarded_lanes_coverage(env: CompileEnvironment) -> None:
         key="cute_fmnmx_extrema",
         mechanism="cute.fmnmx_extrema",
         carries=lambda seed: seed.config.get("cute_fmnmx_extrema") is not True,
+    )
+
+
+def register_indexed_packets_coverage(env: CompileEnvironment) -> None:
+    """Cover ``cute_indexed_packets`` on the first compiler seeds that have
+    vector lanes.
+
+    The knob is off by default, so every seed renders as before.  It acts on
+    kernels with vector lanes, and a load becomes a packet only where its
+    index and mask are proven one's at the seed's widths: a witness that
+    renders its carrier's code is a source alias, which the search drops
+    ahead of the timing.  Not offered to a kernel without such a load
+    (``cute_flat_fields``), where nothing is registered.
+    """
+    key = "cute_indexed_packets"
+    _register_knob_witnesses(
+        env,
+        key=key,
+        mechanism="cute.indexed_packets",
+        carries=lambda seed: (
+            seed.config.get(key) is not True and _has_vector_lanes(seed)
+        ),
     )
 
 
@@ -1521,6 +1593,7 @@ def register_coverage_groups(env: CompileEnvironment, device_ir: DeviceIR) -> No
         )
     register_matmul_min_blocks_coverage(env, device_ir)
     register_pair_lane_math_coverage(env)
+    register_idle_blocks_coverage(env)
     register_uniform_lane_compares_coverage(env)
     if env.config_spec.cute_share_invariant_operand_fires is None:
         # Automatic seeds are off: the shape's layout, its bytes and the
@@ -1529,6 +1602,10 @@ def register_coverage_groups(env: CompileEnvironment, device_ir: DeviceIR) -> No
         record_share_invariant_operand_fires(env, device_ir)
     serial_output = CuteResidentReductionHeuristic.serial_output_carrier(env, device_ir)
     if serial_output is not None:
+        # Both groups own their knob also where no seed shows it: the random configs that
+        # a search starts from keep its default then.  A packed output, say, compiles in
+        # no config of a row that does not end in a product.
+        modes = CuteResidentReductionHeuristic.serial_output_modes(env, device_ir)
         env.config_spec.register_compiler_coverage_group(
             CompilerCoverageGroup(
                 mechanism="cute.resident_row_consumption",
@@ -1538,7 +1615,8 @@ def register_coverage_groups(env: CompileEnvironment, device_ir: DeviceIR) -> No
                 legacy="batched",
                 witnesses=tuple(
                     CoverageWitness(serial_output, mode)
-                    for mode in ("serial", "serial_deferred")
+                    for mode, packed in modes
+                    if not packed
                 ),
             )
         )
@@ -1553,7 +1631,9 @@ def register_coverage_groups(env: CompileEnvironment, device_ir: DeviceIR) -> No
                 key="cute_reduction_pack_output",
                 domain=(False, True),
                 legacy=False,
-                witnesses=(CoverageWitness(deferred, True),),
+                witnesses=tuple(
+                    CoverageWitness(deferred, True) for _mode, packed in modes if packed
+                ),
                 dependencies=(
                     CoverageDependency(
                         "cute.resident_row_consumption",
@@ -1704,6 +1784,7 @@ def register_coverage_groups(env: CompileEnvironment, device_ir: DeviceIR) -> No
     register_defer_tile_reduce_coverage(env)
     register_tail_peel_coverage(env)
     register_guarded_lanes_coverage(env)
+    register_indexed_packets_coverage(env)
     register_predicated_element_loads_coverage(env)
     register_early_sweep_loads_coverage(env)
     register_cached_gathers_coverage(env)

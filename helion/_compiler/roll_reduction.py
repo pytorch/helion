@@ -9,22 +9,25 @@ from torch.fx import map_arg
 from .._utils import next_power_of_2
 from ..language import _MEMORY_OPS
 from ..language import _tracing_ops
+from ..language._rounded_ops import _div_rn
+from ..language._rounded_ops import _mul_rn
 from ..language._tracing_ops import _for_loop
 from ..language._tracing_ops import _get_symnode
 from ..language._tracing_ops import _host_tensor
 from ..language._tracing_ops import _if
 from ..language._tracing_ops import is_for_loop_target
+from ..language.creation_ops import full
 from ..language.matmul_ops import dot as hl_dot
 from ..language.matmul_ops import dot_scaled as hl_dot_scaled
 from ..language.memory_ops import load
 from ..language.memory_ops import prefetch
 from ..language.memory_ops import prefetch_is_bulk
+from ..language.memory_ops import store
 from ..language.reduce_ops import _reduce
 from ..language.reduce_ops import histogram
 from ..language.scan_ops import _associative_scan
 from ..language.view_ops import join as hl_join
 from ..language.view_ops import split as hl_split
-from .aten_lowering import alias_lowering
 from .aten_lowering import aten_lowering_dispatch
 from .aten_lowering import topk_args
 from .compile_environment import CompileEnvironment
@@ -35,15 +38,17 @@ from .indexing_strategy import load_index_axes
 from .indexing_strategy import padded_index_dims
 from .inductor_lowering import APIFuncLowering
 from .inductor_lowering import ReductionLowering
+from .literal_dims import IDENTITY_TARGETS
 from .loop_dependency_checker import memory_write_target
 from .loop_dependency_checker import reaches_through_pointers
+from .node_masking import LaneReads
 from .runtime_tensor_guards import register_tensor_alias_specializations
 from .runtime_tensor_guards import tensors_have_proven_disjoint_storage
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Collection
+    from collections.abc import Iterable
 
-    from .aten_lowering import Lowering
     from .compile_environment import BlockSizeInfo
     from .device_ir import DeviceIR
     from .device_ir import RolledReductionInfo
@@ -52,6 +57,16 @@ _duplicate_ops: tuple[object, ...] = (
     _host_tensor,
     _get_symnode,
     torch.ops.aten.sym_size.int,
+)
+
+# Beside the operations that PyTorch tags as pointwise.
+_POINTWISE: tuple[object, ...] = (
+    *IDENTITY_TARGETS,
+    _div_rn,
+    _mul_rn,
+    full,
+    torch.ops.aten.full.default,
+    torch.ops.aten.expand.default,
 )
 
 # The ops that order along a dim, which rolling must not split into chunks
@@ -85,6 +100,7 @@ class ReductionRoller:
         *,
         allow_unbound_alias_facts: bool = False,
         subscript_extent: bool = False,
+        followers: Collection[torch.fx.Node] = (),
     ) -> None:
         self.device_ir = device_ir
         self.rdim = rdim
@@ -96,6 +112,8 @@ class ReductionRoller:
         # value with the dim on several axes uses it once, since those axes
         # had literal sizes then, which name no reduction dim.
         self.subscript_extent = subscript_extent
+        # The stores and atomics that get a loop of their own (``is_follower``).
+        self.followers = frozenset(followers)
         # inner graph contains ops on the reduction dimension
         self.inner_args: list[torch.fx.Node] = []
         self.inner_graph: torch.fx.Graph = torch.fx.Graph()
@@ -119,6 +137,8 @@ class ReductionRoller:
         self._replay_error: EffectfulReductionReplay | None = None
         # Values that a loop or a branch has merged, as they were ahead of it.
         self._merged_values: dict[torch.fx.Node, torch.fx.Node] = {}
+        # The loops and branches of this sweep that the one before has run already.
+        self._repeated: list[torch.fx.Node] = []
 
     def _record_replay_error(self, message: str) -> None:
         # Finish the structural analysis so saved config slots retain their
@@ -416,6 +436,185 @@ class ReductionRoller:
             )
         return num_rdims > 0
 
+    def is_follower(self, node: torch.fx.Node) -> bool:
+        """Whether ``node`` is a store or an atomic along the dim of a value that
+        does not have it, and needs a loop: ``p[r, :] = v.expand(-1, 16)``.
+
+        It is no use of the dim: a graph that does nothing else along it has no
+        loop.  But next to a loop over it, with 8 of 16 elements a trip, the dim is
+        8 elements long outside, and the store writes the first 8 only:
+
+            for roffset_1 in tl.range(0, 16, 8):
+                ...
+            expand = tl.broadcast_to(v, [_BLOCK_SIZE_0, 8])
+            tl.store(p + (... + tl.arange(0, 8)[None, :]), expand, mask)
+
+        So ``process`` puts it in a loop as well:
+
+            for roffset_1 in tl.range(0, 16, 8):
+                rindex_1 = roffset_1 + tl.arange(0, 8)
+                tl.store(p + (... + rindex_1[None, :]), expand, mask)
+        """
+        return (
+            node.op == "call_function"
+            and memory_write_target(node) is not None
+            and not self.should_go_in_inner_graph(node)
+            and self._count_rdim_axes_in_subscript(*node.args[:2]) > 0
+        )
+
+    def follower_refusal(self, node: torch.fx.Node) -> str | None:
+        """Why the dim stays persistent for the follower ``node``, or None: where the
+        backend gives it a loop, why that loop cannot run it."""
+        target, index, *values = node.args
+        assert isinstance(index, (list, tuple))
+        env = CompileEnvironment.current()
+        axes = self._rdim_axes_in_subscript(target, index)
+        one_element = all(
+            self._is_one_element_along(value, axis) for value in values for axis in axes
+        )
+        # ``p[r, places]``, not ``p[r, :]``
+        by_places = any(
+            env.resolve_block_id(size) == self.rdim.block_id
+            for entry in index
+            if isinstance(entry, torch.fx.Node)
+            and isinstance(entry.meta["val"], torch.Tensor)
+            for size in entry.meta["val"].shape
+        )
+        if env.backend.runs_rolled_stores_by_lane():
+            # Beside another store the lanes of a thread run in one loop, and one
+            # thread of the row adds, for its own lanes only:
+            #
+            #     for synthetic_lane_1 in range(2):
+            #         rindex_lane_1 = thread_idx()[0] + synthetic_lane_1 * 8
+            #         (p.iterator + ... + rindex_lane_1).store(load_1)
+            #         if thread_idx()[0] == 0:
+            #             atomic_add(s + crd2idx((indices_0, rindex_lane_1)), load_2)
+            if node.target is store or by_places or not one_element:
+                return None
+            return "an atomic of one value along the reduction dim has no loop over it"
+        if len(axes) > 1:
+            # One loop walks both dims of ``q[r, :, :]`` together: its diagonal.
+            return "a store or an atomic covers the reduction dim twice"
+        if node.users or any(
+            self.should_go_in_inner_graph(arg) and not self.is_reduction(arg)
+            for arg in node.all_input_nodes
+        ):
+            # ``extra_mask=x[r, :] > 0`` is computed in another loop.
+            return (
+                "a store or an atomic of one value along the reduction dim and another "
+                "loop over it share a value"
+            )
+        if by_places or not one_element:
+            # Every trip would take the same 8 of 16 different elements:
+            #
+            #     stack = ...
+            #     for roffset_1 in tl.range(0, 16, 8):
+            #         tl.store(p + (... + rindex_1[None, :]), stack, mask)
+            return (
+                "a store or an atomic along the reduction dim takes a value from "
+                "outside the loop that may differ along the dim"
+            )
+        return None
+
+    def takes_places(
+        self, in_loop: Collection[torch.fx.Node], followers: Iterable[torch.fx.Node]
+    ) -> bool:
+        """Whether a node of the loop over the dim, or a follower, takes a value with an
+        element for each place along the dim from outside the loop (``_has_places``).
+
+        The loop has no chunk of it.  Every trip adds the same 8 of 16 places:
+
+            sort_indices = ...
+            for roffset_1 in tl.range(0, 16, 8):
+                sum_1_acc = sum_1_acc + sort_indices
+        """
+        graphs = self.device_ir.graphs
+        if not any(self._has_places(node) for g in graphs for node in g.graph.nodes):
+            return False
+        reads = LaneReads(graphs)
+        seen: set[torch.fx.Node] = set(in_loop)
+        pending = [
+            arg for node in (*in_loop, *followers) for arg in reads.read_inputs(node)
+        ]
+        while pending:
+            node = pending.pop()
+            if node in seen:
+                continue
+            seen.add(node)
+            if self._has_places(node):
+                return True
+            pending.extend(reads.read_inputs(node))
+        return False
+
+    def _has_places(self, node: torch.fx.Node) -> bool:
+        """Whether ``node`` has an element for each place along the dim and a loop over
+        the dim would take all of them in every trip: a sort or a top-k, or a
+        ``torch.stack`` where rolled stores run by lane.
+
+        There, a selection that anything but a store reads is refused, and its store
+        covers the row.  Elsewhere a sum rebuilds the stack for each chunk
+        (``_reduction_arg``), ``follower_refusal`` finds the one that is stored, and any
+        other use of its literal lanes in the loop refuses the config."""
+        env = CompileEnvironment.current()
+        dim: object
+        if env.backend.runs_rolled_stores_by_lane():
+            if node.target is not torch.ops.aten.stack.default:
+                return False
+            value = node.meta["val"]
+            dim = node.args[1] if len(node.args) > 1 else 0
+        elif node.target in _SELECTIONS:
+            value = node.meta["val"][0]
+            if node.target is torch.ops.aten.topk.default:
+                dim = topk_args(node)[2]
+            else:
+                dim = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim", -1)
+        else:
+            return False
+        assert isinstance(dim, int)
+        return (
+            value.ndim > 0
+            and env.resolve_block_id(value.shape[dim]) == self.rdim.block_id
+        )
+
+    def _is_one_element_along(self, value: object, axis: int) -> bool:
+        """Whether ``value`` is known to be one element all along ``axis``, counted from
+        the last, and has a chunk's length there in the loop:
+        ``v.expand(-1, 16) * 2``, but not ``torch.stack(...)``."""
+        env = CompileEnvironment.current()
+        seen: set[torch.fx.Node] = set()
+        stack = [value]
+        while stack:
+            node = stack.pop()
+            if not isinstance(node, torch.fx.Node) or node in seen:
+                continue
+            seen.add(node)
+            val = node.meta.get("val")
+            if (
+                not isinstance(val, torch.Tensor)
+                or val.ndim < -axis
+                or env.known_equal(val.shape[axis], 1)
+            ):
+                continue
+            if (
+                not self._is_pointwise(node)
+                # Beside a row of symbolic length a literal 16 is not known to be the
+                # dim, and stays 16 lanes wide in the loop.
+                or env.resolve_block_id(val.shape[axis]) != self.rdim.block_id
+            ):
+                return False
+            stack.extend(node.all_input_nodes)
+        return True
+
+    @staticmethod
+    def _is_pointwise(node: torch.fx.Node) -> bool:
+        """Whether each element of ``node`` is computed from those of its inputs at the
+        same place, counted from the last axis."""
+        return node.target in _POINTWISE or (
+            isinstance(node.target, torch._ops.OpOverload)
+            and torch.Tag.pointwise in node.target.tags
+            and not is_impure_node(node)
+        )
+
     def _count_rdim_axes_in_val(self, val: object) -> int:
         """Count how many tensor axes reference ``self.rdim``.
 
@@ -442,7 +641,13 @@ class ReductionRoller:
     def _count_rdim_axes_in_subscript(
         self, target: object, index: object, *, hint: bool = False
     ) -> int:
-        """Count axes in the LHS indexing pattern that match ``self.rdim``.
+        return len(self._rdim_axes_in_subscript(target, index, hint=hint))
+
+    def _rdim_axes_in_subscript(
+        self, target: object, index: object, *, hint: bool = False
+    ) -> list[int]:
+        """The axes in the LHS indexing pattern that match ``self.rdim``, counted
+        from the last.
 
         Used for store/atomic ops with scalar values: their meta val carries
         no shape, so axis counts have to come from the indexing pattern
@@ -456,12 +661,12 @@ class ReductionRoller:
             assert isinstance(target, (list, tuple))
             target = target[0]
         if not isinstance(target, torch.fx.Node):
-            return 0
+            return []
         target_val = target.meta.get("val")
         if not isinstance(target_val, torch.Tensor) or not isinstance(
             index, (list, tuple)
         ):
-            return 0
+            return []
         from .indexing_strategy import SubscriptIndexing
 
         # FX records traced SymInt/Tensor index args (and symbolic slice bounds)
@@ -471,7 +676,11 @@ class ReductionRoller:
         shape = SubscriptIndexing.compute_shape(target_val, normalized, hint=hint)
         env = CompileEnvironment.current()
         rdim_block_id = self.rdim.block_id
-        return sum(env.get_block_id(s) == rdim_block_id for s in shape)
+        return [
+            axis - len(shape)
+            for axis, size in enumerate(shape)
+            if env.get_block_id(size) == rdim_block_id
+        ]
 
     def size_node(self, meta: dict[str, object]) -> torch.fx.Node:
         """Create a node that represents the size of the reduction dimension"""
@@ -491,6 +700,11 @@ class ReductionRoller:
         if self.inner_count == 0:
             return
 
+        # The sweep is complete now: a merge from behind a loop can join it later than
+        # the loop.
+        if not HostFunction.current().compiler_state.names_share_variables:
+            for statement in self._repeated:
+                self._change_own_variables(statement)
         inner_nodes: dict[torch.fx.Node, torch.fx.Node] = self.inner_nodes
         outputs = {}
         inner_node_set = set(inner_nodes)
@@ -537,6 +751,7 @@ class ReductionRoller:
         self.inner_available = set()
         self._inner_has_effect = False
         self._replayed_reads = set()
+        self._repeated = []
 
         def readd(node: torch.fx.Node) -> None:
             if (
@@ -582,11 +797,85 @@ class ReductionRoller:
             self.inner_nodes[node] = new_node
             if self._reads_memory(node):
                 self._replayed_reads.add(node)
+            if is_for_loop_target(node.target) or node.target is _if:
+                self._repeated.append(node)
 
         # re-add any nodes that still have pending users
         for node in inner_nodes:
             if {*node.users} - self.seen:
                 readd(node)
+
+    def _change_own_variables(self, statement: torch.fx.Node) -> None:
+        """Let the copy of ``statement`` in this sweep, a loop or a branch, change
+        variables of its own, and a loop hand on every row that it changes.
+
+            before = b * 4
+            for t in range(3):
+                b = a * 0.5
+                a = a + 1.0
+            later = b + before
+            out[0, i] = a.sum(-1)
+            out[1, i] = later.sum(-1)
+
+        The first store ends a sweep, and the sweep of the second sum runs the loop once
+        more.  It reads ``b`` alone, so it has no merge of ``a``, and it runs what
+        ``later`` reads in the order of its operands.  On the left ``b`` and ``before``
+        are wrong, on the right nothing is:
+
+            for t in range(3):              b_0, a_0 = b, a
+                b = a * 0.5                 for t in range(3):
+                v = a + 1.0                     b_0 = a_0 * 0.5
+            before = b * 4                      a_0 = a_0 + 1.0
+            later = b + before              before = b * 4
+                                            later = b_0 + before"""
+        copied = self.inner_nodes[statement]
+        for result, merge, ahead in self._merges_of(statement):
+            read = self.inner_nodes.get(merge)
+            if read is None and (
+                statement.target is _if
+                # The result of a reduction is there only behind the sweep.
+                or not self._count_rdim_axes_in_val(result.meta["val"])
+            ):
+                continue
+            value = self.get_inner_arg(ahead)
+            with self.inner_graph.inserting_before(copied):
+                start = self.inner_graph.call_function(_tracing_ops._new_var, (value,))
+            start.meta.update(ahead.meta)
+            start.meta["lowering"] = APIFuncLowering(_tracing_ops._new_var)
+            copied.replace_input_with(value, start)
+            if read is not None:
+                read.replace_input_with(value, start)
+                continue
+            last = self.inner_graph.call_function(
+                operator.getitem, (copied, result.args[1])
+            )
+            last.meta.update(result.meta)
+            handed_on = self.inner_graph.call_function(_tracing_ops._phi, (start, last))
+            handed_on.meta.update(merge.meta)
+
+    def _merges_of(
+        self, statement: torch.fx.Node
+    ) -> list[tuple[torch.fx.Node, torch.fx.Node, torch.fx.Node]]:
+        """The results of ``statement``, a loop or a branch, that replace a value from
+        ahead of it, each with the merge of the two and that value."""
+        from .device_ir import IfGraphInfo
+
+        merges = []
+        for result in statement.users:
+            for merge in result.users:
+                if merge.target is not _tracing_ops._phi or merge.args[1] is not result:
+                    continue
+                ahead: object = merge.args[0]
+                if isinstance(ahead, torch.fx.Node) and ahead in statement.users:
+                    # A branch returns the value for the arm that leaves it as it is.
+                    graph_id, index = statement.args[1], ahead.args[1]
+                    assert isinstance(graph_id, int) and isinstance(index, int)
+                    info = self.device_ir.graphs[graph_id]
+                    assert isinstance(info, IfGraphInfo)
+                    ahead = info.result_source(statement, index)
+                if isinstance(ahead, torch.fx.Node):
+                    merges.append((result, merge, ahead))
+        return merges
 
     def _emit_loop(
         self,
@@ -642,6 +931,7 @@ class ReductionRoller:
 
         The rolled loop then reads a copy from ahead of that statement.  Not in a
         kernel that updates a tensor in place: ``value`` may have to see that."""
+        from .device_ir import copy_ahead_of
         from .device_ir import statements_that_rebind
 
         if HostFunction.current().compiler_state.updates_in_place:
@@ -651,18 +941,68 @@ class ReductionRoller:
             statements = [*statements_that_rebind(value, graphs.__getitem__)]
             if not statements:
                 return value
-            copy: Callable[..., object] = _tracing_ops._new_var
-            lowering: Lowering = APIFuncLowering(copy)
-            if isinstance(value.meta["val"], torch.Tensor):
-                # The code generator gives a clone a variable, except for that of
-                # a tile's index (``GraphInterpreter._shares_a_rebound_variable``).
-                copy, lowering = torch.ops.aten.clone.default, alias_lowering
-            with self.outer_graph.inserting_before(min(statements)):
-                kept = self.outer_graph.call_function(copy, (value,))
-            kept.meta.update(value.meta)
-            kept.meta["lowering"] = lowering
-            self._merged_values[value] = kept
+            self._merged_values[value] = copy_ahead_of(min(statements), value)
         return self._merged_values[value]
+
+    def _reduction_arg(self, node: torch.fx.Node) -> torch.fx.Node:
+        """Rebuild a literal stack and its pointwise consumers per chunk.
+
+        The stack axis has no block symbol, so the roller leaves the full
+        stack outside the loop. Only copy the selector and pure arithmetic
+        into the sweep. The selected rows (including any loads or effects)
+        remain outer arguments, as does the full stack for other readers.
+        """
+        size = self.rdim.size
+        if not isinstance(size, int) or node not in self.outer_nodes:
+            return self.get_inner_arg(node)
+
+        def occurrences(arg: torch.fx.Node) -> int:
+            value = arg.meta.get("val")
+            if not isinstance(value, torch.Tensor):
+                return 0
+            return sum(isinstance(dim, int) and dim == size for dim in value.shape)
+
+        # An equal literal on another axis would be sliced by the same
+        # mask. Require a single unambiguous axis throughout the chain.
+        if (
+            occurrences(node) != 1
+            or CompileEnvironment.current().codegen_name != "triton"
+        ):
+            return self.get_inner_arg(node)
+        pending = [node]
+        needed: set[torch.fx.Node] = set()
+        while pending:
+            current = pending.pop()
+            if current in needed:
+                continue
+            needed.add(current)
+            if current.target is torch.ops.aten.stack.default:
+                tensors = current.args[0]
+                assert isinstance(tensors, (list, tuple))
+                if len(tensors) != size:
+                    return self.get_inner_arg(node)
+                continue
+            if current.target is not _tracing_ops._mask_to and not (
+                isinstance(current.target, torch._ops.OpOverload)
+                and torch.Tag.pointwise in current.target.tags
+                and not is_impure_node(current)
+            ):
+                return self.get_inner_arg(node)
+            sources = [arg for arg in current.all_input_nodes if occurrences(arg)]
+            if not sources or any(occurrences(arg) != 1 for arg in sources):
+                return self.get_inner_arg(node)
+            pending.extend(sources)
+
+        copies: dict[torch.fx.Node, torch.fx.Node] = {}
+        for original in sorted(needed):
+            copied = self.inner_graph.node_copy(
+                original,
+                lambda arg: copies[arg] if arg in copies else self.get_inner_arg(arg),
+            )
+            if original.target is torch.ops.aten.stack.default:
+                copied.meta["rolled_stack"] = self.rdim.block_id
+            copies[original] = copied
+        return copies[node]
 
     def get_inner_arg(self, node: torch.fx.Node) -> torch.fx.Node:
         """Get the input node for the inner graph"""
@@ -1254,23 +1594,31 @@ class ReductionRoller:
                 # Include the current outer effect: flushing a producer before
                 # it must not prepare a replay that will execute after it.
                 self._effects_seen.append(node)
-            if self.should_go_in_inner_graph(node):
+            is_follower = node in self.followers
+            if is_follower:
+                # A loop of its own keeps the program's order: what is ahead of the
+                # follower covers the whole dim before it, and it does before what
+                # is behind it.
+                self.start_new_graph()
+            if is_follower or self.should_go_in_inner_graph(node):
                 if not all(
                     (n in self.available or n in self.inner_available)
                     for n in node.all_input_nodes
                 ):
                     self.start_new_graph()
+                reduction = self.is_reduction(node)
+                read = self._reduction_arg if reduction else self.get_inner_arg
                 new_node = self.inner_graph.create_node(
                     node.op,
                     node.target,
-                    *map_arg((node.args, node.kwargs), self.get_inner_arg),
+                    *map_arg((node.args, node.kwargs), read),
                     name=node.name,
                 )
                 new_node.meta.update(node.meta)
                 self.inner_nodes[node] = new_node
                 self.inner_count += self.is_nontrivial(node)
                 self._inner_has_effect |= has_effect
-                if not self.is_reduction(node):
+                if not reduction:
                     self.inner_available.add(node)
             else:
                 if (
@@ -1302,6 +1650,8 @@ class ReductionRoller:
                 self.outer_count += self.is_nontrivial(node)
                 self.available.add(node)
             self.seen.add(node)
+            if is_follower:
+                self.start_new_graph()
         if self._replay_error is not None:
             raise self._replay_error
         return self.outer_graph

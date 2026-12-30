@@ -129,8 +129,12 @@ from .cute_mma_dag import Reason
 from .cute_mma_dag import Store
 from .cute_mma_dag import _decline
 from .cute_mma_dag import _is_call
+from .cute_mma_dag import _is_dot
+from .cute_mma_dag import _is_swap_permute
 from .cute_mma_dag import _static_int
 from .cute_mma_dag import _storage
+from .cute_mma_dag import added_dims
+from .cute_mma_dag import async_tile_reason
 from .cute_mma_dag import mma_dag_ctas_per_sm
 from .cute_mma_dag import padded_fragment_rows
 from .cute_mma_dag import staged_store_reason
@@ -138,6 +142,7 @@ from .cute_mma_dag import tensor_memory_folded_pass_reason
 from .cute_mma_dag_codegen import emit_mma_dag_module_statements
 from .cute_mma_dag_codegen import mma_dag_alias_plan
 from .cute_mma_dag_emitter_base import _RUNTIME
+from .cute_mma_dag_emitter_base import PAIR_PACKS
 from .cute_mma_dag_emitter_base import SCALAR_STORES
 from .cute_mma_dag_emitter_base import TMA_KIND
 from .cute_mma_dag_emitter_base import Coords
@@ -154,6 +159,7 @@ from .state import cute_codegen_state
 from .tcgen05_constants import TCGEN05_MAX_TMEM_COLS
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
     from collections.abc import Iterator
     from collections.abc import Mapping
     from collections.abc import Sequence
@@ -485,9 +491,46 @@ def _tma_dims(access: Access) -> tuple[int, ...]:
     return tuple(dims)
 
 
+def fits_tensor_map(access: Access) -> bool:
+    """Whether a tensor map can describe ``access``.
+
+    A map has at most ``TMA_MAX_RANK`` dims and takes the innermost one of
+    ``_tma_dims`` as contiguous. The rows of ``b = row.expand(384, -1)`` have
+    stride 0 and sort ahead of its columns, so the copies would fetch b[1]
+    from the bytes behind ``row``. The windows of ``x.unfold(0, 64, 1)`` have
+    two dims of stride 1.
+    """
+    strides = [access.strides[d] for d in _tma_dims(access)]
+    return len(strides) <= TMA_MAX_RANK and all(
+        stride == 1 if position == 0 else stride > 1
+        for position, stride in enumerate(strides)
+    )
+
+
 def operand_k_major(operand: Operand) -> bool:
     """Whether the operand's K dim runs along its shared tile's columns."""
     return not operand.trans
+
+
+def _whole_packets(env: CompileEnvironment, operand: Operand) -> bool:
+    """Whether 16-byte packets copied as they are make the tile of ``operand``
+    (``Tcgen05MmaDagEmitter.emit_packet_pass``) and of every other reader of its
+    load: products alone read it, unconverted, in 16-bit elements (an fp32 tile
+    takes a tensor-map box)."""
+    load = operand.load
+    assert load is not None
+    readers, products = [load.node], True
+    while readers and products:
+        for user in readers.pop().users:
+            if _is_swap_permute(user):
+                readers.append(user)
+            else:
+                products = products and _is_dot(user)
+    return (
+        products
+        and operand.dtype in (torch.bfloat16, torch.float16)
+        and async_tile_reason(env, load, operand.cols_pos) is None
+    )
 
 
 def tcgen05_facts(program: MmaDagProgram) -> Tcgen05Facts | None:
@@ -502,8 +545,27 @@ def tcgen05_facts(program: MmaDagProgram) -> Tcgen05Facts | None:
         # declines every config (``plan_mma_dag``), so the mode is no
         # choice of the search, its seeds or a config that names tiles alone.
         return None
-    if any(access.gather is not None for access in program.accesses):
-        # Rows at computed indices are staged by the warp mode's packets.
+    gathered = {access.node for access in program.accesses if access.gather is not None}
+    if (
+        gathered
+        - {
+            operand.load.node
+            for dot in program.dots
+            for operand in (dot.a, dot.b)
+            if operand.load is not None
+            and operand.load.node in gathered
+            and _whole_packets(env, operand)
+        }
+        - {
+            store.access.node
+            for store in program.stores
+            if store.region == "epilogue" and not store.swap
+        }
+    ):
+        # Rows at computed indices are an operand's whole packets here, or the
+        # rows of a result, each written by the thread that holds it.  A side value
+        # at such rows, a pass over them, a store inside the loops and one of the
+        # result transposed, whose columns they are, stay with the warp mode.
         return None
     if not program.loops or program.scans or program.windowed_stores:
         # A loop-less program (one GEMM over tiles staged once per CTA
@@ -564,6 +626,7 @@ def tcgen05_facts(program: MmaDagProgram) -> Tcgen05Facts | None:
     split = cluster_split_axis(program)
     if (
         not program.simple
+        or gathered
         or (vector_steps and all(step.loop < 0 for step in vector_steps))
         or (split is not None and split.extent > TCGEN05_MAX_N)
         or any(step.loop < 0 for step in program.derived)
@@ -2241,7 +2304,7 @@ def plan_tcgen05(
         route = routes[(dot.node, operand.role)]
         load = operand.load
         assert load is not None
-        if route != ROUTE_SYNC and len(_tma_dims(load)) > TMA_MAX_RANK:
+        if route != ROUTE_SYNC and not fits_tensor_map(load):
             route = ROUTE_SYNC
         rows, cols = sizes[operand.rows.index], sizes[operand.cols.index]
         es = operand.dtype.itemsize
@@ -2384,10 +2447,9 @@ def plan_tcgen05(
         slot = slots[program.frag_slots[store.frag]]
         if store_mode != MMA_DAG_STORE_STAGED:
             continue
-        if store.region == "loop" and store.source == "carry_in":
-            reason = staged_store_reason(env, store, slot.cols)
-        else:
-            reason = epilogue_staged_reason(env, store, slot.cols)
+        reason = tensor_memory_staged_reason(
+            env, store, slot.cols, tcgen05_thread_cols(slot.rows, slot.cols)
+        )
         if reason is not None:
             continue
         staged.append(store)
@@ -2416,7 +2478,7 @@ def plan_tcgen05(
                 (warps == TCGEN05_EPILOGUE_WARPS or pass_warps)
                 and not aliased
                 and (row_bytes in (16, 32, 64) or row_bytes % ATOM_MAX_BYTES == 0)
-                and len(_tma_dims(store.access)) <= TMA_MAX_RANK
+                and fits_tensor_map(store.access)
                 and len(tma) < TMA_MAX_MAPS
                 # Rows wider than one atom are staged as 128-byte slabs
                 # (``staging_address``): one box per slab; the swizzle
@@ -2500,6 +2562,21 @@ def plan_tcgen05(
     )
 
 
+def tensor_memory_staged_reason(
+    env: CompileEnvironment, store: Store, bn: int, thread_cols: int
+) -> str | None:
+    """Why ``store``, a loop-entry snapshot or an epilogue's, cannot be written
+    as 16-byte packets from the shared staging tile (None: it can).  One thread
+    holds ``thread_cols`` of the ``bn`` columns and writes whole packets of them."""
+    if (thread_cols * store.access.dtype.itemsize) % 16:
+        # (Eight columns of a half row fill a packet of 16-bit elements, and
+        # half a packet of fp8.)
+        return "a thread holds a part of a packet"
+    if store.region == "loop" and store.source == "carry_in":
+        return staged_store_reason(env, store, bn)
+    return epilogue_staged_reason(env, store, bn)
+
+
 def epilogue_staged_reason(
     env: CompileEnvironment, store: Store, bn: int
 ) -> str | None:
@@ -2511,6 +2588,8 @@ def epilogue_staged_reason(
     if store.swap:
         return "a transposed store is written element-wise"
     access = store.access
+    if access.gather is not None:
+        return "rows at computed indices are written by the threads that hold them"
     es = access.dtype.itemsize
     if access.tile_dim_strides[1] != 1 or (bn * es) % 16:
         return "the stored rows must be contiguous whole packets"
@@ -2754,7 +2833,12 @@ class _PassEvaluator(_Evaluator):
         if node is self.round_root:
             val = node.meta.get("val")
             dtype = val.dtype if isinstance(val, torch.Tensor) else None
-            if dtype is not None and dtype in (torch.bfloat16, torch.float16):
+            # (The packs take fp32: an fp64 value would round twice.)
+            if dtype in PAIR_PACKS and not any(
+                isinstance(value := source.meta.get("val"), torch.Tensor)
+                and value.dtype == torch.float64
+                for source in node.all_input_nodes
+            ):
                 cast_name = em.env.backend.dtype_str(dtype)
                 # The cast is the result expression, or the last statement
                 # the result names.
@@ -2824,6 +2908,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
         self.base_vars = {}
         self.iter_vars = {}
         self.scalar_vars = {}
+        self.gathered_once = {}
         self.deferred = []
         self._defined_tiles = set()
         # The warp emitter's loop state its ``bind`` / raw-ring helpers
@@ -3360,9 +3445,6 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
         a mixed op the same way).  This spares the scalar ``cvt`` round
         trips the re-typed leaves cost (the XU pipe serialized the chain).
         """
-        from ...language import view_ops
-        from .cute_mma_dag import _is_swap_permute
-
         # The root is the node the evaluator lowers: a loop placeholder
         # aliasing a value of the enclosing region (``program.aliases``; a
         # 16-bit operand converted at the root and read by a loop's dots)
@@ -3374,9 +3456,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
         while True:
             if root in aliases:
                 root = strip_new_vars(aliases[root])
-            elif _is_swap_permute(root) or (
-                root.op == "call_function" and root.target is view_ops.subscript
-            ):
+            elif _is_swap_permute(root) or added_dims(root) is not None:
                 root = strip_new_vars(cast("Node", root.args[0]))
             else:
                 break
@@ -3449,6 +3529,39 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
             self.evaluator.pop()
             if nest is not None:
                 nest.__exit__(None, None, None)
+
+    def emit_packet_pass(
+        self, tile: Tcgen05Tile, stage: str, idx_base: str, threads: int
+    ) -> None:
+        """The rows of a tile at computed indices (``RowGather``), which no
+        tensor-map box fetches: every thread copies its round-robin share of
+        their 16-byte packets into the operand tile, zeros where a row's mask
+        says so.  They are asynchronous copies, waited for behind the last
+        one, so the rows arrive together."""
+        load = tile.operand.load
+        assert load is not None and load.gather is not None
+        rows_pos = tile.operand.rows_pos
+        row_stride = load.tile_dim_strides[rows_pos] * load.dtype.itemsize
+        cpr = tile.cols * tile.elem_bytes // 16
+
+        def body(prow: str, pch: str) -> None:
+            row, mask = self.gathered(load, prow)
+            target = self.tile_address(tile, stage, prow, pch)
+            source = (
+                f"{self.iter_vars[load.node]} + {row} * {row_stride} "
+                f"+ cutlass.Int64({pch} * 16)"
+            )
+            if mask is None:
+                self.emit(f"{_RUNTIME}.cp_async_16({target}, {source})")
+                return
+            size = self.bind(
+                "md_zf", f"cutlass.Int32(16) if {mask} else cutlass.Int32(0)"
+            )
+            self.emit(f"{_RUNTIME}.cp_async_16_zfill({target}, {source}, {size})")
+
+        self.packets(tile.rows * cpr, threads, idx_base, cpr, body)
+        self.emit("cute.arch.cp_async_commit_group()")
+        self.emit("cute.arch.cp_async_wait_group(0)")
 
     def emit_inplace_pass(
         self, tile: Tcgen05Tile, stage: str, idx_base: str, threads: int
@@ -3748,7 +3861,12 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
             with self.block(guard) if guard else contextlib.nullcontext():
                 for tile in tiles:
                     if tile.route == ROUTE_SYNC:
-                        self.emit_sync_pass(tile, stage, idx_base, threads)
+                        load = tile.operand.load
+                        assert load is not None
+                        if load.gather is not None:
+                            self.emit_packet_pass(tile, stage, idx_base, threads)
+                        else:
+                            self.emit_sync_pass(tile, stage, idx_base, threads)
                     elif tile.route == ROUTE_INPLACE:
                         self.emit_inplace_pass(tile, stage, idx_base, threads)
                     elif tile.route == ROUTE_CONVERT:
@@ -4839,7 +4957,6 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
             row_base = self.bind("md_srow", f"{base} + {row} * {row_bytes}")
         else:
             row_base = self.bind("md_srow", f"{base} + {row} * {ATOM_MAX_BYTES}")
-        pack = "pack_f16x2" if dtype == torch.float16 else "pack_bf16x2"
         if evaluate:
             self.fold_root(store.value)
             self.hoist_scalars(store.value)
@@ -4868,8 +4985,10 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
             if dtype == torch.float32:
                 self.emit(f"{_RT}.sts_v4_f32({address}, {', '.join(values)})")
             else:
+                step = per_packet // 4
+                pack = PAIR_PACKS[dtype] if step == 2 else "pack_e4m3x4"
                 words = [
-                    f"{_RUNTIME}.{pack}({values[2 * q]}, {values[2 * q + 1]})"
+                    f"{_RUNTIME}.{pack}({', '.join(values[step * q : step * (q + 1)])})"
                     for q in range(4)
                 ]
                 self.emit(f"{_RUNTIME}.sts_v4_b32({address}, {', '.join(words)})")
@@ -4954,31 +5073,50 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
         access = store.access
         positions = access.tile_positions
         paired = self.pairs_aligned(access, 1) and not store.swap
+        if access.dtype.itemsize == 1:
+            # (The stores round fp32 values: no byte is widened back.)
+            self.fold_root(store.value)
         self.hoist_scalars(store.value)
         self.evaluator.enter_frag(slot)
         row = self.row_var(slot)
-        for col in range(0, self.local_cols(slot), 2):
-            values = []
-            for bit in range(2):
-                c = col + bit
-                self.evaluator.reg = (c // TCGEN05_LD_COLS, c % TCGEN05_LD_COLS)  # type: ignore[assignment]
-                coords = self.element_coords(store.value, slot, c, store.swap)
-                values.append(self.evaluator.evaluate(store.value, coords))
-            self.evaluator.reg = None
-            coords = ["0"] * len(access.dims)
-            column = self.col_expr(slot, col)
-            first, second = (column, row) if store.swap else (row, column)
-            coords[positions[0]] = first
-            coords[positions[1]] = second
-            if paired:
-                self.pair_store(
-                    self.address(access, tuple(coords)),
-                    values[0],
-                    values[1],
-                    access.dtype,
-                    True,
-                )
-            else:
+
+        def pairs() -> Iterator[tuple[int, list[str]]]:
+            """The values of two columns at a time."""
+            for col in range(0, self.local_cols(slot), 2):
+                values = []
+                for c in (col, col + 1):
+                    self.evaluator.reg = (c // TCGEN05_LD_COLS, c % TCGEN05_LD_COLS)  # type: ignore[assignment]
+                    coords = self.element_coords(store.value, slot, c, store.swap)
+                    values.append(self.evaluator.evaluate(store.value, coords))
+                self.evaluator.reg = None
+                yield col, values
+
+        stored: Iterable[tuple[int, list[str]]] = pairs()
+        guard = None
+        if access.gather is not None:
+            # A computed row may lie past the tensor, or under a mask: one test for
+            # all of its columns (``tcgen05_facts`` takes no such store transposed),
+            # behind their values, since one of these may wait for every thread.
+            stored = [*stored]
+            place = ["0"] * len(access.dims)
+            place[positions[0]] = row
+            guard = self.bounds(access, tuple(place))
+        with self.nest(f"if {guard}:") if guard else contextlib.nullcontext():
+            for col, values in stored:
+                coords = ["0"] * len(access.dims)
+                column = self.col_expr(slot, col)
+                first, second = (column, row) if store.swap else (row, column)
+                coords[positions[0]] = first
+                coords[positions[1]] = second
+                if paired:
+                    self.pair_store(
+                        self.address(access, tuple(coords)),
+                        values[0],
+                        values[1],
+                        access.dtype,
+                        True,
+                    )
+                    continue
                 for bit in range(2):
                     element = list(coords)
                     element[positions[1 if not store.swap else 0]] = self.col_expr(

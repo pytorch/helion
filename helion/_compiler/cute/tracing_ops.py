@@ -15,14 +15,17 @@ from typing import cast
 import torch
 from torch._inductor.codegen.simd import constant_repr
 
+from ... import exc
 from ...language import _decorators
 from ...language import loops
 from ...language._tracing_ops import _for_loop
+from ...language._tracing_ops import _for_loop_step
 from ...language._tracing_ops import _get_symnode
 from ...language._tracing_ops import _if
 from ...language._tracing_ops import _mask_select
 from ...language._tracing_ops import _mask_to
 from ...language._tracing_ops import _new_var
+from ...language._tracing_ops import _while_loop
 from ..ast_extension import ExtendedAST
 from ..ast_extension import LoopType
 from ..ast_extension import expr_from_string
@@ -43,6 +46,7 @@ from .synthetic_axes import branch_scope
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Collection
+    from collections.abc import Sequence
 
     from ..inductor_lowering import CodegenState
 
@@ -101,7 +105,60 @@ def _cute_for_loop_codegen(state: CodegenState) -> list[object]:
             ],
         )
         return state.get_graph(inner_graph_id).codegen(inner_state)
-    return state.get_graph(state.proxy_arg(0)).codegen(state)
+    return _device_loop(state)
+
+
+@_decorators.codegen(_for_loop_step, "cute")
+def _cute_for_loop_step_codegen(state: CodegenState) -> list[object]:
+    return _device_loop(state)
+
+
+def _device_loop(state: CodegenState) -> list[object]:
+    """The loop, as divergent control flow if threads run it a different number of times: some skip a barrier inside."""
+    from .loop_lengths import divergent_loops
+
+    graph = state.get_graph(state.proxy_arg(0))
+    if state.fx_node not in divergent_loops(state.codegen):
+        return graph.codegen(state)
+    statements = state.codegen.statements_stack[-1]
+    before = len(statements)
+    with state.codegen.divergent_control_flow():
+        results = graph.codegen(state)
+    _refuse_barriers(statements[before:])
+    return results
+
+
+@_decorators.codegen(_while_loop, "cute")
+def _cute_while_loop_codegen(state: CodegenState) -> object:
+    from .loop_lengths import divergent_branches
+
+    statements = state.codegen.statements_stack[-1]
+    before = len(statements)
+    results = state.get_graph(state.proxy_arg(1)).codegen(state)
+    if state.fx_node in divergent_branches(state.codegen):
+        _refuse_barriers(statements[before:])
+    return results
+
+
+def _refuse_barriers(statements: Sequence[ast.AST]) -> None:
+    """Refuse a barrier in ``statements``, which some threads skip, that a lowering placed without asking whether they do, such as the one of a sum over two warps."""
+    from .lane_loops.markers import _is_lane_reduce_marker_assign
+    from .one_trip_packets import synchronizes_cta
+
+    for statement in statements:
+        for node in ast.walk(statement):
+            if not isinstance(node, ast.stmt):
+                continue
+            # The lane split makes such a sum of a marker.
+            marker = _is_lane_reduce_marker_assign(node)
+            if synchronizes_cta(node) or (
+                marker is not None and marker.group_span > 32
+            ):
+                raise exc.BackendUnsupported(
+                    "cute",
+                    "a block-wide barrier inside a branch or loop that some threads "
+                    "may skip",
+                )
 
 
 @_decorators.codegen(_if, "cute")
@@ -117,6 +174,7 @@ def _(state: CodegenState) -> list[object]:
     from ..device_ir import IfGraphInfo
     from ..generate_ast import GenerateAST
     from ..inductor_lowering import codegen_call_with_graph
+    from .loop_lengths import divergent_branches
 
     graph_info = state.get_graph(state.proxy_arg(1))
     assert isinstance(graph_info, IfGraphInfo)
@@ -181,6 +239,8 @@ def _(state: CodegenState) -> list[object]:
             state.codegen, else_graph.graph, [*else_args]
         )
         else_outputs = graph_info.copy_outer_outputs(state, else_outputs, 1)
+    if state.fx_node in divergent_branches(state.codegen):
+        _refuse_barriers([*if_body_stmts, *else_body_stmts])
 
     # CuTe DSL requires a variable assigned in a branch to keep the type it
     # had before the if, but emitted values keep their DSL type (index math

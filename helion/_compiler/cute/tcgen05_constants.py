@@ -1186,7 +1186,9 @@ TCGEN05_ACC_WAIT_PLACEMENTS = (
 # pressure, so post-wait is the conservative default in most cases.
 # SIMT edge-only fallback loads are scheduled early
 # independently of this setting because that path has been validated as a
-# family.
+# family. So are the loads of a flat kernel that fit a thread's registers
+# (``TCGEN05_AUX_FRAGMENT_HOIST_MAX_BYTES_PER_THREAD``): its epilogue warps are
+# idle until the accumulator is ready.
 TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY = "tcgen05_aux_load_placement"
 TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT = "pre_acc_wait"
 TCGEN05_AUX_LOAD_PLACEMENT_POST_ACC_WAIT = "post_acc_wait"

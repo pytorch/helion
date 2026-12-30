@@ -41,13 +41,15 @@ from ..compile_environment import _symint_expr
 from ..host_function import HostFunction
 from ..indexing_strategy import _get_tile_with_offset_info
 from ..indexing_strategy import compute_slice_size
-from ..indexing_strategy import is_block_size_index
 from ..rebound_dims import REBOUND_CHECK_TARGETS
 from ..rebound_dims import VIEW_TARGETS
 from ..rebound_dims import block_extent
-from ..rebound_dims import operand_positions
+from ..rebound_dims import node_may_rebind_block_ids
+from ..rebound_dims import rebound_block_dims
 from ..rebound_dims import rebound_consumer_dims
 from ..rebound_dims import rebound_operands
+from ..rebound_dims import renamed_tile_dims
+from ..rebound_dims import tensor_dim_block_ids
 from ..tile_strategy import DeviceGridState
 from ..tile_strategy import DeviceLoopState
 from ..tile_strategy import PerThreadFlattenedTileStrategy
@@ -63,6 +65,7 @@ from .indexing import is_cute_shape_chain_target
 from .literal_dims import check_literal_slot_dims
 from .scalar_lowering import scalar_lowering_context
 from .split_exchange import emitted_definitions
+from .split_exchange import tile_thread_limits
 
 if TYPE_CHECKING:
     from collections.abc import Collection
@@ -101,6 +104,65 @@ def _shape_chain_only_users(node: Node) -> bool:
         and (is_cute_shape_chain_target(user.target) or user.target is split)
         for user in node.users
     )
+
+
+def _tile_smem_masks(
+    cg: GenerateAST, write_index: str, read_index: str
+) -> tuple[str | None, str | None]:
+    """Stage and consume only the slots owned by this tile, before and
+    after an unconditional block barrier. A read may drop a staged axis."""
+
+    def emit(limits: dict[int, int]) -> str | None:
+        if not limits:
+            return None
+        terms = [
+            f"cutlass.Int32(cute.arch.thread_idx()[{axis}]) < {extent}"
+            for axis, extent in limits.items()
+        ]
+        mask = cg.device_function.new_var("tile_active")
+        cg.add_statement(statement_from_string(f"{mask} = {' and '.join(terms)}"))
+        return mask
+
+    writes = tile_thread_limits(cg, write_index)
+    reads = tile_thread_limits(cg, read_index)
+    mask = emit(writes)
+    return mask, mask if writes == reads else emit(reads)
+
+
+def _tile_smem_store(mask: str | None, stores: list[ast.stmt]) -> list[ast.stmt]:
+    if mask is None:
+        return stores
+    return [
+        ast.If(test=cast("ast.expr", expr_from_string(mask)), body=stores, orelse=[])
+    ]
+
+
+def _tile_smem_storage(dtype: torch.dtype) -> str:
+    # A predicate occupies one byte in a tensor. For hl.split(x > 0),
+    # alloc_smem(Boolean, 32) would derive a zero alignment from i1.
+    if dtype is torch.bool:
+        return "cutlass.Uint8"
+    return CompileEnvironment.current().backend.dtype_str(dtype)
+
+
+def _tile_smem_value(dtype: torch.dtype, value: ast.AST) -> ast.AST:
+    if dtype is torch.bool:
+        return expr_from_string(
+            "cutlass.Uint8(1) if {value} else cutlass.Uint8(0)", value=value
+        )
+    return value
+
+
+def _tile_smem_load(
+    mask: str | None, dtype: str, read: str, *, predicate: bool = False
+) -> str:
+    if predicate:
+        test = f"({read} != cutlass.Uint8(0))"
+        return test if mask is None else f"{test} if {mask} else cutlass.Boolean(False)"
+    if mask is None:
+        return read
+    # A Uint8 buffer reads Int8. Match the storage type on both branches.
+    return f"{dtype}({read}) if {mask} else {dtype}(0)"
 
 
 def _get_tile_shape(
@@ -918,6 +980,12 @@ def _resolve_shape_chain_expr(
     value = node.meta.get("val")
     if not isinstance(value, torch.Tensor):
         resolved = ctx.env.get(node)
+        return resolved if isinstance(resolved, ast.AST) else None
+
+    if renamed_tile_dims(env, node, config):
+        # The exchange before this view gave each thread the element it
+        # reads under the result's tiles. The input still has the old one.
+        resolved = ctx.env.get(node) if leaf_resolver is None else None
         return resolved if isinstance(resolved, ast.AST) else None
 
     if node.target in (
@@ -1764,7 +1832,11 @@ def codegen_cute_reshape(ctx: LoweringContext, node: Node) -> object:
     input_shape = _get_tile_shape(input_val, env, config)
     output_shape = _get_tile_shape(output_val, env, config)
 
-    if input_shape == output_shape and isinstance(tensor, ast.AST):
+    if isinstance(tensor, ast.AST) and (
+        input_shape == output_shape or renamed_tile_dims(env, node, config)
+    ):
+        # A view that renames a tile dim got its input exchanged between
+        # threads (check_pointwise_rebound_block_ids).
         return tensor
 
     source_node = shape_chain.node if shape_chain is not None else node.args[0]
@@ -1830,7 +1902,7 @@ def codegen_cute_reshape(ctx: LoweringContext, node: Node) -> object:
         assert isinstance(tensor, ast.AST)
         return tensor
 
-    dtype_str = env.backend.dtype_str(input_val.dtype)
+    dtype_str = _tile_smem_storage(input_val.dtype)
 
     smem_ptr = df.new_var("reshape_smem_ptr")
     smem = df.new_var("reshape_smem")
@@ -1863,9 +1935,19 @@ def codegen_cute_reshape(ctx: LoweringContext, node: Node) -> object:
     if not isinstance(tensor, ast.AST):
         raise TypeError(f"Expected AST for CuTe reshape input, got {type(tensor)}")
     ctx.cg.add_statement(statement_from_string(f"{input_name} = {{_inp}}", _inp=tensor))
-    ctx.cg.add_statement(statement_from_string(f"{smem}[{src_flat}] = {input_name}"))
+    mask, read_mask = _tile_smem_masks(ctx.cg, src_flat, output_flat)
+    value = _tile_smem_value(input_val.dtype, expr_from_string(input_name))
+    stage = statement_from_string(f"{smem}[{src_flat}] = {{value}}", value=value)
+    for stmt in _tile_smem_store(mask, [stage]):
+        ctx.cg.add_statement(stmt)
     ctx.cg.add_statement(statement_from_string("cute.arch.sync_threads()"))
-    ctx.cg.add_statement(statement_from_string(f"{result} = {smem}[{output_flat}]"))
+    read = _tile_smem_load(
+        read_mask,
+        dtype_str,
+        f"{smem}[{output_flat}]",
+        predicate=input_val.dtype is torch.bool,
+    )
+    ctx.cg.add_statement(statement_from_string(f"{result} = {read}"))
 
     return expr_from_string(result)
 
@@ -1926,88 +2008,6 @@ def codegen_cute_permute(ctx: LoweringContext, node: Node) -> object:
         if fused_expr is not None:
             return fused_expr
     raise TypeError(f"Unresolved CuTe permute of a virtual shape chain: {node}")
-
-
-def rebound_block_dims(
-    env: CompileEnvironment,
-    config: Config | None,
-    value: torch.Tensor,
-    consumer_sizes: Sequence[int | torch.SymInt],
-    consumer_block_ids: Sequence[int | None],
-    *,
-    pointwise_placement: bool,
-) -> list[tuple[int, int, int]]:
-    """Dims of ``value`` that a consumer binds to a different block id.
-
-    ``consumer_sizes`` / ``consumer_block_ids`` describe the consumer's dims
-    (the dims of a pointwise op's result, the tiles of a store subscript).
-    Helion's tiles are positional arrays: an operand of the consumer's rank
-    is right-aligned (``PointwiseLowering._check_block_broadcast_compatibility``)
-    and a store or atomic value is right-aligned whatever its rank
-    (``tl.store`` / ``tl.atomic_*`` receive it unexpanded), so the consumer
-    reads the element at the same *position*.  A pointwise operand of another
-    rank is placed as a PointwiseLowering reads it (``pointwise_placement``).
-    A lower-rank one is placed as ``TileDispatch.broadcast_expand_dims``
-    places it: every source dim is matched to a result dim, a tile dim to the
-    one with its canonical block id, a non-tile dim to an unused non-tile dim
-    of equal size or else the last unused dim, and the source dims then
-    occupy the matched positions *in order* (the expansion only inserts
-    ``None``, it never permutes), so ``b[tile1, tile0]`` meets a
-    ``[tile0, tile1, tile2]`` result positionally while ``b[tile1]`` is its
-    middle-dim broadcast.  A higher-rank one is the input of a reduction over
-    extent-1 dims, which inductor lowers element-wise; it meets the result
-    without the reduced dims (``size1_reduction_positions``).
-
-    The SIMT lowering keeps each thread's element by block-id coordinates, so
-    a dim bound to another block id must be exchanged between threads (or the
-    program refused).  Each such dim comes back as
-    ``(value_dim, value_block_id, consumer_block_id)``.
-    Dims that are not block ids (static extents; a reduction dim is a block
-    id here, cute pads factory tensors so every slice gets one) or that
-    broadcast (stride 0, or a block whose extent under ``config`` is 1, on
-    either side) bind nothing; without a ``config`` every block may be wider
-    than 1.  A dim bound to a block id already on another axis of the same
-    tensor is rejected earlier (``check_repeated_block_ids``).
-    """
-    consumer_canonical = [
-        None if block_id is None else env.canonical_block_id(block_id)
-        for block_id in consumer_block_ids
-    ]
-    positions = operand_positions(
-        env,
-        value,
-        consumer_sizes,
-        consumer_block_ids,
-        pointwise_placement=pointwise_placement,
-    )
-    rebound: list[tuple[int, int, int]] = []
-    for dim, size in enumerate(value.shape):
-        position = positions[dim]
-        if position < 0 or value.stride(dim) == 0:
-            continue
-        block_id = env.get_block_id(size)
-        if block_id is None or (
-            config is not None and _resolve_tile_extent(size, env, config) == 1
-        ):
-            continue
-        consumer_block_id = consumer_block_ids[position]
-        if consumer_block_id is None or (
-            config is not None and block_extent(env, config, consumer_block_id) == 1
-        ):
-            continue
-        if env.canonical_block_id(block_id) != consumer_canonical[position]:
-            rebound.append((dim, block_id, consumer_block_id))
-    return rebound
-
-
-def tensor_dim_block_ids(
-    env: CompileEnvironment, sizes: Sequence[int | torch.SymInt]
-) -> list[int | None]:
-    """The block id each of ``sizes`` names, ``None`` for non-block extents."""
-    return [
-        env.get_block_id(size) if isinstance(size, torch.SymInt) else None
-        for size in sizes
-    ]
 
 
 def _subscript_slot_dims(
@@ -2144,36 +2144,6 @@ def describe_rebound_block_dims(rebound: Sequence[tuple[int, int, int]]) -> str:
     )
 
 
-def _fx_subscript_dims(
-    tensor: torch.Tensor, index: Sequence[object]
-) -> tuple[list[int | torch.SymInt], list[int | None]]:
-    """The dims of ``tensor[index]`` and the block id of each tile dim, from
-    the traced index alone (a slice's block is only resolved at codegen)."""
-    env = CompileEnvironment.current()
-    sizes: list[int | torch.SymInt] = []
-    block_ids: list[int | None] = []
-    tensor_dim = 0
-    for idx in index:
-        if idx is None:
-            sizes.append(1)
-            block_ids.append(None)
-            continue
-        if isinstance(idx, torch.SymInt):
-            # A scalar index, of a block or not, is no dim of the value
-            # (``block_scalar_origin``).
-            if is_block_size_index(idx):
-                sizes.append(idx)
-                block_ids.append(env.get_block_id(idx))
-        elif isinstance(idx, torch.Tensor):
-            sizes.extend(idx.shape)
-            block_ids.extend(tensor_dim_block_ids(env, idx.shape))
-        elif isinstance(idx, slice) and tensor_dim < tensor.ndim:
-            sizes.append(compute_slice_size(idx, tensor.shape[tensor_dim]))
-            block_ids.append(None)
-        tensor_dim += 1
-    return sizes, block_ids
-
-
 def rectangular_tile_block_ids(
     graphs: Sequence[GraphInfo], *, exchanges: bool
 ) -> set[int]:
@@ -2234,76 +2204,13 @@ def rectangular_tile_block_ids(
 
 def kernel_may_rebind_block_ids(graphs: Sequence[GraphInfo]) -> bool:
     """Whether some consumer in ``graphs`` may bind an operand dim to another
-    block id (an exchange, ``rebound_block_dims``), whatever the config: a
-    pointwise op or one of ``REBOUND_CHECK_TARGETS`` against its operands, a
-    store or atomic against its value, a load or store against its mask."""
-    from ...language.atomic_ops import ATOMIC_OPS
-    from ...language.memory_ops import load
-    from ...language.memory_ops import store
-
+    block id, whatever the config (``node_may_rebind_block_ids``)."""
     env = CompileEnvironment.current()
-
-    def rebinds(
-        value: object,
-        sizes: Sequence[int | torch.SymInt],
-        block_ids: Sequence[int | None],
-        pointwise_placement: bool,
-    ) -> bool:
-        return (
-            isinstance(value, torch.Tensor)
-            and value.ndim > 0
-            and bool(
-                rebound_block_dims(
-                    env,
-                    None,
-                    value,
-                    sizes,
-                    block_ids,
-                    pointwise_placement=pointwise_placement,
-                )
-            )
-        )
-
-    for graph_info in graphs:
-        for node in graph_info.graph.nodes:
-            if node.op != "call_function":
-                continue
-            target = node.target
-            args = map_arg(node.args, lambda arg: arg.meta.get("val"))
-            if target is load or target is store or target in ATOMIC_OPS:
-                tensor, index = args[0], args[1]
-                if not isinstance(tensor, torch.Tensor) or not isinstance(
-                    index, (list, tuple)
-                ):
-                    continue
-                sizes, block_ids = _fx_subscript_dims(tensor, index)
-                checked = (args[2],) if target is load else args[2:4]
-                if any(rebinds(arg, sizes, block_ids, False) for arg in checked):
-                    return True
-                continue
-            if not (
-                target in REBOUND_CHECK_TARGETS
-                or (
-                    isinstance(target, torch._ops.OpOverload)
-                    and torch.Tag.pointwise in target.tags
-                )
-            ):
-                continue
-            consumer = rebound_consumer_dims(node)
-            if consumer is None or not consumer[0]:
-                continue
-            sizes, pointwise_placement = consumer
-            block_ids = tensor_dim_block_ids(env, sizes)
-            if target is torch.ops.aten.gather.default:
-                gather_dim = node.args[1] if len(node.args) > 1 else node.kwargs["dim"]
-                assert isinstance(gather_dim, int)
-                block_ids[gather_dim % len(block_ids)] = None
-            if any(
-                rebinds(operand.meta.get("val"), sizes, block_ids, pointwise_placement)
-                for operand in rebound_operands(node)
-            ):
-                return True
-    return False
+    return any(
+        node_may_rebind_block_ids(env, node)
+        for graph_info in graphs
+        for node in graph_info.graph.nodes
+    )
 
 
 def check_pointwise_rebound_block_ids(
@@ -2319,7 +2226,7 @@ def check_pointwise_rebound_block_ids(
     ``torch.where(c, t, t.T)``, ``hl.join(t, t.T)``, an inline asm or tuple
     reduce over ``t`` and ``t.T``, ``torch.gather(t, 1, idx.T)``, or a
     lower-rank pointwise operand whose tile dims are in another order than
-    the result's).
+    the result's), and a view that renames a tile dim (``renamed_tile_dims``).
 
     The op needs the operand element held by another thread; the SIMT
     lowering combines each thread's own scalars.  For a PointwiseLowering
@@ -2356,6 +2263,7 @@ def check_pointwise_rebound_block_ids(
             or node.target not in REBOUND_CHECK_TARGETS
         )
     )
+    renamed = renamed_tile_dims(env, node, config)
     pending: list[tuple[Node, torch.Tensor, list[tuple[int, int, int]]]] = []
     for operand in rebound_operands(node):
         if only_operands is not None and operand not in only_operands:
@@ -2363,7 +2271,7 @@ def check_pointwise_rebound_block_ids(
         operand_val = operand.meta.get("val")
         if not isinstance(operand_val, torch.Tensor):
             continue
-        rebound = rebound_block_dims(
+        rebound = renamed or rebound_block_dims(
             env,
             config,
             operand_val,
@@ -2789,14 +2697,8 @@ def codegen_cute_rebound_exchange(
     numel = 1
     for extent in value_shape:
         numel *= extent
-    if value_val.dtype is torch.bool:
-        storage = "cutlass.Uint8"
-        staged_value = expr_from_string(
-            "cutlass.Uint8(1) if {value} else cutlass.Uint8(0)", value=value
-        )
-    else:
-        storage = env.backend.dtype_str(value_val.dtype)
-        staged_value = value
+    storage = _tile_smem_storage(value_val.dtype)
+    staged_value = _tile_smem_value(value_val.dtype, value)
     smem_ptr = df.new_var("rebind_smem_ptr")
     smem = df.new_var("rebind_smem")
     staged = df.new_var("rebind_staged")
@@ -2823,21 +2725,10 @@ def codegen_cute_rebound_exchange(
     )
     cg.add_statement(statement_from_string("cute.arch.sync_threads()"))
     read = f"{smem}[{_flat_index_from_coords(read_coords, value_shape)}]"
-    if value_val.dtype is torch.bool:
-        cg.add_statement(
-            statement_from_string(
-                f"{result} = ({read} != cutlass.Uint8(0)) if {reads} "
-                "else cutlass.Boolean(False)"
-            )
-        )
-    else:
-        # The element read has the buffer's DSL type only up to signedness
-        # (a Uint8 buffer reads Int8); both branches need the storage type.
-        cg.add_statement(
-            statement_from_string(
-                f"{result} = {storage}({read}) if {reads} else {storage}(0)"
-            )
-        )
+    loaded = _tile_smem_load(
+        reads, storage, read, predicate=value_val.dtype is torch.bool
+    )
+    cg.add_statement(statement_from_string(f"{result} = {loaded}"))
     # Unconditional: an enclosing device or persistent loop runs the consumer
     # again and must not overwrite the buffer before every read of it.
     cg.add_statement(statement_from_string("cute.arch.sync_threads()"))

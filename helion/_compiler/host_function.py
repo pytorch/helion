@@ -78,8 +78,62 @@ class _ScalarReferenceAnalysis(PythonReferenceAnalysis):
     # pyrefly: ignore [bad-override]
     def trunc_to_int(x: float, dtype: torch.dtype) -> int:
         # The inherited implementation returns a SymPy integer even for a
-        # concrete selection; code generation requires a Python scalar.
-        return int(x)
+        # concrete selection, where code generation requires a Python scalar.
+        # torch.sym_int gives that for a number, and keeps a SymFloat or an
+        # FX proxy symbolic for the Dynamo capture's rebuilds.
+        return torch.sym_int(x)
+
+    @staticmethod
+    def piecewise(*pairs: tuple[object, object]) -> object:
+        # Piecewise((e1, c1), ..., (en, True)) is sym_ite(c1, e1, sym_ite(...)).
+        # An int argument remaps to a Python scalar: a concrete condition
+        # selects its arm, and either arm can be a Python scalar.
+        result = pairs[-1][0]
+        for expr, cond in reversed(pairs[:-1]):
+            if isinstance(cond, bool):
+                result = expr if cond else result
+            else:
+                result = _sym_ite(typing.cast("torch.SymBool", cond), expr, result)
+        return result
+
+
+# torch's reference analysis has no handler for these functions. torch._sym_cos
+# and its like compute them for a number, a SymFloat or an FX proxy, as its
+# handler for sqrt does: what a rebuild of an expression needs.
+for _function in ("acos", "asin", "atan", "cos", "cosh", "sin", "sinh", "tan", "tanh"):
+    setattr(
+        _ScalarReferenceAnalysis,
+        _function,
+        staticmethod(getattr(torch, f"_sym_{_function}")),
+    )
+
+
+def _sym_ite(cond: torch.SymBool, then: object, other: object) -> object:
+    """``torch.sym_ite`` with arms of which one may be a Python scalar and
+    the other symbolic (a SymInt, SymFloat or SymBool, or an FX proxy)."""
+    if isinstance(then, (int, float)) != isinstance(other, (int, float)):
+        if type(then) is int or type(other) is int:
+            # torch.sym_ite needs arms of one type, and so does torch when it
+            # rebuilds a size from its expression (runtime asserts): select
+            # with a 0 or 1 instead.
+            then, other = typing.cast(
+                "tuple[torch.SymInt, torch.SymInt]", (then, other)
+            )
+            return other + (then - other) * torch.sym_ite(cond, 1, 0)
+        then, other = _symbolic_like(then, other), _symbolic_like(other, then)
+    return torch.sym_ite(cond, then, other)
+
+
+def _symbolic_like(value: object, other: object) -> object:
+    """A float or bool ``value`` as a symbolic scalar of the kind of ``other``
+    where ``other`` is symbolic."""
+    if not isinstance(value, (int, float)):
+        return value
+    symbolic = typing.cast("torch.SymFloat", other)
+    if isinstance(value, bool):
+        same = symbolic == symbolic
+        return same if value else torch.sym_not(same)
+    return symbolic - symbolic + value
 
 
 class GlobalImport(NamedTuple):
@@ -413,6 +467,13 @@ class CompilerState:
     # or a method that does (``b.add_(1)``).  In eager mode a second name of the
     # tensor sees that.  Known once the device code is traced.
     updates_in_place: bool = False
+    # Whether two names of the kernel can have one variable where a loop or a branch
+    # changes only one of them: with an update in place, and with a ``while`` loop that
+    # reads a tensor by two names (KNOWN_GAPS.md, loop-beside-an-update-in-place and
+    # second-holder-reads-the-rebound-value).  Nothing may tell the old value of a loop
+    # from the new one there: alone, a repair of one read breaks kernels in which two
+    # such errors cancel.  Known once the device code is traced.
+    names_share_variables: bool = False
     # Copies (``clone``) that the tracer makes, not the kernel
     # (``WalkDeviceAST._start_apart``).
     tracer_copies: set[torch.UntypedStorage] = dataclasses.field(default_factory=set)

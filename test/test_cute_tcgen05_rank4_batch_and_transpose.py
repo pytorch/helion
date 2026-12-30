@@ -428,6 +428,10 @@ def test_terminal_transpose_store_codegen_and_guards() -> None:
             "cutlass.select_(cutlass.Int32(out_size_0) < cutlass.Int32(300), "
             "cutlass.Int32(out_size_0), cutlass.Int32(300))"
         ) in c_sym_pad
+        # Only the bounds are clamped. The coordinates run over the 512 x 300
+        # product: with CuTe DSL 4.9.0, tiles past the end of a select_ of two
+        # known extents get the coordinates of tile 0.
+        assert "cute.make_identity_tensor((512, 300))" in c_sym_pad
 
         # Non-transposed symbolically padded output also declines D TMA and
         # clamps SIMT bounds to ``min(runtime_dim, loop_extent)``.
@@ -441,6 +445,7 @@ def test_terminal_transpose_store_codegen_and_guards() -> None:
             "cutlass.select_(cutlass.Int32(out_size_0) < cutlass.Int32(512), "
             "cutlass.Int32(out_size_0), cutlass.Int32(512))"
         ) in c_nt_pad
+        assert "cute.make_identity_tensor((512, 300))" in c_nt_pad
 
         # Exact row-major cast-only and unary-epilogue transposed stores
         # (non-square M=256 != N=384) take the transposed D TMA store.
@@ -549,6 +554,32 @@ def _rank4_gqa_pv_ragged(p: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
             )
         out[tile_b.begin, tile_g.begin, tile_m, tile_n] = acc.to(out.dtype)
     return out.view(p.size(0), p.size(1), d)
+
+
+@helion.kernel(static_shapes=True, backend="cute", autotune_effort="none")
+def _one_x_for_all_heads(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    m, k = x.size()
+    h, n, _ = w.size()
+    out = torch.empty([h, m, n], dtype=x.dtype, device=x.device)
+    for tile_h, tile_m, tile_n in hl.tile([h, m, n], block_size=[1, None, None]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], w[tile_h.begin, tile_n, tile_k].T)
+        out[tile_h.begin, tile_m, tile_n] = acc.to(out.dtype)
+    return out
+
+
+def test_one_x_of_a_batch_gets_one_config_by_rows_and_by_columns() -> None:
+    # The threads used to copy an x by columns, for tiles of [64, 16, 16].
+    x = torch.empty(512, 256, dtype=torch.bfloat16)
+    w = torch.empty(8, 512, 256, dtype=x.dtype)
+    by_columns = torch.empty(256, 512, dtype=x.dtype).T
+    with gb300_target(), forbid_cuda_work():
+        bound = _one_x_for_all_heads._bind_isolated((by_columns, w))
+        rows = _one_x_for_all_heads._bind_isolated((x, w))
+        default = bound.config_spec.default_config()
+        assert default == rows.config_spec.default_config()
+        assert "'a_k_major': False" in bound.to_code(default)
 
 
 def test_ragged_batched_one_cta_persistent_seeds_and_codegen() -> None:

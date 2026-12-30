@@ -31,6 +31,8 @@ from .cute_reshape import _current_flat_index_for_value
 from .cute_reshape import _flat_index_from_coords
 from .cute_reshape import _get_dim_local_coord
 from .cute_reshape import _get_tile_shape
+from .cute_reshape import _tile_smem_masks
+from .cute_reshape import _tile_smem_store
 from .cute_reshape import resolve_cute_shape_chain_value
 from .indexing import CuteShapeChainView
 
@@ -459,14 +461,19 @@ def codegen_cute_tile_argreduce(
             f"{valid_smem} = cute.make_tensor({valid_smem_ptr}, ({input_numel},))"
         )
     )
-    ctx.cg.add_statement(
-        statement_from_string(f"{smem}[{input_flat}] = {{value}}", value=stored_value)
+    mask, read_mask = _tile_smem_masks(ctx.cg, input_flat, output_flat)
+    stage = statement_from_string(
+        f"{smem}[{input_flat}] = {{value}}", value=stored_value
     )
-    ctx.cg.add_statement(
-        statement_from_string(f"{valid_smem}[{input_flat}] = {stored_valid}")
-    )
+    valid = statement_from_string(f"{valid_smem}[{input_flat}] = {stored_valid}")
+    for stmt in _tile_smem_store(mask, [stage, valid]):
+        ctx.cg.add_statement(stmt)
     ctx.cg.add_statement(statement_from_string("cute.arch.sync_threads()"))
     scan_ready = _argreduce_scan_ready_expr(ctx.cg, input_val, dim)
+    if read_mask is not None:
+        scan_ready = (
+            read_mask if scan_ready is None else f"{read_mask} and ({scan_ready})"
+        )
     start_expr = "cutlass.Int32(0)"
     stride_expr = "cutlass.Int32(1)"
     extent = input_numel

@@ -26,6 +26,7 @@ from helion._testing.cute_folded_attention import folded_paged_attention
 from helion._testing.cute_paged_v_lag import paired_v_lag_bound
 from helion._testing.cute_paged_v_lag import without_paired_head
 from helion._testing.cute_paged_v_lag import without_retirement_seeds
+from helion._testing.cute_source import transform_kernel
 from helion.autotuner.config_fragment import EnumFragment
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.differential_evolution import DifferentialEvolutionSearch
@@ -151,6 +152,36 @@ def _args(query_len: int = 5, variant: str = "plain") -> tuple[object, ...]:
 def _bound(query_len: int = 5, variant: str = "plain") -> BoundKernel:
     with cpu_render_target(fake_device_sm_count=148):
         return cpu_bind(folded_paged_attention, _args(query_len, variant))
+
+
+class _QueryBesideTheProduct(ast.NodeTransformer):
+    """Loads the query where the product reads it, not ahead of the loop over pages."""
+
+    changed = 0
+
+    def visit_Call(self, node: ast.Call) -> ast.AST:
+        if ast.unparse(node) != "hl.dot(q, key.T)":
+            return self.generic_visit(node)
+        self.changed += 1
+        loaded = "hl.dot(query_storage[query_address], key.T)"
+        return ast.parse(loaded, mode="eval").body
+
+
+def test_a_query_that_the_product_alone_reads_keeps_the_program() -> None:
+    # The query's addresses come from an index map.  The tensor-memory mode looks at
+    # how products read a load only where rows are picked.
+    transform = _QueryBesideTheProduct()
+    kernel = transform_kernel(
+        folded_paged_attention,
+        transform,
+        name="query_beside_the_product",
+        filename="<helion_query_beside_the_product>",
+    )
+    assert transform.changed == 1
+    with cpu_render_target(fake_device_sm_count=148):
+        bound = cpu_bind(kernel, _args())
+    facts = bound.config_spec.cute_mma_dag_facts
+    assert facts is not None and facts.tcgen05 is not None
 
 
 def _config(

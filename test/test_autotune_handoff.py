@@ -847,14 +847,28 @@ class TestAutotuneHandoff(unittest.TestCase):
                 )
                 inherited = []
 
+                class Entry:
+                    __slots__ = ()
+
+                    def __call__(self) -> None:
+                        pass
+
+                fn = Entry()
+                backend = SimpleNamespace(generated_source_hash=lambda fn: None)
+
                 class Confirmation(_Provider):
                     def __init__(self, **kwargs):
-                        inherited.append(_BASELINE_FAULTS.get())
+                        parent, faults = _BASELINE_FAULTS.get()
+                        # Every fresh baseline must still reject the callable.
+                        alias = _config(3 + len(inherited))
+                        assert faults.matches(alias, fn, backend)
+                        inherited.append((parent, faults))
                         super().__init__(**kwargs)
 
                 class Trial(_Search):
                     def _autotune(self) -> Config:
                         self._faulted.configs.add(_config(1))
+                        self._faulted.remember(fn, backend)
                         return super()._autotune()
 
                 original = _Search(kernel, [], provider_cls=Confirmation)
@@ -868,6 +882,7 @@ class TestAutotuneHandoff(unittest.TestCase):
                 for parent, record in inherited:
                     self.assertIs(parent, kernel)
                     self.assertIn(_config(1), record.configs)
+                    self.assertFalse(record.matches(_config(99), fn, backend))
                 self.assertIsNone(original._faulted)
 
         check(False)

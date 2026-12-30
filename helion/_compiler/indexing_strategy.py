@@ -375,6 +375,10 @@ class _ContiguousIntegerTensorIndex(NamedTuple):
     """A one-dimensional step-one iota translated by scalar terms."""
 
     extent: int | torch.SymInt
+    # That of the iota itself: an int64 index can be an int32 iota that is widened.
+    iota_dtype: torch.dtype
+    # Whether scalars are added to an int32 iota ahead of that.
+    widens_a_sum: bool
     base_terms: tuple[tuple[int, object], ...]
     # For each term, the dtype of the index vector that the term is added to
     # or subtracted from. PyTorch computes in it: a 0-d tensor does not widen
@@ -1923,9 +1927,10 @@ def _contiguous_integer_tensor_index(
 
     from ..language import view_ops
 
-    index_dtype = index.dtype
+    index_dtype = iota_dtype = index.dtype
 
     def visit(value: object) -> tuple[tuple[int, object, torch.dtype], ...] | None:
+        nonlocal iota_dtype
         value = _unwrap_subgraph_placeholder(value)
         if not isinstance(value, torch.fx.Node):
             return None
@@ -1943,6 +1948,7 @@ def _contiguous_integer_tensor_index(
             if value.kwargs.get("step", 1) != 1:
                 return None
             start = value.kwargs.get("start", 0)
+            iota_dtype = dtype
             return () if start == 0 else ((1, start, dtype),)
         if value.target in (
             torch.ops.aten.add.Tensor,
@@ -1990,10 +1996,13 @@ def _contiguous_integer_tensor_index(
     extent = index.size(0)
     if terms is None or not isinstance(extent, (int, torch.SymInt)):
         return None
+    term_dtypes = tuple(dtype for _, _, dtype in terms)
     return _ContiguousIntegerTensorIndex(
         extent,
+        iota_dtype,
+        index_dtype == torch.int64 and torch.int32 in term_dtypes,
         tuple((sign, term) for sign, term, _ in terms),
-        tuple(dtype for _, _, dtype in terms),
+        term_dtypes,
     )
 
 
@@ -2177,13 +2186,33 @@ def _contiguous_integer_tensor_index_base(
     # dtype of the vector it is added to, as it does in the index: a wider
     # scalar wraps to it, and two int8 scalars beside an int32 range are
     # summed in int32 (Triton would add them in int8).
+    #
+    # The sum starts at the range's first element: 0, or in the rolled loop of
+    # its reduction dim the chunk that the iteration has. There each term is cast,
+    # as the index can wrap from one chunk to the next. With
+    # ``rows = hl.arange(x[:, t].size(0))``, part[rows - 32, t] is
+    #     index_0 = tl.cast(roffset_1, tl.int32) - tl.cast(32, tl.int32)
+    #     part_desc.load([index_0, offset_0])
+    # (``proves_multiple`` of the terms alone still answers for the sum: a chunk
+    # is a box, a power of two that is 16 bytes or more in the contiguous dim.)
+    # An int32 sum that is widened keeps the box that it has outside the loop,
+    # which is still wrong: part[(rows + 16).to(torch.int64), t] loads the rows of
+    # the first chunk in every pass. But it can wrap inside a chunk, and no box
+    # holds the rows then: (rows + 2147483636).to(torch.int64) - 2147483648 is
+    # below 0 in every row. The box of its second chunk would start at -4 and end
+    # at 3, and lanes 4 to 7 would read about 2**32 rows before the tensor.
     result: ast.AST = ast.Constant(value=0)
+    block = state.codegen.range_reduction_block(info.extent)
+    offset = "0" if block is None else state.codegen.offset_var(block)
+    rolled = offset != "0" and not info.widens_a_sum
+    if rolled:
+        result = cast_ast(expr_from_string(offset), info.iota_dtype)
     for (sign, value), dtype in zip(info.base_terms, info.term_dtypes, strict=True):
         term = scalar_ast(value)
         if term is None:
             return None
         fake = value.meta.get("val") if isinstance(value, torch.fx.Node) else None
-        if isinstance(fake, torch.Tensor) and fake.dtype != dtype:
+        if rolled or (isinstance(fake, torch.Tensor) and fake.dtype != dtype):
             term = cast_ast(term, dtype)
         result = expr_from_string(
             "({result} + {term})" if sign == 1 else "({result} - {term})",
@@ -5532,6 +5561,14 @@ class SubscriptIndexing(NamedTuple):
         storage_offset = fake_value.storage_offset()
 
         if not isinstance(storage_offset, int):
+            return False
+        # A symbolic layout has no storage length to compare. Asking for one
+        # would guard ``numel == 0`` at the hints: at the placeholder sizes
+        # of an Inductor lowering, a tensor of ``m - n`` elements is empty,
+        # and the guard would make the trace take ``m`` for ``n``.
+        if not all(
+            isinstance(v, int) for v in (*fake_value.shape, *fake_value.stride())
+        ):
             return False
 
         try:

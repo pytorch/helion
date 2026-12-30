@@ -15,6 +15,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 from typing import cast
 
+import torch
+
 from .. import target_facts
 from ..dense_aligned_n import TILE_N_KEY
 from ..epilogue_fanout import FANOUT_CONFIG_KEY
@@ -126,8 +128,6 @@ from . import surface
 from .knobs import _stored_block_n
 
 if TYPE_CHECKING:
-    import torch
-
     from ..pipeline_smem import Tcgen05PipelineSmemFacts
 
 
@@ -2961,9 +2961,14 @@ def max_ab_stages_that_fit(
     # epilogue rowvecs beside 1024-byte-aligned sD), cross-check against the
     # exact pipeline SMEM model.
     cap = max(1, min(max_from_budget, hard_cap))
-    if (
-        a_source_tmem or state.a_side_k_reduction
-    ) and state.pipeline_smem_facts is not None:
+    # Widening stores can also exceed the default reserve. For example,
+    # make_smem_layout_epi(Float64, ..., (128, 64), 2) needs 128 KiB
+    # before the first AB stage, including in a flat split-K kernel.
+    if state.pipeline_smem_facts is not None and (
+        a_source_tmem
+        or state.a_side_k_reduction
+        or state.pipeline_smem_facts.output_dtype_bytes > torch.float32.itemsize
+    ):
         facts = state.pipeline_smem_facts
         # ``paired_pipeline_tile_modeled`` / ``one_cta_pipeline_tile_modeled``
         # model ``c_stages in (2, 4)``: price ``c_stages=3`` conservatively as

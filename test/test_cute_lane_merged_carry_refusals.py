@@ -10,6 +10,8 @@ lanes, so the backend refuses them.
 
 from __future__ import annotations
 
+import contextlib
+
 import pytest
 import torch
 
@@ -17,6 +19,7 @@ import helion
 from helion import exc
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion.autotuner import BooleanFragment
 import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
@@ -155,7 +158,227 @@ def _exp_or_one_then_one(x: torch.Tensor, beta: float) -> torch.Tensor:
     return out
 
 
-def _code(fn: object, args: tuple[torch.Tensor, ...], config: helion.Config) -> str:
+def _part_of_the_pass_before(x: torch.Tensor) -> torch.Tensor:
+    m, n = x.shape
+    bn = hl.register_block_size(8, 32)
+    out = torch.zeros_like(x)
+    for tile_m in hl.tile(m):
+        part = hl.zeros([tile_m, bn // 2])
+        for tile_n in hl.tile(2 * n, block_size=bn):
+            places = tile_n.begin // 2 + hl.arange(bn // 2)
+            out[tile_m, places] = part
+            part = x[tile_m, places]
+    return out
+
+
+def _half_of_the_pass_before(x: torch.Tensor) -> torch.Tensor:
+    m, n = x.shape
+    bn = hl.register_block_size(8, 32)
+    out = torch.zeros_like(x)
+    for tile_m in hl.tile(m):
+        half = hl.zeros([tile_m, bn // 2])
+        for tile_n in hl.tile(n, block_size=bn):
+            out[tile_m, tile_n.begin // 2 + hl.arange(bn // 2)] = half
+            half, _ = hl.split(x[tile_m, tile_n].reshape([tile_m, bn // 2, 2]))
+    return out
+
+
+def _part_of_its_own_pass(x: torch.Tensor) -> torch.Tensor:
+    m, n = x.shape
+    bn = hl.register_block_size(8, 32)
+    out = torch.zeros_like(x)
+    for tile_m in hl.tile(m):
+        part = hl.zeros([tile_m, bn // 2])
+        for tile_n in hl.tile(2 * n, block_size=bn):
+            places = tile_n.begin // 2 + hl.arange(bn // 2)
+            part = x[tile_m, places] + 1
+            out[tile_m, places] = part
+    return out
+
+
+def _part_of_either_arm(x: torch.Tensor, flag: int) -> torch.Tensor:
+    """The branch takes ``part``, but no arm reads it."""
+    m, n = x.shape
+    bn = hl.register_block_size(8, 32)
+    out = torch.zeros_like(x)
+    for tile_m in hl.tile(m):
+        part = hl.zeros([tile_m, bn // 2])
+        for tile_n in hl.tile(2 * n, block_size=bn):
+            places = tile_n.begin // 2 + hl.arange(bn // 2)
+            if flag > 0:
+                part = x[tile_m, places] + 1
+            else:
+                part = x[tile_m, places] + 2
+            out[tile_m, places] = part
+    return out
+
+
+def _part_of_one_arm(x: torch.Tensor, flag: int) -> torch.Tensor:
+    """The other arm hands on the value of the pass before, which nothing reads."""
+    m, n = x.shape
+    bn = hl.register_block_size(8, 32)
+    out = torch.zeros_like(x)
+    for tile_m in hl.tile(m):
+        part = hl.zeros([tile_m, bn // 2])
+        for tile_n in hl.tile(2 * n, block_size=bn):
+            places = tile_n.begin // 2 + hl.arange(bn // 2)
+            if flag > 0:
+                part = x[tile_m, places] + 1
+                out[tile_m, places] = part
+    return out
+
+
+def _part_of_the_arm_taken(x: torch.Tensor, flag: int) -> torch.Tensor:
+    """With blocks of 8 no pass reads what the one before gave."""
+    m, n = x.shape
+    bn = hl.register_block_size(8, 32)
+    out = torch.zeros_like(x)
+    for tile_m in hl.tile(m):
+        part = hl.zeros([tile_m, bn // 2])
+        for tile_n in hl.tile(2 * n, block_size=bn):
+            places = tile_n.begin // 2 + hl.arange(bn // 2)
+            if tile_n.block_size == 8:
+                part = x[tile_m, places] + 1
+            else:
+                part = part + 2
+            out[tile_m, places] = part
+    return out
+
+
+def _part_of_an_inner_loop(x: torch.Tensor, flag: int) -> torch.Tensor:
+    m, n = x.shape
+    bn = hl.register_block_size(8, 32)
+    out = torch.zeros_like(x)
+    for tile_m in hl.tile(m):
+        part = hl.zeros([tile_m, bn // 2])
+        for tile_n in hl.tile(2 * n, block_size=bn):
+            places = tile_n.begin // 2 + hl.arange(bn // 2)
+            for _ in hl.grid(2):
+                part = x[tile_m, places] + 1
+            out[tile_m, places] = part
+    return out
+
+
+def _part_in_an_outer_loop(x: torch.Tensor, flag: int) -> torch.Tensor:
+    m, n = x.shape
+    bn = hl.register_block_size(8, 32)
+    out = torch.zeros_like(x)
+    for tile_m in hl.tile(m):
+        part = hl.zeros([tile_m, bn // 2])
+        for _ in hl.grid(3):
+            for tile_n in hl.tile(2 * n, block_size=bn):
+                places = tile_n.begin // 2 + hl.arange(bn // 2)
+                part = x[tile_m, places] + 1
+                out[tile_m, places] = part
+    return out
+
+
+def _part_of_the_outer_pass_before(x: torch.Tensor, flag: int) -> torch.Tensor:
+    """The outer loop hands on what the last pass of the inner one gave."""
+    m, n = x.shape
+    bn = hl.register_block_size(8, 32)
+    out = torch.zeros_like(x)
+    for tile_m in hl.tile(m):
+        part = hl.zeros([tile_m, bn // 2])
+        for _ in hl.grid(3):
+            for tile_n in hl.tile(2 * n, block_size=bn):
+                out[tile_m, tile_n.begin // 2 + hl.arange(bn // 2)] = part
+            for tile_n in hl.tile(2 * n, block_size=bn):
+                part = x[tile_m, tile_n.begin // 2 + hl.arange(bn // 2)]
+    return out
+
+
+def _part_of_one_outer_pass(x: torch.Tensor, flag: int) -> torch.Tensor:
+    """There is no other pass that reads what the second loop gives."""
+    m, n = x.shape
+    bn = hl.register_block_size(8, 32)
+    out = torch.zeros_like(x)
+    for tile_m in hl.tile(m):
+        part = hl.zeros([tile_m, bn // 2])
+        for _ in hl.grid(1):
+            for tile_n in hl.tile(2 * n, block_size=bn):
+                out[tile_m, tile_n.begin // 2 + hl.arange(bn // 2)] = part
+            for tile_n in hl.tile(2 * n, block_size=bn):
+                part = x[tile_m, tile_n.begin // 2 + hl.arange(bn // 2)]
+    return out
+
+
+def _part_in_a_loop_with_no_pass(x: torch.Tensor, flag: int) -> torch.Tensor:
+    m, n = x.shape
+    bn = hl.register_block_size(8, 32)
+    out = torch.zeros_like(x)
+    for tile_m in hl.tile(m):
+        for _ in hl.grid(0):
+            part = hl.zeros([tile_m, bn // 2])
+            for tile_n in hl.tile(2 * n, block_size=bn):
+                places = tile_n.begin // 2 + hl.arange(bn // 2)
+                out[tile_m, places] = part
+                part = x[tile_m, places]
+    return out
+
+
+def _part_of_a_loop_with_no_pass(x: torch.Tensor, flag: int) -> torch.Tensor:
+    m, n = x.shape
+    bn = hl.register_block_size(8, 32)
+    out = torch.zeros_like(x)
+    for tile_m in hl.tile(m):
+        part = hl.zeros([tile_m, bn // 2])
+        for tile_n in hl.tile(0, block_size=bn):
+            places = tile_n.begin // 2 + hl.arange(bn // 2)
+            out[tile_m, places] = part
+            part = x[tile_m, places]
+    return out
+
+
+def _part_that_a_while_loop_tests(x: torch.Tensor, flag: int) -> torch.Tensor:
+    m, n = x.shape
+    bn = hl.register_block_size(8, 32)
+    out = torch.zeros_like(x)
+    for tile_m in hl.tile(m):
+        part = hl.zeros([tile_m, bn // 2], dtype=torch.bool)
+        for tile_n in hl.tile(2 * n, block_size=bn):
+            places = tile_n.begin // 2 + hl.arange(bn // 2)
+            hits = hl.zeros([tile_m, bn // 2])
+            while part:
+                hits = hits + 1
+                part = hl.zeros([tile_m, bn // 2], dtype=torch.bool)
+            out[tile_m, places] = hits
+            part = x[tile_m, places] > 0
+    return out
+
+
+def _carry_in_an_arm_not_taken(x: torch.Tensor, flag: int) -> torch.Tensor:
+    m, n = x.shape
+    bn = hl.register_block_size(8, 32)
+    use_carry = hl.register_tunable("use_carry", BooleanFragment())
+    out = torch.zeros_like(x)
+    for tile_m in hl.tile(m):
+        if use_carry:
+            part = hl.zeros([tile_m, bn // 2])
+            for tile_n in hl.tile(2 * n, block_size=bn):
+                places = tile_n.begin // 2 + hl.arange(bn // 2)
+                out[tile_m, places] = part
+                part = x[tile_m, places]
+    return out
+
+
+def _part_swapped_with_another(x: torch.Tensor, flag: int) -> torch.Tensor:
+    """What a pass gives to ``other`` the next one stores."""
+    m, n = x.shape
+    bn = hl.register_block_size(8, 32)
+    out = torch.zeros_like(x)
+    for tile_m in hl.tile(m):
+        part = hl.zeros([tile_m, bn // 2])
+        other = hl.zeros([tile_m, bn // 2])
+        for tile_n in hl.tile(2 * n, block_size=bn):
+            places = tile_n.begin // 2 + hl.arange(bn // 2)
+            out[tile_m, places] = other
+            other = part
+            part = x[tile_m, places]
+    return out
+
+
+def _code(fn: object, args: tuple[object, ...], config: helion.Config) -> str:
     kernel = helion.kernel(fn, backend="cute", static_shapes=True)
     with mock_cuda_unavailable():
         return cpu_bind(kernel, args).to_code(config)
@@ -243,3 +466,40 @@ def test_an_update_the_masking_leaves_alone_is_refused() -> None:
     fill values to the sum through the mask."""
     with pytest.raises(exc.BackendUnsupported, match="padded lanes of a partial"):
         _code(_exp_or_one_then_one, (torch.empty(64, 500), 0.5), _config(4))
+
+
+def test_a_part_of_the_tile_from_the_pass_before_is_refused() -> None:
+    """A lane would store what the lane before it has just loaded."""
+    x = torch.zeros(16, 16)
+    shared, apart = (
+        helion.Config(block_sizes=[8, 8], num_threads=[threads, 8])
+        for threads in (4, 8)
+    )
+    for fn in (_part_of_the_pass_before, _half_of_the_pass_before):
+        with pytest.raises(exc.BackendUnsupported, match="a part of its own loop's"):
+            _code(fn, (x,), shared)
+        assert "for lane_" not in _code(fn, (x,), apart)
+    assert "for lane_" in _code(_part_of_its_own_pass, (x,), shared)
+    for fn in (
+        _part_of_either_arm,
+        _part_of_one_arm,
+        _part_of_the_arm_taken,
+        _part_of_an_inner_loop,
+        _part_in_an_outer_loop,
+        _part_of_one_outer_pass,
+    ):
+        assert "for lane_" in _code(fn, (x, 1), shared)
+    for fn in (_part_in_a_loop_with_no_pass, _part_of_a_loop_with_no_pass):
+        _code(fn, (x, 1), shared)
+    for fn in (
+        _part_swapped_with_another,
+        _part_of_the_outer_pass_before,
+        _part_that_a_while_loop_tests,
+    ):
+        with pytest.raises(exc.BackendUnsupported, match="a part of its own loop's"):
+            _code(fn, (x, 1), shared)
+    for use_carry in (False, True):
+        config = helion.Config(**shared.config, use_carry=use_carry)
+        refused = pytest.raises(exc.BackendUnsupported, match="a part of its own")
+        with refused if use_carry else contextlib.nullcontext():
+            _code(_carry_in_an_arm_not_taken, (x, 1), config)

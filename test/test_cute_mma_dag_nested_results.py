@@ -103,6 +103,32 @@ def test_child_loop_results_feed_parent_carries(mode: str, kind: str) -> None:
             assert source.index("cute.math.exp(") < source.index("md_c0_0_0_0 *")
 
 
+def test_a_nested_loop_without_a_tile_to_copy_ahead_has_no_prologue() -> None:
+    """``b`` starts 2 bytes past a multiple of 16, so the threads fill its tiles by the
+    element, each in its own iteration.  The outer loop still issued the inner one's
+    first tiles, of which there are none::
+
+        if 0 < md_scalar:
+            if 0 < md_scalar_1:
+            cute.arch.cp_async_commit_group()
+    """
+    args = (
+        torch.empty((64, 32), dtype=torch.bfloat16),
+        torch.empty((2, 2, 32, 65), dtype=torch.bfloat16)[..., 1:],
+        torch.empty((2,), dtype=torch.int32),
+    )
+    with cpu_target():
+        bound = cpu_bind(
+            helion.kernel(_nested_matmul, backend="cute", static_shapes=True), args
+        )
+        source = bound.to_code(
+            helion.Config(block_sizes=[64], cute_mma_dag="warp", cute_mma_dag_stages=2)
+        )
+    assert "ldg_bf16_as_f32(" in source
+    # The rows of ``a`` alone are copied ahead.
+    assert source.count("cp_async_commit_group()") == 1
+
+
 def _nested_swap(
     q: torch.Tensor, a: torch.Tensor, b: torch.Tensor, bounds: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:

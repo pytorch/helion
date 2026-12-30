@@ -171,10 +171,24 @@ def record_host_structural_facts(
     )
     # ``tcgen05_split_k`` guards only the tcgen05 tile store with its
     # last-arriver check; the knob needs a body whose only side effect is
-    # that store.
-    config_spec.tcgen05.split_k_plain_body = host_function_has_plain_store_body(
-        host_function,
-        allowed_stores=config_spec.tcgen05.dual_b_allowed_stores,
+    # that store.  In a loop of the tile loop, a CTA that is done with a pass
+    # would write the next partial sum over one that is not added up yet.
+    # A staged epilogue stores outside the check. For
+    # ``acc - acc.mean(-1)[:, None]`` a CTA with only its part of the K sum
+    # would store, too:
+    #     tcgen05_st_p2 = tcgen05_st_acc2 - tcgen05_st_r0
+    #     cute.copy(tcgen05_tma_store_atom, ...)
+    # The values are wrong. With pid_type="flat" the launch never finishes:
+    # every CTA but the last releases its accumulator twice, after it has
+    # shared its part and in the epilogue:
+    #     tcgen05_acc_pipeline.consumer_release(tcgen05_acc_consumer_state)
+    tc = config_spec.tcgen05
+    tc.split_k_plain_body = (
+        not tc.staged_epilogue
+        and not tc.product_in_a_loop
+        and host_function_has_plain_store_body(
+            host_function, allowed_stores=tc.dual_b_allowed_stores
+        )
     )
     # Split K's partial tiles store through the flat-edge TMA path only
     # (``split_k_tiles_supported``).

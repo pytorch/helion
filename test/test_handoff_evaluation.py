@@ -198,6 +198,18 @@ def test_a_case_leaves_graph_benchmarking_as_it_was(
     assert os.environ.get("HELION_BENCHMARK_CUDAGRAPH") == graph
 
 
+def test_a_case_runs_under_the_default_dtype_of_its_reference(tmp_path: Path) -> None:
+    _bundle(
+        tmp_path,
+        "import torch\ndef kernel(x):\n    return torch.ones(2)\n",
+        reference=lambda x: torch.ones(2, dtype=torch.float64),
+    )
+    job = dataclasses.replace(_job(tmp_path, repetitions=1), default_dtype="float64")
+    outcome = job()
+    assert outcome.status == "ok", outcome.error
+    assert torch.get_default_dtype() is torch.float32
+
+
 def test_undeclared_mutation_fails_despite_correct_output(tmp_path: Path) -> None:
     _bundle(
         tmp_path,

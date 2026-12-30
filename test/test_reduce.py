@@ -524,6 +524,7 @@ class TestReduce(RefEagerTestBase, TestCase):
         "Triton's tree reduction does not keep hl.reduce's left-fold order, "
         "which decides where a NaN ends up",
     )
+    @skipIfRefEager("reference folds do not include the masked rows yet")
     def test_reduce_arg_reduction_nan_rows_match_left_fold(self):
         """A comparison with a NaN is false, so each ``torch.where`` form
         keeps or drops NaNs as the left fold in ref eager mode does: a value
@@ -543,7 +544,13 @@ class TestReduce(RefEagerTestBase, TestCase):
                 indices = torch.arange(n, 0, -1, device=DEVICE).expand(16, n)
                 indices = indices.contiguous()
                 _, (values, chosen) = code_and_output(kernel, (x, indices), **config)
-                expected_values, expected_chosen = reference(x.cpu(), indices.cpu())
+                # Build the whole row explicitly. The tile kernel
+                # includes its masked zeros in both halves of the fold.
+                row, ids = x.cpu(), indices.cpu()
+                if kernel is arg_reduce_tile_dim:
+                    row = torch.nn.functional.pad(row, (0, 256 - n))
+                    ids = torch.nn.functional.pad(ids, (0, 256 - n))
+                expected_values, expected_chosen = reference(row, ids)
                 for k, combine_fn in enumerate(combines):
                     with self.subTest(
                         kernel=kernel.fn.__name__, combine_fn=combine_fn.__name__, n=n
@@ -558,6 +565,33 @@ class TestReduce(RefEagerTestBase, TestCase):
                         torch.testing.assert_close(
                             chosen[:, k].cpu(), expected_chosen[:, k]
                         )
+
+    @onlyBackends(["cute"])
+    @skipIfRefEager("reference folds do not include the masked rows yet")
+    def test_arg_reduce_tile_padding_can_supply_the_winning_index(self):
+        @helion.kernel(autotune_effort="none")
+        def arg_reduce(x, indices):
+            values = x.new_empty((x.size(0), 2, 2))
+            chosen = indices.new_empty((x.size(0), 2, 2))
+            for i, j in hl.tile(x.shape, block_size=[4, 256]):
+                pair = (x[i, j], indices[i, j])
+                values[i, j.id, 0], chosen[i, j.id, 0] = hl.reduce(
+                    argmax_combine_unpacked_fn, pair, dim=1, other=(9.0, 17)
+                )
+                values[i, j.id, 1], chosen[i, j.id, 1] = hl.reduce(
+                    argmin_keep_left_gt_fn, pair, dim=1
+                )
+            return values, chosen
+
+        x = torch.full((4, 264), 2.0, device=DEVICE)
+        indices = torch.full_like(x, 3, dtype=torch.int64)
+        values, chosen = arg_reduce(x, indices)
+        torch.testing.assert_close(
+            values, x.new_tensor([[2, 2], [9, 0]]).expand_as(values)
+        )
+        torch.testing.assert_close(
+            chosen, indices.new_tensor([[3, 3], [17, 0]]).expand_as(chosen)
+        )
 
     def test_reduce_builtin_combines_propagate_nan(self):
         """``torch.maximum``/``torch.minimum``, ``+`` and ``*`` combines turn

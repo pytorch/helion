@@ -49,8 +49,12 @@ Correctness:
     end of the bounds-checked region — the masked-load form returns a
     safe in-bounds value which we never use (the loop ends after this
     iter).
+  * Not covered: what an iter stores to the packet's own tensor.  The next
+    packet is loaded ahead of the store and misses it (KNOWN_GAPS.md,
+    ``cute-early-packet-reads-ahead-of-a-store``).  A packet with a
+    predicate rides only where the kernel never writes its tensor.
 
-The pass is conservative.  It only triggers when:
+It only triggers when:
 
   1. A top-level ``for tile_offset in range(<int>, <int>, <int>)`` loop
      containing a single inner ``for lane in range(<int>)`` loop with
@@ -63,6 +67,9 @@ The pass is conservative.  It only triggers when:
   3. The load's address expression mentions LANE_BASE.
   4. The outer-loop trip count must be > 1 (otherwise there's no second
      iter to pipeline) and the loop must not be empty.
+  5. No statement of the loop changes what LANE_BASE or the load reads (a
+     mask, a row number): the next load runs ahead of all of them
+     (``_changes``).
 
 P19 (optional gate): an opt-in heuristic restricts pipelining to
 loops whose body contains a **loop-carried scalar write** — an
@@ -101,18 +108,25 @@ from ...language._tracing_ops import _host_tensor
 from ...language.memory_ops import load
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
+from ..ast_read_writes import binding_names
 from ..device_ir import ReductionLoopGraphInfo
 from ._ast_pass_utils import _is_proven_relocatable_call
 from ._ast_pass_utils import assigned_name
+from ._ast_pass_utils import call_path_str
 from ._ast_pass_utils import names_read
 from ._ast_pass_utils import tensor_roots_may_alias
 from .fuse_two_pass_loads import _tensor_arg_roots
+from .hoist_lane_invariant_reductions import _mutation_roots
 from .packet_access import call_write_roots
+from .packet_access import fragment_writes
 from .packet_access import match_packet_access
 from .share_row_invariant_operands import _whole_slices
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Collection
+    from collections.abc import Iterable
+    from collections.abc import Set as AbstractSet
 
     from ..device_ir import DeviceIR
 
@@ -214,11 +228,18 @@ def _const_int_value(
     return None
 
 
-def _is_vec_load_call(node: ast.expr) -> bool:
+def _is_vec_load_call(node: ast.expr, predicated: AbstractSet[str]) -> bool:
     """True if ``node`` is ``cute.arch.load(<ptr>, ir.VectorType.get([V], ...))``
-    (the plain packet form; not a scalar ``cute.arch.load``)."""
+    (not a scalar ``cute.arch.load``) or, of a tensor in ``predicated``,
+    ``_cute_load_v16b_if(<ptr>, <mask>, ir.VectorType.get([V], ...))``."""
     access = match_packet_access(node)
-    return access is not None and access.kind == "packet"
+    return access is not None and (
+        access.kind == "packet"
+        or (
+            access.kind == "masked_packet"
+            and _tensor_arg_roots(access.pointer, predicated) is not None
+        )
+    )
 
 
 def _has_memory_access(node: ast.AST) -> bool:
@@ -379,23 +400,110 @@ def _dynamic_trip_hint(
     return None if entry is None else entry[0]
 
 
-def _vec_load_is_self_guarded(load_rhs: ast.expr, lane_base_name: str) -> bool:
-    """Whether the packet pointer is a select whose condition reads the lane base.
+def _vec_load_is_self_guarded(
+    load_rhs: ast.expr,
+    lane_base_name: str,
+    end: int | None,
+    constexpr_values: dict[str, int] | None,
+) -> bool:
+    """Whether the packet reads the tensor only for a chunk inside the swept
+    extent: its pointer is a select, or it has a predicate, with the chunk's own
+    bound among the terms (``LANE_BASE < n``, ``_bounds_chunk``).
 
-    Such a load already falls through to a safe in-bounds anchor whenever its
-    chunk is out of range, and rebasing the lane base for the prefetch rebases
-    that condition with it, so the speculative prefetch of the final iteration
-    needs no clamp.  A select that does not read the lane base (an outer row
-    mask on its own) says nothing about the swept extent, and a lane-dependent
-    anchor could itself run past it; both keep the clamp.
+    Such a load falls through to a safe in-bounds anchor, or reads nothing, for a
+    chunk past the extent, and rebasing the lane base for the prefetch rebases that
+    bound with it, so the speculative prefetch of the final iteration needs no
+    clamp.  Another condition says nothing about the extent, be it an outer row
+    mask or a mask of the row that holds past its end (``operator.ge(LANE_BASE,
+    4096)``), and a lane-dependent anchor could itself run past it; these keep the
+    clamp.
     """
-    assert isinstance(load_rhs, ast.Call)
-    pointer = load_rhs.args[0]
-    return (
-        isinstance(pointer, ast.IfExp)
-        and lane_base_name in names_read(pointer.test)
-        and lane_base_name not in names_read(pointer.orelse)
+    access = match_packet_access(load_rhs)
+    assert access is not None
+    condition = access.predicate
+    if condition is None:
+        if not isinstance(access.pointer, ast.IfExp) or lane_base_name in names_read(
+            access.pointer.orelse
+        ):
+            return False
+        condition = access.pointer.test
+    terms = [condition]
+    while terms:
+        term = terms.pop()
+        if isinstance(term, ast.BoolOp) and isinstance(term.op, ast.And):
+            terms.extend(term.values)
+        elif _bounds_chunk(term, lane_base_name, end, constexpr_values):
+            return True
+    return False
+
+
+def _bounds_chunk(
+    term: ast.expr,
+    lane_base_name: str,
+    end: int | None,
+    constexpr_values: dict[str, int] | None,
+) -> bool:
+    """Whether ``term`` is ``LANE_BASE < n`` or ``LANE_BASE + k < n``, as the masks of
+    tiles and rolled rows bound a chunk (``cute_chunk_in_bounds_expr``), with ``n`` at
+    most the loop's ``end`` where both are known.  The kernel's own comparisons are
+    calls (``operator.lt(LANE_BASE, 8192)``): of such an ``n`` both must be."""
+    own = isinstance(term, ast.Call) and call_path_str(term.func) == "operator.lt"
+    if isinstance(term, ast.Call) and own and len(term.args) == 2:
+        first, limit = term.args
+    elif (
+        isinstance(term, ast.Compare)
+        and len(term.ops) == 1
+        and isinstance(term.ops[0], ast.Lt)
+    ):
+        first, limit = term.left, term.comparators[0]
+    else:
+        return False
+    if isinstance(first, ast.BinOp) and isinstance(first.op, ast.Add):
+        shift = _const_int_value(first.right, constexpr_values)
+        first = first.left if shift is not None and shift >= 0 else first
+    if not isinstance(first, ast.Name) or first.id != lane_base_name:
+        return False
+    bound = _const_int_value(limit, constexpr_values)
+    if end is None or bound is None:
+        return not own
+    return bound <= end
+
+
+def _changes(
+    loop: ast.For, groups: dict[str, str]
+) -> Callable[[ast.expr, Collection[str]], bool]:
+    """A test of whether an expression, but for some of its names, may read another
+    value in the next trip of ``loop``: a name that the loop binds, as the final rename
+    spells it (``groups``: a statement's ``v_1_0`` may become the ``v_1`` that a packet
+    reads), or an element that it stores into, maybe by another name of the list or the
+    fragment that holds it::
+
+        v = _cute_load_v16b_if(x.iterator + ... + lane_base_1, v_1 and ..., VT)
+        ...
+        v_1 = operator.not_(v_1)  # the next trip has another mask"""
+
+    def canonical(names: Iterable[str]) -> set[str]:
+        return {groups.get(name, name) for name in names}
+
+    bound = canonical(binding_names(loop) | _mutation_roots(loop))
+    stores_elements = any(
+        isinstance(node, ast.Subscript)
+        and isinstance(node.ctx, ast.Store)
+        or isinstance(node, ast.Call)
+        and bool(fragment_writes(node))
+        for node in ast.walk(loop)
     )
+
+    def changes(node: ast.expr, but: Collection[str]) -> bool:
+        return not bound.isdisjoint(canonical(names_read(node).difference(but))) or (
+            stores_elements
+            and any(
+                isinstance(part, ast.Subscript) and isinstance(part.value, ast.Name)
+                for part in ast.walk(node)
+            )
+        )
+
+    return changes
 
 
 def _other_packets(
@@ -405,8 +513,9 @@ def _other_packets(
     lane_base_name: str,
     tensor_names: set[str] | None,
     disjoint_pairs: Collection[frozenset[str]],
-    groups: dict[str, str],
     constexprs: set[str],
+    predicated: AbstractSet[str],
+    changes: Callable[[ast.expr, Collection[str]], bool],
 ) -> list[ast.stmt]:
     """The packet loads of the lane loop's body after its first, at
     ``load_idx``, that the pipeline issues one stage ahead beside it: each a
@@ -427,8 +536,6 @@ def _other_packets(
     if tensor_names is None:
         return []
     inner_body = inner_loop.body
-    assigned = {groups.get(n, n) for n in _names_assigned(outer_loop)}
-    assigned.discard(groups.get(lane_base_name, lane_base_name))
     writes: list[frozenset[str] | None] = []
     for node in ast.walk(outer_loop):
         if isinstance(node, ast.Call):
@@ -453,15 +560,16 @@ def _other_packets(
         if (
             name is None
             or not isinstance(stmt, ast.Assign)
-            or not _is_vec_load_call(stmt.value)
+            or not _is_vec_load_call(stmt.value, predicated)
             or defs.get(name) != 1
         ):
             continue
-        reads = names_read(stmt.value)
-        if (
-            lane_base_name not in reads
-            or {groups.get(n, n) for n in reads - {lane_base_name}} & assigned
-        ):
+        access = match_packet_access(stmt.value)
+        assert access is not None
+        reads = names_read(access.pointer)
+        if access.predicate is not None:
+            reads |= names_read(access.predicate)
+        if lane_base_name not in reads or changes(stmt.value, {lane_base_name}):
             continue
         if not reads - {lane_base_name} - tensor_names - _MODULE_NAMES - constexprs:
             # Its address is the lane's alone (a LayerNorm's weight or bias,
@@ -488,6 +596,7 @@ def _try_pipeline_one_outer_loop(
     dynamic_trip_counts: dict[str, tuple[int, str]] | None = None,
     tensor_names: set[str] | None = None,
     disjoint_pairs: Collection[frozenset[str]] = (),
+    predicated: AbstractSet[str] = frozenset(),
     issued: list[str] | None = None,
 ) -> list[ast.stmt] | None:
     """Try to software-pipeline a single qualifying outer loop.
@@ -581,7 +690,7 @@ def _try_pipeline_one_outer_loop(
     while load_idx < len(inner_body):
         candidate = inner_body[load_idx]
         candidate_rhs = candidate.value if isinstance(candidate, ast.Assign) else None
-        if candidate_rhs is not None and _is_vec_load_call(candidate_rhs):
+        if candidate_rhs is not None and _is_vec_load_call(candidate_rhs, predicated):
             break
         if (
             assigned_name(candidate) is None
@@ -602,24 +711,14 @@ def _try_pipeline_one_outer_loop(
     if lane_base_name not in names_read(load_rhs):
         return None
     predicate_stmts = inner_body[1:load_idx]
-    predicate_writes: set[str] = set()
-    for stmt in predicate_stmts:
-        predicate_writes |= _names_assigned(stmt)
-    if predicate_writes & (names_read(load_rhs) | names_read(lane_base_rhs)):
-        # The prefetch is issued before the predicates are re-evaluated for
-        # the snapshotted lane base, so neither it nor the lane base may read
-        # what they define.
-        return None
 
-    # The siblings must not write what the lane base or the load reads
-    # (the tile variable, a base pointer): the prefetch computes the next
-    # tile's address before they run.  The pass runs before ``ast_rename``,
-    # so the names compare as the rename will collapse them (a sibling's
-    # ``v_1_0`` may become the ``v_1`` the load reads).
-    groups = rename_groups or {}
-    sibling_writes = {groups.get(n, n) for names in siblings for n in names or ()}
-    address_reads = names_read(load_rhs) | names_read(lane_base_rhs)
-    if sibling_writes & {groups.get(n, n) for n in address_reads}:
+    # The prefetch computes the next tile's lane base and loads its packet before
+    # any other statement of this tile runs, the predicates included, so none may
+    # change what the lane base or the packet reads.
+    changes = _changes(outer_loop, rename_groups or {})
+    if changes(lane_base_rhs, {tile_var, lane_var}) or changes(
+        load_rhs, {lane_base_name}
+    ):
         return None
 
     # P19 optional gate: when ``HELION_LOAD_PIPELINE_CARRIED_ONLY=1`` is
@@ -673,8 +772,9 @@ def _try_pipeline_one_outer_loop(
         lane_base_name,
         tensor_names,
         disjoint_pairs,
-        groups,
         set(constexpr_values or ()),
+        predicated,
+        changes,
     )
 
     # Now: allocate pipeline shadow names and build the prologue.
@@ -732,14 +832,14 @@ def _try_pipeline_one_outer_loop(
     snapshot_lane_base = statement_from_string(f"{lane_base_name} = {pipe_lane_base}")
     snapshot_load = statement_from_string(f"{load_var_name} = {pipe_load}")
     # The last iteration's speculative prefetch would read one STEP past
-    # the end of the swept region.  A self-guarded packet (its pointer
-    # select reads the lane base) already falls through to a safe in-bounds
+    # the end of the swept region.  A self-guarded packet (its condition
+    # bounds the lane base) already falls through to a safe in-bounds
     # address once rebased; any other load clamps the prefetch base back to
     # the current (in-bounds) lane base, comparing against the range end,
     # which may be symbolic — the prefetched value is never consumed on the
     # final iteration, it just must not fault.
     if all(
-        _vec_load_is_self_guarded(rhs, lane_base_name)
+        _vec_load_is_self_guarded(rhs, lane_base_name, end_val, constexpr_values)
         for rhs in (load_rhs, *(rhs for _, rhs, _ in other_pipes))
     ):
         prefetch_lane_base = statement_from_string(
@@ -800,6 +900,7 @@ def _walk_and_pipeline(
     dynamic_trip_counts: dict[str, tuple[int, str]] | None = None,
     tensor_names: set[str] | None = None,
     disjoint_pairs: Collection[frozenset[str]] = (),
+    predicated: AbstractSet[str] = frozenset(),
     issued: list[str] | None = None,
 ) -> list[ast.stmt]:
     """Walk ``body`` recursively, attempting the pipeline transform on
@@ -836,6 +937,7 @@ def _walk_and_pipeline(
                 dynamic_trip_counts=dynamic_trip_counts,
                 tensor_names=tensor_names,
                 disjoint_pairs=disjoint_pairs,
+                predicated=predicated,
                 issued=issued,
             )
             new_body.append(stmt)
@@ -851,6 +953,7 @@ def _walk_and_pipeline(
                 dynamic_trip_counts,
                 tensor_names,
                 disjoint_pairs,
+                predicated,
                 issued,
             )
             if isinstance(stmt, (ast.For, ast.If)):
@@ -862,6 +965,7 @@ def _walk_and_pipeline(
                     dynamic_trip_counts,
                     tensor_names,
                     disjoint_pairs,
+                    predicated,
                     issued,
                 )
         if isinstance(stmt, ast.For):
@@ -873,6 +977,7 @@ def _walk_and_pipeline(
                 dynamic_trip_counts,
                 tensor_names,
                 disjoint_pairs,
+                predicated,
                 issued,
             )
             if pipelined is not None:
@@ -941,6 +1046,7 @@ def pipeline_inner_loads(
     dynamic_trip_counts: dict[str, tuple[int, str]] | None = None,
     tensor_names: set[str] | None = None,
     disjoint_pairs: Collection[frozenset[str]] = (),
+    predicated: AbstractSet[str] = frozenset(),
     issued: list[str] | None = None,
 ) -> list[ast.stmt]:
     """Apply the inner-load pipelining peephole to a kernel body.
@@ -968,6 +1074,13 @@ def pipeline_inner_loads(
     (``disjoint_pairs`` names the tensors proven apart) (``_other_packets``);
     ``issued`` collects their variables.
 
+    ``predicated`` names the tensors whose packets with a predicate ride too:
+    under ``cute_guarded_lanes`` those that the kernel never writes, of which no
+    trip can store what the next one's packet reads.  Without the option such
+    packets are the 32-bit words of one-byte rows, which gain nothing from it:
+    over matmuls with a vector, the best of a few configs was between 0.91 and
+    1.08 times as fast on a B200.
+
     Returns the (possibly modified) body.  Safe to call on any kernel
     body — only rewrites when the strict pattern match succeeds.
 
@@ -989,5 +1102,6 @@ def pipeline_inner_loads(
         dynamic_trip_counts=dynamic_trip_counts,
         tensor_names=tensor_names,
         disjoint_pairs=disjoint_pairs,
+        predicated=predicated,
         issued=issued,
     )

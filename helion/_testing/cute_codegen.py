@@ -34,7 +34,7 @@ from .._compiler.cute import cute_mma
 from .._compiler.cute import tcgen05_constants
 from .._compiler.cute.cutedsl_compat import _cute_backend_requirement_error
 from .._compiler.cute.full_tile_bounds import prove_full_tile_launch
-from .._compiler.cute.lane_loops.barriers import is_barrier as is_barrier
+from .._compiler.cute.lane_loops.statements import is_barrier as is_barrier
 from .._compiler.cute.target_facts import B200
 from .._compiler.tensor_utils import host_dispatch_mode
 from .._utils import triton_is_available
@@ -390,6 +390,15 @@ def with_index_type(
         settings=dataclasses.replace(kernel.settings, index_dtype=index_dtype),
         key=kernel._key_fn,
     )
+
+
+def multi_shape_fingerprint(
+    bound_kernel: BoundKernel[Any],
+) -> tuple[tuple[str | int, ...], ...]:
+    """What ``Kernel.autotune_multi`` compares of two bindings without overrides."""
+    spec = bound_kernel.config_spec
+    optional = spec.search_surface.multi_shape_optional_fields(spec)
+    return tuple(row for row in spec.structural_fingerprint() if row[0] not in optional)
 
 
 def cpu_bind_in_outer_trace(

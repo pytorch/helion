@@ -30,14 +30,17 @@ from helion._testing import HALF_DTYPE
 from helion._testing import TestCase
 from helion._testing import code_and_output
 from helion._testing import onlyBackends
+from helion._testing import output_only
 from helion._testing.kept_row_kernels import KEPT_ROW_CHUNKS
 from helion._testing.kept_row_kernels import KEPT_ROW_PACKETS
+from helion._testing.kept_row_kernels import PRODUCT_PACKETS
 from helion._testing.kept_row_kernels import SUMMED_ROW_LOOPED
 from helion._testing.kept_row_kernels import kept_row_maxima
 from helion._testing.kept_row_kernels import kept_row_means
 from helion._testing.kept_row_kernels import kept_row_sums
 from helion._testing.kept_row_kernels import kept_row_sums_less_maxima
 from helion._testing.kept_row_kernels import kept_row_sums_summed
+from helion._testing.kept_row_kernels import rows_times_a_matrix
 import helion.language as hl
 
 if TYPE_CHECKING:
@@ -77,6 +80,80 @@ def _column_sums(x: torch.Tensor) -> torch.Tensor:
     out = x.new_empty(x.size(1))
     for tile in hl.tile(x.size(1)):
         out[tile] = x[:, tile].sum(0)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _above_minimum(x: torch.Tensor) -> torch.Tensor:
+    out = x.new_empty(x.size(0))
+    for tile in hl.tile(x.size(0)):
+        acc = hl.zeros([tile], dtype=torch.float32)
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile, tile_r]
+            acc = acc + torch.sum(row - torch.amin(row, -1)[:, None], -1)
+        out[tile] = acc
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _over_product(x: torch.Tensor) -> torch.Tensor:
+    out = x.new_empty(x.size(0))
+    for tile in hl.tile(x.size(0)):
+        acc = hl.zeros([tile], dtype=torch.float32)
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile, tile_r]
+            acc = acc + torch.sum(row / torch.prod(row, -1)[:, None], -1)
+        out[tile] = acc
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _where_any(x: torch.Tensor) -> torch.Tensor:
+    out = x.new_empty(x.size(0))
+    for tile in hl.tile(x.size(0)):
+        acc = hl.zeros([tile], dtype=torch.float32)
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile, tile_r]
+            some = torch.any(row > 1, -1)[:, None]
+            acc = acc + torch.sum(torch.where(some, row, 0.0), -1)
+        out[tile] = acc
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _where_all(x: torch.Tensor) -> torch.Tensor:
+    out = x.new_empty(x.size(0))
+    for tile in hl.tile(x.size(0)):
+        acc = hl.zeros([tile], dtype=torch.float32)
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile, tile_r]
+            every = torch.all(row <= 1, -1)[:, None]
+            acc = acc + torch.sum(torch.where(every, row, 0.0), -1)
+        out[tile] = acc
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _below_total(x: torch.Tensor) -> torch.Tensor:
+    out = x.new_empty(x.size(0))
+    for tile in hl.tile(x.size(0)):
+        acc = hl.zeros([tile], dtype=torch.int32)
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile, tile_r]
+            total = torch.sum(row, -1)[:, None].to(torch.int32)
+            acc = acc + torch.sum(total - row, -1).to(torch.int32)
+        out[tile] = acc
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _tiles_with_a_positive(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0)], dtype=torch.float32, device=x.device)
+    for tile in hl.tile(x.size(0)):
+        count = hl.zeros([tile], dtype=torch.float32)
+        for tile_r in hl.tile(x.size(1)):
+            count = count + torch.any(x[tile, tile_r] > 0, dim=-1)
+        out[tile] = count
     return out
 
 
@@ -163,6 +240,19 @@ class TestCuteHoistWarpReduce(TestCase):
             },
         )
 
+    def test_columns_of_a_product_in_vector_lanes_stay_separate(self) -> None:
+        """A matrix product sums each column on its own: the config did not
+        compile, for the packets of all but one lane had no value."""
+        x = torch.arange(-24.0, 24.0, device=DEVICE).reshape(3, 16)
+        y = (torch.arange(512.0, device=DEVICE) % 13 - 6).reshape(16, 32)
+        out = torch.full((3, 32), float("nan"), device=DEVICE)
+        code, (product, copy) = code_and_output(
+            rows_times_a_matrix, (x, y, out, torch.empty_like(x)), **PRODUCT_PACKETS
+        )
+        self.assertNotIn("_helion_vfold_acc_", code)
+        self.assertTrue(torch.equal(product, x @ y))
+        self.assertTrue(torch.equal(copy, x + 1))
+
     def test_a_kept_row_that_is_reduced_next_keeps_its_sum(self) -> None:
         """``y[tile, :, :].sum(-1).sum(-1)`` with the row in the looped
         strategy's vector lanes: each lane is reduced over the last dim,
@@ -200,6 +290,60 @@ class TestCuteHoistWarpReduce(TestCase):
         self.assertIn("cutlass.range_constexpr(", code)
         # The hoist creates a fresh accumulator var visible in the body.
         self.assertIn("_helion_vfold_acc_", code)
+
+    def test_a_reduction_that_another_reads_is_that_of_all_lanes(self) -> None:
+        """A warp reads 128 elements in one packet for each thread and 256 in
+        two, and four warps read 512 in one.  The sum read the reduction of
+        one lane of each thread, or the config was refused."""
+        columns = torch.arange(512, device=DEVICE)
+        rows = torch.arange(64, device=DEVICE)[:, None]
+        # Sums and products of these are exact.  A lane's minimum is 0 to 3.
+        steps = (rows + 3 * columns) % 64
+        doubled = torch.where(columns % 16 == 0, 2.0, 1.0).expand(64, 512)
+        spike = torch.where((columns == 3) & (rows % 2 == 0), 1.5, 0.5)
+        zero = torch.zeros((), device=DEVICE)
+        cases = (
+            (_above_minimum, steps.float(), lambda v: v - v.amin(-1, keepdim=True)),
+            (_over_product, doubled, lambda v: v / v.prod(-1, keepdim=True)),
+            (
+                _where_any,
+                spike,
+                lambda v: torch.where((v > 1).any(-1, keepdim=True), v, zero),
+            ),
+            (
+                _where_all,
+                spike,
+                lambda v: torch.where((v <= 1).all(-1, keepdim=True), v, zero),
+            ),
+            (_below_total, steps.int(), lambda v: v.sum(-1, keepdim=True) - v),
+        )
+        for kernel, source, terms in cases:
+            for n, threads in ((128, 32), (256, 32), (512, 128)):
+                with self.subTest(kernel=kernel.name, columns=n):
+                    row = source[:, :n].contiguous()
+                    out = output_only(
+                        kernel,
+                        (row,),
+                        block_sizes=[1, n],
+                        num_threads=[1, threads],
+                        cute_vector_widths=[1, 4],
+                    )
+                    expected = terms(row).sum(-1).to(out.dtype)
+                    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+    def test_an_any_that_a_sum_reads_counts_tiles(self) -> None:
+        """One tile holds a row.  The sum counted the lanes with a positive
+        element, up to four for each row."""
+        x = torch.randn(16, 126, device=DEVICE)
+        x[::4] = -x[::4].abs()
+        out = output_only(
+            _tiles_with_a_positive,
+            (x,),
+            block_sizes=[4, 128],
+            num_threads=[0, 32],
+            cute_vector_widths=[1, 4],
+        )
+        torch.testing.assert_close(out, (x > 0).any(-1).float(), rtol=0, atol=0)
 
     def test_no_hoist_when_v_loop_absent(self) -> None:
         """When V=1 there's no constexpr V-loop, so the hoist pass must be

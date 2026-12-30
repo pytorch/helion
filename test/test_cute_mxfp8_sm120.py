@@ -570,6 +570,7 @@ def _assert_exact_product(form: str, args: tuple[torch.Tensor, ...]) -> None:
     )
 
 
+@pytest.mark.sm120
 @pytest.mark.cuda
 @onlyBackends(["cute"])
 @skipIfFn(not_sm120, "needs SM120 hardware")

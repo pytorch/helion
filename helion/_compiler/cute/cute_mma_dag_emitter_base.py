@@ -46,11 +46,13 @@ from .cute_mma_dag import Operand
 from .cute_mma_dag import RowPart
 from .cute_mma_dag import RowTable
 from .cute_mma_dag import Subscript
+from .cute_mma_dag import _bit_view
 from .cute_mma_dag import _decline
 from .cute_mma_dag import _is_pointwise
 from .cute_mma_dag import _node_inputs
 from .cute_mma_dag import _storage
 from .cute_mma_dag import _tile_index_position
+from .cute_mma_dag import added_dims
 from .cute_mma_dag import loop_bound_terms
 from .cute_mma_dag import loop_trip_range
 from .cute_mma_dag import rounded_dot_dtype
@@ -78,6 +80,13 @@ SCALAR_STORES = {
     torch.float32: "stg_f32",
     torch.float16: "stg_f16",
     torch.bfloat16: "stg_bf16",
+    torch.float8_e4m3fn: "stg_e4m3",
+}
+# The runtime's packing of two fp32 values, rounded to the dtype.
+PAIR_PACKS = {
+    torch.float16: "pack_f16x2",
+    torch.bfloat16: "pack_bf16x2",
+    torch.float8_e4m3fn: "pack_e4m3x2",
 }
 # The tcgen05 runtime (mbarriers, bulk tensor copies) the warp mode's TMA
 # ring borrows.
@@ -296,7 +305,6 @@ class _Evaluator:
     def evaluate(self, node: Node, coords: Coords) -> str:
         from ...language import _tracing_ops
         from ...language import creation_ops
-        from ...language import view_ops
 
         em = self.emitter
         if node.op == "call_function" and node.target is _tracing_ops._new_var:
@@ -412,8 +420,15 @@ class _Evaluator:
         elif node.op == "call_function" and node.target is _tracing_ops._get_symnode:
             val = node.meta["val"]
             result = em.df.sympy_expr(val._sympy_())
-        elif node.op == "call_function" and node.target is view_ops.subscript:
-            index = cast("list[object]", node.args[1])
+        elif _bit_view(node):
+            word = self.evaluate(cast("Node", node.args[0]), coords)
+            result = em.bind(
+                "md_v",
+                f"{_RUNTIME}.bits_f32({word})"
+                if node.meta["val"].dtype == torch.float32
+                else f"cutlass.Int32({_RUNTIME}.f32_bits({word}))",
+            )
+        elif (index := added_dims(node)) is not None:
             base_coords = tuple(
                 coord
                 for coord, item in zip(coords, index, strict=True)
@@ -511,7 +526,6 @@ class _Evaluator:
         uniform over the pair is rendered once; everything else lane by lane
         through ``evaluate``, which memoizes per (node, coords) so the two
         paths share their inputs."""
-        from ...language import view_ops
 
         lo, hi = lanes
         if lo.coords == hi.coords and lo.element == hi.element and lo.reg == hi.reg:
@@ -549,8 +563,7 @@ class _Evaluator:
                     hi._replace(coords=_permute_in(resolved, hi.coords)),
                 ),
             )
-        elif resolved.op == "call_function" and resolved.target is view_ops.subscript:
-            index = cast("list[object]", resolved.args[1])
+        elif (index := added_dims(resolved)) is not None:
             names = self.pair(
                 cast("Node", resolved.args[0]),
                 (
@@ -591,20 +604,20 @@ class _Evaluator:
         return names
 
     def rounding_root(self, node: Node) -> Node | None:
-        """The 16-bit ``convert_element_type`` that is ``node`` or sits
-        right under ``node``'s views (permute / transpose / subscript /
+        """The ``convert_element_type`` to 16 or 8 bits that is ``node`` or
+        sits right under ``node``'s views (permute / transpose / subscript /
         expand -- ``k_i.transpose(-2, -1)`` of ``k_i.to(bf16)``), whose
         rounding a consumer that rounds itself may perform instead; None
-        when a pointwise op or anything else sits between."""
-        from ...language import view_ops
-
+        when a pointwise op or anything else sits between, and for an fp64
+        value, which the consumer's fp32 operand would round first."""
         source = self.program.resolve(node)
         while source.op == "call_function":
             if (
                 source.target is torch.ops.prims.convert_element_type.default
-                and source.args[1] in (torch.bfloat16, torch.float16)
+                and source.args[1] in PAIR_PACKS
             ):
-                return source
+                value = cast("Node", source.args[0]).meta["val"]
+                return None if value.dtype == torch.float64 else source
             if (
                 source.target
                 in (
@@ -612,7 +625,7 @@ class _Evaluator:
                     torch.ops.aten.transpose.int,
                     torch.ops.aten.expand.default,
                 )
-                or source.target is view_ops.subscript
+                or added_dims(source) is not None
             ):
                 source = self.program.resolve(cast("Node", source.args[0]))
                 continue
@@ -690,9 +703,9 @@ class _Evaluator:
         )
 
     def unrounded(self, node: Node, coords: Coords) -> str:
-        """The fp32 value whose round-to-nearest 16-bit conversion is
+        """The fp32 value whose round-to-nearest conversion to 16 or 8 bits is
         ``node``'s value, for a consumer that rounds itself (``cvt.rn.*x2``
-        of a pack): a ``convert_element_type(x, 16-bit)`` root yields ``x``
+        of a pack): a ``convert_element_type`` root (``rounding_root``) yields ``x``
         (one rounding instead of a scalar ``cvt`` followed by the pack's), a
         ``where(mask, rounded, c)`` over such a value and an exactly
         representable constant selects the unrounded value (the mask's
@@ -1776,16 +1789,17 @@ class MmaDagEmitterBase:
         elif dtype == torch.float32:
             self.emit(f"{_RUNTIME}.stg_v2_f32({address}, {lo}, {hi})")
         else:
-            pack = "pack_f16x2" if dtype == torch.float16 else "pack_bf16x2"
-            self.emit(f"{_RUNTIME}.stg_b32({address}, {_RUNTIME}.{pack}({lo}, {hi}))")
+            move = "stg_lo_b16" if dtype.itemsize == 1 else "stg_b32"
+            self.emit(
+                f"{_RUNTIME}.{move}({address}, {_RUNTIME}.{PAIR_PACKS[dtype]}({lo}, {hi}))"
+            )
 
     def pack(self, lo: str, hi: str, dtype: torch.dtype | None = None) -> str:
-        """Two fp32 values rounded and packed into one 16-bit pair (of the
-        program's operand dtype when none is given)."""
+        """Two fp32 values rounded and packed into one pair of ``dtype``, the
+        program's operand dtype when none is given (``PAIR_PACKS``)."""
         if dtype is None:
             dtype = self.program.dtype
-        pack = "pack_f16x2" if dtype == torch.float16 else "pack_bf16x2"
-        return f"{_RUNTIME}.{pack}(cutlass.Float32({lo}), cutlass.Float32({hi}))"
+        return f"{_RUNTIME}.{PAIR_PACKS[dtype]}(cutlass.Float32({lo}), cutlass.Float32({hi}))"
 
     def set_tile_leaf(self, load: Access, element: int, raw: str) -> None:
         """Bind a loaded tile element: ``raw`` is an exact widened fp32

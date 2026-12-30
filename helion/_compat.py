@@ -960,6 +960,28 @@ def _sm100_dot_tmem_lhs_broken(device: torch.device) -> bool:
     return capability is not None and capability[0] == 10
 
 
+def batched_dot_by_a_column_broken(device: torch.device) -> bool:
+    # call private func we can patch in testing
+    return _batched_dot_by_a_column_broken(device)
+
+
+def _batched_dot_by_a_column_broken(device: torch.device) -> bool:
+    """Whether a tensor-core ``tl.dot`` of a batch with one column mixes its matrices up.
+
+    A warp that holds several matrices keeps the results of one behind those of
+    another.  Triton's MMAv2 lowering counts how many registers a matrix takes, and
+    misses the ones that repeat its single column.  So the results of one matrix
+    overwrite those of the next.  Fixed by triton-lang/triton#12404, which Triton 3.10
+    has.  Worked around in ``emit_tl_dot_with_padding`` with the column twice.
+    """
+    return (
+        device.type == "cuda"
+        and not is_hip()
+        and triton_is_available()
+        and get_triton_version().release < (3, 10)
+    )
+
+
 @functools.cache
 def _regs_per_block() -> int:
     """Max 32-bit registers per block on the current CUDA device."""

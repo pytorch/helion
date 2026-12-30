@@ -564,7 +564,13 @@ def constexpr_condition(
     env = CompileEnvironment.current()
     hf = HostFunction.current()
     subs: dict[sympy.Basic, sympy.Basic] = {}
-    for symbol in expr.free_symbols:
+    if tunables:
+        # A Boolean one has no value expression: ``Eq(u0, 1)`` stands for it.
+        for (name, _), value in env.tunable_values.items():
+            if isinstance(value, torch.SymBool):
+                for symbol in value._sympy_().free_symbols & expr.free_symbols:
+                    subs[symbol] = sympy.Integer(bool(config[name]))
+    for symbol in expr.free_symbols - subs.keys():
         if tunables and symbol in env.config_value_expressions:
             subs[symbol] = sympy.Integer(
                 env.config_value_expressions[symbol].evaluate(config)
@@ -1313,6 +1319,15 @@ class DeviceFunction:
         if sym in expr_to_origin:
             return sym
         return None
+
+    def reads_a_variable(self, expr: sympy.Expr) -> bool:
+        """Whether a symbol of ``expr`` stands for a variable of the generated code, and
+        not for a number that the config selects."""
+        return any(
+            isinstance(name := self._symbol_source(symbol), str) and name.isidentifier()
+            for symbol in expr.free_symbols
+            if isinstance(symbol, sympy.Symbol)
+        )
 
     def sympy_expr(self, expr: sympy.Expr) -> str:
         if expr in self._device_grid_products:

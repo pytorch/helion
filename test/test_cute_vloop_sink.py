@@ -50,10 +50,12 @@ from helion._compiler.cute.cache_policy_loads import CachePolicy
 from helion._compiler.cute.cutedsl_compat import readonly_packet_load_supported
 from helion._compiler.cute.fuse_fma import fuse_fma
 from helion._compiler.cute.lane_loops import root_passes
+from helion._compiler.cute.packet_access import match_packet_access
 from helion._compiler.cute.sink_vector_loops import VloopSinkNotApplied
 from helion._compiler.cute.state import CuteRootPlans
 from helion._compiler.cute.state import cute_env_state
 from helion._compiler.reduction_strategy import LoopedReductionStrategy
+from helion._hardware import HardwareInfo
 from helion._testing import DEVICE
 from helion._testing import TestCase
 from helion._testing import code_and_output
@@ -88,6 +90,8 @@ from helion._testing.cute_vloop_sink_kernels import col_weighted_mean_dynamic
 from helion._testing.cute_vloop_sink_kernels import col_weighted_mean_static
 from helion._testing.split_reduction_kernels import batched_column_sum
 from helion._testing.split_reduction_kernels import broadcast_sum_matmul
+from helion.autotuner import LFBOTreeSearch
+from helion.autotuner.aot_cache import AOTAutotuneCache
 import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
@@ -97,6 +101,7 @@ softmax = import_example("softmax").softmax
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from pathlib import Path
 
     from helion._compiler.generate_ast import GenerateAST
     from helion.autotuner.config_spec import ConfigSpec
@@ -400,14 +405,13 @@ def _column_sum_and_count(x: torch.Tensor, count: torch.Tensor) -> torch.Tensor:
     return out
 
 
-def test_a_one_block_atomic_flushes_as_a_vector_only_beside_a_sink(
+def test_a_one_block_atomic_adds_in_packets_with_and_without_a_sink(
     cpu_only: None,
 ) -> None:
-    """The wrapper the knob records for the sink also lets a one-block
-    tile's atomic flush its V lanes as one vector atomic, as an N-D tile's
-    always may.  Without a reduction to sink the knob-on code is the
-    knob-off code, scalar atomics included; beside a sunk column sum the
-    counter's atomic becomes a vector atomic."""
+    """The lanes of a one-block tile add in one vector atomic, as those of an
+    N-D tile do: without a reduction to sink the knob-on code is the knob-off
+    code.  Beside a column sum the counter's atomic becomes a vector atomic
+    where the sum is sunk; the lanes that hold a whole sum keep theirs."""
     with patch_target_facts(capability=(10, 0)):
         x = torch.empty(4096, dtype=torch.float32)
         code = _both(
@@ -417,7 +421,7 @@ def test_a_one_block_atomic_flushes_as_a_vector_only_beside_a_sink(
             num_threads=[128],
             cute_vector_widths=[4],
         )
-        assert "_cute_red_add_f32_vec(" not in code
+        assert "_cute_red_add_f32_vec(" in code
         columns = (torch.empty(3000, 512, dtype=torch.float32), torch.empty(512))
         code = _cpu_code(
             _column_sum_and_count,
@@ -434,6 +438,67 @@ def test_a_one_block_atomic_flushes_as_a_vector_only_beside_a_sink(
             cute_vloop_sink=False,
         )
         assert "_cute_red_add_f32_vec(" not in off
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _column_sum_beside_equal_columns(
+    x: torch.Tensor, weight: torch.Tensor, rows: torch.Tensor, filled: torch.Tensor
+) -> torch.Tensor:
+    """``_column_sum`` that also stores a weight of the row in all of its columns, and
+    a constant for each column."""
+    out = torch.empty([x.size(1)], dtype=torch.float32, device=x.device)
+    for tile_c in hl.tile(x.size(1)):
+        out[tile_c] = torch.sum(x[:, tile_c].float(), 0)
+        rows[:, tile_c] = weight[:, None]
+        filled[tile_c] = 5.0
+    return out
+
+
+def _values_in_each_list(code: str) -> dict[str, int]:
+    """How many values the kernel appends to each packet's list in one pass."""
+    counts: dict[str, int] = {}
+
+    def visit(stmts: list[ast.stmt], times: int) -> None:
+        for stmt in stmts:
+            append = re.fullmatch(r"(\w+)\.append\(.*\)", ast.unparse(stmt))
+            if append is not None:
+                counts[append[1]] = counts.get(append[1], 0) + times
+            lanes = 1
+            if isinstance(stmt, ast.For):
+                width = re.fullmatch(
+                    r"cutlass\.range_constexpr\((\d+)\)", ast.unparse(stmt.iter)
+                )
+                lanes = 1 if width is None else int(width[1])
+            for field in ("body", "orelse"):
+                visit(getattr(stmt, field, []), times * lanes)
+
+    visit(_kernel_def(code).body, 1)
+    return counts
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_a_value_that_all_lanes_share_fills_its_packet(
+    cpu_only: None, dtype: torch.dtype
+) -> None:
+    """Beside a sunk column sum, a store of one value for all lanes gets a loop over
+    the lanes of its own, which reads no lane coordinate.  Dead code elimination
+    took it for a loop that repeats itself and kept one append of the four, so the
+    packet stored one column of four."""
+    x = torch.empty(3000, 520, dtype=dtype)
+    args = (x, torch.empty(3000, dtype=dtype), x.clone(), torch.empty(520, dtype=dtype))
+    code = _cpu_code(
+        _column_sum_beside_equal_columns,
+        args,
+        **{**_ONE_TILE_COLUMN_SUM, "block_sizes": [16]},
+        cute_vloop_sink=True,
+    )
+    assert "_vsink_vec" in code
+    counts = _values_in_each_list(code)
+    for tensor in ("out", "rows", "filled"):
+        packet = re.search(
+            rf"_cute_store_u\d+_vec\({tensor}\.iterator.*, (\w+)\)", code
+        )
+        assert packet is not None and counts.get(packet[1]) == 4, code
 
 
 def test_lane_unroll_one_keeps_the_rolled_lane_loop(cpu_only: None) -> None:
@@ -1323,6 +1388,224 @@ def test_masked_bool_loads_stay_scalar(cpu_only: None) -> None:
     assert re.search(r"= \(mask\.iterator \+ [^\n]*\.load\(\)", code), code
 
 
+def _store_and_read_again(x, u, y, z, rows, out) -> None:
+    for tile_m, tile_n in hl.tile([64, 16]):
+        y[tile_m, tile_n] = x[tile_m, tile_n] + 1.0
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + u[tile_k, tile_n]
+        first = y[tile_m, tile_n]
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + first * u[tile_k, tile_n]
+        second = y[tile_m, tile_n]
+        out[tile_m, tile_n] = acc + second * z[tile_m, tile_n]
+
+
+def _store_ahead_of_other_loads(x, u, y, z, rows, out) -> None:
+    for tile_m, tile_n in hl.tile([64, 16]):
+        acc = x[tile_m, tile_n]
+        y[tile_m, tile_n] = acc + 1.0
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + u[tile_k, tile_n]
+        row = rows[tile_m]
+        acc = acc + z[row, tile_n] - 2.0 * z[tile_m, tile_n]
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + u[tile_k, tile_n]
+        out[tile_m, tile_n] = acc
+
+
+def _load_a_row_beside_a_store(x, u, y, z, rows, out) -> None:
+    for tile_m, tile_n in hl.tile([64, 16]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + u[tile_k, tile_n]
+        row = rows[tile_m]
+        y[tile_m, tile_n] = y[tile_m, tile_n] + tile_n.index
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + row[:, None] * u[tile_k, tile_n]
+        out[tile_m, tile_n] = acc + z[row, tile_n]
+
+
+def _flip_a_row_in_a_branch(x, u, y, z, rows, out) -> None:
+    for tile_m, tile_n in hl.tile([64, 16]):
+        row = rows[tile_m]
+        if u[0, 0] < 4.0:
+            row = 63 - row
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + u[tile_k, tile_n]
+        value = x[tile_m, tile_n]
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + value * u[tile_k, tile_n]
+        out[tile_m, tile_n] = acc + z[row, tile_n]
+
+
+def _add_ahead_of_a_load(x, u, y, z, rows, out) -> None:
+    for tile_m, tile_n in hl.tile([64, 16]):
+        acc = x[tile_m, tile_n]
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + u[tile_k, tile_n]
+        hl.atomic_add(y, [tile_m, tile_n], 1.0)
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + u[tile_k, tile_n]
+        out[tile_m, tile_n] = acc + z[tile_m, tile_n]
+
+
+def _acquire_ahead_of_a_load(x, u, y, z, rows, out) -> None:
+    for tile_m, tile_n in hl.tile([64, 16]):
+        acc = x[tile_m, tile_n]
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + u[tile_k, tile_n]
+        hl.atomic_add(y, [tile_m, tile_n], 1.0, "acquire")
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + u[tile_k, tile_n]
+        out[tile_m, tile_n] = acc + z[tile_m, tile_n]
+
+
+def _asm_ahead_of_a_load(x, u, y, z, rows, out) -> None:
+    for tile_m, tile_n in hl.tile([64, 16]):
+        acc = x[tile_m, tile_n]
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + u[tile_k, tile_n]
+        acc = hl.inline_asm_elementwise(
+            "mov.f32 $0, $1;", "=f,f", [acc], torch.float32, is_pure=False, pack=1
+        )
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + u[tile_k, tile_n]
+        out[tile_m, tile_n] = acc + z[tile_m, tile_n]
+
+
+# Two rows for each thread.
+_TWO_ROWS = {
+    "block_sizes": [64, 16],
+    "num_threads": [32, 4],
+    "loop_orders": [[1, 0]],
+    "cute_vector_widths": [1, 4, 1, 1],
+    "cute_vloop_sink": True,
+    "cute_lane_unroll": 2,
+    "cute_pair_lane_math": False,
+}
+
+
+def _two_rows_args(device: str, shared: bool = False) -> tuple[torch.Tensor, ...]:
+    """``x, u, y, z, rows, out``; with ``shared``, ``z`` is ``y``."""
+    generator = torch.Generator().manual_seed(0)
+    x, u, y, z = (
+        torch.randint(-3, 4, (rows, 16), generator=generator).float().to(device)
+        for rows in (64, 4, 64, 64)
+    )
+    rows = torch.randperm(64, generator=generator).to(device)
+    if shared:
+        z, rows = y, torch.arange(64, device=device)
+    return x, u, y, z, rows, torch.empty_like(x)
+
+
+def _memory_order(loop: ast.For, bases: dict[str, str]) -> list[str]:
+    """The loads, stores, atomics and barriers of ``loop``, line by line, with
+    their tensors (``bases``: those of the base pointers).  ``packet_add`` is one
+    atomic add for all vector lanes."""
+    found = []
+    for node in ast.walk(loop):
+        if not isinstance(node, ast.Call):
+            continue
+        kind = ast.unparse(node.func).removeprefix("cute.arch.")
+        access = match_packet_access(node)
+        if kind == "sync_threads":
+            found.append((node.lineno, "barrier"))
+        elif access is not None or kind.startswith(("atomic", "_cute_red_add_")):
+            pointer = node.args[0] if access is None else access.pointer
+            name = ast.unparse(pointer).lstrip("(").split(" ")[0].split(".")[0]
+            if kind.startswith("_cute_red_add_"):
+                kind = "packet_add"
+            kind = kind if access is None else access.kind
+            found.append((node.lineno, f"{kind} {bases.get(name, name)}"))
+    return [text for _, text in sorted(found)]
+
+
+@pytest.mark.parametrize(
+    ("function", "shared", "first", "row"),
+    [
+        (
+            _store_and_read_again,
+            False,
+            "packet x",
+            "flush y, packet u, barrier, load y, packet u, packet y, packet z, flush out",
+        ),
+        (
+            _store_ahead_of_other_loads,
+            False,
+            "packet x, load rows, masked_packet z, packet z",
+            "flush y, packet u, packet u, flush out",
+        ),
+        (
+            _store_ahead_of_other_loads,
+            True,
+            "packet x",
+            "flush y, packet u, load rows, masked_packet z, packet z, packet u, flush out",
+        ),
+        (
+            _load_a_row_beside_a_store,
+            False,
+            "",
+            "packet u, load rows, load y, store y, packet u, masked_packet z, flush out",
+        ),
+        (
+            _flip_a_row_in_a_branch,
+            False,
+            "packet x",
+            "load rows, packet u, packet u, masked_packet z, flush out",
+        ),
+        (
+            _add_ahead_of_a_load,
+            False,
+            "packet x, packet z",
+            "packet u, packet_add y, packet u, flush out",
+        ),
+        (
+            _add_ahead_of_a_load,
+            True,
+            "packet x",
+            "packet u, packet_add y, packet u, packet z, flush out",
+        ),
+        (
+            _acquire_ahead_of_a_load,
+            False,
+            "packet x",
+            "packet u, atomic_add y, barrier, packet u, packet z, flush out",
+        ),
+        (
+            _asm_ahead_of_a_load,
+            False,
+            "packet x",
+            "packet u, packet u, packet z, flush out",
+        ),
+    ],
+)
+def test_an_unrolled_row_keeps_its_loads_behind_what_they_need(
+    cpu_only: None, function: Callable[..., None], shared: bool, first: str, row: str
+) -> None:
+    """The packets that nothing ahead of them in their row can change are loaded
+    for both rows first, with the row numbers that they need: not behind a store
+    or an atomic of their tensor under either name, a barrier or asm that may
+    store, nor at a ``row`` that a vector loop computes.  Without such a packet
+    the loop is left as it is.
+
+    Each case is one of these rules; the store and the atomic have two, since a
+    packet passes them where ``z`` is a tensor of its own and waits where it is
+    ``y``."""
+    code = _cpu_code(
+        helion.kernel(function, backend="cute", static_shapes=True),
+        _two_rows_args("cpu", shared),
+        **_TWO_ROWS,
+    )
+    _assert_defined_before_use(code)
+    loop = _loop(code, "lane_0")
+    order = _memory_order(loop, dict(re.findall(r"(_vsink_ptr\w*) = (\w+)", code)))
+    expected = [first, first, row, row] if first else [row]
+    assert ", ".join(order) == ", ".join(expected)
+    assert ast.unparse(loop.iter) == ("range(1)" if first else "range(2)")
+
+
 def test_knob_off_keeps_the_original_nest(cpu_only: None) -> None:
     x = torch.empty(4096, 4096, dtype=torch.bfloat16)
     code = _cpu_code(
@@ -2167,18 +2450,110 @@ def test_strided_reduction_seeds_keep_the_lines_of_inputs_read_again(
             assert not any(policies), (kernel.name, seed)
 
 
-def test_strided_reduction_heuristic_leaves_short_reductions_to_the_register_tile(
+def test_strided_reduction_heuristic_seeds_beside_the_register_tile(
     cpu_only: None,
 ) -> None:
     """512 rows fit the register tile's persistent layout, whose seeds beat
-    the strided ones on such column sums; 2048 rows do not."""
-    for rows, seeded, skipped in (
-        (512, "cute_register_tile", "cute_strided_reduction"),
-        (2048, "cute_strided_reduction", "cute_register_tile"),
+    the measured shapes of the strided ones on such column sums: only shapes of a
+    grid of few CTAs, or the one for a grid of many, join it.  128 rows are one chunk of
+    those, and none does.  2048 rows do not fit the register tile."""
+    fields = ("block_sizes", "num_threads", "reduction_loops", "cute_lane_unroll")
+    for x, register_tile, expected in (
+        (torch.empty(128, 65536), True, []),
+        (torch.empty(512, 65536), True, [([64], [16, 16], [128], 8)]),
+        # Rows that are only 4-byte aligned: packets of two elements, a full CTA.
+        (
+            torch.empty(256, 163842, dtype=torch.bfloat16)[:, :163840],
+            True,
+            [([128], [64, 16], [128], 8)],
+        ),
+        (
+            torch.empty(1024, 16384),
+            True,
+            [
+                ([16], [4, 32], [256], 8),
+                ([128], [32, 32], [256], 8),
+                ([64], [16, 32], [256], 8),
+            ],
+        ),
+        (torch.empty(2048, 1024), False, [([64], [16, 8], [128], 8)]),
     ):
-        x = torch.empty(rows, 1024, dtype=torch.bfloat16)
-        heuristics = cpu_bind(_column_sum, (x,)).config_spec.autotuner_heuristics
-        assert seeded in heuristics and skipped not in heuristics, (rows, heuristics)
+        spec = cpu_bind(_column_sum, (x,)).config_spec
+        heuristics = spec.autotuner_heuristics
+        assert ("cute_register_tile" in heuristics) == register_tile, x.shape
+        assert ("cute_strided_reduction" in heuristics) == bool(expected), x.shape
+        seeds = _sunk_seeds(spec, *fields)
+        if register_tile:
+            assert seeds == expected, x.shape
+        else:
+            assert seeds[0] == expected[0]
+
+
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    ignore_warnings=[helion.exc.TensorOperationInWrapper],
+)
+def _column_sum_of_a_placed_view(flat: torch.Tensor) -> torch.Tensor:
+    """``_column_sum`` of 512 rows that the wrapper places in the storage of ``flat``."""
+    x = flat.as_strided((512, 8224), (8226, 1), 5)
+    out = torch.empty([x.size(1)], dtype=torch.float32, device=x.device)
+    for tile_c in hl.tile(x.size(1)):
+        out[tile_c] = torch.sum(x[:, tile_c], 0)
+    return out
+
+
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    ignore_warnings=[helion.exc.TensorOperationInWrapper],
+)
+def _column_sum_of_a_placed_copy(flat: torch.Tensor) -> torch.Tensor:
+    """``_column_sum`` of 512 rows that the wrapper places in a copy of ``flat``."""
+    x = flat.clone().as_strided((512, 8224), (8226, 1), flat.storage_offset())
+    out = torch.empty([x.size(1)], dtype=torch.float32, device=x.device)
+    for tile_c in hl.tile(x.size(1)):
+        out[tile_c] = torch.sum(x[:, tile_c], 0)
+    return out
+
+
+@pytest.mark.parametrize(
+    "kernel", [_column_sum_of_a_placed_view, _column_sum_of_a_placed_copy]
+)
+def test_no_packet_seed_beside_the_register_tile_for_a_view_of_the_wrapper(
+    cpu_only: None, kernel: helion.Kernel
+) -> None:
+    """Where such a view starts is what codegen's proof can get wrong
+    (``KNOWN_GAPS.md``, cute-packet-base-proof-places-views-on-the-stand-in and
+    cute-packet-base-proof-reads-a-wrapper-offset-at-the-trace), and no other seed of
+    this kernel loads packets."""
+    flat = torch.empty(512 * 8226 + 16)[1:]
+    spec = cpu_bind(kernel, (flat,)).config_spec
+    assert "cute_register_tile" in spec.autotuner_heuristics
+    assert not _sunk_seeds(spec, "block_sizes")
+    x = torch.empty(512, 8226)[:, :8224]
+    assert _sunk_seeds(cpu_bind(_column_sum, (x,)).config_spec, "block_sizes")
+
+
+def test_no_packet_seed_beside_the_register_tile_in_an_aot_bundle(
+    cpu_only: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A bundle's code runs for inputs at any address.  A cache that takes the binding
+    after its seeds were ranked has them ranked again."""
+    args = (torch.empty(512, 8226)[:, :8224],)
+    bound = cpu_bind(_column_sum, args)
+    assert _sunk_seeds(bound.config_spec, "block_sizes")
+    monkeypatch.setenv("HELION_AOT_DATA_DIR", str(tmp_path / "aot"))
+    hardware = HardwareInfo("cuda", "NVIDIA B200", "13.0", "sm100")
+    with patch("helion.autotuner.aot_cache.get_hardware_info", return_value=hardware):
+        AOTAutotuneCache(LFBOTreeSearch(bound, args))
+    monkeypatch.setattr(_column_sum.settings, "autotune_cache", "AOTAutotuneCache")
+    bundled = cpu_bind(_column_sum, args).config_spec
+    assert bundled.unversioned_aot_bundle
+    assert not _sunk_seeds(bundled, "block_sizes")
+    assert bound.config_spec.compiler_seed_configs == bundled.compiler_seed_configs
 
 
 def _sunk_seeds(spec: ConfigSpec, *fields: str) -> list[tuple[Any, ...]]:
@@ -2244,6 +2619,32 @@ def test_strided_reduction_heuristic_widens_the_narrow_seed_on_a_tiny_grid(
     spec = bound.config_spec
     seeds = _sunk_seeds(spec, "block_sizes", "reduction_threads", "reduction_loops")
     assert ([4], threads, [chunk]) in seeds, seeds
+
+
+@pytest.mark.parametrize(
+    ("shape", "dtype", "blocks"),
+    [
+        ((4096, 4096), torch.float32, [([32], 128, [1024]), ([16], 128, [1024])]),
+        ((2048, 2048), torch.float32, [([16], 256, [2048]), ([8], 256, [2048])]),
+        ((8192, 8192), torch.bfloat16, [([64], 128, [1024]), ([32], 128, [1024])]),
+        # A CTA for each SM would take 256 columns, and takes 128.
+        ((2048, 32768), torch.float32, [([128], 32, [256]), ([64], 32, [256])]),
+        # The narrow tile is the block of 512 threads already.
+        ((8192, 512), torch.float32, [([4], 1024, [8192])]),
+    ],
+)
+def test_strided_reduction_heuristic_seeds_a_block_for_each_sm(
+    cpu_only: None,
+    shape: tuple[int, int],
+    dtype: torch.dtype,
+    blocks: list[tuple[list[int], int, list[int]]],
+) -> None:
+    """Beside a narrow tile: about one CTA of 1024 threads for each of the 148 SMs, and
+    CTAs of 512 threads on half the columns."""
+    spec = cpu_bind(_column_sum, (torch.empty(shape, dtype=dtype),)).config_spec
+    seeds = _sunk_seeds(spec, "block_sizes", "reduction_threads", "reduction_loops")
+    first = seeds.index(blocks[0])
+    assert seeds[first : first + len(blocks)] == blocks, seeds
 
 
 @pytest.mark.parametrize("channels", [64])
@@ -5165,6 +5566,49 @@ class TestCuteVloopSink(TestCase):
                 torch.testing.assert_close(sunk, x.sum(0), atol=1e-3, rtol=1e-4)
                 self.assertTrue(torch.equal(sunk, plain))
 
+    def test_an_unrolled_row_reads_what_it_stored(self) -> None:
+        x, u, y, z, rows, _ = _two_rows_args(DEVICE)
+        total = u.sum(0)
+        columns = torch.arange(16, device=DEVICE)
+        summed = x + total * 2
+        for function, shared, want in (
+            (
+                _store_and_read_again,
+                False,
+                {"y": x + 1, "out": total * (x + 2) + (x + 1) * z},
+            ),
+            (
+                _store_ahead_of_other_loads,
+                False,
+                {"y": x + 1, "out": summed + z[rows] - 2 * z},
+            ),
+            (
+                _store_ahead_of_other_loads,
+                True,
+                {"y": x + 1, "out": summed - (x + 1)},
+            ),
+            (
+                _load_a_row_beside_a_store,
+                False,
+                {"y": y + columns, "out": total * (1 + rows[:, None]) + z[rows]},
+            ),
+            (_flip_a_row_in_a_branch, False, {"out": total * (x + 1) + z[63 - rows]}),
+            (_add_ahead_of_a_load, False, {"y": y + 1, "out": summed + z}),
+            (_add_ahead_of_a_load, True, {"y": y + 1, "out": summed + y + 1}),
+            (_acquire_ahead_of_a_load, False, {"y": y + 1, "out": summed + z}),
+            (_asm_ahead_of_a_load, False, {"out": summed + z}),
+        ):
+            with self.subTest(function=function.__name__, shared=shared):
+                kernel = helion.kernel(function, backend="cute", static_shapes=True)
+                kernel.configs = [helion.Config.from_dict(_TWO_ROWS)]
+                args = _two_rows_args(DEVICE, shared)
+                kernel(*args)
+                named = dict(
+                    zip(("x", "u", "y", "z", "rows", "out"), args, strict=True)
+                )
+                got = {name: named[name] for name in want}
+                torch.testing.assert_close(got, want, atol=0, rtol=0)
+
     def test_a_vector_atomic_beside_a_sunk_column_sum(self) -> None:
         """Each column's counter is bumped once per call, from sm_90 on by the
         vector atomic that flushes the one-block tile's V lanes."""
@@ -5181,6 +5625,27 @@ class TestCuteVloopSink(TestCase):
             self.assertIn("_cute_red_add_f32_vec(", code)
         torch.testing.assert_close(out, x.sum(0), atol=1e-3, rtol=1e-4)
         torch.testing.assert_close(count, torch.ones_like(count))
+
+    def test_equal_columns_beside_a_sunk_column_sum(self) -> None:
+        """A constant and a weight of the row reach every column, those of the last,
+        partial tile too."""
+        config = {**_ONE_TILE_COLUMN_SUM, "block_sizes": [16]}
+        for dtype in (torch.float32, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                x = torch.randn(3000, 520, device=DEVICE, dtype=dtype)
+                weight = torch.randn(3000, device=DEVICE, dtype=dtype)
+                rows = torch.zeros_like(x)
+                filled = torch.zeros(520, device=DEVICE, dtype=dtype)
+                code, out = code_and_output(
+                    _column_sum_beside_equal_columns,
+                    (x, weight, rows, filled),
+                    **config,
+                    cute_vloop_sink=True,
+                )
+                self.assertIn("_vsink_vec", code)
+                torch.testing.assert_close(out, x.float().sum(0), atol=1e-3, rtol=1e-4)
+                self.assertTrue(torch.equal(rows, weight[:, None].expand_as(x)))
+                self.assertTrue(torch.equal(filled, torch.full_like(filled, 5.0)))
 
     def test_split_column_sum_seeds(self) -> None:
         """A chunked seed and a whole-split one over 4700 rows in splits of

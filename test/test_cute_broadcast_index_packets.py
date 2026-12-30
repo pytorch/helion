@@ -9,7 +9,7 @@ import pytest
 import torch
 
 import helion
-from helion._compiler.cute.memory_ops import _cute_lane_uniform_predicate
+from helion._compiler.cute.chunk_lanes import one_truth
 from helion._compiler.cute.memory_ops import _CuteLaneIndexFacts
 from helion._testing import DEVICE
 from helion._testing.cute_codegen import cpu_bind
@@ -110,10 +110,7 @@ def test_relative_bounds_require_proven_packet_alignment(
     predicate: str, uniform: bool
 ) -> None:
     lane = _CuteLaneIndexFacts("index", "base", "vi", 4, True, frozenset(("offset",)))
-    assert (
-        _cute_lane_uniform_predicate(ast.parse(predicate, mode="eval").body, lane)
-        == uniform
-    )
+    assert one_truth(ast.parse(predicate, mode="eval").body, lane.chunk) == uniform
     if uniform:
         for offset in (0, 64, 128):
             for base in range(offset, offset + 256, 4):

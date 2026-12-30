@@ -29,6 +29,8 @@ from test._cute_kernels import _reduction_kernel
 
 import helion
 from helion._compiler.cute.fuse_two_pass_loads import _apart_across_threads
+from helion._compiler.cute.fuse_two_pass_loads import _load_kind
+from helion._compiler.cute.fuse_two_pass_loads import _normalized_load_text
 from helion._compiler.cute.fuse_two_pass_loads import _thread_variant_names
 from helion._compiler.cute.fuse_two_pass_loads import fuse_two_pass_loads
 from helion._compiler.cute.persistent_branch_vec import (
@@ -49,6 +51,7 @@ from helion._testing.cute_sweep_kernels import workspace_reload
 from helion._testing.gather_kernels import gathered_softmax
 from helion._testing.gather_kernels import gathered_softmax_args
 from helion._testing.gather_kernels import gathered_softmax_config
+import helion.language as hl
 
 cutlass = pytest.importorskip("cutlass")
 cute = pytest.importorskip("cutlass.cute")
@@ -1568,9 +1571,6 @@ for synthetic_lane_7 in range(8):
 def test_hinted_vector_load_helpers_key_like_plain_loads() -> None:
     # Cross-sweep matching keys on the load text with hints stripped: a
     # hinted helper packet keys as the plain ``cute.arch.load`` it stands for.
-    from helion._compiler.cute.fuse_two_pass_loads import _load_kind
-    from helion._compiler.cute.fuse_two_pass_loads import _normalized_load_text
-
     vector_type = "ir.VectorType.get([4], cutlass.Uint16.mlir_type)"
     plain = ast.parse(f"cute.arch.load(x.iterator + i, {vector_type})", mode="eval")
     hinted = ast.parse(
@@ -1585,6 +1585,27 @@ def test_hinted_vector_load_helpers_key_like_plain_loads() -> None:
     assert key(plain) == key(hinted)
     other = ast.parse(f"cute.arch.load(y.iterator + i, {vector_type})", mode="eval")
     assert key(other) != key(hinted)
+
+
+def test_predicated_packets_key_by_their_mask() -> None:
+    # A predicated packet holds zeros where its mask fails: the sweeps share it
+    # under one mask, whatever its hints are, and not with a packet that loads
+    # whole.
+    vector_type = "ir.VectorType.get([4], cutlass.Uint16.mlir_type)"
+
+    def key(call: str) -> str:
+        load = ast.parse(call, mode="eval").body
+        assert _load_kind(load, {"x"}) == "vec"
+        # Of a tensor that the kernel writes each sweep loads its own.
+        assert (_load_kind(load) == "vec") is ("_if" not in call)
+        return _normalized_load_text(load, {})
+
+    packet = f"_cute_load_v8b_if(x.iterator + i, i < n, {vector_type})"
+    hinted = f"_cute_load_v8b_if(x.iterator + i, i < n, {vector_type}, 'l2_last')"
+    other = f"_cute_load_v8b_if(x.iterator + i, i < m, {vector_type})"
+    assert key(packet) == key(hinted)
+    assert key(packet) != key(other)
+    assert key(packet) != key(f"cute.arch.load(x.iterator + i, {vector_type})")
 
 
 @pytest.fixture(autouse=True)
@@ -1613,6 +1634,38 @@ def test_fp8_raw_bytes_carried_across_sweeps_match_eager() -> None:
     out = bound.compile_config(config)(x)
     v = x.float()
     expected = (v - v.sum(-1, keepdim=True)).to(torch.bfloat16)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+def _rows_scaled_by_their_sum(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty(x.shape, dtype=torch.float32, device=x.device)
+    rows = hl.register_block_size(x.size(0))
+    columns = hl.register_block_size(x.size(1))
+    for tile_m in hl.tile(x.size(0), block_size=rows):
+        total = hl.zeros([tile_m], dtype=torch.float32)
+        for tile_n in hl.tile(x.size(1), block_size=columns):
+            total = total + x[tile_m, tile_n].to(torch.float32).sum(1)
+        for tile_n in hl.tile(x.size(1), block_size=columns):
+            value = x[tile_m, tile_n].to(torch.float32)
+            out[tile_m, tile_n] = value * total[:, None]
+    return out
+
+
+@onlyBackends(["cute"])
+def test_two_tile_loops_share_predicated_packets_of_bytes() -> None:
+    # The last tile of 128 columns holds 16 of them, so the packets are masked, and
+    # those of 16 one-byte elements load predicated without ``cute_guarded_lanes``.
+    x = torch.randint(-8, 9, (8, 1040), device=DEVICE, dtype=torch.int8)
+    kernel = helion.kernel(
+        _rows_scaled_by_their_sum, backend="cute", static_shapes=True
+    )
+    bound = kernel.bind((x,))
+    config = helion.Config(
+        block_sizes=[1, 128], num_threads=[0, 8], cute_vector_widths=[1, 16]
+    )
+    assert bound.to_code(config).count("_cute_load_v16b_if(") == 1
+    out = bound.compile_config(config)(x)
+    expected = x.float() * x.float().sum(1, keepdim=True)
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 

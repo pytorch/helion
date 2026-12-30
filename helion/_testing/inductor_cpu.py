@@ -211,12 +211,13 @@ def cuda_tensor(
     *shape: int | torch.SymInt,
     dtype: torch.dtype = torch.float32,
     mode: FakeTensorMode = FAKE_MODE,
+    device: str = "cuda",
 ) -> torch.Tensor:
     """A fake CUDA tensor of `shape`, contiguous, of `mode` (a symbolic
     size's, symbolic_size())."""
     require_cuda_build()
     with mode:
-        return torch.empty(*shape, dtype=dtype, device="cuda")
+        return torch.empty(*shape, dtype=dtype, device=device)
 
 
 def symbolic_size(

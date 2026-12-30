@@ -657,6 +657,101 @@ def test_arithmetic_inside_an_integer_conversion_needs_integer_operands() -> Non
         assert _moved(code, "seed") is moves, code
 
 
+@pytest.mark.parametrize(
+    ("between", "only_loaded", "kept"),
+    [
+        ("held = operator.lt(base, 0)", ("table",), 1),
+        ("(out.iterator + 1).store(base)", ("table",), 1),
+        ("base = base + 1", ("table",), 2),
+        # The kernel may write the loaded tensor.
+        ("held = operator.lt(base, 0)", (), 2),
+    ],
+    ids=["compare", "store", "name", "written-tensor"],
+)
+def test_a_repeated_load_is_dropped_where_nothing_may_write_it(
+    between: str, only_loaded: tuple[str, ...], kept: int
+) -> None:
+    load = "base = (table.iterator + 0).load()"
+    body = ast.parse(f"{load}\n{between}\n{load}\nlast = base").body
+    result = hoist_lane_invariant_loads(
+        body, tensor_dtypes=_TENSOR_DTYPES, indexed_lanes=(), only_loaded=only_loaded
+    )
+    code = ast.unparse(ast.Module(body=result, type_ignores=[]))
+    assert code.count("(table.iterator + 0).load()") == kept, code
+
+
+def test_a_repeated_load_at_an_element_of_a_name_stays() -> None:
+    # ``alias`` and ``offsets`` are one register array.
+    body = ast.parse(
+        textwrap.dedent(
+            """\
+            alias = offsets
+            base = (table.iterator + offsets[0]).load()
+            alias[0] = 1
+            base = (table.iterator + offsets[0]).load()
+            last = base
+            """
+        )
+    ).body
+    result = hoist_lane_invariant_loads(
+        body, tensor_dtypes=_TENSOR_DTYPES, indexed_lanes=(), only_loaded=("table",)
+    )
+    code = ast.unparse(ast.Module(body=result, type_ignores=[]))
+    assert code.count("(table.iterator + offsets[0]).load()") == 2, code
+
+
+@pytest.mark.parametrize("target", ["base", "row"])
+def test_a_repeated_load_behind_a_loop_that_binds_its_name_stays(target: str) -> None:
+    load = "base = (table.iterator + row).load()"
+    loop = f"for {target} in range(4):\n    held = {target}"
+    body = ast.parse(f"{load}\n{loop}\n{load}\nlast = base").body
+    assert isinstance(body[1], ast.For)
+    assert isinstance(body[1].target, ast.Name)
+    # As code generation leaves it.
+    body[1].target.ctx = ast.Load()
+    result = hoist_lane_invariant_loads(
+        body,
+        tensor_dtypes=_TENSOR_DTYPES,
+        integer_names={"row"},
+        indexed_lanes=(),
+        only_loaded=("table",),
+    )
+    code = ast.unparse(ast.Module(body=result, type_ignores=[]))
+    assert code.count("(table.iterator + row).load()") == 2, code
+
+
+@pytest.mark.parametrize(
+    ("lanes", "only_loaded"),
+    [
+        (("lane",), ("table",)),
+        (("copied",), ("table",)),
+        ((), ("table",)),
+        (("lane",), ()),
+    ],
+)
+def test_only_the_indexed_lanes_give_up_their_loads(
+    lanes: tuple[str, ...], only_loaded: tuple[str, ...]
+) -> None:
+    # Of a row that is reduced and one that is copied, the option takes the first,
+    # and of its loads those of tensors that the kernel never writes.
+    names = ("lane", "copied")
+    rows = "".join(
+        f"for {name} in range(4):\n"
+        f"    base_{name} = (table.iterator + 0).load()\n"
+        f"    cache[{name}] = cutlass.Float32(base_{name})\n"
+        for name in names
+    )
+    body = ast.parse("cache = cute.make_rmem_tensor(4, cutlass.Float32)\n" + rows).body
+    for loop, name in zip(body[1:], names, strict=True):
+        setattr(loop, HELION_LANE_LOOP_VAR_ATTR, name)
+    result = hoist_lane_invariant_loads(
+        body, tensor_dtypes=_TENSOR_DTYPES, indexed_lanes=lanes, only_loaded=only_loaded
+    )
+    loops = [ast.unparse(stmt) for stmt in result if isinstance(stmt, ast.For)]
+    for loop, name in zip(loops, names, strict=True):
+        assert ("table.iterator" in loop) is (name not in lanes or not only_loaded)
+
+
 def test_a_load_leaves_nested_lane_loops() -> None:
     body = ast.parse(
         textwrap.dedent(
@@ -688,6 +783,8 @@ def _tabulate(
     base: str = "cutlass.Int32(cute.arch.thread_idx()[0]) * 2",
     disjoint: tuple[frozenset[str], ...] = (),
     rename_groups: dict[str, str] | None = None,
+    indexed_lanes: tuple[str, ...] | None = None,
+    only_loaded: tuple[str, ...] = (),
 ) -> str:
     """The pass over a thread's two rows (an outer constexpr loop) whose inner
     lane loop runs ``inner_body``, followed by ``after``."""
@@ -706,6 +803,8 @@ def _tabulate(
         tensor_dtypes=_TENSOR_DTYPES,
         proven_disjoint_tensor_pairs=disjoint,
         rename_groups=rename_groups,
+        indexed_lanes=indexed_lanes,
+        only_loaded=only_loaded,
     )
     return ast.unparse(ast.Module(body=result, type_ignores=[]))
 
@@ -734,6 +833,12 @@ def test_a_key_load_both_rows_repeat_moves_to_a_table() -> None:
     )
     # The per-row use stays.
     assert "cache[lane] = cutlass.Float32(doc + cutlass.Int64(row))" in loop, code
+
+
+@pytest.mark.parametrize(("lanes", "table"), [(("lane",), True), ((), False)])
+def test_only_an_indexed_lane_gets_a_table(lanes: tuple[str, ...], table: bool) -> None:
+    code = _tabulate(_KEY_LOADS, indexed_lanes=lanes, only_loaded=("seeds",))
+    assert ("doc_lanes = []" in code) is table, code
 
 
 def test_a_table_reads_every_spelling_of_a_chain_name() -> None:

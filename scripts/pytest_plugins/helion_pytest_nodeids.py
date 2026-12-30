@@ -53,6 +53,10 @@ def pytest_load_initial_conftests(
 def pytest_cmdline_main(
     config: pytest.Config,
 ) -> Generator[None, int | None, int | None]:
+    # The runner owns this XML. xdist worker crashes have no item
+    # properties or teardown report, so the controller must retain the
+    # original module path in the classname it uses for isolation.
+    config.option.junitprefix = None
     subdir = config.getoption("--helion-basetemp-subdir")
     if (
         subdir is not None

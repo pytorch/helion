@@ -33,6 +33,7 @@ def _scope(source: str):
     strategy = SimpleNamespace(
         lane_context=LaneLoopContext(1, vloop=loop, lane_body=lane_body),
         _mask_var="mask",
+        _cute_reduction_vec_width=8,
         block_index=1,
         index_var=lambda block_index: "rindex",
     )
@@ -52,7 +53,7 @@ def _proof(source: str, mask: str = "row_copy < rows and mask"):
 def test_outer_row_copy_moves_above_packet() -> None:
     result = _proof("rindex = lane_base + cutlass.Int32(vector_lane)\nrow_copy = row\n")
     assert result is not None
-    scope, proof = result
+    scope, (proof,) = result
     assert [ast.unparse(statement) for statement in proof.moved] == ["row_copy = row"]
     _cute_relocate_above_vloop(scope, proof.moved)
     assert ast.unparse(scope.lane_body[0]) == "row_copy = row"
@@ -67,7 +68,7 @@ def test_transitive_outer_aliases_keep_row_guard() -> None:
         "row_copy = row_index_copy + sequence_copy\n"
     )
     assert result is not None
-    _scope, proof = result
+    _scope, (proof,) = result
     assert len(proof.moved) == 3
     assert proof.uniform_mask == "(row_copy < rows)"
 
@@ -81,7 +82,7 @@ def test_all_assignments_of_a_row_move_together() -> None:
         "row_copy = row_copy + 1\n"
     )
     assert result is not None
-    _scope, proof = result
+    _scope, (proof,) = result
     assert [ast.unparse(statement) for statement in proof.moved] == [
         "row_copy = row",
         "upper = row_copy < 4",

@@ -446,6 +446,7 @@ def build_handoff(
                 "input_metadata": _input_metadata(entry_inputs),
                 "dependencies": _dependencies(source),
                 "static_shapes": bound.settings.static_shapes,
+                "default_dtype": str(torch.get_default_dtype()).removeprefix("torch."),
                 "reference_kind": reference_kind,
                 "alias_signature": alias_signature,
                 "timing": case_timing,

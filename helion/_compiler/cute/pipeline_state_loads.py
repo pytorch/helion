@@ -778,6 +778,7 @@ _PURE_CUTE_ARCH_CALLS = frozenset(
 )
 _PURE_CUTE_MATH_CALLS = frozenset(
     (
+        "abs",
         "absf",
         "div",
         "erf",

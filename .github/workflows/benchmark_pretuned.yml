@@ -22,12 +22,22 @@ on:
       runtime-version:
         required: true
         type: string
+      torch-version:
+        required: false
+        type: string
+        default: "2.13.*"
+        description: 'PyTorch version, installed as torch==<version> (a trailing .* is allowed) from the runtime-version wheel index'
       container-options:
         required: true
         type: string
       alias:
         required: true
         type: string
+      rocm-gpu:
+        required: false
+        type: number
+        default: 0
+        description: 'Which ROCm GPU the job uses (mod the host GPU count); ignored on other vendors'
       kernels:
         required: false
         type: string
@@ -111,7 +121,7 @@ jobs:
 
           # On OSDC, route through the pypi-cache /whl proxy (deps stay reachable behind the egress firewall) and clear the cache index vars so it wins over the cache default; off OSDC PYPI_CACHE_WHL_URL is unset so we hit download.pytorch.org.
           PYTORCH_INDEX="${PYPI_CACHE_WHL_URL:-https://download.pytorch.org/whl/cpu}"
-          UV_DEFAULT_INDEX= UV_INDEX= uv pip install -U "torch==2.13.*" --index-url "${PYTORCH_INDEX%/whl/*}/whl/${{ inputs.runtime-version }}"
+          UV_DEFAULT_INDEX= UV_INDEX= uv pip install -U "torch==${{ inputs.torch-version }}" --index-url "${PYTORCH_INDEX%/whl/*}/whl/${{ inputs.runtime-version }}"
 
       - name: Install Helion
         run: |
@@ -261,7 +271,11 @@ jobs:
         # do_bench component is needed, so install the package alone (--no-deps).
         # Required (no fallback): pretuned_kernels/_bench.py errors without it, so
         # this step must succeed for cudagraph kernels to benchmark.
-        if: startsWith(inputs.image, 'nvidia')
+        # ROCm too: the timer is platform-neutral and required by any
+        # cudagraph-timed kernel, so a ROCm job that reaches one without it
+        # would record an error row; Benchmark Nightly already installs the
+        # tritonbench suite's do_bench component on the mi350x runners.
+        if: startsWith(inputs.image, 'nvidia') || startsWith(inputs.image, 'rocm')
         run: |
           source .venv/bin/activate
           mkdir -p benchmarks/ && pushd benchmarks/
@@ -277,6 +291,21 @@ jobs:
           SELECTED_KERNELS: ${{ inputs.kernels }}
         run: |
           source .venv/bin/activate
+
+          if [[ "${{ inputs.image }}" == rocm* ]]; then
+            # The ROCm runners expose every GPU of the host to the
+            # container, and every unpinned process defaults to GPU 0 --
+            # which is where the host's jobs pile up (see benchmark.yml).
+            # This pin does not conjure isolation on its own; it makes the
+            # device choice explicit so callers can steer jobs onto GPUs
+            # that Benchmark Nightly's shards (job-index % NUM_GPUS) are
+            # less likely to hold. The modulo keeps the pin in range on
+            # hosts with fewer GPUs; GPU agents are the KFD topology nodes
+            # with a nonzero gpu_id.
+            NUM_GPUS=$(grep -L -x 0 /sys/class/kfd/kfd/topology/nodes/*/gpu_id | wc -l)
+            export ROCR_VISIBLE_DEVICES=$(( ${{ inputs.rocm-gpu }} % NUM_GPUS ))
+            echo "Using ROCm GPU $ROCR_VISIBLE_DEVICES of $NUM_GPUS"
+          fi
 
           TEST_REPORTS_DIR=$(pwd)/test/test-reports
           mkdir -p "$TEST_REPORTS_DIR"

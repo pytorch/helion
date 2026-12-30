@@ -15,8 +15,20 @@ from torch._dynamo.source import TensorProperty
 from torch._dynamo.source import TensorPropertySource
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
+from torch.utils._sympy.functions import CeilToInt
+from torch.utils._sympy.functions import FloorToInt
+from torch.utils._sympy.functions import IntTrueDiv
+from torch.utils._sympy.functions import Mod
+from torch.utils._sympy.functions import ModularIndexing
+from torch.utils._sympy.functions import OpaqueUnaryFn_cos
+from torch.utils._sympy.functions import PythonMod
+from torch.utils._sympy.functions import RoundToInt
+from torch.utils._sympy.functions import ToFloat
 
 import helion
+from helion._compiler._dynamo.variables import _TRUNC_OF_FLOAT_REMAINDER_DROPPED
+from helion._compiler._dynamo.variables import _float_remainder
+from helion._compiler._dynamo.variables import _handles
 from helion._compiler._dynamo.variables import infer_output_spec
 from helion._compiler.compile_environment import CompileEnvironment
 from helion._compiler.runtime_tensor_guards import _canonical_metadata_guard_factory
@@ -520,3 +532,30 @@ def test_an_allocation_keeps_its_layout_across_assertions_and_sm_counts(kind):
             helion.Config(block_sizes=[16])
         )
     assert ("out_stride_0" in code) == (kind == "opaque"), code
+
+
+def test_expressions_that_capture_cannot_rebuild() -> None:
+    """What the torch.compile capture goes by for a compound result: a
+    function without a handler, and a float remainder that may have lost its
+    trunc (PyTorch 2.15 and later)."""
+    size = sympy.Symbol("s", integer=True, positive=True)
+    half = IntTrueDiv(size, 2)
+    assert _handles(OpaqueUnaryFn_cos(ToFloat(size)))
+    assert not _handles(ModularIndexing(size, 2, 3))
+    # Both remainders: PyTorch 2.15 builds a Mod for a float remainder of a
+    # size, later versions a PythonMod.
+    for remainder in (Mod, PythonMod):
+        bucket = remainder(half, sympy.Float(2.0))
+        for expr, lossy in (
+            (remainder(size, 3), False),
+            (bucket, True),
+            (bucket + 1, True),
+            (CeilToInt(bucket), True),
+            (FloorToInt(bucket), False),
+            (FloorToInt(remainder(half, ToFloat(size) - 9)), True),
+            (RoundToInt(bucket), False),
+            (remainder(2 * bucket, 3), True),
+        ):
+            assert _float_remainder(expr) == (
+                lossy and _TRUNC_OF_FLOAT_REMAINDER_DROPPED
+            ), expr

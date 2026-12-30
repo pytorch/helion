@@ -30,11 +30,16 @@ from ..emitter_protocols import KernelTransforms
 from ..emitter_protocols import RetryPolicy
 from ..emitter_protocols import TransformPolicy
 from . import target_facts
+from ._ast_pass_utils import HELPER_DOUBT
+from ._ast_pass_utils import HelperDoubt
 from .autotune.config_keys import COMPACT_ROWS_KEY
 from .execution_plans import VloopSinkLayoutRefused
 from .fragment_dot import WholeTileProductsTooLarge
 from .fragment_mma_dot import FragmentMmaNotApplied
 from .fragment_mma_dot import fragment_mma_off_config
+from .lane_loops.row_copies import LanesTurned
+from .lane_loops.split import _indexes_by_a_static_size
+from .packet_scans import PacketScanRefused
 from .register_tile_admission import RegisterTileUnsupported
 from .ring_mma_dot import RingMmaNotApplied
 from .ring_mma_dot import ring_mma_off_config
@@ -451,7 +456,8 @@ class CuteRegeneration(RetryPolicy):
     - A persistent reduction chooses its register-tile lane nesting from the
       device IR; when the generated body then holds a statement the two-pass
       register-tile schedule cannot place (``register_tile_admission.py``,
-      ``RegisterTileUnsupported``), the kernel is generated again without the
+      ``RegisterTileUnsupported``), or the copy of a row that its loop stores to
+      (``scan_ops.cute_reread``), the kernel is generated again without the
       register tile.  The register tile was the only reason normalization kept
       a reduction thread count below the extent persistent, so the retry
       re-normalizes ``config`` with register tiles withheld: the looped
@@ -497,11 +503,26 @@ class CuteRegeneration(RetryPolicy):
       (``CuteEnvState.scalar_whole_tile_roots``).  The names of the abandoned
       pass must not survive it: ties in the reuse and the placement of shared
       buffers go by name.  The config and a caller's graphs stay as they are.
+    - A sort, a top-k or a scan of a stored row copies the row unless the lanes of a
+      thread, run upward, still find it in memory; when a later reverse scan runs them
+      downward (``LanesTurned``), the kernel is generated again with these lanes
+      turned from the first one on (``CuteEnvState.turned_lane_loops``), which copies
+      the row if it now has to.  The config and a caller's graphs stay as they are.
+    - A config gives a scanned row to its threads in runs of packets
+      (``cute/packet_scans.py``); where the lowering refuses the kernel with such a
+      row (a lane loop over several elements, where the lanes of the other scans may
+      need none), it is generated again with these lanes
+      (``CuteEnvState.packet_scans_disabled``).
 
     The retries compose: the register tile is admitted afresh on the knob-off
     pass, and the sink pass runs on the rolled body of a rejected register
-    tile.  Each fires at most once per ``generate_ast`` call (its repair
-    switches off what raised it), the last one once per root.
+    tile.  Each fires at most once per generation (its repair switches off what raised
+    it), that of the whole tiles once per root and that of the turned lanes once per loop
+    of a layout.
+
+    ``run`` starts all of this over, from the first config, where it ends in a refusal
+    and an access got a packet that plain arithmetic does not prove, and may generate
+    a kernel twice.
     """
 
     signals: tuple[type[BaseException], ...] = (
@@ -512,7 +533,92 @@ class CuteRegeneration(RetryPolicy):
         LaneUnrollNotApplied,
         VloopSinkLayoutRefused,
         WholeTileProductsTooLarge,
+        PacketScanRefused,
+        LanesTurned,
     )
+
+    def _run_without_refused_packets(
+        self, generate: Callable[[], ast.Module]
+    ) -> ast.Module:
+        """``generate()``, and where that is refused after a packet that only
+        ``chunk_lanes`` proves (``memory_ops.note_proven_packet``), once more without
+        such packets.  One can lead a later pass into a form that it refuses, where
+        the elements compile.  One thread sums a tile here whose row is loaded,
+        ``x[64 * idx[y] + tile_x.index]``::
+
+            for lane_0 in range(8):
+                load = idx[y]  # the packet's address needs it ahead of its lanes
+                vec = cute.arch.load(x[load * 64 + lane_base_0], <4 x f32>)
+                for vec_lane_0 in cutlass.range_constexpr(4):
+                    sum_1 = <the sum over both loops>(vec[vec_lane_0])
+
+        A pass makes one loop of these two, and takes no load ahead of the inner
+        one.  Any pass may be the one that refuses, with ``BackendUnsupported``.  (An
+        ``InvalidConfig`` that no such refusal caused is about an option that the
+        kernel does not take, and is final.)  The second generation loads every tensor
+        as one that the kernel writes, and its refusal has the first one as its
+        context."""
+        env_state = cute_env_state(CompileEnvironment.current())
+        noted = env_state.proven_packets_noted
+        try:
+            return generate()
+        except (exc.BackendUnsupported, exc.InvalidConfig) as refusal:
+            # (``CuteBackend.explain_root_failure`` makes an ``InvalidConfig`` of
+            # some.)
+            if env_state.proven_packets_noted == noted or not any(
+                isinstance(error, exc.BackendUnsupported)
+                for error in (refusal, refusal.__cause__)
+            ):
+                raise
+            log.debug("generating without the packets of chunk_lanes: %s", refusal)
+            # A caller that generates this kernel as a part of its own has no such
+            # packet of it to go without.
+            env_state.proven_packets_noted = noted
+            disabled = env_state.proven_packets_disabled
+            env_state.proven_packets_disabled = True
+            try:
+                return generate()
+            finally:
+                env_state.proven_packets_disabled = disabled
+
+    def run(self, generate: Callable[[], ast.Module], func: HostFunction) -> ast.Module:
+        """``generate()``, but refused where only the purity of torch.fmax, torch.fmin
+        or the exact GELU (``DOUBTED_HELPERS``) gets a kernel through that indexes by a
+        static size.
+
+        The split of a lane loop would let such a row's sum add what lies past the row
+        (``KNOWN_GAPS.md``, ``cute-row-at-an-index-of-static-size-without-its-mask``).
+        With 34 values on 32 threads of 2 lanes::
+
+            v = flat[hl.arange(34) + 64 * row]
+            out[s, r, :] = v - v.sum(-1, keepdim=True)
+            acc = acc + torch.fmax(v, 0.5 * v).sum(1)
+
+            for lane in range_constexpr(2):
+                v = (flat.iterator + thread_idx()[0] * 2 + lane + ...).load()
+                sum_1_lane_acc = sum_1_lane_acc + v
+
+        It refuses this loop if the call of the helper has unknown effects for it.  So
+        the kernel is generated that way first, only to see if it is refused.  The code
+        is that of a second generation, in which the helpers are pure, since the first
+        one can place a store otherwise and be wrong for it.  Without a proof that asks
+        for a helper the two are the same, and the first one is the code."""
+        if HELPER_DOUBT.get() is not None:
+            # A part of a kernel that is judged as a whole.
+            return self._run_without_refused_packets(generate)
+        with func:
+            if not _indexes_by_a_static_size():
+                return self._run_without_refused_packets(generate)
+        doubt = HelperDoubt()
+        token = HELPER_DOUBT.set(doubt)
+        try:
+            module = self._run_without_refused_packets(generate)
+            if doubt.asked:
+                doubt.held = False
+                module = self._run_without_refused_packets(generate)
+            return module
+        finally:
+            HELPER_DOUBT.reset(token)
 
     @contextlib.contextmanager
     def scope(self) -> Iterator[None]:
@@ -522,7 +628,10 @@ class CuteRegeneration(RetryPolicy):
         layout_disabled = env_state.vloop_sink_reduction_layout_disabled
         # The ids are those of this kernel's roots; a stage's are its own.
         scalar_roots = env_state.scalar_whole_tile_roots
+        turned_loops = env_state.turned_lane_loops
         env_state.scalar_whole_tile_roots = frozenset()
+        env_state.turned_lane_loops = frozenset()
+        packet_scans_disabled = env_state.packet_scans_disabled
         try:
             yield
         finally:
@@ -530,6 +639,8 @@ class CuteRegeneration(RetryPolicy):
             env_state.vloop_sink_reduction_layout_planned = layout_planned
             env_state.vloop_sink_reduction_layout_disabled = layout_disabled
             env_state.scalar_whole_tile_roots = scalar_roots
+            env_state.turned_lane_loops = turned_loops
+            env_state.packet_scans_disabled = packet_scans_disabled
 
     def repair(
         self, signal: BaseException, config: Config, *, caller_graphs: bool
@@ -537,6 +648,13 @@ class CuteRegeneration(RetryPolicy):
         env = CompileEnvironment.current()
         env_state = cute_env_state(env)
         env_state.vloop_sink_reduction_layout_planned = False
+        if isinstance(signal, LanesTurned):
+            if signal.loops <= env_state.turned_lane_loops:
+                return None
+            env_state.turned_lane_loops |= signal.loops
+            return config
+        # Another layout may have other lanes.
+        env_state.turned_lane_loops = frozenset()
         if isinstance(signal, RegisterTileUnsupported):
             if env_state.register_tile_disabled:
                 return None
@@ -568,6 +686,10 @@ class CuteRegeneration(RetryPolicy):
             return lane_unroll_off_config(config)
         if isinstance(signal, WholeTileProductsTooLarge):
             env_state.scalar_whole_tile_roots |= {signal.root_id}
+            return config
+        if isinstance(signal, PacketScanRefused):
+            log.debug("regenerating with the lanes of the other scans: %s", signal)
+            env_state.packet_scans_disabled = True
             return config
         assert isinstance(signal, VloopSinkLayoutRefused)
         if caller_graphs or env_state.vloop_sink_reduction_layout_disabled:

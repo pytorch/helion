@@ -135,6 +135,88 @@ def _rank2_transposed_store_padded_dynamic_gpu(
     return out
 
 
+@helion.kernel(
+    static_shapes=False,
+    backend="cute",
+    autotune_effort="none",
+    ignore_warnings=[helion.exc.TensorOperationInWrapper],
+)
+def _product_into_one_known_extent_gpu(
+    a: torch.Tensor, b_nk: torch.Tensor, out: torch.Tensor, known_dim: hl.constexpr
+) -> None:
+    m, k = a.size()
+    n = b_nk.size(0)
+    m = hl.specialize(m)
+    n = hl.specialize(n)
+    k = hl.specialize(k)
+    # The other extent of ``out`` is known only when the kernel runs.
+    hl.specialize(out.size(known_dim))
+    a2 = a.reshape(m, k)
+    b2 = b_nk.reshape(n, k)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, a2[tile_m, tile_k], b2[tile_n, tile_k].T)
+        out[tile_m, tile_n] = acc.to(a.dtype)
+
+
+@helion.kernel(static_shapes=True, backend="cute", autotune_effort="none")
+def _biased_product_into_gpu(
+    a: torch.Tensor, b_nk: torch.Tensor, bias: torch.Tensor, out: torch.Tensor
+) -> None:
+    m, k = a.size()
+    n = b_nk.size(0)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b_nk[tile_n, tile_k].T)
+        out[tile_m, tile_n] = (acc + bias[tile_n].to(torch.float32)).to(a.dtype)
+
+
+@pytest.mark.parametrize(
+    ("biased", "m", "n", "rows", "cols", "block_sizes"),
+    [
+        (False, 4096, 64, 4100, 16, None),  # The default tile has 16 columns.
+        (False, 4096, 512, 4100, 253, [128, 256, 64]),
+        (False, 512, 512, 30, 520, [128, 256, 64]),
+        (False, 4096, 512, 4100, 520, [128, 256, 64]),  # Nothing is cut off.
+        (True, 512, 512, 30, 512, None),
+        (True, 512, 512, 30, 512, [128, 256, 64]),
+        (True, 4096, 512, 4096, 253, [128, 256, 64]),
+    ],
+)
+def test_a_tile_past_a_short_output_stores_nothing_gpu(
+    biased: bool, m: int, n: int, rows: int, cols: int, block_sizes: list[int] | None
+) -> None:
+    """With CuTe DSL 4.9.0 such a tile stored over the first one."""
+    _require_sm100()
+
+    def small_integers(*shape: int) -> torch.Tensor:
+        # Every product and sum is exact in BF16.
+        return torch.randint(-1, 2, shape, device=DEVICE, dtype=torch.bfloat16)
+
+    a, b_nk = small_integers(m, 128), small_integers(n, 128)
+    # TMA cannot store rows that lie an odd number of elements apart.
+    storage = torch.full((rows, cols + 1 + cols % 2), 7.0, device=DEVICE, dtype=a.dtype)
+    out = storage[:, :cols]
+    product = (a.float() @ b_nk.float().T)[:rows, :cols]
+    if biased:
+        bias = small_integers(cols)
+        product += bias
+        kernel, args = _biased_product_into_gpu, (a, b_nk, bias, out)
+    else:
+        kernel, args = _product_into_one_known_extent_gpu, (a, b_nk, out, int(rows > m))
+    bound = kernel._bind_isolated(args)
+    config = bound.config_spec.default_config()
+    if block_sizes is not None:
+        config = helion.Config(**{**config.config, "block_sizes": block_sizes})
+    assert "cute.nvgpu.tcgen05" in bound.to_code(config)
+    expected = torch.full_like(storage, 7.0)
+    expected[:m, : min(n, cols)] = product
+    bound.compile_config(config)(*args)
+    assert torch.equal(storage, expected)
+
+
 def test_rank4_nested_batch_tma_and_clc_gpu() -> None:
     """Verify SM100 execution for rank-4 nested [1, 1] batched TMA matmuls
     (prefill static_persistent + clc_persistent, decode M=1, and N-major B PV)."""
@@ -263,6 +345,40 @@ def test_terminal_transpose_store_gpu() -> None:
     fn_s(a_s, b_s, buf_small[:280])
     assert torch.allclose(buf_small[:280], ref_s[:280], rtol=2e-2, atol=2e-2)
     assert torch.equal(buf_small[280:], torch.full_like(buf_small[280:], 7.0))
+
+
+@helion.kernel(static_shapes=True, backend="cute")
+def _one_x_for_all_heads_gpu(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    m, k = x.size()
+    h, n, _ = w.size()
+    out = torch.empty([h, m, n], dtype=x.dtype, device=x.device)
+    for tile_h, tile_m, tile_n in hl.tile([h, m, n], block_size=[1, None, None]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], w[tile_h.begin, tile_n, tile_k].T)
+        out[tile_h.begin, tile_m, tile_n] = acc.to(out.dtype)
+    return out
+
+
+def test_one_x_of_a_batch_by_columns_gpu() -> None:
+    # 320 rows leave the last tile of 256 with 64.
+    _require_sm100()
+    torch.manual_seed(5)
+    x = torch.randn(192, 320, dtype=torch.bfloat16, device=DEVICE).T * 0.25
+    w = torch.randn(3, 128, 192, dtype=torch.bfloat16, device=DEVICE) * 0.25
+    ref = (x.float() @ w.float().mT).to(torch.bfloat16)
+    bound = _one_x_for_all_heads_gpu.bind((x, w))
+    for config in (
+        helion.Config(
+            block_sizes=[256, 64, 64],
+            pid_type="persistent_interleaved",
+            tcgen05_cluster_m=2,
+            tcgen05_ab_stages=4,
+        ),
+        helion.Config(block_sizes=[64, 64, 64], pid_type="flat", tcgen05_ab_stages=4),
+    ):
+        out = bound.compile_config(config, allow_print=False)(x, w)
+        torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
 
 
 def test_ragged_batched_one_cta_persistent_gpu() -> None:

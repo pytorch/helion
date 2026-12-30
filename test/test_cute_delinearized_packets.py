@@ -25,8 +25,8 @@ import pytest
 import torch
 
 import helion
-from helion._compiler.cute.memory_ops import _cute_lane_affine_alignment
-from helion._compiler.cute.memory_ops import _cute_lane_uniform_predicate
+from helion._compiler.cute.chunk_lanes import lane_form
+from helion._compiler.cute.chunk_lanes import one_truth
 from helion._compiler.cute.memory_ops import _cute_tile_unroll_uniform_definitions
 from helion._compiler.cute.memory_ops import _CuteLaneIndexFacts
 from helion._compiler.cute.memory_ops import _CuteVloopScope
@@ -319,7 +319,7 @@ _LANE = _CuteLaneIndexFacts(
 )
 def test_quotient_and_remainder_uniformity(predicate: str, uniform: bool) -> None:
     node = ast.parse(predicate, mode="eval").body
-    assert _cute_lane_uniform_predicate(node, _LANE) == uniform
+    assert one_truth(node, _LANE.chunk) == uniform
     if not uniform:
         return
     namespace = {
@@ -345,27 +345,27 @@ def test_quotient_and_remainder_uniformity(predicate: str, uniform: bool) -> Non
     [
         # A cast of a product of a value the facts do not know to be an
         # integer (a loaded float) is one unknown integer.
-        ("index + cutlass.Int32(load * 8)", (1, 1)),
-        ("index + cutlass.Int32(row * 8)", (1, 8)),
-        ("index + load * 8", None),
-        ("index + cutlass.Int32(load) * 8", (1, 8)),
+        ("index + cutlass.Int32(load * 8)", (1, 0, 1)),
+        ("index + cutlass.Int32(row * 8)", (1, 0, 4)),
+        ("index + load * 8", (1, 0, 0)),
+        ("index + cutlass.Int32(load) * 8", (1, 0, 4)),
         # Negative literals and negations.
-        ("index + -512", (1, 512)),
-        ("operator.add(index, -512)", (1, 512)),
-        ("index + (-8)", (1, 8)),
-        ("operator.neg(row * 4) + index", (1, 4)),
-        ("-index", (-1, 0)),
+        ("index + -512", (1, 0, 4)),
+        ("operator.add(index, -512)", (1, 0, 4)),
+        ("index + (-8)", (1, 0, 4)),
+        ("operator.neg(row * 4) + index", (1, 0, 4)),
+        ("-index", (-1, 0, 4)),
         # A cast keeps the form of ascending lanes, but descending ones may
         # wrap after the first lane (-index - 2**31 as an Int32).
-        ("cutlass.Int64(index + row * 8)", (1, 8)),
+        ("cutlass.Int64(index + row * 8)", (1, 0, 4)),
         ("cutlass.Int64(-index + (-2147483648)) + index + index", None),
     ],
 )
 def test_lane_affine_alignment_needs_integer_factors(
-    expression: str, form: tuple[int, int] | None
+    expression: str, form: tuple[int, int, int] | None
 ) -> None:
     node = ast.parse(expression, mode="eval").body
-    assert _cute_lane_affine_alignment(node, _LANE) == form
+    assert lane_form(node, _LANE.chunk) == form
 
 
 def test_a_float_shift_keeps_the_scalar_loads() -> None:

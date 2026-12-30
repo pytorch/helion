@@ -28,6 +28,7 @@ from helion._testing import cpu_render_target
 from helion._testing import import_example
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_resident_reductions import staged_tensors
 
 if TYPE_CHECKING:
     from helion.runtime.kernel import BoundKernel
@@ -182,28 +183,28 @@ def test_a_32_bit_row_repeats_the_8_wide_seeds_4_wide(
 
 
 def test_a_staged_twin_fits_the_stage_its_8_wide_entry_does_not() -> None:
-    # 8192 fp32 features: the shared memory holds three rows, so the 8-wide
-    # entry's group of two rows (four slots) is refused, and its twin stages
-    # one row.
+    # 8192 fp32 features: the shared memory holds seven rows, so a group of two
+    # rows (four slots) stages one of the two inputs.  The seeds take one row, which
+    # stages both.
     bound = _bind(8192, torch.float32)
     one_row = (32, 256, 4, 1, "pipelined")
     assert one_row not in _layouts(bound, packets=False)
-    seed = dict(_seeds(bound))[one_row]
+    seeds = dict(_seeds(bound))
+    assert (32, 256, 8, 2, "pipelined") not in seeds
+    seed = seeds[one_row]
     two_rows = helion.Config.from_dict(
         dict(seed.config) | {"cute_reduction_group_rows": 2}
     )
     with cpu_render_target(reduction_smem_budget_bytes=_SMEM_BYTES):
-        code = bound.to_code(seed)
-        assert "_cute_resident_copy_async" in code, code
-        with pytest.raises(exc.BackendUnsupported, match="resident reduction"):
-            bound.to_code(two_rows)
+        assert staged_tensors(bound.to_code(seed)) == {"grad_out", "x"}
+        assert staged_tensors(bound.to_code(two_rows)) == {"x"}
     # With the shared memory doubled (the plan's budget and the per-block
-    # maximum), the two-row group renders: the stage is what refuses it.
+    # maximum), both fit.
     with cpu_render_target(
         smem_capacity_bytes=2 * _SMEM_BYTES,
         reduction_smem_budget_bytes=2 * _SMEM_BYTES,
     ):
-        assert "_cute_resident_copy_async" in bound.to_code(two_rows)
+        assert staged_tensors(bound.to_code(two_rows)) == {"grad_out", "x"}
 
 
 def test_a_16_bit_row_keeps_its_seeds() -> None:

@@ -93,6 +93,28 @@ _FLOATS = frozenset(
 )
 
 
+def compute_dtype(dtype: torch.dtype) -> torch.dtype:
+    """The dtype in which the device computes: fp32 for 8-bit and 16-bit floats."""
+    return torch.float32 if dtype.itemsize < 4 else dtype
+
+
+def number_on_device(number: float, dtype: torch.dtype) -> float | None:
+    """What a tensor of ``dtype`` holds for a number that Python computed.
+
+    None if the device may hold something else. ``torch.exp(w + 100)`` is
+    2.7e43 at w = 0 in Python and inf in fp32. A subnormal number may be flushed
+    to 0, and then ``torch.log(torch.exp(w - 100))`` is -inf."""
+    if number == 0 or not math.isfinite(number) or not dtype.is_floating_point:
+        return number
+    if dtype not in _FLOATS:
+        return None
+    # On the CPU, whatever the default device is.
+    held = torch.tensor(number, dtype=torch.float64, device="cpu").to(dtype).item()
+    smallest = torch.finfo(compute_dtype(dtype)).tiny
+    known = math.isfinite(held) and (held == 0 or abs(held) >= smallest)
+    return held if known else None
+
+
 def _holds_exactly(dtype: torch.dtype, value: bool | float) -> bool:
     """Whether a tensor of ``dtype`` holds the finite number ``value``."""
     if dtype == torch.bool:

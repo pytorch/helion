@@ -190,6 +190,9 @@ class TritonBackend(Backend):
 
     _pre_inductor_squeeze = True
 
+    def gives_rolled_stores_loops(self) -> bool:
+        return True
+
     def scalar_literal_expr(self, value: float | bool) -> str:
         if isinstance(value, float) and value == 0 and math.copysign(1.0, value) < 0:
             # Older Triton scalar_constant() replaces either zero sign with
@@ -586,6 +589,12 @@ class TritonBackend(Backend):
     def dynamo_inline_capture_loses_view_writes(self) -> bool:
         return True
 
+    @property
+    def lowers_device_assertions(self) -> bool:
+        # Triton's own assertion: other backends that derive from this one have
+        # compilers of their own.
+        return self.name == "triton"
+
     def pre_inductor_lowering(self, node: torch.fx.Node) -> Lowering | None:
         if node.meta.get("singleton_combine_view"):
             from ..aten_lowering import alias_lowering
@@ -597,6 +606,13 @@ class TritonBackend(Backend):
             from .aten_lowering import cat_lowering
 
             return cat_lowering
+        if (
+            node.target is torch.ops.aten._assert_async.msg
+            and self.lowers_device_assertions
+        ):
+            from .aten_lowering import DeviceAssertionLowering
+
+            return DeviceAssertionLowering(node)
         if node.target is torch.ops.aten.sort.stable:
             from ..aten_lowering import sort_lowering
             from ..indexing_strategy import may_hold_padding_lanes
@@ -1525,9 +1541,7 @@ class TritonBackend(Backend):
         Helion's wrappers of Inductor's helpers, which run as compiled
         Triton does there and are Inductor's when compiled.  Gluon and
         TileIR kernels, which it does not run, call Inductor's, as before
-        the wrappers.  A kernel in which ``helion_triton_helpers`` can be
-        another binding (KNOWN_GAPS.md,
-        kernel-named-like-a-triton-import-breaks-its-device-code) calls
+        the wrappers. A kernel that reserves ``helion_triton_helpers`` calls
         copies of the wrappers in its own module
         (``_copied_argreduce_helpers``): the kernel's host or device
         function takes the name, its host code binds or reads it (a

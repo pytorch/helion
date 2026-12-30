@@ -484,7 +484,16 @@ def main(verbose: bool = True) -> dict:
     """Benchmark the megakernel and vLLM with cold-L2 CUDA-graph replay."""
     _require_pretuned_hardware()
     if not has_vllm():
-        raise RuntimeError("vLLM is required for the Qwen3 MoE comparison")
+        # Pretuned CI installs vLLM on NVIDIA images only, so on ROCm the
+        # comparison baseline is unavailable by design; report a skip rather
+        # than an error row (the dashboard counts error rows toward its CI
+        # status). Where vLLM is expected, a missing vLLM stays an error.
+        if torch.version.hip is None:
+            raise RuntimeError("vLLM is required for the Qwen3 MoE comparison")
+        reason = "the vLLM comparison baseline is not installed; skipping it on ROCm"
+        if verbose:
+            print(f"Skipping qwen3_30b_a3b_moe: {reason}")
+        return {"skipped": reason}
 
     import sys
 

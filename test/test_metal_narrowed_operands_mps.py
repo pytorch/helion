@@ -133,6 +133,7 @@ class TestNarrowedOperandsMPS(unittest.TestCase):
         ref = x[:, 8:].half().double() @ w.double().T
         torch.testing.assert_close(out.double(), ref, rtol=0, atol=1e-3)
 
+    @pytest.mark.m5
     def test_atoms(self) -> None:
         """Where the GPU runs the 16x16 atom (an M5), its vector reads take
         x four float32 elements at a time, rounded together."""

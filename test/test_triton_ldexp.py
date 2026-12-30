@@ -155,9 +155,7 @@ def test_a_float16_ldexp_is_eagers_at_the_ends_of_the_dtype(
 def test_a_bfloat16_ldexp_is_eagers_for_normal_numbers(
     cpu_codegen: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Normal operands with normal, zero and infinite results.  Triton's
-    CPU interpreter converts no bfloat16 subnormal (it reads one as zero),
-    so those run on a device only."""
+    """Normal operands with normal, zero and infinite results."""
     numbers = [1.0, -1.5, 0.30078125, 3.3895313892515355e38, -3.3895313892515355e38]
     numbers += [1.0078125, 0.0, -0.0, float("inf"), float("-inf"), float("nan")]
     exponents = [-(2**31), -100000, -300, -3, -1, 0, 1, 3, 100000, 2**31 - 1]

@@ -164,7 +164,10 @@ def _swizzle_shifted_origin(sf: torch.Tensor) -> torch.Tensor:
 def _smem_transpose_seed(bound: object) -> helion.Config:
     for s in bound.config_spec.compiler_seed_configs:  # type: ignore[attr-defined]
         vws = s.config.get("cute_vector_widths")
-        if vws is None or all(v == 1 for v in vws):
+        # (a seed of ``cute_staged_load`` stages the same tile in another pass)
+        if (vws is None or all(v == 1 for v in vws)) and not s.config.get(
+            "cute_staged_load"
+        ):
             bs = s.config.get("block_sizes")
             if bs is not None and bs[-1] == bs[-2] and bs[-1] in (32, 64):
                 return s

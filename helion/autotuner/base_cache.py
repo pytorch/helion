@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import abc
+import contextlib
+import contextvars
 import dataclasses
 import functools
 import gc
@@ -35,6 +37,7 @@ from .benchmark_provider import _MultiShapeAutotuneArgs
 from .benchmarking import l2_flush_sweep
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from collections.abc import Sequence
 
     from ..runtime.config import Config
@@ -50,6 +53,22 @@ def should_skip_cache() -> bool:
         "0",
         "false",
     }
+
+
+is_search_off: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "helion_autotune_search_off", default=False
+)
+
+
+@contextlib.contextmanager
+def without_a_search() -> Iterator[None]:
+    """A kernel that is tuned inside takes a config of its autotune cache, or raises
+    ``NoConfigFound``: nothing is launched (``Backend.autotune``)."""
+    token = is_search_off.set(True)
+    try:
+        yield
+    finally:
+        is_search_off.reset(token)
 
 
 def _requires_uncached_tuning(kernel: object, args: object = None) -> bool:
@@ -506,6 +525,8 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
             print("=" * 80 + "\n", file=sys.stderr)
             raise exc.CacheAssertionError(self.kernel.kernel.name)
 
+        if is_search_off.get():
+            raise exc.NoConfigFound(": the autotune cache holds none")
         self.autotuner.log("Starting autotuning process, this may take a while...")
 
         config = self._run_autotune_trials(skip_cache=skip_read)
@@ -573,6 +594,10 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
             torch.cuda.synchronize()
             torch.cuda.empty_cache()
 
+    def _run_search(self, *, skip_cache: bool) -> Config:
+        """Run the search of the active trial."""
+        return self.autotuner.autotune(skip_cache=skip_cache)
+
     def _run_one_trial(
         self,
         i: int,
@@ -598,7 +623,7 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
         # Swap so logging/error-reporting reflects the active trial.
         self.autotuner = trial_autotuner
         self.autotuner.log(f"Best-of-K trial {i + 1}/{k} starting (seed={trial_seed})")
-        trial_config = trial_autotuner.autotune(skip_cache=skip_cache)
+        trial_config = self._run_search(skip_cache=skip_cache)
         trial_low_water_perf = trial_autotuner.best_perf_so_far
         if (
             # (a custom autotuner need not be a search)
@@ -649,7 +674,7 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
         settings = self.autotuner.settings
         k = settings.autotune_best_of_k
         if k <= 1:
-            return self.autotuner.autotune(skip_cache=skip_cache)
+            return self._run_search(skip_cache=skip_cache)
         if self._autotuner_factory is None:
             raise RuntimeError(
                 "autotune_best_of_k > 1 requires a registered _autotuner_factory; "
@@ -661,6 +686,14 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
         # Only a sticky worker error outlives a trial. A new best-of-K
         # invocation starts clean, even if it uses this cache again.
         self._trial_faults = _FaultedKernels()
+        try:
+            return self._run_best_of_k(k, skip_cache=skip_cache)
+        finally:
+            self._trial_faults.release_opaque_functions()
+
+    def _run_best_of_k(self, k: int, *, skip_cache: bool) -> Config:
+        assert self._trial_faults is not None
+        settings = self.autotuner.settings
         base_seed = settings.autotune_random_seed
         # Each trial starts from the compile timeout trial 1 saw.
         # BaseSearch.autotune puts back the timeout set_adaptive_compile_timeout

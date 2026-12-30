@@ -29,6 +29,7 @@ import operator
 import re
 from typing import TYPE_CHECKING
 from typing import Literal
+from typing import NamedTuple
 from typing import cast
 
 import torch
@@ -42,6 +43,9 @@ from ....language import view_ops
 from ...compile_environment import CompileEnvironment
 from ...compile_environment import FixedBlockSizeSource
 from ...host_function import HostFunction
+from ...rebound_dims import node_may_rebind_block_ids
+from ...rebound_dims import renamed_tile_dims
+from ..tcgen05_constants import tcgen05_tma_store_extent
 from .fixed_n import analyze_fixed_n_rhs
 from .fixed_n import find_interleaved_partner_root_output
 from .fixed_n import is_zero_init_full
@@ -259,12 +263,29 @@ class Tcgen05StagedEpilogue:
     e2m1_pair_inputs: tuple[Node, Node] | None = None
 
     @property
-    def tile_store_nodes(self) -> tuple[Node, ...]:
+    def tile_stores(self) -> tuple[EpilogueStore, ...]:
         return tuple(
-            s.store_node
+            s
             for s in self.stores
             if s.kind in ("tile_tma", "tile_tma_nibble_pack", "paired_tile_tma")
         )
+
+    @property
+    def tile_store_nodes(self) -> tuple[Node, ...]:
+        return tuple(s.store_node for s in self.tile_stores)
+
+    @property
+    def stores_packed_pairs(self) -> bool:
+        """Does each byte of the output, ``q[row, col // 2]``, hold two columns?"""
+        return any(s.kind == "tile_tma_nibble_pack" for s in self.tile_stores) or (
+            self.paired_even_odd and self.is_subgroup_only
+        )
+
+    @property
+    def store_columns(self) -> int:
+        """The columns of an output that holds the whole product."""
+        columns = self.n_size * 2 if self.paired_even_odd else self.n_size
+        return columns // 2 if self.stores_packed_pairs else columns
 
     @property
     def has_tile_store(self) -> bool:
@@ -304,6 +325,66 @@ class Tcgen05StagedEpilogue:
         if self.stage2_dag is not None:
             total += self.stage2_dag.transcendental_count
         return total
+
+
+class StagedStoreExtents(NamedTuple):
+    """The part of its output that a staged epilogue stores.
+
+    TMA writes whole packets of 16 bytes. Of a row of 97 BF16 elements it
+    stores the first 96 (``tma_columns``) and a thread the last one.
+    """
+
+    rows: int
+    columns: int
+    tma_columns: int
+    # Does the output have other rows or columns than the product?
+    different_size: bool = False
+
+
+def staged_store_extents(
+    env: CompileEnvironment, plan: Tcgen05StagedEpilogue, bn: int
+) -> StagedStoreExtents:
+    """What TMA stores of tiles of ``bn`` columns, and what threads store.
+
+    The kernel prefetches the descriptor of the output on entry, long before
+    the epilogue. Both have to ask here. A row of 8 bytes has no whole packet,
+    so threads store it and no wrapper creates this descriptor::
+
+        cute.nvgpu.cpasync.prefetch_descriptor(tcgen05_tma_store_atom)
+        # NameError: name 'tcgen05_tma_store_atom' is not defined
+    """
+    from ..cute_mma import _tcgen05_tma_matrix_major
+    from .store_epilogue import tcgen05_tma_store_destination_problems
+
+    rows, columns = plan.m_size, plan.store_columns
+    output = plan.tile_stores[0].tensor
+    if output.ndim > 2:
+        # out[row, head, :] or out[row, pair, 0:2] through a flat view, which
+        # TMA stores alone. out[head, row, :] always holds the whole product.
+        if plan.head_dim_in_output != 0 and isinstance(output.shape[0], int):
+            rows = min(rows, output.shape[0])
+        return StagedStoreExtents(rows, columns, columns)
+    # The output may have fewer or more rows than the product, and a packed
+    # one other columns as well. Clip to their intersection.
+    out_rows, out_columns = output.shape
+    different_size = not (
+        env.known_equal(out_rows, rows) and env.known_equal(out_columns, columns)
+    )
+    if isinstance(out_rows, int) and isinstance(out_columns, int):
+        rows, columns = min(rows, out_rows), min(columns, out_columns)
+    elif different_size:
+        return StagedStoreExtents(rows, columns, 0, different_size)
+    # A tile of 16 columns of 4 bits has only half a packet in each row.
+    box = bn // 2 if plan.stores_packed_pairs else bn
+    itemsize = output.element_size()
+    tma_columns = (
+        tcgen05_tma_store_extent(columns, itemsize)
+        if tcgen05_tma_store_extent(box, itemsize) == box
+        and _tcgen05_tma_matrix_major(output) == "row"
+        and not tcgen05_tma_store_destination_problems(env, output)
+        else 0
+    )
+    return StagedStoreExtents(rows, columns, tma_columns, different_size)
 
 
 # ---------------------------------------------------------------------------
@@ -362,6 +443,16 @@ def _unwrap_views(node: Node) -> Node:
     ):
         cur = cur.args[0]
     return cur
+
+
+def _view_renames_tile_dim(node: Node) -> bool:
+    env = CompileEnvironment.current()
+    base = _unwrap_views(node)
+    while node is not base:
+        if renamed_tile_dims(env, node):
+            return True
+        node = cast("Node", node.args[0])
+    return False
 
 
 def _node_uses_any(root: Node, targets: set[Node]) -> bool:
@@ -489,8 +580,9 @@ def _classify_aux_leaf(
             )
         return None
 
-    # Tile column index (``tile_n.index``).
-    if _is_tile_index_expr(node, n_block_id):
+    # Tile column index (``tile_n.index``). As a value per row,
+    # tile_n.index[:, None].expand_as(acc), it is no column index.
+    if _is_tile_index_expr(node, n_block_id) and not _view_renames_tile_dim(node):
         val = node.meta.get("val")
         dt = val.dtype if isinstance(val, torch.Tensor) else torch.int32
         if dt in (torch.int32, torch.int64):
@@ -1302,7 +1394,12 @@ def analyze_tcgen05_staged_epilogue(
             and not isinstance(n_src.value, bool)
         ):
             p_scale = 2 if paired_even_odd else 1
-            if n_src.value * p_scale in (16, 32):
+            # The subgroup path reduces whole groups without a column mask.
+            # With 240 columns in groups of 32, the last amax would read 16
+            # columns of zero padding, and sf[row, tile_n.id] has eight
+            # columns where that path stores 240 // 32. The row reduction
+            # masks the tail.
+            if n_src.value * p_scale in (16, 32) and n_size % n_src.value == 0:
                 fixed_n_subgroup = int(n_src.value) * p_scale
 
     reachable: list[Node] = []
@@ -1338,6 +1435,11 @@ def analyze_tcgen05_staged_epilogue(
                 stack.append(u)
 
     if not stores_raw or not reductions_raw:
+        return None
+    # The stores and the match of a softmax also look through views. For
+    # exp(v - m).sum(1)[None, :] they would divide by the row's own sum.
+    env = CompileEnvironment.current()
+    if any(node_may_rebind_block_ids(env, node) for node in reachable):
         return None
 
     # 2. Classify all reductions (``subgroup`` vs ``row``; ``sum/amax/amin/topk``).

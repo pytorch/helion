@@ -286,7 +286,7 @@ class _RuntimeBoundKernel:
             requires_fresh_binding=False,
         )
         self.compile_config = Mock()
-        self.set_config = Mock()
+        self._install_config = Mock()
         # A backend that holds no unsearched config to an override: the
         # default of ``BoundKernel._unsearched_config``.
         self._unsearched_config = Mock(side_effect=lambda config, report=False: config)
@@ -304,6 +304,7 @@ def _runtime_settings(**overrides: object) -> SimpleNamespace:
         "autotune_benchmark_subprocess": True,
         "autotune_handoff": False,
         "autotune_effort": "full",
+        "force_autotune": False,
         "autotune_budget_seconds": None,
         "autotune_benchmark_input_banks": 1,
         "autotune_l2_flush_sweep": False,
@@ -502,6 +503,7 @@ class TestMultiShapeRuntime(unittest.TestCase):
         ]
         kernel = object.__new__(Kernel)
         kernel.settings = settings  # pyrefly: ignore [bad-assignment]
+        kernel.configs = []
         kernel._annotations = [object, object]
         kernel._specialization_generation = 0
         kernel.normalize_args = Mock(side_effect=lambda *args: tuple(args))
@@ -540,8 +542,8 @@ class TestMultiShapeRuntime(unittest.TestCase):
             self.assertIs(finalized, winner)
             bound.compile_config.assert_called_once_with(winner)
             self.assertIs(bound.compile_config.call_args.args[0], winner)
-            bound.set_config.assert_called_once_with(winner)
-            self.assertIs(bound.set_config.call_args.args[0], winner)
+            bound._install_config.assert_called_once_with(winner, was_set=False)
+            self.assertIs(bound._install_config.call_args.args[0], winner)
 
         # A callback-normalized search that can change timers must not load a
         # winner from an event-only search with otherwise identical inputs.
@@ -608,6 +610,7 @@ class TestMultiShapeRuntime(unittest.TestCase):
         )
         kernel = object.__new__(Kernel)
         kernel.settings = settings  # pyrefly: ignore [bad-assignment]
+        kernel.configs = []
         kernel._annotations = [object]
         kernel._specialization_generation = 0
         kernel.normalize_args = Mock(side_effect=lambda *args: tuple(args))

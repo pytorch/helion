@@ -103,9 +103,7 @@ def _(state: CodegenState) -> None:
         subscript,
         parts,
         value,
-        ref_name=(
-            None if isinstance(plan, (DmaScatterPlan, OneHotScatterPlan)) else name
-        ),
+        ref_name=None if isinstance(plan, DmaScatterPlan) else name,
     )
     if isinstance(plan, DmaScatterPlan):
         dma_ref = pallas_codegen.memory_op_dma_scratch(state)

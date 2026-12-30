@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+import torch.distributed as dist
 
 from helion._testing import DEVICE
 from helion._testing import TestCase
@@ -77,6 +78,23 @@ class TestExternalAutotune(TestCase):
         assert config_keys == {"tile", "unroll"}, (
             f"Config should only have user keys, got {config_keys}"
         )
+
+    @pytest.mark.slow
+    def test_a_callable_is_tuned_in_a_program_with_torch_distributed(self):
+        # The search compiled a config ahead of its launch there, through a
+        # ``_launcher`` that the callable does not take, and found none.
+        a = torch.randn(256, device=DEVICE)
+        dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+        self.addCleanup(dist.destroy_process_group)
+        best = autotune(
+            tunables={"tile": PowerOfTwoFragment(32, 256, 64)},
+            compile_fn=lambda config: operator.neg,
+            baseline_fn=operator.neg,
+            args=(a,),
+            algorithm="RandomSearch",
+            count=2,
+        )
+        assert set(best.config) == {"tile"}
 
     def test_user_config_spec_flatten_with_acf_keeps_user_key_layout(self):
         spec = create_user_config_spec(

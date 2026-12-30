@@ -83,7 +83,7 @@ def test_copies_of_the_launcher_compile_one_after_another() -> None:
 
     copies = [_launcher_copy(f"_helion_launcher_copy_{index}") for index in range(2)]
     compiled = MagicMock()
-    compiled.__getitem__.return_value = lambda wrapper: wrapper()
+    compiled.__getitem__.return_value = lambda wrapper, **_: wrapper()
     with (
         patch.object(standalone_launcher.cute, "compile", compiled),
         ThreadPoolExecutor(2) as threads,

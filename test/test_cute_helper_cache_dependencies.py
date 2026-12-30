@@ -305,7 +305,11 @@ def test_ordinary_resident_codegen_tracks_helper_edits_and_missing_source(
         seed = (
             type(seeds[0]).from_dict(
                 seeds[0].config
-                | {"cute_reduction_schedule": "scalar", "cute_reduction_group_rows": 1}
+                | {
+                    "cute_reduction_schedule": "scalar",
+                    "cute_reduction_group_rows": 1,
+                    "cute_reduction_row_values": "stage",
+                }
             )
             if schedule == "scalar"
             else next(

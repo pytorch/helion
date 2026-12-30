@@ -180,7 +180,7 @@ def _zero_pad_source(
     return tensor, pads[hi], any(_read_past(user) for user in node.users)
 
 
-def _computed_in_kernel(node: ir.IRNode) -> bool:
+def computed_in_kernel(node: ir.IRNode) -> bool:
     """Whether a kernel that reads `node` may compute it itself and hold it in
     the compute type rather than as stored: an operation not yet stored, or a
     ComputedBuffer whose kernel the reader's may fuse with. A graph input, a
@@ -192,7 +192,7 @@ def _computed_in_kernel(node: ir.IRNode) -> bool:
     return isinstance(storage.data, ir.ComputedBuffer)
 
 
-def _rounded_to_dtype(value: ir.IRNode) -> Any:  # noqa: ANN401
+def rounded_to_dtype(value: ir.IRNode) -> Any:  # noqa: ANN401
     dtype = value.get_dtype()
     return make_pointwise(
         lambda x: ops.to_dtype(ops.to_dtype(x, dtype, use_compute_types=False), dtype)
@@ -233,7 +233,7 @@ def _register_product(
             ):
                 product = lowerings[op](mat1, mat2, *args, **kwargs)
                 if product.get_dtype() == mat1.get_dtype():
-                    return _rounded_to_dtype(product)
+                    return rounded_to_dtype(product)
                 return product
             return None
 
@@ -250,9 +250,9 @@ def _pad_of_product(other: ir.IRNode, operand: int, size: list[Any]) -> Any:  # 
     pad's `size`: sum_k |other| * 0, +0 or NaN where `other`'s row (column)
     holds inf or NaN. |x| * 0 keeps every term +0 or NaN, so no reduction
     order gives -0. `other` is read as the dot reads it, rounded to its dtype,
-    where the kernel may compute it in fp32 (_computed_in_kernel())."""
-    if _computed_in_kernel(other):
-        other = _rounded_to_dtype(other)
+    where the kernel may compute it in fp32 (computed_in_kernel())."""
+    if computed_in_kernel(other):
+        other = rounded_to_dtype(other)
     zeros = lowerings[aten.mul](lowerings[aten.abs](other), 0)
     # K is mat1's dim 1 and mat2's dim 0
     return lowerings[aten.expand](lowerings[aten.sum](zeros, [operand], True), size)

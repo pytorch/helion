@@ -43,6 +43,17 @@ def _hidden_lane_chain(lane: str, steps: int = 12) -> str:
     )
 
 
+def test_a_name_that_is_updated_is_defined_by_its_earlier_value() -> None:
+    statements = ast.parse("x = a\nx = x - 4\ny = x * 2\npass").body
+    snapshots = _definition_snapshots(statements)
+    assert snapshots is not None
+    # Written as x - 4, it would name the new x.
+    assert {k: ast.unparse(v) for k, v in snapshots[-1].items()} == {
+        "x": "a - 4",
+        "y": "(a - 4) * 2",
+    }
+
+
 def test_small_assignment_time_definitions_preserve_values() -> None:
     statements = _repeated_expression(4)
     snapshots = _definition_snapshots(statements)

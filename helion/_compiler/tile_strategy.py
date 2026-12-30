@@ -806,16 +806,14 @@ def _vloop_index(wrapper: VecLaneWrapper | None) -> int:
 
 
 def _apply_wrapper_barriers(
-    wrapper: VecLaneWrapper | None, barriers: list[int]
+    wrapper: VecLaneWrapper | None, barriers: Mapping[int, ast.stmt]
 ) -> None:
     """Insert the barriers ``add_thread_barriers`` placed among a wrapper's statements."""
     if not barriers:
         return
     assert wrapper is not None
     for position in sorted(barriers, reverse=True):
-        wrapper.outer_for.body.insert(
-            position, statement_from_string("cute.arch.sync_threads()")
-        )
+        wrapper.outer_for.body.insert(position, barriers[position])
 
 
 def _lane_index_definitions(
@@ -1287,15 +1285,15 @@ class DeviceGridState(DeviceLoopOrGridState):
         extent: int,
         wrapped: list[ast.AST],
         *,
-        barriers: list[int] | None = None,
+        barriers: Mapping[int, ast.stmt] | None = None,
     ) -> list[ast.AST]:
         """Wrap ``wrapped`` in the (pre-built or plain) loop of ``lane_var``.
 
-        ``barriers`` are the positions among a vec wrapper's statements where
-        ``add_thread_barriers`` put a block-wide barrier.
+        ``barriers`` are the block-wide barriers that ``add_thread_barriers`` put
+        among a vec wrapper's statements, by position.
         """
         wrapper = self.vec_lane_wrappers.get(lane_var)
-        _apply_wrapper_barriers(wrapper, barriers or [])
+        _apply_wrapper_barriers(wrapper, barriers or {})
         if wrapper is not None:
             wrapper.vloop.body = wrapped  # type: ignore[assignment]
             if lane_var in self.reversed_lane_vars:
@@ -1405,6 +1403,10 @@ class TileStrategy:
         CuTe per-thread flattened tile) override it with the tile base.
         """
         return self.offset_var(block_idx)
+
+    def has_grid_origin(self, block_idx: int) -> bool:
+        """Whether the CTA's tile is a rectangle, with one first index along the axis."""
+        return True
 
     def grid_origin_var(self, block_idx: int) -> str:
         """Return the CTA's logical tile origin, without a thread/lane offset."""
@@ -2826,6 +2828,9 @@ class FlattenedTileStrategy(BlockSizeTileStrategy):
                 "flattened loop does not have; leave flatten_loops off for it"
             )
         raise NotImplementedError("offset_var not used in FlattenedTileStrategy")
+
+    def has_grid_origin(self, block_idx: int) -> bool:
+        return block_idx in self._grid_origin_vars
 
     def grid_origin_var(self, block_idx: int) -> str:
         if block_idx not in self._grid_origin_vars:

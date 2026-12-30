@@ -9,6 +9,7 @@ import ast
 from dataclasses import replace
 import itertools
 import os
+import re
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import cast
@@ -74,6 +75,7 @@ from helion._testing.cute_dense_tcgen05 import bf16_mm_args
 from helion._testing.cute_dense_tcgen05 import bias_mm_into
 from helion._testing.cute_dense_tcgen05 import bind_bmm
 from helion._testing.cute_dense_tcgen05 import blackwell_capability
+from helion._testing.cute_dense_tcgen05 import clustered_edge_config
 from helion._testing.cute_dense_tcgen05 import cpu_codegen_target
 from helion._testing.cute_dense_tcgen05 import extra_store_mm
 from helion._testing.cute_dense_tcgen05 import gb300_target
@@ -1252,7 +1254,9 @@ def test_output_wider_than_n_stores_stop_at_the_gemm_extents(
             assert f"'d_extents': [{m}, {n}]" in code
         code = bound.to_code(flat)
     if not column_major:
-        assert f"cute.elem_less(_coord, ({m}, {n}))" in code
+        assert f"_chunk_pred = _coord[0] < {m} and " in code
+        assert f"<= {n}\n" in code
+        assert "<= 640" not in code
 
 
 @pytest.mark.parametrize("column_major", [False, True])
@@ -2774,6 +2778,43 @@ def test_unaligned_rows_store_through_the_staged_tile(
         assert "_staged_col = cutlass.Int32(_staged_c * 32) + " in source
 
 
+@pytest.mark.parametrize("n", range(193, 200))
+def test_padded_rows_store_their_last_columns_in_few_pieces(n: int) -> None:
+    """Whole vectors store 192 of 197 columns that lie 200 apart. A store of 4
+    elements and a store of 1 take the rest: each column once, no padding. If
+    the output starts between two vectors, all of these stores are narrower."""
+    a, b, _ = bf16_mm_args(200, n, 64)
+    out = torch.empty_strided((200, n), (200, 1), dtype=a.dtype)
+    config = helion.Config(block_sizes=[128, 64, 64], pid_type="flat")
+    with gb300_target(), forbid_cuda_work():
+        code = plain_mm_into._bind_isolated((a, b, out)).to_code(config)
+    _, edge = full_and_edge_store_bodies(code)
+    pieces = [int(width) for width in re.findall(r"const_expr\((\d) < ", edge)]
+    predicates = re.findall(r"_chunk_pred = (.+)", edge)
+    assert sum(pieces) == n % 8
+    for vector in (8, 4, 2, 1):
+        names = {
+            "tcgen05_num_bits": 16 * vector,
+            "cutlass": SimpleNamespace(BFloat16=SimpleNamespace(width=16)),
+        }
+        stores = [
+            (vector, predicates[0]),
+            *(
+                (width, predicate)
+                for width, predicate in zip(pieces, predicates[1:], strict=True)
+                if width < vector
+            ),
+        ]
+        columns = [
+            column + i
+            for width, predicate in stores
+            for column in range(0, 200, width)
+            if eval(predicate, names, {"_coord": (0, column)})
+            for i in range(width)
+        ]
+        assert sorted(columns) == list(range(n))
+
+
 @pytest.mark.parametrize("column_major", [False, True])
 def test_pair_stores_through_an_unaligned_output(column_major: bool) -> None:
     """Both orientations of the same physical destination. A T2R thread
@@ -3059,8 +3100,8 @@ def test_batched_output_wider_than_n_stores_stop_at_the_gemm_extents() -> None:
             )
         )
         codes[n] = bound.to_code(config)
-    assert "cute.elem_less(_coord, (128, 80))" in codes[80]
-    assert "cute.elem_less(_coord, (128, 96))" not in codes[80]
+    assert "_chunk_pred = _coord[0] < 128 and " in codes[80]
+    assert "<= 80\n" in codes[80]
     assert "<= 96" not in codes[80]
     (d_plan,) = (
         plan for plan in wrapper_plans(codes[64]) if plan["kind"] == "tcgen05_d_tma"
@@ -3573,6 +3614,43 @@ def test_ragged_batched_pair_scheduler_splits_tiles_as_the_consumers_decode(
         assert bool(eval(full_tile, scope)) is decoded_full, tile_idx
     # each of the two matrices' 2 x 2 tiles, once per CTA of its pair
     assert sorted(decoded) == sorted(list(itertools.product(range(2), repeat=3)) * 2)
+
+
+@pytest.mark.parametrize("grouping", [1, 2])
+def test_scheduler_publishes_multicast_peers_in_the_same_phase(grouping: int) -> None:
+    # Three whole tiles on each axis. Only the first pair of columns
+    # can enter the full-tile phase, on each of the first three rows.
+    with gb300_target(), forbid_cuda_work():
+        a, b, out = bf16_mm_args(1000, 1000, 488)
+        bias = torch.empty(1000, dtype=a.dtype)
+        bound = bias_mm_into._bind_isolated((a, b, bias, out))
+        code = bound.to_code(clustered_edge_config(grouping))
+    predicates = [
+        node.value
+        for node in ast.walk(ast.parse(code))
+        if isinstance(node, ast.Assign)
+        and ast.unparse(node.targets[0]) == "tcgen05_scheduler_warp_full_tile"
+    ]
+    assert len(predicates) == 2
+    for predicate in predicates:
+        full = compile(ast.Expression(predicate), "<full-tile>", "eval")
+        count = 0
+        for row, col in itertools.product(range(4), range(0, 4, 2)):
+            phases = set()
+            for rank, lane in itertools.product(range(2), repeat=2):
+                work = SimpleNamespace(tile_idx=(2 * row + rank, col + lane, 0, 1))
+                scope = {
+                    "__builtins__": {},
+                    "cutlass": SimpleNamespace(Int32=int),
+                    "min": min,
+                    "_BLOCK_SIZE_0": 256,
+                    "_BLOCK_SIZE_1": 256,
+                    "tcgen05_scheduler_warp_work_tile": work,
+                }
+                phases.add(bool(eval(full, scope)))
+            assert len(phases) == 1, (row, col)
+            count += phases.pop()
+        assert count == 3
 
 
 def test_a_batch_of_unaligned_matrices_keeps_one_cta_tiles() -> None:

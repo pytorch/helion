@@ -4,6 +4,7 @@ import collections
 import contextlib
 import copy
 from dataclasses import dataclass
+import functools
 from functools import cached_property
 import itertools
 import math
@@ -43,6 +44,7 @@ from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.shape_propagation import ShapePropagationOpsHandler
 from torch._inductor.utils import IndentedBuffer
 from torch._inductor.utils import prefix_is_reduction
+from torch._inductor.utils import reduction_num_outputs
 from torch._inductor.utils import sympy_product
 from torch._inductor.utils import sympy_subs
 from torch._inductor.virtualized import V
@@ -62,7 +64,9 @@ from ..support import factory_names_rdim
 from ..support import indexes_with_int32
 from ..support import names_rdim
 from ..support import split_k_reduction
+from ..support import splits_partials_sum
 from ..support import storage_range
+from .bucketize import search_lookahead
 from .overrides import HelionOverrides
 from .overrides import HelionPrinter
 from .overrides import number_constant
@@ -76,6 +80,7 @@ from .tiling import broadcast_run_loads
 from .tiling import broadcast_runs
 from .tiling import contiguous_reads
 from .tiling import reduction_runs
+from .tiling import rereads_rdim
 from .tiling import static_int
 from .unroll_runs import unroll_runs
 
@@ -310,6 +315,33 @@ OPERATOR_OPS = OrderedSet(
 
 
 class HelionCSEProxy(CSEProxy):
+    def reduction(
+        self,
+        dtype: torch.dtype,
+        src_dtype: torch.dtype,
+        reduction_type: ReductionType,
+        value: CSEVariable | tuple[CSEVariable, ...],
+    ) -> CSEVariable | tuple[CSEVariable, ...]:
+        kernel = cast("HelionKernel", self.kernel)
+        if kernel.reduce_segments:
+            # For cat([a, b], -1).sum(-1), collect a, then reduce (a, b)
+            # together. Only the last pass emits a store_reduction: a store
+            # of a partial would hand the epilogue the wrong value, or write
+            # the same output twice. The earlier passes only need the arity
+            # of the result for the getitems of a Welford or a softmax.
+            assert isinstance(value, CSEVariable)
+            kernel.segment_inputs.append(value)
+            if kernel.segment != kernel.segments[-1]:
+                count = reduction_num_outputs(reduction_type)
+                return value if count == 1 else (value,) * count
+            value = tuple(kernel.segment_inputs)
+            kernel.segment_inputs.clear()
+        return super().reduction(dtype, src_dtype, reduction_type, value)
+
+    def store_reduction(self, name: str, index: sympy.Expr, value: CSEVariable) -> None:
+        if not cast("HelionKernel", self.kernel).segment_inputs:
+            super().store_reduction(name, index, value)
+
     def _default(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:  # noqa: ANN401
         kernel = cast("HelionKernel", self.kernel)
         # A Python number (HelionOverrides.constant()) is an operand of an
@@ -341,6 +373,11 @@ class HelionCSEProxy(CSEProxy):
                 i for i, arg in enumerate(args) if isinstance(arg, CSEVariable)
             )
             args = (*args[:first], kernel.as_tensor(args[first]), *args[first + 1 :])
+        high = None
+        if name in ("lt", "le", "gt", "ge"):
+            high = kernel.compare_high_part(name, args)
+        if high is not None:
+            name, args = high
         args = kernel.align_args(args)
         result = super()._default(name, args, kwargs)
         if name == "where" and isinstance(result, CSEVariable):
@@ -352,7 +389,9 @@ class HelionCSEProxy(CSEProxy):
         ):
             kernel.numbers.add(result.name)
         if isinstance(result, CSEVariable):
-            cast("HelionKernel", self.kernel).note_predicate(name, args, result)
+            cast("HelionKernel", self.kernel).note_predicate(
+                name, args, result, cuts=high is None
+            )
         # CSEProxy propagates dtypes and shapes for a backend with the feature
         # DTYPE_SHAPE_PROPAGATION, which HelionScheduling declares from PyTorch
         # 2.17 on, for every op but masked and dot (HelionKernel types those).
@@ -674,10 +713,11 @@ def exact_cast(src: torch.dtype | None, dst: torch.dtype | None) -> bool:
     return target.min <= info.min and info.max <= target.max
 
 
-# The segments a persistent rdim is emitted over (HelionKernel.rdim_segment()):
-# at most this many, each a power of two of at least this many elements; a
-# pointwise axis's segments (pointwise_segment()) are as many and at least as
-# long. Shorter ones turn a dense tile into strided runs: emitted per segment,
+# The segments a persistent rdim is emitted over where only what trails its
+# reductions runs per segment (HelionKernel.rdim_segment()): at most this many,
+# each a power of two of at least this many elements; a pointwise axis's
+# segments (pointwise_segment()) are as many and at least as long. Shorter ones
+# turn a dense tile into strided runs: emitted per segment,
 # torch.stack([a, b, c, d], -1) would tile [1024, 1] and store every fourth
 # element four times over, where its [1024, 4] tile stores them in one run.
 RDIM_SEGMENTS_MAX = 4
@@ -695,6 +735,9 @@ SPAN_ALIGNMENT = 16
 SPLIT_LAYOUT = "helion_split_layout"
 # The shape of the second Welford kernel. SPLIT_LAYOUT holds the first.
 MATMUL_WELFORD = "helion_matmul_welford"
+# The FX node meta key of a reduction that takes two kernels at most
+# (HelionChoices.reduction_split_factor(), scheduling.define_partials_graph()).
+SPLIT_ONCE = "helion_split_once"
 # The FX node meta key of a BatchNorm over a cat of channels that
 # HelionChoices.parts_stay_persistent() kept as one kernel on the condition
 # that its rdim is one block (HelionKernel.parts_kept_whole()).
@@ -888,6 +931,8 @@ def _kernel_header(
     extra_imports: Sequence[str] = (),
     before_fast_math: Sequence[str] = (),
     after_fast_math: Sequence[str] = (),
+    *,
+    searches: bool = True,
 ) -> tuple[list[str], str]:
     """The common import lines and ``@helion.kernel(...)`` settings string for
     every Helion kernel helion.inductor emits (``codegen_kernel()`` and
@@ -899,9 +944,11 @@ def _kernel_header(
     reruns the user's script before timing anything: a script whose top level
     calls the compiled function without ``if __name__ == "__main__":`` calls it
     again in the worker and fails with ``NoConfigFound``. A kernel with
-    ``autotune_effort="none"`` searches nothing and names no ``autotuner_fn``.
+    ``autotune_effort="none"`` searches nothing and names no ``autotuner_fn``:
+    every kernel under that setting, and one for which ``searches`` is False.
     """
-    tuner = helion_config.tune_in_subprocess and helion_config.autotune_effort != "none"
+    effort = helion_config.autotune_effort if searches else "none"
+    tuner = helion_config.tune_in_subprocess and effort != "none"
     # Under emulate_precision_casts a Triton kernel links the CUDA toolkit's
     # libdevice, as stock Inductor's do; its module links it when it loads, in
     # this process and in the tuner process (support.link_toolkit_libdevice()).
@@ -931,7 +978,7 @@ def _kernel_header(
     parts = [
         f'backend="{helion_config.backend}"',
         "static_shapes=True",
-        f'autotune_effort="{helion_config.autotune_effort}"',
+        f'autotune_effort="{effort}"',
         *(["autotuner_fn=helion.inductor.tuner.autotuner_fn"] if tuner else []),
         *before_fast_math,
         *(["fast_math=True"] if helion_config.fast_math else []),
@@ -1081,6 +1128,40 @@ def in_buffer_order(buffer: str, result: str, order: list[int]) -> str:
     return f"{buffer}.copy_({result}.view({shape}))"
 
 
+def split_low_part(
+    index: sympy.Expr, whole: int, ranges: dict[sympy.Symbol, ValueRanges]
+) -> tuple[sympy.Expr, int, sympy.Expr] | None:
+    """`index` as (high, step, low), step * high + low with low in [0, step) for
+    the tiles' `ranges` and `whole` a multiple of step; None if it has no such
+    split. low then never carries into the rest: with r < 144,
+        r + 144*x < 4608 where x < 32.
+    None also for an index with a modulo of what may be negative. bound_sympy() takes
+    C's, whose remainder is negative as well, and the kernel prints Python's %:
+        2*(((x - 9) // 2) % 3) - ((r - 1) // 2) % 3 < 4
+    has a last term of 0 to 1 in C for r up to 2, but -2 to 0 as printed."""
+    if any(
+        bound_sympy(cast("sympy.Expr", arg), ranges).lower < 0
+        for modulo in index.atoms(ModularIndexing)
+        for arg in modulo.args  # x // -2 is negative, and % -3 takes that sign
+    ):
+        return None
+    terms = []
+    for part in sympy.Add.make_args(sympy.expand(index)):
+        scale, factor = cast("sympy.Expr", part).as_coeff_Mul()
+        if not isinstance(scale, sympy.Integer):
+            return None
+        terms.append((int(scale), factor))
+    terms.sort(key=lambda term: abs(term[0]))
+    for cut in reversed(range(len(terms))):  # as much of the index as stays below
+        step = math.gcd(whole, *(scale for scale, _ in terms[cut:]))
+        low = sympy.Add(*itertools.starmap(sympy.Mul, terms[:cut]))
+        bound = bound_sympy(low, ranges)
+        if step > 1 and bound.lower >= 0 and bound.upper < step:
+            high = (sympy.Mul(scale // step, factor) for scale, factor in terms[cut:])
+            return sympy.Add(*high), step, low
+    return None
+
+
 class HelionKernel(SIMDKernel[CSEVariable]):
     """A Helion kernel: pointwise range trees become one hl.tile loop and the
     reduction range tree an inner hl.tile loop, or, in a persistent reduction
@@ -1106,8 +1187,25 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         # no_runs: a kernel whose runs unroll_runs() declined reads its rdim
         # flat (HelionScheduling.create_kernel_choices()).
         no_runs = kwargs.pop("no_runs", False)
+        # Whether comparisons keep the tiles that cannot decide them
+        # (compare_high_part()), as in a kernel whose x has segments
+        # (HelionScheduling.create_kernel_choices()).
+        self.keeps_carries = kwargs.pop("keeps_carries", False)
+        # Whether a comparison lost one, r + 8*x < 128 being x < 16.
+        self.lost_carries = False
+        # Whether a persistent kernel reduces equal values, too, rather than compute
+        # the result from one of them (reduce_one_value()). And whether it has a
+        # reduction over the rdim, and a store along the rdim that is no slice,
+        # out1[hl.arange(rdim) + 512*tmp5.reshape([tile_x, 1])]. See
+        # HelionScheduling.create_kernel_choices().
+        self.keeps_reductions = kwargs.pop("keeps_reductions", False)
+        self.reduces_rdim = False
+        self.scatters_rdim = False
         self.fold: MatmulReduction | None = kwargs.pop("fold", None)
         self.epilogue: MatmulReduction | None = kwargs.pop("matmul_reduction", None)
+        # A flat loop that shares its block size with those of other tensors, in one
+        # kernel (HelionScheduling.codegen_combo_kernel()).
+        self.shares_block: bool = kwargs.pop("shares_block", False)
         self.full_row = self.epilogue is not None and self.epilogue.persistent
         features = kwargs["features"]
         mix_order = bool(kwargs.get("mix_order_reduction"))
@@ -1274,6 +1372,20 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         self.segments: list[tuple[int, int]] = []
         self.segment: tuple[int, int] | None = None
         self.rdim_extent = 0
+        # The probe keeps the dtype of each masked subblock by its FX call and
+        # the masks of each reduction's loads along r.
+        self.masked_dtypes: dict[torch.fx.Node, torch.dtype] = {}
+        self.rdim_masks: dict[str, OrderedSet[tuple[CSEVariable, ...]]] = {}
+        # When the reduction itself uses the segments, collect a and b for
+        # sum(a + b) before emitting the store (HelionCSEProxy.reduction).
+        self.reduce_segments = False
+        self.segment_inputs: list[CSEVariable] = []
+        # Whether a reduction takes no value that spans the tile, only values
+        # broadcast along r (over_tile_r()) or over another tile.
+        self.reduces_broadcast = False
+        # Whether a reduction takes several values for each element: the mean, m2
+        # and weight of a welford_combine, or the (x, 1) of a split softmax.
+        self.reduces_tuples = False
         # The constant cuts that comparisons of a pointwise axis's index make
         # (a cat's c < 60 along channels), the axis whose equal segments the
         # kernel emits its whole body over, and the segment's start while it
@@ -1707,6 +1819,11 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             buf3 = workspace_0[0 : 2304000].view(4500, 512).sum(dim=0).view([512])
         becomes
             buf3 = helion_partials_sum_1(workspace_0[0 : 2304000].view(4500, 512)).view([512])
+        Many splits of few columns are summed by a graph of its own
+        (``splits_partials_sum()``, ``define_partials_graph()``):
+            buf3 = partials_sum_100003_32_cuda0(
+                [workspace_0[0 : 3200096].view(100003, 32)]
+            )[0].view([32])
         A product keeps torch.prod."""
         # A PyTorch whose mix-order codegen asks no kernel for its finishes
         # never calls its caller.
@@ -1724,9 +1841,14 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         }
         if not any(buffer in sums for buffer, _ in finishes):
             return finishes
+        from .scheduling import define_partials_graph
         from .scheduling import define_partials_sum
 
-        name = define_partials_sum(int(nsplit), int(rnumel))
+        splits, r = int(nsplit), int(rnumel)
+        if splits_partials_sum(splits, r, V.graph.get_current_device_or_throw()):
+            call = f"{define_partials_graph(splits, r)}([{{}}])[0]"
+        else:
+            call = f"{define_partials_sum(splits, r)}({{}})"
         stride = f"({nsplit}) * ({rnumel})"
 
         def partials(index: int) -> str:
@@ -1737,7 +1859,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             )
 
         return [
-            (buffer, f"{name}({partials(sums[buffer])})")
+            (buffer, call.format(partials(sums[buffer])))
             if buffer in sums
             else (buffer, expression)
             for buffer, expression in finishes
@@ -1779,9 +1901,8 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                 out0[tile_x, :] = tmp9
         reads x once and computes the exp once, where three loops over tile_r
         read x in each and compute the exp in the last two. Helion can still roll
-        the rdim into a loop (Config.reduction_loops), unless a factory's dim
-        names it (rdim_code(): an rdim of up to UNROLLED_RDIM_MAX the kernel
-        names)."""
+        the rdim into a loop (Config.reduction_loops), unless a factory's dim of
+        a power of two names it (codegen_rdim())."""
         # An rdim that rdim_code() cannot name keeps its loop, whatever the
         # InductorChoices class in use decides; with its runs a tile
         # (rdim_runs()), one block holds one run. A short rdim, which no
@@ -1978,7 +2099,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         Helion cannot roll into a loop: with hl.arange(262144) in the kernel,
         its Config has no reduction_loops, and an rdim of 262144 elements is read
         as one block whatever the autotuner tries."""
-        if self.segment is not None:
+        if self.segment is not None and not self.reduce_segments:
             # A power of two (rdim_cut_segments()), which Helion takes as the dim of
             # the segment's slices, in0[tile_y, tile_x, 128:256]
             # (segment_subscript()).
@@ -2015,6 +2136,11 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             for symbol in index.free_symbols
             if symbol in self.indirect
         }
+
+    @property
+    def is_one_of_many(self) -> bool:
+        """Whether this is a loop over one element that shares a launch."""
+        return self.shares_block and self.extents["x"] == 1
 
     def index_axes(self, index: sympy.Expr) -> list[str]:
         """The axes of `index`: those of its tile indices and of the values it
@@ -2405,12 +2531,17 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         """Within a segment of a persistent rdim (rdim_segment()), the subscript
         of the whole rdim, its dim sliced to the elements the segment reads:
         the second half of rdims of 256 as in0[tile_y, tile_x, 128:256], of the
-        parameter that reads whole rdims, in0[tile_y, tile_x, :]. A view of each
-        part would be a parameter of its own, and the CuTe backend packs the
-        stores of an output only when no other parameter shares its storage
-        (cute_tensor_base_is_aligned()): out0 and out1, the halves of one
-        output, were stored a lane at a time."""
+        parameter that reads whole rdims, in0[tile_y, tile_x, :]. A pointwise
+        tail alone uses literal segments. In that unrolled code, slices of
+        one output can store in packets where two parameters sharing its
+        storage would store a lane at a time (cute_tensor_base_is_aligned())."""
         if self.segment is None or "r0_" not in axes:
+            return None
+        # A kernel that reduces the parts has a view of each part of a whole rdim
+        # instead, in2 and in4 of a LayerNorm's weight and out0 and out1 of its
+        # result. Where the config rolls r, CuTe loads w[0:768] an element at a
+        # time, and in2[:] in packets.
+        if self.reduce_segments:
             return None
         r = self.symbols["r0_"]
         length = self.segment[1] - self.segment[0]
@@ -2735,6 +2866,11 @@ class HelionKernel(SIMDKernel[CSEVariable]):
     def note_rdim(self, arg: HelionTensorArg, coordinates: list[str]) -> None:
         """Keep the first full rdim of an input (in0[tile_x, :]) as the rdim
         codegen_rdim() defines rdim by."""
+        if self.segment is not None and not self.reduce_segments:
+            # Only the reduction's own extent can name rdim. When just
+            # the tail is segmented, its in0[:].size(0) of 16 would cut
+            # the sum of cat([a, b], -1) from 32 elements to a alone.
+            return
         if self.rdim_anchor is None and ":" in coordinates and not arg.output:
             self.rdim_anchor = (arg.ref, coordinates)
 
@@ -2844,7 +2980,10 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         self.compute.clear()
         self.stores.clear()
 
-    def codegen_kernel(self) -> str:
+    def codegen_kernel(self, *, siblings: Sequence[HelionKernel] = ()) -> str:
+        """The kernel's source. `siblings` are kernels over other tensors whose loops
+        follow this one's in the same launch, with the same parameters
+        (HelionScheduling.codegen_combo_kernel())."""
         # No buffer or kernel names, so identical schedules share one module.
         self.codegen_body()
         code = IndentedBuffer()
@@ -2858,6 +2997,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             reduction = split_k_reduction(self.half_dot_dtypes)
             before_fast_math.append(f'split_k_reduction="{reduction}"')
         after_fast_math: list[str] = []
+        kernel_params = self.kernel_params()
         # CuTe's hl.rand draws offset i from Philox(seed, i // 4)[i % 4] by
         # default (cute_rng_stream "auto", four numbers per Philox evaluation),
         # where Inductor and Helion's Triton backend draw Philox(seed, i)[0]:
@@ -2868,10 +3008,11 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             extra_imports=list(self.extra_imports),
             before_fast_math=before_fast_math,
             after_fast_math=after_fast_math,
+            # The autotuner takes the device from a tensor.
+            searches=any(param.args for param in kernel_params),
         )
         code.writelines(imports)
         code.writeline(f"@helion.kernel({settings})")
-        kernel_params = self.kernel_params()
         # The parameter name of each argument's placeholder.
         names = {arg.ref: param.name for param in kernel_params for arg in param.args}
         params = [param.name for param in kernel_params]
@@ -2879,11 +3020,27 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             # The [partials, splits, r] workspace of the partials of the
             # reduction over x (codegen_split_x()).
             params.append("ws")
-        signature = ", ".join(f"{name}: torch.Tensor" for name in params)
+        kinds = ["Tensor" if param.args else "device" for param in kernel_params]
+        kinds += ["Tensor"] * (len(params) - len(kinds))
+        signature = ", ".join(
+            f"{name}: torch.{kind}" for name, kind in zip(params, kinds, strict=True)
+        )
         result = "None" if self.partial_buffer is None else "torch.Tensor"
         code.writeline(f"def kernel({signature}) -> {result}:")
         with code.indent():
-            if self.mix_order_reduction:
+            if siblings:
+                # One block size for all of them, as they run one after the other:
+                #     block_x = hl.register_block_size(4096)
+                #     for tile_x in hl.tile(4096, block_size=block_x): ...
+                #     for tile_x in hl.tile(317, block_size=block_x): ...
+                # With one for each loop, a search over the 148 tensors of an
+                # optimizer step would have 148 axes.
+                loops = (self, *siblings)
+                longest = max(int(loop.extents["x"]) for loop in loops)
+                code.writeline(f"block_x = hl.register_block_size({longest})")
+                for loop in loops:
+                    loop.codegen_loop(code)
+            elif self.mix_order_reduction:
                 self.codegen_split_x(code)
             elif self.segment_bodies:
                 self.codegen_segment_loops(code)
@@ -2911,6 +3068,8 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         tiles = ", ".join(TILE_NAMES[axis] for axis in self.outer_axes)
         sizes = ", ".join(str(self.extents[axis]) for axis in self.outer_axes)
         sizes = sizes if len(self.outer_axes) == 1 else f"[{sizes}]"
+        if self.shares_block:
+            sizes += ", block_size=block_x"
         if self.full_row:
             tiles = "tile_x"
             sizes = str(self.extents["y"])
@@ -3091,34 +3250,67 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         ]
         return TILE_NAMES[(axes or list(self.outer_axes))[-1]]
 
+    def rolls_strided_rdim(self, extent: int) -> bool:
+        """Whether codegen_rdim() names an rdim of `extent` elements after its operand,
+        so that Helion can roll it: a strided one (reads_strided_rdim()) that the kernel
+        goes through once, as in the sum over r beside the stores of its terms:
+            for tile_x in hl.tile(159744):
+                rdim = in0[:, tile_x].size(0)
+                tmp0 = in0[:, tile_x].to(torch.float32)
+                tmp2 = tmp0 - in1[:].reshape([rdim, 1])
+                out0[:, tile_x] = tmp2
+                out1[tile_x] = torch.sum(tmp2, -2)
+        No packet runs along such an rdim. Rolled, its loop goes around the lanes of
+        tile_x, which then read and write packets; under the factory's name each lane
+        goes through r by itself, an element at a time. A kernel that goes through r
+        again after the sum (rereads_rdim()), as a normalization does, keeps it in
+        registers under the factory's name, where a loop would load it again.
+
+        Not for an rdim that is no power of two, whose factory's dim rolls too
+        (CompileEnvironment.padded_extent_dim()), nor without a search: the default
+        config is not always the faster one of the two."""
+        return (
+            helion_config.autotune_effort != "none"
+            and extent == next_power_of_2(extent)
+            and self.reads_strided_rdim(self.features)
+            and not any(
+                rereads_rdim(self.features, cast("str", kind))
+                for kind in reduction_types(self.features)
+            )
+        )
+
     def codegen_rdim(self, code: IndentedBuffer, tile: str) -> None:
         """Define rdim (rdim_code()): for an rdim of more than UNROLLED_RDIM_MAX
         elements, or one no factory's dim names (factory_names_rdim(): under 16
         and no power of two), the dim of the first full rdim the kernel reads,
         as in rdim = in0[tile_x, :].size(1), whose load Helion drops as only its
         size is used; else the dim of a factory beside `tile`, hl.zeros([tile_x,
-        300]).size(1), which the rdim shares but Helion cannot roll. A mix-order
-        kernel defines rdim outside its loop over tile_x, where an rdim of an
-        operand has no tile_x to read it at."""
+        1024]).size(1), which the rdim shares, but which Helion cannot roll
+        where it is a power of two. A strided rdim that Helion had better roll
+        (rolls_strided_rdim()) has its operand's name too. A mix-order kernel
+        defines rdim outside its loop over tile_x, where an rdim of an operand
+        has no tile_x to read it at."""
         if not self.uses_rdim:
             return
         # One run in a kernel whose runs are a tile (rdim_runs()).
         extent = self.extents["r0_"]
         rolled = extent > UNROLLED_RDIM_MAX
+        if self.reduce_segments:
+            lo, hi = self.segments[0]
+            extent = hi - lo
         # An rdim of under 16 that is no power of two has no factory dim
         # (factory_names_rdim()): only an input's full rdim names it.
         short = not factory_names_rdim(int(extent))
         if (
             self.rdim_anchor is not None
             and not self.mix_order_reduction
-            and (rolled or short)
+            and (rolled or short or self.rolls_strided_rdim(int(extent)))
         ):
             ref, coordinates = self.rdim_anchor
             dim = coordinates.index(":")
             code.writeline(f"rdim = {ref}[{', '.join(coordinates)}].size({dim})")
         else:
-            size = self.extents["r0_"]
-            code.writeline(f"rdim = hl.zeros([{tile}, {size}]).size(1)")
+            code.writeline(f"rdim = hl.zeros([{tile}, {extent}]).size(1)")
 
     def codegen_split_x(self, code: IndentedBuffer) -> None:
         """The loops of a mix-order reduction (split_x()): the body over the x
@@ -3244,6 +3436,14 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                 HelionParam(f"{prefix}{counts[prefix]}", reference, tuple(args))
             )
             counts[prefix] += 1
+        if not params:
+            # An assertion about a constant, as F.one_hot makes for no class ids. The
+            # wrapper sets the current device.
+            first = next(iter(self.features.scheduler_nodes()))
+            assert first.node is not None
+            device = first.node.get_device()
+            assert device is not None
+            params.append(HelionParam("device", f"torch.device({device.type!r})", ()))
         return params
 
     def argument_name(self, name: str) -> str:
@@ -3342,6 +3542,16 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             and (node := self.current_node) is not None
         ):
             self.rdim_reads.setdefault(node.get_name(), OrderedSet()).add(name)
+            # Each part needs a load spanning the whole tile. A cat with a part
+            # broadcast over x, cat([a.expand_as(b), b], -1), keeps its form:
+            # with both parts broadcast,
+            #     torch.sum(a[:] + b[:], -1)
+            # would have no x, and CuTe sums it serially in shared memory
+            # instead of across a warp. A bias beside a full load is fine.
+            if self.load_masks and node.is_reduction() and tuple(axes) == self.axes:
+                self.rdim_masks.setdefault(node.get_name(), OrderedSet()).add(
+                    tuple(self.load_masks)
+                )
         mask, mask_axes = self.load_mask(
             axes,
             bool(self.indirect_vars(index))
@@ -3350,6 +3560,13 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         if not mask_axes <= OrderedSet(axes):
             axes = [axis for axis in self.axes if axis in axes or axis in mask_axes]
             arg, coordinates, shape = self.flat_subscript(buffer, index, axes)
+        elif self.is_one_of_many and isinstance(index, sympy.Integer):
+            # The parameter that store() writes, in0 of in0[tile_x] = in0[0] + 1.
+            arg, coordinates, _ = self.subscript(
+                buffer, sympy.Add(index, self.symbols["x"]), ["x"]
+            )
+            assert coordinates == ["tile_x"]
+            coordinates, shape = ["0"], ()
         else:
             bounds = None if mask is None else self.masked_extents(mask)
             # A load under a mask that the tiles' ranges prove false on every
@@ -3428,6 +3645,19 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             "_T", self.cse.generate(self.compute, line, dtype=value.dtype, shape=())
         )
 
+    def device_assert_async(self, cond: CSEVariable, msg: str) -> None:
+        """An assertion on the device, as F.one_hot makes of its class ids:
+        torch._assert_async(torch.all(acc), "one_hot: Class values must be ...")
+        An accumulator has the dim of the tile over the one output, which the
+        backends do not know to have one element."""
+        predicate = str(cond) if cond.shape == () else f"torch.all({cond})"
+        # The rewrites of the source (__arg0__, and its quotes in the wrapper's
+        # string) leave these alone.
+        text = msg.encode("unicode_escape").decode()
+        text = text.replace('"', r"\x22").replace("__arg", r"\x5f_arg")
+        buffer_code = self.compute if self.in_reduction else self.stores
+        buffer_code.writeline(f'torch._assert_async({predicate}, "{text}")')
+
     def store(
         self,
         name: str,
@@ -3443,6 +3673,18 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         if isinstance(layout, MutationLayoutSHOULDREMOVE):
             buffer = layout.get_buffer()
         index = self.tile_index(index)
+        if self.is_one_of_many:
+            # The longer loops of the launch give this one many threads, too. In
+            #     tmp0 = in0[0]
+            #     in0[tile_x] = tmp0 + 1
+            # the thread of the first element stores alone, after its own load. Of
+            # in0[()] = in0[()] + 1, as in a launch of its own, all threads store on
+            # CuTe. A tensor and its torch.from_dlpack() are two parameters over one
+            # memory, for which CuTe has no barrier ahead of the stores, so that a
+            # thread could add to what another has stored. And CuTe refuses
+            # in0[tile_x] + 1 with several lanes a thread: "a lane-invariant load of
+            # in0 would repeat after another store to it".
+            index = sympy.Add(index, self.symbols["x"])
         # The subscript has the tiles of the index and of the value, so the
         # index broadcasts to the value as Triton's pointer does. index_put(out,
         # (arange(n) * 0,), x, True) adds each x[i] at out[0], index 0:
@@ -3475,6 +3717,11 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         gather = mode == "atomic_add" and unsegmented
         arg, coordinates, shape = self.subscript(
             buffer, index, axes, output=True, spans=spans, gather=gather
+        )
+        self.scatters_rdim |= (
+            self.persistent_reduction
+            and "r0_" in axes
+            and not any(":" in coordinate for coordinate in coordinates)
         )
         dtype = buffer.get_dtype()
         complex_parts = dtype.is_complex
@@ -3628,6 +3875,19 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             for dep in node.read_writes.reads
         }
 
+    @cached_property
+    def updated_buffers(self) -> set[str]:
+        """The buffers whose memory the kernel reads and writes: those it reads and
+        mutates, and each output that takes over an input, with that input."""
+        mutated = {
+            name
+            for node in self.features.scheduler_nodes()
+            for output in node.get_outputs()
+            for name in output.get_mutations()
+        }
+        taken = self.inplace_update_buffers
+        return (mutated & self.fused_reads) | {*taken, *taken.values()}
+
     @staticmethod
     def index_list(coordinates: Sequence[str]) -> str:
         """`coordinates` as the index list of hl.load or hl.atomic_add, where the
@@ -3647,7 +3907,63 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         return ", ".join(map(entry, coordinates))
 
     def index_expr(self, expr: sympy.Expr, dtype: torch.dtype) -> CSEVariable:
-        index = self.tile_index(expr)
+        return self.index_value(self.tile_index(expr), dtype)
+
+    def compare_high_part(
+        self, name: str, args: tuple[Any, ...]
+    ) -> tuple[str, tuple[Any, ...]] | None:
+        """The comparison `name` of an index and an integer without the tiles
+        that cannot decide it (split_low_part()), None if it has none. An
+        RMSNorm over groups of 128 of cat([a, b], 1).view(n, 256, 128), with a
+        [n, 4096], asks each element for its part,
+            tmp0 = (hl.arange(rdim) + 128*tile_x.index.reshape([tile_x, 1])).to(...)
+            tmp4 = tmp0 < tmp3                        # 4096
+        where a group is in one part: tile_x.index < 32, one mask for its rdim. Not in
+        a pointwise kernel, which has no rdim to share a mask."""
+        if not self.features.is_reduction():
+            return None
+        lhs, rhs = (
+            self.symbolic.get(arg.name) if isinstance(arg, CSEVariable) else None
+            for arg in args
+        )
+        if lhs is None or rhs is None or self.keeps_carries:
+            return None
+        less = name in ("lt", "le")
+        # n <= c is n < c + 1, and n > c is n >= c + 1; c > n is n < c.
+        above = name in ("le", "gt")
+        if isinstance(lhs, sympy.Integer):
+            lhs, rhs, less, above = rhs, lhs, not less, not above
+        if not isinstance(rhs, sympy.Integer):
+            return None
+        bound = int(rhs) + above
+        ranges = self.value_ranges(self.symbols)
+        if (split := split_low_part(lhs, bound, ranges)) is None:
+            return None
+        high, step, low = split
+        first, tiles = high.as_coeff_Add()
+        if not low.free_symbols or not tiles.free_symbols:
+            return None
+        # In int64, whatever the index was compared in: (x + 32*y + 96).to(
+        # torch.uint8) < 64 leaves y < -1, and in uint8 -1 is 255.
+        bound = bound // step - int(first)
+        extremes = bound_sympy(tiles, ranges)
+        if min(bound, extremes.lower) < -(2**63) or max(bound, extremes.upper) >= 2**63:
+            return None
+        reduced = {self.symbols.get(axis) for axis in ("q_", "r0_")}
+        if not reduced.isdisjoint(lhs.free_symbols - tiles.free_symbols) and (
+            self.mix_order_reduction or self.runs is not None
+        ):
+            # Under CuTe, a kernel over runs takes no value that is broadcast along
+            # them (rdim_runs()), and a mix-order kernel was not measured without its r.
+            return None
+        self.lost_carries = True
+        return "lt" if less else "ge", (
+            self.index_value(tiles, torch.int64),
+            V.ops.constant(bound, torch.int64),
+        )
+
+    def index_value(self, index: sympy.Expr, dtype: torch.dtype) -> CSEVariable:
+        """`index`, over the tile indices, as a value of `dtype`."""
         dtype = upcast_compute_type(dtype)
         if not index.free_symbols:
             value = int(index) if index.is_Integer else float(index)
@@ -3665,23 +3981,44 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             )
         if dtype != torch.bool and not dtype.is_floating_point:
             # Only where the cast keeps every value: int8(tile_x.index) < 100
-            # holds at 128..255 too, where the cast wraps negative.
-            bound = bound_sympy(index, self.value_ranges(self.symbols))
-            info = torch.iinfo(dtype)
+            # holds at 128..255 too, where the cast wraps negative. And where the
+            # kernel's int64 has the values that sympy bounds: sums and products
+            # that wrap are undone by the terms after them, but
+            #     torch.minimum(x * (2**62 + 1), 3)
+            # is negative at x = 2, not 3.
+            ranges = self.value_ranges(self.symbols)
+            wraps = [
+                arg
+                for term in sympy.preorder_traversal(index)
+                if not isinstance(term, (sympy.Add, sympy.Mul))
+                for arg in term.args
+            ]
             sizevars = V.graph.sizevars
-            if sizevars.statically_known_geq(
-                bound.lower, info.min
-            ) and sizevars.statically_known_leq(bound.upper, info.max):
+            if all(
+                sizevars.statically_known_geq(bound.lower, info.min)
+                and sizevars.statically_known_leq(bound.upper, info.max)
+                for terms, info in (
+                    ((index,), torch.iinfo(dtype)),
+                    (wraps, torch.iinfo(torch.int64)),
+                )
+                for bound in (bound_sympy(term, ranges) for term in terms)
+            ):
                 self.symbolic[var.name] = index
         return var
 
     def note_predicate(
-        self, name: str, args: tuple[Any, ...], result: CSEVariable
+        self, name: str, args: tuple[Any, ...], result: CSEVariable, *, cuts: bool
     ) -> None:
         """Keep what `result` of op `name` says of the tiles: the integer of a
         constant, and the comparisons of indices and integers (and their
         conjunctions) a mask is, as the mask tile_x.index < 30522 of a pad of
-        x from 30522 to 30528 (masked_extents())."""
+        x from 30522 to 30528 (masked_extents()).
+
+        `cuts`: whether the comparison may cut an axis into segments
+        (pointwise_segments()). Not one that compare_high_part() shortened: the
+        groups that a norm takes from either part of a cat, tile_x.index < 16 of
+        32, have one mask for each rdim already. As two segments the kernel
+        would hold the norm twice, over half the groups."""
 
         def value(arg: object) -> sympy.Expr | None:
             if isinstance(arg, CSEVariable):
@@ -3721,7 +4058,8 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                     relation[name](lhs, rhs, evaluate=False)
                 ]
                 self.note_rdim_cut(self.predicates[result.name][0])
-                self.note_axis_cut(self.predicates[result.name][0])
+                if cuts:
+                    self.note_axis_cut(self.predicates[result.name][0])
         elif name in ("and_", "logical_and") and len(args) == 2:
             parts = [
                 self.predicates.get(arg.name) if isinstance(arg, CSEVariable) else None
@@ -3741,11 +4079,21 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             return
         lhs, rhs, strict = as_less(relation)
         r = self.symbols["r0_"]
-        if lhs == r and isinstance(rhs, sympy.Integer):
-            cut = int(rhs) + (0 if strict else 1)
-        elif rhs == r and isinstance(lhs, sympy.Integer):
-            cut = int(lhs) + (1 if strict else 0)
+        if isinstance(rhs, sympy.Integer):
+            index, cut = lhs, int(rhs) + (0 if strict else 1)
+        elif isinstance(lhs, sympy.Integer):
+            index, cut = rhs, int(lhs) + (1 if strict else 0)
         else:
+            return
+        if isinstance(index, FloorDiv):
+            # cat([a, b], -2).flatten(-2): r // 8 < 48 cuts r at 384.
+            if not node.is_reduction():
+                return
+            index, divisor = index.args
+            if not isinstance(divisor, sympy.Integer) or divisor <= 0:
+                return
+            cut *= int(divisor)
+        if index != r:
             return
         extent = self.extents["r0_"]
         if isinstance(extent, (int, sympy.Integer)) and 0 < cut < int(extent):
@@ -3913,21 +4261,47 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             self.axis_segment = saved
             self.extents[axis], self.tile_ranges[symbol] = saved_extent
 
-    def rdim_cut_segments(self, names: Iterable[str]) -> list[tuple[int, int]] | None:
-        """The segments the cuts of the nodes `names` (note_rdim_cut()) make of
-        the rdim, when each is a power of two of at least RDIM_SEGMENT_MIN
-        elements (whose literal dim Helion takes, rdim_code()); else None."""
+    def rdim_cut_segments(
+        self, names: Iterable[str], *, reduce: bool = False
+    ) -> list[tuple[int, int]] | None:
+        """The segments the cuts of `names` make of the rdim. A pointwise
+        tail alone uses literal powers of two; a reduction uses one shared
+        dim of the equal-length parts (codegen_rdim())."""
+        names = tuple(names)
         cuts = OrderedSet(cut for name in names for cut in self.rdim_cuts.get(name, ()))
         extent = self.extents.get("r0_")
         if not cuts or not isinstance(extent, (int, sympy.Integer)):
             return None
         points = [0, *sorted(cuts), int(extent)]
         segments = list(itertools.pairwise(points))
-        if len(segments) > RDIM_SEGMENTS_MAX or any(
-            hi - lo < RDIM_SEGMENT_MIN or (hi - lo) & (hi - lo - 1)
-            for lo, hi in segments
-        ):
+        lengths = [hi - lo for lo, hi in segments]
+        if not reduce:
+            if len(segments) > RDIM_SEGMENTS_MAX or min(lengths) < RDIM_SEGMENT_MIN:
+                return None
+            return None if any(n & (n - 1) for n in lengths) else segments
+        if len(set(lengths)) != 1:
             return None
+        # Each segment must select one distinct part. r < 64 alone also cuts
+        # a pad into equal halves, one of them without a load: a pad keeps
+        # its form. Check the actual masks, not just the cuts (which include
+        # comparisons feeding a where).
+        for name in names:
+            loads = self.rdim_masks.get(name, ())
+            if len(loads) != len(segments):
+                return None
+            seen = OrderedSet[int]()
+            for segment in segments:
+                # A cat of cats loads a part under the mask of each.
+                truths = [
+                    {self.proven(mask, segment=segment) for mask in masks}
+                    for masks in loads
+                ]
+                live = [i for i, truth in enumerate(truths) if False not in truth]
+                if len(live) != 1 or None in truths[live[0]]:
+                    return None
+                seen.add(live[0])
+            if len(seen) != len(segments):
+                return None
         return segments
 
     @contextlib.contextmanager
@@ -4126,7 +4500,9 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             return None
         return chosen
 
-    def proven(self, condition: CSEVariable) -> bool | None:
+    def proven(
+        self, condition: CSEVariable, *, segment: tuple[int, int] | None = None
+    ) -> bool | None:
         """Whether the tiles' ranges make `condition` true on every lane (True)
         or false (False), from the comparisons note_predicate() kept of it;
         None if they do neither or it kept none. Inductor's value ranges of the
@@ -4137,6 +4513,9 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         if not relations:
             return None
         ranges = self.value_ranges(self.symbols)
+        if segment is not None:
+            lo, hi = segment
+            ranges[self.symbols["r0_"]] = ValueRanges(lo, hi - 1)
         known = V.graph.sizevars
         truths = []
         for relation in relations:
@@ -4212,6 +4591,12 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         truth = self.proven(mask)
         if truth is True:
             return body()
+        if truth is False and self.reduce_segments:
+            # Use the dtype of the probe's masked body. Emitting the dead
+            # b[r - 384] in a's segment would pass b twice, both flat and
+            # as the tile b[tile_x, :] of its own segment.
+            if (dtype := self.masked_dtypes.get(self.masked_calls[-1])) is not None:
+                return V.ops.constant(other, dtype)
         self.load_masks.append(mask)
         try:
             result = body()
@@ -4219,6 +4604,8 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             self.load_masks.pop()
         if result.dtype is None:
             raise AssertionError(f"expected a dtype for masked value {result}")
+        if self.persistent_reduction and self.segment is None:
+            self.masked_dtypes[self.masked_calls[-1]] = result.dtype
         if truth is False:
             # Proven false, as cat's mask for the sink over those tiles: the
             # value is `other`, and Helion drops the body's unused loads.
@@ -4240,10 +4627,60 @@ class HelionKernel(SIMDKernel[CSEVariable]):
     ) -> None:
         # Triton checks x.gather(1, i) with an i of unknown range by
         #     tl.device_assert((0 <= tmp4) & (tmp4 < 100), "index out of bounds: ...")
-        # Helion kernels have no device assert, so such a kernel fails with
+        # Helion kernels do not check an index per lane, so such a kernel fails with
         # "Unsupported: check_bounds" (HelionScheduling). Raising here, inside
         # the node's codegen, would log "Error in codegen" before the error.
         self.needs_bounds_check |= lower or upper
+
+    def bucketize(
+        self,
+        values: CSEVariable,
+        boundaries: tuple[str, sympy.Expr, sympy.Expr, sympy.Expr],
+        boundary_indices: CSEVariable | int,
+        indexing_dtype: torch.dtype,
+        right: bool,
+        sorter: tuple[str, sympy.Expr] | None = None,
+        sorter_indices: CSEVariable | None = None,
+    ) -> CSEVariable:
+        """Inline the search at the point where Inductor wants its result.
+
+        For searchsorted(b[:, 1::2], x) with b of shape [Y, 10]:
+            tmp0 = in0[tile_y, tile_x]
+            tmp1 = (1 + 10*tile_y.index).to(torch.int64)
+            tmp2 = tmp1.reshape([tile_y, 1])
+            tmp3 = binary_search(tmp0, in1, 5, 2, tmp2, False, torch.int64)
+        The base includes the slice offset; each probe adds twice its index
+        into the flat storage, not into the already strided slice.
+        """
+        assert sorter is None and sorter_indices is None
+        # Use the view's storage span, including its offset. If b is a
+        # one-element slice of [1, 2, 3], b.as_strided((3,), (1,)) needs
+        # three elements. Passing b itself makes hl.load(b, [mid]) broadcast
+        # b[0] for every probe and places 1.5 at 3 instead of 1.
+        name, length, size, stride = boundaries
+        buffer = V.graph.get_buffer(name)
+        arg = self.tensor_arg(self.view(buffer, [size], [sympy.S.One], sympy.S.Zero))
+        values = self.as_tensor(values)
+        shape = values.shape
+        if isinstance(boundary_indices, CSEVariable) and length != 0:
+            values, boundary_indices = self.align_args((values, boundary_indices))
+            shape = self.value_shape(
+                [*tile_axes(values.shape), *tile_axes(boundary_indices.shape)]
+            )
+        self.extra_imports.add(
+            "from helion.inductor.codegen.bucketize import binary_search"
+        )
+        queries = math.prod(int(self.extents[axis]) for axis in tile_axes(shape))
+        ahead = search_lookahead(buffer.get_layout().device, queries)
+        option = ", lookahead=True" if ahead else ""
+        return self.cse.generate(
+            self.compute,
+            f"binary_search({values}, {arg.ref}, {length}, {stride}, "
+            f"{boundary_indices}, {right}, {indexing_dtype}{option})",
+            bounds=ValueRanges(0, length),
+            dtype=indexing_dtype,
+            shape=shape,
+        )
 
     def rand(self, seed: CSEVariable, offset: CSEVariable) -> str:
         """Inductor's ops.rand: Triton's tl.rand(seed, offset.to(tl.uint32)), a
@@ -4391,7 +4828,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             "welford_combine",
             "online_softmax_reduce",
         ):
-            raise AssertionError(f"expected one value to reduce, got {value}")
+            assert self.reduce_segments, f"expected one value to reduce, got {value}"
 
         def upcast(value: CSEVariable) -> CSEVariable:
             if value.dtype is None or accumulator_dtype(value.dtype) == value.dtype:
@@ -4409,6 +4846,31 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         cache_key = (src_dtype, reduction_type, value)
         if cache_key in self.cse.reduction_cache:
             return self.cse.reduction_cache[cache_key]
+        parts = value if isinstance(value, tuple) else (value,)
+        acc_dtype = accumulator_dtype(dtype)
+        if (
+            self.segment is None
+            and not self.reduce_segments
+            and not (self.keeps_reductions and self.persistent_reduction)
+            and reduction_type != "welford_combine"
+            and (
+                self.runs is None
+                or (self.persistent_reduction and reduction_type in REDUCTION_FUNCTIONS)
+            )
+            and not any("r0_" in tile_axes(part.shape) for part in parts)
+        ):
+            result = self.reduce_one_value(
+                reduction_type, [upcast(part) for part in parts], acc_dtype
+            )
+            if not self.persistent_reduction:
+                result = (
+                    tuple(map(self.behind_loop, result))
+                    if isinstance(result, tuple)
+                    else self.behind_loop(result)
+                )
+            self.cse.reduction_cache[cache_key] = cast("Any", result)
+            return result
+        self.reduces_rdim = True
         # A sum or Welford mean of 16-bit values is exact within a binade in
         # any order (exact_binade_sums()); a Welford reduction's centered
         # squares then are 0 over a constant rdim, whose mean is exact. Any
@@ -4416,16 +4878,17 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         # order of its terms, may round differently in another order
         # (rdim_reads_sum_exactly()).
         if reduction_type in ("sum", "welford_reduce"):
-            self.rdim_sums_exact &= not isinstance(value, tuple) and (
-                self.exact_binade_sums(value)
+            self.rdim_sums_exact &= all(
+                self.exact_binade_sums(v)
+                for v in (value if isinstance(value, tuple) else (value,))
             )
         elif reduction_type not in ("max", "min", "argmax", "argmin", "any"):
             self.rdim_sums_exact = False
-        values = [
-            self.over_tile_r(upcast(v))
-            for v in (value if isinstance(value, tuple) else (value,))
-        ]
-        acc_dtype = accumulator_dtype(dtype)
+        self.reduces_tuples |= isinstance(value, tuple) and not self.reduce_segments
+        self.reduces_broadcast |= not any(
+            tuple(tile_axes(part.shape)) == self.axes for part in parts
+        )
+        values = [self.over_tile_r(upcast(part)) for part in parts]
         if reduction_type in ARG_REDUCTIONS:
             result = self.arg_reduce(
                 reduction_type, values[0], accumulator_dtype(src_dtype)
@@ -4439,7 +4902,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             #     tmp1 = torch.sum(tmp0, -1)
             # rather than acc = hl.zeros([tile_x], ...) and acc = acc + tmp1.
             fn = REDUCTION_FUNCTIONS[reduction_type]
-            result = self.reduce_block_value(fn, values[0], acc_dtype)
+            result = self.reduce_parts(fn, values, acc_dtype)
             if self.runs is not None:
                 result = self.reduce_runs(fn, result)
         else:
@@ -4457,6 +4920,111 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             result = acc if self.runs is None else self.reduce_runs(fn, acc)
         self.cse.reduction_cache[cache_key] = cast("Any", result)
         return result
+
+    def reduce_one_value(
+        self, reduction_type: str, values: Sequence[CSEVariable], dtype: torch.dtype
+    ) -> CSEVariable | tuple[CSEVariable, ...]:
+        """The reduction of an rdim that holds one value n times, computed from that
+        value. For x.expand(64, 128).sum(-1), x [64, 1]:
+            tmp1 = tmp0 * 128.0
+            tmp2 = tmp1 + 0.0
+        The second line makes 0.0 of -0.0, as a sum does. As a reduction,
+            tmp1 = tmp0.reshape([tile_x, 1]).expand(tile_x, rdim)
+            tmp2 = torch.sum(tmp1, -1)
+        the CuTe backend launches no threads for the rdim, but adds up the values of
+        32 threads, which belong to other rows (KNOWN_GAPS.md,
+        reduction-over-a-broadcast-rdim)."""
+        ops = V.ops
+        value, *weight = values
+        axes = tile_axes(value.shape)
+        n = math.prod(
+            int(self.extents[axis])
+            for axis in ("q_", "r0_")
+            if axis in self.extents and axis not in axes
+        )
+        if reduction_type in ("max", "min", "any") or dtype == torch.bool:
+            result = value
+        elif reduction_type in ARG_REDUCTIONS:
+            # The first of n equal values, as for a row of NaN
+            return ops.constant(0, torch.int64)
+        elif reduction_type == "prod":
+            # By squaring: for n = 5, tmp1 = tmp0 * tmp0, tmp2 = tmp1 * tmp1 and
+            # tmp3 = tmp0 * tmp2. Its rounding error has the bound of a product of n
+            # factors, and pow()'s has not.
+            square = ops.to_dtype(value, dtype)
+            factors = []
+            while n:
+                if n & 1:
+                    factors.append(square)
+                n >>= 1
+                if n:
+                    square = ops.mul(square, square)
+            result = functools.reduce(ops.mul, factors)
+        elif reduction_type == "sum":
+            value = ops.to_dtype(value, dtype)
+            if dtype.is_floating_point:
+                result = ops.add(
+                    ops.mul(value, ops.constant(float(n), dtype)),
+                    ops.constant(0.0, dtype),
+                )
+            else:
+                # The count wraps as the sum does: x.expand(4, 2**33) in int32
+                info = torch.iinfo(dtype)
+                wrapped = (n - info.min) % 2**info.bits + info.min
+                result = ops.mul(value, ops.constant(wrapped, dtype))
+        else:
+            count = ops.constant(float(n), dtype)
+            # 0, or NaN for a value that is not finite, as inf - inf in eager
+            zero = ops.sub(value, value)
+            if reduction_type == "welford_reduce":
+                return ops.add(value, ops.constant(0.0, dtype)), zero, count
+            assert reduction_type == "online_softmax_reduce"
+            total = ops.add(zero, count)
+            return value, ops.mul(weight[0], total) if weight else total
+        if "q_" in axes:
+            result = self.reduce_runs(REDUCTION_FUNCTIONS[reduction_type], result)
+        return result
+
+    def behind_loop(self, value: CSEVariable) -> CSEVariable:
+        """`value`, the same in every block of the loop over tile_r, for the code
+        behind the loop:
+            acc = hl.zeros([tile_x], dtype=torch.float32)
+            for tile_r in hl.tile(4096):
+                ...
+                acc = tmp3"""
+        value = self.dot_operand(self.as_tensor(value), self.outer_axes)
+        assert value.dtype is not None
+        acc = self.accumulator(False, value.dtype)
+        self.compute.writeline(f"{acc} = {value}")
+        return acc
+
+    def reduce_parts(
+        self, fn: str, values: Sequence[CSEVariable], dtype: torch.dtype
+    ) -> CSEVariable:
+        """torch.<fn> of a block over tile_r, or of the parts of a segmented
+        rdim together:
+            tmp4 = tmp0 + tmp2                 # a and b, [tile_x, tile_r]
+            tmp5 = torch.sum(tmp4, -1)
+        Each torch.sum over an rdim is a reduction across its threads. With
+        torch.sum(tmp0, -1) + torch.sum(tmp2, -1) a LayerNorm over four parts
+        would take eight of them, where one over the whole rdim takes two."""
+
+        def combined(parts: Sequence[CSEVariable]) -> CSEVariable:
+            if len(parts) == 1:
+                return parts[0]
+            # In pairs, (a + b) + (c + d). torch.maximum(a, b) propagates a
+            # NaN of either part, unlike torch.where(a > b, a, b).
+            half = len(parts) // 2
+            op = {
+                "sum": V.ops.add,
+                "prod": V.ops.mul,
+                "amax": V.ops.maximum,
+                "amin": V.ops.minimum,
+                "any": V.ops.logical_or,
+            }[fn]
+            return op(combined(parts[:half]), combined(parts[half:]))
+
+        return self.reduce_block_value(fn, combined(values), dtype)
 
     def reduce_runs(self, fn: str, part: CSEVariable) -> CSEVariable:
         """torch.<fn> over tile_q of `part`, the partials of the runs of each
@@ -4478,9 +5046,11 @@ class HelionKernel(SIMDKernel[CSEVariable]):
     def over_tile_r(self, value: CSEVariable) -> CSEVariable:
         """`value`, broadcast over tile_r if it has no tile_r, so that each block
         reduces one copy per lane: tmp1 = tmp0.reshape([tile_x, 1]).expand(tile_x,
-        tile_r). Adding hl.zeros([tile_x, tile_r]) instead would turn -0.0 into
-        0.0, the max of z.expand(64, 300) with z all -0.0. With the runs a tile
-        (rdim_runs()), over tile_q too, where it varies not by run: the sum of
+        tile_r). That is left for values that reduce_one_value() does not take: in a
+        loop over runs, in a segment, and in a kernel that keeps its reductions. Adding
+        hl.zeros([tile_x, tile_r]) instead would turn a maximum of -0.0 into 0.0. With
+        the runs a tile (rdim_runs()), over tile_q too, where it varies not by run: the
+        sum of
         w[None].expand(4, 16, 100) over N and W counts each of the 4 copies,
         which reduce_runs() then sums."""
         dims = [str(dim) for dim in value.shape or ()]
@@ -4626,20 +5196,21 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         kernel writes for such a part of a row, which its second, whose term is
         0 for a max of -inf, ignores."""
         ops = V.ops
-        value, *weight = values
-        if (
+        if self.reduce_segments or (
             self.persistent_reduction
-            and not weight
+            and len(values) == 1
             and indexes_with_int32(list(self.numels.values()))
         ):
-            # The rdim is one block: its max and its sum of exps are the
-            # result. An rdim of only -inf needs no guard: its terms are
-            # exp(-inf - -inf) = nan, so its sum is nan, as in eager. A
-            # kernel Helion indexes with Int64 keeps the guards below:
-            # dropping them slowed one of the configs measured there.
-            block_max = self.reduce_block_value("amax", value, dtype)
-            exp = ops.exp(ops.sub(value, block_max))
-            return block_max, self.reduce_block_value("sum", exp, dtype)
+            # The rdim is one block, whole or in parts: its max and its sum of
+            # exps are the result. An rdim of only -inf needs no guard: its
+            # terms are exp(-inf - -inf) = nan, so its sum is nan, as in eager.
+            # A whole one in a kernel that Helion indexes with Int64 keeps the
+            # guards below: dropping them slowed one of the configs measured
+            # there.
+            block_max = self.reduce_parts("amax", values, dtype)
+            exps = [ops.exp(ops.sub(value, block_max)) for value in values]
+            return block_max, self.reduce_parts("sum", exps, dtype)
+        value, *weight = values
         neg_inf = ops.constant(float("-inf"), dtype)
         zero = ops.constant(0.0, dtype)
         block_max = self.reduce_block_value("amax", value, dtype)
@@ -4736,9 +5307,9 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         zero = ops.constant(0.0, dtype)
 
         def block_sum(
-            term: CSEVariable, empty: CSEVariable | None = None
+            *terms: CSEVariable, empty: CSEVariable | None = None
         ) -> CSEVariable:
-            total = self.reduce_block_value("sum", term, dtype)
+            total = self.reduce_parts("sum", terms, dtype)
             if self.runs is not None and self.persistent_reduction:
                 # Over the runs too (rdim_runs()), tmp6 = torch.sum(tmp5, -1)
                 # after tmp5 = torch.sum(tmp4, -1), which unroll_runs() reads
@@ -4763,7 +5334,9 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             else tuple(self.accumulator(0, dtype) for _ in range(5))
         )
         if reduction_type == "welford_reduce":
-            (value,) = values
+            # (`values` holds x, or its parts along a segmented rdim, whose sums
+            # reduce_parts() takes together: the mean is one over the whole rdim,
+            # as var(cat([zeros, ones])) is 0.25.)
             # A loop's block takes the mean sum(x * s) / (weight * s), s = 1 / B
             # for B the block size: both products are exact (where x * s stays
             # normal, as x * (1 / weight) has to), so the mean is
@@ -4811,11 +5384,12 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                 and matmul_welford_stage(self.current_node.node, self.features)
             )
             corrected = not self.mix_order_reduction and (
-                (matmul_columns and not self.exact_binade_sums(value))
-                or (
-                    self.flat_runs
-                    and not self.persistent_reduction
-                    and not self.exact_binade_sums(value)
+                (
+                    (
+                        matmul_columns
+                        or (self.flat_runs and not self.persistent_reduction)
+                    )
+                    and not all(map(self.exact_binade_sums, values))
                 )
                 or (self.persistent_reduction and not self.stock_persistent())
             )
@@ -4878,15 +5452,15 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                 # sum after it shares the Welford block's). A loop's sums
                 # accumulate in acc lines, which the CSE does not hold: each
                 # keeps its own.
-                mean = ops.truediv(block_sum(value), weight)
+                mean = ops.truediv(block_sum(*values), weight)
             else:
-                scaled = ops.mul(value, scale)
-                total = block_sum(scaled)
+                scaled = [ops.mul(value, scale) for value in values]
+                total = block_sum(*scaled)
                 # Under the guard, the plain sum too, before either division:
                 # a sum read after one would take a sweep of its own where a
                 # config rolls r, one more pass and one more load slot
                 # (load_eviction_policies), which would change the config spec.
-                plain_total = block_sum(value) if guarded else None
+                plain_total = block_sum(*values) if guarded else None
                 mean = ops.truediv(total, ops.mul(weight, scale))
                 if plain_total is not None:
                     # The plain mean wherever the sum of x is finite, as before;
@@ -4899,12 +5473,12 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                     # The corrected two-pass's test (below): the sum of the
                     # squares of x * s, a fourth block sum beside the first, and
                     # its bound, 2 * sum(x * s) * mean(x * s).
-                    squares = block_sum(ops.mul(scaled, scaled))
+                    squares = block_sum(*(ops.mul(value, value) for value in scaled))
                     scaled_mean = ops.truediv(total, weight)
                     bound = ops.mul(
                         ops.constant(2.0, dtype), ops.mul(total, scaled_mean)
                     )
-            dev = ops.sub(value, mean)
+            devs = [ops.sub(value, mean) for value in values]
             if corrected:
                 # The corrected two-pass (Chan, Golub and LeVeque): the mean
                 # plus the mean of the deviations d from it, then m2 over the
@@ -4942,7 +5516,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                 # rdim) leaves the mean as it is. (Scaled deviations, x * s -
                 # mean * s, would not overflow but lose the bits of values
                 # within B of the subnormal range.)
-                shift = block_sum(dev)
+                shift = block_sum(*devs)
                 finite = ops.logical_not(
                     ops.logical_or(ops.isinf(shift), ops.isnan(shift))
                 )
@@ -4977,8 +5551,8 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                 narrow = ops.le(squares, bound)
                 corrected_mean = ops.add(mean, ops.truediv(shift, weight))
                 mean = ops.where(ops.logical_and(finite, narrow), corrected_mean, mean)
-                dev = ops.sub(value, mean)
-            m2 = block_sum(ops.mul(dev, dev))
+                devs = [ops.sub(value, mean) for value in values]
+            m2 = block_sum(*(ops.mul(dev, dev) for dev in devs))
         else:
             value, part_m2, part_weight = values
             weight = self.reduce_block_value("sum", part_weight, dtype)
@@ -5036,7 +5610,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             # 0, where dev * dev could overflow to inf, and inf * 0 is nan.
             dev = ops.sub(value, mean)
             spread = ops.add(part_m2, ops.mul(ops.mul(part_weight, dev), dev))
-            m2 = block_sum(spread, empty)
+            m2 = block_sum(spread, empty=empty)
         if accumulators is None:
             # The row is one block, so its mean, m2 and weight are the result, a
             # two-pass variance as in Triton's persistent reductions, with no

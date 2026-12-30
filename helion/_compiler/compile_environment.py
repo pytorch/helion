@@ -17,6 +17,7 @@ import types
 import typing
 from typing import TYPE_CHECKING
 import warnings
+import weakref
 
 import sympy
 import torch
@@ -35,8 +36,11 @@ from torch.fx.experimental.symbolic_shapes import RuntimeAssert
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.fx.experimental.symbolic_shapes import StatefulSymbolicContext
 from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
+from torch.fx.experimental.symbolic_shapes import guard_int
+from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.utils import _pytree as pytree
 from torch.utils._sympy.functions import FloorDiv
+from torch.utils._sympy.functions import Max
 from torch.utils._sympy.numbers import int_oo
 from torch.utils._sympy.value_ranges import ValueRanges
 from torch.utils._sympy.value_ranges import bound_sympy
@@ -658,6 +662,45 @@ def _current_symbol_source() -> EphemeralSource | None:
     if not location:
         return None
     return HelionKernelSource(location)
+
+
+# The compound sizes that Helion guarded to a value in a caller's ShapeEnv
+# (``pin_foreign_size``), which a ShapeEnv cannot turn into a constant:
+# ``s0 // 2 == 4`` does not give ``s0``. PyTorch before 2.16 does not even
+# report such a guard through ``statically_known_true``.
+_PINNED_FOREIGN_SIZES: weakref.WeakKeyDictionary[ShapeEnv, dict[sympy.Basic, int]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def foreign_literal(size: int | torch.SymInt) -> int | None:
+    """The literal that a bind gives ``size`` of a foreign FakeTensor, or None
+    where it gets a symbol (``CompileEnvironment._maybe_recreate_symint``).
+
+    A literal is an int, and a SymInt that ``pin_foreign_size`` fixed: a size
+    that the capture specialized, also where the guard leaves it an
+    expression in the caller's ShapeEnv.
+    """
+    if isinstance(size, int):
+        return size
+    expr = size.node.expr
+    if isinstance(expr, sympy.Integer):
+        return int(expr)
+    shape_env = size.node.shape_env
+    assert shape_env is not None
+    return _PINNED_FOREIGN_SIZES.get(shape_env, {}).get(expr)
+
+
+def pin_foreign_size(size: torch.SymInt) -> int:
+    """Guard ``size`` to its value in the caller's ShapeEnv, so that every
+    later bind takes it as that literal (``foreign_literal``)."""
+    value = guard_int(size)
+    expr = size.node.expr
+    if not isinstance(expr, sympy.Integer):
+        shape_env = size.node.shape_env
+        assert shape_env is not None
+        _PINNED_FOREIGN_SIZES.setdefault(shape_env, {})[expr] = value
+    return value
 
 
 def shape_env_var_hints(shape_env: ShapeEnv) -> dict[sympy.Symbol, sympy.Integer]:
@@ -2855,8 +2898,6 @@ class CompileEnvironment:
         reach.  Symbolic strides count when the generated wrapper lays the
         tensor out from its sizes; the order is taken only where it is
         provable, never guarded."""
-        from torch.fx.experimental.symbolic_shapes import statically_known_true
-
         if self.allocation_is_non_overlapping(tensor):
             return True
         if not self.traced_strides_hold(tensor):
@@ -4926,7 +4967,14 @@ class CompileEnvironment:
         s: int | torch.SymInt,
         source: Source,
     ) -> int | torch.SymInt:
-        """Create a fresh SymInt in our ShapeEnv that mirrors a foreign one."""
+        """Create a fresh SymInt in our ShapeEnv that mirrors a foreign one.
+
+        Equal foreign expressions share the symbol.  A compound one (``s0 - 1``
+        for ``x[1:]``) gets one symbol for the whole expression, as every
+        dynamic size gets in the Inductor lowering's bind: host arithmetic on
+        it then folds the same way in both traces, which it would not over a
+        mirror of ``s0`` (``(s0 - 1) + 1`` would become ``s0``).
+        """
         if isinstance(s, int):
             return s
         outer_se = s.node.shape_env
@@ -4943,33 +4991,160 @@ class CompileEnvironment:
             return cached
         if free_unbacked_symbols(expr):
             result = self.create_unbacked_symint()
-        elif isinstance(expr, sympy.Symbol):
-            hint = int(shape_env_var_hints(outer_se)[expr])
+        else:
+            hint = int(expr.xreplace(shape_env_var_hints(outer_se)))
+            literal = foreign_literal(s)
+            if literal is not None:
+                # The capture specialized this size (pin_foreign_size).
+                return literal
+            if hint in (0, 1) and not expr.is_Symbol and outer_se.specialize_zero_one:
+                # Like the foreign ShapeEnv's own sizes of 0 or 1, a literal
+                # under a guard: as a symbol here, a size of 1 would meet our
+                # size-1 guards, which the lowering's placeholder does not.
+                # A plain symbol at 0 or 1 is no size (those are ints) but a
+                # stride or a number, which stays a symbol.  The Dynamo
+                # capture pins these before it binds (infer_output_spec).
+                return pin_foreign_size(s)
             new_expr = self.shape_env.create_symbol(
                 hint, source, dynamic_dim=DimDynamic.DYNAMIC
             )
             result = self.shape_env.create_symintnode(
                 new_expr, hint=hint, source=source
             )
-        else:
-            # A compound size (``s0 - 1`` for ``x[1:]``): mirror each foreign
-            # symbol, then rebuild the expression over the mirrors.  ``source``
-            # names this size, not its symbols, which get ephemeral sources.
-            hints = shape_env_var_hints(outer_se)
-            mirrors: dict[sympy.Basic, sympy.Basic] = {}
-            for symbol in expr.free_symbols:
-                assert isinstance(symbol, sympy.Symbol)
-                mirror = self._maybe_recreate_symint(
-                    outer_se.create_symintnode(symbol, hint=int(hints[symbol])),
-                    EphemeralSource(f"helion_foreign_{symbol}"),
-                )
-                assert isinstance(mirror, torch.SymInt)
-                mirrors[symbol] = mirror._sympy_()
-            result = self.shape_env.create_symintnode(
-                expr.xreplace(mirrors), hint=int(expr.xreplace(hints))
-            )
         self._foreign_symint_cache[cache_key] = result
         return result
+
+    def _recreate_foreign_strides(
+        self,
+        tensor: torch.Tensor,
+        sizes: tuple[int | torch.SymInt, ...],
+        source: Source,
+    ) -> tuple[int | torch.SymInt, ...]:
+        """The strides of foreign FakeTensor ``tensor``, whose sizes became
+        ``sizes`` here.
+
+        A stride that the foreign ShapeEnv proves dense over the next dim
+        (``s2*Max(1, s1 - 1)`` for ``x[:, 1:] * 2``) is that product of our
+        values, so the input stays as provably contiguous as it is there, also
+        where a size became a symbol of its own.  Any other stride is rebuilt
+        over the symbols that our sizes mirror (``2*s1`` for ``x[::2]``), or
+        else is a symbol of its own, like a size.
+        """
+        strides: list[int | torch.SymInt] = []
+        for dim in reversed(range(tensor.ndim)):
+            # A stride that the capture specialized (pin_foreign_size) is
+            # its literal, like a size, and so is an int.
+            value = foreign_literal(tensor.stride(dim))
+            if value is None:
+                stride = typing.cast("torch.SymInt", tensor.stride(dim))
+                if dim + 1 < tensor.ndim:
+                    value = self._foreign_dense_stride(
+                        stride,
+                        tensor.stride(dim + 1),
+                        tensor.size(dim + 1),
+                        strides[-1],
+                        sizes[dim + 1],
+                    )
+                if value is None:
+                    value = self._foreign_stride(
+                        stride,
+                        TensorPropertySource(source, TensorProperty.STRIDE, dim),
+                    )
+            strides.append(value)
+        return tuple(reversed(strides))
+
+    @staticmethod
+    def _foreign_dense_stride(
+        stride: torch.SymInt,
+        inner_stride: int | torch.SymInt,
+        inner_size: int | torch.SymInt,
+        our_inner_stride: int | torch.SymInt,
+        our_inner_size: int | torch.SymInt,
+    ) -> int | torch.SymInt | None:
+        """Our ``stride`` where the foreign ShapeEnv proves it is
+        ``inner_stride * inner_size`` (or ``* Max(1, inner_size)``), else None."""
+        outer_se = stride.node.shape_env
+        assert outer_se is not None
+        expr = stride.node.expr
+        inner = _to_sympy(inner_stride)
+        size = _to_sympy(inner_size)
+        for product, ours in (
+            (sympy.Mul(inner, size), our_inner_size),
+            (
+                sympy.Mul(inner, Max(sympy.Integer(1), size)),
+                torch.sym_max(1, our_inner_size),
+            ),
+        ):
+            if expr == product or outer_se._maybe_evaluate_static(
+                sympy.Eq(expr, product)
+            ):
+                return our_inner_stride * ours
+        return None
+
+    def _foreign_stride(
+        self, stride: torch.SymInt, source: Source
+    ) -> int | torch.SymInt:
+        """A foreign stride that is no literal and not dense
+        (``_recreate_foreign_strides``), rebuilt over the values of our sizes
+        where it can be (``2*s1`` for ``x[::2]``, ``s1`` for ``x[:, 1:]`` of
+        size ``s1 - 1``)."""
+        outer_se = stride.node.shape_env
+        assert outer_se is not None
+        expr = typing.cast("sympy.Expr", stride.node.expr)
+        if free_unbacked_symbols(expr):
+            return self._maybe_recreate_symint(stride, source)
+        hint = int(
+            typing.cast("sympy.Integer", expr.xreplace(shape_env_var_hints(outer_se)))
+        )
+        values = self._foreign_symbol_values(outer_se, expr.free_symbols)
+        if values is not None:
+            # Not through the cache: a later size of this expression is a
+            # symbol of its own.
+            rebuilt = typing.cast("sympy.Expr", expr.xreplace(values))
+            return self.shape_env.create_symintnode(rebuilt, hint=hint)
+        # Not the source of this stride: an explicit read of it, whose
+        # symbol the lowering creates alone, would then take another name.
+        # That holds for a plain caller symbol that no size names as well
+        # (the step of x[:, ::2]).
+        stride_source = EphemeralSource(f"helion_foreign_stride_{source.name}")
+        return self.shape_env.create_symintnode(
+            self.shape_env.create_symbol(
+                hint, stride_source, dynamic_dim=DimDynamic.DYNAMIC
+            ),
+            hint=hint,
+            source=stride_source,
+        )
+
+    def _foreign_symbol_values(
+        self, outer_se: ShapeEnv, symbols: typing.Iterable[sympy.Basic]
+    ) -> dict[sympy.Basic, sympy.Expr] | None:
+        """Our values of foreign ``symbols``: the symbol mirroring it, or one
+        solved from a compound size it is added to (``s1`` is ``w + 1`` where
+        ``s1 - 1`` became ``w``); None if one has neither."""
+        cache = {
+            expr: typing.cast("sympy.Expr", value._sympy_())
+            for (env_id, expr), value in self._foreign_symint_cache.items()
+            if env_id == id(outer_se) and isinstance(value, torch.SymInt)
+        }
+        values: dict[sympy.Basic, sympy.Expr] = {}
+        for symbol in symbols:
+            value = cache.get(typing.cast("sympy.Expr", symbol))
+            if value is None:
+                for size, ours in cache.items():
+                    rest = sympy.Add(size, -typing.cast("sympy.Expr", symbol))
+                    if (
+                        symbol in size.free_symbols
+                        and symbol not in rest.free_symbols
+                        and rest.free_symbols <= cache.keys()
+                    ):
+                        value = typing.cast(
+                            "sympy.Expr", sympy.Add(ours, -rest.xreplace(cache))
+                        )
+                        break
+                else:
+                    return None
+            values[symbol] = value
+        return values
 
     def _to_fake_tensor(self, tensor: torch.Tensor, source: Source) -> torch.Tensor:
         assert CompileEnvironment.current() is self
@@ -4988,13 +5163,7 @@ class CompileEnvironment:
                 )
                 for i, s in enumerate(tensor.size())
             )
-            new_strides = tuple(
-                self._maybe_recreate_symint(
-                    s,
-                    TensorPropertySource(source, TensorProperty.STRIDE, i),
-                )
-                for i, s in enumerate(tensor.stride())
-            )
+            new_strides = self._recreate_foreign_strides(tensor, new_sizes, source)
             result = torch.empty_strided(
                 new_sizes,
                 new_strides,
@@ -5122,7 +5291,9 @@ class CompileEnvironment:
             assert isinstance(symbol, sympy.Symbol)
             self.tunable_symbols.add(symbol)
 
-    def tunable_default_hint(self, expr: sympy.Basic) -> int | None:
+    def tunable_default_hint(
+        self, expr: sympy.Basic, *, minimum: int = 2
+    ) -> int | None:
         """``expr`` evaluated with every ``hl.register_tunable`` symbol at its default.
 
         A tunable-sized extent (a split-K factor sizing a workspace's
@@ -5130,7 +5301,8 @@ class CompileEnvironment:
         its range and default, and seeds size their loops over it from that
         default rather than from the generic unbacked hint of 8192. Only
         expressions whose free symbols are all integer tunables qualify; the
-        result stays above one, clear of singleton special cases.
+        default floor avoids singleton special cases in size hints.
+        Region accounting can request a floor of one to count a single lane.
         """
         if not self.is_tunable_expr(expr):
             return None
@@ -5157,11 +5329,11 @@ class CompileEnvironment:
             default = fragment.default()
             if type(default) is not int:
                 return None
-            substitutions[symbol] = sympy.Integer(max(default, 2))
+            substitutions[symbol] = sympy.Integer(max(default, minimum))
         hinted = sympy.sympify(expr.xreplace(substitutions))
         if not isinstance(hinted, sympy.Integer):
             return None
-        return max(int(hinted), 2)
+        return max(int(hinted), minimum)
 
     def record_host_helper_call(
         self, result: torch.SymInt, operation: str, args: Sequence[object]
@@ -5200,8 +5372,7 @@ class CompileEnvironment:
         that a config gives each block its size without the host function. A
         symbolic one (a block size derived from another, ``block_size=rows //
         2``; an int argument; an input size that is not specialized) is
-        resolved inside the host function alone (KNOWN_GAPS.md,
-        compiler-seeds-ranked-outside-the-host-function)."""
+        resolved inside the host function during ranking and codegen."""
         return all(
             not isinstance(info.block_size_source, FixedBlockSizeSource)
             or isinstance(info.block_size_source.value, int)
@@ -6471,9 +6642,11 @@ def warn_oversized_thread_tensor(config: Config, threads: int, limit: int) -> No
 def _symint_sympy_expr(x: torch.SymInt) -> sympy.Expr:
     """Narrow ``x._sympy_()`` to ``sympy.Expr``.
 
-    A ``torch.SymInt`` is always backed by a ``sympy.Expr`` at runtime.  Newer
-    torch annotates ``_sympy_()`` as returning the wider ``sympy.Basic``, so this
-    re-establishes the narrower type the rest of the compiler relies on.
+    A ``torch.SymInt`` is backed by a ``sympy.Expr`` at runtime, but for the one of a
+    tunable that is a bool or a number (``EnumFragment((True, 2))``): its value is a
+    condition, on which this raises.  Newer torch annotates ``_sympy_()`` as returning
+    the wider ``sympy.Basic``, so this re-establishes the narrower type the rest of the
+    compiler relies on.
     """
     expr = x._sympy_()
     assert isinstance(expr, sympy.Expr)

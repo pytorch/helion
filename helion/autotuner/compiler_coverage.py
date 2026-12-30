@@ -11,6 +11,9 @@ from typing import cast
 from ..exc import InvalidConfig
 from ..runtime.config import Config
 from ..runtime.config import _copy_config_structure
+from ..runtime.config import exact_config_json
+from ..runtime.config import read_exact_config
+from ..runtime.config import same_config_values
 from ..runtime.config_cache import ConfigSet
 from ..runtime.config_cache import _stored_config
 from .config_fragment import BooleanFragment
@@ -50,15 +53,12 @@ class CoverageWitness:
     def __init__(self, carrier: Config, value: CoverageValue) -> None:
         if type(value) not in (bool, int, str, type(None)):
             raise ValueError(f"Coverage mode must be a typed scalar, got {value!r}")
-        payload = json.dumps(
-            carrier.config, sort_keys=True, separators=(",", ":"), allow_nan=False
-        )
-        object.__setattr__(self, "_carrier_json", payload)
+        object.__setattr__(self, "_carrier_json", exact_config_json(carrier.config))
         object.__setattr__(self, "value", value)
 
     @property
     def carrier(self) -> Config:
-        return Config.from_dict(json.loads(self._carrier_json))
+        return Config.from_dict(read_exact_config(json.loads(self._carrier_json)))
 
 
 @dataclass(frozen=True, init=False, eq=False)
@@ -355,7 +355,7 @@ def append_compiler_coverage(
                 effective.config.get(group.key, group.legacy), witness.value
             ):
                 outcome = "mode_not_effective"
-            elif old_values(control) != old_values(effective):
+            elif not same_config_values(old_values(control), old_values(effective)):
                 outcome = "changed_carrier_geometry"
             elif effective in seen:
                 outcome = "already_present"

@@ -135,8 +135,7 @@ def _int16_minima() -> tuple[tuple[object, ...], torch.Tensor]:
         # are reduced across the threads in their own dtype, unsigned and
         # narrower than a register.
         (row_maxima, _uint8_maxima, _ALL),
-        # The one-warp minimum is a generic warp reduction, which is not folded.
-        (row_minima, _int16_minima, ("two_warps", "two_warps_two_packets")),
+        (row_minima, _int16_minima, _ALL),
         # An fp32 fold of fp32 values that the kernel rounds to fp16 first.
         (row_sums_as_half, _half_rounded_sums, ("one_warp", "two_packets")),
     ],
@@ -165,13 +164,12 @@ def test_vector_lane_folds_return_what_scalar_lanes_return(
 
 # Ten cases, two axes.  The dtype decides the accumulator and its conversions:
 # FP64 for int32, fp32 for int16, int8 and uint8 (whose negation wraps), an
-# integer one for int64.  The op decides which reduces fold: a maximum folds
-# behind a direct warp reduction and behind a grouped reduce, a minimum behind
-# the grouped one only.  The int32 folds are the ones an integer accumulator
-# got wrong: every layout that folds them, and the one-warp minimum, which
-# keeps its loop.  The other dtypes run a direct and a grouped reduce each,
-# the grouped maximum behind the lane fold.  Every case also runs with one
-# element per packet, whose accumulate has no fold.
+# integer one for int64.  A maximum folds behind a direct warp reduction, a
+# minimum behind a generic one, and both behind a grouped reduce.  The int32
+# folds are the ones an integer accumulator got wrong: every layout.  The other
+# dtypes run a reduce on one warp and a grouped one each, the grouped maximum
+# behind the lane fold.  Every case also runs with one element per packet, whose
+# accumulate has no fold.
 _OTHER = ("one_warp", "two_warps_two_packets")
 
 
@@ -179,19 +177,15 @@ _OTHER = ("one_warp", "two_warps_two_packets")
     ("dtype", "kernel", "layouts"),
     [
         (torch.int32, row_maxima_of_negated, _ALL),
-        (
-            torch.int32,
-            row_minima_of_negated,
-            ("one_warp", "two_warps", "two_warps_two_packets"),
-        ),
+        (torch.int32, row_minima_of_negated, _ALL),
         (torch.int16, row_maxima_of_negated, _OTHER),
-        (torch.int16, row_minima_of_negated, ("two_warps",)),
+        (torch.int16, row_minima_of_negated, ("one_warp", "two_warps")),
         (torch.int8, row_maxima_of_negated, _OTHER),
-        (torch.int8, row_minima_of_negated, ("two_warps",)),
+        (torch.int8, row_minima_of_negated, ("one_warp", "two_warps")),
         (torch.uint8, row_maxima_of_negated, _OTHER),
-        (torch.uint8, row_minima_of_negated, ("two_warps",)),
+        (torch.uint8, row_minima_of_negated, ("one_warp", "two_warps")),
         (torch.int64, row_maxima_of_negated, _OTHER),
-        (torch.int64, row_minima_of_negated, ("two_warps",)),
+        (torch.int64, row_minima_of_negated, ("one_warp", "two_warps")),
     ],
     ids=[
         "int32_max",

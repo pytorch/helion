@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import math
+from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import pytest
@@ -11,13 +12,22 @@ from test._cute_grouped_gemm_split_sizes import _device_split_sizes_kernel
 from test._cute_grouped_gemm_split_sizes import _selected_config
 
 from .test_cute_scheduler_mailbox import _plain_matmul
+import helion
+from helion._compiler.cute import cutedsl_compat
 from helion._compiler.cute import tcgen05_constants
+from helion._testing import cute_epilogue
+from helion._testing import cute_offline
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_aux import aux_config as _config
 from helion._testing.cute_aux import cpu_codegen
 from helion._testing.cute_aux import rank_two_code
 from helion._testing.cute_aux import rank_two_inputs
 from helion.exc import InvalidConfig
+import helion.language as hl
+from helion.runtime.cute import sass_check
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
 
@@ -262,3 +272,58 @@ def test_the_grouped_worklist_keeps_its_one_and_two_stage_mailbox() -> None:
             spec.normalize(dict(four), _fix_invalid=False)
         spec.normalize(four, _fix_invalid=True)
         assert "tcgen05_sched_stage_count" not in four
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _two_matmuls_in_a_loop(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    c: torch.Tensor,
+    first_out: torch.Tensor,
+    second_out: torch.Tensor,
+) -> None:
+    m, k = a.shape
+    n = b.shape[1]
+    block_k = hl.register_block_size(k)
+    for tile_m, tile_n in hl.tile([m, n]):
+        for _ in hl.tile(3, block_size=1):
+            first = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+            for tile_k in hl.tile(k, block_size=block_k):
+                first = torch.addmm(first, a[tile_m, tile_k], b[tile_k, tile_n])
+            second = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+            for tile_k in hl.tile(k, block_size=block_k):
+                second = torch.addmm(second, c[tile_m, tile_k], b[tile_k, tile_n])
+            first_out[tile_m, tile_n] = first
+            second_out[tile_m, tile_n] = second
+
+
+def test_a_loop_that_sets_barriers_up_again_loads_once_per_warp(
+    tmp_path: Path,
+) -> None:
+    """With a branch of one thread around ``mbarrier.inval``, ptxas issued TMA
+    loads in a loop over the threads, up to 1.5x slower (``end_pass``)."""
+    if cutedsl_compat.nvdisasm_path() is None:
+        pytest.skip("nvdisasm is not installed")
+    args = (
+        torch.empty((256, 128), dtype=torch.bfloat16),
+        torch.empty((128, 128), dtype=torch.bfloat16),
+        torch.empty((256, 128), dtype=torch.bfloat16),
+        torch.empty((256, 128)),
+        torch.empty((256, 128)),
+    )
+    with cute_epilogue.gb300_render_target():
+        bound = _two_matmuls_in_a_loop._bind_isolated(args)
+        code = bound.to_code(bound.config_spec.default_config())
+    source = tmp_path / "loop.py"
+    source.write_text(code)
+    (cubin,) = cute_offline.offline_cubins(
+        source,
+        _two_matmuls_in_a_loop.name,
+        args,
+        target=cute_epilogue.gb300_render_target,
+        arch="sm_103a",
+        num_sm=152,
+    )
+    sass = "\n".join(sass_check.instructions(sass_check.disassemble(cubin)))
+    assert "SYNCS.CCTL.IV" in sass and "UTMALDG" in sass
+    assert "BRA.U.ANY" not in sass

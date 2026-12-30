@@ -593,7 +593,10 @@ def test_forced_fresh_selection_overrides_decorator_config():
         with patch.object(
             type(first.env.backend), "autotune", return_value=_choice(first, 3)
         ) as tune:
+            assert not kernel._has_a_set_config()
             assert kernel.autotune(args, force=True).config["factor"] == 3
+            # In a compiled function too, whose code is not for other processes then.
+            assert kernel._has_a_set_config()
             assert kernel(*args)._config.config["factor"] == 3
             assert kernel(*args)._config.config["factor"] == 3
             assert tune.call_count == 1

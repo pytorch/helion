@@ -348,6 +348,24 @@ class TestCutePointwiseVec(TestCase):
         self.assertIn("ir.VectorType.get([8], cutlass.Uint16.mlir_type)", code)
         torch.testing.assert_close(out, x + y)
 
+    def test_unsearched_indirect_load(self) -> None:
+        @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+        def lookup(ids: torch.Tensor, table: torch.Tensor, out: torch.Tensor) -> None:
+            for tile in hl.tile(ids.size(0)):
+                out[tile] = table[ids[tile] % table.size(0)]
+
+        table = torch.randn(514, device=DEVICE, dtype=torch.bfloat16)[::2]
+        for n, width in ((65537, 1), (2**20 + 2, 2), (2**20 + 4, 4)):
+            ids = torch.randint(1024, (n,), device=DEVICE, dtype=torch.int32)
+            out = table.new_full((n,), float("nan"))
+            lookup(ids, table, out)
+            self.assertTrue(torch.equal(out, table[ids % table.size(0)]))
+            bound = lookup.bind((ids, table, out))
+            config = bound._config
+            assert config is not None
+            self.assertEqual(config.num_threads, [128])
+            self.assertEqual(config.config["cute_vector_widths"], [width])
+
     def test_wide_row_packet_seed_masks_a_ragged_row(self) -> None:
         """The wide row-packet seed of a 384-wide bf16 row: eight strided
         lanes of 16-element packets over a 256-wide tile, so each row's

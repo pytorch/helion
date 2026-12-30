@@ -112,7 +112,6 @@ from .cute_mma_dag import _is_call
 from .cute_mma_dag import async_tile_reason
 from .cute_mma_dag import cluster_split_axis
 from .cute_mma_dag import padded_folded_rows
-from .cute_mma_dag import staged_store_reason
 from .cute_mma_dag import streamed_loop_subject
 from .cute_mma_dag_emitter_base import _RUNTIME
 from .cute_mma_dag_emitter_base import SCALAR_STORES
@@ -136,7 +135,6 @@ from .cute_mma_dag_tcgen05 import TCGEN05_MAX_ROWS
 from .cute_mma_dag_tcgen05 import TCGEN05_MAX_TMEM_COLS
 from .cute_mma_dag_tcgen05 import TCGEN05_SLOT_ALIGN
 from .cute_mma_dag_tcgen05 import TMA_MAX_MAPS
-from .cute_mma_dag_tcgen05 import TMA_MAX_RANK
 from .cute_mma_dag_tcgen05 import TMA_STORE_THREAD
 from .cute_mma_dag_tcgen05 import AuxTile
 from .cute_mma_dag_tcgen05 import RegisterCarryFacts
@@ -156,11 +154,13 @@ from .cute_mma_dag_tcgen05 import _PassEvaluator
 from .cute_mma_dag_tcgen05 import _tma_dims
 from .cute_mma_dag_tcgen05 import derived_frag_axes
 from .cute_mma_dag_tcgen05 import derived_items
-from .cute_mma_dag_tcgen05 import epilogue_staged_reason
+from .cute_mma_dag_tcgen05 import fits_tensor_map
 from .cute_mma_dag_tcgen05 import produced_nodes
 from .cute_mma_dag_tcgen05 import resident_slots
 from .cute_mma_dag_tcgen05 import tcgen05_atom_bytes
+from .cute_mma_dag_tcgen05 import tcgen05_thread_cols
 from .cute_mma_dag_tcgen05 import tcgen05_tmem_cols
+from .cute_mma_dag_tcgen05 import tensor_memory_staged_reason
 from .cute_warp_mma_gemm import _swizzled_chunk
 from .math_templates import float_literal
 
@@ -249,14 +249,12 @@ def region_program_reason(program: MmaDagProgram) -> str | None:
             if (
                 load is not None
                 and load.row_map is not None
-                and len(_tma_dims(load)) > TMA_MAX_RANK
+                and not fits_tensor_map(load)
             ):
-                # The other tiles of that many dims take the synchronous
-                # pass, whose lane loads address a row by one stride and
-                # apply no row limit.
-                return (
-                    f"a folded operand tile of more than {TMA_MAX_RANK} tensor-map dims"
-                )
+                # The other tiles without a map take the synchronous pass,
+                # whose lane loads address a row by one stride and apply no
+                # row limit.
+                return "a folded operand tile that no tensor map can describe"
             if (
                 load is not None
                 and load.row_map is not None
@@ -2960,10 +2958,13 @@ def plan_tcgen05_regions(
             route = routes[(dot.node, operand.role)]
             load = operand.load
             assert load is not None
-            if route != ROUTE_SYNC and len(_tma_dims(load)) > TMA_MAX_RANK:
+            if route != ROUTE_SYNC and not fits_tensor_map(load):
                 # (Never a folded tile, which the pass could not address:
                 # ``region_program_reason``.)
                 assert load.row_map is None
+                route = ROUTE_SYNC
+            if load.gather is not None:
+                # (``emit_packet_pass``)
                 route = ROUTE_SYNC
             if load.windows and route not in (ROUTE_INPLACE, ROUTE_CONVERT):
                 # A windowed tile's box lands the window's whole rows; only
@@ -3065,7 +3066,7 @@ def plan_tcgen05_regions(
         if (
             atom is None
             or rows > TCGEN05_MAX_ROWS
-            or len(_tma_dims(access)) > TMA_MAX_RANK
+            or not fits_tensor_map(access)
             or async_tile_reason(env, access, 1) is not None
             or (rows, cols) != (sizes[derived.rows.index], sizes[derived.cols.index])
         ):
@@ -3197,10 +3198,9 @@ def plan_tcgen05_regions(
             continue
         store = cast("Store", payload)
         slot = slots[program.frag_slots[store.frag]]
-        if store.region == "loop" and store.source == "carry_in":
-            reason = staged_store_reason(env, store, slot.cols)
-        else:
-            reason = epilogue_staged_reason(env, store, slot.cols)
+        reason = tensor_memory_staged_reason(
+            env, store, slot.cols, tcgen05_thread_cols(slot.rows, slot.cols, split)
+        )
         if reason is not None:
             continue
         staged.append(store)
@@ -3235,7 +3235,7 @@ def plan_tcgen05_regions(
         )
         if (
             (row_bytes in (16, 32, 64, 128) or wide)
-            and len(_tma_dims(store.access)) <= TMA_MAX_RANK
+            and fits_tensor_map(store.access)
             and len(tma) < TMA_MAX_MAPS
             # (A folded store whose rows no box holds -- a part over a
             # tensor dim of one element, a group short of a swizzle period

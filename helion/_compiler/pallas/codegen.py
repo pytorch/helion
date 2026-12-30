@@ -13,6 +13,7 @@ from torch._prims_common import is_integer_dtype
 
 from helion import exc
 from helion._compiler.ast_extension import expr_from_string
+from helion._compiler.ast_extension import statement_from_string
 from helion._compiler.compile_environment import CompileEnvironment
 from helion._compiler.host_function import HostFunction
 from helion._compiler.pallas.dma import DmaTransfer
@@ -92,7 +93,9 @@ def load_expr(
                 "indirect DMA load was not admitted by the active scheduler"
             )
         emit_immediate_indirect_transfer(state, plan, arg_name)
-        return expr_from_string(f"{dma_ref}[...]")
+        return select_gathered_by_load_mask(
+            state, subscript, tensor, expr_from_string(f"{dma_ref}[...]")
+        )
     if isinstance(plan, OneHotGatherPlan):
         return emit_gather(state, plan.plan, active_name)
 
@@ -475,6 +478,17 @@ def resident_ref_load_expr(
                 "resident Ref indirect gather was not admitted by a DMA scheduler"
             )
         emit_immediate_indirect_transfer(state, plan, arg_name)
+        # A view can read the scratch directly, bypassing load_expr.
+        # Clear padding before passing the ref to any such consumer.
+        if mask := _load_mask_expr(
+            state, subscript, tensor, unit_axes=False, skip_flattened_tiles=True
+        ):
+            value = select_by_mask(
+                expr_from_string(f"{dma_ref}[...]"), mask, tensor.dtype
+            )
+            state.codegen.add_statement(
+                statement_from_string(f"{dma_ref}[...] = {{value}}", value=value)
+            )
         return expr_from_string(dma_ref)
     if isinstance(plan, OneHotGatherPlan):
         raise exc.InvalidConfig(
@@ -758,18 +772,8 @@ def _find_dma_scratch_loop(
     Returns ``(loop, scratch_ref_name)`` for the first matching active loop, or
     ``(None, name)`` when the tensor is not scratch-routed.
 
-    Known gap (``KNOWN_GAPS.md``, ``pallas-nested-dma-scratch-binds-outer``):
-    when nested loops scratch-route the *same* tensor at multiple levels, e.g.::
-
-        for tile_m in hl.tile(m):
-            out[tile_m, :] = x[tile_m, :] + 1.0
-            for tile_n in hl.tile(n):
-                out[tile_m, tile_n] = out[tile_m, tile_n] + 2.0
-
-    the inner body binds to the first (outer) scratch while its DMA transfers
-    the inner scratch, producing wrong results with no error.  Resolving it
-    requires coordinating scratch ownership, loop-scoped ``pl.ds`` indexing,
-    and nested-loop writeback classification across Pallas DMA scheduling.
+    The pipeline planner keeps conflicting nested windows on the
+    ordinary reference so their accesses share a single backing store.
     """
     return next(_iter_dma_scratch_loops(state, name), (None, name))
 
@@ -785,14 +789,8 @@ def _decline_new_axis_write_staged_twice() -> NoReturn:
 
 
 def note_new_axis_write(state: CodegenState, tensor: torch.Tensor) -> None:
-    """A store or an atomic with a ``None`` in its subscript writes
-    ``tensor``.  Where two nested loops each stage a tensor through a
-    scratch of their own, the inner loop's accesses name the outer loop's
-    scratch and the result is wrong (KNOWN_GAPS.md,
-    pallas-nested-dma-scratch-binds-outer).  A kernel that holds such a
-    pair for the written tensor, anywhere in its body, is declined rather
-    than added to the kernels that reach the gap.  The pair may open before
-    the write or after it (``note_staging_loop``)."""
+    """Refuse new-axis writes if two nested schedulers still stage the
+    same reference. Remember earlier stores for note_staging_loop."""
     device_function = state.device_function
     name = device_function.pallas_tensor_ref_name(tensor)
     if name in device_function.pallas_staged_twice:

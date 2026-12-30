@@ -269,7 +269,12 @@ def split(tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         can feed element-wise ops, ``hl.join``, stores of full slices and a
         ``torch.unbind`` of their ``torch.stack``; other consumers, such as a
         reduction over a half or an operand distributed by another block
-        (``bias[tile, :]``), are refused.
+        (``bias[tile, :]``), are refused. Loops and branches can take a half,
+        change it and give it back. A variable that may hold a half or a value
+        of other lanes behind them (``v = bias[tile, :]``, then
+        ``if flag > 0: v, _ = hl.split(...)``) is refused where it is read, and so
+        is a half under a test of several elements that decides by other lanes
+        (``if bias[tile, :] > 0``).
 
     See Also:
         - :func:`~helion.language.join`

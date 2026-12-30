@@ -24,6 +24,7 @@ matmul are supported (chains with several aux ops, e.g.
 
 from __future__ import annotations
 
+from collections import Counter
 import dataclasses
 import operator
 from typing import TYPE_CHECKING
@@ -37,6 +38,7 @@ from ...language import matmul_ops
 from ...language import memory_ops
 from ..compile_environment import CompileEnvironment
 from ..fx_load_trace import trace_to_load
+from ..inductor_lowering import PointwiseLowering
 from .cute_epilogue import Tcgen05UnaryEpilogueChain
 from .cute_epilogue import _AuxiliaryTensorLoadExpr
 from .cute_epilogue import analyze_tcgen05_aux_only_store_chain
@@ -48,6 +50,9 @@ from .cute_epilogue import store_tile_index_nodes
 from .cute_epilogue import tcgen05_rowvec_aux_row
 from .cute_fx_walk import build_inner_outputs_index_from_graphs
 from .cute_fx_walk import reach_matmul_anchors
+from .overwritten_inputs import loads_of
+from .overwritten_inputs import one_store_loop
+from .overwritten_inputs import writes_between
 from .register_loads import has_opaque_inline_asm
 from .register_loads import host_load_is_readonly
 from .register_loads import host_storage_is_exclusive
@@ -60,6 +65,7 @@ from .tcgen05_constants import Tcgen05RowvecAuxFacts
 from .tcgen05_constants import Tcgen05RowvecAuxRow
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
     from collections.abc import Iterable
     from collections.abc import Sequence
 
@@ -276,6 +282,8 @@ class Tcgen05AuxTensorDescriptor:
     broadcast_axis: int | None
     store_value_node: torch.fx.Node
     allow_rank2_bool_epi_tma: bool = True
+    # How many stores write that value. Each has an epilogue loop of its own.
+    store_count: int = 1
 
     @property
     def stages_through_smem_ring(self) -> bool:
@@ -460,9 +468,11 @@ def analyze_tcgen05_matmul_store_chains(
     stores that structurally qualify join ahead of that proof, which the
     structural facts recorded outside it use to price their C rings.
 
-    Returns ``None`` when there is no consuming store or any reachable store is
-    outside the tcgen05 epilogue whitelist. Each successful entry pairs the
-    store node with the same chain representation used by store codegen.
+    Returns ``None`` when there is no consuming store, when any reachable
+    store is outside the tcgen05 epilogue whitelist or when a store may
+    overwrite what another one has yet to load (``overwritten_inputs``). Each
+    successful entry pairs the store node with the same chain representation
+    used by store codegen.
     Only the tcgen05 store epilogue lowers an adopted store; the other
     lowerings decline it, and a family priced for one output sees a second.
     """
@@ -525,9 +535,39 @@ def analyze_tcgen05_matmul_store_chains(
             ),
         )
     )
-    if not _colvec_row_reduce_stores_valid(graphs, matmul_fx_node, result):
+    if one_tcgen05_store_loop(
+        result, graphs
+    ) is None or not _colvec_row_reduce_stores_valid(graphs, matmul_fx_node, result):
         return None
     return result
+
+
+def one_tcgen05_store_loop(
+    stores: Sequence[tuple[torch.fx.Node, Tcgen05UnaryEpilogueChain]],
+    graphs: Sequence[GraphInfo],
+) -> bool | None:
+    """Whether all of the epilogue's stores need one loop, None if they cannot have
+    it (``overwritten_inputs.one_store_loop``)."""
+    loop = one_store_loop(
+        [(store, _loads_of_chain(chain)) for store, chain in stores], graphs
+    )
+    # The loop takes the place of its last store. A sum of the accumulator between
+    # two of them would read it before the loop has waited for it.
+    if loop and writes_between([store for store, _ in stores], graphs):
+        return None
+    return loop
+
+
+def _loads_of_chain(chain: Tcgen05UnaryEpilogueChain) -> tuple[torch.fx.Node, ...]:
+    """The host loads that the epilogue reads again for ``chain``."""
+    return (
+        *(leaf.load_node for leaf in chain.auxiliary_tensor_loads),
+        *(
+            scalar.source
+            for scalar in chain.runtime_scalars
+            if isinstance(scalar.source, torch.fx.Node)
+        ),
+    )
 
 
 def tcgen05_aux_only_epilogue_stores(
@@ -557,15 +597,24 @@ def tcgen05_aux_only_epilogue_stores(
     epilogue).
 
     The epilogue's reads and writes run as asynchronous TMA stores and
-    per-subtile loads, so the store's loads (its device scalars included)
-    must read no storage a store or atomic of the kernel may write
-    (``register_loads.host_load_is_readonly``), and nothing but the store
-    may read, write or atomically update a storage that may alias its
-    destination (``register_loads.host_storage_is_exclusive``): adopting
+    per-subtile loads. Only a store of the epilogue may overwrite what the store
+    loads, its device scalars included, and only after that
+    (``register_loads.host_load_is_readonly``,
+    ``overwritten_inputs.one_store_loop``), and nothing else may write a
+    storage that may alias its destination
+    (``register_loads.host_storage_is_exclusive``): adopting
     ``copy_out[tile] = acc_out[tile]`` after ``acc_out[tile] = acc`` reads
     ``acc_out`` while its TMA stores are in flight, and a persistent 128x128
-    tile with four C stages hangs on it. Inline assembly that could hide a
-    store (``register_loads.has_opaque_inline_asm``) defeats both proofs.
+    tile with four C stages hangs on it. The loops that run first may read the
+    destination. In
+
+        old = h[tile]
+        out[tile] = acc + old
+        h[tile] = old * 0.5
+
+    the loop of ``out`` is done with ``h`` before the next one stores it.
+    Inline assembly that could hide a store
+    (``register_loads.has_opaque_inline_asm``) defeats these proofs.
     ``prove_reorder=False`` skips them (see
     ``analyze_tcgen05_matmul_store_chains``).
     """
@@ -624,29 +673,54 @@ def tcgen05_aux_only_epilogue_stores(
     # whatever the epilogue does: a destination aliasing an operand is a race
     # in the source program already, not one the epilogue's order creates.
     operand_loads = _matmul_operand_loads(matmul_fx_node)
-    return tuple(
-        (store_node, chain)
-        for store_node, chain in candidates
-        if all(
-            host_load_is_readonly(load, env, graphs, allow_unbound=True)
-            for load in (
-                *(leaf.load_node for leaf in chain.auxiliary_tensor_loads),
-                *(
-                    scalar.source
-                    for scalar in chain.runtime_scalars
-                    if isinstance(scalar.source, torch.fx.Node)
-                ),
+    stores = [*output_stores, *(store_node for store_node, _chain in candidates)]
+    adopted = []
+    epilogue = [(store, loads_of(store.args[2])) for store in output_stores]
+    for store_node, chain in candidates:
+        loads = _loads_of_chain(chain)
+        earlier = {store for store in stores if order[store] <= order[store_node]}
+        old_values = {
+            node
+            for node in graph.nodes
+            if node.target is memory_ops.load and _feeds_only(node, earlier)
+        }
+        destination = _output_tensor_from_store_node(store_node)
+        if (
+            destination is not None
+            and all(
+                host_load_is_readonly(
+                    load, env, graphs, exempt=stores, allow_unbound=True
+                )
+                for load in loads
             )
-        )
-        and (destination := _output_tensor_from_store_node(store_node)) is not None
-        and host_storage_is_exclusive(
-            destination,
-            {store_node, *operand_loads},
-            env,
-            graphs,
-            allow_unbound=True,
-        )
-    )
+            and one_store_loop([*epilogue, (store_node, loads)], graphs) is not None
+            and host_storage_is_exclusive(
+                destination,
+                {store_node, *operand_loads, *old_values},
+                env,
+                graphs,
+                allow_unbound=True,
+            )
+        ):
+            adopted.append((store_node, chain))
+            epilogue.append((store_node, loads))
+    return tuple(adopted)
+
+
+def _feeds_only(load: torch.fx.Node, stores: Collection[torch.fx.Node]) -> bool:
+    """Whether ``load`` reaches ``stores`` through pointwise operations and
+    nothing else, so that only their epilogue loops read it."""
+    pending = list(load.users)
+    seen: set[torch.fx.Node] = set()
+    while pending:
+        node = pending.pop()
+        if node in seen or node in stores:
+            continue
+        seen.add(node)
+        if not isinstance(node.meta.get("lowering"), PointwiseLowering):
+            return False
+        pending.extend(node.users)
+    return True
 
 
 def _accumulator_ready_position(
@@ -719,8 +793,31 @@ def _step_host_tensor(
     return host_tensor_fx_node, host_tensor_val
 
 
+def one_store_reads(descriptors: Collection[Tcgen05AuxTensorDescriptor]) -> bool:
+    """Whether at most one epilogue loop reads these operands.
+
+    A warp of its own can stage them in a ring. It fills the ring once per
+    output tile, but every store has a loop that takes them out. For
+
+        t = acc * c[tile_m, tile_n]
+        out[tile_m, tile_n] = t
+        c[tile_m, tile_n] = t
+
+    the third loop waits forever:
+
+        warp 7:     for subtile: copy c into the ring;  producer_commit()
+        warps 0-3:  for subtile: consumer_wait();  store acc * c  -> out
+                    for subtile: consumer_wait();  store acc * c  -> c
+
+    Without the ring both loops load c from global memory.
+    """
+    return len({d.store_value_node for d in descriptors}) <= 1 and all(
+        d.store_count == 1 for d in descriptors
+    )
+
+
 def _aux_descriptor_from_step(
-    step: _AuxiliaryTensorLoadExpr, store_value_node: torch.fx.Node
+    step: _AuxiliaryTensorLoadExpr, store_value_node: torch.fx.Node, store_count: int
 ) -> Tcgen05AuxTensorDescriptor:
     """Build a :class:`Tcgen05AuxTensorDescriptor` from one
     :class:`_AuxiliaryTensorLoadExpr` plus the store-value node whose
@@ -733,6 +830,7 @@ def _aux_descriptor_from_step(
         host_tensor_val=host_tensor_val,
         broadcast_axis=step.broadcast_axis,
         store_value_node=store_value_node,
+        store_count=store_count,
     )
 
 
@@ -809,6 +907,7 @@ def discover_tcgen05_aux_tensor_descriptors(
         ],
     )
     descriptors: list[Tcgen05AuxTensorDescriptor] = []
+    store_counts = Counter(store_node.args[2] for store_node, _ in analyzed_stores)
     seen_values: set[torch.fx.Node] = set()
     for store_node, chain in analyzed_stores:
         store_value = store_node.args[2]
@@ -829,7 +928,9 @@ def discover_tcgen05_aux_tensor_descriptors(
         )
         canonical_leaves, _ = canonical_store_and_rider_aux_leaves(chain, rider_chains)
         for step in canonical_leaves:
-            descriptors.append(_aux_descriptor_from_step(step, store_value))
+            descriptors.append(
+                _aux_descriptor_from_step(step, store_value, store_counts[store_value])
+            )
     if not allow_rank2_bool_epi_tma_for_operands(
         (d.broadcast_axis, d.host_tensor_val) for d in descriptors
     ):
@@ -1095,6 +1196,7 @@ def host_function_tcgen05_rowvec_aux_facts(
         )
         output_count = max(output_count, len(analyzed_stores))
         matmul_itemsize = 0
+        store_counts = Counter(store_node.args[2] for store_node, _ in analyzed_stores)
         seen_store_values: set[torch.fx.Node] = set()
         matmul_aux_operand_count = 0
         matmul_store_leaves = _matmul_canonical_store_aux_leaves(
@@ -1145,7 +1247,10 @@ def host_function_tcgen05_rowvec_aux_facts(
                 host.dtype.itemsize
                 for leaf in store_aux_leaves
                 for host in (_step_host_tensor(leaf)[1],)
-                if stages_through_smem_ring(leaf.broadcast_axis, host)
+                # Codegen stages nothing if two stores write one value
+                # (``one_store_reads``).
+                if store_counts[store_value] == 1
+                and stages_through_smem_ring(leaf.broadcast_axis, host)
             )
             if sum(store_producer_ring_itemsizes) > sum(producer_ring_aux_itemsizes):
                 producer_ring_aux_itemsizes = store_producer_ring_itemsizes

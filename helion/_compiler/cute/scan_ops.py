@@ -25,6 +25,10 @@ already loaded and never re-reads global memory:
   strided layout visits chunks in order and carries the previous chunk's total
   across lane steps.  When the axis spans more than one warp the warp totals
   are exchanged through shared memory (two ``sync_threads`` per chunk).
+* **Row held in packets** (``cute/packet_scans.py``): a full slice that the config
+  gives a vector width.  Every thread holds a run of consecutive elements in each
+  round, scans them in its registers, and the same warp scan and exchange combine
+  the threads' totals, once a round.
 * **Reverse scans** mirror the shuffles (``shfl.down``) and, for lane-looped
   axes, ask the tile strategy to visit the lanes in descending order.  A
   lane-looped scan axis that is also *vectorised* (one thread, ``V``-wide
@@ -62,41 +66,71 @@ from __future__ import annotations
 import ast
 import contextlib
 import dataclasses
+import itertools
+import math
 import operator
 import re
 from typing import TYPE_CHECKING
+from typing import Any
 from typing import cast
 
+import sympy
 import torch
+from torch.utils._sympy.functions import Max
+from torch.utils._sympy.functions import Min
 
 from ... import exc
 from ...language import _decorators
+from ...language._tracing_ops import _if
+from ...language.matmul_ops import MATMUL_FACT_ID_META
+from ...language.memory_ops import store
 from ...language.scan_ops import _associative_scan
+from ..ast_extension import statement_from_string
+from ..ast_read_writes import ReadWrites
+from ..compile_environment import CompileEnvironment
+from ..compile_environment import _to_sympy
+from ..inductor_lowering import ReductionLowering
+from ._ast_pass_utils import HELION_ROW_COPY_ATTR
+from .cute_reshape import _resolve_dim_block_id
 from .dtypes import CUTLASS_DTYPE_NAME
 from .dtypes import CUTLASS_RESPELLED_DTYPES
 from .dtypes import CUTLASS_UNSIGNED_DTYPE_NAMES
 from .dtypes import cute_cast_text
 from .dtypes import cute_unsigned_buffer_read
 from .dtypes import cute_unsigned_read
+from .lane_loops.row_copies import LanesTurned
+from .packet_scans import emit_packet_scan
+from .register_tile_admission import RegisterTileUnsupported
+from .state import cute_codegen_state
+from .state import cute_env_state
+from .view_ops import _may_write_loaded_tensor
+from .view_ops import _no_call_is_asked
+from .view_ops import calls_are_checked
 from .view_ops import refuse_unlisted_forms
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from collections.abc import Iterable
     from collections.abc import Iterator
+
+    from torch.fx import Node
 
     from ..device_ir import DeviceIR
     from ..device_ir import HelperFunctionGraphInfo
+    from ..generate_ast import GenerateAST
     from ..inductor_lowering import CodegenState
+    from ..tile_dependency import _Evaluator
+    from ..tile_strategy import CuteLaneAxis
     from ..tile_strategy import DeviceGridState
     from ..tile_strategy import DeviceLoopState
     from .indexing import CuteSortableLoad
+    from .packet_scans import PacketScanRow
 
 
 @_decorators.codegen(_associative_scan, "cute")
 def _(state: CodegenState) -> ast.AST | list[ast.AST]:
     from torch.fx.node import Node
 
-    from ..ast_extension import expr_from_string
-    from ..ast_extension import statement_from_string
     from ..compile_environment import CompileEnvironment
     from ..device_ir import HelperFunctionGraphInfo
     from .indexing import CuteSortableLoad
@@ -147,7 +181,7 @@ def _(state: CodegenState) -> ast.AST | list[ast.AST]:
     input_tensor = fx_node.meta["val"]
     if dim < 0:
         dim += input_tensor.ndim
-    sorted_source: tuple[CuteSortableLoad, bool, CuteSerialAxis] | None = None
+    sorted_source: tuple[CuteSortableLoad, bool, CuteSerialAxis, int] | None = None
     if (
         isinstance(input_node, Node)
         and input_node.target is operator.getitem
@@ -155,11 +189,12 @@ def _(state: CodegenState) -> ast.AST | list[ast.AST]:
         and input_node.args[0].target
         in (torch.ops.aten.sort.default, torch.ops.aten.sort.stable)
     ):
-        sort_node = input_node.args[0]
+        sort_node, output = input_node.args[0], cast("int", input_node.args[1])
         load = sort_node.meta.get("cute_sort_load")
         descending = sort_node.meta.get("cute_sort_descending")
         if isinstance(load, CuteSortableLoad) and isinstance(descending, bool):
-            sorted_source = (load, descending, sort_node.meta["cute_sort_axis"])
+            axis = sort_node.meta["cute_sort_axis"]
+            sorted_source = (load, descending, axis, output)
     if sorted_source is None or dim != input_tensor.ndim - 1:
         # The dim-agnostic serial scan folds the combine graph over the tile's
         # block-local rows and handles tile offsets and partial-tile masks, so
@@ -177,64 +212,20 @@ def _(state: CodegenState) -> ast.AST | list[ast.AST]:
         )
         return result
 
-    op = _scan_combine_operator(helper_graph_info)
-    if op not in ("add", "max", "min", "mul"):
-        raise exc.BackendUnsupported("cute", "associative_scan combine function")
-    load, descending, axis = sorted_source
-    n_hint = axis.extent
+    load, descending, axis, output = sorted_source
+    dtype_str = CompileEnvironment.current().backend.dtype_str(input_tensor.dtype)
 
-    env = CompileEnvironment.current()
-
-    dtype_str = env.backend.dtype_str(input_tensor.dtype)
-    index_dtype = env.index_type()
-    out_pos = state.device_function.new_var("scan_out_pos")
-    scan_i = state.device_function.new_var("scan_i")
-    acc = state.device_function.new_var("scan_acc")
-    initialized = state.device_function.new_var("scan_initialized")
-    include = state.device_function.new_var("scan_include")
-    value = state.device_function.new_var("scan_value")
-
-    state.codegen.add_statement(
-        statement_from_string(f"{out_pos} = {index_dtype}({axis.position})")
-    )
-    identity = "1" if op == "mul" else "0"
-    state.codegen.add_statement(
-        statement_from_string(f"{acc} = {dtype_str}({identity})")
-    )
-    state.codegen.add_statement(statement_from_string(f"{initialized} = False"))
-    position, position_lines = _cute_serial_scan_position(
-        state, scan_i, n_hint, reverse
-    )
-
-    if op == "add":
-        combine_expr = f"{acc} + {value}"
-    elif op == "mul":
-        combine_expr = f"{acc} * {value}"
-    elif op == "max":
-        combine_expr = f"{acc} if {acc} > {value} else {value}"
-    elif op == "min":
-        combine_expr = f"{acc} if {acc} < {value} else {value}"
-    else:
-        raise AssertionError(op)
-    value_lines = _cute_sorted_value_lines(
-        state, load, axis, descending, position, value
-    )
-    include_expr = _cute_scan_include_expr(axis, position, out_pos, reverse)
-    state.codegen.add_statement(
-        statement_from_string(
-            "\n".join(
-                [
-                    f"for {scan_i} in range(cutlass.Int32(0), cutlass.Int32({n_hint}), cutlass.Int32(1)):",
-                    *position_lines,
-                    f"    {include} = {include_expr}",
-                    *value_lines,
-                    f"    {acc} = ({combine_expr}) if ({include} and {initialized}) else ({value} if {include} else {acc})",
-                    f"    {initialized} = True if {include} else {initialized}",
-                ]
-            )
+    def read(position: str, variables: list[str]) -> list[str]:
+        """The value of that rank, or its index in the row."""
+        lines, *outputs = cute_rank_sort_lines(
+            state, load, axis, descending, position, indent="    "
         )
+        return [*lines, f"    {variables[0]} = {dtype_str}({outputs[output]})"]
+
+    (result,) = _cute_serial_fold(
+        state, helper_graph_info, axis, [input_tensor.dtype], reverse, read
     )
-    return expr_from_string(acc)
+    return result
 
 
 def _cute_scan_include_expr(
@@ -271,7 +262,9 @@ def _cute_serial_scan_position(
     return position, [f"    {position} = cutlass.Int32({last}) - {step}"]
 
 
-def _cute_recover_scan_load(node: object) -> tuple[object, object] | None:
+def _cute_recover_scan_load(
+    node: object,
+) -> tuple[CuteSortableLoad, list[torch.dtype]] | None:
     """Walk back from a scan tuple-element node to its ``CuteSortableLoad``.
 
     The value stream is usually a direct ``load`` that already carries
@@ -280,23 +273,26 @@ def _cute_recover_scan_load(node: object) -> tuple[object, object] | None:
     those are pass-throughs for a per-lane scalar in CuTe, so we follow them
     back to the underlying scalar load.
 
-    Returns ``(CuteSortableLoad, load_node)`` or ``None`` if no load is found.
+    Returns the load and the dtypes that its element is converted to on the way
+    to the scan, in that order, or ``None`` if no load is found.
     """
     from torch.fx.node import Node
 
     from .indexing import CuteSortableLoad
     from .indexing import is_cute_shape_chain_target
 
-    passthrough_targets = (torch.ops.prims.convert_element_type.default,)
+    conversions: list[torch.dtype] = []
     current = node
     seen: set[Node] = set()
     while isinstance(current, Node) and current not in seen:
         seen.add(current)
         load = current.meta.get("cute_sortable_load")
         if isinstance(load, CuteSortableLoad):
-            return load, current
-        target = current.target
-        if is_cute_shape_chain_target(target) or target in passthrough_targets:
+            return load, conversions[::-1]
+        converts = current.target is torch.ops.prims.convert_element_type.default
+        if is_cute_shape_chain_target(current.target) or converts:
+            if converts:
+                conversions.append(cast("torch.dtype", current.args[1]))
             if current.args and isinstance(current.args[0], Node):
                 current = current.args[0]
                 continue
@@ -357,7 +353,6 @@ def cute_serial_axis(
     from ..compile_environment import CompileEnvironment
     from ..tile_strategy import PerThreadFlattenedTileStrategy
     from .cute_reshape import _get_dim_local_coord
-    from .cute_reshape import _resolve_dim_block_id
     from .emitters.memory_access import _cute_active_index_var
     from .iota_utils import cute_padded_range_length
     from .tile_ops import cute_masked_block_end
@@ -454,7 +449,6 @@ def cute_reread_index(
     the walked dim: such a load is refused.
     """
     from ..compile_environment import CompileEnvironment
-    from .cute_reshape import _resolve_dim_block_id
     from .emitters.memory_access import _cute_tensor_dim_size_expr
 
     pattern = re.compile(rf"\b{re.escape(axis.index_var)}\b")
@@ -493,7 +487,8 @@ def cute_reread_index(
     index = pattern.sub(f"(({axis.base}) + ({position}))", index_exprs[pos])
     index_exprs[pos] = index
     size_expr = _cute_tensor_dim_size_expr(state, load.tensor, pos)
-    mask_terms = [f"({index}) >= 0", f"({index}) < cutlass.Int32({size_expr})"]
+    bound = f"{CompileEnvironment.current().index_type()}({size_expr})"
+    mask_terms = [f"({index}) >= 0", f"({index}) < {bound}"]
     if (valid := axis.valid(position)) is not None:
         mask_terms.append(valid)
     if load.mask_expr is not None:
@@ -505,10 +500,636 @@ def cute_reread_index(
     return index_exprs, mask_terms
 
 
-# The extrema among the calls of a combine function that the combine
-# emitter knows.
-_COMBINE_MIN_OPS = (torch.minimum, torch.ops.aten.minimum.default)
-_COMBINE_MAX_OPS = (torch.maximum, torch.ops.aten.maximum.default)
+def _is_elementwise(target: object) -> bool:
+    """Whether an operator computes each element of its result from one element of
+    each operand, and nothing else, so from registers.  Another one, a view or a
+    reduction, may ask for the dims or the threads of a tile."""
+    return (
+        isinstance(target, torch._ops.OpOverload)
+        and torch.Tag.pointwise in target.tags
+        and torch.Tag.nondeterministic_seeded not in target.tags
+        and not target._schema.is_mutable
+    )
+
+
+def _run_by(state: CodegenState, nodes: Iterable[Node]) -> Iterator[Node]:
+    """``nodes`` and those of the loops and branches that they run with this config."""
+    from ..device_ir import control_flow_child_graph_ids
+
+    for node in nodes:
+        yield node
+        children = control_flow_child_graph_ids(node)
+        if node.target is _if:
+            taken = state.device_function.constexpr_taken_graph_id(node)
+            children = children if taken is None else (taken,)
+        for graph_id in children:
+            yield from _run_by(state, state.get_graph(graph_id).graph.nodes)
+
+
+def _lie_apart(evaluator: _Evaluator, load: Node, store: Node) -> bool:
+    """Whether ``store`` writes no element that ``load`` read, in one iteration of the
+    loops around the two, which access one storage.
+
+    So it is for ``x[row, 16:]`` and ``x[row, :16]``, or ``x[row, 1::2]`` and
+    ``x[row, ::2]``, which take no column in common.
+    The indices of another view first move to where the first one has the elements: with
+    ``a, b = x[:, :16], x[:, 16:]``, ``b[row, 0]`` is column 16 of ``a``.  An element
+    has one such index only if both views stay in the pitch of a row.  As everywhere
+    that Helion stores, a tensor of unknown strides has an address for each index."""
+    from ..indexing_strategy import scalar_index_may_be_negative
+    from ..tile_dependency import _holds
+    from ..tile_dependency import _width
+    from ..tile_dependency import memory_op_ranges
+    from .lane_cluster_split import _overlaps_itself
+
+    env = CompileEnvironment.current()
+
+    def exprs(values: Iterable[int | torch.SymInt]) -> list[Any]:
+        return [sympy.sympify(_to_sympy(v)).xreplace(evaluator.renames) for v in values]
+
+    def holds(expr: sympy.Expr) -> bool:
+        """Whether ``expr >= 0`` for each task and every size of a dynamic dimension, as
+        for ``Min(12, n) - Min(8, n)``."""
+        if _holds(expr, evaluator.domain):
+            return True
+        terms: list[Any] = [*sympy.Add.make_args(sympy.expand(expr))]
+        # An added minimum and a subtracted maximum need all of their arguments, and
+        # the others need one, which may be another for each of the first.
+        for enough, added, subtracted in ((all, Min, Max), (any, Max, Min)):
+            for term in terms:
+                factor, part = term.as_coeff_Mul()
+                if isinstance(part, added if factor > 0 else subtracted):
+                    return enough(holds(expr - term + factor * a) for a in part.args)
+        return False
+
+    def bound(entry: object, default: object) -> sympy.Expr:
+        """The start or stop of a slice: a node where a dynamic trace computes it."""
+        value = entry.meta["val"] if isinstance(entry, torch.fx.Node) else entry
+        if value is None:
+            return sympy.sympify(default)
+        return exprs([cast("int | torch.SymInt", value)])[0]
+
+    def spans(access: Node, view: torch.Tensor) -> list[tuple[Any, Any, Any, int]]:
+        """The first index that ``access`` takes along each dimension, the end of its
+        indices, the dimension's size, and what all distances of the indices from the
+        first one are multiples of (0 for one index)."""
+        shape = exprs(view.shape)
+        index, taken = memory_op_ranges(evaluator, access, shape)
+        result: list[tuple[Any, Any, Any, int]] = []
+        for size, entry, item in itertools.zip_longest(shape, index, taken):
+            if isinstance(entry, slice) and entry.step not in (None, 1):
+                start, stop = bound(entry.start, 0), bound(entry.stop, size)
+                # A negative bound counts from the end.
+                end = sympy.Min(stop, size) if holds(stop) else size
+                known = holds(start) and type(entry.step) is int
+                result.append(
+                    (start, end, size, entry.step) if known else (0, size, size, 1)
+                )
+                continue
+            value = entry.meta.get("val") if isinstance(entry, torch.fx.Node) else entry
+            anywhere = (
+                item is None
+                # One element is taken at any index.
+                or size == 1
+                # ``x[row.begin - 4]`` counts from the end in the first tile.
+                or isinstance(value, torch.SymInt)
+                and env.get_block_id(value) is None
+                and scalar_index_may_be_negative(value)
+            )
+            result.append(
+                (0, size, size, 1)
+                if anywhere
+                else (item.lo, item.end, size, 0 if _width(item) == 1 else 1)
+            )
+        return result
+
+    read, written = (
+        # pyrefly: ignore [missing-attribute]
+        cast("torch.Tensor", access.args[0].meta["val"])
+        for access in (load, store)
+    )
+    strides = exprs(read.stride())
+    first, second = spans(load, read), spans(store, written)
+    offset, other_offset = exprs((read.storage_offset(), written.storage_offset()))
+    shift = other_offset - offset
+    if read.element_size() != written.element_size() or strides != exprs(
+        written.stride()
+    ):
+        return False
+    # Two addresses are as far apart as the first ones, plus a multiple of ``common``:
+    # never at one place for ``x[row, 1::2]`` and ``x[row, ::2]``.
+    apart = shift
+    steps = []
+    for stride, one, other in zip(strides, first, second, strict=True):
+        apart = sympy.expand(apart + stride * (other[0] - one[0]))
+        steps.append(stride * math.gcd(one[3], other[3]))
+    if apart.is_Integer and all(step.is_Integer for step in steps):
+        common = math.gcd(*map(int, steps))
+        if apart != 0 and (common == 0 or int(apart) % common != 0):
+            return True
+    if not holds(shift):
+        first, second, shift = second, first, -shift
+    if any(map(_overlaps_itself, (read, written))) or not holds(shift):
+        return False
+    moves = []
+    for stride in strides:
+        if stride == 0 or shift == 0:
+            move = sympy.Integer(0)
+        elif stride.is_Integer and shift.is_Integer:
+            move = shift // stride
+        else:
+            move = shift if stride == 1 else shift.coeff(stride)
+        moves.append(move)
+        shift = sympy.expand(shift - move * stride)
+    if not all(map(holds, moves)):
+        return False
+    if shift != 0:
+        # What is left lies between two elements of the last dimension.
+        step = strides[-1]
+        if not (shift.is_Integer and step.is_Integer and 0 < shift < step):
+            return False
+
+    def stays_in_its_row(
+        dims: list[tuple[Any, Any, Any, int]], moves: list[Any], rest: sympy.Expr
+    ) -> bool:
+        """Whether no index of an inner dimension lies behind the next one of an outer
+        dimension, once all indices move by ``moves`` and the elements by ``rest``."""
+        for dim in reversed(range(1, len(strides))):
+            outer, stride, size = strides[dim - 1], strides[dim], dims[dim][2]
+            rest = sympy.expand(rest + stride * (size - 1 + moves[dim]))
+            # By indices, for the symbols of a dynamic shape, or by the last element.
+            fits = stride != 0 and holds(outer / stride - size - moves[dim])
+            if not fits and not holds(outer - 1 - rest):
+                return False
+        return True
+
+    def misses(
+        one: tuple[Any, Any, Any, int],
+        other: tuple[Any, Any, Any, int],
+        move: sympy.Expr,
+    ) -> bool:
+        """Whether the indices ``one`` and ``other``, moved, have none in common."""
+        begin, end, _, step = one
+        other_begin, other_end, _, other_step = other
+        distance = other_begin + move - begin
+        common = math.gcd(step, other_step)
+        return (
+            holds(other_begin + move - end)
+            or holds(begin - other_end - move)
+            # Never the same column: ``1::2`` for ``::2``.
+            or common > 1
+            and distance.is_Integer
+            and int(distance) % common != 0
+        )
+
+    if read is not written and not (
+        stays_in_its_row(first, [0] * len(moves), sympy.Integer(0))
+        and stays_in_its_row(second, moves, shift)
+    ):
+        return False
+    return shift != 0 or any(map(misses, first, second, moves))
+
+
+def _stores_before_reread(
+    state: CodegenState,
+    load: Node,
+    axis: CuteSerialAxis,
+    k: int | None,
+    onward: bool | None,
+) -> set[Node]:
+    """The stores and atomics of the tile loop that may change the elements of ``load``,
+    or none if they stay as they are up to a re-read along ``axis``.
+
+    One of them stands between the two.  Or it stands in the loop over the lanes that a
+    thread has along the axis, which run one after the other: the store of one lane comes
+    ahead of the re-read of the next (``_lanes_find_the_loaded_row`` has the exceptions).
+
+    A call may pass the memory of ``x`` for another argument ``y``.  To the passes over
+    lanes and threads these are two memories: nothing would order a copy of ``x[row, :]``
+    and a ``y[row, :] = 0``.  So a store to ``y`` asks for no copy, and a row that needs
+    one is refused beside it.  Memory that is stored through a stack tensor is none that
+    the kernel loads (``hl.store``)."""
+    reader, root = state.fx_node, state.codegen.current_root_graph_info
+    assert reader is not None and root is not None
+    env = CompileEnvironment.current()
+    proof = None if calls_are_checked(env) else _no_call_is_asked
+    run = _run_by(state, root.graph.nodes)
+    stores = {
+        node
+        for node in run
+        if _may_write_loaded_tensor(node, load, proof)
+        and isinstance(node.args[0], torch.fx.Node)
+    }
+    if not stores:
+        return stores
+
+    def storage(access: Node) -> object:
+        tensor = access.args[0]
+        value = tensor.meta.get("val") if isinstance(tensor, torch.fx.Node) else None
+        return value.untyped_storage() if isinstance(value, torch.Tensor) else access
+
+    evaluator = state.device_function._config_evaluator()
+    others = {store for store in stores if storage(store) is not storage(load)}
+    stores = {
+        store for store in stores - others if not _lie_apart(evaluator, load, store)
+    }
+    if not stores:
+        return stores
+    nodes = list(reader.graph.nodes)
+    here = nodes.index(reader)
+    between = _run_by(state, nodes[nodes.index(load) + 1 : here])
+    if stores.isdisjoint(between):
+        block_id = env.canonical_block_id(axis.block_id)
+        if block_id not in _cute_lane_blocks(state.codegen):
+            return set()
+        if _lanes_find_the_loaded_row(state, load, axis, k, onward, stores):
+            return set()
+    if others:
+        # A scan behind this one may turn the lanes, and then it needs no copy.
+        cute_codegen_state(state.codegen).unordered_row_copies.append(
+            exc.BackendUnsupported(
+                "cute",
+                "a sort, a top-k or a serial scan of a row that the loop stores to, "
+                "beside a store to another tensor that may have the same memory",
+            )
+        )
+    return stores
+
+
+def _lanes_find_the_loaded_row(
+    state: CodegenState,
+    load: Node,
+    axis: CuteSerialAxis,
+    k: int | None,
+    onward: bool | None,
+    stores: set[Node],
+) -> bool:
+    """Whether each lane of a thread along ``axis`` finds in memory what ``load`` took,
+    in the elements that it uses, whatever the ``stores`` of the other lanes.
+
+    The lanes run one after the other, each through all of the body::
+
+        for synthetic_lane_1 in range(2):
+            sort_out_pos = thread + synthetic_lane_1 * 32  # < 3 in the first lane only
+            ...  # ranks x[row, :]
+            if sort_out_pos < 3:
+                x....store(sorted_vals)
+
+    So a lane finds all that the lanes before it store, and nothing of the lanes behind
+    it.  The former have to store ahead of the load only, the latter behind it only.  Not
+    all lanes and stores count:
+
+    - Of a top-k, the lanes that hold one of its elements, as above.  The others pick
+      none, and store none.  They are the first ones, if one step of all threads holds
+      all k.
+    - A scan takes for each element those from itself on (``onward``) or up to itself.
+      So a lane needs what the lanes on one side of it store, if each stores to its own
+      element.
+    - ``x[row, :4] = 0`` is the store of no lane (``HeldByLanes``).  It runs ahead of all
+      lanes or behind them, on the side of the load on which it stands, or the config is
+      refused (``lane_loops/placement.py``).  That is not sure beside a reduction: the
+      passes that split its lanes may leave all of a branch, or of a loop around the
+      reduction, in one loop over the lanes.  There such a store counts behind the load.
+      Ahead of it each lane stores the same once more, as it does in a loop that each
+      lane runs whole: a ``while`` loop, or a ``for`` loop with work for each element.
+      (Not so ``x[row, 0] = x[row, 0] + 1`` there, which is wrong without a sort too, or
+      two values for one element in a ``while`` loop: ``KNOWN_GAPS.md``,
+      ``cute-store-in-a-loop-of-a-length-per-thread``.)
+
+    The lanes run upward unless a parallel reverse scan turns them.  If one does so
+    later, the kernel is generated again, and this turns them (``LanesTurned``)."""
+    from ..reduction_strategy import PersistentReductionStrategy
+    from .held_by_lanes import HeldByLanes
+    from .held_by_lanes import is_reduction
+    from .held_by_lanes import repeated_sizes
+    from .lane_cluster_split import _overlaps_itself
+
+    reader, root = state.fx_node, state.codegen.current_root_graph_info
+    assert reader is not None and root is not None
+    # ``step``: the consecutive elements that one step of all threads holds.
+    step = 1
+    lane_var = ""
+    owned = _cute_scan_lanes(state, axis.block_id)
+    if owned is not None:
+        lanes, _ = owned
+        if lanes.lane_var is None:
+            return False
+        lane_var = lanes.lane_var
+        threads, packets = lanes.threads, lanes.vec_width > 1
+        if lanes.strided and not packets:
+            step = threads
+    else:
+        loops = state.codegen.active_device_loops.get(axis.block_id)
+        strategy = loops[-1].strategy if loops else None
+        if not isinstance(strategy, PersistentReductionStrategy):
+            return False
+        # The threads have the row in packets.  No scan turns their lanes.
+        threads, packets = strategy._reduction_thread_count(), True
+        if threads < 1:
+            return False
+    results = set() if k is None else _stores_of_the_result(reader)
+    # A top-1 that a store repeats belongs to every lane.  So does what is stored through
+    # a stack tensor, which has no guard for the lane.
+    top = (
+        k is not None
+        and k <= step
+        and all(isinstance(write.args[0], torch.fx.Node) for write in results)
+        and (k > 1 or not any(map(repeated_sizes, results)))
+    )
+    if not top:
+        results = set()
+    loop, ahead, behind = _around_in_the_lanes(state, reader, axis.block_id)
+    row = cast("Node", load.args[0]).meta.get("val")
+    ordered = (
+        onward is not None
+        and step == threads
+        and isinstance(row, torch.Tensor)
+        and not _overlaps_itself(row)
+    )
+    # The stores that a lane needs ahead of the load or behind it, by the side on which
+    # the lanes that run them are.
+    below: set[Node] = set()
+    above: set[Node] = set()
+    late = set(behind)
+    others = (stores - results) & (ahead | behind)
+    if not others:
+        return True
+    reduces = any(map(is_reduction, _run_by(state, root.graph.nodes)))
+    held = HeldByLanes(state, axis)
+    for write in others:
+        repeated = write in behind and (reduces or write in ahead)
+        if not repeated and not held.writes(write):
+            continue
+        picked = held.picked(write)
+        own = ordered and _same_elements(load, write, picked=picked is not None)
+        if not top and not (own and onward):
+            below.add(write)
+        in_first_lanes = picked is not None and picked <= step
+        if not in_first_lanes and not (own and not onward):
+            above.add(write)
+        if packets and picked is None:
+            # A packet is stored behind all of its lanes.
+            late.add(write)
+
+    def found(downward: bool) -> bool:
+        before, after = (above, below) if downward else (below, above)
+        return before.isdisjoint(late) and after.isdisjoint(ahead)
+
+    if owned is None or not (below or above):
+        return found(False)
+    _, owner = owned
+    directions = owner.scan_lane_directions
+    turned = cute_env_state(CompileEnvironment.current()).turned_lane_loops
+    if loop in turned and lane_var not in directions:
+        turned_ok = _turn_lanes(owner, lane_var)
+        assert turned_ok
+    if lane_var in directions:
+        return found(directions[lane_var])
+    if found(True) != found(False):
+        assumed = cute_codegen_state(state.codegen).ascending_lanes
+        assumed.append((owner, lane_var, loop))
+    return found(False)
+
+
+def _stores_of_the_result(top_k: Node) -> set[Node]:
+    """The stores of what the top-k ``top_k`` picks.  Nothing but these and casts reads
+    it (``topk_outputs_keep_sort_lanes``)."""
+    users: set[Node] = set()
+    pending = [top_k]
+    while pending:
+        new = pending.pop().users.keys() - users
+        users |= new
+        pending += new
+    return {user for user in users if user.target is store}
+
+
+def _callers(state: CodegenState) -> dict[torch.fx.Graph, Node]:
+    """The loop or branch that runs each graph.  By graph: one whose reductions were
+    rolled has a second id, which none calls."""
+    from ..device_ir import control_flow_calls
+    from ..device_ir import control_flow_child_graph_ids
+    from ..device_ir import reachable_graphs
+
+    return {
+        state.get_graph(graph_id).graph: call
+        for info in reachable_graphs(state.codegen.codegen_graphs)
+        for call in control_flow_calls(info.graph)
+        for graph_id in control_flow_child_graph_ids(call)
+    }
+
+
+def _tile_loop_graph_id(state: CodegenState, call: Node, block_id: int) -> int | None:
+    """The body of the device loop over the tiles of ``block_id`` that ``call`` runs."""
+    from ..device_ir import ForLoopGraphInfo
+    from ..device_ir import control_flow_child_graph_ids
+
+    env = CompileEnvironment.current()
+    for graph_id in control_flow_child_graph_ids(call):
+        info = state.get_graph(graph_id)
+        if isinstance(info, ForLoopGraphInfo) and env.canonical_block_id(
+            block_id
+        ) in map(env.canonical_block_id, info.block_ids):
+            return graph_id
+    return None
+
+
+def _around_in_the_lanes(
+    state: CodegenState, node: Node, block_id: int
+) -> tuple[tuple[int, int], set[Node], set[Node]]:
+    """The loop over a thread's lanes along ``block_id`` around ``node``, and what each
+    lane runs ahead of ``node`` and behind it.  Both hold all of a loop that each lane
+    runs on its own around ``node``.
+
+    The loop is named by the body of the device loop that has these lanes, or by the
+    root: the same in each generation of a kernel with one config."""
+    root = state.codegen.current_root_graph_info
+    assert root is not None
+    callers = _callers(state)
+    ahead: set[Node] = set()
+    behind: set[Node] = set()
+    graph_id = root.graph_id
+    current = node
+    while True:
+        nodes = list(current.graph.nodes)
+        at = nodes.index(current)
+        caller = callers.get(current.graph)
+        tiles = None if caller is None else _tile_loop_graph_id(state, caller, block_id)
+        alone = caller is not None and caller.target is not _if and tiles is None
+        ahead.update(_run_by(state, nodes if alone else nodes[:at]))
+        behind.update(_run_by(state, nodes if alone else nodes[at + 1 :]))
+        if tiles is not None:
+            graph_id = tiles
+            break
+        if caller is None:
+            break
+        current = caller
+    loop = graph_id, CompileEnvironment.current().canonical_block_id(block_id)
+    return loop, ahead, behind
+
+
+def _same_elements(load: Node, store: Node, *, picked: bool = False) -> bool:
+    """Whether ``store`` writes, lane for lane, the elements that ``load`` took.  The
+    graph of a loop has nodes of its own for the tensor and for the tiles around it.
+
+    If a top-k has ``picked`` the value, its first lanes store it, each at its own
+    position of the last slice: ``x[row, :3]`` for ``x[row, :]``."""
+
+    def entry(index: object) -> object:
+        if isinstance(index, slice):
+            start, stop, step = index.start or 0, index.stop, index.step or 1
+            return tuple(map(entry, (start, stop, step)))
+        value = index.meta.get("val") if isinstance(index, torch.fx.Node) else index
+        return value._sympy_() if isinstance(value, torch.SymInt) else index
+
+    def elements(access: Node) -> list[object]:
+        index = [entry(item) for item in cast("Any", access.args[1])]
+        if picked and index and isinstance(index[-1], tuple):
+            index[-1] = index[-1][::2]
+        return index
+
+    tensors = [cast("Node", access.args[0]).meta.get("val") for access in (load, store)]
+    return (
+        tensors[0] is tensors[1]
+        and all(isinstance(access.args[1], (list, tuple)) for access in (load, store))
+        and elements(load) == elements(store)
+    )
+
+
+def _ahead_of_branches(
+    state: CodegenState,
+    load: CuteSortableLoad,
+    stores: set[Node],
+    at: int,
+    names: set[str],
+) -> tuple[list[ast.AST], int]:
+    """Where to copy a loaded row: ``at`` in the statements that the load joined, or
+    ahead of the branches around them.
+
+    In a branch, each lane of a thread would repeat the copy behind the stores of the
+    lanes before it::
+
+        for synthetic_lane_1 in range(2):
+            if flag:
+                for reread_i in range(64): ...
+                x....store(sorted_vals)
+
+    It stays there if one of the ``stores`` runs in the branch ahead of the load, or if
+    the branch assigns one of the ``names`` that the copy reads."""
+    lists = state.codegen.statements_stack
+    level = next(i for i, body in enumerate(lists) if body is load.statements)
+    callers = _callers(state)
+    node = load.node
+    while (caller := callers.get(node.graph)) is not None and caller.target is _if:
+        ahead = itertools.takewhile(
+            lambda n, last=node: n is not last, node.graph.nodes
+        )
+        if not stores.isdisjoint(_run_by(state, ahead)):
+            break
+        node = caller
+        if state.device_function.constexpr_taken_graph_id(node) is not None:
+            # Written where the ``if`` stands, without one.
+            continue
+        if names & set(ReadWrites.from_list(lists[level][:at]).writes):
+            break
+        # The ``if`` itself comes behind what its list holds by now.
+        level -= 1
+        at = len(lists[level])
+    return lists[level], at
+
+
+def cute_reread(
+    state: CodegenState,
+    load: CuteSortableLoad,
+    axis: CuteSerialAxis,
+    k: int | None = None,
+    *,
+    onward: bool | None = None,
+) -> Callable[[str], str]:
+    """The text of ``load``'s value at a position of ``axis``, for a top-k of ``k``
+    elements or an op that uses all of them, those from the lane's own on (``onward``) or
+    those up to it (``onward`` is False).
+
+    It reads memory again, unless that may have changed by then
+    (``_stores_before_reread``): in a row that is sorted in place, the second
+    lane of a thread would rank what the first one stored.  The thread then
+    keeps the row, as it is where the load stands::
+
+        reread_row = cute.make_rmem_tensor(64, cutlass.Float32)
+        for reread_i in range(64):
+            reread_row[reread_i] = x[indices_0, reread_i]
+        for synthetic_lane_1 in range(2):
+            ...  # ranks reread_row, not x
+            cute.arch.sync_threads()
+            x....store(sorted_vals)
+
+    To the passes over the lanes and threads the copy is a load like others: they take
+    it out of the loop over the lanes, or refuse the config, and place the barrier.
+    Beside a reduction, ``lane_loops.row_copies`` does the former, for the loops that
+    ``HELION_ROW_COPY_ATTR`` marks.
+    """
+    from .emitters.memory_access import _cute_tensor_dim_size_expr
+
+    env = CompileEnvironment.current()
+    dtype = env.backend.dtype_str(load.dtype)
+
+    def in_memory(position: str, guarded: bool = True) -> str:
+        index_exprs, mask_terms = cute_reread_index(state, load, axis, position)
+        if not guarded:
+            # Ahead of the branch that may keep ``x[row.begin + 1, :]`` inside of ``x``.
+            for dim, index in enumerate(index_exprs):
+                size = _cute_tensor_dim_size_expr(state, load.tensor, dim)
+                bound = f"{env.index_type()}({size})"
+                mask_terms += [f"({index}) >= 0", f"({index}) < {bound}"]
+        element = cute_unsigned_read(
+            f"{load.tensor_name}[{', '.join(index_exprs)}]", load.dtype
+        )
+        mask_expr = " and ".join(f"({term})" for term in mask_terms)
+        return f"({element} if {mask_expr} else {dtype}(0))"
+
+    stores = _stores_before_reread(state, load.node, axis, k, onward)
+    if not stores:
+        return in_memory
+    grid = state.codegen.current_grid_state
+    assert grid is not None and grid.hoist_parent_statements is not None
+    if grid.undistributable_lane_vars & grid.constexpr_lane_vars:
+        # The lanes of a slice around a vector of rows, which no pass takes apart: each
+        # would copy the row again behind the stores of the lanes before it::
+        #
+        #     for synthetic_lane_2 in cutlass.range_constexpr(4):
+        #         for vec_lane_0 in cutlass.range_constexpr(4):
+        #             for reread_i in range(32): ...
+        #             x....store(...)
+        #             z....store(...)  # an element of the slice for each lane
+        #
+        # The row is none of that slice's.  A slice with a sorted or scanned row for each
+        # of its elements has no ``reduction_loops`` slot, and so no register tile: a
+        # sort gives values and indices, in which the slice's dim counts twice, and a
+        # scan takes no such loop at all (``ReductionRoller.should_go_in_inner_graph``).
+        raise RegisterTileUnsupported("a row that the loop stores to is copied")
+    row = state.device_function.new_var("reread_row", dce=False)
+    step = state.device_function.new_var("reread_i")
+    # Behind what stood ahead of the load and still does: a packet of a later load takes
+    # the definitions that it needs out of a loop's body.
+    ahead = set(map(id, load.ahead))
+    at = max(
+        (i for i, node in enumerate(load.statements, 1) if id(node) in ahead), default=0
+    )
+    names = set(ReadWrites.from_ast(ast.parse(in_memory(step))).reads)
+    body, at = _ahead_of_branches(state, load, stores, at, names)
+    value = in_memory(step, guarded=body is load.statements)
+    copy = statement_from_string(
+        f"for {step} in range(cutlass.Int32(0), cutlass.Int32({axis.extent}), cutlass.Int32(1)):\n"
+        f"    {row}[{step}] = {value}"
+    )
+    setattr(copy, HELION_ROW_COPY_ATTR, True)
+    body.insert(at, copy)
+    declaration = statement_from_string(
+        f"{row} = cute.make_rmem_tensor({axis.extent}, {dtype})"
+    )
+    # Not in the body, where each loop over a thread's lanes would repeat it along with
+    # all that reads it.
+    grid.hoist_parent_statements.append(declaration)
+    return lambda position: f"{row}[{position}]"
 
 
 def _cute_combine_result_dtypes(helper_graph_info: object) -> list[torch.dtype | None]:
@@ -535,142 +1156,42 @@ def _cute_inline_combine_graph(
     right_vars: list[str],
     indent: str = "    ",
 ) -> tuple[list[str], list[str]]:
-    """Inline a tuple combine graph as CuTe scalar expressions.
+    """The combine function of a scan for one element (of each stream).
 
-    ``left_vars``/``right_vars`` are the per-lane scalar variable names holding
-    the left (accumulator) and right (incoming) tuple elements.  Returns a
-    tuple ``(body_lines, out_exprs)`` where ``body_lines`` are assignment
-    statements prefixed with ``indent`` (4 spaces by default, to be spliced
-    inside the serial scan ``for`` loop) and ``out_exprs`` are the output
-    expression strings, one per tuple element.
+    ``left_vars``/``right_vars`` are the scalar variables, or places in lists,
+    that hold the left (accumulator) and the right (incoming) elements.  Returns
+    the lines that compute the function, each behind ``indent``, and the
+    expressions of its results.  Its calls, all elementwise, are lowered as those
+    of the kernel are, so they compute in PyTorch's dtypes, with their keywords,
+    and keep a NaN where it does.
     """
-    import operator as operator_mod
-
-    from ..compile_environment import CompileEnvironment
+    from ..ast_extension import expr_from_string
     from ..device_ir import HelperFunctionGraphInfo
+    from ..inductor_lowering import GraphInterpreter
 
     assert isinstance(helper_graph_info, HelperFunctionGraphInfo)
-    env = CompileEnvironment.current()
-    graph = helper_graph_info.graph
-
-    placeholders = [n for n in graph.nodes if n.op == "placeholder"]
-    num_inputs = len(placeholders)
-    assert num_inputs == len(left_vars) + len(right_vars), (
-        "combine graph arity does not match scan tuple width"
-    )
-    # Unpacked layout: (left_e0, left_e1, ..., right_e0, right_e1, ...)
-    arg_vars = [*left_vars, *right_vars]
-
-    binary_ops: dict[object, str] = {
-        operator_mod.add: "+",
-        torch.add: "+",
-        torch.ops.aten.add.Tensor: "+",
-        torch.ops.aten.add.Scalar: "+",
-        operator_mod.sub: "-",
-        torch.sub: "-",
-        torch.ops.aten.sub.Tensor: "-",
-        torch.ops.aten.sub.Scalar: "-",
-        operator_mod.mul: "*",
-        torch.mul: "*",
-        torch.ops.aten.mul.Tensor: "*",
-        torch.ops.aten.mul.Scalar: "*",
-        torch.ops.aten.eq.Tensor: "==",
-        torch.ops.aten.eq.Scalar: "==",
-        torch.ops.aten.ne.Tensor: "!=",
-        torch.ops.aten.ne.Scalar: "!=",
-        torch.ops.aten.lt.Tensor: "<",
-        torch.ops.aten.lt.Scalar: "<",
-        torch.ops.aten.gt.Tensor: ">",
-        torch.ops.aten.gt.Scalar: ">",
-        torch.ops.aten.le.Tensor: "<=",
-        torch.ops.aten.le.Scalar: "<=",
-        torch.ops.aten.ge.Tensor: ">=",
-        torch.ops.aten.ge.Scalar: ">=",
-    }
-    min_ops = _COMBINE_MIN_OPS
-    max_ops = _COMBINE_MAX_OPS
-    where_ops = (torch.where, torch.ops.aten.where.self)
-
-    env_map: dict[object, str] = dict(zip(placeholders, arg_vars, strict=True))
-
-    def operand(value: object) -> str:
-        if isinstance(value, torch.fx.Node):
-            assert value in env_map, f"unresolved combine node: {value}"
-            return env_map[value]
-        if isinstance(value, bool):
-            return "True" if value else "False"
-        if isinstance(value, (int, float)):
-            return repr(value)
-        raise exc.BackendUnsupported(
-            "cute", f"associative_scan combine operand {value!r}"
-        )
-
-    lines: list[str] = []
-
-    def emit(node: torch.fx.Node, expr: str) -> None:
-        var = state.device_function.new_var("scan_combine")
-        lines.append(f"{indent}{var} = {expr}")
-        env_map[node] = var
-
-    for node in graph.nodes:
-        if node.op in ("placeholder", "output"):
-            continue
-        if node.op != "call_function":
+    for node in helper_graph_info.graph.nodes:
+        if node.op == "call_function" and not _is_elementwise(node.target):
             raise exc.BackendUnsupported(
-                "cute", f"associative_scan combine op {node.op}"
+                "cute", f"associative_scan combine function: {node.target}"
             )
-        target = node.target
-        if target in binary_ops:
-            lhs = operand(node.args[0])
-            rhs = operand(node.args[1])
-            emit(node, f"({lhs}) {binary_ops[target]} ({rhs})")
-        elif target in where_ops:
-            cond = operand(node.args[0])
-            tval = operand(node.args[1])
-            fval = operand(node.args[2])
-            emit(node, env.backend.where_expr(cond, tval, fval))
-        elif target in min_ops:
-            lhs = operand(node.args[0])
-            rhs = operand(node.args[1])
-            emit(node, f"({lhs}) if ({lhs}) < ({rhs}) else ({rhs})")
-        elif target in max_ops:
-            lhs = operand(node.args[0])
-            rhs = operand(node.args[1])
-            emit(node, f"({lhs}) if ({lhs}) > ({rhs}) else ({rhs})")
-        elif target is torch.ops.prims.convert_element_type.default:
-            # A cast the combine function writes, or type promotion adds:
-            # ``right.float() > left.float()`` of int64 operands compares
-            # their fp32 roundings, which values 1 apart above 2**24 share.
-            # The operand's dtype goes with it: a signed value narrower than
-            # an unsigned target is widened in its own signedness first
-            # (``cute_cast_text``).
-            dtype = node.args[1]
-            assert isinstance(dtype, torch.dtype)
-            source = node.args[0]
-            converted = (
-                source.meta.get("val") if isinstance(source, torch.fx.Node) else None
-            )
-            emit(
-                node,
-                cute_cast_text(
-                    operand(source),
-                    env.backend.dtype_str(dtype),
-                    converted.dtype if isinstance(converted, torch.Tensor) else None,
-                ),
-            )
-        else:
-            raise exc.BackendUnsupported(
-                "cute", f"associative_scan combine function: {target}"
-            )
-
-    output_nodes = next(n for n in graph.nodes if n.op == "output")
-    outputs = output_nodes.args[0]
-    # A scalar (single-tensor) combine graph returns one value directly; a tuple
-    # combine graph returns a tuple/list.  Normalize to a list of outputs.
-    if not isinstance(outputs, (tuple, list)):
-        outputs = [outputs]
-    out_exprs = [operand(o) for o in outputs]
-    return lines, out_exprs
+    # The streams' left elements are the function's first arguments.
+    arguments = [expr_from_string(value) for value in (*left_vars, *right_vars)]
+    body: list[ast.AST] = []
+    with state.codegen.set_statements(body):
+        interpreter = GraphInterpreter(helper_graph_info.graph, state.codegen)
+        results = interpreter.run(*arguments)
+        # A scan of one tensor has a function that returns one value.
+        if not isinstance(results, (tuple, list)):
+            results = [results]
+        # One may be a Python number.
+        results = [interpreter.to_ast(result) for result in results]
+    lines = [
+        f"{indent}{line}"
+        for statement in body
+        for line in ast.unparse(statement).splitlines()
+    ]
+    return lines, [ast.unparse(result) for result in results]
 
 
 def _cute_codegen_tuple_scan(
@@ -734,10 +1255,7 @@ def _cute_codegen_serial_scan(
     for the refusal of a stream that is not a load.
     """
 
-    from ..ast_extension import expr_from_string
-    from ..ast_extension import statement_from_string
     from ..compile_environment import CompileEnvironment
-    from .indexing import CuteSortableLoad
 
     # Fake-tensor metadata lives on the per-stream input nodes (the scan node
     # itself produces a tuple and may carry no ``val``).
@@ -751,86 +1269,111 @@ def _cute_codegen_serial_scan(
     axis = cute_serial_axis(state, first_val, dim, "associative_scan")
 
     # Recover a scalar load per tuple element.
-    loads: list[CuteSortableLoad] = []
+    loads: list[tuple[CuteSortableLoad, list[torch.dtype]]] = []
     for node in input_nodes:
         recovered = _cute_recover_scan_load(node)
-        if recovered is None or not isinstance(recovered[0], CuteSortableLoad):
+        if recovered is None:
             raise exc.BackendUnsupported(
                 "cute",
                 "hl.associative_scan / hl.cumsum of a computed tile (not a "
                 "load): the serial fallback re-reads loads only, and the "
                 f"register scan does not apply because {parallel_declined}",
             )
-        load, _load_node = recovered
-        assert isinstance(load, CuteSortableLoad)
-        loads.append(load)
+        loads.append(recovered)
 
+    new_var = state.device_function.new_var
+
+    def read(position: str, variables: list[str]) -> list[str]:
+        """Re-load each stream at the scanned position.
+
+        The loaded element is converted to the scanned dtype as the kernel
+        converts it on the way (``x[tile].to(torch.int8).to(torch.int32)``): the
+        index stream is ``indices`` int64 but scanned as float32 after
+        ``idxs.float()``.  Each load is guarded so an out-of-range position
+        (partial final tile) reads 0 instead of faulting."""
+        lines: list[str] = []
+        for variable, (load, conversions) in zip(variables, loads, strict=True):
+            source = load.dtype
+            text = cute_reread(state, load, axis, onward=reverse)(position)
+            names = [new_var("scan_converted") for _ in conversions[1:]]
+            for name, dtype in zip(
+                [*names, variable], conversions or [source], strict=True
+            ):
+                type_name = env.backend.dtype_str(dtype)
+                text = (
+                    f"{type_name}({text})"
+                    if dtype == source
+                    else cute_cast_text(text, type_name, source)
+                )
+                lines.append(f"    {name} = {text}")
+                text, source = name, dtype
+        return lines
+
+    return _cute_serial_fold(
+        state, helper_graph_info, axis, [val.dtype for val in vals], reverse, read
+    )
+
+
+def _cute_serial_fold(
+    state: CodegenState,
+    helper_graph_info: object,
+    axis: CuteSerialAxis,
+    dtypes: list[torch.dtype],
+    reverse: bool,
+    read: Callable[[str, list[str]], list[str]],
+) -> list[ast.AST]:
+    """A loop in which every thread folds the elements along ``axis`` up to its
+    own, one accumulator for each scanned stream (of ``dtypes``).
+
+    ``read`` gives the statements, indented for the loop, that assign the
+    elements at a position to the variables it is given.  Returns the
+    accumulators."""
+    from ..ast_extension import expr_from_string
+    from ..ast_extension import statement_from_string
+    from ..compile_environment import CompileEnvironment
+
+    env = CompileEnvironment.current()
     index_dtype = env.index_type()
     out_pos = state.device_function.new_var("scan_out_pos")
     scan_i = state.device_function.new_var("scan_i")
     include = state.device_function.new_var("scan_include")
     initialized = state.device_function.new_var("scan_initialized")
 
-    acc_vars = [state.device_function.new_var("scan_acc") for _ in loads]
-    value_vars = [state.device_function.new_var("scan_value") for _ in loads]
+    acc_vars = [state.device_function.new_var("scan_acc") for _ in dtypes]
+    value_vars = [state.device_function.new_var("scan_value") for _ in dtypes]
 
     state.codegen.add_statement(
         statement_from_string(f"{out_pos} = {index_dtype}({axis.position})")
     )
-    for acc_var, val in zip(acc_vars, vals, strict=True):
-        dtype_str = env.backend.dtype_str(val.dtype)
+    for acc_var, dtype in zip(acc_vars, dtypes, strict=True):
         state.codegen.add_statement(
-            statement_from_string(f"{acc_var} = {dtype_str}(0)")
+            statement_from_string(f"{acc_var} = {env.backend.dtype_str(dtype)}(0)")
         )
     state.codegen.add_statement(statement_from_string(f"{initialized} = False"))
     position, position_lines = _cute_serial_scan_position(
         state, scan_i, axis.extent, reverse
     )
-
-    # Per-iteration value loads (re-load each stream at the scanned position).
-    # Cast each loaded scalar to the *scanned* element dtype (``vals[i].dtype``):
-    # the recovered load may have a different storage dtype than the value
-    # entering the scan (e.g. the index stream is ``indices`` int64 but scanned
-    # as float32 after ``idxs.float()``).  That conversion is the load's dtype
-    # to the scanned one, as ``.to`` writes it (``cute_cast_text``): a signed
-    # element that is narrower than an unsigned scanned dtype is not
-    # zero-extended.  Each load is guarded so an
-    # out-of-range position (partial final tile) reads 0 instead of faulting.
-    value_lines: list[str] = []
-    for val_var, load, val in zip(value_vars, loads, vals, strict=True):
-        scan_dtype_str = env.backend.dtype_str(val.dtype)
-        load_dtype_str = env.backend.dtype_str(load.dtype)
-        index_exprs, mask_terms = cute_reread_index(state, load, axis, position)
-        load_expr = cute_unsigned_read(
-            f"{load.tensor_name}[{', '.join(index_exprs)}]", load.dtype
-        )
-        mask_expr = " and ".join(f"({term})" for term in mask_terms)
-        load_expr = f"({load_expr} if {mask_expr} else {load_dtype_str}(0))"
-        if load.dtype == val.dtype:
-            scanned = f"{scan_dtype_str}({load_expr})"
-        else:
-            scanned = cute_cast_text(load_expr, scan_dtype_str, load.dtype)
-        value_lines.append(f"    {val_var} = {scanned}")
-
+    value_lines = read(position, value_vars)
     include_expr = _cute_scan_include_expr(axis, position, out_pos, reverse)
 
-    # Inline the user's combine graph (one statement per node, 4-space
-    # indented to sit inside the scan ``for`` loop).
+    # Inline the user's combine graph (4-space indented to sit inside the scan
+    # ``for`` loop).
     combine_lines, combine_exprs = _cute_inline_combine_graph(
         state, helper_graph_info, acc_vars, value_vars
     )
     # A combine that returns another dtype than its stream's (`l.float() +
-    # r.float()` of fp16 values) casts back, as the parallel scan's merge
-    # does: the loop carries each stream in its own dtype.  The cast is the
-    # result's dtype to the stream's, as ``.to`` writes it.
+    # r.float()` of fp16 values), or a Python number, casts back, as the
+    # parallel scan's merge does: the loop carries each stream in its own
+    # dtype.  The cast is the result's dtype to the stream's, as ``.to``
+    # writes it.
     combine_exprs = [
-        cute_cast_text(expr, env.backend.dtype_str(val.dtype), result)
-        if result is not None and result != val.dtype
-        else expr
-        for expr, result, val in zip(
+        expr
+        if result == dtype
+        else cute_cast_text(expr, env.backend.dtype_str(dtype), result)
+        for expr, result, dtype in zip(
             combine_exprs,
             _cute_combine_result_dtypes(helper_graph_info),
-            vals,
+            dtypes,
             strict=True,
         )
     ]
@@ -891,40 +1434,6 @@ def _cute_scan_tile_base(state: CodegenState, block_id: int) -> str | None:
     return None
 
 
-def _scan_combine_operator(helper_graph_info: HelperFunctionGraphInfo) -> str:
-    import operator as operator_mod
-
-    graph = helper_graph_info.graph
-    for node in graph.nodes:
-        if node.op != "call_function":
-            continue
-        if node.target in (
-            operator_mod.add,
-            torch.add,
-            torch.ops.aten.add.Tensor,
-            torch.ops.aten.add.Scalar,
-        ):
-            return "add"
-        if node.target in (
-            operator_mod.mul,
-            torch.mul,
-            torch.ops.aten.mul.Tensor,
-            torch.ops.aten.mul.Scalar,
-        ):
-            return "mul"
-        if node.target in (
-            torch.maximum,
-            torch.ops.aten.maximum.default,
-        ):
-            return "max"
-        if node.target in (
-            torch.minimum,
-            torch.ops.aten.minimum.default,
-        ):
-            return "min"
-    raise exc.BackendUnsupported("cute", "associative_scan combine graph")
-
-
 def _combine_regroups_exactly(helper_graph_info: HelperFunctionGraphInfo) -> bool:
     """Whether a scan may combine its elements in another grouping without
     changing a bit of the result: every value of its combine graph is an
@@ -951,28 +1460,6 @@ def _combine_regroups_exactly(helper_graph_info: HelperFunctionGraphInfo) -> boo
     return True
 
 
-def _combine_emitted_as_written(helper_graph_info: HelperFunctionGraphInfo) -> bool:
-    """Whether the combine emitter writes a scan's combine function as the
-    kernel wrote it, by the five facts of ``_unsigned_warp_scan_refusal``:
-    no call passes a keyword, no operand is a Python number, no call takes
-    the maximum or the minimum of floating-point values, no call takes
-    tensor operands of different element types, and no value, a stream of
-    the scan or one the function computes, has an element type that
-    generated code spells as another type.  The facts are read from the
-    combine graph: ``torch.add(a, b, alpha=1)`` leaves no keyword there
-    (the argument is the call's default) and is the plain sum.
-
-    With one of them the function the kernel runs is another one than the
-    kernel wrote (``torch.add(a, b, alpha=2)`` is emitted as ``a + b``; an
-    emitted floating-point maximum drops a NaN on its left; operands of two
-    element types are promoted by the DSL's rule, not PyTorch's; what is
-    computed from a packed fp4 value is computed on its raw byte), and
-    nothing says that one is
-    associative: only the grouping a scan has gives the values it gave.
-    """
-    return _unsigned_warp_scan_refusal(helper_graph_info) is None
-
-
 def cute_rank_sort_lines(
     state: CodegenState,
     load: CuteSortableLoad,
@@ -980,14 +1467,15 @@ def cute_rank_sort_lines(
     descending: bool,
     out_pos: str,
     indent: str = "",
-    select_if: str | None = None,
+    k: int | None = None,
 ) -> tuple[list[str], str, str]:
-    """A rank sort selecting the element of rank ``out_pos`` along ``axis``.
+    """A rank sort selecting the element of rank ``out_pos`` along ``axis``, for a
+    top-k only one of the ``k`` first.
 
     Every candidate position is ranked against every probe position of the
-    re-read load (``cute_reread_index``); returns the statements (two
+    re-read load (``cute_reread``); returns the statements (two
     initializations, then the candidate loop), the selected value and the
-    selected position (0 where ``select_if`` is false).
+    selected position (0 past ``k``).
 
     The order is the one ``selection.ordered_selection`` states: a NaN is
     above every number (last ascending, first descending), the two zeros
@@ -1012,14 +1500,7 @@ def cute_rank_sort_lines(
     before = new_var("sort_before")
     selected = new_var("sort_selected")
 
-    def reread(position: str) -> str:
-        index_exprs, mask_terms = cute_reread_index(state, load, axis, position)
-        expr = cute_unsigned_read(
-            f"{load.tensor_name}[{', '.join(index_exprs)}]", load.dtype
-        )
-        mask_expr = " and ".join(f"({term})" for term in mask_terms)
-        return f"({expr} if {mask_expr} else {dtype_str}(0))"
-
+    reread = cute_reread(state, load, axis, k)
     cmp_op = ">" if descending else "<"
     # The probe orders first, or orders equal and sits earlier.
     first = f"({probe_value} {cmp_op} {candidate_value})"
@@ -1064,7 +1545,7 @@ def cute_rank_sort_lines(
         f"        {before} = {probe_valid}({first} or ({tied} and ({probe} < {candidate})))",
         f"        {candidate_rank} = {candidate_rank} + ({index_dtype}(1) if {before} else {index_dtype}(0))",
         f"    {selected} = {candidate_valid}{candidate_rank} == {out_pos}"
-        + ("" if select_if is None else f" and {select_if}"),
+        + ("" if k is None else f" and {out_pos} < {k}"),
         f"    {sorted_value} = {candidate_value} if {selected} else {sorted_value}",
         f"    {sorted_index} = {index_dtype}({candidate}) if {selected} else {sorted_index}",
     ]
@@ -1074,20 +1555,6 @@ def cute_rank_sort_lines(
         "\n".join(f"{indent}{line}" for line in loop_lines),
     ]
     return statements, sorted_value, sorted_index
-
-
-def _cute_sorted_value_lines(
-    state: CodegenState,
-    load: CuteSortableLoad,
-    axis: CuteSerialAxis,
-    descending: bool,
-    out_pos: str,
-    output_var: str,
-) -> list[str]:
-    lines, sorted_value, _ = cute_rank_sort_lines(
-        state, load, axis, descending, out_pos, indent="    "
-    )
-    return [*lines, f"    {output_var} = {sorted_value}"]
 
 
 # ---------------------------------------------------------------------------
@@ -1135,6 +1602,10 @@ class _CuteScanGeometry:
     mask_expr: str | None
     # Loop / grid state whose ``outer_prefix`` receives the carry declarations.
     owner: DeviceGridState | DeviceLoopState
+    # The lane steps are rounds of one loop (``cute/packet_scans.py``, which puts a
+    # barrier before the loop where it runs again): two sets of warp totals that take
+    # turns need one barrier a step, not two.
+    totals_take_turns: bool = False
 
     @property
     def carry_slots(self) -> int:
@@ -1179,23 +1650,6 @@ def _cute_warp_total(stream: _CuteScanStream, slot: str) -> str:
     return cute_unsigned_buffer_read(slot, stream.dtype_str)
 
 
-def _combine_keywords(helper_graph_info: HelperFunctionGraphInfo) -> list[str]:
-    """The keyword arguments the calls of a combine function pass (``alpha``
-    of ``torch.add`` and ``torch.sub``).
-
-    The combine emitter reads the positional operands of a call and none of
-    its keywords, so a combine function with one is not emitted as written:
-    ``torch.sub(a, b, alpha=-1)`` becomes ``a - b``."""
-    return sorted(
-        {
-            keyword
-            for node in helper_graph_info.graph.nodes
-            if node.op == "call_function"
-            for keyword in node.kwargs
-        }
-    )
-
-
 def _combine_respelled_dtypes(
     helper_graph_info: HelperFunctionGraphInfo,
 ) -> list[str]:
@@ -1214,85 +1668,6 @@ def _combine_respelled_dtypes(
             and value.dtype in CUTLASS_RESPELLED_DTYPES
         }
     )
-
-
-def _unsigned_warp_scan_refusal(
-    helper_graph_info: HelperFunctionGraphInfo,
-) -> str | None:
-    """Why a scan of unsigned elements across warps is not taken with this
-    combine function, or None where it is.
-
-    Such a scan compiles only since its totals take their type back
-    (``_cute_warp_total``), so it is taken only where the combine emitter
-    emits the function as the kernel wrote it:
-
-    - no call passes a keyword (``_combine_keywords``);
-    - no operand is a Python number: the DSL gives ``a * 4`` of ``Uint8``
-      elements the type of the number, ``Int32``, where PyTorch keeps the
-      element's, so a comparison of it sees a value that PyTorch has wrapped;
-    - no call takes the maximum or the minimum of floating-point values (in
-      another stream of a tuple scan): the emitted ``lhs if lhs > rhs else
-      rhs`` drops a NaN on its left;
-    - no call takes tensor operands of different element types: the emitted
-      expression has no cast to the type PyTorch promotes the two to
-      (``int16`` for a ``uint8`` and an ``int8``) and leaves them to the
-      DSL's own rule (the condition of ``torch.where`` is no operand of
-      this kind);
-    - no value has an element type that generated code spells as another
-      type (``_combine_respelled_dtypes``): what the function computes
-      from a packed fp4 value it computes on its raw byte.
-
-    The first two leave an unsigned scan across warps no way to write a
-    factor: the refusals say what is not taken and advise nothing.
-    """
-    keywords = _combine_keywords(helper_graph_info)
-    if keywords:
-        return (
-            f"passes a keyword argument ({', '.join(keywords)}): the combine "
-            "is emitted from the positional operands of its calls, without "
-            "the keyword"
-        )
-    where_ops = (torch.where, torch.ops.aten.where.self)
-    for node in helper_graph_info.graph.nodes:
-        if node.op != "call_function":
-            continue
-        if any(isinstance(arg, (bool, int, float)) for arg in node.args):
-            return (
-                "takes a Python number: the number gives the emitted "
-                "expression its own type, where PyTorch keeps the type of "
-                "the elements"
-            )
-        operands = [
-            arg.meta["val"].dtype
-            for arg in (node.args[1:] if node.target in where_ops else node.args)
-            if isinstance(arg, torch.fx.Node)
-            and isinstance(arg.meta.get("val"), torch.Tensor)
-        ]
-        if len(set(operands)) > 1:
-            names = " and ".join(sorted({str(dtype) for dtype in operands}))
-            return (
-                f"takes operands of different element types ({names}): the "
-                "emitted expression leaves their promotion to the DSL, "
-                "where PyTorch has its own"
-            )
-        value = node.meta.get("val")
-        if (
-            node.target in (*_COMBINE_MIN_OPS, *_COMBINE_MAX_OPS)
-            and isinstance(value, torch.Tensor)
-            and value.dtype.is_floating_point
-        ):
-            return (
-                "takes the maximum or the minimum of floating-point values: "
-                "the emitted comparison drops a NaN on its left"
-            )
-    respelled = _combine_respelled_dtypes(helper_graph_info)
-    if respelled:
-        return (
-            "holds a value of an element type that generated code spells as "
-            f"another type ({', '.join(respelled)}): the emitted expression "
-            "computes in that type, where PyTorch computes in the value's own"
-        )
-    return None
 
 
 def _cute_scan_input_is_sorted(node: object) -> bool:
@@ -1410,12 +1785,11 @@ def _cute_scan_has_nested_device_loops(
     return False
 
 
-def _cute_scan_geometry(state: CodegenState, block_id: int) -> _CuteScanGeometry | None:
-    """Resolve the thread / lane distribution of the scan axis, or ``None``.
-
-    ``None`` means the shape is outside what the parallel lowering proves
-    correct and the caller keeps the serial fallback.
-    """
+def _cute_scan_lanes(
+    state: CodegenState, block_id: int
+) -> tuple[CuteLaneAxis, DeviceGridState | DeviceLoopState] | None:
+    """The thread / lane distribution of the scan axis and the loop that the lanes belong
+    to, or ``None``."""
     from ..reduction_strategy import PersistentReductionStrategy
     from ..tile_strategy import DeviceGridState
     from ..tile_strategy import DeviceLoopState
@@ -1430,7 +1804,6 @@ def _cute_scan_geometry(state: CodegenState, block_id: int) -> _CuteScanGeometry
     loop_state = loops[-1]
     strategy = loop_state.strategy
     grid = cg.current_grid_state
-    thread_axis = loop_state.block_thread_axes.get(block_id)
     owner: DeviceGridState | DeviceLoopState
     if isinstance(loop_state, PersistentReductionState):
         if not isinstance(strategy, PersistentReductionStrategy) or grid is None:
@@ -1449,6 +1822,24 @@ def _cute_scan_geometry(state: CodegenState, block_id: int) -> _CuteScanGeometry
     axis = strategy.cute_lane_axis(block_id)
     if axis is None or axis.extent <= 0:
         return None
+    return axis, owner
+
+
+def _cute_scan_geometry(state: CodegenState, block_id: int) -> _CuteScanGeometry | None:
+    """Resolve the thread / lane distribution of the scan axis, or ``None``.
+
+    ``None`` means the shape is outside what the parallel lowering proves
+    correct and the caller keeps the serial fallback.
+    """
+    from ..tile_strategy import DeviceGridState
+
+    owned = _cute_scan_lanes(state, block_id)
+    if owned is None:
+        return None
+    axis, owner = owned
+    cg = state.codegen
+    loop_state = cg.active_device_loops[block_id][-1]
+    thread_axis = loop_state.block_thread_axes.get(block_id)
     # Grid-owned declarations go to the kernel-scope statement list that later
     # receives the grid's ``outer_prefix`` and the (possibly lane-wrapped)
     # root body.
@@ -1471,7 +1862,9 @@ def _cute_scan_geometry(state: CodegenState, block_id: int) -> _CuteScanGeometry
     if axis.lane_steps * axis.vec_width > 1:
         if axis.lane_var is None or _cute_scan_has_nested_device_loops(state, owner):
             return None
-        resolved = _cute_scan_inner_lanes(owner, strategy, block_id, axis.lane_var)
+        resolved = _cute_scan_inner_lanes(
+            owner, loop_state.strategy, block_id, axis.lane_var
+        )
         if resolved is None:
             return None
         inner_lanes = resolved
@@ -1493,6 +1886,21 @@ def _cute_scan_geometry(state: CodegenState, block_id: int) -> _CuteScanGeometry
     return geometry
 
 
+def _cute_lane_blocks(cg: GenerateAST) -> set[int]:
+    """The canonical ids of the blocks that the active lane loops distribute."""
+    from ..tile_strategy import DeviceGridState
+    from ..tile_strategy import DeviceLoopState
+
+    env = CompileEnvironment.current()
+    states = [cg.current_grid_state, *itertools.chain(*cg.active_device_loops.values())]
+    return {
+        env.canonical_block_id(block_id)
+        for state in states
+        if isinstance(state, (DeviceGridState, DeviceLoopState))
+        for block_id in state.lane_loop_blocks
+    }
+
+
 def _cute_scan_lane_hosts_reduction(state: CodegenState) -> bool:
     """Whether a lane loop enclosing the scan will also host a lane reduction.
 
@@ -1507,25 +1915,13 @@ def _cute_scan_lane_hosts_reduction(state: CodegenState) -> bool:
     contractions), so the scan can decline up front and keep the serial
     fallback, which carries nothing across lanes.
     """
-    from ...language.matmul_ops import MATMUL_FACT_ID_META
     from ..compile_environment import CompileEnvironment
-    from ..inductor_lowering import ReductionLowering
-    from ..tile_strategy import DeviceGridState
-    from ..tile_strategy import DeviceLoopState
 
     cg = state.codegen
-    lane_blocks: set[int] = set()
-    grid = cg.current_grid_state
-    if isinstance(grid, DeviceGridState):
-        lane_blocks |= grid.lane_loop_blocks
-    for loops in cg.active_device_loops.values():
-        for loop_state in loops:
-            if isinstance(loop_state, DeviceLoopState):
-                lane_blocks |= loop_state.lane_loop_blocks
-    if not lane_blocks:
+    lane_canonical = _cute_lane_blocks(cg)
+    if not lane_canonical:
         return False
     env = CompileEnvironment.current()
-    lane_canonical = {env.canonical_block_id(block_id) for block_id in lane_blocks}
 
     def reduces_lane_block(block_id: int | None) -> bool:
         return (
@@ -1568,11 +1964,6 @@ def _cute_scan_prepare_lane_direction(
     recorded unless all of them can be reversed, so a ``False`` result leaves
     the caller free to take the serial fallback.
     """
-    from ..ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
-    from ..tile_strategy import DeviceGridState
-    from .lane_loops.markers import _lane_loop_reversible
-    from .lane_loops.markers import _reverse_lane_loop_iter
-
     lane_var = geometry.lane_var
     if lane_var is None or geometry.lane_steps * geometry.vec_width <= 1:
         return True
@@ -1581,27 +1972,39 @@ def _cute_scan_prepare_lane_direction(
     if previous is not None:
         return previous == reverse
     if reverse:
-        owner = geometry.owner
-        if isinstance(owner, DeviceGridState):
-            # ``wrap_body`` creates the plain ``range(N)`` loop later; a
-            # pre-built vector partition cannot be reversed (see the module
-            # docstring), and the caller already declined that shape.
-            if lane_var in owner.vec_lane_wrappers:
-                return False
-            owner.reversed_lane_vars.add(lane_var)
-        else:
-            loops = [
-                node
-                for node in ast.walk(owner.for_node)
-                if isinstance(node, ast.For)
-                and getattr(node, HELION_LANE_LOOP_VAR_ATTR, None) == lane_var
-            ]
-            if not loops or not all(_lane_loop_reversible(loop) for loop in loops):
-                return False
-            for loop in loops:
-                reversed_ok = _reverse_lane_loop_iter(loop)
-                assert reversed_ok
-    directions[lane_var] = reverse
+        return _turn_lanes(geometry.owner, lane_var)
+    directions[lane_var] = False
+    return True
+
+
+def _turn_lanes(owner: DeviceGridState | DeviceLoopState, lane_var: str) -> bool:
+    """Run the lanes ``lane_var`` of ``owner`` from the last one on, if its loops can,
+    and record it."""
+    from ..ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
+    from ..tile_strategy import DeviceGridState
+    from .lane_loops.markers import _lane_loop_reversible
+    from .lane_loops.markers import _reverse_lane_loop_iter
+
+    if isinstance(owner, DeviceGridState):
+        # ``wrap_body`` creates the plain ``range(N)`` loop later; a
+        # pre-built vector partition cannot be reversed (see the module
+        # docstring), and the caller already declined that shape.
+        if lane_var in owner.vec_lane_wrappers:
+            return False
+        owner.reversed_lane_vars.add(lane_var)
+    else:
+        loops = [
+            node
+            for node in ast.walk(owner.for_node)
+            if isinstance(node, ast.For)
+            and getattr(node, HELION_LANE_LOOP_VAR_ATTR, None) == lane_var
+        ]
+        if not loops or not all(_lane_loop_reversible(loop) for loop in loops):
+            return False
+        for loop in loops:
+            reversed_ok = _reverse_lane_loop_iter(loop)
+            assert reversed_ok
+    owner.scan_lane_directions[lane_var] = True
     return True
 
 
@@ -1666,6 +2069,16 @@ class _CuteScanEmitter:
         lines = [f"    {line}" for text in body for line in text.split("\n")]
         self.emit("\n".join([header, *lines]))
 
+    @contextlib.contextmanager
+    def capture(self) -> Iterator[list[str]]:
+        """Collect the statements of the block instead of adding them to the kernel."""
+        texts: list[str] = []
+        self._blocks.append(texts)
+        try:
+            yield texts
+        finally:
+            self._blocks.pop()
+
     def stream(self, arg: ast.AST, fake_value: torch.Tensor) -> _CuteScanStream:
         dtype_str = self.env.backend.dtype_str(fake_value.dtype)
         var = self.new_var("scan_value")
@@ -1684,6 +2097,29 @@ class _CuteScanEmitter:
             return f"({function}(cutlass.Int32({expr}), {offset}) != cutlass.Int32(0))"
         return f"{function}({expr}, {offset})"
 
+    def combine(
+        self, streams: list[_CuteScanStream], left: list[str], right: list[str]
+    ) -> list[str]:
+        """What the combine function returns for ``left`` (earlier in scan order) and
+        ``right``, in the dtypes of the streams."""
+        lines, exprs = _cute_inline_combine_graph(
+            self.state, self.helper_graph_info, list(left), list(right), indent=""
+        )
+        for line in lines:
+            self.emit(line)
+        combined: list[str] = []
+        results = _cute_combine_result_dtypes(self.helper_graph_info)
+        for stream, expr, result in zip(streams, exprs, results, strict=True):
+            if result is None or self.env.backend.dtype_str(result) == stream.dtype_str:
+                combined.append(f"{stream.dtype_str}({expr})")
+            else:
+                # The function returned another dtype than its stream's: its
+                # result is converted as ``.to`` converts it (a signed result
+                # that is narrower than an unsigned stream is not
+                # zero-extended).
+                combined.append(cute_cast_text(expr, stream.dtype_str, result))
+        return combined
+
     def merge(
         self,
         streams: list[_CuteScanStream],
@@ -1701,11 +2137,7 @@ class _CuteScanEmitter:
         rows).  Returns the merged per-stream variables and the validity of
         the result (``None`` when no validity is tracked).
         """
-        lines, exprs = _cute_inline_combine_graph(
-            self.state, self.helper_graph_info, list(left), list(right), indent=""
-        )
-        for line in lines:
-            self.emit(line)
+        combined = self.combine(streams, left, right)
         if left_valid is None:
             assert take is not None
             use = take
@@ -1715,19 +2147,8 @@ class _CuteScanEmitter:
             use = self.new_var("scan_use")
             self.emit(f"{use} = ({take}) and ({left_valid})")
         outs: list[str] = []
-        results = _cute_combine_result_dtypes(self.helper_graph_info)
-        for stream, left_var, right_var, expr, result in zip(
-            streams, left, right, exprs, results, strict=True
-        ):
+        for left_var, right_var, merged in zip(left, right, combined, strict=True):
             out = self.new_var("scan_out")
-            if result is None or self.env.backend.dtype_str(result) == stream.dtype_str:
-                merged = f"{stream.dtype_str}({expr})"
-            else:
-                # The function returned another dtype than its stream's: its
-                # result is converted as ``.to`` converts it (a signed result
-                # that is narrower than an unsigned stream is not
-                # zero-extended).
-                merged = cute_cast_text(expr, stream.dtype_str, result)
             if right_valid is None:
                 self.emit(f"{out} = ({merged}) if ({use}) else ({right_var})")
             else:
@@ -1834,18 +2255,20 @@ class _CuteScanEmitter:
         self.store_carry(carry, outs, out_valid)
         return outs
 
-    def emit_thread_split_scan(self, streams: list[_CuteScanStream]) -> list[str]:
-        """``threads`` consecutive lanes hold one chunk: Kogge-Stone warp scan."""
-        geometry = self.geometry
-        threads = geometry.threads
-        group = min(threads, _CUTE_WARP_SIZE)
+    def warp_scan(
+        self,
+        streams: list[_CuteScanStream],
+        inclusive: list[str],
+        inclusive_valid: str | None,
+    ) -> tuple[str, list[str], str | None]:
+        """Scan a value of each lane of the warp, or of the axis if it is shorter
+        (Kogge-Stone).  Returns the lane's place in that group too."""
+        group = min(self.geometry.threads, _CUTE_WARP_SIZE)
         lane = self.new_var("scan_lane")
         if group == _CUTE_WARP_SIZE:
             self.emit(f"{lane} = cutlass.Int32(cute.arch.lane_idx())")
         else:
             self.emit(f"{lane} = cutlass.Int32(cute.arch.thread_idx()[0]) % {group}")
-        inclusive = [stream.value for stream in streams]
-        inclusive_valid = geometry.mask_expr if self.track_valid else None
         kind = "down" if self.reverse else "up"
         distance = 1
         while distance < group:
@@ -1877,6 +2300,28 @@ class _CuteScanEmitter:
                 right_valid=inclusive_valid,
             )
             distance *= 2
+        return lane, inclusive, inclusive_valid
+
+    def last_lane_of_group(self, group: int) -> str:
+        """The warp lane that holds the total of a ``warp_scan`` over ``group`` lanes."""
+        if group == _CUTE_WARP_SIZE:
+            return str(0 if self.reverse else _CUTE_WARP_SIZE - 1)
+        source = self.new_var("scan_source_lane")
+        base = f"(cutlass.Int32(cute.arch.lane_idx()) // {group}) * {group}"
+        self.emit(
+            f"{source} = {base}" if self.reverse else f"{source} = {base} + {group - 1}"
+        )
+        return source
+
+    def emit_thread_split_scan(self, streams: list[_CuteScanStream]) -> list[str]:
+        """``threads`` consecutive lanes hold one chunk: Kogge-Stone warp scan."""
+        geometry = self.geometry
+        threads = geometry.threads
+        lane, inclusive, inclusive_valid = self.warp_scan(
+            streams,
+            [stream.value for stream in streams],
+            geometry.mask_expr if self.track_valid else None,
+        )
         chunk_total: tuple[list[str], str | None] | None = None
         if threads > _CUTE_WARP_SIZE:
             inclusive, inclusive_valid, chunk_total = self.emit_cross_warp(
@@ -1903,16 +2348,7 @@ class _CuteScanEmitter:
             right_valid=inclusive_valid,
         )
         if chunk_total is None:
-            if group == _CUTE_WARP_SIZE:
-                source = str(0 if self.reverse else _CUTE_WARP_SIZE - 1)
-            else:
-                source = self.new_var("scan_source_lane")
-                base = f"(cutlass.Int32(cute.arch.lane_idx()) // {group}) * {group}"
-                self.emit(
-                    f"{source} = {base}"
-                    if self.reverse
-                    else f"{source} = {base} + {group - 1}"
-                )
+            source = self.last_lane_of_group(min(threads, _CUTE_WARP_SIZE))
             new_values: list[str] = []
             for stream, out in zip(streams, outs, strict=True):
                 new = self.new_var("scan_carry_next")
@@ -1944,7 +2380,25 @@ class _CuteScanEmitter:
         inclusive: list[str],
         inclusive_valid: str | None,
     ) -> tuple[list[str], str | None, tuple[list[str], str | None]]:
-        """Exchange per-warp totals through shared memory.
+        """Fold the totals of the warps ahead of each into its scan; also returns the
+        total of the group."""
+        prefix, prefix_valid, total, total_valid = self.exchange_warp_totals(
+            streams, lane, inclusive, inclusive_valid
+        )
+        outs, out_valid = self.merge(
+            streams, prefix, inclusive, prefix_valid, right_valid=inclusive_valid
+        )
+        return outs, out_valid, (total, total_valid if self.track_valid else None)
+
+    def exchange_warp_totals(
+        self,
+        streams: list[_CuteScanStream],
+        lane: str,
+        inclusive: list[str],
+        inclusive_valid: str | None,
+    ) -> tuple[list[str], str, list[str], str]:
+        """Exchange per-warp totals through shared memory.  Returns the fold of those
+        ahead of the warp and whether there are any, and the fold of them all.
 
         Each warp publishes its inclusive total (its last lane in scan order);
         every thread then needs the fold of the totals of the warps preceding
@@ -1956,51 +2410,50 @@ class _CuteScanEmitter:
         config without it takes the warp scan for a scan that computes in
         integers and the fold for one with a floating-point value
         (``_combine_regroups_exactly``).  A kernel without static shapes
-        folds in every case, and so does a scan whose combine function the
-        emitter does not write as the kernel wrote it
-        (``_combine_emitted_as_written``).
+        folds in every case.
         """
         if any(stream.dtype_str in CUTLASS_UNSIGNED_DTYPE_NAMES for stream in streams):
             # This scan compiles only since its totals take their type back,
             # so it is not let into what the combine emitter does not emit
             # as written: it would run another function than the kernel's.
-            refusal = _unsigned_warp_scan_refusal(self.helper_graph_info)
-            if refusal is not None:
+            respelled = _combine_respelled_dtypes(self.helper_graph_info)
+            if respelled:
                 raise exc.BackendUnsupported(
                     "cute",
-                    "a scan of unsigned elements across warps whose combine "
-                    f"function {refusal}",
+                    "a scan of unsigned elements across warps whose combine function "
+                    "holds a value of an element type that generated code spells as "
+                    f"another type ({', '.join(respelled)}): the emitted expression "
+                    "computes in that type, where PyTorch computes in the value's own",
                 )
             # Nor into a kernel that holds anything but the forms listed for
             # it (``view_ops.first_unlisted_form``).
             refuse_unlisted_forms(self.state.codegen, scans=True)
         geometry = self.geometry
         warps = geometry.threads // _CUTE_WARP_SIZE
+        two_sets = geometry.totals_take_turns and geometry.lane_steps > 1
+        slots = _CUTE_WARP_SIZE * (2 if two_sets else 1)
         buffers: list[str] = []
         for stream in streams:
             pointer = self.new_var("scan_smem_ptr")
             buffer = self.new_var("scan_smem")
-            self.hoist(
-                f"{pointer} = cute.arch.alloc_smem({stream.dtype_str}, {_CUTE_WARP_SIZE})"
-            )
-            self.hoist(f"{buffer} = cute.make_tensor({pointer}, ({_CUTE_WARP_SIZE},))")
+            self.hoist(f"{pointer} = cute.arch.alloc_smem({stream.dtype_str}, {slots})")
+            self.hoist(f"{buffer} = cute.make_tensor({pointer}, ({slots},))")
             buffers.append(buffer)
         valid_buffer: str | None = None
         if inclusive_valid is not None:
             pointer = self.new_var("scan_smem_valid_ptr")
             valid_buffer = self.new_var("scan_smem_valid")
-            self.hoist(
-                f"{pointer} = cute.arch.alloc_smem(cutlass.Int32, {_CUTE_WARP_SIZE})"
-            )
-            self.hoist(
-                f"{valid_buffer} = cute.make_tensor({pointer}, ({_CUTE_WARP_SIZE},))"
-            )
+            self.hoist(f"{pointer} = cute.arch.alloc_smem(cutlass.Int32, {slots})")
+            self.hoist(f"{valid_buffer} = cute.make_tensor({pointer}, ({slots},))")
         warp_in_group = self.new_var("scan_warp")
         self.emit(
             f"{warp_in_group} = cutlass.Int32(cute.arch.thread_idx()[0]) // {_CUTE_WARP_SIZE}"
         )
         cta_warp = self.new_var("scan_cta_warp")
-        self.emit(f"{cta_warp} = cutlass.Int32(cute.arch.warp_idx())")
+        self.emit(
+            f"{cta_warp} = cutlass.Int32(cute.arch.warp_idx())"
+            + f" + {geometry.lane_var} % 2 * {_CUTE_WARP_SIZE}" * two_sets
+        )
         group_warp = self.new_var("scan_group_warp")
         self.emit(f"{group_warp} = {cta_warp} - {warp_in_group}")
         last_lane = 0 if self.reverse else _CUTE_WARP_SIZE - 1
@@ -2019,14 +2472,10 @@ class _CuteScanEmitter:
         # the totals in another grouping and gives the fold's values bit for
         # bit.  A scan with a floating-point value keeps the fold, whose
         # left-to-right rounding a config written without the knob was run
-        # with.  The warp scan is for a kernel with static shapes and for a
-        # combine function that is emitted as the kernel wrote it, which
-        # another grouping leaves associative: without either every scan
-        # folds, whatever a config names.
+        # with.  The warp scan is for a kernel with static shapes: without
+        # them every scan folds, whatever a config names.
         named = self.state.device_function.config.cute_scan_warp_totals
-        if not self.env.settings.static_shapes or not _combine_emitted_as_written(
-            self.helper_graph_info
-        ):
+        if not self.env.settings.static_shapes:
             named = False
         elif named is None:
             named = _combine_regroups_exactly(self.helper_graph_info)
@@ -2035,11 +2484,9 @@ class _CuteScanEmitter:
             streams, lane, buffers, valid_buffer, warp_in_group, group_warp, warps
         )
         # Every thread has read the totals before the next chunk overwrites them.
-        self.emit("cute.arch.sync_threads()")
-        outs, out_valid = self.merge(
-            streams, prefix, inclusive, prefix_valid, right_valid=inclusive_valid
-        )
-        return outs, out_valid, (total, total_valid if self.track_valid else None)
+        if not geometry.totals_take_turns:
+            self.emit("cute.arch.sync_threads()")
+        return prefix, prefix_valid, total, total_valid
 
     def fold_warp_totals(
         self,
@@ -2242,6 +2689,21 @@ def has_associative_scan(device_ir: DeviceIR) -> bool:
     )
 
 
+def _packet_scan_row(
+    state: CodegenState, block_id: int
+) -> tuple[str, PacketScanRow] | None:
+    """The lane loop of a row that is scanned in packets, and its layout."""
+    from ..reduction_strategy import PersistentReductionStrategy
+
+    rows = state.device_function.cute_state.lanes.packet_scan_rows
+    loops = state.codegen.active_device_loops.get(block_id)
+    strategy = loops[-1].strategy if loops else None
+    if not isinstance(strategy, PersistentReductionStrategy):
+        return None
+    lane_var = strategy._synthetic_cute_lane_var
+    return (lane_var, rows[lane_var]) if lane_var in rows else None
+
+
 def _cute_scan_axis_is_unit(size: object) -> bool:
     """Whether the scanned axis statically has exactly one element."""
     from ..compile_environment import CompileEnvironment
@@ -2269,7 +2731,6 @@ def _cute_try_parallel_scan(
     from torch.fx.node import Node
 
     from ..ast_extension import expr_from_string
-    from .cute_reshape import _resolve_dim_block_id
     from .iota_utils import cute_padded_range_length
 
     if not input_nodes or not all(isinstance(node, Node) for node in input_nodes):
@@ -2298,6 +2759,9 @@ def _cute_try_parallel_scan(
     block_id = _resolve_dim_block_id(state.codegen, first, dim)
     if block_id is None:
         return "the scan dim has no block"
+    if (packets := _packet_scan_row(state, block_id)) is not None:
+        value = cast("ast.AST", args[0])
+        return [emit_packet_scan(state, *packets, helper_graph_info, value, first)]
     if reverse and (
         cute_padded_range_length(state.codegen, cast("Node", state.fx_node), block_id)
         is not None
@@ -2331,6 +2795,13 @@ def _cute_try_parallel_scan(
         )
     if not _cute_scan_prepare_lane_direction(geometry, reverse):
         return "the lane loop cannot be visited in scan order"
+    turned = {
+        loop
+        for owner, lane_var, loop in cute_codegen_state(state.codegen).ascending_lanes
+        if owner is geometry.owner and owner.scan_lane_directions.get(lane_var)
+    }
+    if turned:
+        raise LanesTurned(turned)
     emitter = _CuteScanEmitter(state, geometry, helper_graph_info, reverse)
     streams = [
         emitter.stream(cast("ast.AST", arg), cast("torch.Tensor", value))
