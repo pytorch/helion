@@ -5940,7 +5940,11 @@ def _replayed_axes(node: Node, axes: _WholeAxes) -> tuple[_WholeAxes | None, boo
 
 
 def _keeps_axes(target: object) -> bool:
-    """Whether an op lines its operands' axes up with its result's by broadcasting."""
+    """Whether an op lines its operands' axes up with its result's by
+    broadcasting. ``GraphAnalyzer`` replays ``_mask_to``, the mask of a
+    reduction's operand, and ``_new_var``, a copy, as their operand."""
+    if getattr(target, "__name__", "") in ("_mask_to", "_new_var"):
+        return True
     return isinstance(target, torch._ops.OpOverload) and (
         torch.Tag.pointwise in target.tags
         or target._opname in ("_to_copy", "convert_element_type", "alias", "detach")

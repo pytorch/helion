@@ -271,6 +271,26 @@ def _summed_axis(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     return out
 
 
+# The amax masks its operand, and u = v copies v.
+@helion.kernel(autotune_effort="none")
+def _max_centered_rows(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile_m in hl.tile(x.size(0)):
+        v = w[:, None, :]
+        out[tile_m, :] = x[tile_m, :] * (v - v.amax(-1, keepdim=True)).squeeze(1)
+    return out
+
+
+@helion.kernel(autotune_effort="none")
+def _renamed_rows(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile_m in hl.tile(x.size(0)):
+        v = w[:, None, :]
+        u = v
+        out[tile_m, :] = x[tile_m, :] * (u * v).squeeze(1)
+    return out
+
+
 @skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_inserted_axis_after_whole_slice_is_rejected() -> None:
     # Without the axis, equal lengths compare x and t pairwise, and the
@@ -317,6 +337,26 @@ def test_inserted_axis_without_a_read_in_the_backward() -> None:
     grad_x, grad_t = _backward(_count_added, grad_out, x, t)
     torch.testing.assert_close(grad_x, grad_out)
     torch.testing.assert_close(grad_t, torch.zeros_like(t))
+
+
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_masked_and_copied_whole_reads_keep_their_axes() -> None:
+    # The backward replays the mask and the copy as their operand, so the
+    # squeeze drops the inserted axis there as well.
+    torch.manual_seed(0)
+    x = torch.randn(64, 48)
+    w = torch.randn(1, 48)
+    grad_out = torch.randn(64, 48)
+    for kernel, weight in (
+        (_max_centered_rows, lambda w: w - w.amax(-1, keepdim=True)),
+        (_renamed_rows, lambda w: w * w),
+    ):
+        x_ref = x.clone().requires_grad_(True)
+        w_ref = w.clone().requires_grad_(True)
+        (x_ref * weight(w_ref)).backward(grad_out)
+        grad_x, grad_w = _backward(kernel, grad_out, x, w)
+        torch.testing.assert_close(grad_x, x_ref.grad)
+        torch.testing.assert_close(grad_w, w_ref.grad)
 
 
 @skipIfRefEager("reads compiler state, which ref mode does not build")
