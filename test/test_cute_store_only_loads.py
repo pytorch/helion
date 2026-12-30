@@ -547,11 +547,12 @@ def test_dead_reduction_packet_lanes_render_without_select() -> None:
 
 
 @helion.kernel(backend="cute", static_shapes=True)
-def atomic_in_a_later_sweep(x: torch.Tensor, acc: torch.Tensor) -> torch.Tensor:
+def atomic_in_a_later_sweep(
+    x: torch.Tensor, acc: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
     # The first sweep reads the row only through the max's ``_mask_to``; the
     # second adds every lane of it into ``acc``, a consumer the proof does
     # not model.
-    out = torch.empty_like(x)
     for tile_m in hl.tile(x.size(0)):
         row = x[tile_m, :].float()
         d = row - torch.amax(row, -1)[:, None]
@@ -606,7 +607,8 @@ def _lanes_of(code: str) -> list[str]:
 
 def test_a_later_sweep_that_reads_the_lanes_keeps_their_select() -> None:
     with cpu_target():
-        args = (torch.empty(8, _WIDTH, dtype=_BF16), torch.empty(8, _WIDTH))
+        x = torch.empty(8, _WIDTH, dtype=_BF16)
+        args = (x, torch.empty(8, _WIDTH), torch.empty_like(x))
         bound = cpu_bind(atomic_in_a_later_sweep, args)  # pyrefly: ignore
         with bound.env, bound.host_function:
             graphs = bound.host_function.device_ir.graphs

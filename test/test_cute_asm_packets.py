@@ -429,17 +429,19 @@ def test_an_unversioned_aot_bundle_keeps_the_element_stores() -> None:
 
 
 def _rounded_lists(
-    a: torch.Tensor, x: torch.Tensor, y: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
+    a: torch.Tensor,
+    x: torch.Tensor,
+    y: torch.Tensor,
+    squares: torch.Tensor,
+    products: torch.Tensor,
+) -> None:
     # Two loops over one block, as helion.inductor writes a list of updates.
-    squares, products = torch.empty_like(a), torch.empty_like(x)
     block = hl.register_block_size(a.size(0))
     for i in hl.tile(a.size(0), block_size=block):
         # The cast rounds each product ahead of the add.
         squares[i] = (a[i].float() * a[i].float()).to(a.dtype) + a[i]
     for i in hl.tile(x.size(0), block_size=block):
         products[i] = (x[i].float() * y[i].float()).to(x.dtype) + x[i]
-    return squares, products
 
 
 _LISTS = {"block_sizes": [64], "num_threads": [8], "cute_vector_widths": [8]}
@@ -448,7 +450,7 @@ _LISTS = {"block_sizes": [64], "num_threads": [8], "cute_vector_widths": [8]}
 def test_each_loop_of_a_list_stores_its_rounded_products_in_packets() -> None:
     a, x, y = (torch.empty(n, dtype=torch.bfloat16) for n in (4096, 1000, 1000))
     kernel = helion.kernel(_rounded_lists, backend="cute", static_shapes=True)
-    bound = cpu_bind(kernel, (a, x, y))
+    bound = cpu_bind(kernel, (a, x, y, torch.empty_like(a), torch.empty_like(x)))
     code = bound.to_code(helion.Config.from_dict(_LISTS))
     assert "asm='mul.rn." in code, code
     for tensor in ("squares", "products"):
@@ -735,11 +737,10 @@ def test_a_list_of_rounded_products_matches_eager() -> None:
     a, x, y = (
         torch.randn(n, device=DEVICE).to(torch.bfloat16) for n in (4096, 1003, 1003)
     )
-    bound = helion.kernel(_rounded_lists, backend="cute", static_shapes=True).bind(
-        (a, x, y)
-    )
-    run = bound.compile_config(helion.Config.from_dict(_LISTS))
-    for out, factors in zip(run(a, x, y), ((a, a), (x, y)), strict=True):
+    args = (a, x, y, torch.empty_like(a), torch.empty_like(x))
+    bound = helion.kernel(_rounded_lists, backend="cute", static_shapes=True).bind(args)
+    bound.compile_config(helion.Config.from_dict(_LISTS))(*args)
+    for out, factors in zip(args[3:], ((a, a), (x, y)), strict=True):
         product = (factors[0].float() * factors[1].float()).to(torch.bfloat16)
         assert torch.equal(out, product + factors[0])
 

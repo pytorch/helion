@@ -206,11 +206,9 @@ def test_vectorized_materialization_keeps_separate_fp32_products(
         }
     )
     stages = _stage_sources(bound.to_code(config))
-    # Each lane rounds both products, in packets and past the last whole packet.
-    packets, elements = stages[0].split("_cute_store_u16_vec(")
-    for loop in (packets, elements):
-        assert loop.count("cutlass.range_constexpr(8)") == 1
-        assert loop.count("mul.rn.f32") == 2
+    # The wrapper makes the tensor that this stage stores, so the lanes have no packets.
+    assert stages[0].count("cutlass.range_constexpr(8)") == 1
+    assert stages[0].count("mul.rn.f32") == 2
 
 
 @pytest.mark.cuda

@@ -994,25 +994,25 @@ def _indexed_lanes(s: _DeviceBodyState) -> dict[str, str]:
 def _vectorize_affine_tile_lanes(s: _DeviceBodyState) -> None:
     from ..affine_vector_io import _moved_tensors
     from ..affine_vector_io import vectorize_affine_tile_lanes
-    from ..promote_output_axis import row_lengths_are_traced
+    from ..promote_output_axis import launches_only_arguments
 
     copied_rows = _copied_rows(s)
     # The rows of ``cute_indexed_packets`` load packets with a predicate, and store
     # as they do without the option.
     predicated_tensors = _only_loaded(s).keys() if _indexed_lanes(s) else frozenset()
     moved = _moved_tensors(s.ctx.env, s.fn)
-    # Only then the root loops behind the first one and the updates in place take
-    # packets.  The wrapper of
-    #     v = x.clone().as_strided((400,), (1,), x.storage_offset())
-    # places v at the offset of each call, and the trace has it at 0: a packet that
-    # is aligned there stops the GPU (cudaErrorMisalignedAddress) at the offset 1.
-    # So does one of the second row of x.new_ones((8, 64 + limits.n)), where the trace
-    # has limits.n as 0 and a call as 1.
-    # An unversioned AOT bundle runs the code for inputs at any offset.
+    # Only then the root loops behind the first one, the updates in place and the loops
+    # with ``mul.rn`` take packets.  The wrapper of
+    #     rows = x.new_empty((8, max(limits.n, 64)))
+    # reads limits.n at each call, and the trace has 64 as a literal: with 65 values in a
+    # row, the second one starts off a packet's boundary, and a packet of it stops the GPU
+    # (cudaErrorMisalignedAddress).  And in the place of
+    #     rows = (x.new_empty((8, 64)), x)[limits.which]
+    # a call can have x: a packet that is loaded ahead of the stores of the lanes has the
+    # values from before them.  An unversioned AOT bundle runs the code for inputs at any
+    # offset.
     fixed_bases = (
-        not moved
-        and not s.ctx.env.config_spec.unversioned_aot_code
-        and row_lengths_are_traced()
+        not s.ctx.env.config_spec.unversioned_aot_code and launches_only_arguments(s.fn)
     )
     store_tiers = bool(s.ctx.config.get("cute_store_packet_tiers", False))
     # ``cute_pointer_packets`` acts in a kernel with static shapes and
