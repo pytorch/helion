@@ -9132,8 +9132,8 @@ def _plain_worklist_default_smem_bytes(
     of the store's type, on a tile of 256 rows of the group, the widest a
     seed family takes.  The default's own tile takes 224, which is 6,144
     bytes less on three stages, so the bound is no footprint the planner
-    refuses: it ends at 5,857 groups with a 16-bit store and at 5,037 with
-    a 32-bit one, where the default itself fits through 6,164 and 5,345.
+    refuses: it ends at 5,856 groups with a 16-bit store and at 5,037 with
+    a 32-bit one, where the default itself fits through 6,164 and 5,344.
     It prices the default alone: a seed on a tile or a ring the bind does
     not hold is refused, as any such config is, when it is normalized or
     compiled.

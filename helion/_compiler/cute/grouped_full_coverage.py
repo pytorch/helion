@@ -53,10 +53,10 @@ def full_coverage_smem_upper_bound(
 ) -> int:
     """Bound every explicit allocation independent of compiler placement order.
 
-    The older worklist estimator assumes source allocation order and charges
-    only one AB barrier per stage. This profile has two barriers per AB stage.
-    Charge each complete allocation plus its maximum alignment padding, including
-    the final allocation, so reordered static shared symbols remain covered.
+    The worklist estimator (``tcgen05_grouped_worklist_smem_bytes``) assumes the
+    order in which ptxas lays the arrays out. Charge each complete allocation plus
+    its maximum alignment padding, including the final allocation, so reordered
+    static shared symbols remain covered.
     Only the newly admitted K128 profile uses this stricter resource gate; the
     established K64 admission and its generated allocations stay unchanged.
     """

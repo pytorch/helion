@@ -1591,20 +1591,20 @@ def test_nm_tile_is_seeded_by_the_seed_functions_conditions() -> None:
         dtype_bytes=2,
         output_dtype_bytes=2,
     )
-    assert price(groups=9492, cluster_m=2) == 232448 - 1024
-    assert price(groups=9082, cluster_m=1) == 232448 - 1024
+    assert price(groups=9492, cluster_m=2) == 232448 - 1024 - 12
+    assert price(groups=9082, cluster_m=1) == 232448 - 1024 - 12
     assert price(groups=4, cluster_m=1) - price(groups=4, cluster_m=2) == 8192
     # With four groups the table is 32 bytes and the ring is the larger; the
-    # table takes more from 2,067 groups on.
-    assert price(groups=4, cluster_m=2, output_staging=table) == 41984
-    assert price(groups=2066, cluster_m=2, output_staging=table) == price(
-        groups=2066, cluster_m=2
+    # table takes more from 2,065 groups on.
+    assert price(groups=4, cluster_m=2, output_staging=table) == 41652
+    assert price(groups=2064, cluster_m=2, output_staging=table) == price(
+        groups=2064, cluster_m=2
     )
-    assert price(groups=2067, cluster_m=2, output_staging=table) == 16 + price(
-        groups=2067, cluster_m=2
+    assert price(groups=2065, cluster_m=2, output_staging=table) == 16 + price(
+        groups=2065, cluster_m=2
     )
     # The other source tiles and the K tile of 128 take more.
-    assert price(groups=4, cluster_m=2) == 41984
+    assert price(groups=4, cluster_m=2) == 41652
     for source_m_tile, block_k in ((224, 64), (256, 64), (128, 128)):
         assert (
             tcgen05_grouped_nm_seed_smem_bytes(
@@ -1615,7 +1615,7 @@ def test_nm_tile_is_seeded_by_the_seed_functions_conditions() -> None:
                 dtype_bytes=2,
                 output_dtype_bytes=2,
             )
-            > 41984
+            > 41652
         )
 
 
@@ -1664,7 +1664,7 @@ def test_window_only_an_mn_lane_holds_is_priced_beside_its_table(
             helion.Config(**{**seeds[0].config, columns: 192})
         )
         with pytest.raises(
-            exc.BackendUnsupported, match="237472 bytes of per-CTA SMEM"
+            exc.BackendUnsupported, match="237444 bytes of per-CTA SMEM"
         ):
             seeded.to_code(wider, output_origin_lines=False)
 
@@ -2474,7 +2474,7 @@ def test_window_of_many_groups_is_seeded_the_rings_beside_its_table() -> None:
     first row of every group in shared memory, eight bytes a group, where a
     plain worklist keeps its output ring.  From a few thousand groups on the
     table is the larger of the two.  At 4,096 groups, eight operand stages
-    of a 128x128 tile are 230,400 bytes beside the ring and 246,272 beside
+    of a 128x128 tile are 229,988 bytes beside the ring and 246,244 beside
     the table, and a CTA of a GB300 holds 232,448: the tile's seed is priced
     with the bind's own staging as well and takes seven.  Every M,N seed of
     the bind is a config its footprint admits, the seven stages render, and
@@ -2500,9 +2500,9 @@ def test_window_of_many_groups_is_seeded_the_rings_beside_its_table() -> None:
         cluster_m=2,
         orientation="mn",
     )
-    assert price(ab_stages=8) == 230400
-    assert price(ab_stages=8, output_staging="source_rows") == 246272
-    assert price(ab_stages=7, output_staging="source_rows") == 229872
+    assert price(ab_stages=8) == 229988
+    assert price(ab_stages=8, output_staging="source_rows") == 246244
+    assert price(ab_stages=7, output_staging="source_rows") == 229860
     stages, tile = "tcgen05_ab_stages", "tcgen05_grouped_worklist_source_m_tile"
     with cute_epilogue.gb300_render_target():
         bound = wp.gated_saved_window._bind_isolated(
@@ -2535,7 +2535,7 @@ def test_window_of_many_groups_is_seeded_the_rings_beside_its_table() -> None:
     assert len(first) == 8 and min(first.values()) == 3
     # The N,M seeds are priced beside the table too, and the default config
     # is the first of them.  With the table of 5,200 groups three operand
-    # stages of the 224-row source tile ask 238,256 bytes, more than a CTA
+    # stages of the 224-row source tile ask 238,244 bytes, more than a CTA
     # holds, where they fit beside an output ring: every N,M seed of the
     # bind has two stages, the default renders the program, and the M,N
     # seeds of the bind fit.
@@ -2552,7 +2552,7 @@ def test_window_of_many_groups_is_seeded_the_rings_beside_its_table() -> None:
         deeper = helion.Config(**{**default.config, stages: 3})
         with pytest.raises(
             exc.BackendUnsupported,
-            match="require 238256 bytes of per-CTA SMEM, exceeding the 232448-byte",
+            match="require 238244 bytes of per-CTA SMEM, exceeding the 232448-byte",
         ):
             bound.to_code(deeper, output_origin_lines=False)
         worklists = [

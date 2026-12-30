@@ -127,7 +127,7 @@ def _footprint(*, groups: int = 16, immutable: bool = True, **options) -> int:
 
 
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
-def test_real_medium_metadata_normalizes_at_capacity_without_widening_logical_k(dtype):
+def test_real_medium_metadata_normalizes_without_widening_logical_k(dtype):
     args = (
         torch.empty((8192, 2048), dtype=torch.bfloat16),
         torch.empty((16, 1536, 2048), dtype=torch.bfloat16),
@@ -143,7 +143,7 @@ def test_real_medium_metadata_normalizes_at_capacity_without_widening_logical_k(
     assert "TensorMapManager" not in source
     assert "update_tensormap" not in source
     assert "tcgen05_grouped_ab_tensormaps" not in source
-    assert _footprint() == 232448
+    assert _footprint() == 231972
 
 
 @pytest.mark.parametrize("n", [160, 512, 544, 672])
@@ -314,10 +314,11 @@ def test_resolved_device_store_and_host_ir_agree_on_stage_bytes_and_tma_rank():
     ) == (128, 32)
 
 
-def test_exact_capacity_and_proved_descriptor_discounts():
-    assert _footprint(groups=32) == 232448
-    assert _footprint(groups=32, immutable=False) == 233472
-    assert _footprint(groups=48) == 233472
+def test_capacity_and_proved_descriptor_discounts():
+    assert _footprint(groups=38) == 232420
+    assert _footprint(groups=38, immutable=False) == 232804
+    assert _footprint(groups=39) == 232436
+    assert _footprint(groups=40) == 232452
     assert _footprint(ab_stages=8) > 232448
     assert _footprint(c_stages=3) > 232448
 
@@ -337,7 +338,8 @@ def test_resource_config_fails_closed():
         constraints = model.ab_stages_three_search_constraints
         assert constraints is not None
         reduced = constraints._replace(
-            per_cta_smem_budget_bytes=232447
+            per_cta_smem_budget_bytes=_footprint(groups=32)
+            - 1
             - TCGEN05_AB_STAGES_THREE_RESERVED_SMEM_BYTES
         )
         with (

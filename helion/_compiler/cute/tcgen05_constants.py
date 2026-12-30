@@ -19,6 +19,7 @@ from typing import cast
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+    from collections.abc import Sequence
 
     import torch
 
@@ -2554,9 +2555,14 @@ def resolve_tcgen05_grouped_worklist_mma_profile(
     )
 
 
-def _append_aligned_tcgen05_smem(offset: int, size: int, alignment: int) -> int:
-    assert offset >= 0 and size >= 0 and alignment > 0
-    return ((offset + alignment - 1) // alignment) * alignment + size
+def tcgen05_smem_layout_bytes(arrays: Sequence[tuple[int, int]]) -> int:
+    """The shared memory of a CTA whose kernel allocates ``arrays``, each of ``(bytes,
+    alignment)``, in this order. The PTX declares the last one first, and ptxas lays
+    them out as they are declared."""
+    offset = 0
+    for size, alignment in reversed(arrays):
+        offset = tcgen05_round_up_smem_bytes(offset, alignment) + size
+    return offset
 
 
 def tcgen05_grouped_worklist_epilogue_shape(
@@ -3056,7 +3062,10 @@ def tcgen05_grouped_worklist_smem_bytes(
     discounts require the caller's input ownership/padding and output masking
     proofs, and must match descriptors actually omitted by codegen.
     Keep allocation ordering synchronized with codegen because alignment padding
-    makes reordering observable at the admission boundary.
+    makes reordering observable at the admission boundary. Seven stages of a pair's
+    256 x 256 tile beside 129 groups, whose rows add up, are 232432 bytes in the order
+    in which the kernel allocates them. ptxas lays them out from the last to the first
+    (``tcgen05_smem_layout_bytes``) and counts 232452, 4 more than a CTA has.
 
     ``output_staging`` is what the worklist's store keeps in shared memory
     (``TCGEN05_GROUPED_OUTPUT_STAGINGS``): the TMA store's mutable output
@@ -3079,64 +3088,47 @@ def tcgen05_grouped_worklist_smem_bytes(
     assert a_stage_bytes % cluster_m == 0
     assert b_stage_bytes % cluster_m == 0
 
-    offset = 0
     # Scheduler work-tile mailbox, followed by optional device-derived problem
     # metadata. Host worklists supply problem sizes and starts from global
     # wrapper tensors, so they do not allocate either metadata array in SMEM.
-    offset = _append_aligned_tcgen05_smem(
-        offset,
-        TCGEN05_GROUPED_WORKLIST_MAILBOX_FIELD_COUNT * sched_stage_count * 4,
-        16,
-    )
+    mailbox_words = TCGEN05_GROUPED_WORKLIST_MAILBOX_FIELD_COUNT * sched_stage_count
+    arrays = [(mailbox_words * 4, 16)]
     if pre_rows_cta_rows > 0:
-        offset = _append_aligned_tcgen05_smem(
-            offset, pre_rows_cta_rows * sched_stage_count * 4, 16
-        )
+        arrays.append((pre_rows_cta_rows * sched_stage_count * 4, 16))
     if device_split_sizes:
-        offset = _append_aligned_tcgen05_smem(offset, group_count * 4 * 4, 16)
-        offset = _append_aligned_tcgen05_smem(offset, group_count * 4, 16)
+        arrays += [(group_count * 4 * 4, 16), (group_count * 4, 16)]
         if output_staging == TCGEN05_GROUPED_OUTPUT_SOURCE_ROWS:
-            offset = _append_aligned_tcgen05_smem(offset, group_count * 8, 16)
+            arrays.append((group_count * 8, 16))
     # TMEM allocator state and accumulator/scheduler pipeline mbarriers.
-    offset = _append_aligned_tcgen05_smem(offset, 4, 4)
-    offset = _append_aligned_tcgen05_smem(offset, 8, 8)
-    offset = _append_aligned_tcgen05_smem(offset, acc_stages * 2 * 8, 8)
-    offset = _append_aligned_tcgen05_smem(offset, sched_stage_count * 2 * 8, 8)
+    arrays += [(4, 4), (8, 8), (acc_stages * 2 * 8, 8), (sched_stage_count * 2 * 8, 8)]
     # GROUPED_MAILBOX CLC allocates its fetch/response state beside the
     # scheduler pipeline right before the A/B staging rings: 2-CTA allocates
     # 2-stage fetch barriers (4 x Int64) and 16-byte-aligned response slots
     # (2 x Uint128); 1-CTA allocates 1 response (4 x Int32, 16-byte aligned)
     # and 1 mbarrier (Int64) via ``_emit_clc_smem_setup``.
     if mailbox_clc:
-        if cluster_m > 1:
-            offset = _append_aligned_tcgen05_smem(offset, 4 * 8, 8)
-            offset = _append_aligned_tcgen05_smem(offset, 2 * 16, 16)
-        else:
-            offset = _append_aligned_tcgen05_smem(offset, 4 * 4, 16)
-            offset = _append_aligned_tcgen05_smem(offset, 8, 8)
+        arrays += [(4 * 8, 8), (2 * 16, 16)] if cluster_m > 1 else [(4 * 4, 16), (8, 8)]
     # A/B stages, mutable input TensorMaps, and AB barriers.
-    offset = _append_aligned_tcgen05_smem(
-        offset, ab_stages * a_stage_bytes // cluster_m, a_alignment
-    )
-    offset = _append_aligned_tcgen05_smem(
-        offset, ab_stages * b_stage_bytes // cluster_m, b_alignment
-    )
+    arrays += [
+        (ab_stages * a_stage_bytes // cluster_m, a_alignment),
+        (ab_stages * b_stage_bytes // cluster_m, b_alignment),
+    ]
     if not immutable_ab_tensormaps:
         ab_tmap_count = 3 if grouped_dual_b and cluster_m == 1 else 2
-        offset = _append_aligned_tcgen05_smem(offset, ab_tmap_count * 128, 128)
+        arrays.append((ab_tmap_count * 128, 128))
     # Cooperative N-cluster A-share owns a_full, a_empty, and a_rx mbarriers.
     if grouped_a_coop:
-        offset = _append_aligned_tcgen05_smem(offset, ab_stages * 3 * 8, 8)
+        arrays.append((ab_stages * 3 * 8, 8))
     # Decoupled PipelineAsyncUmma for cp.async A owns full/empty mbarriers.
     if decoupled_a_pipeline:
-        offset = _append_aligned_tcgen05_smem(offset, ab_stages * 2 * 8, 8)
+        arrays.append((ab_stages * 2 * 8, 8))
     # PipelineTmaUmma owns a full and an empty barrier for every AB stage.
-    offset = _append_aligned_tcgen05_smem(offset, ab_stages * 2 * 8, 8)
+    arrays.append((ab_stages * 2 * 8, 8))
     if output_staging in (
         TCGEN05_GROUPED_OUTPUT_REGISTERS,
         TCGEN05_GROUPED_OUTPUT_SOURCE_ROWS,
     ):
-        return offset
+        return tcgen05_smem_layout_bytes(arrays)
     epi_tile_m, epi_tile_n = tcgen05_grouped_worklist_epilogue_shape(
         bm=bm,
         bn=bn,
@@ -3146,19 +3138,19 @@ def tcgen05_grouped_worklist_smem_bytes(
         explicit_shape=epi_tile_shape,
     )
     if output_staging == TCGEN05_GROUPED_OUTPUT_STAGED_SUBTILE:
-        return _append_aligned_tcgen05_smem(
-            offset, epi_tile_m * epi_tile_n * output_dtype_bytes, 128
-        )
+        arrays.append((epi_tile_m * epi_tile_n * output_dtype_bytes, 128))
+        return tcgen05_smem_layout_bytes(arrays)
     # Mutable output TensorMap and the aligned TMA-store ring.
     if not immutable_d_tensormap:
-        offset = _append_aligned_tcgen05_smem(offset, 128, 128)
+        arrays.append((128, 128))
     c_smem_bytes = tcgen05_c_smem_bytes_per_cta(
         epi_tile_m=epi_tile_m,
         epi_tile_n=epi_tile_n,
         dtype_bytes=output_dtype_bytes,
         c_stages=c_stages,
     )
-    return _append_aligned_tcgen05_smem(offset, c_smem_bytes, 1024)
+    arrays.append((c_smem_bytes, 1024))
+    return tcgen05_smem_layout_bytes(arrays)
 
 
 # Shared memory a row-reduction sink's walk hands a half row through on the

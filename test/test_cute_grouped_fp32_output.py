@@ -72,7 +72,7 @@ def test_fp32_grouped_output_ring_exceeds_the_old_bf16_capacity_boundary() -> No
     }
     bf16 = tcgen05_grouped_worklist_smem_bytes(**arguments)
     fp32 = tcgen05_grouped_worklist_smem_bytes(**arguments, output_dtype_bytes=4)
-    assert bf16 == 227 * 1024
+    assert bf16 == 227 * 1024 - 252
     assert fp32 == bf16 + 16 * 1024
 
 
@@ -207,6 +207,22 @@ def test_footprint_filter_lists_a_refused_leading_seed_as_it_is_repaired() -> No
         assert within(many, families, pair(224, 7)) == ([[], []], None)
 
 
+def test_the_default_ring_fits_as_ptxas_lays_it_out() -> None:
+    """With the six stages of 736 groups, the arrays of 737 groups end 4 bytes past the
+    232,448 of a CTA. Placed in the order of their allocation, they would fit exactly:
+    six stages were the default, which ptxas refused."""
+    with _target(), mock_cuda_unavailable():
+        stages = [
+            cpu_bind(
+                with_index_type(_grouped_fp32_output), _one_row_groups(256, groups)
+            )
+            .config_spec.default_config()
+            .config["tcgen05_ab_stages"]
+            for groups in (736, 737)
+        ]
+    assert stages == [6, 5]
+
+
 def _one_row_groups(
     rows: int, groups: int
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -220,7 +236,7 @@ def _one_row_groups(
 
 
 @pytest.mark.parametrize("rows", [128, 256])
-@pytest.mark.parametrize("groups", [5345, 5346, 8000, 12288])
+@pytest.mark.parametrize("groups", [5344, 5345, 8000, 12288])
 def test_groups_whose_tables_leave_no_ring_get_no_worklist_default(
     rows: int, groups: int
 ) -> None:
@@ -228,14 +244,14 @@ def test_groups_whose_tables_leave_no_ring_get_no_worklist_default(
     bytes a group, beside its rings. The pair that leads the ranking of this
     bind asks for seven stages. With an FP32 output its ring of three
     stages, the one normalization gives a config it admits no ring of and
-    does not judge, fits beside the tables of 5,345 groups and of no more:
+    does not judge, fits beside the tables of 5,344 groups and of no more:
     the code generator refused it, and it was the default of a 256-row bind
     of more groups. The families of such a bind rank no seed. Its default is
     the one it has without the worklist, which compiles, and at 128 rows its
     tile is not reopened: the bind is what it is without the offer. (Up to
-    5,345 groups the pair leads the seeds at three stages and compiles: the
+    5,344 groups the pair leads the seeds at three stages and compiles: the
     promoted default of a 256-row bind, a seed alone at 128 rows.) With
-    5,346 and with 8,000 groups the other seed builders still list worklists
+    5,345 and with 8,000 groups the other seed builders still list worklists
     that fit, and a 256-row bind keeps them for its searches; with 12,288
     the two tables alone take 245,760 bytes of the 232,448 and no worklist
     seed is left."""
@@ -251,7 +267,7 @@ def test_groups_whose_tables_leave_no_ring_get_no_worklist_default(
         "tcgen05_c_stages": 2,
     }
     args = _one_row_groups(rows, groups)
-    ranked = groups <= 5345
+    ranked = groups <= 5344
     with _target(), mock_cuda_unavailable():
         bound = cpu_bind(with_index_type(_grouped_fp32_output), args)
         spec = bound.config_spec

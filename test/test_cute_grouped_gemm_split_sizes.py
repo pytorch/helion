@@ -401,10 +401,11 @@ def _bk64_device_split_smem_bytes(group_count: int) -> int:
 
 
 def test_grouped_device_split_smem_accounting_includes_fixed_allocations() -> None:
-    # Eight groups land exactly on B200/GB300's 227-KiB opt-in limit once
-    # mailboxes, TensorMaps, barriers, and alignment are included.
-    assert _bk64_device_split_smem_bytes(8) == 227 * 1024
-    assert _bk64_device_split_smem_bytes(51) > 227 * 1024
+    # Eight groups leave 252 bytes of B200/GB300's 227-KiB opt-in limit once
+    # mailboxes, TensorMaps, barriers, and alignment are included, 20 groups 12.
+    assert _bk64_device_split_smem_bytes(8) == 227 * 1024 - 252
+    assert _bk64_device_split_smem_bytes(20) == 227 * 1024 - 12
+    assert _bk64_device_split_smem_bytes(21) > 227 * 1024
 
 
 def test_grouped_device_split_automatic_seed_families_use_mailbox_scheduler() -> None:
@@ -1033,10 +1034,10 @@ def test_grouped_device_split_sizes_runtime_edges_and_graph_replay(
     assert args[2].stride() == (split_stride,)
     with patch.dict(os.environ, {"HELION_CUTE_MMA_IMPL": "tcgen05"}, clear=False):
         if block_k == 64:
-            # This exact-cap profile is compiled and launched below, tying the
+            # This profile near the cap is compiled and launched below, tying the
             # accounting-only boundary check to the generated JIT kernel.
             assert _bk64_device_split_smem_bytes(8) == (
-                target_facts.per_cta_smem_capacity_bytes(DEVICE)
+                target_facts.per_cta_smem_capacity_bytes(DEVICE) - 252
             )
         bound = _configured_device_split_sizes_bound(args, block_k)
         warmup = bound(*args)

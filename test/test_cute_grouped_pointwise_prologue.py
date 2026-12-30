@@ -798,7 +798,8 @@ class TestCuteGroupedPointwisePrologueCPU(TestCase):
             output_staging=TCGEN05_GROUPED_OUTPUT_REGISTERS,
         )
         self.assertEqual(wide_smem - base_smem, 4 * 16384)
-        self.assertEqual(coop_smem - wide_smem, 4 * 3 * 8)
+        # (96 bytes of barriers in front of rings that start at whole 128 bytes)
+        self.assertEqual(coop_smem - wide_smem, 128)
 
         dual_1cta_base = tcgen05_grouped_worklist_smem_bytes(
             group_count=8,
@@ -835,7 +836,7 @@ class TestCuteGroupedPointwisePrologueCPU(TestCase):
 
         # M,N gathered/prologue worklists align smem_a to 1024 B (not 128 B).
         # At E=104 with wide-N + coop + ab=4 + 2 C stages, the 1024-byte A
-        # alignment shifts the 1024-aligned C ring past GB300's 232,448 B cap.
+        # alignment is what passes GB300's 232,448 B cap.
         smem_a128 = tcgen05_grouped_worklist_smem_bytes(
             group_count=104,
             device_split_sizes=True,
@@ -870,12 +871,12 @@ class TestCuteGroupedPointwisePrologueCPU(TestCase):
             grouped_a_coop=True,
             a_alignment=1024,
         )
-        self.assertEqual(smem_a128, 232448)
-        self.assertEqual(smem_a1024, 233472)
+        self.assertEqual(smem_a128, 232196)
+        self.assertEqual(smem_a1024, 232580)
 
         # Symmetrically, N,M gathered/prologue worklists align smem_b to 1024 B.
-        # With A starting at offset 384 and occupying 3 * 14336 = 43008 B (42 KiB),
-        # B starts off a 1024-byte boundary and 1024 B alignment adds padding.
+        # B starts behind the barriers and the two TensorMaps, at offset 384, and
+        # with that alignment at 1024.
         smem_b128 = tcgen05_grouped_worklist_smem_bytes(
             group_count=8,
             device_split_sizes=True,
