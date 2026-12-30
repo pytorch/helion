@@ -576,7 +576,12 @@ class Config(Mapping[str, object]):
                 looped reductions whose chunk spans more than one vector per
                 thread and of persistent reduction rows their threads do not
                 cover; kernels where no loop takes it generate exactly the
-                knob-off code. A persistent row whose explicit thread count,
+                knob-off code. For a row of static length that the kernel scans
+                (``torch.cumsum(x[r, :], dim=1)``) with a vector width above 1,
+                it is the number of vectors that a thread holds in one round of
+                the scan, of up to 32 elements: the thread scans them in its
+                registers, and the threads combine once a round. A persistent
+                row whose explicit thread count,
                 at most a warp, walks its static extent in whole lanes keeps
                 that layout under the knob beside a tile axis of several rows
                 per CTA (the rows in registers), in a kernel none of whose

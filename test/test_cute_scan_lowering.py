@@ -365,6 +365,15 @@ def _segment_args(num_elements: int = 4096) -> tuple[torch.Tensor, torch.Tensor]
 
 _SERIAL_RESCAN = "for scan_i in range("
 
+# A row whose threads each hold every 32nd element of it.  (The default config gives a
+# row to its threads in packets: ``test_cute_packet_scans.py``.)
+_CYCLIC_LANES: dict[str, Any] = {
+    "block_sizes": [32],
+    "num_threads": [0, 0],
+    "cute_vector_widths": [1, 1],
+    "cute_lane_unroll": 1,
+}
+
 
 def test_lane_loop_scan_carries_prefix_without_rereads() -> None:
     # One thread walks the 32 scanned rows (``num_threads[0] == 1``) while 32
@@ -431,7 +440,9 @@ def test_forward_partial_tile_lane_loop_needs_no_validity_flags() -> None:
 
 def test_thread_split_scan_emits_warp_shuffle_scan() -> None:
     # Persistent row scan: 32 threads x 4 strided lane steps over 128 columns.
-    body = _codegen(_row_cumsum, (torch.zeros(64, 128, device=CPU_DEVICE),))
+    body = _codegen(
+        _row_cumsum, (torch.zeros(64, 128, device=CPU_DEVICE),), **_CYCLIC_LANES
+    )
     assert _SERIAL_RESCAN not in body
     assert "for synthetic_lane_1 in range(4):" in body
     assert body.count("cute.arch.shuffle_sync_up(") == 5
@@ -916,7 +927,7 @@ def _rows_and_total() -> tuple[torch.Tensor, ...]:
 
 
 @pytest.mark.parametrize(
-    "overrides", [{}, {"block_sizes": [32], "num_threads": [0, 128]}]
+    "overrides", [_CYCLIC_LANES, {**_CYCLIC_LANES, "num_threads": [0, 128]}]
 )
 @pytest.mark.parametrize(
     ("fn", "make_args"),
@@ -965,9 +976,13 @@ def test_computed_scan_sharing_a_lane_reduction_is_refused() -> None:
             helion.exc.BackendUnsupported,
             match=r"computed tile.*also hosts a reduction over a lane-looped block",
         ):
-            _codegen(_scan_of_centered_row, _rows())
+            _codegen(_scan_of_centered_row, _rows(), **_CYCLIC_LANES)
         body = _codegen(
-            _scan_of_centered_row, _rows(), block_sizes=[1], num_threads=[0, 128]
+            _scan_of_centered_row,
+            _rows(),
+            block_sizes=[1],
+            num_threads=[0, 128],
+            cute_vector_widths=[1, 1],
         )
     assert "synthetic_lane" not in body
     assert "cute.arch.shuffle_sync_up(" in body
@@ -981,6 +996,7 @@ def test_scan_with_reduction_on_a_thread_split_axis_stays_parallel() -> None:
         _rows_and_total(),
         block_sizes=[1],
         num_threads=[0, 128],
+        cute_vector_widths=[1, 1],
         cute_scan_warp_totals=False,
     )
     assert "synthetic_lane" not in body

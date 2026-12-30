@@ -1736,7 +1736,7 @@ def _split_one_lane_loop(
     # every result bit for bit), so the move is the register mode's, which
     # the autotuner checks against the baseline as it does every config,
     # beside its stash of the consume pass's inputs (_stash_lane_frontier()).
-    registers = running_sum is None and _reloads_in_registers()
+    registers = running_sum is None and _reloads_in_registers(lane_var)
     hoisted_indices = (
         _lane_invariant_producers(body, phase1_indices, lane_var, rename_groups)
         if registers
@@ -5864,15 +5864,20 @@ def _reduces_a_stored_element(
 _MAX_FRONTIER_STASH_VALUES = 32
 
 
-def _reloads_in_registers() -> bool:
+def _reloads_in_registers(lane_var: str) -> bool:
     """Whether the config keeps a reduction's re-read values in registers
     (``cute_reduction_reloads`` "register" or "register_prefetch" for one of
-    its reductions)."""
+    its reductions).  Not those of a row that is scanned in several rounds
+    (``cute/packet_scans.py``): its lanes ``lane_var`` get a loop that is none at
+    trace time."""
     if not CompileEnvironment.has_current():
         return False
     try:
         fn = DeviceFunction.current()
     except NoCurrentFunction:
+        return False
+    scanned = fn.cute_state.lanes.packet_scan_rows.get(lane_var)
+    if scanned is not None and scanned.rounds > 1:
         return False
     return any(
         mode in ("register", "register_prefetch")

@@ -7601,13 +7601,17 @@ class CuteBackend(Backend):
         tile's ``RegisterTileUnsupported``, the planned layout's
         ``VloopSinkLayoutRefused``, ...) is not a refusal: ``generate_ast``
         generates the kernel again without what raised it, so it passes
-        through unchanged, decline or not.
+        through unchanged, decline or not.  A refusal of a kernel with a row that is
+        scanned in packets becomes one (``PacketScanRefused``).
         """
         from .kernel_generators import CuteRegeneration
+        from .packet_scans import PacketScanRefused
 
         if isinstance(error, CuteRegeneration.signals):
             return error
         plans = codegen.device_function.cute_state.root_plans
+        if plans.packet_scan:
+            return PacketScanRefused("cute", str(error))
         if plans.fragment_packed_decline:
             return exc.InvalidConfig(
                 "packed grid tiles cannot share a complete fragment CTA, "

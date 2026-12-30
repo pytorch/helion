@@ -426,12 +426,15 @@ def test_segmented_scan_matches_reference_under_every_lowering(
 
 
 @skipIfNotCUDA()
-@pytest.mark.parametrize(
-    "overrides", [{}, {"block_sizes": [32], "num_threads": [0, 128]}]
-)
-def test_scan_sharing_a_lane_loop_with_a_row_reduction(
-    overrides: dict[str, Any],
-) -> None:
+@pytest.mark.parametrize("threads", [0, 128])
+def test_scan_sharing_a_lane_loop_with_a_row_reduction(threads: int) -> None:
+    # (By default the threads hold the row in packets: ``test_cute_packet_scans.py``.)
+    overrides: dict[str, Any] = {
+        "block_sizes": [32],
+        "num_threads": [0, threads],
+        "cute_vector_widths": [1, 1],
+        "cute_lane_unroll": 1,
+    }
     x = torch.rand(64, 128, device=DEVICE) + 0.5
     prefix = torch.cumsum(x, 1)
     code, out = _run(_scan_then_sum, (x,), **overrides)

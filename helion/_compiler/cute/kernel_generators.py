@@ -38,6 +38,7 @@ from .fragment_dot import WholeTileProductsTooLarge
 from .fragment_mma_dot import FragmentMmaNotApplied
 from .fragment_mma_dot import fragment_mma_off_config
 from .lane_loops.split import _indexes_by_a_static_size
+from .packet_scans import PacketScanRefused
 from .register_tile_admission import RegisterTileUnsupported
 from .ring_mma_dot import RingMmaNotApplied
 from .ring_mma_dot import ring_mma_off_config
@@ -501,8 +502,17 @@ class CuteRegeneration(RetryPolicy):
       pass must not survive it: ties in the reuse and the placement of shared
       buffers go by name.  The config and a caller's graphs stay as they are.
 
+    - A config gives a scanned row to its threads in runs of packets
+      (``cute/packet_scans.py``); where the lowering refuses the kernel with such a
+      row (a lane loop over several elements, where the lanes of the other scans may
+      need none), it is generated again with these lanes
+      (``CuteEnvState.packet_scans_disabled``).
+
     The retries compose: the register tile is admitted afresh on the knob-off
     pass, and the sink pass runs on the rolled body of a rejected register
+    tile.  Each fires at most once per ``generate_ast`` call (its repair
+    switches off what raised it), that of the whole tiles once per root.
+
     ``run`` starts all of this over, from the first config, where it ends in a refusal
     and an access got a packet that plain arithmetic does not prove, and may generate
     a kernel twice.
@@ -516,6 +526,7 @@ class CuteRegeneration(RetryPolicy):
         LaneUnrollNotApplied,
         VloopSinkLayoutRefused,
         WholeTileProductsTooLarge,
+        PacketScanRefused,
     )
 
     def _run_without_refused_packets(
@@ -610,6 +621,7 @@ class CuteRegeneration(RetryPolicy):
         # The ids are those of this kernel's roots; a stage's are its own.
         scalar_roots = env_state.scalar_whole_tile_roots
         env_state.scalar_whole_tile_roots = frozenset()
+        packet_scans_disabled = env_state.packet_scans_disabled
         try:
             yield
         finally:
@@ -617,6 +629,7 @@ class CuteRegeneration(RetryPolicy):
             env_state.vloop_sink_reduction_layout_planned = layout_planned
             env_state.vloop_sink_reduction_layout_disabled = layout_disabled
             env_state.scalar_whole_tile_roots = scalar_roots
+            env_state.packet_scans_disabled = packet_scans_disabled
 
     def repair(
         self, signal: BaseException, config: Config, *, caller_graphs: bool
@@ -655,6 +668,10 @@ class CuteRegeneration(RetryPolicy):
             return lane_unroll_off_config(config)
         if isinstance(signal, WholeTileProductsTooLarge):
             env_state.scalar_whole_tile_roots |= {signal.root_id}
+            return config
+        if isinstance(signal, PacketScanRefused):
+            log.debug("regenerating with the lanes of the other scans: %s", signal)
+            env_state.packet_scans_disabled = True
             return config
         assert isinstance(signal, VloopSinkLayoutRefused)
         if caller_graphs or env_state.vloop_sink_reduction_layout_disabled:

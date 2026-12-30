@@ -47,6 +47,7 @@ DEVICE_BODY_PROLOGUE_NAMES = [
 ]
 
 DEVICE_BODY_PASS_NAMES = [
+    "expand_packet_scans",
     "insert_deferred_barriers",
     "finalize_shared_reduce_groups",
     "hoist_indexed_row_bases",
