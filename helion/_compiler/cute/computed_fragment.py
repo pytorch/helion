@@ -332,30 +332,17 @@ class FragmentCompiler(
         fake = cast("torch.Tensor", node.meta["val"])
         ranges = self.shape(lowering.buffer.data.ranges)
         result_shape = self.shape(fake.shape)
-        # Inductor's iteration ranges usually differ from the fake shape only
-        # by singleton dimensions: pass the live coordinates through instead
-        # of a flatten/unflatten round trip the compiler cannot fold.
-        range_live = [i for i, size in enumerate(ranges) if size != 1]
-        result_live = [i for i, size in enumerate(result_shape) if size != 1]
-        structural_ranges = [ranges[i] for i in range_live] == [
-            result_shape[i] for i in result_live
-        ]
 
         def element(
             coords: tuple[str, ...], reduction_coords: tuple[str, ...] = ()
         ) -> str:
             if ranges != result_shape:
-                if structural_ranges:
-                    mapped = ["0"] * len(ranges)
-                    for range_dim, result_dim in zip(
-                        range_live, result_live, strict=True
-                    ):
-                        mapped[range_dim] = coords[result_dim]
-                    coords = tuple(mapped)
-                else:
-                    coords = self.coordinate_locals(
-                        self.coordinates(self.flatten(coords, result_shape), ranges)
-                    )
+                # Inductor's ranges usually differ from the fake shape by dims of
+                # one alone.
+                mapped = self.source_coordinates(coords, result_shape, ranges)
+                if any(index not in ("0", *coords) for index in mapped):
+                    mapped = self.coordinate_locals(mapped)
+                coords = mapped
             prior = self.sym_indices
             self.sym_indices = {
                 sympy.Symbol(f"i{i}"): coord
@@ -1388,27 +1375,17 @@ class FragmentCompiler(
                 shape[i] for i in target_live
             ]
 
-            def view_coordinates(coords: tuple[str, ...]) -> tuple[str, ...]:
-                if structural:
-                    # The view only inserts or drops singleton dimensions:
-                    # each live coordinate passes through unchanged, with no
-                    # flatten/unflatten round trip for the compiler to fold.
-                    mapped = ["0"] * len(source.shape)
-                    for source_dim, target_dim in zip(
-                        source_live, target_live, strict=True
-                    ):
-                        mapped[source_dim] = coords[target_dim]
-                    return tuple(mapped)
-                return self.coordinates(self.flatten(coords, shape), source.shape)
-
             def view_domain(coords: tuple[str, ...]) -> tuple[OwnershipMask, ...]:
-                if structural:
-                    return source.domain(view_coordinates(coords))
+                domain = source.domain(
+                    self.source_coordinates(coords, shape, source.shape)
+                )
+                if math.prod(shape) == math.prod(source.shape):
+                    return domain
                 # Indexing may pad a singleton view without preserving numel.
                 # Bound the flat coordinate before unflattening can wrap it.
                 return (
                     f"({self.flatten(coords, shape)}) < ({math.prod(source.shape)})",
-                    *source.domain(view_coordinates(coords)),
+                    *domain,
                 )
 
             # A singleton-only view of a staged tile (or of a cheap view of
@@ -1426,7 +1403,9 @@ class FragmentCompiler(
                 shape,
                 fake.dtype,
                 lambda coords: source.read(
-                    self.coordinate_locals(view_coordinates(coords))
+                    self.coordinate_locals(
+                        self.source_coordinates(coords, shape, source.shape)
+                    )
                 ),
                 source.resident,
                 (source,),

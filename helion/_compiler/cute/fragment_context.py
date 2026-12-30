@@ -16,6 +16,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from dataclasses import field
 import functools
+from itertools import pairwise
 import math
 import operator
 from types import MappingProxyType
@@ -1443,6 +1444,51 @@ class FragmentContext:
             "0" if size == 1 else f"(({index}) // {math.prod(shape[i + 1 :])} % {size})"
             for i, size in enumerate(shape)
         )
+
+    @classmethod
+    def source_coordinates(
+        cls, coords: tuple[str, ...], shape: tuple[int, ...], source: tuple[int, ...]
+    ) -> tuple[str, ...]:
+        """Where a tile of shape *source* holds the element that its view as *shape*
+        has at *coords*.
+
+        Each run of dims that the view splits or merges maps by itself, and the
+        others pass through: ``[32, 1024]`` as ``[32, 4, 256]`` reads
+        ``tile[i, j * 256 + k]``.  By way of one index for the whole tile, ``flat =
+        i * 1024 + j * 256 + k`` and ``tile[flat // 1024 % 32, flat % 1024]``, a sum
+        over ``k`` took more than twice as long: each load had a compare and a
+        select of its own, for the sign of ``flat``.
+        """
+        result = ["0"] * len(source)
+        dims = [i for i, size in enumerate(source) if size != 1]
+        view_dims = [i for i, size in enumerate(shape) if size != 1]
+        if [source[i] for i in dims] == [shape[i] for i in view_dims]:
+            # Also in a tile without elements, whose index the flat form below
+            # divides by 0: a dot reads from it which elements it owns.
+            for dim, view_dim in zip(dims, view_dims, strict=True):
+                result[dim] = coords[view_dim]
+            return tuple(result)
+        if 0 in source or math.prod(source) != math.prod(shape):
+            return cls.coordinates(cls.flatten(coords, shape), source)
+        # A run ends where the first dims of both shapes hold as many elements.
+        ends, view_ends = (
+            [math.prod(sizes[: i + 1]) for i in range(len(sizes))]
+            for sizes in (source, shape)
+        )
+        for start, stop in pairwise(sorted({1, *ends} & {1, *view_ends})):
+            run = [i for i in dims if start < ends[i] <= stop]
+            view_run = [i for i in view_dims if start < view_ends[i] <= stop]
+            index = coords[view_run[0]]
+            if len(view_run) > 1:
+                parts = tuple(coords[i] for i in view_run)
+                index = f"({cls.flatten(parts, tuple(shape[i] for i in view_run))})"
+            if len(run) == 1:
+                result[run[0]] = index
+                continue
+            sizes = tuple(source[i] for i in run)
+            for i, coord in zip(run, cls.coordinates(index, sizes), strict=True):
+                result[i] = coord
+        return tuple(result)
 
     @classmethod
     def walk_coordinates(
