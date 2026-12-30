@@ -996,10 +996,10 @@ def _outer_trace_slice(
 ) -> tuple[torch.Tensor, ...]:
     """Arguments ``(x, b, out)`` with ``x`` a slice ``whole[1:]`` of a
     FakeTensor of another FakeTensorMode with dynamic sizes, as Dynamo hands
-    one in under ``dynamic=True``: its first size is ``s0 - 1``, whose symbol
-    no host name holds.  ``out`` is a tensor like ``x``, or with
-    ``static_out`` a 5 x 8 tensor of static sizes, one row longer than ``x``
-    and with no size that names ``s0`` (``whole`` itself would)."""
+    one in under ``dynamic=True``: its first size is ``s0 - 1`` there, and
+    one symbol of its own in the bind, which ``x.size(0)`` names.  ``out`` is
+    a tensor like ``x``, or with ``static_out`` a 5 x 8 tensor of static
+    sizes, one row longer than ``x``."""
     mode = FakeTensorMode(shape_env=ShapeEnv(), static_shapes=False)
     whole = mode.from_tensor(
         torch.zeros(5, 8),
@@ -1028,8 +1028,7 @@ def test_number_without_a_host_name_in_the_root_loop_call_is_refused_by_codegen(
     # in a starred tuple, and a step that the config leaves holding an item.
     # The argument named is the one whose number has no name, also where an
     # earlier argument holds the same symbol under a host name: the step
-    # beside a begin that a host variable holds, a slice's end beside its
-    # size.
+    # beside a begin that a host variable holds.
     @helion.kernel(backend=_get_backend(), static_shapes=True)
     def tile_bound(x, b, out):
         for tile in hl.tile(b[0].item()):
@@ -1062,11 +1061,6 @@ def test_number_without_a_host_name_in_the_root_loop_call_is_refused_by_codegen(
         m = b[0].item() + 1
         for i in hl.grid(m, 32, m + 1):
             out[i] = x[i] + 1
-
-    @helion.kernel(backend=_get_backend(), static_shapes=False)
-    def beside_a_sliced_size(x, b, out):
-        for tile in hl.tile(x.size(0), x.size(0) + 1):
-            out[tile, :] = x[tile, :] + 1
 
     @helion.kernel(backend=_get_backend(), static_shapes=True)
     def gated_step(x, b, out):
@@ -1121,11 +1115,6 @@ def test_number_without_a_host_name_in_the_root_loop_call_is_refused_by_codegen(
             ),
         ),
         (beside_a_held_begin, args, expected("grid", "m + 1", "is", "m + 1", "<name>")),
-        (
-            beside_a_sliced_size,
-            _outer_trace_slice(b),
-            expected("tile", "x.size(0) + 1", "is", "x.size(0) + 1", "<name>"),
-        ),
     ):
         with cpu_render_target():
             bound = cpu_bind(kernel, kernel_args)
@@ -1248,13 +1237,12 @@ def test_number_held_by_a_host_variable_generates_code():
 def test_root_loop_numbers_that_code_generation_can_name_are_not_refused():
     # An item in a branch that type propagation drops leaves the bound a
     # literal or a size; a slice's size from an outer trace (Dynamo under
-    # dynamic=True) is ``s0 - 1``, whose symbol no host name holds but whose
-    # whole expression the argument's size does.  A stride that the loop
-    # body reads too has the origin that device IR records for the body's
-    # read; an hl.specialize after the loop makes a step of 1 (the config's
-    # gate=0 that removes an item: the refusal test).  The slice's end that
-    # the refusal names compiles once a host variable holds it, and is
-    # refused written inline, with an `out` whose sizes name no symbol.
+    # dynamic=True, where it is ``s0 - 1``) is one symbol in the bind, which
+    # the argument's size names, so the slice's end ``x.size(0) + 1``
+    # compiles held by a host variable and written inline.  A stride that
+    # the loop body reads too has the origin that device IR records for the
+    # body's read; an hl.specialize after the loop makes a step of 1 (the
+    # config's gate=0 that removes an item: the refusal test).
     @helion.kernel(backend=_get_backend(), static_shapes=False)
     def stride_read_by_the_body(x, out):
         for tile in hl.tile(x.stride(0)):
@@ -1313,15 +1301,12 @@ def test_root_loop_numbers_that_code_generation_can_name_are_not_refused():
             source = bound.to_code(bound.config_spec.default_config())
         assert "_launcher(" in source
 
-    with cpu_render_target():
-        bound = cpu_bind(sliced_end_inline, _outer_trace_slice(b, static_out=True))
-        with pytest.raises(
-            helion.exc.InvalidAPIUsage, match=re.escape("argument `x.size(0) + 1`")
-        ):
-            bound.to_code(bound.config_spec.default_config())
-        bound = cpu_bind(sliced_end_held, _outer_trace_slice(b, static_out=True))
-        source = bound.to_code(bound.config_spec.default_config())
-    assert "_launcher(" in source
+    for kernel in (sliced_end_inline, sliced_end_held):
+        with cpu_render_target():
+            bound = cpu_bind(kernel, _outer_trace_slice(b, static_out=True))
+            source = bound.to_code(bound.config_spec.default_config())
+        assert "_launcher(" in source
+        assert "x.size(0) + 1" in source
 
 
 @skipUnlessBackends(["triton", "cute"])
