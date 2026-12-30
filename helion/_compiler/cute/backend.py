@@ -3755,6 +3755,7 @@ class CuteBackend(Backend):
         from .autotune.heuristics import CuteCollectiveMatmulHeuristic
         from .autotune.heuristics import postprocess_seed_configs
         from .autotune.heuristics.cute_matmul_lead_seeds import mark_matmul_lead_seeds
+        from .autotune.heuristics.cute_registered_ranges import keep_registered_ranges
         from .pdl_ops import config_conflicts_with_required_owner
         from .scalar_fragment_assertion import requires_assertion_owner
 
@@ -3788,14 +3789,14 @@ class CuteBackend(Backend):
         configs = CuteCollectiveMatmulHeuristic.withhold_unproved_gathered_seeds(
             env, device_ir, configs
         )
-        # The list and the promoted default are final here (the filters above
-        # can drop seeds and the default, and the grouped offset pair's tag
-        # replaces the seeds it marks): which of the matmul lists' seeds
-        # lead.  (A seed that the heuristics' postprocessing names as it
-        # appends it, the two-group GELU seed, was named ahead of the
-        # filters.)
+        # No later step filters out a seed or the promoted default (those above
+        # can, and the grouped offset pair's tag replaces the seeds it marks):
+        # which of the matmul lists' seeds lead.  (A seed that the heuristics'
+        # postprocessing names as it appends it, the two-group GELU seed, was
+        # named ahead of the filters.)
         mark_matmul_lead_seeds(env, device_ir, configs)
-        return configs
+        # This one shortens blocks, those of the lead seeds and the default, too.
+        return keep_registered_ranges(spec, configs)
 
     def register_coverage_groups(
         self, env: CompileEnvironment, device_ir: DeviceIR
