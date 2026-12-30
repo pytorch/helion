@@ -1037,6 +1037,9 @@ def _vectorize_affine_tile_lanes(s: _DeviceBodyState) -> None:
             predicated_tensors=predicated_tensors,
             moved=moved,
             fixed_bases=fixed_bases,
+            # As the packets above: a loop with ``mul.rn`` loaded single elements, at
+            # any address.
+            rounded_products=fixed_bases,
         )
     else:
         s.kernel_body = vectorize_affine_tile_lanes(
@@ -1053,6 +1056,9 @@ def _vectorize_affine_tile_lanes(s: _DeviceBodyState) -> None:
             predicated_tensors=predicated_tensors,
             moved=moved,
             fixed_bases=fixed_bases,
+            # As the packets above: a loop with ``mul.rn`` loaded single elements, at
+            # any address.
+            rounded_products=fixed_bases,
         )
 
 

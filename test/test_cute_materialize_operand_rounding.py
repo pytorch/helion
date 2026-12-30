@@ -16,11 +16,12 @@ from test.test_cute_materialize_operand import _reference
 import helion
 from helion._compiler.cute import target_facts
 from helion._compiler.cute.state import cute_env_state
+from helion._testing import skipIfNotCUDA
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_target
 import helion.language as hl
 
-pytestmark = skipUnlessBackends(["cute"])
+pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
 
 CUDA_DEVICE = "cuda"
 
@@ -205,11 +206,15 @@ def test_vectorized_materialization_keeps_separate_fp32_products(
         }
     )
     stages = _stage_sources(bound.to_code(config))
-    assert "cutlass.range_constexpr(8)" in stages[0]
-    assert stages[0].count("mul.rn.f32") == 2
+    # Each lane rounds both products, in packets and past the last whole packet.
+    packets, elements = stages[0].split("_cute_store_u16_vec(")
+    for loop in (packets, elements):
+        assert loop.count("cutlass.range_constexpr(8)") == 1
+        assert loop.count("mul.rn.f32") == 2
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.cuda
+@skipIfNotCUDA()
 @pytest.mark.parametrize("input_dtype", (torch.bfloat16, torch.float32))
 def test_materialized_halfway_operand_is_exact_on_cuda(
     input_dtype: torch.dtype,
