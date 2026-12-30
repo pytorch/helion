@@ -1003,10 +1003,6 @@ def _keyword(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
     return torch.add(left, right, alpha=0)
 
 
-def _positional(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
-    return torch.ops.aten.sub.Scalar(left + right, 1, 3)
-
-
 def _number(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
     return torch.where(left * 4 == 0, right, left)
 
@@ -1039,8 +1035,6 @@ def _scan_across_warps(
     for tile in hl.tile(x.size(0)):
         if form == "a keyword":
             out[tile] = hl.associative_scan(_keyword, x[tile], dim=0)
-        elif form == "a positional alpha":
-            out[tile] = hl.associative_scan(_positional, x[tile], dim=0)
         elif form == "a Python number":
             out[tile] = hl.associative_scan(_number, x[tile], dim=0)
         elif form == "two element types":
@@ -1247,7 +1241,7 @@ class _Cell:
     lacks: str | None = None
     config: dict[str, Any] = dataclasses.field(default_factory=dict)
     index64: bool = False
-    error: type[Exception] | tuple[type[Exception], ...] = exc.BackendUnsupported
+    error: type[Exception] = exc.BackendUnsupported
     barriers: int | None = None
 
 
@@ -2452,89 +2446,54 @@ _CELLS = [
         holds=_TOTAL_TAKES_ITS_TYPE,
         config=_FOUR_WARPS,
     ),
-    # It is taken only with a combine function that is emitted as the kernel
-    # wrote it.  The combine emitter drops a keyword: ``torch.add(a, b,
-    # alpha=0)`` would run as ``a + b``.
+    # What the combine function passes to its calls does not matter
+    # (``torch.add(a, b, alpha=0)`` is emitted with its keyword), but its
+    # ``torch.where`` is no form of the kernel's list.
     _Cell(
         _A_SCAN,
         "a keyword of the combine function",
         _scan_across_warps,
         _scan("a keyword"),
-        refused=r"combine function passes a keyword argument \(alpha\)",
+        holds=_TOTAL_TAKES_ITS_TYPE,
         config=_FOUR_WARPS,
     ),
-    # ``alpha`` by position: on PyTorch releases the call fails where the
-    # combine function is traced, for every element type and on every
-    # backend.  PyTorch nightly traces it, and the backend refuses it as a
-    # combine function that takes a Python number, the only kind ``alpha``
-    # can be.  Either way the kernel does not compile.
-    _Cell(
-        _A_SCAN,
-        "alpha by position",
-        _scan_across_warps,
-        _scan("a positional alpha"),
-        refused=(
-            "takes 3 positional arguments but 4 were given"
-            "|combine function takes a Python number"
-        ),
-        config=_FOUR_WARPS,
-        error=(TypeError, exc.BackendUnsupported),
-    ),
-    # The DSL gives ``a * 4`` the type of the number and compares 256 with 0
-    # where PyTorch has wrapped the product.
-    _Cell(
-        _A_SCAN,
-        "a Python number in the combine function",
-        _scan_across_warps,
-        _scan("a Python number"),
-        refused="combine function takes a Python number",
-        config=_FOUR_WARPS,
-    ),
-    # ``a == a.to(torch.int8)`` compares int16 values in PyTorch, which keeps
-    # 255 apart from -1; the emitted comparison leaves the two types to the
-    # DSL.
-    _Cell(
-        _A_SCAN,
-        "operands of two element types in the combine function",
-        _scan_across_warps,
-        _scan("two element types"),
-        refused=r"takes operands of different element types \(torch\.int8 and "
-        r"torch\.uint8\)",
-        config=_FOUR_WARPS,
-    ),
-    # Generated code has ``cutlass.Uint64`` for ``torch.uint64``, which
-    # wraps as PyTorch does; the combine's ``torch.where`` is no form of the
-    # kernel's list.
-    _Cell(
-        _A_SCAN,
-        "a value through torch.uint64 in the combine function",
-        _scan_across_warps,
-        _scan("a value through uint64"),
-        refused=r"torch\.where in a kernel that scans unsigned elements across "
-        r"warps",
-        config=_FOUR_WARPS,
-    ),
-    # ``lhs if lhs > rhs else rhs`` drops a NaN on its left.
-    _Cell(
-        _A_SCAN,
-        "the maximum of a floating-point stream beside it",
-        _maxima_across_warps,
-        (_BYTES, torch.zeros(1000)),
-        refused="takes the maximum or the minimum of floating-point values",
-        config=_FOUR_WARPS,
-    ),
+    *[
+        _Cell(
+            _A_SCAN,
+            fact,
+            _scan_across_warps,
+            _scan(form),
+            refused=r"torch\.where in a kernel that scans unsigned elements across "
+            r"warps",
+            config=_FOUR_WARPS,
+        )
+        for fact, form in (
+            ("a Python number in the combine function", "a Python number"),
+            (
+                "operands of two element types in the combine function",
+                "two element types",
+            ),
+            (
+                "a value through torch.uint64 in the combine function",
+                "a value through uint64",
+            ),
+        )
+    ],
     # Anything else in its kernel is refused by its name: a scan of several
     # streams (at the scan, whose input they are), an ``extra_mask`` or a
     # number at a load or a store, arithmetic in the device loop, a second
     # scan.
-    _Cell(
-        _A_SCAN,
-        "a stream of 32-bit integers beside it in one scan",
-        _maxima_across_warps,
-        (_BYTES, _WORDS),
-        refused=_at_the_scan(_A_TUPLE_FOR_A_SCAN),
-        config=_FOUR_WARPS,
-    ),
+    *[
+        _Cell(
+            _A_SCAN,
+            f"a stream of 32-bit {kind} beside it in one scan",
+            _maxima_across_warps,
+            (_BYTES, words),
+            refused=_at_the_scan(_A_TUPLE_FOR_A_SCAN),
+            config=_FOUR_WARPS,
+        )
+        for kind, words in (("integers", _WORDS), ("floats", torch.zeros(1000)))
+    ],
     *[
         _Cell(
             _A_SCAN,
@@ -2806,7 +2765,7 @@ _CELLS = [
                 fact,
                 _scan_across_warps,
                 _scan(form),
-                holds="scan_combine",
+                holds="scan_peer",
                 lacks="scan_smem",
                 config={"block_sizes": [32], "num_threads": [32]},
             ),

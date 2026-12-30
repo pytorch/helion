@@ -1080,23 +1080,7 @@ class Config(Mapping[str, object]):
                 under ``static_shapes=False`` every scan folds its warp
                 totals: the autotuner does not name the option for such a
                 kernel, and a value given for it, an override included,
-                changes nothing. A scan whose combine graph passes a
-                keyword argument to a call (``torch.add(a, b, alpha=2)``;
-                ``alpha=1``, the call's default, leaves none there and is
-                the plain sum, which takes the warp scan),
-                takes a Python number as an operand, takes tensor operands
-                of different element types, takes the maximum or the
-                minimum of floating-point values, or holds a value of an
-                element type that generated code spells as another type
-                (``torch.uint64``, the signed integer of its width there:
-                a scan of such elements, or a function that computes one)
-                folds its totals under every config too: the backend does
-                not run such a function as the kernel wrote it, so only the
-                grouping the scan had gives the values it gave. A scan of
-                unsigned elements (``uint8``, ``uint32``, and the packed
-                ``float4_e2m1fn_x2``, which generated code stores as
-                ``Uint8``) over more than one warp with such a combine
-                function is refused instead, whatever the option.
+                changes nothing.
             cute_mixed_tile_order: Run the tiles of a flat grid
                 (``pid_type="flat"``, no L2 grouping) in a mixed order. Block
                 ``b`` otherwise runs tile ``b``; where blocks start in the

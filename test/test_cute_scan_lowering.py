@@ -178,6 +178,17 @@ def _flat_cumsum(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _nothing(left: torch.Tensor, right: torch.Tensor) -> int:
+    return 0
+
+
+def _flat_scan_to_nothing(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = hl.associative_scan(_nothing, x[tile], dim=0)
+    return out
+
+
 def _flat_running_max(x: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(x)
     for tile in hl.tile(x.size(0)):
@@ -396,9 +407,11 @@ def test_lane_loop_scan_inlines_tuple_combine() -> None:
     )
     # ``where(left_idx == right_idx, left + right, right)`` on the carried
     # prefix (``scan_prev*``) and the incoming element (``scan_value*``).
-    assert "scan_combine = scan_prev_1 == scan_value_1" in body
-    assert "scan_combine_1 = scan_prev + scan_value" in body
-    assert "scan_combine_2 = scan_combine_1 if scan_combine else scan_value" in body
+    (same,) = re.findall(r"(\w+) = operator\.eq\(scan_prev_1, scan_value_1\)", body)
+    (total,) = re.findall(r"(\w+) = scan_prev \+ scan_value$", body, re.MULTILINE)
+    assert (
+        f" = cutlass.Float32({total}) if {same} else cutlass.Float32(scan_value)"
+    ) in body
     # The second stream (segment index) is passed through and carried too.
     assert "scan_carry_1[scan_slot] = scan_out_1" in body
 
@@ -427,6 +440,15 @@ def test_thread_split_scan_emits_warp_shuffle_scan() -> None:
     assert re.search(r"cute\.arch\.shuffle_sync\(scan_out\w*, 31\)", body)
     assert "scan_rest = cutlass.Int32(synthetic_lane_1) != cutlass.Int32(0)" in body
     assert "sync_threads" not in body
+
+
+def test_a_combine_function_may_return_a_number() -> None:
+    """It takes the scan's dtype, in a warp scan and where a thread folds the row."""
+    x = torch.zeros(64, device=CPU_DEVICE)
+    body = _codegen(_flat_scan_to_nothing, (x,), block_sizes=[32], num_threads=[32])
+    assert "scan_out = cutlass.Float32(0) if scan_lane >= 1 else scan_value" in body
+    body = _codegen(_flat_scan_to_nothing, (x,), block_sizes=[32], num_threads=[4])
+    assert "scan_next = cutlass.Float32(0) if scan_include and" in body
 
 
 def test_thread_split_single_chunk_has_no_carry() -> None:
@@ -500,10 +522,10 @@ def test_serial_fallback_casts_a_combine_result_back_to_its_stream() -> None:
     x = torch.zeros(4096, 128, dtype=torch.float16, device=CPU_DEVICE)
     body = _codegen(_fp16_column_scan, (x,), **config)
     assert _SERIAL_RESCAN in body
-    assert re.search(r"scan_next = cutlass\.Float16\(scan_combine_\d+\) if", body)
+    assert re.search(r"scan_next = cutlass\.Float16\(\w+\) if", body)
     body = _codegen(_segment_scan, _segment_args(), **config)
     assert _SERIAL_RESCAN in body
-    assert re.search(r"scan_next = scan_combine_\d+ if", body)
+    assert re.search(r"scan_next = \w+ if", body)
 
 
 def test_a_reloaded_total_of_unsigned_elements_takes_its_type_back() -> None:

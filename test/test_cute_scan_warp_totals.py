@@ -14,10 +14,6 @@ matrix multiply (``open_scan_warp_totals``; the configs of a kernel with
 one name nothing, and a kernel without static shapes folds in every case);
 one with a floating-point value, among its streams or inside its combine,
 keeps the fold, so a saved config renders the rounding it was tuned with.
-A scan whose combine function the backend does not emit as the kernel wrote
-it (``scan_ops._combine_emitted_as_written``) folds under every config,
-the knob named or not: the emitted function is another one, and only the
-grouping the scan had gives the values it gave.
 The GPU numerics are at the end of the module.
 """
 
@@ -291,7 +287,7 @@ def test_the_knob_scans_the_warp_totals_instead_of_folding_them() -> None:
     assert "scan_total = cute.arch.shuffle_sync(scan_out_6, 3)" in scan
     assert "scan_pre_valid = scan_tot_position > 0" in scan
     # The warp's own elements take the prefix as they take the fold's.
-    assert "scan_combine_7 = scan_pre + scan_out_4" in scan
+    assert " = scan_pre + scan_out_4\n" in scan
 
 
 def test_a_config_without_the_knob_scans_the_totals_of_an_integer_scan() -> None:
@@ -420,8 +416,8 @@ def test_a_tuple_scan_shuffles_every_stream_of_the_totals() -> None:
     # Two streams: five steps over the warp's elements, two over its totals.
     assert _shuffles(scan) == 2 * (5 + 2)
     # The combine keeps its operand order: the earlier total on the left.
-    assert "scan_combine_15 = scan_tot_peer_1 == scan_tot_1" in scan
-    assert "scan_combine_16 = scan_tot_peer + scan_tot" in scan
+    assert " = operator.eq(scan_tot_peer_1, scan_tot_1)\n" in scan
+    assert " = scan_tot_peer + scan_tot\n" in scan
     assert _shuffles(scan, "") == 4
 
 
@@ -431,9 +427,8 @@ def test_a_chunked_scan_carries_the_scanned_group_total() -> None:
     assert _FOLD in fold and _FOLD not in scan
     assert "scan_total = cute.arch.shuffle_sync(scan_out_10, 1)" in scan
     # The carry into the next chunk merges the same names either way.
-    carry = "scan_combine_25 = scan_prev + scan_total"
-    assert carry in scan
-    assert carry.replace("_25", "_28") in fold
+    carry = " = scan_prev + scan_total\n"
+    assert carry in scan and carry in fold
 
 
 @pytest.mark.parametrize("knob", [None, False])
@@ -573,6 +568,10 @@ def _two_types(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
     return torch.where(left == left.to(torch.int8), right, left)
 
 
+def _last(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
+    return right
+
+
 def _through_uint64(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
     # The sum, in PyTorch: no unsigned value is below zero.
     nonnegative = left.to(torch.uint64).double() >= (left - left).double()
@@ -597,6 +596,8 @@ def _scan_of_fn(
             out[lane] = hl.associative_scan(_number, x[lane], dim=0)
         elif combine == "a value through uint64":
             out[lane] = hl.associative_scan(_through_uint64, x[lane], dim=0)
+        elif combine == "the last":
+            out[lane] = hl.associative_scan(_last, x[lane], dim=0)
         else:
             out[lane] = hl.associative_scan(_two_types, x[lane], dim=0)
     return out
@@ -663,25 +664,21 @@ _EXCHANGES: list[
         128,
         (_FOLDS, _FOLDS, _SCANS),
     ),
-    # A combine function the emitter does not write as the kernel wrote it
-    # is another function, and nothing says that one is associative: the
-    # fold, whatever the config names.  The emitted maximum,
-    # ``lhs if lhs > rhs else rhs``, drops a NaN on its left;
     (
         "a maximum of floating-point values",
         _scan_of,
         _elements(torch.float32, "a maximum"),
         128,
-        (_FOLDS, _FOLDS, _FOLDS),
+        (_FOLDS, _FOLDS, _SCANS),
     ),
-    # ``torch.add(a, b, alpha=2)`` is emitted as ``a + b``, without its
-    # keyword;
+    # What the combine function passes to its calls does not matter: a
+    # keyword, a number, operands of two element types;
     (
         "a keyword of the combine function",
         _scan_of,
         _elements(torch.int32, "a keyword"),
         128,
-        (_FOLDS, _FOLDS, _FOLDS),
+        (_SCANS, _FOLDS, _SCANS),
     ),
     # an alpha of 1, the call's default, leaves no keyword in the combine
     # graph: that scan is the sum of integers of the first row
@@ -693,21 +690,19 @@ _EXCHANGES: list[
         128,
         (_SCANS, _FOLDS, _SCANS),
     ),
-    # a Python number gives the emitted expression a type of its own;
     (
         "a Python number in the combine function",
         _scan_of,
         _elements(torch.int32, "a Python number"),
         128,
-        (_FOLDS, _FOLDS, _FOLDS),
+        (_SCANS, _FOLDS, _SCANS),
     ),
-    # operands of two element types are promoted by the DSL's rule;
     (
         "operands of two element types in the combine function",
         _scan_of,
         _elements(torch.int32, "two element types"),
         128,
-        (_FOLDS, _FOLDS, _FOLDS),
+        (_SCANS, _FOLDS, _SCANS),
     ),
     # A value of ``torch.uint64`` is a ``cutlass.Uint64`` in generated code,
     # for which, as for the kernel, no unsigned value is below zero: the
@@ -729,14 +724,22 @@ _EXCHANGES: list[
         128,
         (_SCANS, _FOLDS, _SCANS),
     ),
-    # With unsigned elements such a scan is refused
-    # (``scan_ops._unsigned_warp_scan_refusal``), before any exchange.
     (
         "a keyword of the combine function, unsigned elements",
         _scan_of,
         _elements(torch.uint8, "a keyword"),
         128,
-        (r"combine function passes a keyword argument \(alpha\)",) * 3,
+        (_SCANS, _FOLDS, _SCANS),
+    ),
+    # A packed ``float4_e2m1fn_x2`` value is its raw byte in generated code
+    # (``scan_ops._combine_respelled_dtypes``), and its scan is refused
+    # before any exchange.
+    (
+        "packed 4-bit floats",
+        _scan_of,
+        _elements(torch.float4_e2m1fn_x2, "the last"),
+        128,
+        (r"torch\.float4_e2m1fn_x2 as cutlass\.Uint8",) * 3,
     ),
     # The warp scan is for a kernel with static shapes.
     (
@@ -894,8 +897,7 @@ def test_the_warp_scan_of_the_totals_matches_the_reference(case: str) -> None:
         # 65 rows of a 128-row tile on 128 threads: the third warp has one
         # valid row and the fourth none.  The exchange's own line says four
         # warps scan the totals.
-        # Integers: a floating-point maximum is not emitted as the kernel
-        # wrote it and folds under every config.
+        # Negative ones: a row that is not there would win with the 0 it reads.
         x = torch.randint(-9, 0, (65, 3), generator=generator, dtype=torch.int32)
         x = x.to(DEVICE)
         out = torch.empty_like(x)

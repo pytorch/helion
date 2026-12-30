@@ -13,6 +13,7 @@ scan.
 from __future__ import annotations
 
 import re
+from typing import TYPE_CHECKING
 from typing import Any
 
 import pytest
@@ -54,6 +55,9 @@ from helion._testing.cute_scan_kernels import changed_layout_scan_case
 from helion._testing.cute_scan_kernels import pitched_scan
 import helion.language as hl
 from helion.runtime.ref_mode import is_ref_mode_enabled
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 pytest.importorskip("cutlass")
 pytest.importorskip("cutlass.cute")
@@ -176,6 +180,96 @@ def _flat_scan(x: torch.Tensor, combine: hl.constexpr) -> torch.Tensor:
             out[tile] = hl.associative_scan(torch.minimum, x[tile], dim=0)
         else:
             out[tile] = hl.associative_scan(torch.add, x[tile], dim=0)
+    return out
+
+
+def _sum_by_keyword(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
+    return torch.sub(left, right, alpha=-1)
+
+
+def _sum_less_three(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
+    """``alpha`` by position."""
+    return torch.ops.aten.sub.Scalar(left + right, 1, 3)
+
+
+def _first_off_64(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
+    """The first element that is no multiple of 64: four times a multiple is 0 in int8."""
+    return torch.where(left * 4 == 0, right, left)
+
+
+def _first_off_three_tenths(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
+    """The number is rounded to fp16, like the elements it is compared with."""
+    return torch.where(left == 0.3, right, left)
+
+
+def _first_finite(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
+    return torch.where(left == float("-inf"), right, left)
+
+
+def _first_positive(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
+    """The sum of two booleans is one of them or 1, whatever scales the second."""
+    doubled = torch.add(left > 0, left > 0, alpha=2)
+    return torch.where(doubled.int() == 1, left, right)
+
+
+def _first_outside_int8(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
+    return torch.where(left == left.to(torch.int8), right, left)
+
+
+def _sum_through_negations(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
+    return torch.neg(torch.neg(left) + torch.neg(right))
+
+
+def _zero(left: torch.Tensor, right: torch.Tensor) -> int:
+    return 0
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _flat_scan_of_calls(x: torch.Tensor, combine: hl.constexpr) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        if combine == "a keyword":
+            out[tile] = hl.associative_scan(_sum_by_keyword, x[tile], dim=0)
+        elif combine == "a position":
+            out[tile] = hl.associative_scan(_sum_less_three, x[tile], dim=0)
+        elif combine == "a product with a number":
+            out[tile] = hl.associative_scan(_first_off_64, x[tile], dim=0)
+        elif combine == "a rounded number":
+            out[tile] = hl.associative_scan(_first_off_three_tenths, x[tile], dim=0)
+        elif combine == "an infinity":
+            out[tile] = hl.associative_scan(_first_finite, x[tile], dim=0)
+        elif combine == "a scaled boolean":
+            out[tile] = hl.associative_scan(_first_positive, x[tile], dim=0)
+        else:
+            out[tile] = hl.associative_scan(_first_outside_int8, x[tile], dim=0)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _scan_of_sorted_rows(x: torch.Tensor, stream: hl.constexpr) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        values, indices = torch.sort(x[tile, :], dim=-1, descending=True)
+        if stream == "values":
+            out[tile, :] = hl.associative_scan(torch.maximum, values, dim=1)
+        elif stream == "values by a keyword":
+            out[tile, :] = hl.associative_scan(_sum_by_keyword, values, dim=1)
+        elif stream == "negated values":
+            out[tile, :] = hl.associative_scan(_sum_through_negations, values, dim=1)
+        elif stream == "a number":
+            out[tile, :] = hl.associative_scan(_zero, values, dim=1)
+        else:
+            totals = hl.associative_scan(torch.add, indices, dim=1)
+            out[tile, :] = totals.to(out.dtype)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _scan_through_int8(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        narrow = x[tile].to(torch.int8).to(torch.int32)
+        out[tile] = hl.associative_scan(torch.maximum, narrow, dim=0)
     return out
 
 
@@ -493,6 +587,121 @@ def test_a_scan_of_unsigned_elements_across_warps(
     code, out = _run(_flat_scan, (x, combine), block_sizes=[128], num_threads=[128])
     assert "scan_smem" in code
     assert torch.equal(out, expected.to(dtype))
+
+
+def _fold(
+    combine: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    x: torch.Tensor,
+    block: int,
+) -> torch.Tensor:
+    """The scan of each block of ``x``, one element after another."""
+    folded: list[torch.Tensor] = []
+    for index, value in enumerate(x.unbind()):
+        folded.append(value if index % block == 0 else combine(folded[-1], value))
+    return torch.stack(folded)
+
+
+@skipIfNotCUDA()
+@pytest.mark.parametrize(
+    ("combine", "function", "dtype", "threads"),
+    [
+        ("a keyword", _sum_by_keyword, torch.int16, 128),
+        ("a keyword", _sum_by_keyword, torch.uint8, 128),
+        ("a position", _sum_less_three, torch.int32, 128),
+        ("a product with a number", _first_off_64, torch.int8, 128),
+        ("a rounded number", _first_off_three_tenths, torch.float16, 128),
+        ("an infinity", _first_finite, torch.float32, 128),
+        ("a scaled boolean", _first_positive, torch.int32, 128),
+        # (Such a scan of unsigned elements stays inside a warp.)
+        ("two element types", _first_outside_int8, torch.uint8, 32),
+    ],
+    ids=lambda value: getattr(value, "__name__", str(value)),
+)
+def test_a_combine_function_computes_what_pytorch_computes(
+    combine: str,
+    function: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    dtype: torch.dtype,
+    threads: int,
+) -> None:
+    """Its calls run with their arguments and in the dtypes that PyTorch gives them."""
+    generator = torch.Generator().manual_seed(1)
+    x = torch.randint(-3, 4, (300,), generator=generator) * 64
+    if dtype.is_floating_point:
+        x = torch.full((300,), 0.3 if combine == "a rounded number" else -torch.inf)
+    x[70::90] = 5
+    x = x.to(dtype)
+    args = (x.to(DEVICE), combine)
+    if combine == "a position":
+        try:
+            _flat_scan_of_calls.bind(args)
+        except TypeError as error:
+            # PyTorch's releases fail to trace this call, on every backend.
+            pytest.skip(str(error))
+    code, out = _run(
+        _flat_scan_of_calls, args, block_sizes=[threads], num_threads=[threads]
+    )
+    assert ("scan_smem" in code) == (threads > 32)
+    assert torch.equal(out.cpu(), _fold(function, x, threads))
+
+
+@skipIfNotCUDA()
+@pytest.mark.parametrize("scan_totals", [False, True])
+@pytest.mark.parametrize(
+    "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64], ids=str
+)
+def test_a_running_extremum_keeps_a_nan(dtype: torch.dtype, scan_totals: bool) -> None:
+    """Four warps scan their elements and exchange their extrema, by either exchange."""
+    x = torch.randn(256, generator=torch.Generator().manual_seed(2)).to(dtype)
+    x[[40, 170]] = torch.nan
+    for combine in ("maximum", "minimum"):
+        code, out = _run(
+            _flat_scan,
+            (x.to(DEVICE), combine),
+            block_sizes=[128],
+            num_threads=[128],
+            cute_scan_warp_totals=scan_totals,
+        )
+        assert ("scan_tot_position" in code) == scan_totals and "scan_smem" in code
+        want = _fold(getattr(torch, combine), x, 128)
+        assert want.isnan().sum() == 128 - 40 + 128 - 42
+        torch.testing.assert_close(out.cpu(), want, rtol=0, atol=0, equal_nan=True)
+
+
+@skipIfNotCUDA()
+@pytest.mark.parametrize(
+    "stream",
+    ["values", "values by a keyword", "negated values", "a number", "indices"],
+)
+def test_a_scan_of_a_sorted_row_runs_its_combine_function(stream: str) -> None:
+    """Each thread sorts the row again for every position of the scan.  A NaN comes
+    first in descending order."""
+    x = torch.randperm(120, generator=torch.Generator().manual_seed(3)).view(3, 40)
+    x = x.to(torch.float32)
+    if stream == "values":
+        x[1, 7] = torch.nan
+    values, indices = torch.sort(x, dim=-1, descending=True)
+    want = {
+        "values": values[:, :1].expand_as(values),
+        "values by a keyword": values.cumsum(-1),
+        "negated values": values.cumsum(-1),
+        "a number": values * (torch.arange(40) == 0),
+        "indices": indices.cumsum(-1).to(x.dtype),
+    }[stream]
+    _, out = _run(_scan_of_sorted_rows, (x.to(DEVICE), stream))
+    torch.testing.assert_close(out.cpu(), want, rtol=0, atol=0, equal_nan=True)
+
+
+@skipIfNotCUDA()
+@pytest.mark.parametrize("threads", [4, 128])
+def test_a_scan_reads_its_elements_through_every_conversion(threads: int) -> None:
+    """The four threads read each element again: 300 is 44 in int8."""
+    x = torch.randint(-300, 301, (256,), generator=torch.Generator().manual_seed(4))
+    x = x.to(torch.int32)
+    config = {"block_sizes": [128], "num_threads": [threads]}
+    code, out = _run(_scan_through_int8, (x.to(DEVICE),), **config)
+    assert (_SERIAL_RESCAN in code) == (threads == 4)
+    narrow = x.to(torch.int8).to(torch.int32)
+    assert torch.equal(out.cpu(), _fold(torch.maximum, narrow, 128))
 
 
 @skipIfNotCUDA()

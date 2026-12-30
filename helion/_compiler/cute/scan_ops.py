@@ -81,6 +81,7 @@ from .dtypes import cute_unsigned_read
 from .view_ops import refuse_unlisted_forms
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Iterator
 
     from ..device_ir import DeviceIR
@@ -95,8 +96,6 @@ if TYPE_CHECKING:
 def _(state: CodegenState) -> ast.AST | list[ast.AST]:
     from torch.fx.node import Node
 
-    from ..ast_extension import expr_from_string
-    from ..ast_extension import statement_from_string
     from ..compile_environment import CompileEnvironment
     from ..device_ir import HelperFunctionGraphInfo
     from .indexing import CuteSortableLoad
@@ -147,7 +146,7 @@ def _(state: CodegenState) -> ast.AST | list[ast.AST]:
     input_tensor = fx_node.meta["val"]
     if dim < 0:
         dim += input_tensor.ndim
-    sorted_source: tuple[CuteSortableLoad, bool, CuteSerialAxis] | None = None
+    sorted_source: tuple[CuteSortableLoad, bool, CuteSerialAxis, int] | None = None
     if (
         isinstance(input_node, Node)
         and input_node.target is operator.getitem
@@ -155,11 +154,12 @@ def _(state: CodegenState) -> ast.AST | list[ast.AST]:
         and input_node.args[0].target
         in (torch.ops.aten.sort.default, torch.ops.aten.sort.stable)
     ):
-        sort_node = input_node.args[0]
+        sort_node, output = input_node.args[0], cast("int", input_node.args[1])
         load = sort_node.meta.get("cute_sort_load")
         descending = sort_node.meta.get("cute_sort_descending")
         if isinstance(load, CuteSortableLoad) and isinstance(descending, bool):
-            sorted_source = (load, descending, sort_node.meta["cute_sort_axis"])
+            axis = sort_node.meta["cute_sort_axis"]
+            sorted_source = (load, descending, axis, output)
     if sorted_source is None or dim != input_tensor.ndim - 1:
         # The dim-agnostic serial scan folds the combine graph over the tile's
         # block-local rows and handles tile offsets and partial-tile masks, so
@@ -177,64 +177,20 @@ def _(state: CodegenState) -> ast.AST | list[ast.AST]:
         )
         return result
 
-    op = _scan_combine_operator(helper_graph_info)
-    if op not in ("add", "max", "min", "mul"):
-        raise exc.BackendUnsupported("cute", "associative_scan combine function")
-    load, descending, axis = sorted_source
-    n_hint = axis.extent
+    load, descending, axis, output = sorted_source
+    dtype_str = CompileEnvironment.current().backend.dtype_str(input_tensor.dtype)
 
-    env = CompileEnvironment.current()
-
-    dtype_str = env.backend.dtype_str(input_tensor.dtype)
-    index_dtype = env.index_type()
-    out_pos = state.device_function.new_var("scan_out_pos")
-    scan_i = state.device_function.new_var("scan_i")
-    acc = state.device_function.new_var("scan_acc")
-    initialized = state.device_function.new_var("scan_initialized")
-    include = state.device_function.new_var("scan_include")
-    value = state.device_function.new_var("scan_value")
-
-    state.codegen.add_statement(
-        statement_from_string(f"{out_pos} = {index_dtype}({axis.position})")
-    )
-    identity = "1" if op == "mul" else "0"
-    state.codegen.add_statement(
-        statement_from_string(f"{acc} = {dtype_str}({identity})")
-    )
-    state.codegen.add_statement(statement_from_string(f"{initialized} = False"))
-    position, position_lines = _cute_serial_scan_position(
-        state, scan_i, n_hint, reverse
-    )
-
-    if op == "add":
-        combine_expr = f"{acc} + {value}"
-    elif op == "mul":
-        combine_expr = f"{acc} * {value}"
-    elif op == "max":
-        combine_expr = f"{acc} if {acc} > {value} else {value}"
-    elif op == "min":
-        combine_expr = f"{acc} if {acc} < {value} else {value}"
-    else:
-        raise AssertionError(op)
-    value_lines = _cute_sorted_value_lines(
-        state, load, axis, descending, position, value
-    )
-    include_expr = _cute_scan_include_expr(axis, position, out_pos, reverse)
-    state.codegen.add_statement(
-        statement_from_string(
-            "\n".join(
-                [
-                    f"for {scan_i} in range(cutlass.Int32(0), cutlass.Int32({n_hint}), cutlass.Int32(1)):",
-                    *position_lines,
-                    f"    {include} = {include_expr}",
-                    *value_lines,
-                    f"    {acc} = ({combine_expr}) if ({include} and {initialized}) else ({value} if {include} else {acc})",
-                    f"    {initialized} = True if {include} else {initialized}",
-                ]
-            )
+    def read(position: str, variables: list[str]) -> list[str]:
+        """The value of that rank, or its index in the row."""
+        lines, *outputs = cute_rank_sort_lines(
+            state, load, axis, descending, position, indent="    "
         )
+        return [*lines, f"    {variables[0]} = {dtype_str}({outputs[output]})"]
+
+    (result,) = _cute_serial_fold(
+        state, helper_graph_info, axis, [input_tensor.dtype], reverse, read
     )
-    return expr_from_string(acc)
+    return result
 
 
 def _cute_scan_include_expr(
@@ -271,7 +227,9 @@ def _cute_serial_scan_position(
     return position, [f"    {position} = cutlass.Int32({last}) - {step}"]
 
 
-def _cute_recover_scan_load(node: object) -> tuple[object, object] | None:
+def _cute_recover_scan_load(
+    node: object,
+) -> tuple[CuteSortableLoad, list[torch.dtype]] | None:
     """Walk back from a scan tuple-element node to its ``CuteSortableLoad``.
 
     The value stream is usually a direct ``load`` that already carries
@@ -280,23 +238,26 @@ def _cute_recover_scan_load(node: object) -> tuple[object, object] | None:
     those are pass-throughs for a per-lane scalar in CuTe, so we follow them
     back to the underlying scalar load.
 
-    Returns ``(CuteSortableLoad, load_node)`` or ``None`` if no load is found.
+    Returns the load and the dtypes that its element is converted to on the way
+    to the scan, in that order, or ``None`` if no load is found.
     """
     from torch.fx.node import Node
 
     from .indexing import CuteSortableLoad
     from .indexing import is_cute_shape_chain_target
 
-    passthrough_targets = (torch.ops.prims.convert_element_type.default,)
+    conversions: list[torch.dtype] = []
     current = node
     seen: set[Node] = set()
     while isinstance(current, Node) and current not in seen:
         seen.add(current)
         load = current.meta.get("cute_sortable_load")
         if isinstance(load, CuteSortableLoad):
-            return load, current
-        target = current.target
-        if is_cute_shape_chain_target(target) or target in passthrough_targets:
+            return load, conversions[::-1]
+        converts = current.target is torch.ops.prims.convert_element_type.default
+        if is_cute_shape_chain_target(current.target) or converts:
+            if converts:
+                conversions.append(cast("torch.dtype", current.args[1]))
             if current.args and isinstance(current.args[0], Node):
                 current = current.args[0]
                 continue
@@ -505,10 +466,16 @@ def cute_reread_index(
     return index_exprs, mask_terms
 
 
-# The extrema among the calls of a combine function that the combine
-# emitter knows.
-_COMBINE_MIN_OPS = (torch.minimum, torch.ops.aten.minimum.default)
-_COMBINE_MAX_OPS = (torch.maximum, torch.ops.aten.maximum.default)
+def _is_elementwise(target: object) -> bool:
+    """Whether an operator computes each element of its result from one element of
+    each operand, and nothing else, so from registers.  Another one, a view or a
+    reduction, may ask for the dims or the threads of a tile."""
+    return (
+        isinstance(target, torch._ops.OpOverload)
+        and torch.Tag.pointwise in target.tags
+        and torch.Tag.nondeterministic_seeded not in target.tags
+        and not target._schema.is_mutable
+    )
 
 
 def _cute_combine_result_dtypes(helper_graph_info: object) -> list[torch.dtype | None]:
@@ -535,142 +502,41 @@ def _cute_inline_combine_graph(
     right_vars: list[str],
     indent: str = "    ",
 ) -> tuple[list[str], list[str]]:
-    """Inline a tuple combine graph as CuTe scalar expressions.
+    """The combine function of a scan for one element (of each stream).
 
-    ``left_vars``/``right_vars`` are the per-lane scalar variable names holding
-    the left (accumulator) and right (incoming) tuple elements.  Returns a
-    tuple ``(body_lines, out_exprs)`` where ``body_lines`` are assignment
-    statements prefixed with ``indent`` (4 spaces by default, to be spliced
-    inside the serial scan ``for`` loop) and ``out_exprs`` are the output
-    expression strings, one per tuple element.
+    ``left_vars``/``right_vars`` are the scalar variables that hold the left
+    (accumulator) and the right (incoming) elements.  Returns the lines that
+    compute the function, each behind ``indent``, and the expressions of its
+    results.  Its calls, all elementwise, are lowered as those of the kernel
+    are, so they compute in PyTorch's dtypes, with their keywords, and keep a NaN
+    where it does.
     """
-    import operator as operator_mod
-
-    from ..compile_environment import CompileEnvironment
     from ..device_ir import HelperFunctionGraphInfo
+    from ..inductor_lowering import GraphInterpreter
 
     assert isinstance(helper_graph_info, HelperFunctionGraphInfo)
-    env = CompileEnvironment.current()
-    graph = helper_graph_info.graph
-
-    placeholders = [n for n in graph.nodes if n.op == "placeholder"]
-    num_inputs = len(placeholders)
-    assert num_inputs == len(left_vars) + len(right_vars), (
-        "combine graph arity does not match scan tuple width"
-    )
-    # Unpacked layout: (left_e0, left_e1, ..., right_e0, right_e1, ...)
-    arg_vars = [*left_vars, *right_vars]
-
-    binary_ops: dict[object, str] = {
-        operator_mod.add: "+",
-        torch.add: "+",
-        torch.ops.aten.add.Tensor: "+",
-        torch.ops.aten.add.Scalar: "+",
-        operator_mod.sub: "-",
-        torch.sub: "-",
-        torch.ops.aten.sub.Tensor: "-",
-        torch.ops.aten.sub.Scalar: "-",
-        operator_mod.mul: "*",
-        torch.mul: "*",
-        torch.ops.aten.mul.Tensor: "*",
-        torch.ops.aten.mul.Scalar: "*",
-        torch.ops.aten.eq.Tensor: "==",
-        torch.ops.aten.eq.Scalar: "==",
-        torch.ops.aten.ne.Tensor: "!=",
-        torch.ops.aten.ne.Scalar: "!=",
-        torch.ops.aten.lt.Tensor: "<",
-        torch.ops.aten.lt.Scalar: "<",
-        torch.ops.aten.gt.Tensor: ">",
-        torch.ops.aten.gt.Scalar: ">",
-        torch.ops.aten.le.Tensor: "<=",
-        torch.ops.aten.le.Scalar: "<=",
-        torch.ops.aten.ge.Tensor: ">=",
-        torch.ops.aten.ge.Scalar: ">=",
-    }
-    min_ops = _COMBINE_MIN_OPS
-    max_ops = _COMBINE_MAX_OPS
-    where_ops = (torch.where, torch.ops.aten.where.self)
-
-    env_map: dict[object, str] = dict(zip(placeholders, arg_vars, strict=True))
-
-    def operand(value: object) -> str:
-        if isinstance(value, torch.fx.Node):
-            assert value in env_map, f"unresolved combine node: {value}"
-            return env_map[value]
-        if isinstance(value, bool):
-            return "True" if value else "False"
-        if isinstance(value, (int, float)):
-            return repr(value)
-        raise exc.BackendUnsupported(
-            "cute", f"associative_scan combine operand {value!r}"
-        )
-
-    lines: list[str] = []
-
-    def emit(node: torch.fx.Node, expr: str) -> None:
-        var = state.device_function.new_var("scan_combine")
-        lines.append(f"{indent}{var} = {expr}")
-        env_map[node] = var
-
-    for node in graph.nodes:
-        if node.op in ("placeholder", "output"):
-            continue
-        if node.op != "call_function":
+    for node in helper_graph_info.graph.nodes:
+        if node.op == "call_function" and not _is_elementwise(node.target):
             raise exc.BackendUnsupported(
-                "cute", f"associative_scan combine op {node.op}"
+                "cute", f"associative_scan combine function: {node.target}"
             )
-        target = node.target
-        if target in binary_ops:
-            lhs = operand(node.args[0])
-            rhs = operand(node.args[1])
-            emit(node, f"({lhs}) {binary_ops[target]} ({rhs})")
-        elif target in where_ops:
-            cond = operand(node.args[0])
-            tval = operand(node.args[1])
-            fval = operand(node.args[2])
-            emit(node, env.backend.where_expr(cond, tval, fval))
-        elif target in min_ops:
-            lhs = operand(node.args[0])
-            rhs = operand(node.args[1])
-            emit(node, f"({lhs}) if ({lhs}) < ({rhs}) else ({rhs})")
-        elif target in max_ops:
-            lhs = operand(node.args[0])
-            rhs = operand(node.args[1])
-            emit(node, f"({lhs}) if ({lhs}) > ({rhs}) else ({rhs})")
-        elif target is torch.ops.prims.convert_element_type.default:
-            # A cast the combine function writes, or type promotion adds:
-            # ``right.float() > left.float()`` of int64 operands compares
-            # their fp32 roundings, which values 1 apart above 2**24 share.
-            # The operand's dtype goes with it: a signed value narrower than
-            # an unsigned target is widened in its own signedness first
-            # (``cute_cast_text``).
-            dtype = node.args[1]
-            assert isinstance(dtype, torch.dtype)
-            source = node.args[0]
-            converted = (
-                source.meta.get("val") if isinstance(source, torch.fx.Node) else None
-            )
-            emit(
-                node,
-                cute_cast_text(
-                    operand(source),
-                    env.backend.dtype_str(dtype),
-                    converted.dtype if isinstance(converted, torch.Tensor) else None,
-                ),
-            )
-        else:
-            raise exc.BackendUnsupported(
-                "cute", f"associative_scan combine function: {target}"
-            )
-
-    output_nodes = next(n for n in graph.nodes if n.op == "output")
-    outputs = output_nodes.args[0]
-    # A scalar (single-tensor) combine graph returns one value directly; a tuple
-    # combine graph returns a tuple/list.  Normalize to a list of outputs.
-    if not isinstance(outputs, (tuple, list)):
-        outputs = [outputs]
-    out_exprs = [operand(o) for o in outputs]
-    return lines, out_exprs
+    # The streams' left elements are the function's first arguments.
+    arguments = [ast.Name(name, ast.Load()) for name in (*left_vars, *right_vars)]
+    body: list[ast.AST] = []
+    with state.codegen.set_statements(body):
+        interpreter = GraphInterpreter(helper_graph_info.graph, state.codegen)
+        results = interpreter.run(*arguments)
+        # A scan of one tensor has a function that returns one value.
+        if not isinstance(results, (tuple, list)):
+            results = [results]
+        # One may be a Python number.
+        results = [interpreter.to_ast(result) for result in results]
+    lines = [
+        f"{indent}{line}"
+        for statement in body
+        for line in ast.unparse(statement).splitlines()
+    ]
+    return lines, [ast.unparse(result) for result in results]
 
 
 def _cute_codegen_tuple_scan(
@@ -734,10 +600,7 @@ def _cute_codegen_serial_scan(
     for the refusal of a stream that is not a load.
     """
 
-    from ..ast_extension import expr_from_string
-    from ..ast_extension import statement_from_string
     from ..compile_environment import CompileEnvironment
-    from .indexing import CuteSortableLoad
 
     # Fake-tensor metadata lives on the per-stream input nodes (the scan node
     # itself produces a tuple and may carry no ``val``).
@@ -751,86 +614,116 @@ def _cute_codegen_serial_scan(
     axis = cute_serial_axis(state, first_val, dim, "associative_scan")
 
     # Recover a scalar load per tuple element.
-    loads: list[CuteSortableLoad] = []
+    loads: list[tuple[CuteSortableLoad, list[torch.dtype]]] = []
     for node in input_nodes:
         recovered = _cute_recover_scan_load(node)
-        if recovered is None or not isinstance(recovered[0], CuteSortableLoad):
+        if recovered is None:
             raise exc.BackendUnsupported(
                 "cute",
                 "hl.associative_scan / hl.cumsum of a computed tile (not a "
                 "load): the serial fallback re-reads loads only, and the "
                 f"register scan does not apply because {parallel_declined}",
             )
-        load, _load_node = recovered
-        assert isinstance(load, CuteSortableLoad)
-        loads.append(load)
+        loads.append(recovered)
 
+    new_var = state.device_function.new_var
+
+    def read(position: str, variables: list[str]) -> list[str]:
+        """Re-load each stream at the scanned position.
+
+        The loaded element is converted to the scanned dtype as the kernel
+        converts it on the way (``x[tile].to(torch.int8).to(torch.int32)``): the
+        index stream is ``indices`` int64 but scanned as float32 after
+        ``idxs.float()``.  Each load is guarded so an out-of-range position
+        (partial final tile) reads 0 instead of faulting."""
+        lines: list[str] = []
+        for variable, (load, conversions) in zip(variables, loads, strict=True):
+            index_exprs, mask_terms = cute_reread_index(state, load, axis, position)
+            element = cute_unsigned_read(
+                f"{load.tensor_name}[{', '.join(index_exprs)}]", load.dtype
+            )
+            mask_expr = " and ".join(f"({term})" for term in mask_terms)
+            source = load.dtype
+            text = f"({element} if {mask_expr} else {env.backend.dtype_str(source)}(0))"
+            names = [new_var("scan_converted") for _ in conversions[1:]]
+            for name, dtype in zip(
+                [*names, variable], conversions or [source], strict=True
+            ):
+                type_name = env.backend.dtype_str(dtype)
+                text = (
+                    f"{type_name}({text})"
+                    if dtype == source
+                    else cute_cast_text(text, type_name, source)
+                )
+                lines.append(f"    {name} = {text}")
+                text, source = name, dtype
+        return lines
+
+    return _cute_serial_fold(
+        state, helper_graph_info, axis, [val.dtype for val in vals], reverse, read
+    )
+
+
+def _cute_serial_fold(
+    state: CodegenState,
+    helper_graph_info: object,
+    axis: CuteSerialAxis,
+    dtypes: list[torch.dtype],
+    reverse: bool,
+    read: Callable[[str, list[str]], list[str]],
+) -> list[ast.AST]:
+    """A loop in which every thread folds the elements along ``axis`` up to its
+    own, one accumulator for each scanned stream (of ``dtypes``).
+
+    ``read`` gives the statements, indented for the loop, that assign the
+    elements at a position to the variables it is given.  Returns the
+    accumulators."""
+    from ..ast_extension import expr_from_string
+    from ..ast_extension import statement_from_string
+    from ..compile_environment import CompileEnvironment
+
+    env = CompileEnvironment.current()
     index_dtype = env.index_type()
     out_pos = state.device_function.new_var("scan_out_pos")
     scan_i = state.device_function.new_var("scan_i")
     include = state.device_function.new_var("scan_include")
     initialized = state.device_function.new_var("scan_initialized")
 
-    acc_vars = [state.device_function.new_var("scan_acc") for _ in loads]
-    value_vars = [state.device_function.new_var("scan_value") for _ in loads]
+    acc_vars = [state.device_function.new_var("scan_acc") for _ in dtypes]
+    value_vars = [state.device_function.new_var("scan_value") for _ in dtypes]
 
     state.codegen.add_statement(
         statement_from_string(f"{out_pos} = {index_dtype}({axis.position})")
     )
-    for acc_var, val in zip(acc_vars, vals, strict=True):
-        dtype_str = env.backend.dtype_str(val.dtype)
+    for acc_var, dtype in zip(acc_vars, dtypes, strict=True):
         state.codegen.add_statement(
-            statement_from_string(f"{acc_var} = {dtype_str}(0)")
+            statement_from_string(f"{acc_var} = {env.backend.dtype_str(dtype)}(0)")
         )
     state.codegen.add_statement(statement_from_string(f"{initialized} = False"))
     position, position_lines = _cute_serial_scan_position(
         state, scan_i, axis.extent, reverse
     )
-
-    # Per-iteration value loads (re-load each stream at the scanned position).
-    # Cast each loaded scalar to the *scanned* element dtype (``vals[i].dtype``):
-    # the recovered load may have a different storage dtype than the value
-    # entering the scan (e.g. the index stream is ``indices`` int64 but scanned
-    # as float32 after ``idxs.float()``).  That conversion is the load's dtype
-    # to the scanned one, as ``.to`` writes it (``cute_cast_text``): a signed
-    # element that is narrower than an unsigned scanned dtype is not
-    # zero-extended.  Each load is guarded so an
-    # out-of-range position (partial final tile) reads 0 instead of faulting.
-    value_lines: list[str] = []
-    for val_var, load, val in zip(value_vars, loads, vals, strict=True):
-        scan_dtype_str = env.backend.dtype_str(val.dtype)
-        load_dtype_str = env.backend.dtype_str(load.dtype)
-        index_exprs, mask_terms = cute_reread_index(state, load, axis, position)
-        load_expr = cute_unsigned_read(
-            f"{load.tensor_name}[{', '.join(index_exprs)}]", load.dtype
-        )
-        mask_expr = " and ".join(f"({term})" for term in mask_terms)
-        load_expr = f"({load_expr} if {mask_expr} else {load_dtype_str}(0))"
-        if load.dtype == val.dtype:
-            scanned = f"{scan_dtype_str}({load_expr})"
-        else:
-            scanned = cute_cast_text(load_expr, scan_dtype_str, load.dtype)
-        value_lines.append(f"    {val_var} = {scanned}")
-
+    value_lines = read(position, value_vars)
     include_expr = _cute_scan_include_expr(axis, position, out_pos, reverse)
 
-    # Inline the user's combine graph (one statement per node, 4-space
-    # indented to sit inside the scan ``for`` loop).
+    # Inline the user's combine graph (4-space indented to sit inside the scan
+    # ``for`` loop).
     combine_lines, combine_exprs = _cute_inline_combine_graph(
         state, helper_graph_info, acc_vars, value_vars
     )
     # A combine that returns another dtype than its stream's (`l.float() +
-    # r.float()` of fp16 values) casts back, as the parallel scan's merge
-    # does: the loop carries each stream in its own dtype.  The cast is the
-    # result's dtype to the stream's, as ``.to`` writes it.
+    # r.float()` of fp16 values), or a Python number, casts back, as the
+    # parallel scan's merge does: the loop carries each stream in its own
+    # dtype.  The cast is the result's dtype to the stream's, as ``.to``
+    # writes it.
     combine_exprs = [
-        cute_cast_text(expr, env.backend.dtype_str(val.dtype), result)
-        if result is not None and result != val.dtype
-        else expr
-        for expr, result, val in zip(
+        expr
+        if result == dtype
+        else cute_cast_text(expr, env.backend.dtype_str(dtype), result)
+        for expr, result, dtype in zip(
             combine_exprs,
             _cute_combine_result_dtypes(helper_graph_info),
-            vals,
+            dtypes,
             strict=True,
         )
     ]
@@ -891,40 +784,6 @@ def _cute_scan_tile_base(state: CodegenState, block_id: int) -> str | None:
     return None
 
 
-def _scan_combine_operator(helper_graph_info: HelperFunctionGraphInfo) -> str:
-    import operator as operator_mod
-
-    graph = helper_graph_info.graph
-    for node in graph.nodes:
-        if node.op != "call_function":
-            continue
-        if node.target in (
-            operator_mod.add,
-            torch.add,
-            torch.ops.aten.add.Tensor,
-            torch.ops.aten.add.Scalar,
-        ):
-            return "add"
-        if node.target in (
-            operator_mod.mul,
-            torch.mul,
-            torch.ops.aten.mul.Tensor,
-            torch.ops.aten.mul.Scalar,
-        ):
-            return "mul"
-        if node.target in (
-            torch.maximum,
-            torch.ops.aten.maximum.default,
-        ):
-            return "max"
-        if node.target in (
-            torch.minimum,
-            torch.ops.aten.minimum.default,
-        ):
-            return "min"
-    raise exc.BackendUnsupported("cute", "associative_scan combine graph")
-
-
 def _combine_regroups_exactly(helper_graph_info: HelperFunctionGraphInfo) -> bool:
     """Whether a scan may combine its elements in another grouping without
     changing a bit of the result: every value of its combine graph is an
@@ -949,28 +808,6 @@ def _combine_regroups_exactly(helper_graph_info: HelperFunctionGraphInfo) -> boo
         ):
             return False
     return True
-
-
-def _combine_emitted_as_written(helper_graph_info: HelperFunctionGraphInfo) -> bool:
-    """Whether the combine emitter writes a scan's combine function as the
-    kernel wrote it, by the five facts of ``_unsigned_warp_scan_refusal``:
-    no call passes a keyword, no operand is a Python number, no call takes
-    the maximum or the minimum of floating-point values, no call takes
-    tensor operands of different element types, and no value, a stream of
-    the scan or one the function computes, has an element type that
-    generated code spells as another type.  The facts are read from the
-    combine graph: ``torch.add(a, b, alpha=1)`` leaves no keyword there
-    (the argument is the call's default) and is the plain sum.
-
-    With one of them the function the kernel runs is another one than the
-    kernel wrote (``torch.add(a, b, alpha=2)`` is emitted as ``a + b``; an
-    emitted floating-point maximum drops a NaN on its left; operands of two
-    element types are promoted by the DSL's rule, not PyTorch's; what is
-    computed from a packed fp4 value is computed on its raw byte), and
-    nothing says that one is
-    associative: only the grouping a scan has gives the values it gave.
-    """
-    return _unsigned_warp_scan_refusal(helper_graph_info) is None
 
 
 def cute_rank_sort_lines(
@@ -1076,20 +913,6 @@ def cute_rank_sort_lines(
     return statements, sorted_value, sorted_index
 
 
-def _cute_sorted_value_lines(
-    state: CodegenState,
-    load: CuteSortableLoad,
-    axis: CuteSerialAxis,
-    descending: bool,
-    out_pos: str,
-    output_var: str,
-) -> list[str]:
-    lines, sorted_value, _ = cute_rank_sort_lines(
-        state, load, axis, descending, out_pos, indent="    "
-    )
-    return [*lines, f"    {output_var} = {sorted_value}"]
-
-
 # ---------------------------------------------------------------------------
 # Register / warp-shuffle scan lowering
 # ---------------------------------------------------------------------------
@@ -1179,23 +1002,6 @@ def _cute_warp_total(stream: _CuteScanStream, slot: str) -> str:
     return cute_unsigned_buffer_read(slot, stream.dtype_str)
 
 
-def _combine_keywords(helper_graph_info: HelperFunctionGraphInfo) -> list[str]:
-    """The keyword arguments the calls of a combine function pass (``alpha``
-    of ``torch.add`` and ``torch.sub``).
-
-    The combine emitter reads the positional operands of a call and none of
-    its keywords, so a combine function with one is not emitted as written:
-    ``torch.sub(a, b, alpha=-1)`` becomes ``a - b``."""
-    return sorted(
-        {
-            keyword
-            for node in helper_graph_info.graph.nodes
-            if node.op == "call_function"
-            for keyword in node.kwargs
-        }
-    )
-
-
 def _combine_respelled_dtypes(
     helper_graph_info: HelperFunctionGraphInfo,
 ) -> list[str]:
@@ -1214,85 +1020,6 @@ def _combine_respelled_dtypes(
             and value.dtype in CUTLASS_RESPELLED_DTYPES
         }
     )
-
-
-def _unsigned_warp_scan_refusal(
-    helper_graph_info: HelperFunctionGraphInfo,
-) -> str | None:
-    """Why a scan of unsigned elements across warps is not taken with this
-    combine function, or None where it is.
-
-    Such a scan compiles only since its totals take their type back
-    (``_cute_warp_total``), so it is taken only where the combine emitter
-    emits the function as the kernel wrote it:
-
-    - no call passes a keyword (``_combine_keywords``);
-    - no operand is a Python number: the DSL gives ``a * 4`` of ``Uint8``
-      elements the type of the number, ``Int32``, where PyTorch keeps the
-      element's, so a comparison of it sees a value that PyTorch has wrapped;
-    - no call takes the maximum or the minimum of floating-point values (in
-      another stream of a tuple scan): the emitted ``lhs if lhs > rhs else
-      rhs`` drops a NaN on its left;
-    - no call takes tensor operands of different element types: the emitted
-      expression has no cast to the type PyTorch promotes the two to
-      (``int16`` for a ``uint8`` and an ``int8``) and leaves them to the
-      DSL's own rule (the condition of ``torch.where`` is no operand of
-      this kind);
-    - no value has an element type that generated code spells as another
-      type (``_combine_respelled_dtypes``): what the function computes
-      from a packed fp4 value it computes on its raw byte.
-
-    The first two leave an unsigned scan across warps no way to write a
-    factor: the refusals say what is not taken and advise nothing.
-    """
-    keywords = _combine_keywords(helper_graph_info)
-    if keywords:
-        return (
-            f"passes a keyword argument ({', '.join(keywords)}): the combine "
-            "is emitted from the positional operands of its calls, without "
-            "the keyword"
-        )
-    where_ops = (torch.where, torch.ops.aten.where.self)
-    for node in helper_graph_info.graph.nodes:
-        if node.op != "call_function":
-            continue
-        if any(isinstance(arg, (bool, int, float)) for arg in node.args):
-            return (
-                "takes a Python number: the number gives the emitted "
-                "expression its own type, where PyTorch keeps the type of "
-                "the elements"
-            )
-        operands = [
-            arg.meta["val"].dtype
-            for arg in (node.args[1:] if node.target in where_ops else node.args)
-            if isinstance(arg, torch.fx.Node)
-            and isinstance(arg.meta.get("val"), torch.Tensor)
-        ]
-        if len(set(operands)) > 1:
-            names = " and ".join(sorted({str(dtype) for dtype in operands}))
-            return (
-                f"takes operands of different element types ({names}): the "
-                "emitted expression leaves their promotion to the DSL, "
-                "where PyTorch has its own"
-            )
-        value = node.meta.get("val")
-        if (
-            node.target in (*_COMBINE_MIN_OPS, *_COMBINE_MAX_OPS)
-            and isinstance(value, torch.Tensor)
-            and value.dtype.is_floating_point
-        ):
-            return (
-                "takes the maximum or the minimum of floating-point values: "
-                "the emitted comparison drops a NaN on its left"
-            )
-    respelled = _combine_respelled_dtypes(helper_graph_info)
-    if respelled:
-        return (
-            "holds a value of an element type that generated code spells as "
-            f"another type ({', '.join(respelled)}): the emitted expression "
-            "computes in that type, where PyTorch computes in the value's own"
-        )
-    return None
 
 
 def _cute_scan_input_is_sorted(node: object) -> bool:
@@ -1956,20 +1683,20 @@ class _CuteScanEmitter:
         config without it takes the warp scan for a scan that computes in
         integers and the fold for one with a floating-point value
         (``_combine_regroups_exactly``).  A kernel without static shapes
-        folds in every case, and so does a scan whose combine function the
-        emitter does not write as the kernel wrote it
-        (``_combine_emitted_as_written``).
+        folds in every case.
         """
         if any(stream.dtype_str in CUTLASS_UNSIGNED_DTYPE_NAMES for stream in streams):
             # This scan compiles only since its totals take their type back,
             # so it is not let into what the combine emitter does not emit
             # as written: it would run another function than the kernel's.
-            refusal = _unsigned_warp_scan_refusal(self.helper_graph_info)
-            if refusal is not None:
+            respelled = _combine_respelled_dtypes(self.helper_graph_info)
+            if respelled:
                 raise exc.BackendUnsupported(
                     "cute",
-                    "a scan of unsigned elements across warps whose combine "
-                    f"function {refusal}",
+                    "a scan of unsigned elements across warps whose combine function "
+                    "holds a value of an element type that generated code spells as "
+                    f"another type ({', '.join(respelled)}): the emitted expression "
+                    "computes in that type, where PyTorch computes in the value's own",
                 )
             # Nor into a kernel that holds anything but the forms listed for
             # it (``view_ops.first_unlisted_form``).
@@ -2019,14 +1746,10 @@ class _CuteScanEmitter:
         # the totals in another grouping and gives the fold's values bit for
         # bit.  A scan with a floating-point value keeps the fold, whose
         # left-to-right rounding a config written without the knob was run
-        # with.  The warp scan is for a kernel with static shapes and for a
-        # combine function that is emitted as the kernel wrote it, which
-        # another grouping leaves associative: without either every scan
-        # folds, whatever a config names.
+        # with.  The warp scan is for a kernel with static shapes: without
+        # them every scan folds, whatever a config names.
         named = self.state.device_function.config.cute_scan_warp_totals
-        if not self.env.settings.static_shapes or not _combine_emitted_as_written(
-            self.helper_graph_info
-        ):
+        if not self.env.settings.static_shapes:
             named = False
         elif named is None:
             named = _combine_regroups_exactly(self.helper_graph_info)

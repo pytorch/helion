@@ -1687,7 +1687,9 @@ def _value_read(
     (``carried_by_its_loop``).  A branch's graph, and a loop that only
     reads the name, read the value ahead of them, whatever a later
     statement assigns.  None also for an argument of a graph that is none
-    of ``device_function``'s: what it stands for is not known."""
+    of ``device_function``'s, and for one of a combine function, which is
+    called on many elements: what it stands for is not known."""
+    from ..device_ir import HelperFunctionGraphInfo
     from ..device_ir import NodeArgsGraphInfo
 
     while True:
@@ -1705,7 +1707,9 @@ def _value_read(
                 ),
                 None,
             )
-            if not isinstance(info, NodeArgsGraphInfo):
+            if not isinstance(info, NodeArgsGraphInfo) or isinstance(
+                info, HelperFunctionGraphInfo
+            ):
                 return None
             node = info.placeholder_to_outer_arg(node)
             if carried_by_its_loop(info, node):

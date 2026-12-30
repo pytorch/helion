@@ -1505,7 +1505,7 @@ def test_a_scan_converts_its_functions_result_by_the_results_dtype(
     operand's dtype in the same way: an int8 maximum that the function
     converts to uint32 goes through ``cutlass.Int32`` in each lowering."""
     if inside:
-        pattern = r"^\s+scan_combine\w* = (cutlass\.Uint32\(.*)$"
+        pattern = r"^\s+v_\d+ = (cutlass\.Uint32\(.*)$"
     else:
         pattern = r"^\s+scan_(?:out|next)\w* = (.*?) if "
     conversions = {}
@@ -1519,7 +1519,7 @@ def test_a_scan_converts_its_functions_result_by_the_results_dtype(
             config = {**bound.config_spec.default_config().config, **overrides}
             code = bound.to_code(helion.Config(**config))
         conversions[name] = re.findall(pattern, code, re.MULTILINE)
-    converted = re.escape(conversion).replace(r"\{\}", r"scan_combine_\d+")
+    converted = re.escape(conversion).replace(r"\{\}", r"\w+")
     assert len(conversions["serial"]) == 1
     assert len(conversions["default"]) >= 3 and len(conversions["cross_warp"]) >= 3
     for texts in conversions.values():
