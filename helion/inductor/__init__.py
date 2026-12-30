@@ -74,6 +74,7 @@ from .codegen.overrides import HelionOverrides
 from .codegen.overrides import HelionPrinter
 from .codegen.scheduling import HelionScheduling
 from .codegen.scheduling import Unsupported
+from .codegen.scheduling import register_foreach
 from .dynamo import dynamo_backend
 from .fx_passes.explicit_casts import register_explicit_casts
 from .fx_passes.post_grad import HelionPostGradPass
@@ -109,7 +110,8 @@ def _register() -> None:
     options' "helion." namespace, which puts it in the FX graph cache key,
     HelionPostGradPass as the CUDA custom backend pass, after any registered
     before it, HelionPostGradPrePass as a post-grad custom pre-pass, after any
-    set before it, the decomposition of fx_passes.explicit_casts and the user
+    set before it, codegen.scheduling.GroupForeach as Inductor's post-fusion pass
+    unless there is one, the decomposition of fx_passes.explicit_casts and the user
     lowerings of helion.inductor.lowering (both inert outside the compiles
     helion.inductor serves; see there). Under
     cuda_backend "helion", MPS kernels are Helion's too where helion.backend
@@ -119,6 +121,7 @@ def _register() -> None:
     register_bmm()
     register_lowerings()
     register_pre_pass()
+    register_foreach()
     register_explicit_casts()
     common.custom_backend_codegen_configs["helion"] = cast("ConfigModule", config)
     common.init_backend_registration()

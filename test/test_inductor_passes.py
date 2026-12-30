@@ -6,6 +6,7 @@ import functools
 import importlib.metadata
 import os
 import pathlib
+import pickle
 import re
 import subprocess
 import sys
@@ -86,9 +87,12 @@ from helion.inductor.choices import reads_masked_parts
 from helion.inductor.choices import sum_reduced_dims
 from helion.inductor.choices import sums_16bit_reads
 from helion.inductor.codegen.kernel import partials_sum_source
+from helion.inductor.codegen.scheduling import LIST_BYTES_A_LAUNCH
+from helion.inductor.codegen.scheduling import GroupForeach
 from helion.inductor.codegen.scheduling import HelionScheduling
 from helion.inductor.codegen.scheduling import Unsupported
 from helion.inductor.codegen.scheduling import backend_ops
+from helion.inductor.codegen.scheduling import register_foreach
 from helion.inductor.fx_passes import post_grad
 from helion.inductor.fx_passes.cat_reductions import pointwise
 from helion.inductor.fx_passes.cat_reductions import split_cat_reductions
@@ -2356,6 +2360,350 @@ class TestSplitKReduction(TestCase):
                 self.assertEqual(split_k_reduction([torch.bfloat16]), "output")
         finally:
             matmul.allow_fp16_reduced_precision_reduction = saved
+
+
+@skipUnlessBackends(["cute", "triton"])
+class TestForeachLists(TestCase):
+    @staticmethod
+    def sources(fn, *args, effort="quick", **options):
+        return helion_sources(
+            fn,
+            *args,
+            backend=helion_config.backend,
+            autotune_effort=effort,
+            **options,
+        )
+
+    def test_the_loops_of_a_list_share_a_launch_and_a_block_size(self):
+        def fn(x, y, z):
+            return torch._foreach_mul(torch._foreach_add([x, y, z], 1), 2)
+
+        args = cuda_tensor(1), cuda_tensor(127), cuda_tensor(7, 19)
+        (source,) = self.sources(fn, *args)
+        self.assertIn("block_x = hl.register_block_size(133)", source)
+        # The longest first.
+        self.assertEqual(
+            re.findall(r"for tile_x in hl.tile\((\d+), block_size=block_x\):", source),
+            ["133", "127", "1"],
+        )
+
+    def test_without_a_search_each_has_a_launch(self):
+        def fn(x, y):
+            return torch._foreach_neg([x, y])
+
+        args = cuda_tensor(11), cuda_tensor(7)
+        for source in (alone := self.sources(fn, *args, effort="none")):
+            self.assertNotIn("register_block_size", source)
+        self.assertEqual(len(alone), 2)
+
+    def test_updates_in_place(self):
+        def fn(x, y):
+            torch._foreach_add_([x, y], 1)
+            return x
+
+        (source,) = self.sources(fn, cuda_tensor(64), cuda_tensor(1))
+        long, one = source.split("hl.tile(1, block_size=block_x)")
+        self.assertIn("in0[tile_x] =", long)
+        # The thread of the first element stores alone.
+        self.assertIn("= in1[0]", one)
+        self.assertIn("in1[tile_x] =", one)
+
+    def test_one_thread_stores_at_the_index_of_one_element(self):
+        def fn(x, y, i, j, w, z):
+            added = torch._foreach_add([x, y], 1)
+            w.index_put_((i,), added[0])
+            z.index_put_((j,), added[1])
+            return added
+
+        values = cuda_tensor(1), cuda_tensor(64)
+        places = [cuda_tensor(n, dtype=torch.int64) for n in (1, 64)]
+        targets = cuda_tensor(9), cuda_tensor(9)
+        (source,) = self.sources(
+            fn, *values, *places, *targets, assert_indirect_indexing=False
+        )
+        _, one = source.split("hl.tile(1, block_size=block_x)")
+        self.assertRegex(one, r"out\d\[tile_x\.index\S* \+ tmp\d+\] = tmp")
+
+    def test_conditionals_keep_their_order(self):
+        def cond(p, x):
+            branches = (lambda a: (a.sin(),)), (lambda a: (a.cos(),))
+            return torch.ops.higher_order.cond(p, *branches, (x,))[0]
+
+        def fn(p, u, v, x, y):
+            f, g = torch._foreach_add([x, y], 1)
+            first = cond(p, u)
+            second = cond(p, first + f)
+            return second, cond(p, v) + g
+
+        args = [cuda_tensor(n) for n in (64, 32, 64, 32)]
+        code = helion_output_code(
+            fn,
+            torch.tensor(True),
+            *args,
+            backend=helion_config.backend,
+            autotune_effort="quick",
+        )
+        self.assertEqual(
+            re.findall(r"# subgraph: true_graph_(\d)", code), ["0", "1", "2"]
+        )
+
+    def test_a_list_moves_few_bytes_for_each_launch_that_it_saves(self):
+        def add(*xs):
+            return torch._foreach_add(xs, 1)
+
+        def results(w, x):
+            # Too long to be computed again for each of its readers, so the loop of x
+            # stores it, too.
+            long = [
+                functools.reduce(lambda a, _: a.sin(), range(40), a) for a in (w, x)
+            ]
+            sums = [a + a.exp() + a.neg() + a.abs() + a.cos() for a in long]
+            return *torch._foreach_add(sums, 1), long[1]
+
+        def scaled(x, y, s, t):
+            return torch._foreach_mul([x, y], [s, t])
+
+        # A loop of add() loads and stores 8 bytes for each element.
+        n = LIST_BYTES_A_LAUNCH // 8
+        long = n * 3 // 4
+        for fn, lengths, expected in (
+            (add, (n - 10, 10), [[n - 10, 10]]),
+            (add, (n - 9, 10), [[n - 9], [10]]),
+            # Two launches less for three loops. Two of them would stay apart.
+            (add, (long, long - 1, n // 2), [[long, long - 1, n // 2]]),
+            # The longest loop leaves the others together.
+            (add, (3 * n, 30, 20, 10), [[3 * n], [30, 20, 10]]),
+            (add, (2 * n, 30, 20, 10), [[2 * n, 30, 20, 10]]),
+            (add, (3 * n, 2 * n, 20, 10), [[3 * n], [2 * n], [20, 10]]),
+            # 12 bytes for each element of x, whose loop stores two results.
+            (results, (long, 10), [[long, 10]]),
+            (results, (10, long), [[long], [10]]),
+            # s and t are one number each, which a loop loads once.
+            (scaled, (long, 10, 1, 1), [[long, 10]]),
+        ):
+            with self.subTest(fn=fn.__name__, lengths=lengths):
+                loops = [
+                    [int(n) for n in re.findall(r"hl.tile\((\d+)", source)]
+                    for source in self.sources(fn, *map(cuda_tensor, lengths))
+                ]
+                self.assertCountEqual(loops, expected)
+
+        # 4 bytes for each element.
+        half = [cuda_tensor(k, dtype=torch.bfloat16) for k in (2 * n - 10, 10)]
+        self.assertEqual(len(self.sources(add, *half)), 1)
+
+    def test_a_kernel_has_what_each_of_its_loops_needs_around_it(self):
+        def draw(x, y, z, w, edges):
+            # The loop of x comes first and needs randn() alone.
+            return torch._foreach_add(
+                [x, y, z, w],
+                [
+                    torch.randn_like(x),
+                    torch.randint_like(y, 0, 10),
+                    torch.rand_like(z),
+                    torch.bucketize(torch.rand_like(w), edges),
+                ],
+            )
+
+        shapes = (300, 200, 100, 50, 7)
+        (source,) = self.sources(draw, *map(cuda_tensor, shapes), fallback_random=False)
+        for name in ("rng import randn", "rng import randint64", "bucketize import"):
+            self.assertIn(f"from helion.inductor.codegen.{name}", source)
+        # HelionKernel.codegen_kernel() asks for this stream for each hl.rand().
+        self.assertEqual("cute_rng_stream" in source, helion_config.backend == "cute")
+
+    def test_an_index_into_a_dynamic_table_is_refused_by_its_name(self):
+        mode, size = symbolic_size(1000, (2, 2**24))
+        tables = cuda_tensor(size, mode=mode), cuda_tensor(2000, mode=mode)
+        places = [cuda_tensor(n, dtype=torch.int64, mode=mode) for n in (64, 32)]
+        with self.assertRaisesRegex(Exception, "Unsupported: dynamic_index"):
+            self.sources(
+                lambda x, y, i, j: torch._foreach_add([x[i], y[j]], 1),
+                *tables,
+                *places,
+                assert_indirect_indexing=False,
+            )
+
+    def test_what_the_loops_do_can_differ(self):
+        def copy(a, b, x, y):
+            torch._foreach_copy_([a, b], [x, y.sin()])
+            return a, b
+
+        dtypes = torch.bfloat16, torch.uint8, torch.float32, torch.uint8
+        lengths = 300, 200, 300, 200
+        (source,) = self.sources(
+            copy,
+            *(cuda_tensor(n, dtype=d) for n, d in zip(lengths, dtypes, strict=True)),
+        )
+        self.assertEqual(source.count("block_size=block_x"), 2)
+
+    def test_an_update_in_place_loads_its_array_once(self):
+        def fn(x, y):
+            torch._foreach_add_([x, y], 1)
+            return x, y
+
+        # 8 bytes for each element, and not 12.
+        length = LIST_BYTES_A_LAUNCH // 10
+        (source,) = self.sources(fn, cuda_tensor(length), cuda_tensor(16))
+        self.assertEqual(source.count("block_size=block_x"), 2)
+
+    def test_other_lists_and_devices_have_launches_of_their_own(self):
+        def lists(w, x, y, z):
+            return *torch._foreach_add([w, x], 1), *torch._foreach_add([y, z], 1)
+
+        def devices(w, x, y, z):
+            return torch._foreach_add([w, x, y, z], 1)
+
+        lengths = 64, 16, 32, 8
+        with FAKE_MODE:
+            two = [
+                torch.empty(n, device=f"cuda:{i // 2}") for i, n in enumerate(lengths)
+            ]
+        for fn, args in ((lists, map(cuda_tensor, lengths)), (devices, two)):
+            with self.subTest(fn=fn.__name__):
+                sources = self.sources(fn, *args)
+                self.assertEqual([s.count("hl.tile(") for s in sources], [2, 2])
+
+    def test_a_later_loop_writes_over_what_it_reads(self):
+        # The second result takes the memory of the second cumsum, which nothing
+        # reads behind this launch.
+        def fn(x, y):
+            sums = x.cumsum(0)
+            return *torch._foreach_add([sums, y.cumsum(0)], 1), sums
+
+        (source,) = self.sources(fn, cuda_tensor(64), cuda_tensor(16))
+        _, later = source.split("hl.tile(16, block_size=block_x)")
+        self.assertRegex(later, r"in_out0\[tile_x\] = ")
+
+    def test_the_copies_of_a_cat(self):
+        (source,) = self.sources(
+            lambda x, y: torch.cat([x, y]),
+            cuda_tensor(117),
+            cuda_tensor(197),
+            max_pointwise_cat_inputs=0,
+            max_complex_pointwise_cat_inputs=0,
+        )
+        self.assertEqual(source.count("block_size=block_x"), 2)
+
+    def test_fusion_comes_first(self):
+        def shared(x, y):
+            return torch._foreach_mul([x, y], [x, x])
+
+        def crossed(x, y):
+            a, b = torch._foreach_add([x, y], 1)
+            return torch._foreach_add([a, b], [b, a])
+
+        def consumer(x, y):
+            a, b = torch._foreach_add([x, y], 1)
+            return a * b
+
+        for fn in (shared, crossed, consumer):
+            with self.subTest(fn=fn.__name__):
+                (source,) = self.sources(fn, cuda_tensor(64), cuda_tensor(64))
+                self.assertEqual(source.count("hl.tile("), 1)
+                self.assertEqual(source.count("= in0[tile_x]"), 1)
+
+    def test_a_member_that_reads_another_comes_after_it(self):
+        def fn(x, y):
+            a = torch._foreach_add([x, y], 1)
+            return *a, *torch._foreach_mul([a[0].flip(0), a[1].flip(0)], 2)
+
+        first, second = self.sources(fn, cuda_tensor(64), cuda_tensor(32))
+        for source in (first, second):
+            self.assertEqual(source.count("block_size=block_x"), 2)
+
+        def one_list(x, y, v, w, z):
+            a, b = torch._foreach_mul([x, y], [v, w])
+            first = a + z
+            return first, b + first.flip(0)
+
+        apart = self.sources(one_list, *map(cuda_tensor, [64] * 5))
+        self.assertEqual(len(apart), 2)
+
+    def test_a_member_that_a_split_sum_did_not_take(self):
+        # The split of y.sum((0, 2, 3)) asks for y with its own loops, over
+        # [784, 64, 128], and then runs beside y.sum(1) without it.
+        def fn(g, x, *short):
+            y, *others = torch._foreach_mul([g, *short], [torch.sigmoid(x), *short])
+            return y, *others, y.sum((0, 2, 3)), y.sum(1)
+
+        images = [cuda_tensor(32, 56, 56, 64).permute(0, 3, 1, 2) for _ in range(2)]
+        short = map(cuda_tensor, (64, 48, 32))
+        options = {"triton.mix_order_reduction": True}
+        first, *_ = self.sources(fn, *images, *short, **options)
+        self.assertIn("for tile_x in hl.tile(6422528, block_size=block_x):", first)
+        self.assertIn("for tile_x in hl.tile(64, block_size=block_x):", first)
+
+    def test_other_kernels_keep_their_launch(self):
+        def sums(x, y):
+            return [t.sum(-1) for t in torch._foreach_add([x, y], 1)]
+
+        def broadcast(x, y, b, c):
+            return torch._foreach_add([x, y], [b, c])
+
+        def masked(x, y):
+            return torch._foreach_add([F.pad(x, (3, 5)), F.pad(y, (3, 5))], 1)
+
+        x, y, c = cuda_tensor(37, 41), cuda_tensor(21, 13), cuda_tensor(21, 13)
+        for fn, args in (
+            (sums, (x, y)),
+            (broadcast, (x, y, cuda_tensor(37, 1), c)),
+            (masked, (cuda_tensor(100), cuda_tensor(64))),
+        ):
+            with self.subTest(fn=fn.__name__):
+                apart = self.sources(fn, *args)
+                self.assertEqual(len(apart), 2)
+                self.assertNotIn("register_block_size", "".join(apart))
+
+    def test_hooks_run_after_each_kernel(self):
+        sources = self.sources(
+            lambda x, y: torch._foreach_neg([x, y]),
+            cuda_tensor(257),
+            cuda_tensor(7),
+            generate_intermediate_hooks=True,
+        )
+        self.assertEqual(len(sources), 2)
+
+    def test_the_parameters_of_a_launch_are_bounded(self):
+        def fn(*xs):
+            return torch._foreach_neg(xs)
+
+        # Two tensors for each loop, so the third has a kernel without siblings.
+        xs = [cuda_tensor(n) for n in (11, 91, 3)]
+        pair, last = self.sources(fn, *xs, combo_kernel_max_num_args=4)
+        self.assertEqual(pair.count("hl.tile("), 2)
+        self.assertNotIn("register_block_size", last)
+
+    def test_a_pass_that_is_set_keeps_its_place(self):
+        def fn(x, y):
+            return torch._foreach_neg([x, y])
+
+        args = cuda_tensor(11), cuda_tensor(7)
+        with config.patch(_post_fusion_custom_pass=lambda nodes: nodes):
+            before = config._post_fusion_custom_pass
+            register_foreach()
+            self.assertIs(config._post_fusion_custom_pass, before)
+            self.assertEqual(len(self.sources(fn, *args)), 2)
+        # A pass of the user's before the fusion does not matter.
+        with config.patch(
+            _pre_fusion_custom_pass=lambda nodes: nodes, _post_fusion_custom_pass=None
+        ):
+            register_foreach()
+            self.assertIsInstance(config._post_fusion_custom_pass, GroupForeach)
+
+    def test_the_pass_can_be_saved_and_cached(self):
+        with config.patch(_post_fusion_custom_pass=None):
+            register_foreach()
+            # Inductor caches the graphs of a pass that has a key.
+            self.assertIsNotNone(config._post_fusion_custom_pass.uuid())
+            saved = pickle.loads(config.save_config())
+            self.assertIsInstance(saved["_post_fusion_custom_pass"], GroupForeach)
+            # PyTorch's script that reproduces a failed compile sets the pass again.
+            lines = config.codegen_config().splitlines()
+            (line,) = (line for line in lines if "_post_fusion_custom_pass" in line)
+            config._post_fusion_custom_pass = None
+            exec(line, {"torch": torch})
+            self.assertIsInstance(config._post_fusion_custom_pass, GroupForeach)
 
 
 @skipUnlessBackends(["cute"])

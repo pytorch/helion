@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import itertools
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
 
 import sympy
+import torch
 from torch._inductor import config
+from torch._inductor import lowering
 from torch._inductor import metrics
 from torch._inductor.codegen.common import BackendFeature
 from torch._inductor.codegen.common import OpOverrides
@@ -16,15 +19,21 @@ from torch._inductor.codegen.simd import SIMDScheduling
 from torch._inductor.codegen.simd_kernel_features import DisableReduction
 from torch._inductor.codegen.simd_kernel_features import EnableReduction
 from torch._inductor.codegen.simd_kernel_features import NodeScheduleMarker
+from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
 from torch._inductor.codegen.triton import TritonScheduling
+from torch._inductor.custom_graph_pass import CustomSchedulerPass
+from torch._inductor.custom_graph_pass import get_hash_for_files
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.dependencies import WeakDep
 from torch._inductor.ir import ComputedBuffer
+from torch._inductor.ir import ConcatKernel
 from torch._inductor.ir import Reduction
 from torch._inductor.loop_body import MemoryUsageType
 from torch._inductor.ops_handler import OpsHandler
 from torch._inductor.scheduler import BaseSchedulerNode
+from torch._inductor.scheduler import ForeachKernelSchedulerNode
 from torch._inductor.scheduler import FusedMixOrderReductions
+from torch._inductor.scheduler import FusedSchedulerNode
 from torch._inductor.scheduler import MixOrderReduction
 from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.utils import get_fused_kernel_name
@@ -70,11 +79,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
     from collections.abc import Sequence
 
-    import torch
     from torch._inductor.codegen.multi_kernel import MultiKernel
     from torch._inductor.codegen.simd import SIMDKernel
-    from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
-    from torch._inductor.scheduler import FusedSchedulerNode
     from torch._inductor.scheduler import Scheduler
     from torch._inductor.tiling_utils import CoalesceVarAnalysis
 
@@ -84,6 +90,188 @@ if TYPE_CHECKING:
 _HAS_MATMUL_ROW_EPILOGUE = hasattr(
     SIMDScheduling, "_codegen_native_matmul_row_epilogue"
 )
+
+
+class ListLoops(ForeachKernelSchedulerNode):
+    """The loops of a torch._foreach list or of the copies of a cat that share a
+    launch (HelionScheduling.codegen_combo_kernel())."""
+
+
+# What the loops of a list may load and store for each launch that they save. A launch
+# less saves about 2 us, whatever the loops do. But the loops of a launch share a block
+# size, and that can cost a part of their time, which grows with their bytes.
+LIST_BYTES_A_LAUNCH = 32_000_000
+
+
+def is_flat(node: BaseSchedulerNode) -> bool:
+    """Whether the kernel of `node` is one loop over a single axis:
+
+        for tile_x in hl.tile(4096):
+            out0[tile_x] = in0[tile_x] + 1.5
+
+    Not for a reduction, for x[i, j] + y[j], or for a kernel with a masked part,
+    whose axis can become several loops (HelionKernel.segment_axis())."""
+    if (
+        not isinstance(node, (SchedulerNode, FusedSchedulerNode))
+        or node.is_template()
+        or node.is_extern()
+        or node.is_reduction()
+    ):
+        return False
+    nodes = [*node.get_nodes()]
+    _, (numel, _) = nodes[0].group
+    if not isinstance(numel, sympy.Integer) or masked_parts(nodes):
+        return False
+    tiling, _ = HelionScheduling.get_tiling_and_scores(nodes, numel)
+    return len(tiling) == 2
+
+
+def moved_bytes(node: BaseSchedulerNode) -> int:
+    """What the loop of a flat `node` loads and stores, but for the boundaries that a
+    torch.searchsorted in it reads (a StarDep)."""
+    names = node.get_operation_names()
+    removed = node.scheduler.can_buffer_be_removed_through_fusion
+    stores = (dep for dep in node.read_writes.writes if not removed(dep.name, names))
+    return sum(
+        dep.numbytes_hint()
+        for dep in (*node.read_writes.reads, *stores)
+        # An update of x in place has a StarDep on x, too, and loads x once.
+        if isinstance(dep, MemoryDep)
+    )
+
+
+def foreach_groups(nodes: list[BaseSchedulerNode]) -> list[list[BaseSchedulerNode]]:
+    """The kernels among `nodes`, a schedule after fusion, that share a launch
+    (GroupForeach): flat loops over the tensors of one list. A list leaves out its
+    longest loops until it moves at most LIST_BYTES_A_LAUNCH for each launch saved.
+
+    Only for a search. The default config of a kernel is made for one loop nest, and
+    a block size that suits a loop alone need not suit a list."""
+    if (
+        not nodes
+        or config.cuda_backend != "helion"
+        or helion_config.autotune_effort == "none"
+        # The wrapper runs a hook after each kernel.
+        or config.generate_intermediate_hooks
+    ):
+        return []
+    # The lists that Inductor registers for BackendFeature.FOREACH. HelionScheduling
+    # does not declare it, as Inductor then stores each member before it fuses: for
+    #     a, b = torch._foreach_add([x, y], 1); return a.sum(0), a.sum(1), b
+    # all of a, where each sum can add the 1 itself.
+    lists = {
+        node for node in V.graph.graph.nodes if node.target in lowering.foreach_ops
+    }
+    lists.update(
+        origin
+        for node in nodes
+        if isinstance(node.node, ConcatKernel)
+        for origin in node.node.get_origins()
+        if origin.target is torch.ops.aten.cat.default
+    )
+    if not lists:
+        return []
+    scheduler = nodes[0].scheduler
+    scheduler.nodes = nodes
+    # Conditionals can run collectives, which hang if two ranks start them in another
+    # order. Inductor pins the order of the conditionals, but only after this pass. In
+    #     f, g = torch._foreach_add([x, y], 1)
+    #     s0 = torch.cond(p, *branches, (u,))
+    #     s1 = torch.cond(p, *branches, (s0 + f,))
+    #     s2 = torch.cond(p, *branches, (v,))
+    #     return s1, s2 + g
+    # a launch for s0 + f and s2 + g would run them as s0, s2, s1.
+    scheduler._enforce_switch_ordering()
+    groups: list[list[BaseSchedulerNode]] = []
+    # Kernels of one level do not depend on each other. Those of a list can, as in
+    # torch._foreach_add_([a, b], [b, a]).
+    for level in scheduler._topological_sort_nodes():
+        # The last group of each list on a device, in a stream and a memory pool, and
+        # how many tensors it has.
+        last: dict[tuple[Any, ...], tuple[list[BaseSchedulerNode], int]] = {}
+        for node in level:
+            device = node.get_device()
+            origin = next(
+                (
+                    origin
+                    for sn in node.get_nodes()
+                    if isinstance(sn.node, ComputedBuffer)
+                    for origin in sn.node.get_origins()
+                    if origin in lists
+                ),
+                None,
+            )
+            if origin is None or device is None or device.type != "cuda":
+                continue
+            # A split sum can leave a kernel that it did not take with the loops of the
+            # split, [784, 64, 128] for the 6422528 elements of a flat one.
+            restore_unfused_reindex(node)
+            if not is_flat(node):
+                continue
+            context = scheduler._combo_kernel_context_key(node)
+            key = (origin, *context)
+            tensors = len(node.read_writes.reads) + len(node.read_writes.writes)
+            group, count = last.get(key, ([], 0))
+            if not group or count + tensors > config.combo_kernel_max_num_args:
+                group, count = [], 0
+                groups.append(group)
+            group.append(node)
+            last[key] = group, count + tensors
+    for group in groups:
+        group.sort(key=moved_bytes)
+        moved = [*itertools.accumulate(map(moved_bytes, group))]
+        while group and moved[len(group) - 1] > LIST_BYTES_A_LAUNCH * (len(group) - 1):
+            group.pop()
+    return [group for group in groups if len(group) > 1]
+
+
+class GroupForeach(CustomSchedulerPass):
+    """Inductor's post-fusion pass that puts the kernels of each list into one launch
+    (foreach_groups()).
+
+    It comes after fusion, as fusion saves loads and stores, not only launches. For
+    torch._foreach_mul([x, y], [x, x]), two loops would load x twice:
+
+        for tile_x in hl.tile(n):
+            tmp0 = in0[tile_x]
+            tmp1 = in1[tile_x]
+            out0[tile_x] = tmp0 * tmp0
+            out1[tile_x] = tmp1 * tmp0"""
+
+    def __repr__(self) -> str:
+        # PyTorch writes its config into the scripts that reproduce a failed compile:
+        #     torch._inductor.config._post_fusion_custom_pass = <repr>
+        return f"__import__({__name__!r}, fromlist=['_']).{type(self).__name__}()"
+
+    def __call__(self, nodes: list[BaseSchedulerNode]) -> list[BaseSchedulerNode]:
+        joined: dict[BaseSchedulerNode, BaseSchedulerNode] = {}
+        for group in foreach_groups(nodes):
+            scheduler = group[0].scheduler
+            _, stream, pool = scheduler._combo_kernel_context_key(group[0])
+            loops = ListLoops(scheduler, group, use_custom_partition_algo=False)
+            scheduler.node_to_stream[loops] = stream
+            scheduler.node_to_mempool[loops] = pool
+            for name in loops.get_operation_names():
+                scheduler.name_to_fused_node[name] = loops
+            joined.update(dict.fromkeys(group, loops))
+        if not joined:
+            return nodes
+        return nodes[0].scheduler.topological_sort_schedule(
+            list(dict.fromkeys(joined.get(node, node) for node in nodes))
+        )
+
+    def uuid(self) -> object:
+        # Inductor's graph cache key holds it, with the config options that
+        # foreach_groups() reads.
+        return get_hash_for_files((__file__,))
+
+
+def register_foreach() -> None:
+    """Set GroupForeach as Inductor's post-fusion pass, unless there is one already.
+    The option holds a single pass. With a pass of the user's, set before or later,
+    each kernel of a list has its own launch."""
+    if config._post_fusion_custom_pass is None:
+        config._post_fusion_custom_pass = GroupForeach()
 
 
 # Ops HelionOverrides inherits from OpOverrides that mean the same in a Helion
@@ -744,11 +932,63 @@ class HelionScheduling(SIMDScheduling):
                 template_node, epilogue_nodes, prologue_nodes, **kwargs
             )
 
-    def codegen_combo_kernel(self, combo_kernel_node: Any) -> None:  # noqa: ANN401
-        # SIMDScheduling's combo kernels are Triton's: "expected self.kernel_type
-        # to subclass TritonKernel". Only PyTorch before 2.17 hands one to a
-        # backend without BackendFeature.FOREACH (test_unsupported).
-        raise Unsupported("combo_kernels")
+    def codegen_combo_kernel(
+        self, combo_kernel_node: ForeachKernelSchedulerNode
+    ) -> None:
+        """One kernel for the loops of a list (GroupForeach), a loop for each. For
+        torch._foreach_add([x, y], 1.5) over 512 and 256 elements:
+
+            block_x = hl.register_block_size(512)
+            for tile_x in hl.tile(512, block_size=block_x):
+                tmp0 = in0[tile_x]
+                tmp1 = 1.5
+                tmp2 = tmp0 + tmp1
+                out0[tile_x] = tmp2
+            for tile_x in hl.tile(256, block_size=block_x):
+                tmp0 = in1[tile_x]
+                tmp1 = 1.5
+                tmp2 = tmp0 + tmp1
+                out1[tile_x] = tmp2"""
+        if not isinstance(combo_kernel_node, ListLoops):
+            # SIMDScheduling's combo kernels are Triton's: "expected
+            # self.kernel_type to subclass TritonKernel". Some versions of
+            # PyTorch group nodes for config.combo_kernels without asking the
+            # backend for BackendFeature.FOREACH (test_unsupported).
+            raise Unsupported("combo_kernels")
+        loops: list[HelionKernel] = []
+        for member in combo_kernel_node.get_subkernel_nodes():
+            nodes = [*member.get_nodes()]
+            check_supported(nodes)
+            numel, _ = cast("tuple[sympy.Expr, sympy.Expr]", nodes[0].group[1])
+            schedule = self.generate_node_schedule(nodes, numel, sympy.S.One)
+            features = SIMDKernelFeatures(schedule, numel, sympy.S.One)
+            tiling = self.create_tiling([numel], [sympy.S.One])
+            loops.append(HelionKernel(tiling, features=features, shares_block=True))
+        # Longest first: the short tails then come together, at the end of the launch.
+        # And the first loop bounds the block sizes of the search.
+        loops.sort(key=lambda loop: -int(loop.extents["x"]))
+        first, *siblings = loops
+        for loop in loops:
+            # One list of parameters. The values stay the loop's own: a tensor that two
+            # loops read is loaded in both.
+            loop.args = first.args
+            loop.arguments = first.arguments
+            self.process_kernel(loop, loop.features.node_schedule)
+            loop.codegen_body()
+        for loop in siblings:
+            metrics.generated_kernel_count -= 1
+            first.inplace_update_buffers.update(loop.inplace_update_buffers)
+            # What codegen_kernel() writes around the loops.
+            first.extra_imports.update(loop.extra_imports)
+            first.uses_rand |= loop.uses_rand
+        schedule = [node for loop in loops for node in loop.features.node_schedule]
+        with (
+            V.set_kernel_handler(first),
+            config.patch(**self._collect_config_patches(schedule)),
+        ):
+            source = first.codegen_kernel(siblings=siblings)
+        first.kernel_name = self.define_kernel(source, schedule, first)
+        self._launch_kernel_and_cleanup(first, [*combo_kernel_node.get_nodes()])
 
     def codegen_node_schedule_with_kernel(
         self, node_schedule: list[Any], kernel: SIMDKernel[Any]
