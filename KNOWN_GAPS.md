@@ -10531,8 +10531,9 @@ inputs with two seeds, six element layouts and three loop layouts.
 - What is wrong: `add_thread_barriers` leaves some races there without a
   barrier and without a refusal: a store that some threads skip or whose
   address a branch picks, a load behind two stores, two atomics that do not
-  commute, a store beside an atomic, and accesses along an axis that only
-  the launch sizes. Behind a `while` loop or around one, two lanes of a
+  commute, a store beside an atomic, accesses along an axis that only
+  the launch sizes, and the packets of a row that `reduction_loops` rolls
+  and several threads run. Behind a `while` loop or around one, two lanes of a
   thread may also make two atomics in the wrong order. The races stay where
   no thread waits for another one, too, as here.
 
@@ -10547,6 +10548,22 @@ inputs with two seeds, six element layouts and three loop layouts.
 
   Each row of `x` should end as two. On a B200 with 512 rows, the untuned
   config left a one in up to 501 of them in each of 100 launches.
+
+  The threads of `c` run the update of a whole row here.
+
+  ```python
+  size = hl.register_block_size(64)
+  for i, c in hl.tile([33, 256], block_size=[size, 256]):
+      while hl.atomic_cas(lock, [i, c], 0, 1) == 1:
+          pass
+      hl.atomic_xchg(lock, [i, c], 0)
+      x[i, :] = x[i, :] - y[i, :]
+  ```
+
+  With `block_sizes [64]`, `num_threads [16, 64]`, `reduction_loops [256]`
+  and `cute_vector_widths` of 4, up to 8,340 of the 8,448 elements of `x` were
+  wrong in each of 100 launches on a B200. With widths of 1 and 256 threads
+  for `c` the row gets a barrier and was right in 100 launches.
 - Since: on `main` when the entry was added.
 - Why deferred: where a thread does wait for another one, as for a lock,
   the barrier hangs a kernel that works today. A refusal takes such
@@ -10555,8 +10572,9 @@ inputs with two seeds, six element layouts and three loop layouts.
   come to the sum. The address maps compare the accesses of one body, and
   these are in several graphs.
 - Pinned by: the locks, by
-  `test/test_cute_lane_loop_distribution.py::test_threads_that_wait_for_one_another_get_no_new_barrier`,
-  and the others by
+  `test/test_cute_lane_loop_distribution.py::test_threads_that_wait_for_one_another_get_no_new_barrier`
+  and, for packets, `test_packets_of_a_row_behind_a_lock_get_no_barrier`
+  there, and the others by
   `test/test_cute_loop_lengths.py::test_a_kernel_gets_no_new_barrier_that_can_hang_it`.
 
 ## cute-two-updates-where-no-barrier-can-stand
@@ -10609,6 +10627,60 @@ inputs with two seeds, six element layouts and three loop layouts.
   `test/test_cute_loop_lengths.py::test_two_updates_where_no_barrier_can_stand_are_not_refused`,
   and of a loop, by
   `test/test_cute_loop_lengths.py::test_such_a_loop_that_needs_no_barrier_has_none`.
+
+## cute-packets-of-a-row-in-a-loop-that-threads-may-leave
+
+- Area: CuTe rows that `reduction_loops` rolls in a `while` loop, and two
+  accesses of which at least one is a packet (`cute_vector_widths` above 1).
+- What is wrong: no barrier can stand in a loop that threads may leave at
+  different times. Two element accesses that need one there are refused. With
+  a packet the two are neither ordered nor refused, and the threads that run
+  one row race.
+
+  ```python
+  for i in hl.tile(33):
+      total = hl.zeros([i])
+      for c in hl.tile(256):
+          total = total + y[i, c].sum(-1)
+      out[i] = total
+      step = hl.zeros([], dtype=torch.int32)
+      while step < 1:
+          x[i, :] = x[i, :] - y[i, :]
+          step = step + 1
+  ```
+
+  At `block_sizes [64, 128]`, `num_threads [16, 64]`, `reduction_loops [256]`
+  and `cute_vector_widths [2, 2, 2]`, up to 4,159 of the 8,448 elements of `x`
+  were wrong in each of 100 launches on a B200. Flags under
+  `cute_bool_byte_packets` load as a packet and are stored one by one:
+  `x[i, :] = torch.logical_not(x[i, :])` in that loop is wrong as well, in a
+  CPU model of the threads.
+
+  So is a row at a loaded index that a tile has twice:
+
+  ```python
+  for i in hl.tile(256):
+      step = hl.zeros([], dtype=torch.int32)
+      while step < 1:
+          x[rows[i], :] = x[rows[i], :] + y[i, :]
+          step = step + 1
+  ```
+
+  With zeros in `x`, ones in `y` (both 256 x 256) and each row eight times in
+  a tile of `rows`, at `block_sizes [64]`, `num_threads [64, 4]`,
+  `reduction_loops [256]` and `cute_vector_widths [2, 2]`, up to 7,424 of the
+  8,192 elements of these rows were not one in each of 100 launches.
+
+  The pass leaves the packets out in a branch and in an `hl.grid` loop of a
+  length per thread too. The rows tried there had no packets and were refused.
+- Since: on `main` when the entry was added.
+- Why deferred: a refusal takes kernels that are right, such as one whose loop
+  `while step + c.index < 1:` lets a single thread run each row, or whose
+  `rows` is a permutation. To tell them apart, the pass would have to know which
+  threads run the loop, and it checks the row before the loop is complete. The
+  order takes a loop that all threads run as often as the longest
+  (cute-two-updates-where-no-barrier-can-stand).
+- Pinned by: `test/test_cute_lane_loop_distribution.py::test_packets_of_a_row_in_a_while_loop_get_no_barrier`.
 
 ## cute-store-in-a-loop-of-a-length-per-thread
 

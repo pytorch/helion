@@ -41,6 +41,7 @@ from ...tile_strategy import _lane_loop_is_live
 from ...tile_strategy import _live_lane_setup
 from ...tile_strategy import _merge_carried_names
 from ...tile_strategy import _vec_wrapper_statements
+from .._ast_pass_utils import is_vloop
 from ..access_regions import block_size_symbol
 from ..access_regions import tile_begin_symbol
 from ..loop_lengths import another_barrier_can_hang
@@ -229,6 +230,9 @@ def check_lane_loop_nest(state: DeviceLoopState) -> None:
         packets_before=with_packets(inner_definitions),
         packets_after=with_packets(inner_tails),
         packet_calls=packet_calls,
+        packet_body=next(
+            (loop.body for loop in inner_loops if any(map(is_vloop, loop.body))), None
+        ),
         carries=carries,
         waits=waits_for_threads(),
         tensor_dtypes=_tensor_dtypes(),
