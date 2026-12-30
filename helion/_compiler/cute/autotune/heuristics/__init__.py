@@ -1103,15 +1103,16 @@ def postprocess_seed_configs(
 def _carrier_seeds(env: CompileEnvironment, seeds: Sequence[Config]) -> list[Config]:
     """``seeds``, the compiler seeds as the search canonicalizes them, as
     the candidates for a covered knob's witnesses.  A carrier holds every
-    covered knob at its default (``append_compiler_coverage``), and two
+    covered knob at its default (``append_compiler_coverage``), and some
     seeds of the split column reduction set ``cute_defer_tile_reduce``
-    themselves, its first chunked seed and its polynomial seed: such a seed
-    carries witnesses in the form that does not defer.  The witness of that
-    knob is then the seed itself, and the witnesses of the other knobs are
-    the ones the seed carried before it deferred.  The polynomial seed can
-    set ``cute_accumulate_stores`` as well, another covered knob, which its
-    form here keeps: ``append_compiler_coverage`` then turns its witnesses
-    away, as it does those of the seed as it is."""
+    themselves, its first chunked seed, its polynomial seed and its
+    transposed ones: such a seed carries witnesses in the form that does not
+    defer.  The witness of that knob is then the seed itself, and the
+    witnesses of the other knobs are the ones the seed carried before it
+    deferred.  All but the first can set ``cute_accumulate_stores`` as well,
+    another covered knob, which their forms here keep:
+    ``append_compiler_coverage`` then turns their witnesses away, as it does
+    those of the seeds as they are."""
     key = "cute_defer_tile_reduce"
     if CuteSplitColumnReductionHeuristic.name not in (
         env.config_spec.autotuner_heuristics
@@ -2215,7 +2216,7 @@ def register_defer_tile_reduce_coverage(env: CompileEnvironment) -> None:
     through the loop and combines the threads once after it instead of once
     per tile (a change of summation order); it is an extra candidate,
     measured like any other.  The split column reduction's first chunked
-    seed and its polynomial seed set the knob themselves
+    seed, its polynomial seed and its transposed ones set the knob themselves
     (``CuteSplitColumnReductionHeuristic``): the form that does not is the
     carrier (``_carrier_seeds``), so such a seed's witness is that seed
     again.
