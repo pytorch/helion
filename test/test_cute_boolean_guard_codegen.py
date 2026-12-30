@@ -11,7 +11,9 @@ from torch._inductor.codecache import PyCodeCache
 from .test_cute_bounded_cache_codegen import _bound
 from .test_cute_bounded_cache_codegen import _config
 from .test_cute_bounded_cache_codegen import _cpu_target
+import helion
 from helion._testing import skipUnlessBackends
+import helion.language as hl
 
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
 
@@ -71,6 +73,45 @@ def test_actual_reduction_codegen_only_changes_boolean_tree_and_source_hash(mode
     assert _long_guards(before)
     assert not _long_guards(after)
     assert _comparable(before) == _comparable(after)
+
+
+@pytest.mark.parametrize("vector", [8, 16])
+def test_guards_after_split_lane_loops_stay_pairs(vector: int) -> None:
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def softmax_of_product(
+        a: torch.Tensor, b: torch.Tensor, out: torch.Tensor
+    ) -> torch.Tensor:
+        for tile_m in hl.tile(a.size(0)):
+            acc = hl.zeros([tile_m, b.size(0)], dtype=torch.float32)
+            for tile_k in hl.tile(a.size(1)):
+                acc = torch.addmm(acc, a[tile_m, tile_k], b[:, tile_k].T)
+            scale = torch.exp(acc - torch.amax(acc, -1).reshape([tile_m, 1]))
+            out[tile_m, :] = scale / torch.sum(scale, -1).reshape([tile_m, 1])
+        return out
+
+    # The 97 columns are split into three lane loops (the product, the maximum
+    # and the sum), which each write mask_2. The packet of the product is
+    # guarded by one test for each of its lanes,
+    #     if mask_1 and lane_base_3 + 0 < 300 and ... and mask_2 and ...:
+    # 12 terms for eight lanes and 20 for 16. CUTLASS expands 12 flat terms
+    # into 4^11 copies of the first, so the kernel did not compile in minutes.
+    with _cpu_target():
+        bound = softmax_of_product._bind_isolated(
+            (
+                torch.empty((255, 300), dtype=torch.bfloat16),
+                torch.empty((97, 300), dtype=torch.bfloat16),
+                torch.empty((255, 97)),
+            )
+        )
+        code = bound.to_code(
+            helion.Config(
+                block_sizes=[2, 512],
+                num_threads=[2, 32, 4],
+                cute_vector_widths=[1, 1, vector],
+            )
+        )
+    assert "_helion_affine_load" in code
+    assert not _long_guards(code)
 
 
 def test_actual_guarded_bundle_preserves_zero_tail_and_oversized_launch_abi():

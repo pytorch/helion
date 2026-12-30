@@ -477,6 +477,10 @@ def _emit_cute_grouped_sum_reduction(
     if reduce_extent <= 1:
         return input_name
     mark_vec_lanes_of_other_blocks(cast("GenerateAST", cg), k_block_id)
+    if getattr(cg, "host_function", None) is not None:
+        DeviceFunction.current().cute_state.lanes.matmul_sum_threads.append(
+            (thread_axis, reduce_extent)
+        )
 
     pre = 1
     for axis in range(thread_axis):

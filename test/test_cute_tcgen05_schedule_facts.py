@@ -9,6 +9,7 @@ import ast
 from dataclasses import replace
 import itertools
 import os
+import re
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import cast
@@ -1253,7 +1254,9 @@ def test_output_wider_than_n_stores_stop_at_the_gemm_extents(
             assert f"'d_extents': [{m}, {n}]" in code
         code = bound.to_code(flat)
     if not column_major:
-        assert f"cute.elem_less(_coord, ({m}, {n}))" in code
+        assert f"_chunk_pred = _coord[0] < {m} and " in code
+        assert f"<= {n}\n" in code
+        assert "<= 640" not in code
 
 
 @pytest.mark.parametrize("column_major", [False, True])
@@ -2775,6 +2778,43 @@ def test_unaligned_rows_store_through_the_staged_tile(
         assert "_staged_col = cutlass.Int32(_staged_c * 32) + " in source
 
 
+@pytest.mark.parametrize("n", range(193, 200))
+def test_padded_rows_store_their_last_columns_in_few_pieces(n: int) -> None:
+    """Whole vectors store 192 of 197 columns that lie 200 apart. A store of 4
+    elements and a store of 1 take the rest: each column once, no padding. If
+    the output starts between two vectors, all of these stores are narrower."""
+    a, b, _ = bf16_mm_args(200, n, 64)
+    out = torch.empty_strided((200, n), (200, 1), dtype=a.dtype)
+    config = helion.Config(block_sizes=[128, 64, 64], pid_type="flat")
+    with gb300_target(), forbid_cuda_work():
+        code = plain_mm_into._bind_isolated((a, b, out)).to_code(config)
+    _, edge = full_and_edge_store_bodies(code)
+    pieces = [int(width) for width in re.findall(r"const_expr\((\d) < ", edge)]
+    predicates = re.findall(r"_chunk_pred = (.+)", edge)
+    assert sum(pieces) == n % 8
+    for vector in (8, 4, 2, 1):
+        names = {
+            "tcgen05_num_bits": 16 * vector,
+            "cutlass": SimpleNamespace(BFloat16=SimpleNamespace(width=16)),
+        }
+        stores = [
+            (vector, predicates[0]),
+            *(
+                (width, predicate)
+                for width, predicate in zip(pieces, predicates[1:], strict=True)
+                if width < vector
+            ),
+        ]
+        columns = [
+            column + i
+            for width, predicate in stores
+            for column in range(0, 200, width)
+            if eval(predicate, names, {"_coord": (0, column)})
+            for i in range(width)
+        ]
+        assert sorted(columns) == list(range(n))
+
+
 @pytest.mark.parametrize("column_major", [False, True])
 def test_pair_stores_through_an_unaligned_output(column_major: bool) -> None:
     """Both orientations of the same physical destination. A T2R thread
@@ -3060,8 +3100,8 @@ def test_batched_output_wider_than_n_stores_stop_at_the_gemm_extents() -> None:
             )
         )
         codes[n] = bound.to_code(config)
-    assert "cute.elem_less(_coord, (128, 80))" in codes[80]
-    assert "cute.elem_less(_coord, (128, 96))" not in codes[80]
+    assert "_chunk_pred = _coord[0] < 128 and " in codes[80]
+    assert "<= 80\n" in codes[80]
     assert "<= 96" not in codes[80]
     (d_plan,) = (
         plan for plan in wrapper_plans(codes[64]) if plan["kind"] == "tcgen05_d_tma"

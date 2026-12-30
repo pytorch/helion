@@ -150,6 +150,7 @@ def _inputs(m: int, n: int, k: int, members: int, *, kn: bool = False):
         (512, 512, 256, 128, 2),  # the pair: CTA v holds half v of each member
         (512, 512, 128, 128, 1),
         (500, 488, 256, 128, 2),  # output edges on the pair
+        (2048, 197, 256, 32, 2),  # register stores of 16 columns per CTA
         (64, 1024, 64, 32, 1),  # a decode's seed: whole 64-row one-CTA tiles
         (56, 512, 256, 128, 2),  # a decode's pair seed: one CTA has no rows
     ],
@@ -491,3 +492,47 @@ def test_members_qkv_bias_and_residual_cuda() -> None:
         atol=2e-2,
         rtol=2e-2,
     )
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def members2_bias(
+    x: torch.Tensor,
+    w0: torch.Tensor,
+    w1: torch.Tensor,
+    b0: torch.Tensor,
+    b1: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    n = w0.size(0)
+    y0 = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    y1 = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc0 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        acc1 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            xa = x[tile_m, tile_k]
+            acc0 = torch.addmm(acc0, xa, w0[tile_n, tile_k].T)
+            acc1 = torch.addmm(acc1, xa, w1[tile_n, tile_k].T)
+        y0[tile_m, tile_n] = (acc0 + b0[tile_n]).to(x.dtype)
+        y1[tile_m, tile_n] = (acc1 + b1[tile_n]).to(x.dtype)
+    return y0, y1
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0))
+@pytest.mark.parametrize("cluster_m", [1, 2])
+def test_members_add_the_bias_of_their_own_columns(cluster_m):
+    # The sums are exact, and every column has a bias of its own.
+    g = torch.Generator(device=DEVICE).manual_seed(0)
+    x, w0, w1 = (
+        torch.randint(-1, 2, size, device=DEVICE, generator=g).bfloat16()
+        for size in ((512, 64), (256, 64), (256, 64))
+    )
+    b = torch.arange(256, device=DEVICE).float()
+    config = dict(_config(128 * cluster_m, 64, cluster_m=cluster_m).config)
+    config["tcgen05_aux_load_placement"] = "pre_acc_wait"
+    args = (x, w0, w1, b, -b)
+    bound = members2_bias.bind(args)
+    y0, y1 = bound.compile_config(helion.Config.from_dict(config))(*args)
+    assert torch.equal(y0, (x.float() @ w0.float().t() + b).bfloat16())
+    assert torch.equal(y1, (x.float() @ w1.float().t() - b).bfloat16())

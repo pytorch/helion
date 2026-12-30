@@ -69,6 +69,7 @@ from torch._inductor.lowering import user_lowerings
 from torch._inductor.runtime.hints import DeviceProperties
 
 import helion
+from helion import exc
 from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.cute.inductor_plan import transposed_product_wins
 from helion._compiler.cute.tcgen05.search_plan import tcgen05_copies_n_major_b
@@ -97,6 +98,7 @@ from helion.autotuner.benchmark_prelude import PreludeSearchFailed
 from helion.autotuner.benchmark_prelude import active_prelude
 from helion.autotuner.benchmark_prelude import followed_in_sequence
 from helion.autotuner.benchmark_prelude import is_followed_in_sequence
+from helion.autotuner.config_spec import ConfigSpec
 import helion.inductor
 from helion.inductor import choices as choices_module
 from helion.inductor import config as helion_config
@@ -115,6 +117,7 @@ from helion.inductor.lowering.mm import register_mm
 from helion.inductor.support import MIX_ORDER_FINISHES
 from helion.inductor.support import MIX_ORDER_REDUCTION
 import helion.language as hl
+from helion.runtime.kernel import BoundKernel
 from helion.runtime.kernel import Kernel
 from helion.runtime.structural_policy import StructuralPolicyError
 
@@ -3035,6 +3038,130 @@ class TestInductorCute(InductorBackendTestCase):
     def test_message_of_an_assertion(self):
         check_message_of_an_assertion(self, "cute")
 
+    @needs_native_matmul
+    def test_in_place_updates_read_the_old_values(self):
+        def momentum(m, p, a, b):
+            m.mul_(0.5).add_(a @ b)
+            p.add_(m, alpha=-0.25)
+            return m, p
+
+        def integers(*shape, dtype=torch.float32):
+            return torch.randint(-1, 2, shape, device=DEVICE).to(dtype)
+
+        # One kernel updates m and p, and p needs the old m as well:
+        #     in2[tile_y, tile_x] = in2[tile_y, tile_x] * 0.5 + acc
+        # If a tcgen05 epilogue stores in2 first and loads it again for p, it
+        # adds the product twice. Partial tiles store with ordinary writes,
+        # whole tiles with TMA. Every value is exact.
+        for rows, cols, inner in ((1000, 264, 488), (32, 512, 1536)):
+            a = integers(rows, inner, dtype=torch.bfloat16)
+            b = integers(inner, cols, dtype=torch.bfloat16)
+            m, p = integers(rows, cols) * 2, integers(rows, cols)
+            expected = momentum(m.clone(), p.clone(), a, b)
+            with self.subTest(rows=rows, cols=cols, inner=inner):
+                self.compile(
+                    momentum, m, p, a, b, expected=expected, tol=0, backend="cute"
+                )
+
+    @needs_native_matmul
+    def test_matmul_terminal_cast(self):
+        # Each product is exact in BF16, so rounding it there or keeping
+        # the FP32 accumulator gives one result. The values include ties
+        # of round(y / 2), fractions to truncate and both INT8 limits.
+        a = torch.zeros((257, 128), dtype=torch.bfloat16, device=DEVICE)
+        b = torch.zeros((128, 512), dtype=a.dtype, device=DEVICE)
+        a[:, :2] = 1
+        b[0] = torch.arange(-256, 256, device=DEVICE)
+        b[1] = torch.where(b[0].abs() < 64, 0.75, 1.0)
+
+        def quantize(a, b):
+            return (a @ b * 0.5).round().clamp(-128, 127).to(torch.int8)
+
+        self.compile(quantize, a, b, backend="cute", expected=quantize(a, b), tol=0)
+        for dtype in (torch.int8, torch.uint8, torch.int16, torch.int32, torch.float64):
+            with self.subTest(dtype=dtype):
+
+                def cast(a, b, target=dtype):
+                    return (a @ b).to(target)
+
+                self.compile(cast, a, b, backend="cute", expected=cast(a, b), tol=0)
+
+        def wrap_then_widen(a, b):
+            return (a @ b).to(torch.uint8).to(torch.int16)
+
+        # -1 must pass through the byte value 255 before widening.
+        self.compile(
+            wrap_then_widen, a, b, backend="cute", expected=wrap_then_widen(a, b), tol=0
+        )
+
+    @needs_native_matmul
+    @config.patch(shape_padding=False, emulate_precision_casts=False)
+    def test_matmul_strided_int16_store(self):
+        def fn(x, w, z):
+            z.copy_((x @ w).to(torch.int16))
+            return z
+
+        # Read FP16 from an unaligned row and store only the even columns.
+        buf = torch.randint(-1, 2, (128, 17), dtype=torch.float16, device=DEVICE)
+        x = buf[:, 1:]
+        w = torch.randint(-1, 2, (131, 16), dtype=x.dtype, device=DEVICE).T
+        dst = torch.full((128, 262), -99, dtype=torch.int16, device=DEVICE)
+        z = dst[:, ::2]
+        expected = dst.clone()
+        fn(x, w, expected[:, ::2])
+
+        self.compile(fn, x, w, z, backend="cute", expected=expected[:, ::2], tol=0)
+        self.assertEqual(self.result.stride(), z.stride())
+        self.assertEqual(dst, expected)
+
+    @needs_native_matmul
+    def test_matmul_boolean_store(self):
+        def fn(a, b, bias):
+            y = torch.addmm(bias, a, b).relu()
+            return y, y <= 0
+
+        a = torch.randint(-1, 2, (117, 96), dtype=torch.bfloat16, device=DEVICE)
+        b = torch.randint(-1, 2, (96, 192), dtype=a.dtype, device=DEVICE)
+        bias = torch.randint(-1, 2, (192,), dtype=a.dtype, device=DEVICE)
+        (source,) = self.compile(
+            fn, a, b, bias, backend="cute", expected=fn(a, b, bias), tol=0
+        )
+        self.assertIn("torch.addmm(", source)
+        self.assertIn(" <= ", source)
+
+    @skipIfRefEager("Ref eager mode compiles no config")
+    def test_a_refused_default_runs_the_reference_config(self):
+        """The kernel of a compiled function runs from the autotuning reference
+        config where CuTe refuses the default that a heuristic promoted, and
+        logs the refusal."""
+        default_config = ConfigSpec.default_config
+        compile_config = BoundKernel.compile_config
+        refused = []
+
+        def promoted(spec):
+            reference = spec.autotune_reference_config()
+            spec.compiler_default_config = helion.Config(
+                block_sizes=[2 * size for size in reference.block_sizes]
+            )
+            return default_config(spec)
+
+        def compile_or_refuse(bound, config=None, **kwargs):
+            reference = bound.config_spec.autotune_reference_config()
+            if config is not None and config.block_sizes != reference.block_sizes:
+                refused.append(config.block_sizes)
+                raise exc.BackendUnsupported("cute", "a layout")
+            return compile_config(bound, config, **kwargs)
+
+        x = torch.randn(512, 1000, device=DEVICE)
+        with (
+            patch.object(ConfigSpec, "default_config", promoted),
+            patch.object(BoundKernel, "compile_config", compile_or_refuse),
+            self.assertLogs("helion.runtime.kernel", "WARNING") as logs,
+        ):
+            self.compile(lambda x: x.sum(-1), x, tol=1e-3, backend="cute")
+        self.assertTrue(refused)
+        self.assertIn("default config failed to compile", logs.output[0])
+
     @pytest.mark.slow
     @needs_native_matmul
     def test_matmul_reduction(self):
@@ -3178,6 +3305,35 @@ class TestInductorCute(InductorBackendTestCase):
             with self.subTest(dtype=dtype):
                 expected = torch.ones_like(c)
                 self.compile(fn, a, b, c, expected=expected, tol=0, backend="cute")
+
+    @needs_native_matmul
+    def test_projections_split_into_heads(self):
+        def heads(seq, head):
+            def split(y):
+                return y.view(-1, seq, y.size(1) // head, head).transpose(1, 2)
+
+            def one(x, w):
+                return split(x @ w).contiguous()
+
+            def two(x, w, v, b):
+                y = torch.addmm(b, x, v)
+                return split(x @ w).contiguous(), split(y).contiguous()
+
+            return one, two
+
+        def integers(*shape):
+            # Sums of 768 products stay below 256, where bf16 is exact.
+            return torch.randint(-1, 2, shape, device=DEVICE).to(torch.bfloat16)
+
+        # Runs of 512 or 384 rows by 64 columns hold the boxes of a TMA store.
+        # For 77 tokens or 16 columns the ordinary lowering stores the heads.
+        w, v, b = integers(768, 768), integers(768, 768), integers(768)
+        for batch, seq, head in ((1, 512, 64), (2, 384, 64), (8, 77, 64), (1, 512, 16)):
+            x = integers(batch * seq, 768)
+            one, two = heads(seq, head)
+            with self.subTest(seq=seq, head=head):
+                self.compile(one, x, w, tol=0, backend="cute")
+                self.compile(two, x, w, v, b, tol=0, backend="cute")
 
     @needs_native_matmul
     def test_singleton_returned_operand(self):
@@ -3771,6 +3927,31 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         first, second = self.compile(fn, a, b, c, backend="cute")
         self.assertEqual(first.count("torch.relu("), 2)
         self.assertNotIn("torch.relu(", second)
+
+    @needs_native_matmul
+    def test_stacked_matmul_outputs(self):
+        def fn(a, b, w):
+            return torch.stack([a @ w, b @ w], -1)
+
+        # Both products are exact in BF16 and store to alternating elements.
+        a = randn(512, 256).sign()
+        b = randn(512, 256).sign()
+        w = randn(256, 384).sign()
+        (source,) = self.compile(
+            fn, a, b, w, backend="cute", expected=fn(a, b, w), tol=0
+        )
+        self.assertEqual(source.count("torch.addmm("), 2)
+
+        # With a shared left operand tcgen05 stacks both products in
+        # one accumulator. Each SIMT store advances by one member tile.
+        def shared_left(x, w0, w1):
+            return torch.stack([x @ w0, x @ w1], -1)
+
+        w1 = -w
+        (source,) = self.compile(
+            shared_left, a, w, w1, backend="cute", expected=shared_left(a, w, w1), tol=0
+        )
+        self.assertEqual(source.count("torch.addmm("), 2)
 
     @needs_native_matmul
     def test_bmm_sliced_operands(self):
@@ -5409,12 +5590,15 @@ class TestInductorBackend(InductorBackendTestCase):
         "ref mode binds add_kernel without the host function Helion's Dynamo "
         "variable traces: kernel binding succeeded but host_function is None"
     )
-    def test_helion_kernel_in_graph(self):
+    @parametrize("backend", ["triton", "cute"])
+    def test_helion_kernel_in_graph(self, backend):
         # A @helion.kernel called in the compiled function is Helion's own
         # template, here with relu and * 2 fused into it (torch_compile_fusion).
+        # The scheduler asks about products before it fuses, also with CuTe.
         x, y = torch.randn(64, 128, device=DEVICE), torch.randn(64, 128, device=DEVICE)
         fn = lambda x, y: add_kernel(x, y).relu() * 2  # noqa: E731
-        self.compile(fn, x, y, expected=fn(x, y), expect_helion=False)
+        expected = fn(x, y)
+        self.compile(fn, x, y, expected=expected, expect_helion=False, backend=backend)
         self.assertRegex(self.code, r"def _helion_add_\w*_fused_mul_relu_0\(")
 
     @skipIfRefEager(

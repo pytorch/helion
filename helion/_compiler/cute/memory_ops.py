@@ -4992,11 +4992,12 @@ def _try_splice_tcgen05_unary_epilogue(
     matmul fx_node (``cute_state.matmul_fx_nodes`` non-empty), the
     store value has a backing FX node, the store target is a 2-D
     ``torch.Tensor``, and the chain analyzer accepts the value chain
-    (returning ``(chain, anchor)`` for a non-empty chain rooted at
-    a tcgen05 matmul). Chains the analyzer declines (unsupported aux
-    load shapes, reductions, index remapping, non-floating store
-    destinations, etc.) leave the analyzer returning ``None`` and the
-    splice does not fire — the loud-failure backstop then catches them.
+    (returning ``(chain, anchor)`` for a chain rooted at a tcgen05
+    matmul that has steps or ends in a dtype conversion). Chains the
+    analyzer declines (unsupported aux load shapes, reductions, index
+    remapping, unsupported store destinations, etc.) leave the analyzer
+    returning ``None`` and the splice does not fire — the loud-failure
+    backstop then catches them.
     """
     cute_state = state.device_function.cute_state
     if not cute_state.tcgen05.matmul_fx_nodes:
@@ -5046,7 +5047,14 @@ def _try_splice_tcgen05_unary_epilogue(
     if analyzed is None:
         return None
     chain, anchor = analyzed
-    if not chain.steps:
+    # A terminal conversion alone can have a non-name scalar lowering,
+    # e.g. Uint8(Int64(acc)). The fragment cast belongs to the store even
+    # when there are no pointwise steps before it.
+    if (
+        not chain.steps
+        and unwrapped_value_node.target
+        is not torch.ops.prims.convert_element_type.default
+    ):
         return None
     if is_store_transposed and chain.auxiliary_tensor_loads:
         return None
@@ -6176,7 +6184,19 @@ def _(state: CodegenState) -> ast.AST:
             finish_tcgen05_store()
         return ast.Constant(value=None)
 
-    if isinstance(value, ast.Name):
+    # A scalar accumulator name may also stand for a narrowed then
+    # widened tile. The plain store below only converts once (to the
+    # output dtype), losing the first cast in
+    #     scores[z.begin, y, x] = acc.to(torch.bfloat16).float()
+    # Let the epilogue classifier handle the inner cast for both the
+    # returned scores and any tile reductions that share their store.
+    round_trip = (
+        value_node is not None
+        and value_node.target is torch.ops.prims.convert_element_type.default
+        and isinstance(inner := value_node.args[0], torch.fx.Node)
+        and inner.target is torch.ops.prims.convert_element_type.default
+    )
+    if isinstance(value, ast.Name) and not round_trip:
         rewritten_stmt = _codegen_cute_store_tcgen05_tile(
             state,
             tensor,

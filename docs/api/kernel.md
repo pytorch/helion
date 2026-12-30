@@ -121,9 +121,9 @@ such store that a worklist keeps is the product's into its left operand, where
 the product's load is the kernel's only load of that tensor. The comparison is
 the one that CuTe's MMA DAG kernels (the `cute_mma_dag` family) run at each
 launch, except that these accept different columns of one tensor
-(`out[..., :128]` and `out[..., 128:]`) that the kernel's own host code takes,
-laid out as the kernel was compiled for, where the guard can prove that they
-share no byte (their rows have one pitch, which divides the wider strides).
+(`out[..., :128]` and `out[..., 128:]`, or `out[..., 0]` and `out[..., 1]`), laid
+out as the kernel was compiled for, where the guard can prove that they share no
+byte (their rows have one pitch, which divides the wider strides).
 Inside a function compiled by `torch.compile` the binding sees example tensors in place of the
 function's buffers, so there a launch also runs the comparison where the
 output is neither a tensor that the kernel allocates nor a copy that the

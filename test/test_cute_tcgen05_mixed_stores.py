@@ -13,6 +13,7 @@ from __future__ import annotations
 import functools
 import re
 from typing import TYPE_CHECKING
+from typing import cast
 from unittest.mock import patch
 
 import pytest
@@ -24,18 +25,29 @@ from helion._compiler.cute.cute_mma import _tcgen05_epilogue_tile_dtype
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import cpu_codegen_target
+from helion._testing.cute_dense_tcgen05 import residual_mm_into
 from helion._testing.cute_dense_tcgen05 import wrapper_plans
 from helion._testing.cute_mixed_stores import bmm_three_stores
 from helion._testing.cute_mixed_stores import bmm_three_stores_args
 from helion._testing.cute_mixed_stores import mm_add_in_a_loop
 from helion._testing.cute_mixed_stores import mm_and_copy
 from helion._testing.cute_mixed_stores import mm_and_copy_args
+from helion._testing.cute_mixed_stores import mm_and_decay
+from helion._testing.cute_mixed_stores import mm_exchange
 from helion._testing.cute_mixed_stores import mm_mixed_stores
 from helion._testing.cute_mixed_stores import mm_mixed_stores_args
+from helion._testing.cute_mixed_stores import mm_momentum
+from helion._testing.cute_mixed_stores import mm_reload_copy
 from helion._testing.cute_mixed_stores import mm_reread_output
+from helion._testing.cute_mixed_stores import mm_store_twice
+from helion._testing.cute_mixed_stores import mm_three_updates
 from helion._testing.cute_mixed_stores import mm_two_stores_in_a_branch
 from helion._testing.cute_mixed_stores import mm_two_stores_in_a_loop
+from helion._testing.cute_mixed_stores import mm_weight_decay
+from helion._testing.cute_mixed_stores import mm_weight_decay_and_sums
+from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
+from helion.language import memory_ops
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -195,26 +207,6 @@ def test_aux_only_store_waits_or_releases_without_a_tmem_load(
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
-def _copy_read_back(
-    a: torch.Tensor,
-    b: torch.Tensor,
-    aux: torch.Tensor,
-    acc_out: torch.Tensor,
-    aux_out: torch.Tensor,
-    sum_out: torch.Tensor,
-) -> None:
-    m, k = a.shape
-    n = b.shape[1]
-    for tile_m, tile_n in hl.tile([m, n]):
-        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
-        for tile_k in hl.tile(k):
-            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
-        acc_out[tile_m, tile_n] = acc
-        aux_out[tile_m, tile_n] = aux[tile_m, tile_n].to(torch.float32)
-        sum_out[tile_m, tile_n] = (acc + aux_out[tile_m, tile_n]).to(torch.bfloat16)
-
-
-@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _copy_loaded_early(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -283,7 +275,7 @@ def _copy_beside_impure_asm(
 
 
 def _not_adopted_cases() -> dict[str, tuple[object, tuple[object, ...]]]:
-    a, b, aux, acc_out, sum_out = mm_mixed_stores_args(
+    a, b, aux, acc_out, _sum_out = mm_mixed_stores_args(
         1024, 512, 256, device=CPU_DEVICE, random=False
     )
     return {
@@ -296,11 +288,6 @@ def _not_adopted_cases() -> dict[str, tuple[object, tuple[object, ...]]]:
                 torch.empty((1024, 512), dtype=torch.bfloat16),
                 torch.empty((1024, 512), dtype=torch.bfloat16),
             ),
-        ),
-        # A later chain reads the copy's destination.
-        "destination_read": (
-            _copy_read_back,
-            (a, b, aux, acc_out, torch.empty_like(acc_out), sum_out),
         ),
         # The copy and the accumulator store write one tensor.
         "destination_written": (mm_and_copy, (a, b, aux, acc_out, acc_out, False)),
@@ -342,7 +329,6 @@ def _not_adopted_cases() -> dict[str, tuple[object, tuple[object, ...]]]:
     "case",
     (
         "source_written",
-        "destination_read",
         "destination_written",
         "loaded_early",
         "opaque_asm",
@@ -351,13 +337,15 @@ def _not_adopted_cases() -> dict[str, tuple[object, tuple[object, ...]]]:
 )
 def test_aux_only_store_the_epilogue_would_reorder_is_not_adopted(case: str) -> None:
     """The epilogue stores the copy with asynchronous TMA stores and reads its
-    operands per subtile after the K loop; where that would reorder a read or
+    operands per subtile after the K loop. Where that would reorder a read or
     a write of the kernel, or the operand is loaded before the epilogue
-    exists, the copy keeps the collective matmul's placeholder refusal."""
+    exists, nothing but a loop over the elements can store the copy, and the
+    kernel takes such loops."""
     kernel, args = _not_adopted_cases()[case]
     bound = kernel._bind_isolated(args)
-    with pytest.raises(exc.BackendUnsupported, match="beside a collective matmul"):
-        bound.to_code(bound.config_spec.default_config())
+    assert not bound.config_spec.tcgen05.search_enabled
+    code = bound.to_code(bound.config_spec.default_config())
+    assert "cute.gemm(" not in code and "tcgen05_tma_store_atom" not in code
 
 
 def test_copy_loaded_before_the_k_loop_is_not_an_epilogue_store() -> None:
@@ -463,3 +451,186 @@ def test_a_product_with_a_prologue_keeps_its_tensor_cores_in_a_loop() -> None:
     bound, code = _default_render(_relu_mm_in_a_loop)
     assert not bound.config_spec.tcgen05.product_in_a_loop
     assert "tcgen05" in code
+
+
+def _default_code(kernel: helion.Kernel, *states: object) -> str:
+    m, n = cast("torch.Tensor", states[0]).shape
+    a = torch.empty((m, 256), dtype=torch.bfloat16)
+    b = torch.empty((256, n), dtype=torch.bfloat16)
+    bound = kernel._bind_isolated((a, b, *states))
+    return bound.to_code(bound.config_spec.default_config())
+
+
+def test_epilogue_stores_an_overwritten_input_last() -> None:
+    """The loops of both stores load ``buf``, so the one that overwrites it
+    runs after the one that also loads ``param``."""
+    buf = torch.empty((1024, 512), dtype=torch.float32)
+    code = _default_code(mm_momentum, buf, torch.empty_like(buf))
+    loaded = re.findall(r"tcgen05_aux_tile_\d+ = cute\.local_tile\((\w+),", code)
+    assert loaded == ["buf", "param", "buf"]
+
+
+def test_epilogue_finds_the_one_order_of_three_updates() -> None:
+    """No store alone can move past the others: h has to follow out, but
+    must not pass the store of the c that it reads."""
+    h, c, out = torch.empty((3, 1024, 512), dtype=torch.float32)
+    code = _default_code(mm_three_updates, h, c.clone(), out.clone())
+    loaded = re.findall(r"tcgen05_aux_tile_\d+ = cute\.local_tile\((\w+),", code)
+    assert loaded == ["h", "c"]
+
+
+_rebind = False
+
+
+def _host_call(out: torch.Tensor, h: torch.Tensor) -> None:
+    if _rebind:
+        out.set_(h)  # pyrefly: ignore [no-matching-overload]
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _accumulate_after_a_host_call(
+    a: torch.Tensor, b: torch.Tensor, h: torch.Tensor
+) -> torch.Tensor:
+    m, k = a.shape
+    n = b.shape[1]
+    out = torch.empty((m, n), dtype=h.dtype, device=h.device)
+    _host_call(out, h)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        old = h[tile_m, tile_n]
+        h[tile_m, tile_n] = acc
+        out[tile_m, tile_n] = acc + old
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _bias_after_a_host_call(
+    a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor, out: torch.Tensor
+) -> None:
+    m, k = a.shape
+    n = b.shape[1]
+    _host_call(out, bias)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        out[tile_m, tile_n] = acc + bias[tile_n]
+
+
+def test_stores_keep_their_order_after_a_host_call() -> None:
+    """``out.set_(h)`` in a Python function that the trace does not see would
+    make both stores write one tensor. The last one has to stay the last."""
+    a = torch.empty((1024, 256), dtype=torch.bfloat16)
+    b = torch.empty((256, 512), dtype=torch.bfloat16)
+    h = torch.empty((1024, 512), dtype=torch.float32)
+    bound = _accumulate_after_a_host_call._bind_isolated((a, b, h))
+    assert not bound.config_spec.tcgen05.search_enabled
+    stored = [
+        node.args[0].name
+        for info in bound.host_function.device_ir.graphs
+        for node in info.graph.find_nodes(op="call_function", target=memory_ops.store)
+    ]
+    assert stored == ["h", "out"]
+    # Nothing is stored before the bias is read. That kernel keeps its pipeline.
+    bias = torch.empty(512, dtype=torch.float32)
+    bound = _bias_after_a_host_call._bind_isolated((a, b, bias, h))
+    code = bound.to_code(bound.config_spec.default_config())
+    assert "tcgen05_tma_store_atom" in code
+
+
+def test_epilogue_scales_an_input_in_place_after_reading_it() -> None:
+    """The second store reads no accumulator. It was refused beside the
+    collective matmul, because the first store loads its destination, too."""
+    h = torch.empty((1024, 512), dtype=torch.float32)
+    code = _default_code(mm_and_decay, h, torch.empty_like(h))
+    out_body, h_body = _store_bodies(code)
+    assert "tcgen05_tiled_copy_t2r" in out_body
+    assert "tcgen05_tiled_copy_t2r" not in h_body
+    loaded = re.findall(r"tcgen05_aux_tile_\d+ = cute\.local_tile\((\w+),", code)
+    assert loaded == ["h", "h"]
+
+
+@pytest.mark.parametrize("load", ("tma", "simt"))
+def test_a_ring_that_one_warp_fills_has_one_reader(load: str) -> None:
+    """The loops of both stores would take ``c`` out of a ring that a warp of
+    its own fills once. Without it they load ``c`` from global memory."""
+    c = torch.empty((4096, 1024), dtype=torch.float32)
+    a = torch.empty((4096, 512), dtype=torch.bfloat16)
+    b = torch.empty((512, 1024), dtype=torch.bfloat16)
+    config = helion.Config(
+        block_sizes=[256, 256, 128],
+        pid_type="persistent_interleaved",
+        tcgen05_cluster_m=2,
+        tcgen05_ab_stages=2,
+        tcgen05_strategy="role_local_with_scheduler",
+        tcgen05_warp_spec_scheduler_warps=1,
+        tcgen05_warp_spec_c_input_warps=1,
+        tcgen05_aux_load_mode=load,
+    )
+    # One store may read the ring.
+    code = residual_mm_into._bind_isolated((a, b, c, c.clone())).to_code(config)
+    assert code.count("tcgen05_aux_pipeline.producer_commit(") == 1
+    assert code.count("tcgen05_aux_pipeline.consumer_wait(") == 1
+
+    bound = mm_store_twice._bind_isolated((a, b, c, c.clone()))
+    if load == "tma":
+        with pytest.raises(exc.InvalidConfig, match="several stores read"):
+            bound.to_code(config)
+    else:
+        assert "tcgen05_aux_pipeline" not in bound.to_code(config)
+        _, seed = next(
+            iter(ConfigGeneration(bound.config_spec).seed_flat_config_pairs())
+        )
+        assert "tcgen05_aux_pipeline.producer_commit(" not in bound.to_code(seed)
+
+
+@pytest.mark.parametrize("kernel", (mm_weight_decay, mm_exchange))
+@pytest.mark.parametrize("m", (1024, 1000))
+def test_updates_that_read_each_other_share_a_loop(
+    kernel: helion.Kernel, m: int
+) -> None:
+    """No store order gives both updates the old values. One loop loads them all
+    before it stores anything, by TMA on whole tiles and by thread on others."""
+    state = torch.empty((m, 512), dtype=torch.float32)
+    lines = _default_code(kernel, state, state.clone()).splitlines()
+
+    def places(pattern: str) -> list[int]:
+        return [i for i, line in enumerate(lines) if re.search(pattern, line)]
+
+    stores = places(r"cute\.copy\(tcgen05_(tma_store|simt)_atom")
+    assert len({lines[i].split(",")[0] for i in stores}) == 2
+    assert max(places(r"tcgen05_tTR_gAux_subtile_\d+")) < min(stores)
+    # The copy to SMEM waits for the loads. A barrier does not.
+    copied = places(r"cute\.copy\(tcgen05_tiled_copy_r2s")
+    assert len(copied) == (2 if m == 1024 else 0)
+    assert all(i < min(stores) for i in copied)
+
+
+@pytest.mark.parametrize("between", (False, True))
+def test_a_sum_beside_updates_that_share_a_loop(between: bool) -> None:
+    """The loop takes the place of its last store. A sum behind it is the last to
+    read the product. One between the stores would read it before the loop has
+    waited for the product."""
+    state = torch.empty((1024, 512), dtype=torch.float32)
+    states = (state, state.clone(), torch.empty(1024))
+    code = _default_code(mm_weight_decay_and_sums, *states, between)
+    assert ("tcgen05_tma_store_atom_1" in code) is not between
+    assert ("tcgen05" in code) is not between
+
+
+@pytest.mark.parametrize("case", ("overlap", "reload"))
+def test_epilogue_declines_an_order_it_cannot_keep(case: str) -> None:
+    """Overlapping arguments keep the order of the program, and so does a store
+    whose result is loaded again."""
+    states = torch.empty((1025, 512), dtype=torch.float32)
+    full = torch.empty((1024, 512), dtype=torch.float32)
+    code = {
+        "overlap": lambda: _default_code(mm_momentum, states[:-1], states[1:]),
+        "reload": lambda: _default_code(
+            mm_reload_copy, full.bfloat16(), full, full.clone(), full.bfloat16()
+        ),
+    }[case]()
+    assert "dot_product_0 = " in code
+    assert "tcgen05" not in code

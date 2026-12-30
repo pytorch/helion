@@ -16,6 +16,39 @@ pytestmark = pytest.mark.cpu_only
 
 
 @helion.kernel(backend="cute", static_shapes=True)
+def _rounded_bmm_partials(
+    a: torch.Tensor, b: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    batch, m, k = a.size()
+    n = b.size(2)
+    block_y = hl.register_block_size(m)
+    block_x = hl.register_block_size(n)
+    rows = torch.empty(
+        [batch, m, helion.cdiv(n, block_x)], dtype=torch.float32, device=a.device
+    )
+    for z, y, x in hl.tile([batch, m, n], block_size=[1, block_y, block_x]):
+        acc = hl.zeros([y, x], dtype=torch.float32)
+        for r in hl.tile(k):
+            acc = torch.addmm(acc, a[z.begin, y, r], b[z.begin, r, x])
+        rounded = acc.to(a.dtype).float()
+        out[z.begin, y, x] = rounded
+        rows[z.begin, y, x.id] = torch.sum(rounded, -1)
+    return rows
+
+
+def test_batched_float_store_rounds_before_row_partials() -> None:
+    with gb300_target(), forbid_cuda_work():
+        a = torch.empty((8, 128, 64), dtype=torch.bfloat16)
+        b = torch.empty((8, 64, 256), dtype=torch.bfloat16)
+        out = torch.empty((8, 128, 256))
+        bound = _rounded_bmm_partials._bind_isolated((a, b, out))
+        code = bound.to_code(bound.config_spec.default_config())
+        assert code.index(" = _cute_bf16_roundtrip_f32x2(") < code.index(
+            ".store(tcgen05_acc_vec)"
+        )
+
+
+@helion.kernel(backend="cute", static_shapes=True)
 def _scores_mask_kernel(
     q: torch.Tensor, kt: torch.Tensor, mask: torch.Tensor, scale: float
 ) -> torch.Tensor:

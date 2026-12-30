@@ -2237,6 +2237,8 @@ class DeviceIR:
         for their loads/stores in the indexing config; those of a reduction dim
         the roller refuses are dropped.
         """
+        from .literal_dims import tile_reductions
+
         env = CompileEnvironment.current()
         env.backend.rewrite_device_ir(
             DeviceIRStage.REDUCTION_ROLLING_BEGIN, self.host_function, self
@@ -2257,9 +2259,13 @@ class DeviceIR:
         # record which original graphs use each rdim.
         rdim_results: list[_RdimRollAnalysis] = []
         # The dims older versions rolled that the roller now refuses for a
-        # free range or a tie (``_legacy_loop_graphs``), with the original
-        # graphs of their loops.
+        # free range, a tie or the elements of a tile (``_legacy_loop_graphs``),
+        # with the original graphs of their loops.
         retired: dict[int, set[int]] = {}
+        # No loop over such a dim indexes the elements that it reduces.
+        tile_dims = {
+            node.meta["lowering"].block_index for node in tile_reductions(self.graphs)
+        }
         for rdim in rdims:
             graph_to_info: dict[int, RolledReductionInfo] = {}
             allow_loop = False
@@ -2267,7 +2273,7 @@ class DeviceIR:
             # Check if any graph contains matmul, fixed indexing or dev_prts
             # stacking with rdim, or uses rdim along a non-tile (hl.arange)
             # axis that cannot be sliced inside the reduction loop.
-            can_roll_graphs = not any(
+            can_roll_graphs = rdim.block_id not in tile_dims and not any(
                 ReductionRoller(
                     self, rdim, {}, allow_unbound_alias_facts=True
                 ).cannot_roll_graph(graph_info.graph)
@@ -2537,8 +2543,9 @@ class DeviceIR:
 
         Older versions rolled a dim beside a free ``hl.arange`` that only
         pointwise ops, loads and stores read inside the loop (the free-range
-        half of ``has_unrollable_rdim_use``, which they lacked) and a dim a guard
-        ties to another reduction dim (``tied_rdims``), and the configs
+        half of ``has_unrollable_rdim_use``, which they lacked), a dim a guard
+        ties to another reduction dim (``tied_rdims``) and a literal dim that
+        holds a tile's elements (``tile_reductions``), and the configs
         they saved have a reduction_loops entry for its loop.  Empty when they
         refused the dim too, or did not have it: a subscript extent's dim was
         a power of two then (``subscript_extent_block_ids``), and a full
@@ -2563,8 +2570,8 @@ class DeviceIR:
         ):
             return set()
         # The first pass refused the dim, which past these checks, and those
-        # of ``_old_loop_graphs``, only a tie or a free range read inside the
-        # loop does.
+        # of ``_old_loop_graphs``, only a tie, a free range read inside the
+        # loop or a tile's elements do.
         return self._old_loop_graphs(block_id, num_original_graphs)
 
     def _old_loop_graphs(

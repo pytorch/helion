@@ -54,12 +54,12 @@ from ..indexing_strategy import is_block_size_index
 from ..rebound_dims import operand_positions
 from ..rebound_dims import rebound_consumer_dims
 from ..rebound_dims import rebound_operands
+from ..rebound_dims import tensor_dim_block_ids
 from ..reduction_strategy import PersistentReductionStrategy
 from ..reduction_strategy import ReductionStrategy
 from .cute_reshape import CUTE_DIM_LOCAL_COORD_META
 from .cute_reshape import _resolve_dim_block_id
 from .cute_reshape import _resolve_tile_extent
-from .cute_reshape import tensor_dim_block_ids
 from .memory_ops import _cute_constant_along_needs
 
 if TYPE_CHECKING:

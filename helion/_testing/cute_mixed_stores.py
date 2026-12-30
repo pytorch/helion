@@ -11,7 +11,12 @@ accumulator. ``mm_reread_output`` copies an output the epilogue writes
 itself, which the epilogue must not adopt. ``mm_two_stores_in_a_branch``
 computes and stores the first 128 rows only, ``mm_two_stores_in_a_loop`` does it
 with all rows in each of three passes, and ``mm_add_in_a_loop`` adds to its
-output in each pass.
+output in each pass. ``mm_momentum``, ``mm_weight_decay`` and ``mm_exchange``
+update two inputs in place, where the second store needs the value that the first
+one overwrites. No store order serves the last two. ``mm_three_updates`` needs its
+last store first. ``mm_and_decay`` reads an input and then scales it in place,
+without the accumulator. ``mm_store_twice`` stores one value in two tensors.
+``mm_reload_copy`` loads a copy again after storing it.
 """
 
 from __future__ import annotations
@@ -193,3 +198,140 @@ def mm_and_copy_args(
         m, n, k, device=device, random=random
     )
     return a, b, aux, acc_out, torch.empty_like(acc_out)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def mm_momentum(
+    a: torch.Tensor, b: torch.Tensor, buf: torch.Tensor, param: torch.Tensor
+) -> None:
+    """Inductor's kernel for ``buf.mul_(0.5).add_(a @ b); param.sub_(buf / 4)``."""
+    for tile_m, tile_n in hl.tile([a.size(0), b.size(1)]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(a.size(1)):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        old = param[tile_m, tile_n]
+        new = buf[tile_m, tile_n] * 0.5 + acc
+        buf[tile_m, tile_n] = new
+        param[tile_m, tile_n] = old - new * 0.25
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def mm_weight_decay(
+    a: torch.Tensor, b: torch.Tensor, buf: torch.Tensor, param: torch.Tensor
+) -> None:
+    """Inductor's kernel for ``buf.mul_(0.5).add_(a @ b + param / 2);
+    param.sub_(buf / 4)``."""
+    for tile_m, tile_n in hl.tile([a.size(0), b.size(1)]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(a.size(1)):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        old = param[tile_m, tile_n]
+        new = buf[tile_m, tile_n] * 0.5 + (acc + old * 0.5)
+        buf[tile_m, tile_n] = new
+        param[tile_m, tile_n] = old - new * 0.25
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def mm_weight_decay_and_sums(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    buf: torch.Tensor,
+    param: torch.Tensor,
+    sums: torch.Tensor,
+    between: hl.constexpr,
+) -> None:
+    """``mm_weight_decay`` and a sum over each row of the product, between the
+    two stores or behind them."""
+    for tile_m, tile_n in hl.tile([a.size(0), b.size(1)]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(a.size(1)):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        old = param[tile_m, tile_n]
+        new = buf[tile_m, tile_n] * 0.5 + (acc + old * 0.5)
+        buf[tile_m, tile_n] = new
+        if between:
+            hl.atomic_add(sums, [tile_m], acc.sum(-1))
+        param[tile_m, tile_n] = old - new * 0.25
+        if not between:
+            hl.atomic_add(sums, [tile_m], acc.sum(-1))
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def mm_exchange(
+    a: torch.Tensor, b: torch.Tensor, h: torch.Tensor, c: torch.Tensor
+) -> None:
+    """Each update reads the old value of the other tensor."""
+    for tile_m, tile_n in hl.tile([a.size(0), b.size(1)]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(a.size(1)):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        old_h, old_c = h[tile_m, tile_n], c[tile_m, tile_n]
+        h[tile_m, tile_n] = acc + old_c
+        c[tile_m, tile_n] = acc - old_h
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def mm_three_updates(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    h: torch.Tensor,
+    c: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    """h reads the old c and out the old h: the order is out, h, c."""
+    for tile_m, tile_n in hl.tile([a.size(0), b.size(1)]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(a.size(1)):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        old_h, old_c = h[tile_m, tile_n], c[tile_m, tile_n]
+        h[tile_m, tile_n] = acc + old_c
+        c[tile_m, tile_n] = acc * 0.5
+        out[tile_m, tile_n] = acc - old_h
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def mm_and_decay(
+    a: torch.Tensor, b: torch.Tensor, h: torch.Tensor, out: torch.Tensor
+) -> None:
+    """Inductor's kernel for ``out = a @ b + h; h.mul_(0.5)``."""
+    for tile_m, tile_n in hl.tile([a.size(0), b.size(1)]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(a.size(1)):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        old = h[tile_m, tile_n]
+        out[tile_m, tile_n] = acc + old
+        h[tile_m, tile_n] = old * 0.5
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def mm_store_twice(
+    a: torch.Tensor, b: torch.Tensor, c: torch.Tensor, out: torch.Tensor
+) -> None:
+    """Inductor's kernel for ``out = (a @ b) * c; c.copy_(out)``."""
+    for tile_m, tile_n in hl.tile([a.size(0), b.size(1)]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(a.size(1)):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        t = acc * c[tile_m, tile_n]
+        out[tile_m, tile_n] = t
+        c[tile_m, tile_n] = t
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def mm_reload_copy(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    aux: torch.Tensor,
+    acc_out: torch.Tensor,
+    aux_out: torch.Tensor,
+    sum_out: torch.Tensor,
+) -> None:
+    m, k = a.shape
+    n = b.shape[1]
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        acc_out[tile_m, tile_n] = acc
+        aux_out[tile_m, tile_n] = aux[tile_m, tile_n].to(torch.float32)
+        sum_out[tile_m, tile_n] = (acc + aux_out[tile_m, tile_n]).to(torch.bfloat16)

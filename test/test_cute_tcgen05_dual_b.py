@@ -506,6 +506,19 @@ def test_dual_b_seeded_variants_clc_bk128_and_split_k() -> None:
                 assert s.config["block_sizes"][2] <= 64
 
 
+def test_dual_b_repaired_seeds_keep_the_stacked_b_layout() -> None:
+    with gb300_target(), patch_target_facts(num_sm=152), forbid_cuda_work():
+        x = torch.empty(278, 2048, dtype=torch.bfloat16)
+        g, u = torch.empty(2, 512, 2048, dtype=x.dtype).unbind()
+        bound = _glu_silu._bind_isolated((x, g, u))
+        seeds = ConfigGeneration(bound.config_spec).seed_flat_config_pairs()
+        assert seeds
+        for _, config in seeds:
+            src = bound.to_code(config)
+            assert "cute.gemm(" in src, config
+            assert "dot_acc" not in src
+
+
 def test_dual_b_preact_codegen_and_smem_cap() -> None:
     with gb300_target(), patch_target_facts(num_sm=152), forbid_cuda_work():
         x = torch.empty(8192, 1024, dtype=torch.bfloat16)

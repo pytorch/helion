@@ -348,7 +348,8 @@ def plan_aux_producer_body(
         f"<= cutlass.Int32({aux_n_size})"
     )
 
-    env_backend = CompileEnvironment.current().backend
+    env = CompileEnvironment.current()
+    env_backend = env.backend
 
     # Per-descriptor partitioning that runs once per output tile:
     # builds the source 2-D GMEM tensor, slices the per-output-
@@ -508,6 +509,8 @@ def plan_aux_producer_body(
             num_copy_elems = device_function.new_var(
                 f"tcgen05_aux_copy_values_{desc_idx}"
             )
+            # The rows of a column-major input are not adjacent in memory.
+            adjacent = env.known_equal(desc.host_tensor_val.stride(-1), 1)
             setup.extend(
                 [
                     statement_from_string(
@@ -515,7 +518,7 @@ def plan_aux_producer_body(
                         "cutlass.const_expr(_cute_aux_copy_layout("
                         f"cute.size({aux_epi_tile_var}[0]), "
                         f"cute.size({aux_epi_tile_var}[1]), "
-                        f"{dtype_bits}))"
+                        f"{dtype_bits}{'' if adjacent else ', adjacent=False'}))"
                     ),
                     statement_from_string(
                         f"{tiled_copy_var} = cute.make_tiled_copy_tv("

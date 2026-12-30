@@ -49,6 +49,7 @@ __all__ = [
     "MAX_REGISTERS_PER_THREAD",
     "MAX_THREADS_PER_BLOCK",
     "MAX_THREAD_BLOCK_DIMS",
+    "REGISTERS_PER_SM",
     "TileAxis",
     "check_thread_block_dims",
     "check_thread_limit",
@@ -66,8 +67,10 @@ __all__ = [
     "tile_loop_thread_count",
 ]
 
-# A CUDA thread can address up to 255 32-bit registers.
+# A CUDA thread can address up to 255 32-bit registers. The threads of all the CTAs on
+# an SM share its register file.
 MAX_REGISTERS_PER_THREAD = 255
+REGISTERS_PER_SM = 65536
 # CUDA's per-axis limits on a thread block: 1024 along x and y, 64 along z.
 MAX_THREAD_BLOCK_DIMS = (1024, 1024, 64)
 # Largest per-thread register tile (reduction lanes x vector elements) that a

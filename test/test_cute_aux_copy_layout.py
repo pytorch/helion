@@ -9,8 +9,6 @@ import torch
 pytest.importorskip("cutlass")
 pytest.importorskip("cutlass.cute")
 
-from test.test_cute_aux_read_fence import _rank_two_multi_aux
-from test.test_cute_aux_read_fence import rank_two_inputs
 
 from helion._compiler.cute.aux_copy_layout import select_aux_copy_layout
 from helion._compiler.cute.mma_support import get_cute_mma_support
@@ -18,6 +16,8 @@ from helion._testing import DEVICE
 from helion._testing import skipUnlessCuteAvailable
 from helion._testing.cute_aux import aux_config as _config
 from helion._testing.cute_aux import cpu_codegen
+from helion._testing.cute_aux import rank_two_inputs
+from helion._testing.cute_aux import rank_two_multi_aux
 
 
 @pytest.mark.parametrize("dtype_bits", [8, 16, 32, 64])
@@ -88,13 +88,18 @@ def test_aux_copy_layout_last_row_last_subtile_bounds() -> None:
     assert all(end <= 512 * 8192 * 2 for end in last_vector_ends)
 
 
+def test_aux_copy_layout_of_separate_columns_takes_one_value() -> None:
+    for dtype_bits in (8, 16, 32, 64):
+        assert select_aux_copy_layout(128, 32, dtype_bits, adjacent=False) == (4, 8, 1)
+
+
 @pytest.mark.parametrize("mixed", [False, True])
 def test_aux_copy_codegen_uses_actual_subtile_per_descriptor(mixed: bool) -> None:
-    args = list(rank_two_inputs(2))
+    args = list(rank_two_inputs(2, m=256))
     if mixed:
         args[-1] = torch.empty_like(args[-1], dtype=torch.float32)
     with cpu_codegen():
-        code = _rank_two_multi_aux._bind_isolated(tuple(args)).to_code(
+        code = rank_two_multi_aux._bind_isolated(tuple(args)).to_code(
             _config(block_sizes=[128, 128, 64], tcgen05_aux_load_mode="simt")
         )
     calls = [
@@ -116,7 +121,7 @@ def test_aux_copy_codegen_uses_actual_subtile_per_descriptor(mixed: bool) -> Non
 
 def test_aux_copy_layout_not_imported_in_tma_codegen() -> None:
     with cpu_codegen():
-        code = _rank_two_multi_aux._bind_isolated(rank_two_inputs(2)).to_code(
+        code = rank_two_multi_aux._bind_isolated(rank_two_inputs(2, m=256)).to_code(
             _config(block_sizes=[128, 128, 64], tcgen05_aux_load_mode="tma")
         )
     assert "_cute_aux_copy_layout" not in code
@@ -127,13 +132,13 @@ def test_aux_copy_layout_not_imported_in_tma_codegen() -> None:
 @pytest.mark.parametrize("m", [512, 513])
 def test_aux_copy_persistent_fringe_host_admission(m: int) -> None:
     with cpu_codegen():
-        code = _rank_two_multi_aux._bind_isolated(
+        code = rank_two_multi_aux._bind_isolated(
             rank_two_inputs(2, m=m, n=8192)
         ).to_code(_config(block_sizes=[128, 128, 64], tcgen05_aux_load_mode="simt"))
     host = next(
         node
         for node in ast.parse(code).body
-        if isinstance(node, ast.FunctionDef) and node.name == "_rank_two_multi_aux"
+        if isinstance(node, ast.FunctionDef) and node.name == "rank_two_multi_aux"
     )
     guards = [
         (index, node)
@@ -189,7 +194,7 @@ def test_aux_copy_last_column_multiwave_runtime(
     scale = torch.ones((m, n), dtype=torch.float32 if mixed else dtype, device=DEVICE)
     args = (lhs, rhs, bias, scale)
     before = tuple(value.clone() for value in args)
-    bound = _rank_two_multi_aux._bind_isolated(args)
+    bound = rank_two_multi_aux._bind_isolated(args)
     bound.set_config(_config(block_sizes=[128, 128, 64], tcgen05_aux_load_mode="simt"))
     if fringe:
         # This persistent M-tail path is not runtime-admitted. Retain its
@@ -221,3 +226,25 @@ def test_aux_copy_last_column_multiwave_runtime(
         assert torch.equal(captured, first)
     for actual, original in zip(args, before, strict=True):
         assert torch.equal(actual, original)
+
+
+@skipUnlessCuteAvailable("requires the supported CuTe runtime")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("stride", [512, 513])
+def test_aux_copy_of_a_column_major_input_matches_torch(
+    dtype: torch.dtype, stride: int
+) -> None:
+    if not get_cute_mma_support().tcgen05_f16bf16:
+        pytest.skip("requires TCgen05 F16/BF16 support")
+    m, n = 512, 1024
+    lhs = torch.zeros((m, 128), dtype=torch.bfloat16, device=DEVICE)
+    rhs = torch.ones((128, n), dtype=torch.bfloat16, device=DEVICE)
+    # With 512 elements between two columns the vector load of the wrong
+    # elements did not compile. With 513 it returned them.
+    values = torch.arange(n * stride, device=DEVICE) % 61
+    bias = values.reshape(n, stride)[:, :m].to(dtype).t()
+    scale = torch.ones((m, n), dtype=torch.bfloat16, device=DEVICE)
+    bound = rank_two_multi_aux._bind_isolated((lhs, rhs, bias, scale))
+    bound.set_config(_config(block_sizes=[128, 128, 64], tcgen05_aux_load_mode="simt"))
+    assert torch.equal(bound(lhs, rhs, bias, scale), bias)

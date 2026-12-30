@@ -26,6 +26,7 @@ from helion._compiler.cute.tcgen05_config import seeds
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import gb300_target
 from helion._testing.cute_row_reduction import full_width_store
+from helion._testing.cute_row_reduction import scale_by_row_sum
 from helion._testing.cute_row_reduction import staged_pair_config
 from helion._testing.cute_row_reduction import staged_rounded_row_sum
 from helion._testing.cute_row_reduction import staged_row_sum_into
@@ -423,7 +424,10 @@ def test_full_width_store_operand_alignment(
         code = bk.to_code(config)
         aligned = max(a_offset, b_offset) == 8
         assert ("tcgen05_st_row" in code) is aligned
-        assert ("dot_product_0 = " in code) is not aligned
+        # Threads load an operand that TMA cannot, for scalar products or for
+        # register MMAs.
+        threads = "dot_product_0 = " in code or "mma_bf16(" in code
+        assert threads is not aligned
 
 
 @pytest.mark.parametrize("expand", [False, True])
@@ -453,6 +457,77 @@ def test_tiled_whole_tile_sum_is_not_a_row_sum(expand: bool) -> None:
         b = torch.empty((128, 512), dtype=x.dtype).T
         bk = whole_tile._bind_isolated((x, b, expand))
         assert _staged_plan(bk) is None
+
+
+@pytest.mark.parametrize(
+    "form, staged",
+    [
+        ("row", True),
+        ("none", False),
+        ("view", False),
+        ("expand", False),
+        ("softmax", False),
+        ("mask columns", True),
+        ("mask rows", False),
+    ],
+)
+def test_staged_values_keep_their_tile_axis(form: str, staged: bool) -> None:
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def top(x: torch.Tensor, b: torch.Tensor, form: hl.constexpr) -> torch.Tensor:
+        m, k = x.size()
+        n = b.size(1)
+        out = torch.empty((m, 4), device=x.device, dtype=torch.float32)
+        for i, j in hl.tile([m, n], block_size=[128, 128]):
+            acc = hl.zeros([i, j], dtype=torch.float32)
+            for t in hl.tile(k):
+                acc = torch.addmm(acc, x[i, t], b[t, j])
+            v = torch.exp(acc - acc.amax(1)[:, None])
+            total = v.sum(1)
+            if form == "none":
+                p = v / total[None, :]
+            elif form == "view":
+                p = v / total.view(1, acc.size(1))
+            elif form == "expand":
+                p = v / total[None, :].expand(acc.size(0), acc.size(1))
+            elif form == "softmax":
+                p = torch.exp(acc - acc.amax(1)[None, :]) / total[:, None]
+            elif form == "mask columns":
+                p = torch.where(j.index[None, :].expand_as(acc) < 64, acc, 0.0)
+            elif form == "mask rows":
+                p = torch.where(j.index[:, None].expand_as(acc) < 64, acc, 0.0)
+            else:
+                p = v / total[:, None]
+            out[i, :] = torch.topk(p, 4, -1).values
+        return out
+
+    # The tiles are square, so total[None, :] broadcasts like a column
+    # vector. A staged plan would divide by the row's own sum. For
+    # j.index[:, None] it would mask columns, where eager masks rows.
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((512, 512), dtype=torch.bfloat16)
+        b = torch.empty((512, 128), dtype=x.dtype)
+        assert (_staged_plan(top._bind_isolated((x, b, form))) is not None) == staged
+
+
+def test_row_sums_read_as_column_sums_are_not_folded_in_place() -> None:
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def center(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
+        for i, j in hl.tile([x.size(0), w.size(1)], block_size=[128, 128]):
+            acc = hl.zeros([i, j], dtype=torch.float32)
+            for k in hl.tile(x.size(1)):
+                acc = torch.addmm(acc, x[i, k], w[k, j])
+            total = torch.sum(acc, 1)
+            out[i, j] = acc - total[None, :]
+
+    # Eager subtracts row c's sum from column c. The epilogue has the sum
+    # of its own row in a register and generated acc[r, c] - total[r].
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((256, 256), dtype=torch.bfloat16)
+        bk = center._bind_isolated((x, x.clone(), torch.empty((256, 256))))
+        with pytest.raises(
+            exc.BackendUnsupported, match="re-binds dim 1.*inside a lane loop"
+        ):
+            bk.to_code(bk.config_spec.default_config())
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
@@ -493,6 +568,37 @@ def test_full_width_store_narrow_rhs() -> None:
         assert _staged_plan(bk) is None
         code = bk.to_code(helion.Config(block_sizes=[128, 16], pid_type="flat"))
         assert "dot_product_0 = " in code
+
+
+def test_staged_epilogue_requires_one_accumulator() -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((8192, 1024), dtype=torch.bfloat16)
+        wt = torch.empty((32768, 1024), dtype=torch.bfloat16).T
+        tgt = torch.empty((8192,), dtype=torch.int64)
+        partials = tuple(torch.empty((8192, 128)) for _ in range(3))
+        bound = _lse_ce_kernel._bind_isolated((x, wt, tgt, *partials))
+        spec = bound.config_spec
+        seed_configs = spec.compiler_seed_configs
+        assert all(seed["block_sizes"][0] != 512 for seed in seed_configs)
+        config = next(
+            dict(seed)
+            for seed in seed_configs
+            if seed["block_sizes"] == [256, 256, 64]
+            and seed.get("tcgen05_cluster_m") == 2
+            and seed.get("tcgen05_persistence_model") == "clc_persistent"
+        )
+        config.update(
+            block_sizes=[512, 256, 64], tcgen05_acc_stages=2, tcgen05_ab_stages=2
+        )
+        for blocks in ([512, 256, 64], [256, 512, 64]):
+            with pytest.raises(exc.BackendUnsupported, match="one accumulator"):
+                bound.to_code(helion.Config(**{**config, "block_sizes": blocks}))
+        spec.normalize(config, _fix_invalid=True)
+        assert config["block_sizes"] == [256, 256, 64]
+        code = bound.to_code(helion.Config(**config))
+        assert "tcgen05_st_lse_nm" in code
+        assert code.count("tcgen05_acc_pipeline.producer_commit(") == 1
+        assert code.count("tcgen05_acc_pipeline.consumer_release(") == 1
 
 
 def test_lse_ce_online_single_pass_and_tail_n_codegen() -> None:
@@ -1342,3 +1448,54 @@ def test_subgroup_sum_rounds_before_widening() -> None:
         bk = _subgroup_sum_to_float._bind_isolated((x, w))
         code = bk.to_code(helion.Config(block_sizes=[128, 128, 64], pid_type="flat"))
         assert "cutlass.Float32(cutlass.BFloat16(tcgen05_st_gred))" in code
+
+
+def test_staged_epilogue_divides_physical_width() -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((1024, 256), dtype=torch.bfloat16)
+        w = torch.empty((80, 256), dtype=x.dtype)
+        out = torch.empty((1024, 80), dtype=x.dtype)
+        bk = scale_by_row_sum._bind_isolated((x, w, out))
+        code = bk.to_code(bk.config_spec.default_config())
+        assert "cute.flat_divide(tcgen05_st_tAcc, (128, 16))" in code
+        assert "'epi_tile_n': 16" in code
+
+
+@pytest.mark.parametrize(
+    ("k", "start", "one_value", "tcgen05"),
+    (
+        pytest.param(96, 0, False, True, id="rows of 192 bytes"),
+        pytest.param(100, 0, False, False, id="rows of 200 bytes"),
+        pytest.param(96, 4, False, False, id="starts at byte 8"),
+        pytest.param(96, 0, True, False, id="repeats one value"),
+    ),
+)
+def test_row_logsumexp_takes_tcgen05_only_on_inputs_tma_can_read(
+    k: int, start: int, one_value: bool, tcgen05: bool
+) -> None:
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def row_logsumexp(
+        a: torch.Tensor, b: torch.Tensor, out: torch.Tensor
+    ) -> torch.Tensor:
+        for tile_m in hl.tile(a.size(0)):
+            acc = hl.zeros([tile_m, b.size(1)], dtype=torch.float32)
+            for tile_k in hl.tile(a.size(1)):
+                acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, :])
+            peak = torch.amax(acc, -1)
+            total = torch.exp(acc - peak.reshape([tile_m, 1])).sum(-1)
+            out[tile_m] = peak + torch.log(total)
+        return out
+
+    # TMA reads rows of a multiple of 16 bytes from a 16-byte address. The host
+    # does not copy so few rows, and the scalar loads of the ordinary lowering
+    # could not compute both reductions on the tcgen05 tile that the default
+    # took:
+    #     owned lane reduction has no proved complete per-lane restore
+    with gb300_target(), forbid_cuda_work():
+        a = torch.empty(start + 512 * k, dtype=torch.bfloat16)[start:].view(512, k)
+        if one_value:
+            a = a[:1, :1].expand(512, k)
+        b = torch.empty((k, 256), dtype=torch.bfloat16)
+        bound = row_logsumexp._bind_isolated((a, b, torch.empty(512)))
+        code = bound.to_code(bound.config_spec.default_config())
+    assert ("PipelineTmaUmma.create" in code) is tcgen05

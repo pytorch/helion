@@ -364,6 +364,7 @@ from helion._hardware import HardwareInfo
 from helion._testing import DEVICE
 from helion._testing import HALF_DTYPE
 from helion._testing import TestCase
+from helion._testing import cpu_render_target
 from helion._testing import default_cute_mma_support
 from helion._testing import import_example
 from helion._testing import onlyBackends
@@ -1341,6 +1342,42 @@ class TestAutotunerHeuristic(TestCase):
             self.assertRaisesRegex(RuntimeError, "bug"),
         ):
             bound(*args)
+
+    @pytest.mark.cpu_only
+    @onlyBackends(["cute"])
+    def test_cute_falls_back_from_a_refused_default(self) -> None:
+        """An untuned call runs the reference config where CuTe refuses the seed
+        that a heuristic promoted, and logs the refusal."""
+
+        @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+        def row_sums(x: torch.Tensor, out: torch.Tensor) -> None:
+            for tile in hl.tile(x.size(0)):
+                out[tile] = torch.sum(x[tile, :], -1)
+
+        with cpu_render_target():
+            bound = cpu_bind(row_sums, (torch.empty(512, 768), torch.empty(512)))
+            reference = bound.config_spec.autotune_reference_config()
+            (block,) = reference.block_sizes
+            bound.config_spec.compiler_default_config = helion.Config(
+                block_sizes=[2 * block]
+            )
+            default = bound._unsearched_default_config()
+            self.assertEqual(default.block_sizes, [2 * block])
+
+            def compile_config(config: helion.Config) -> MagicMock:
+                if config.block_sizes == default.block_sizes:
+                    raise exc.BackendUnsupported("cute", "a layout")
+                bound.to_code(config)
+                return MagicMock()
+
+            with (
+                patch.object(bound, "compile_config", compile_config),
+                self.assertLogs("helion.runtime.kernel", "WARNING") as logs,
+            ):
+                bound.ensure_config_exists(())
+        self.assertEqual(bound._config, reference)
+        self.assertIn("default config failed to compile", logs.output[0])
+        self.assertIn("a layout", logs.output[0])
 
     def test_should_promote_gate(self) -> None:
         # should_promote() gates a seed's PROMOTION (becoming the autotune-off

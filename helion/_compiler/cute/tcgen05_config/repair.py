@@ -2297,7 +2297,7 @@ def batched_pair128_whole_n_tile(state: CuteTcgen05Config) -> int | None:
         or state.aux_kernel_detected
         or not state.matmul_operands_tma_provable
         or not state.matmul_output_matches_extents
-        or state.matmul_radix_store
+        or state.matmul_radix_store is not None
         or pipeline_facts is None
         or pipeline_facts.input_dtype_bytes != 2
         or extents is None
@@ -3342,7 +3342,7 @@ def _one_cta_cluster_split_k_refusal(
         config.get(TCGEN05_EPI_SUBTILE_N_CONFIG_KEY) is not None
         or any(config.get(key) is not None for key in TCGEN05_LAYOUT_OVERRIDES_KEYS)
         # a hierarchical (radix) destination stores on its own subtile
-        or state.matmul_radix_store
+        or state.matmul_radix_store is not None
     ):
         # codegen picks the subtile (``tcgen05_one_cta_cluster_split_k_subtile``
         # or the default direct-store subtile)
@@ -9474,6 +9474,13 @@ def _fix_aux_edge_search_config(
         return
     if not (state.search_enabled and state.aux_kernel_detected):
         return
+    if state.member_count > 1:
+        # ``_normalize_member_group`` chooses the schedule of several products.
+        # The one below suits one product. A CTA pair of two products and a
+        # bias, FP16 1488 x 1560 x 64, keeps its six AB stages beside
+        #     tcgen05_c_stages=2
+        # With 4 it allocates 262,540 bytes, more than the 232,448 of GB300.
+        return
     if not facts._has_any_matmul_fact_edge_tile(state, config):
         return
 
@@ -9795,6 +9802,20 @@ def _fix_staged_one_cta_m(state: CuteTcgen05Config, config: dict[str, object]) -
         blocks[mi] = limit
 
 
+def _partial_m_needs_flat(state: CuteTcgen05Config, bm: int) -> bool:
+    """Whether a persistent single-CTA tile of `bm` rows would leave rows of
+    the last M tile, which such a tile cannot clip."""
+    extents = state.matmul_compile_time_static_extents
+    return (
+        extents is not None
+        and type(extents[0]) is int
+        and extents[0] % bm != 0
+        and not state.matmul_has_leading_passthrough
+        and state.grouped_worklist_smem_facts is None
+        and state.member_count <= 1
+    )
+
+
 def _fix_cluster_m1_persistent_search_config(
     state: CuteTcgen05Config, config: dict[str, object]
 ) -> None:
@@ -9810,6 +9831,16 @@ def _fix_cluster_m1_persistent_search_config(
     config_view = facts._matmul_config_view(state, config, writable=True)
     if config_view is None:
         _fix_staged_one_cta_m(state, config)
+        # A fixed N (block_size=[None, 128]) leaves the tile read-only.
+        # Check M after clamping. At M=144 the last 16 rows would hit
+        # "if _helion_tcgen05_persistent_total_tiles > 1: raise ...".
+        if state.staged_epilogue and "flat" in state.allowed_pid_types:
+            tiles = facts._matmul_config_view(state, config)
+            if tiles is not None:
+                blocks, mi, _, _ = tiles
+                bm = blocks[mi]
+                if type(bm) is int and bm > 0 and _partial_m_needs_flat(state, bm):
+                    config["pid_type"] = "flat"
         return
     block_sizes, m_index, n_index, k_index = config_view
     if (
@@ -9857,11 +9888,19 @@ def _fix_cluster_m1_persistent_search_config(
         # Narrowed to 128 columns, the sample runs the TMA K-tail kernel.
         block_sizes[n_index] = k_tail_n
     bn, bk = block_sizes[n_index], block_sizes[k_index]
+    if (
+        type(bm) is not int
+        or type(bn) is not int
+        or type(bk) is not int
+        or min(bm, bn, bk) <= 0
+    ):
+        # Seed transfer can reach this projection before validation.
+        return
     extents = state.matmul_compile_time_static_extents
     batched_one_cta_ragged_ok = (
         state.batched_one_cta_ragged_persistent
         and not state.aux_kernel_detected
-        and not state.matmul_radix_store
+        and state.matmul_radix_store is None
         and config.get("tcgen05_cluster_n", 1) == 1
         and config.get(TCGEN05_CTA_GROUP_CONFIG_KEY, "auto") != "two"
         and config.get(TCGEN05_STRATEGY_CONFIG_KEY, "role_local_monolithic")
@@ -9870,9 +9909,6 @@ def _fix_cluster_m1_persistent_search_config(
         and type(extents[0]) is int
         and type(extents[1]) is int
         and type(extents[2]) is int
-        and type(bm) is int
-        and type(bn) is int
-        and type(bk) is int
         and bm == TCGEN05_ONE_CTA_MAX_BLOCK_M
         and bn >= 64
         and extents[1] % bn == 0
@@ -9886,9 +9922,6 @@ def _fix_cluster_m1_persistent_search_config(
         and extents[1] > 0
         and type(extents[2]) is int
         and extents[2] > 0
-        and type(bm) is int
-        and type(bn) is int
-        and type(bk) is int
         and not batched_one_cta_ragged_ok
         # The shifted prologue masks its partial K tile and retains TMA
         # on clipped output tiles. Flattening it drops the prologue.
@@ -9896,12 +9929,7 @@ def _fix_cluster_m1_persistent_search_config(
         and (
             extents[2] < bk
             or (extents[2] % bk != 0 and (extents[0] % bm != 0 or extents[1] % bn != 0))
-            or (
-                extents[0] % bm != 0
-                and not state.matmul_has_leading_passthrough
-                and state.grouped_worklist_smem_facts is None
-                and state.member_count <= 1
-            )
+            or _partial_m_needs_flat(state, bm)
             or (
                 state.batched_one_cta_ragged_persistent
                 and not facts._static_full_tiles(state, bm=bm, bn=bn, bk=bk)
@@ -9925,9 +9953,6 @@ def _fix_cluster_m1_persistent_search_config(
     )
     if (
         (state.output_edge_persistent_admitted or skinny_lt64_swap)
-        and isinstance(bm, int)
-        and isinstance(bn, int)
-        and isinstance(bk, int)
         and not facts._static_full_tiles(state, bm=bm, bn=bn, bk=bk)
         and not smem.one_cta_n_edge_shape(state, bm=bm, bn=bn, bk=bk)
         and not smem.one_cta_small_grid_n_edge_shape(state, bm=bm, bn=bn, bk=bk)
@@ -10043,6 +10068,57 @@ def _fix_cluster_m1_flat_block_m_search_config(
     bm = block_sizes[m_index]
     if type(bm) is int and bm > TCGEN05_ONE_CTA_MAX_BLOCK_M:
         block_sizes[m_index] = TCGEN05_ONE_CTA_MAX_BLOCK_M
+
+
+def _fix_radix_store_search_config(
+    state: CuteTcgen05Config, config: dict[str, object]
+) -> None:
+    """Move a sample to a tile that stores through the product's view/permute.
+
+    A head split writes a [512, 768] product as 512-row runs of 64 columns::
+
+        out0[64 * (y % 512) + 32768 * (x // 64) + x % 64] = acc
+
+    Its TMA store takes (128, 32) boxes that must not leave a run. The base
+    16-column tile holds none, and a 128-row CTA pair keeps 64 rows on each
+    CTA, which no explicit subtile names. The store refused both, the base
+    tile also as the tuner's reference::
+
+        InvalidConfig: Autotuning reference config failed while computing baseline
+
+    Such a sample takes the widest one-CTA tile inside its own that stores
+    through the layout, else the narrowest one, on k-blocks that divide K.
+    """
+    if (
+        state.matmul_radix_store is None
+        or config.get(WARP_MMA_FAMILY_KEY, MATMUL_FAMILY_TCGEN05)
+        != MATMUL_FAMILY_TCGEN05
+        or facts.radix_store_renders(state, config)
+        or (view := facts._matmul_config_view(state, config, writable=True)) is None
+    ):
+        return
+    layout, element_bytes = state.matmul_radix_store
+    extents = state.matmul_compile_time_static_extents
+    assert extents is not None and type(extents[2]) is int
+    blocks, mi, ni, ki = view
+    bm, bn, bk = (cast("int", blocks[index]) for index in (mi, ni, ki))
+    tiles = layout.one_cta_tiles(element_bytes)
+    blocks[mi], blocks[ni] = next(
+        ((rows, cols) for rows, cols in tiles if rows <= bm and cols <= bn),
+        tiles[-1],
+    )
+    if extents[2] % bk:
+        blocks[ki] = next(size for size in (64, 32, 16) if extents[2] % size == 0)
+    config["tcgen05_cluster_m"] = config["tcgen05_cluster_n"] = 1
+    config[TCGEN05_CTA_GROUP_CONFIG_KEY] = "auto"
+    config[TCGEN05_LAYOUT_STRATEGY_CONFIG_KEY] = Tcgen05LayoutStrategy.DEFAULT.value
+    for key in (
+        *TCGEN05_LAYOUT_OVERRIDES_KEYS,
+        TCGEN05_EPI_SUBTILE_N_CONFIG_KEY,
+        TILE_N_KEY,
+    ):
+        if key in config:
+            config[key] = None
 
 
 def _is_explicit_epi_tile_128x32(config: Mapping[str, object]) -> bool:
@@ -10375,7 +10451,8 @@ def _normalize_epi_tma(
         TCGEN05_AUX_LOAD_MODE_CONFIG_KEY
     ) == TCGEN05_AUX_LOAD_MODE_TMA and facts.producer_ring_aux_mask_only(state):
         # A boolean mask stays on the direct read
-        # (``stages_through_smem_ring``): the producer's ring would stage
+        # (``stages_through_smem_ring``), and so does an operand that several
+        # stores read (``one_store_reads``): the producer's ring would stage
         # nothing, which codegen refuses.
         if fix_invalid:
             config[TCGEN05_AUX_LOAD_MODE_CONFIG_KEY] = TCGEN05_AUX_LOAD_MODE_SIMT
@@ -10383,8 +10460,9 @@ def _normalize_epi_tma(
             return
         raise InvalidConfig(
             f"{TCGEN05_AUX_LOAD_MODE_CONFIG_KEY}={TCGEN05_AUX_LOAD_MODE_TMA!r} "
-            "requires an exact-shape operand the producer's ring carries (a "
-            "boolean mask stays on the direct read)"
+            "requires an exact-shape operand that the producer's ring carries "
+            "(a boolean mask, or an operand that several stores read, stays on "
+            "the direct read)"
         )
     if config.get(TCGEN05_AUX_LOAD_MODE_CONFIG_KEY) != TCGEN05_AUX_LOAD_MODE_EPI_TMA:
         return
@@ -12732,6 +12810,8 @@ def normalize_pre_pid_type(
             other_protocol = "a members loop (stores sharing one C ring)"
         elif state.row_reduction_aux_rides_required:
             other_protocol = "an embedded row-reduction rider with auxiliary loads"
+        elif state.matmul_radix_store is not None:
+            other_protocol = "a view/permute of the product (its TMA store)"
         if other_protocol is not None:
             if fix_invalid:
                 config[TCGEN05_C_STORE_MODE_CONFIG_KEY] = TCGEN05_C_STORE_MODE_NORMAL
@@ -12899,11 +12979,13 @@ def fix_search_config(state: CuteTcgen05Config, config: dict[str, object]) -> No
         if smem._fix_one_cta_n_edge_rings_search_config(state, config):
             # flattened: project it again as a flat sample
             _fix_search_config_body(state, config)
+        _fix_radix_store_search_config(state, config)
         _drop_unproved_n_edge_cluster_n(state, config)
         _drop_single_edge_k_tail_cluster_n(state, config)
         # (a workspace sample the producer cannot run on its projected tile
         # turns into the plain kernel, which the next pass projects)
         _fix_split_k_workspace_geometry_search_config(state, config)
+        _fix_dual_b_stage_width(state, config)
         if config == before:
             break
     # These repairs read the repaired pid type, cluster and tile, so they
@@ -12952,6 +13034,31 @@ def fix_search_config(state: CuteTcgen05Config, config: dict[str, object]) -> No
     _fix_one_tile_ab_stages_search_config(state, config)
     # (after the one-tile clamp: the load warps need the final ring)
     _fix_ab_load_warps_search_config(state, config)
+
+
+def _fix_dual_b_stage_width(
+    state: CuteTcgen05Config, config: dict[str, object]
+) -> None:
+    # A CTA pair can become one CTA during search. The new sB0 and sB1
+    # divide one stage along N, so K must fit in one swizzle atom. E.g.
+    # [128, 64, 128] on bf16 emits two scalar dot_acc loops instead of
+    # cute.gemm(..., [tcgen05_tCrB[...]], ...) after that projection.
+    if (
+        state.dual_b_count <= 1
+        or state.swap_ab
+        or state.grouped_dual_b
+        or state.matmul_input_dtype is None
+        or config.get("tcgen05_cluster_m", 1) != 1
+    ):
+        return
+    view = facts._matmul_config_view(state, config, writable=True)
+    if view is None:
+        return
+    blocks, _, _, k = view
+    width = max(TCGEN05_LEGAL_SMEM_SWIZZLE_BYTES) // state.matmul_input_dtype.itemsize
+    bk = blocks[k]
+    if isinstance(bk, int) and bk > width and _block_index_admits(state, k, width):
+        blocks[k] = width
 
 
 def _fix_ab_load_warps_search_config(

@@ -6778,7 +6778,11 @@ class TestCuteLowerings(unittest.TestCase):
             self.assertRaises(exc.BackendUnsupported) as cm,
             patch_cute_mma_support(),
         ):
-            cute_matmul_residual_transposed.bind((x, y, residual)).set_config(
+            bound = cute_matmul_residual_transposed.bind((x, y, residual))
+            self.assertFalse(bound.config_spec.tcgen05.search_enabled)
+            # Force tcgen05 past search to exercise the emitter's diagnostic.
+            bound.config_spec.tcgen05.search_enabled = True
+            bound.set_config(
                 _make_tcgen05_persistent_config(
                     block_sizes=[128, 128, 32],
                     pid_type="persistent_interleaved",
@@ -7490,7 +7494,11 @@ class TestCuteLowerings(unittest.TestCase):
             self.assertRaises(exc.BackendUnsupported) as cm,
             patch_cute_mma_support(),
         ):
-            cute_matmul_colvec.bind((x, y, colvec)).set_config(
+            bound = cute_matmul_colvec.bind((x, y, colvec))
+            self.assertFalse(bound.config_spec.tcgen05.search_enabled)
+            # Force tcgen05 past search to exercise the emitter's diagnostic.
+            bound.config_spec.tcgen05.search_enabled = True
+            bound.set_config(
                 _make_tcgen05_persistent_config(
                     block_sizes=[128, 128, 32],
                     pid_type="persistent_interleaved",
@@ -7611,7 +7619,11 @@ class TestCuteLowerings(unittest.TestCase):
             self.assertRaises(exc.BackendUnsupported),
             patch_cute_mma_support(),
         ):
-            cute_matmul_bias_strided.bind((x, y, bias)).set_config(
+            bound = cute_matmul_bias_strided.bind((x, y, bias))
+            self.assertFalse(bound.config_spec.tcgen05.search_enabled)
+            # Force tcgen05 past search to exercise the emitter's diagnostic.
+            bound.config_spec.tcgen05.search_enabled = True
+            bound.set_config(
                 _make_tcgen05_persistent_config(
                     block_sizes=[128, 128, 32],
                     pid_type="persistent_interleaved",
@@ -7666,7 +7678,11 @@ class TestCuteLowerings(unittest.TestCase):
             self.assertRaises(exc.BackendUnsupported) as cm,
             patch_cute_mma_support(),
         ):
-            cute_matmul_residual_masked.bind((x, y, residual, mask)).set_config(
+            bound = cute_matmul_residual_masked.bind((x, y, residual, mask))
+            self.assertFalse(bound.config_spec.tcgen05.search_enabled)
+            # Force tcgen05 past search to exercise the emitter's diagnostic.
+            bound.config_spec.tcgen05.search_enabled = True
+            bound.set_config(
                 _make_tcgen05_persistent_config(
                     block_sizes=[128, 128, 32],
                     pid_type="persistent_interleaved",
@@ -7717,7 +7733,11 @@ class TestCuteLowerings(unittest.TestCase):
             self.assertRaises(exc.BackendUnsupported) as cm,
             patch_cute_mma_support(),
         ):
-            cute_matmul_residual_3d.bind((x, y, residual3d)).set_config(
+            bound = cute_matmul_residual_3d.bind((x, y, residual3d))
+            self.assertFalse(bound.config_spec.tcgen05.search_enabled)
+            # Force tcgen05 past search to exercise the emitter's diagnostic.
+            bound.config_spec.tcgen05.search_enabled = True
+            bound.set_config(
                 _make_tcgen05_persistent_config(
                     block_sizes=[128, 128, 32],
                     pid_type="persistent_interleaved",
@@ -16172,8 +16192,8 @@ class TestCuteLowerings(unittest.TestCase):
                         dynamic_extent: None,
                     }
                 )
-                self.assertFalse(
-                    cute_mma_module.tcgen05_fragment_epilogue_source_tiles_reachable(
+                self.assertIsNone(
+                    cute_mma_module.tcgen05_fragment_epilogue_search_plan(
                         candidate,
                         cast("Any", plan),
                         cast("Any", SimpleNamespace()),
@@ -22369,6 +22389,57 @@ def _cute_tile_plus_transpose(x: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(backend="cute", static_shapes=True)
+def _cute_rows_as_columns(
+    x: torch.Tensor, r: torch.Tensor, form: hl.constexpr
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile_m, tile_n in hl.tile(x.size()):
+        t = x[tile_m, tile_n]
+        if form == "view":
+            column = r[tile_m].view(1, t.size(1))
+        elif form == "expand":
+            column = r[tile_m][None, :].expand(t.size(0), t.size(1))
+        elif form == "view of unsqueeze":
+            column = r[tile_m].unsqueeze(0).view(t.size(1))
+        elif form == "view of view":
+            column = r[tile_m].view(1, t.size(1)).view(t.size(1))
+        elif form == "index":
+            column = tile_m.index[None, :].expand_as(t)
+        elif form == "rows":
+            column = r[tile_m].expand_as(t)
+        else:
+            column = x[0, 0].expand(t.size(1), 1).expand(t.size(0), t.size(1))
+        out[tile_m, tile_n] = t + column
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _cute_index_as_rows(x: torch.Tensor, form: hl.constexpr) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for lane, row in hl.tile([32, x.size(0)], block_size=[32, 32]):
+        t = x[row, lane]
+        if form == "view":
+            moved = lane.index.view(row.block_size, 1).expand_as(t) + t * 0
+        elif form == "row":
+            moved = row.index[None, :].expand_as(t) + t * 0
+        else:
+            moved = lane.index[:, None].expand_as(t) + t * 0
+        if form == "gather":
+            swapped = (lane.index ^ 13)[None, :].expand_as(t).to(torch.int64)
+            moved = torch.gather(moved, 1, swapped)
+        out[row, lane] = moved
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _reshape_and_rename(x: torch.Tensor) -> torch.Tensor:
+    out = x.new_empty([x.size(0), 4, 2])
+    for i, j in hl.tile([x.size(0), out.size(0)]):
+        out[j, :, :] = x[i, :, :].reshape(j.block_size, 4, 2)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
 def _cute_blockwise_transpose_in_branch(
     x: torch.Tensor, flags: torch.Tensor
 ) -> torch.Tensor:
@@ -23146,6 +23217,58 @@ class TestCuteLivePermuteKeepsThreadElement(unittest.TestCase):
                 torch.testing.assert_close(out, x + _blockwise_transpose(x, block))
                 self.assertIn("rebind_smem", code)
 
+    def test_reshape_changes_the_trailing_coordinates(self) -> None:
+        # Equal leading tile widths do not make a 2x4 -> 4x2 view a rename.
+        x = torch.arange(128, dtype=torch.float32, device=DEVICE).reshape(16, 2, 4)
+        _, result = code_and_output(_reshape_and_rename, (x,), block_sizes=[16, 16])
+        torch.testing.assert_close(result, x.reshape(16, 4, 2))
+
+    def test_view_of_a_row_vector_as_a_column_vector(self) -> None:
+        # Column n of a tile takes the value of the tile's row n.
+        torch.manual_seed(0)
+        x = torch.randn(48, 32, device=DEVICE)
+        r = torch.randn(48, device=DEVICE)
+        index = torch.arange(48, device=DEVICE, dtype=x.dtype)
+        for form, rows in (
+            ("view", r),
+            ("expand", r),
+            ("view of unsqueeze", r),
+            ("view of view", r),
+            ("index", index),
+            ("fill", x[0, 0].expand(48)),
+        ):
+            with self.subTest(form=form):
+                code, out = code_and_output(
+                    _cute_rows_as_columns, (x, r, form), block_sizes=[16, 16]
+                )
+                columns = rows.view(3, 16).repeat(1, 2).repeat_interleave(16, 0)
+                torch.testing.assert_close(out, x + columns)
+                self.assertEqual("rebind_smem" in code, form != "fill")
+        # r[tile_m].expand_as(t) goes to the tile_m dim of t, as in t + r[tile_m].
+        code, out = code_and_output(
+            _cute_rows_as_columns, (x, r, "rows"), block_sizes=[16, 16]
+        )
+        torch.testing.assert_close(out, x + r[:, None])
+        self.assertNotIn("rebind_smem", code)
+
+    def test_index_of_one_tile_along_another_tile(self) -> None:
+        # Both block sizes are literals of 32, so a view can put the index of
+        # one tile where the other tile's dim stands. Element [r, c] is r, or
+        # the c-th row of the tile for the index of the row.
+        x = torch.randint(0, 9, (64, 32), device=DEVICE, dtype=torch.int32)
+        r = torch.arange(32, device=DEVICE, dtype=x.dtype)
+        rows = r[:, None].expand(32, 32).repeat(2, 1)
+        columns = torch.arange(64, device=DEVICE, dtype=x.dtype).view(2, 32)
+        for form, expected in (
+            ("expand", rows),
+            ("view", rows),
+            ("gather", rows),
+            ("row", columns.repeat_interleave(32, 0)),
+        ):
+            with self.subTest(form=form):
+                _, out = code_and_output(_cute_index_as_rows, (x, form))
+                torch.testing.assert_close(out, expected)
+
     def test_pointwise_rebound_operand_in_branches(self) -> None:
         # The exchange's barriers need every thread: a branch on block-uniform
         # values (the grid tile's id, or a flag nothing in the kernel writes)
@@ -23529,7 +23652,12 @@ class TestCuteLivePermuteKeepsThreadElement(unittest.TestCase):
             ),
             patch_cute_mma_support(),
         ):
-            bound = _cute_matmul_rebound_epilogue_into_atomic.bind((x, y, residual))
+            bound = _cute_matmul_rebound_epilogue_into_atomic._bind_isolated(
+                (x, y, residual)
+            )
+            self.assertFalse(bound.config_spec.tcgen05.search_enabled)
+            # Force tcgen05 past search to exercise the emitter's diagnostic.
+            bound.config_spec.tcgen05.search_enabled = True
             # A flat pid: beside persistent warp roles the atomic is refused
             # before the drain runs.
             bound.to_code(_make_tcgen05_persistent_config(block_sizes=[128, 128, 32]))
@@ -23583,7 +23711,10 @@ class TestCuteLivePermuteKeepsThreadElement(unittest.TestCase):
             ),
             patch_cute_mma_support(),
         ):
-            bound = _cute_matmul_transposed_accumulator_store.bind((x, y))
+            bound = _cute_matmul_transposed_accumulator_store._bind_isolated((x, y))
+            self.assertFalse(bound.config_spec.tcgen05.search_enabled)
+            # Force tcgen05 past search to exercise the emitter's diagnostic.
+            bound.config_spec.tcgen05.search_enabled = True
             bound.to_code(
                 _make_tcgen05_persistent_config(
                     block_sizes=[128, 128, 32],

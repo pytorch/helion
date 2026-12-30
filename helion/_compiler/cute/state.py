@@ -527,6 +527,10 @@ class CuteTcgen05State:
     pending_paired_stores: dict[Node, list[FanoutStore]] = dataclasses.field(
         default_factory=dict
     )
+    # The epilogues that wait for the last store of their loop.
+    pending_store_loops: dict[int, list[ast.AST]] = dataclasses.field(
+        default_factory=dict
+    )
     fanout_shared_rings: dict[Node, FanoutSharedRing] = dataclasses.field(
         default_factory=dict
     )
@@ -569,6 +573,10 @@ class CuteTcgen05State:
     # CTA's last tile in the drained A ring (``cute_mma``'s
     # ``tcgen05_last_tile_staging``); "" when no store does.
     epi_last_tile_next_work: str = ""
+    # The barrier behind a K loop that all warps share, which a store that
+    # orders itself after the loop takes out again
+    # (``store_epilogue._loop_barrier_to_drop``).
+    loop_barrier: ast.stmt | None = None
     fragment_epilogue_plan: Tcgen05FragmentEpiloguePlan | None = None
     # Rejected proofs are stable for this per-config codegen state. Keep
     # the tile shape in the key so callers cannot accidentally reuse a
@@ -921,6 +929,11 @@ class CuteLaneState:
     multi_phase_lane_reduce_layouts: list[tuple[str, dict[int, int]]] = (
         dataclasses.field(default_factory=list)
     )
+    # The launch axis and the threads of each sum over K that the threads of a
+    # tile share, e.g. (0, 8) for
+    #     acc = base + warp_reduction_sum(dot_acc, threads_in_group=8)
+    # A launch with another width there would add other products.
+    matmul_sum_threads: list[tuple[int, int]] = dataclasses.field(default_factory=list)
     # SIMT reduction-kernel thread-block cluster width (from the
     # ``cute_cluster_n`` config knob, applied by
     # ``PerThreadNDTileStrategy`` when a lane-looped axis is split

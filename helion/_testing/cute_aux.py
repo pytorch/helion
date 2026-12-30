@@ -54,6 +54,24 @@ def rank_two_aux(
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def rank_two_multi_aux(
+    lhs: torch.Tensor,
+    rhs: torch.Tensor,
+    bias: torch.Tensor,
+    scale: torch.Tensor,
+) -> torch.Tensor:
+    m, k = lhs.shape
+    n = rhs.shape[1]
+    out = torch.empty_like(bias)
+    for mi, ni in hl.tile([m, n]):
+        acc = hl.zeros([mi, ni], dtype=torch.float32)
+        for ki in hl.tile(k):
+            acc = torch.addmm(acc, lhs[mi, ki], rhs[ki, ni])
+        out[mi, ni] = (acc * scale[mi, ni] + bias[mi, ni]).to(out.dtype)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def two_residual_aux(
     lhs: torch.Tensor, rhs: torch.Tensor, r0: torch.Tensor, r1: torch.Tensor
 ) -> torch.Tensor:
@@ -110,10 +128,17 @@ def aux_inputs(
     )
 
 
-def rank_two_inputs() -> tuple[torch.Tensor, ...]:
+def rank_two_inputs(
+    count: int = 1,
+    *,
+    m: int = 128,
+    n: int = 512,
+    dtype: torch.dtype = torch.bfloat16,
+) -> tuple[torch.Tensor, ...]:
+    """Both operands and ``count`` tensors of the output's shape."""
     return tuple(
-        torch.empty(shape, dtype=torch.bfloat16)
-        for shape in ((128, 128), (128, 512), (128, 512))
+        torch.empty(shape, dtype=dtype)
+        for shape in ((m, 128), (128, n), *((m, n),) * count)
     )
 
 
