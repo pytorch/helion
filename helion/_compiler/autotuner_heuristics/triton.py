@@ -5276,9 +5276,8 @@ class TritonReductionHeuristic(AutotunerHeuristic):
     """Candidate-resolved Triton reduction seed, tuned on H100 and B200.
 
     One allocator resolves every sized reduction and ordinary block axis against the kernel's
-    live-step timeline. The primary reduction category affects only final config routing:
-    compiler-rolled reductions emit through ``reduction_loops``, while user-written mutable
-    ``hl.tile`` reductions emit through ``block_sizes`` and fixed tiles emit no size knob.
+    live-step timeline. Compiler-rolled reductions emit through ``reduction_loops``,
+    user-tiled reductions through ``block_sizes`` and fixed tiles emit no size knob.
 
     The conservative fallback for a standard reduction on other hardware remains the
     standalone :class:`TritonNarrowReductionHeuristic`. A user-tiled reduction has no such
@@ -5343,6 +5342,7 @@ class TritonReductionHeuristic(AutotunerHeuristic):
     MAX_BLOCK_ADJUSTMENT_PASSES = 20
     ROW_PACK_WORKING_SET = 4096
     MIN_ROW_PACK_WAVES = 8
+    TRANSPOSED_ROW_PACK_WAVES = 2
     # Grow a small grid tile until a reduction segment fits one warp (see
     # ``_pack_segments_into_warps``), while every load that grows averages at
     # most this many bytes a thread. Measured on H100 and B200 with a load that
@@ -5795,8 +5795,8 @@ class TritonReductionHeuristic(AutotunerHeuristic):
         not counted. Return
         ``candidate`` instead when a check fails, and when the kernel accesses
         global memory of no recorded size (``has_unsized_value_or_access``: a
-        value of unknown extent, inline asm, an API other than load, store and
-        prefetch that may take a host tensor), or when a reduction to pack has
+        value of unknown extent, inline asm, a prefetch or another access
+        without a recorded tile), or when a reduction to pack has
         no load whose value feeds it and that reads its axis across every grid
         axis of its input that grew, or has such a load that reads the axis in
         a way that keeps warps on each segment however many rows a program has
@@ -5930,6 +5930,37 @@ class TritonReductionHeuristic(AutotunerHeuristic):
             ):
                 return candidate
         return grown
+
+    @staticmethod
+    def _has_transposed_rows(
+        spec: ConfigSpec, row_id: int, rows: int, width: int
+    ) -> bool:
+        """A load or store can vectorize across rows of the reduction.
+
+        The row tile indexes a stride-1 dim. Successive elements of the
+        full-width slice are at least ``rows`` apart, as in ``x[tile, :]``
+        of a transpose or ``x[:, tile]`` of a row-major matrix.
+        A per-row vector, even expanded to the full width, does not qualify.
+        """
+        found = False
+        for op in spec.memory_op_facts:
+            if row_id in op.relied_block_ids or any(op.subscript_is_scalar):
+                return False
+            # A broadcast store can address more elements than its live
+            # value. Outside the row tile, require slices that fit one row.
+            # An index tensor or stepped slice has no known run (zero).
+            if op.kind == "store":
+                dims = zip(op.subscript_block_ids, op.subscript_slice_runs, strict=True)
+                stored = math.prod(run for block, run in dims if block != row_id)
+                if not 0 < stored <= width:
+                    return False
+            strides = op.subscript_strides
+            if (row_id, 1) in zip(op.subscript_block_ids, strides, strict=True) and any(
+                run == width and stride >= rows
+                for run, stride in zip(op.subscript_slice_runs, strides, strict=True)
+            ):
+                found = True
+        return found
 
     @classmethod
     def size_reduction_tiles_liveness(
@@ -6281,12 +6312,22 @@ class TritonReductionHeuristic(AutotunerHeuristic):
         if len(grid_ids) == 1:
             (row_id,) = grid_ids
             reduction_numel = math.prod(map(_np2, raw_reduction_extents.values()))
+            rows = specs[slot_of[row_id]].size_hint
+            waves = cls.MIN_ROW_PACK_WAVES
+            # One access with adjacent rows pays for giving up some grid
+            # parallelism. Reductions on the same axis in one graph (e.g.
+            # max and sum in softmax) share a descriptor.
+            if (
+                pd.category is ReductionCategory.FULL_SLICE
+                and len(kf.reductions) == 1
+                and env.settings.static_shapes
+                and not kf.has_unsized_value_or_access
+                and cls._has_transposed_rows(spec, row_id, rows, pd.size_hint)
+            ):
+                waves = cls.TRANSPOSED_ROW_PACK_WAVES
             row_pack_floor = min(
                 prev_power_of_2(cls.ROW_PACK_WORKING_SET // reduction_numel),
-                prev_power_of_2(
-                    specs[slot_of[row_id]].size_hint
-                    // (cls.MIN_ROW_PACK_WAVES * num_sm)
-                ),
+                prev_power_of_2(rows // (waves * num_sm)),
             )
 
         def axis_value(current: _ReductionCandidate, block_id: int) -> int:
