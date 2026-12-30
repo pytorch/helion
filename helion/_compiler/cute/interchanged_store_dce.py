@@ -1355,6 +1355,8 @@ def _serial_span(
                 else ast.Constant(value)
             )
 
+    printed_begin, printed_end = begin, end
+    printed_step = iterator.args[2] if len(iterator.args) == 3 else ast.Constant(1)
     begin, end = (
         cast("ast.expr", _KeptConstants().visit(cast("ast.expr", clone_ast(bound))))
         for bound in (begin, end)
@@ -1392,13 +1394,8 @@ def _serial_span(
     # The step's direction decides which way the range runs; a narrowing cast
     # of a value it does not keep may flip it (``cutlass.Int32(2**31)`` is
     # negative), so such a step has no known value.
-    step = (
-        cast(
-            "ast.expr",
-            _KeptConstants().visit(cast("ast.expr", clone_ast(iterator.args[2]))),
-        )
-        if len(iterator.args) == 3
-        else ast.Constant(1)
+    step = cast(
+        "ast.expr", _KeptConstants().visit(cast("ast.expr", clone_ast(printed_step)))
     )
     step_value = (
         None
@@ -1437,11 +1434,62 @@ def _serial_span(
             return width - 1
     arms = _min_arms(end)
     if wrapped and not all(_narrowing_cast(arm) in _CASTS_MOD_2_32 for arm in arms):
-        return None
+        # (a constant size, ``cutlass.Int32(16411)``, has lost its cast above)
+        return _clipped_span(*map(resolve, (printed_begin, printed_end, printed_step)))
     spans = [
         span for arm in arms if (span := difference(arm)) is not None and span >= 0
     ]
     return max(min(spans) - 1, 0) if spans else None
+
+
+def _clipped_span(begin: ast.expr, end: ast.expr, step: ast.expr) -> int | None:
+    """``_serial_span`` of the rows of a tile that its size may cut off, by the bounds as
+    they are printed::
+
+        begin = cutlass.Int32(offset)
+        end = cutlass.Int32(min(cutlass.Int32(offset + 16), cutlass.Int32(16411)))
+
+    Whatever integer type ``offset`` has, the first arm is at most 16 past ``begin``, or
+    it wraps below ``begin`` and the range is empty.  (The sum of a float rounds.  A name
+    counts as an integer: ``tile_end_expr`` prints an Int32 end for a tile between two
+    integers only.)
+    """
+
+    def uncast(expression: ast.expr) -> ast.expr:
+        while _narrowing_cast(expression) == "cutlass.Int32":
+            expression = cast("ast.Call", expression).args[0]
+        return expression
+
+    def positive_int32(expression: ast.expr) -> int | None:
+        value = expression.value if isinstance(expression, ast.Constant) else None
+        return value if type(value) is int and 0 < value < 1 << 31 else None
+
+    def is_integer(node: ast.AST) -> bool:
+        if isinstance(node, ast.Constant):
+            return type(node.value) is int
+        if isinstance(node, ast.Call):
+            return _narrowing_cast(node) is not None
+        return not isinstance(node, (ast.Div, ast.Pow))
+
+    arms = _min_arms(end)
+    if (
+        positive_int32(uncast(step)) is None
+        or not all(map(is_integer, ast.walk(begin)))
+        or any(
+            _narrowing_cast(value) != "cutlass.Int32" for value in (begin, end, *arms)
+        )
+    ):
+        return None
+    offset = ast.dump(uncast(begin))
+    rows = [
+        count
+        for arm in map(uncast, arms)
+        if isinstance(arm, ast.BinOp)
+        and isinstance(arm.op, ast.Add)
+        and ast.dump(uncast(arm.left)) == offset
+        and (count := positive_int32(arm.right)) is not None
+    ]
+    return min(rows) - 1 if rows else None
 
 
 def _min_arms(expression: ast.expr) -> list[ast.expr]:
