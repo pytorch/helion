@@ -10231,6 +10231,21 @@ class _Matcher:
             return None
         return program if self.key_baked_metadata() else None
 
+    def host_picks_layout(self, fake: torch.Tensor) -> bool:
+        """Whether a call may give ``fake`` other strides than the trace has, as in::
+
+            out = torch.empty([m, n]) if rows else torch.empty([n, m]).T
+
+        An address made of them, ``out.iterator.toint() + md_a1 * 2 + md_a2 *
+        2048``, would store the other layout transposed. The same holds for a
+        clone of such a tensor, and for one that a call in the host code can lay
+        out anew. The layout of ``torch.empty_like(x)`` is also read at run time,
+        but follows from ``x``."""
+        layout: torch.Tensor | None = fake
+        while layout is not None and self.env.tensor_has_runtime_layout(layout):
+            layout = self.env.empty_like_template(layout)
+        return layout is None
+
     def key_baked_metadata(self) -> bool:
         """Key the binding by the input strides and sizes the matched
         program bakes in that no binding fact covers; False when one of them
@@ -10238,13 +10253,18 @@ class _Matcher:
 
         A runtime extent keys no exact input metadata (the DAG heuristic's
         ``seed_specialization_facts``): a stride the program bakes in must
-        be one every call has (``known_stride``).  An input's stride becomes
+        be one every call has (``known_stride``), and none of a layout that the
+        host code picks (``host_picks_layout``).  An input's stride becomes
         one by specializing it, as ``hl.specialize(x.stride(d))`` in the
         kernel would: the binding is then keyed by it and a call with
         another layout binds anew.  A size the program bakes in, likewise."""
         from torch._dynamo.source import TensorProperty
         from torch._dynamo.source import TensorPropertySource
 
+        if any(
+            self.host_picks_layout(fake) for fake, _ in self.unkeyed_strides.values()
+        ):
+            return False
         if (self.hinted_metadata or self.unkeyed_sizes) and not self.mapped_rows:
             # (Only the programs with row-mapped accesses bake in a runtime
             # size or a stride over one so far.)
@@ -10260,7 +10280,7 @@ class _Matcher:
         sources = []
         for fake, dim in self.unkeyed_strides.values():
             source = self.env.tensor_input_source(fake)
-            if source is None or self.env.tensor_has_runtime_layout(fake):
+            if source is None:
                 return False
             sources.append(TensorPropertySource(source, TensorProperty.STRIDE, dim))
         if any(
