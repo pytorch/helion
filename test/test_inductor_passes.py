@@ -2885,6 +2885,20 @@ class TestPaddedFactoryRdim(TestCase):
                 )
                 self.assertIn(f"rdim = {name}\n", source)
 
+    def test_the_k_of_a_product_keeps_the_factorys_name(self):
+        # The MMA takes K as one block. Rolled, the product runs on scalar threads.
+        def fn(x, w):
+            return x.mT @ w.mT
+
+        x = cuda_tensor(3, 8, 80, dtype=torch.bfloat16)
+        w = cuda_tensor(127, 8, dtype=torch.bfloat16)
+        for backend in ("cute", "triton"):
+            with self.subTest(backend=backend):
+                (source,) = helion_sources(
+                    fn, x, w, autotune_effort="full", backend=backend
+                )
+                self.assertIn("rdim = hl.zeros([tile_x, 8]).size(1)\n", source)
+
     def test_an_rdim_that_a_kernel_reads_again_keeps_the_factorys_name(self):
         def normalized(x, m):
             y = x - x.mean(0) + m[:, None]

@@ -3302,14 +3302,17 @@ class HelionKernel(SIMDKernel[CSEVariable]):
 
         Not for an rdim that is no power of two, whose factory's dim rolls too
         (CompileEnvironment.padded_extent_dim()), nor without a search: the default
-        config is not always the faster one of the two."""
+        config is not always the faster one of the two. Nor for the K of a product
+            tmp3 = torch.bmm(tmp0, tmp1.expand(tile_z, rdim, tile_x))
+        which the MMA reads as one block. Rolled, 80 x 8 by 8 x 127 ran on threads."""
+        kinds = reduction_types(self.features)
         return (
             helion_config.autotune_effort != "none"
             and extent == next_power_of_2(extent)
+            and "dot" not in kinds
             and self.reads_strided_rdim(self.features)
             and not any(
-                rereads_rdim(self.features, cast("str", kind))
-                for kind in reduction_types(self.features)
+                rereads_rdim(self.features, cast("str", kind)) for kind in kinds
             )
         )
 
