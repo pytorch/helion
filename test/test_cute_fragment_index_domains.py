@@ -303,6 +303,43 @@ def test_broadcast_axis_alias_cannot_replace_a_real_variable(monkeypatch) -> Non
         ) == (bound == 1)
 
 
+def test_reduction_ownership_keeps_the_external_bound() -> None:
+    source = Fragment(
+        (8, 4),
+        torch.float32,
+        lambda _: "0",
+        logical_domain=lambda c: (f"{c[0]} < limit",),
+    )
+    domain = fragment_domain.reduction_output_domain(
+        source.domain, source.shape, [1], axes=("r", "k"), keepdim=False
+    )
+    assert domain is not None
+    (term,) = domain(("row",))
+    assert term.coordinates == {"row", "limit"}
+
+
+def test_unproved_projection_searches_one_common_coordinate() -> None:
+    clauses = ("k < length", "(row + k) % 5 < 2", "k >= row")
+    projected = fragment_domain.project_or_search(
+        ownership_terms(clauses), {"row": 8, "k": 8}, "k"
+    )
+    for length, row in itertools.product((0, 3, 8), range(8)):
+        expected = length == 0 or any(
+            (row + k) % 5 < 2 and k >= row for k in range(length)
+        )
+        names = {
+            "length": length,
+            "row": row,
+            "range": range,
+            "any": any,
+            "__builtins__": {},
+        }
+        assert (
+            all(eval(render_ownership(term), names) for term in projected) == expected
+        )
+        assert all("k" not in term.coordinates for term in projected)
+
+
 @pytest.mark.parametrize(
     "clauses",
     [
@@ -361,7 +398,7 @@ def test_empty_k_does_not_turn_a_mixed_domain_into_an_output_veto() -> None:
 
 
 @pytest.mark.parametrize("half_mma", [False, True])
-def test_reshaped_dot_projects_the_flat_logical_bound(half_mma) -> None:
+def test_reshaped_dot_projects_the_logical_row_bound(half_mma) -> None:
     bound = cpu_bind(
         reshaped_dot_then_max,
         (
@@ -382,12 +419,12 @@ def test_reshaped_dot_projects_the_flat_logical_bound(half_mma) -> None:
         and isinstance(node.target, ast.Name)
         and node.target.id.startswith("fragment_reduce_index")
     ]
+    # The 56 live elements form seven complete rows of eight.
     assert any(
         isinstance(node, ast.Compare)
-        and any(
-            isinstance(value, ast.Constant) and value.value == 56
-            for value in node.comparators
-        )
+        and isinstance(node.ops[0], ast.Lt)
+        and isinstance(node.comparators[0], ast.Constant)
+        and node.comparators[0].value == 7
         for loop in loops
         for node in ast.walk(loop)
     )

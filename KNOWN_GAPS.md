@@ -2934,7 +2934,8 @@ inputs with two seeds, six element layouts and three loop layouts.
 
 - Area: `inductor_lowering.create_extra_node`, the fake value of a
   lowering's extra buffer (`mean`, `var`, `std`, `var_mean`), on every
-  backend but Pallas. Measured on Triton's CPU interpreter.
+  backend but Pallas, except in CuTe's computed fragments, which take the
+  sizes of Inductor's buffer. Measured on Triton's CPU interpreter.
 - What is wrong: where the buffer or a value it is computed from has a
   literal size above one at two dims (`sizes_tell_dims_apart`), or a
   `while` loop stands below it, the padded factories make the fake value.
@@ -2961,7 +2962,9 @@ inputs with two seeds, six element layouts and three loop layouts.
   padded size can be what stops a wrong result. That placement has to be
   corrected first.
 - Pinned by: none (`test/test_padded_range_variance.py::test_sizes_tell_dims_apart`
-  holds which shapes keep the padded value).
+  holds which shapes keep the padded value;
+  `test/test_cute_fragment_reduced_rows.py::test_the_squared_deviations_of_twelve_lanes`
+  holds the computed fragment, which is right).
 
 ## epilogue-split-through-a-view-that-regroups-the-tile
 
@@ -3473,6 +3476,60 @@ inputs with two seeds, six element layouts and three loop layouts.
   over a partial last tile. A fix changes the unifier with every reader
   of a block's resolved expression, judged under two PyTorch versions.
 - Pinned by: none.
+
+## cute-padded-value-reshaped-by-its-lanes
+
+- Area: CuTe, a reshape or view of a value that the threads of a kernel
+  compute (`helion/_compiler/cute/computed_fragment.py`), where one of the
+  value's extents is no power of two.
+- What is wrong: The value is held in the next power of two lanes. A
+  reshape takes its live elements in order where the call names its sizes in
+  the kernel's own body, or gives all elements one axis, and the live length
+  of every axis is known (`ReshapeArguments`,
+  `FragmentCompiler.compact_reshape`). Elsewhere it takes the lanes in
+  order, padding included:
+
+  1. A helper function makes the call: `def rows_of(v, width): return
+     v.reshape(-1, width)`. Inside `for i in hl.grid(x.size(0)):`, with
+     `x = torch.arange(72.).view(3, 4, 6)` and
+     `v = x[i, hl.arange(4), hl.arange(6)]`,
+
+     ```python
+     out[i, hl.arange(3)] = hl.cumsum(rows_of(v, 8).sum(-1), dim=0)
+     ```
+
+     gives 15, 66 and 153 for 28, 120 and 276 in the first row: the sums
+     of rows of six. `v.reshape(-1, 8)` in the kernel is right.
+
+  2. A size in the call has as many lanes as the fixed block size of a tile
+     that the value has an axis of, or as a repeat of that axis: 12 for
+     `v.repeat(3, 1)` in a tile of 4. With `x = torch.arange(18.).view(3, 6)`
+     and `y = torch.zeros(3, 12)`,
+
+     ```python
+     columns = x[i, hl.arange(6)]
+     for t in hl.tile(12, block_size=8):
+         v = columns[None, :] + y[i, t][:, None]
+         w = v.reshape(v.size(1), -1)
+         out[i, t.id, hl.arange(6)] = hl.cumsum(w.sum(1), dim=0)
+     ```
+
+     gives 15, 30, 45, 60, 75 and 90 for the first tile, for 16, 36, 60,
+     76, 96 and 120: the sums of the rows of `v`. The six columns have eight
+     lanes. It is right with `block_size=16`.
+
+  Measured on a GB300, with the same numbers on origin/main.
+- Since: on `main` when this entry was added.
+- Why deferred: A helper is run on traced tensors, and its body has no
+  types. There the literal 8 and the size of a load of six columns are both
+  the number 8. In the second form the trace takes the fixed size of the
+  tile for that number too: the shape of `w` there is that of `v`, so the
+  masks of the tile are put on the wrong axis. Both need the live extents in
+  the trace, which every backend that pads shares
+  (`padded-static-extent-typed-as-its-lane-count`).
+- Pinned by: none. `test_opaque_helper_dot`
+  (`test/test_cute_fragment_reduced_rows.py`) holds a product of two such
+  views, which is right.
 
 ## padded-static-extent-typed-as-its-lane-count
 

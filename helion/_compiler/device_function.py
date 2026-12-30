@@ -3016,9 +3016,21 @@ class DeviceFunction:
         return helpers
 
     def flush_deferred_rdim_defs(self, codegen: GenerateAST) -> None:
-        """Add all deferred RDIM definitions to host statements."""
+        """Add all deferred RDIM definitions to host statements.
+
+        The loop of a tile makes the size of its block a constant of the kernel and
+        defines it. A root that one emitter lowers as a whole, as CuTe's computed
+        fragments, has no such loop: the sizes that only these definitions read are
+        defined ahead of them here.
+        """
         backend = CompileEnvironment.current().backend
         for var_name, expr in self.deferred_rdim_defs:
+            for block_id in find_block_size_symbols(expr)[0].values():
+                size_var = self.block_size_var(block_id)
+                size = self.resolved_block_size(block_id)
+                if not size_var or size is None or size_var in self._constexpr_args:
+                    continue
+                self.host_constexpr_def(size_var, self._format_constexpr_value(size))
             expr_str = HostFunction.current().sympy_expr(expr, self.config)
             stmt = statement_from_string(
                 f"{var_name} = {backend.dynamic_rdim_size_expr(expr_str)}"

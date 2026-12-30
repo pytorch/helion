@@ -47,7 +47,9 @@ class FragmentSelectionEmitter(FragmentContext):
         source = values[source_node]
         assert isinstance(source, Fragment)
         fake = cast("torch.Tensor", source_node.meta["val"])
-        n = _static_selection_extent(self.env, source_node)
+        n = _static_selection_extent(
+            self.env, source_node, self.copies_in_order.__contains__
+        )
         if k is None:
             k = n
         bid = self.env.resolve_block_id(fake.shape[-1])

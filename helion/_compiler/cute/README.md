@@ -90,9 +90,8 @@ the launcher runs the module.  The CuTe backend plugs in at these points:
    reduction's packet stores take from
    `CuteLoopedReductionEmitter.finish_lane_loop_body`.
 4. **generate_ast** (`generate_ast.py`, core) -- `retry_policy()` wraps every
-   pass (`CuteRegeneration`: nine signals, each at most once per generation, one of
-   them once per root and one once per loop of a layout, section 3.3);
-   `kernel_generators()` is tried
+   pass (`CuteRegeneration`: each of its `signals` at most once per generation, or
+   once per root, loop of a layout or reshape, section 3.3); `kernel_generators()` is tried
    first (the `KernelGenerator`s, first match wins); otherwise `pre_codegen`
    runs the planner cascade (section 3.2), `GenerateAST.visit_For` tries
    `root_emitters()` for each root (in the order `test/test_cute_root_emitters.py`
@@ -2029,7 +2028,10 @@ fragment's shared memory) it keeps the config, and those products of the root
 stay in the scalar loop.  After `LanesTurned` (a reverse scan runs lanes
 downward that a sort, a top-k or a scan of a stored row before it took to run upward)
 it keeps the config too, and that first reader turns the lanes and copies the
-row if it has to.  After `PacketScanRefused` (the lowering refused a kernel with a row
+row if it has to.  After `PhysicalViewRequired` (the length that a computed fragment
+has in each dim is not known where it is reshaped) it keeps the config, and the
+fragments that this reshape connects are reshaped lane by lane, padding included.
+After `PacketScanRefused` (the lowering refused a kernel with a row
 that is scanned in packets) the row has the lanes of the other scans.  If all of this
 ends in a refusal and an access got a packet that only `chunk_lanes` proves,
 `CuteRegeneration.run` starts a second generation without such packets, in which each

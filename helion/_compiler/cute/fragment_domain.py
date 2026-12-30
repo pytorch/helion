@@ -168,6 +168,21 @@ def broadcast_ownership(
     )
 
 
+def _coordinate_bounds(
+    sizes: Mapping[str, int],
+) -> tuple[_Proof, _Context, dict[str, int]]:
+    # Ownership supplies coordinate extents, not a CUDA launch shape.
+    proof = _Proof(None)
+    context = _Context()
+    symbols: dict[str, int] = {}
+    for name, size in sizes.items():
+        high = max(size - 1, 0)
+        form = proof.symbol(("ownership", name), 0, high)
+        context.values[name] = _Value(0, high, form)
+        symbols[name] = form.terms[0][0]
+    return proof, context, symbols
+
+
 def project_contracted_ownership(
     terms: tuple[OwnershipTerm, ...],
     sizes: Mapping[str, int],
@@ -196,15 +211,7 @@ def project_contracted_ownership(
     if any(size > (1 << 31) - 1 for size in sizes.values()):
         raise exc.InvalidConfig("mixed fragment ownership exceeds bounded coordinates")
 
-    # Ownership supplies coordinate extents, not a CUDA launch shape.
-    proof = _Proof(None)
-    context = _Context()
-    symbols: dict[str, int] = {}
-    for name, size in sizes.items():
-        high = max(size - 1, 0)
-        form = proof.symbol(("ownership", name), 0, high)
-        context.values[name] = _Value(0, high, form)
-        symbols[name] = form.terms[0][0]
+    proof, context, symbols = _coordinate_bounds(sizes)
     base_symbols = set(symbols.values())
 
     class Simplify(ast.NodeTransformer):
@@ -298,3 +305,147 @@ def project_contracted_ownership(
             for term in projected
         ),
     )
+
+
+def unproved_ownership(
+    terms: Iterable[OwnershipTerm], sizes: Mapping[str, int]
+) -> tuple[OwnershipTerm, ...]:
+    """The predicates that can still restrict an in-bounds coordinate."""
+    proof, context, _symbols = _coordinate_bounds(sizes)
+
+    def implied(term: OwnershipTerm) -> bool:
+        expr = ast.parse(term.expression, mode="eval").body
+        return (isinstance(expr, ast.Constant) and expr.value is True) or (
+            isinstance(expr, ast.Compare)
+            and len(expr.ops) == 1
+            and proof.true_comparison(expr, context)
+        )
+
+    return tuple(term for term in terms if not implied(term))
+
+
+def rectangular_shape(
+    terms: tuple[OwnershipTerm, ...], sizes: Mapping[str, int]
+) -> tuple[int | str, ...] | None:
+    """Accept only independent upper bounds on the fragment's own coordinates."""
+    proof, context, _symbols = _coordinate_bounds(sizes)
+    axes = {value.form: name for name, value in context.values.items()}
+    lengths: dict[str, int | str] = dict(sizes)
+    for term in unproved_ownership(terms, sizes):
+        node = ast.parse(term.expression, mode="eval").body
+        if (
+            not isinstance(node, ast.Compare)
+            or len(node.ops) != 1
+            or not isinstance(node.ops[0], ast.Lt)
+        ):
+            return None
+        left, bound = node.left, node.comparators[0]
+        if coordinate_names(ast.unparse(bound)) & sizes.keys():
+            return None
+        # Full slices spell a coordinate as 0 + lane * 1. A tile index
+        # adds its offset to that coordinate.
+        offset = None
+        match left:
+            case ast.BinOp(left=ast.Name(id=base), op=ast.Add(), right=lane) if (
+                base not in sizes
+            ):
+                offset, left = base, lane
+        value = proof.value(left, context)
+        if value is None or (name := axes.get(value.form)) is None:
+            return None
+        if offset is not None:
+            bound = ast.parse(
+                f"min({sizes[name]}, ({ast.unparse(bound)}) - {offset})",
+                mode="eval",
+            ).body
+        current = lengths[name]
+        if isinstance(bound, ast.Constant) and type(bound.value) is int:
+            if not isinstance(current, int) or bound.value <= 0:
+                return None
+            lengths[name] = min(current, bound.value)
+        elif (
+            isinstance(bound, ast.Call)
+            and isinstance(bound.func, ast.Name)
+            and bound.func.id == "min"
+            and len(bound.args) == 2
+            and isinstance(bound.args[0], ast.Constant)
+            and bound.args[0].value == sizes[name]
+            and current in (sizes[name], ast.unparse(bound))
+        ):
+            lengths[name] = ast.unparse(bound)
+        else:
+            return None
+    return tuple(lengths.values())
+
+
+def project_or_search(
+    terms: tuple[OwnershipTerm, ...], sizes: Mapping[str, int], contracted: str
+) -> tuple[OwnershipTerm, ...]:
+    """Use the existing endpoint proof, or test the same coordinate for all
+    the mixed bounds. A reduction used to need no projection at all, so an
+    inconclusive proof here must never reject an existing kernel.
+    """
+    try:
+        return project_contracted_ownership(terms, sizes, contracted)
+    except exc.InvalidConfig:
+        pass
+    free = set(sizes) - {contracted}
+    retained = []
+    contraction = []
+    mixed = []
+    for term in unproved_ownership(terms, sizes):
+        if contracted in term.coordinates:
+            (mixed if term.coordinates & free else contraction).append(term)
+        elif term.coordinates & free:
+            retained.append(term)
+    if not mixed:
+        return tuple(retained)
+
+    # Keep the search symbolic until a consumer supplies its actual indices.
+    # FragmentContext.predicate emits a scalar loop, not an unrolled expression.
+    def exists(clauses: list[OwnershipTerm]) -> str:
+        test = " and ".join(f"({term.expression})" for term in clauses)
+        return f"any(({test}) for {contracted} in range({sizes[contracted]}))"
+
+    together = contraction + mixed
+    valid = exists(together)
+    if contraction:
+        # An empty contraction still owns the output.
+        valid = f"(not {exists(contraction)}) or {valid}"
+    origins = frozenset().union(*(term.coordinates for term in together))
+    return (*retained, OwnershipTerm(valid, origins - {contracted}))
+
+
+def reduction_output_domain(
+    domain: Callable[[tuple[str, ...]], tuple[OwnershipTerm, ...]],
+    shape: tuple[int, ...],
+    dims: Iterable[int],
+    *,
+    axes: tuple[str, ...],
+    keepdim: bool,
+) -> Callable[[tuple[str, ...]], tuple[OwnershipTerm, ...]] | None:
+    """The elements that a reduction of a value over ``dims`` gives: those that
+    the value has for some coordinate along them, or None for all lanes.
+    ``domain`` and ``shape`` are the value's. Without it a second reduction
+    counts the lanes that pad a row as rows."""
+    reduced = frozenset(dims)
+    kept = [axis for dim, axis in enumerate(axes) if dim not in reduced]
+
+    sizes = dict(zip(axes, shape, strict=True))
+    terms = domain(axes)
+    for dim in sorted(reduced):
+        terms = project_or_search(terms, sizes, axes[dim])
+        del sizes[axes[dim]]
+    projected = unproved_ownership(terms, sizes)
+
+    def result(coordinates: tuple[str, ...]) -> tuple[OwnershipTerm, ...]:
+        # A kept singleton has no free coordinate. Its axis name can still
+        # bind the loop variable of an existential test.
+        if keepdim:
+            coordinates = tuple(
+                coord for dim, coord in enumerate(coordinates) if dim not in reduced
+            )
+        mapping: dict[CoordinateOrigin, str] = dict(zip(kept, coordinates, strict=True))
+        return tuple(rewrite_ownership(term, mapping) for term in projected)
+
+    return result if projected else None

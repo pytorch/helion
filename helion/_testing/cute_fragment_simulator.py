@@ -411,6 +411,7 @@ def simulate_independent_fragment(
                         np.maximum(a, b) if propagate_nan else np.fmax(a, b)
                     ),
                     tanh=np.tanh,
+                    sqrt=np.sqrt,
                 ),
                 make_layout=lambda shape: shape,
                 assume=lambda value, *, divby: value,

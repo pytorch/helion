@@ -30,6 +30,7 @@ from torch.fx import Node
 
 from ... import exc
 from ...language import _tracing_ops
+from ...language import atomic_ops
 from ...language import creation_ops
 from ...language import inline_asm_ops
 from ...language import matmul_ops
@@ -56,6 +57,7 @@ from .fragment_domain import OwnershipTerm
 from .fragment_domain import broadcast_ownership
 from .fragment_domain import ownership_terms
 from .fragment_domain import render_ownership
+from .fragment_reshape import RESHAPES
 from .fragment_storage import aligned_shared_bytes
 from .fragment_storage import configured_fragment_expr
 from .fragment_storage import metadata_guarded
@@ -74,6 +76,7 @@ from .scalar_fragment_assertion import checked_scalar_wide
 from .scalar_fragment_assertion import requires_assertion_owner
 from .selection.ordered_selection import is_ordered_selection
 from .selection.ordered_selection import ordered_selection_args
+from .static_indexing import static_tensor_index
 from .warp_results import warp_result_chain
 
 if TYPE_CHECKING:
@@ -310,14 +313,18 @@ def _fragment_logical_shape(
     tensor_indexed_loads: bool = False,
     pure_inline_asm: bool = False,
     all_axis_reductions: bool = False,
+    padded_reshape: bool = False,
+    copies_in_order: Callable[[Node], bool] = lambda _: False,
     proven_domains: dict[Node, tuple[sympy.Expr, ...]] | None = None,
 ) -> tuple[sympy.Expr, ...] | None:
     """Prove fragment coordinates from producers, never padded fake capacity.
 
     Full slices and factories retain their declared extents. Pointwise operations
     broadcast those extents; layout changes must prove the same logical mapping.
-    Unknown captures and padding-changing reshapes decline. Indexed-load
-    domains are proved only for the opt-in bounded gather path.
+    Unknown captures and padding-changing reshapes decline. A padded reshape
+    only asks which surviving axes are full. Keep its additional producer
+    proofs local to that check. A repeat has the lengths of all copies where
+    ``copies_in_order`` says that no padding lies between them.
 
     A tile's index and a squeeze have a shape only in a kernel that takes no
     signed-integer extremum
@@ -352,6 +359,20 @@ def _fragment_logical_shape(
     def equal(a: sympy.Expr, b: sympy.Expr) -> bool:
         return sympy.expand(a) == sympy.expand(b)
 
+    def broadcast(
+        shapes: Sequence[tuple[sympy.Expr, ...]],
+    ) -> tuple[sympy.Expr, ...] | None:
+        rank = max(map(len, shapes))
+        result: list[sympy.Expr] = [sympy.Integer(1)] * rank
+        for shape in shapes:
+            for axis, size in enumerate(shape, start=rank - len(shape)):
+                if size == 1:
+                    continue
+                if result[axis] != 1 and not equal(result[axis], size):
+                    return None
+                result[axis] = size
+        return tuple(result)
+
     def infer(source: Node) -> tuple[sympy.Expr, ...] | None:
         if proven_domains is not None and source in proven_domains:
             return proven_domains[source]
@@ -364,6 +385,8 @@ def _fragment_logical_shape(
 
     def calculate(source: Node) -> tuple[sympy.Expr, ...] | None:
         value = source.meta.get("val")
+        if padded_reshape and "output_nodes" in source.meta:
+            value = source.meta["val"][source.meta["output_index"]]
         if not isinstance(value, torch.Tensor):
             return None
         target = source.target
@@ -439,11 +462,18 @@ def _fragment_logical_shape(
             return tuple(
                 dimension(size) for size in cast("list[object]", source.args[0])
             )
-        if target is torch.ops.aten.scalar_tensor.default:
+        if target is torch.ops.aten.scalar_tensor.default or (
+            padded_reshape and target is _tracing_ops._constant_tensor
+        ):
             return ()
         if target is operator.getitem:
             parent = source.args[0]
-            if not isinstance(parent, Node) or not is_ordered_selection(parent):
+            if not isinstance(parent, Node):
+                return None
+            if padded_reshape and "output_nodes" in parent.meta:
+                # The variance and the mean of ``torch.var_mean``.
+                return infer(parent)
+            if not is_ordered_selection(parent):
                 return None
             arguments = ordered_selection_args(parent)
             if arguments is None:
@@ -455,6 +485,16 @@ def _fragment_logical_shape(
             return (*shape[:-1], dimension(k)) if k is not None else shape
         if target is torch.ops.aten.gather.default:
             return infer(cast("Node", source.args[2]))
+        if (
+            padded_reshape
+            and target is atomic_ops.atomic_add
+            and cast("Node", source.args[0]).target is creation_ops.full
+        ):
+            # A local fetch-add returns one old value per index.
+            indices = cast("list[object]", source.args[1])
+            if len(indices) == 1 and isinstance(index := indices[0], Node):
+                return infer(index)
+            return None
         tensors = [
             n
             for n in source.all_input_nodes
@@ -467,6 +507,14 @@ def _fragment_logical_shape(
             return None
         inputs = cast("list[tuple[sympy.Expr, ...]]", shapes)
         first = inputs[0]
+        if padded_reshape and target is matmul_ops.dot:
+            # Only the batch axes broadcast. Read the operands by position
+            # because all_input_nodes lists a repeated operand only once.
+            lhs, rhs = (infer(cast("Node", arg)) for arg in source.args[:2])
+            if lhs is None or rhs is None or len(lhs) < 2 or len(rhs) < 2:
+                return None
+            batch = broadcast((lhs[:-2], rhs[:-2]))
+            return None if batch is None else (*batch, lhs[-2], rhs[-1])
         if target in (
             _tracing_ops._mask_to,
             _tracing_ops._new_var,
@@ -476,15 +524,28 @@ def _fragment_logical_shape(
             torch.ops.aten.view.dtype,
         ):
             return first
-        if target is view_ops.subscript:
+        static = static_tensor_index(source) if padded_reshape else None
+        if target is view_ops.subscript or static is not None:
+            indices = (
+                static[1]
+                if static is not None
+                else cast("list[object]", source.args[1])
+            )
             subscript_shape: list[sympy.Expr] = []
             axis = 0
-            for index in cast("list[object]", source.args[1]):
+            for index in indices:
                 if index is None:
                     subscript_shape.append(sympy.Integer(1))
                     continue
                 if index == slice(None):
                     subscript_shape.append(first[axis])
+                elif static is not None and isinstance(index, slice):
+                    # The slice was normalized against the physical extent.
+                    extent = dimension(tensors[0].meta["val"].shape[axis])
+                    if not equal(first[axis], extent):
+                        return None
+                    length = len(range(index.start, index.stop, index.step))
+                    subscript_shape.append(sympy.Integer(length))
                 elif not isinstance(index, int):
                     return None
                 axis += 1
@@ -519,46 +580,75 @@ def _fragment_logical_shape(
             ):
                 return None
             return tuple(size for axis, size in enumerate(first) if axis not in dropped)
-        if target in (
-            torch.ops.aten.view.default,
-            torch.ops.aten.reshape.default,
-            torch.ops.aten._unsafe_view.default,
-        ):
+        if target in RESHAPES:
             # The emitter flattens physical coordinates. A reshape of a padded
             # axis cannot be justified just by matching logical element counts.
             physical = fake_shape(cast("torch.Tensor", tensors[0].meta["val"]))
             if any(not equal(a, b) for a, b in zip(first, physical, strict=True)):
                 return None
             result = fake_shape(value)
-            return result if equal(sympy.prod(first), sympy.prod(result)) else None
+            if not equal(sympy.prod(first), sympy.prod(result)):
+                return None
+            return result
+        if target is torch.ops.aten.repeat.default:
+            copies = cast("list[int]", source.args[1])
+            new = (sympy.Integer(1),) * (len(copies) - len(first))
+            lanes = new + fake_shape(cast("torch.Tensor", tensors[0].meta["val"]))
+            axes = [*zip(new + first, lanes, copies, strict=True)]
+            if not copies_in_order(source) and any(
+                n != 1 and not equal(a, b) for a, b, n in axes
+            ):
+                return None
+            return tuple(sympy.Mul(size, n) for size, _, n in axes)
         if target is torch.ops.aten.expand.default:
             result = tuple(
                 dimension(size) for size in cast("list[object]", source.args[1])
             )
-            padded = (sympy.Integer(1),) * (len(result) - len(first)) + first
+            new = (sympy.Integer(1),) * (len(result) - len(first))
+            padded = new + first
+            if padded_reshape:
+                # An axis that is not broadcast keeps its length, also where its
+                # size counts the padding.
+                lanes = new + fake_shape(cast("torch.Tensor", tensors[0].meta["val"]))
+                result = tuple(
+                    a if b == -1 or (n != 1 and equal(n, b)) else b
+                    for a, n, b in zip(padded, lanes, result, strict=True)
+                )
             if any(
                 a != 1 and not equal(a, b) for a, b in zip(padded, result, strict=True)
             ):
                 return None
             return result
         if isinstance(source.meta.get("lowering"), ReductionLowering):
-            # Dimension-list reductions remove axes without reinterpreting the
-            # remaining coordinates. Other reduction signatures are unproved.
-            if (
-                len(source.args) < 2
-                or not isinstance(source.args[1], (list, tuple))
-                or not source.args[1]
-            ):
-                return None
-            axes = {axis % len(first) for axis in cast("list[int]", source.args[1])}
-            physical = fake_shape(cast("torch.Tensor", tensors[0].meta["val"]))
-            if any(not equal(first[axis], physical[axis]) for axis in axes):
-                return None
-            keepdim = (
-                source.args[2]
-                if len(source.args) > 2
-                else source.kwargs.get("keepdim", False)
-            )
+            if padded_reshape:
+                # As in reduced_fragment, a mean or variance supplies the
+                # axes of its internal sums. Padding there leaves the free
+                # coordinates unchanged.
+                original = source.meta.get("orig_node", source)
+                axes = set(
+                    ReductionLowering._get_reduction_dims(
+                        original, tensors[0].meta["val"]
+                    )
+                )
+                keepdim = value.ndim == len(first)
+            else:
+                # Dimension-list reductions remove axes without reinterpreting the
+                # remaining coordinates. Other reduction signatures are unproved.
+                if (
+                    len(source.args) < 2
+                    or not isinstance(source.args[1], (list, tuple))
+                    or not source.args[1]
+                ):
+                    return None
+                axes = {axis % len(first) for axis in cast("list[int]", source.args[1])}
+                physical = fake_shape(cast("torch.Tensor", tensors[0].meta["val"]))
+                if any(not equal(first[axis], physical[axis]) for axis in axes):
+                    return None
+                keepdim = (
+                    source.args[2]
+                    if len(source.args) > 2
+                    else source.kwargs.get("keepdim", False)
+                )
             return tuple(
                 sympy.Integer(1) if axis in axes else size
                 for axis, size in enumerate(first)
@@ -567,21 +657,15 @@ def _fragment_logical_shape(
         if (
             isinstance(source.meta.get("lowering"), PointwiseLowering)
             or target is torch.ops.aten.where.self
+            or (
+                padded_reshape
+                and target in (torch.ops.aten.fmin.default, torch.ops.aten.fmax.default)
+            )
         ):
-            rank = max(map(len, inputs))
-            broadcast_shape: list[sympy.Expr] = [sympy.Integer(1)] * rank
-            for shape in inputs:
-                for axis, size in enumerate(
-                    (sympy.Integer(1),) * (rank - len(shape)) + shape
-                ):
-                    if size == 1:
-                        continue
-                    if broadcast_shape[axis] != 1 and not equal(
-                        broadcast_shape[axis], size
-                    ):
-                        return None
-                    broadcast_shape[axis] = size
-            if rank > value.ndim:
+            broadcast_shape = broadcast(inputs)
+            if broadcast_shape is None:
+                return None
+            if len(broadcast_shape) > value.ndim:
                 # A reduction over extent-1 dims, which inductor lowers
                 # element-wise: the result keeps its input's other dims.
                 widest = max((n.meta["val"] for n in tensors), key=lambda t: t.ndim)
@@ -593,24 +677,30 @@ def _fragment_logical_shape(
                     if position >= 0:
                         kept[position] = broadcast_shape[axis]
                 return tuple(kept)
-            return tuple(broadcast_shape)
+            return broadcast_shape
         return None
 
     return infer(node)
 
 
-def _static_selection_extent(env: CompileEnvironment, source: Node) -> int | None:
+def _static_selection_extent(
+    env: CompileEnvironment,
+    source: Node,
+    copies_in_order: Callable[[Node], bool] = lambda _: True,
+) -> int | None:
     # An integer row index removes a dimension; a remaining full slice
     # still has its source tensor's logical width (including unpadded tails).
     # Inline assembly gives the row a length where a tile's index and a
     # squeeze have one (``_fragment_logical_shape``): in a kernel that takes
-    # no signed-integer extremum.
+    # no signed-integer extremum. The emitter knows which repeats of a padded
+    # row have their copies in order, and refuses the selection of another.
     shape = _fragment_logical_shape(
         env,
         source,
         scalar_indexed_loads=True,
         tensor_indexed_loads=True,
         pure_inline_asm=not kernel_has_signed_integer_extrema(source),
+        copies_in_order=copies_in_order,
     )
     if not shape:
         return None
@@ -715,6 +805,11 @@ class FragmentContext:
         # Host stores already written by the mma lanes of the dot they
         # consume (``DirectStoreSink``): the store node lowers to nothing.
         self.direct_stores: set[Node] = set()
+        # A view with no proved logical layout keeps its physical read and
+        # the masking behavior of its consumers.
+        self.physical_views: set[Node] = set()
+        # The repeats whose copies follow each other without the padding of the axis.
+        self.copies_in_order: set[Node] = set()
         # The graph walk's active atomic-consumer region and producer-cache
         # nodes: a dot inside either keeps its staged result.
         self.active_region: AtomicConsumerRegion | None = None
@@ -1196,6 +1291,22 @@ class FragmentContext:
         if self.pending_local_atomics:
             self.synchronize()
 
+    def _ownership_search(self, generator: ast.GeneratorExp) -> ast.expr:
+        """Lower a mixed-axis ownership test at the consumer's coordinates."""
+        (walk,) = generator.generators
+        name = self.df.new_var("fragment_owned")
+        self.emit(f"{name} = cutlass.Boolean(False)")
+        loop = statement_from_string(
+            f"for {ast.unparse(walk.target)} in {ast.unparse(walk.iter)}:\n    pass"
+        )
+        assert isinstance(loop, ast.For)
+        loop.body.clear()
+        with self.cg.set_statements(cast("list[ast.AST]", loop.body)):
+            valid = self.predicate([ast.unparse(generator.elt)])
+            self.emit(f"{name} = {name} | cutlass.Boolean({valid})")
+        self.cg.add_statement(loop)
+        return ast.Name(id=name, ctx=ast.Load())
+
     def predicate(self, masks: Sequence[OwnershipMask]) -> str:
         """Bound SDK short-circuit AST expansion without changing mask order.
 
@@ -1207,6 +1318,21 @@ class FragmentContext:
         """
         source = " and ".join(f"({render_ownership(mask)})" for mask in masks) or "True"
         expression = expr_from_string(source)
+        if "any(" in source:
+            search = self._ownership_search
+
+            class LowerAny(ast.NodeTransformer):
+                def visit_Call(self, node: ast.Call) -> ast.AST:
+                    match node:
+                        case ast.Call(
+                            func=ast.Name(id="any"),
+                            args=[ast.GeneratorExp() as generator],
+                        ):
+                            return search(generator)
+                    return self.generic_visit(node)
+
+            expression = LowerAny().visit(expression)
+            source = ast.unparse(expression)
         if not isinstance(expression, ast.BoolOp):
             return source
         operands: list[ast.expr] = []
@@ -1361,6 +1487,13 @@ class FragmentContext:
         if row_bytes % 128 or row_bytes < 128:
             return shape
         return (*shape[:-1], shape[-1] + max(1, 16 // dtype.itemsize))
+
+    def with_common_lengths(
+        self, call: Node, merged: list[Fragment], arms: list[list[Fragment]]
+    ) -> list[Fragment]:
+        """The results ``merged`` of the branch ``call``, with the lengths that the
+        results of both arms have (``FragmentCompiler``)."""
+        return merged
 
     def allocate(self, value: Fragment) -> Fragment:
         physical = self.physical_shape(value.shape, value.dtype)
