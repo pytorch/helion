@@ -2174,6 +2174,7 @@ def test_gather_tile_seeds_put_a_row_run_on_thread_x() -> None:
         ] == [[8, 1, 32], [16, 1, 16]]
 
 
+@pytest.mark.usefixtures("seeds_by_structure")
 def test_gather_tile_seeds_do_not_follow_the_packet_family() -> None:
     """A thread of a gather tile takes one element, so nothing has to
     divide the row: the seeds are planted at an odd output width (57, 55,

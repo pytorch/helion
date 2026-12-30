@@ -395,6 +395,7 @@ class TestCutePointwiseVec(TestCase):
                 self.assertIn("ir.VectorType.get([16], cutlass.Uint16.mlir_type)", code)
                 self.assertTrue(torch.equal(out, weight[idx]))
 
+    @pytest.mark.usefixtures("seeds_by_structure")
     def test_whole_row_tile_seed_matches_the_flattened_seed(self) -> None:
         """The whole-row tile seed of a 1000-wide bf16 row (a packet per
         thread across the row, the lanes' exps and divisions paired) computes

@@ -721,6 +721,7 @@ def _tiled_rows_rms_norm(
         )
 
 
+@pytest.mark.usefixtures("seeds_by_structure")
 def test_rows_on_several_tile_axes_take_the_layout_seeds() -> None:
     # Rows on three tile axes: each group of two and four one-warp rows goes
     # on the innermost axis whose extent it divides (Y of 4 here, X of 7
@@ -841,6 +842,7 @@ def _family_seeds(
     return seeds[len(without) :]
 
 
+@pytest.mark.usefixtures("seeds_by_structure")
 @pytest.mark.parametrize(
     ("kernel", "make_args", "reason"),
     [

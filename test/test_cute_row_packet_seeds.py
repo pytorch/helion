@@ -83,7 +83,7 @@ if TYPE_CHECKING:
 
     from helion.runtime.kernel import BoundKernel
 
-pytestmark = pytest.mark.cpu_only
+pytestmark = [pytest.mark.cpu_only, pytest.mark.usefixtures("seeds_by_structure")]
 
 ROW_HEURISTICS = (
     CuteFlooredWarpRowHeuristic,

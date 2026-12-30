@@ -313,6 +313,7 @@ def test_witnesses_ride_on_seeds_whose_rows_the_knob_changes() -> None:
     assert on.count("_cute_store_u16_vec(") > off.count("_cute_store_u16_vec(")
 
 
+@pytest.mark.usefixtures("seeds_by_structure")
 def test_a_whole_row_seed_carries_a_witness_where_no_seed_runs_several_tiles() -> None:
     """250 columns: every seed with lanes to split holds the row in one
     tile.  The seeds that run several tiles come first where there are any

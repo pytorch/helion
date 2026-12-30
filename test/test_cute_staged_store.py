@@ -1380,6 +1380,7 @@ def test_a_register_tile_seed_stages_and_loads_packets(
     assert code.count("- _cta_stage_base)).store(") == 3
 
 
+@pytest.mark.usefixtures("seeds_by_structure")
 @pytest.mark.parametrize(
     ("dtype", "vec"), [(torch.float32, 4), (torch.bfloat16, 8)], ids=["fp32", "bf16"]
 )
@@ -1405,6 +1406,7 @@ def test_a_register_tile_seed_of_a_two_slot_window_stages_too(
     assert code.count("cute.arch.sync_threads()") == 1
 
 
+@pytest.mark.usefixtures("seeds_by_structure")
 @pytest.mark.parametrize(
     ("args", "settings"),
     [

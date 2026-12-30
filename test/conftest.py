@@ -449,6 +449,39 @@ def _cpu_render_marker(request: pytest.FixtureRequest) -> Generator[None, None, 
         yield
 
 
+@pytest.fixture
+def seeds_by_structure() -> Generator[None, None, None]:
+    """Bind kernels without the seeds that ``cute_tile_packets`` derives from the
+    strides of any kernel of tile loops that has few others: for the tests that pin
+    all that the heuristics which know a kernel's structure seed."""
+    # (Imported lazily, as above.)
+    from unittest.mock import patch
+
+    from helion._compiler.cute.autotune.heuristics.cute_tile_packets import (
+        CuteTilePacketsHeuristic,
+    )
+    from helion.runtime.kernel import BoundKernel
+    from helion.runtime.kernel import Kernel
+
+    bind = Kernel._bind
+    bound: dict[int, Kernel] = {}
+
+    def bind_anew(kernel: Kernel, args: tuple[object, ...]) -> BoundKernel:
+        # A kernel that several tests share may have a binding with those seeds.
+        if id(kernel) not in bound:
+            bound[id(kernel)] = kernel
+            kernel.reset()
+        return bind(kernel, args)
+
+    with (
+        patch.object(CuteTilePacketsHeuristic, "get_seed_configs", return_value=[]),
+        patch.object(Kernel, "_bind", bind_anew),
+    ):
+        yield
+    for kernel in bound.values():
+        kernel.reset()
+
+
 def pytest_configure(config: pytest.Config) -> None:
     # xdist workers inherit this environment.  Left alone, OpenMP and OpenBLAS
     # in every worker start a busy-waiting thread per CPU when torch is

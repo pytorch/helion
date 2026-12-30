@@ -357,6 +357,7 @@ def test_a_cta_of_rows_only_where_a_row_leaves_its_warp_idle(
     assert bool(rows) == planted
 
 
+@pytest.mark.usefixtures("seeds_by_structure")
 def test_a_row_tile_another_family_plants_is_not_planted_twice() -> None:
     """With a y of 8 the rows go to y, whose tile of 8 rows of 16 packets
     the packet tile family already plants, its lanes on thread x too: the

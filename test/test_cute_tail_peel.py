@@ -1360,6 +1360,7 @@ def test_sunk_witnesses_ride_on_the_deferred_combines() -> None:
     assert not plain.dependencies and plain.witnesses
 
 
+@pytest.mark.usefixtures("seeds_by_structure")
 def test_one_warp_seeds_carry_the_witnesses_no_deferred_witness_takes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -107,7 +107,11 @@ if TYPE_CHECKING:
     from helion.autotuner.block_id_sequence import BlockIdSequence
     from helion.runtime.kernel import BoundKernel
 
-pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
+pytestmark = [
+    pytest.mark.cpu_only,
+    skipUnlessBackends(["cute"]),
+    pytest.mark.usefixtures("seeds_by_structure"),
+]
 
 _TENSORS = ("source", "weight", "scales", "output", "column", "dots", "marks")
 _PAIRS = {frozenset(pair) for pair in combinations(_TENSORS, 2)}

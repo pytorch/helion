@@ -1314,6 +1314,13 @@ class CompilerSeeds:
     # seeds opened would change the search space with the operands' sizes
     # and alignment.
     cute_gathered_mma_seeded: bool = False
+    # The compiler seeds that CuTe's ``cute_tile_packets`` heuristic added for
+    # the strides of the kernel's accesses. They depend on the extents (and
+    # on how many seeds the kernel has without them), so they open no knob
+    # of the search: it stays the same at every shape.
+    cute_tile_packet_seeds: list[helion.Config] = dataclasses.field(
+        default_factory=list
+    )
 
 
 class _CompilerSeedField(Generic[_SeedFieldT]):
@@ -1357,6 +1364,9 @@ class ConfigSpec:
     autotuner_heuristics: _CompilerSeedField[list[str]] = _CompilerSeedField()
     autotuner_lead_seeds: _CompilerSeedField[list[helion.Config]] = _CompilerSeedField()
     cute_gathered_mma_seeded: _CompilerSeedField[bool] = _CompilerSeedField()
+    cute_tile_packet_seeds: _CompilerSeedField[list[helion.Config]] = (
+        _CompilerSeedField()
+    )
 
     def __init__(
         self,

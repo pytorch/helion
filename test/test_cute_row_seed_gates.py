@@ -80,7 +80,11 @@ if TYPE_CHECKING:
     from helion._compiler.device_ir import DeviceIR
     from helion.runtime.kernel import BoundKernel
 
-pytestmark = pytest.mark.cpu_only
+# (Module-wide: the tests share their bound kernels.)
+pytestmark = [
+    pytest.mark.cpu_only,
+    pytest.mark.usefixtures("seeds_by_structure"),
+]
 
 # The heuristics behind the gate, in registry order.  The first five decline
 # a kernel it declines; the loads-first rows keep their knob there.

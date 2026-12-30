@@ -47,7 +47,7 @@ if TYPE_CHECKING:
     from helion.autotuner.config_spec import ConfigSpec
     from helion.runtime.kernel import Kernel
 
-pytestmark = pytest.mark.cpu_only
+pytestmark = [pytest.mark.cpu_only, pytest.mark.usefixtures("seeds_by_structure")]
 
 _KNOB = "cute_defer_tile_reduce"
 # 128-row tiles on one warp (16 row threads beside 2 column threads), eight

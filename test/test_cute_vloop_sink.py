@@ -94,7 +94,7 @@ from helion.autotuner import LFBOTreeSearch
 from helion.autotuner.aot_cache import AOTAutotuneCache
 import helion.language as hl
 
-pytestmark = pytest.mark.cpu_only
+pytestmark = [pytest.mark.cpu_only, pytest.mark.usefixtures("seeds_by_structure")]
 
 rms_norm_fwd = import_example("rms_norm").rms_norm_fwd
 softmax = import_example("softmax").softmax

@@ -1238,6 +1238,7 @@ def test_short_pointwise_rows_preserve_high_bits_and_the_last_row(width: int) ->
     )
 
 
+@pytest.mark.usefixtures("seeds_by_structure")
 def test_a_wide_padded_row_gets_the_unrolled_seeds_after_the_others() -> None:
     # 256 threads at a packet, half a packet and scalar lanes, persistent,
     # with register reloads (the running mean is written back in place);
@@ -1380,6 +1381,7 @@ def _rows_of_two_tile_axes(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@pytest.mark.usefixtures("seeds_by_structure")
 def test_a_row_no_seed_holds_unpadded_keeps_its_masked_seeds() -> None:
     # 96 threads of 8 would cover these 768-wide rows unpadded, but beside
     # two tile axes the unpadded family seeds none (it seeds a lone tile

@@ -4789,6 +4789,7 @@ class TestMatmulFacts(TestCase):
         reduction.meta["val"] = torch.empty(1, 64, 1)
         self.assertIsNone(_rank_reduction_scaled_baddbmm_batch_block_id(output, env))
 
+    @pytest.mark.usefixtures("seeds_by_structure")
     @onlyBackends(["triton", "cute"])
     @skipIfRefEager("Compiler matmul facts are not collected in ref eager mode")
     def test_matmul_facts_record_kernel_structure(self) -> None:
