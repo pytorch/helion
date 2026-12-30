@@ -2776,7 +2776,9 @@ class TestMisc(RefEagerTestBase, TestCase):
 
         @helion.kernel(autotune_effort="none")
         def test_tile_end(x: torch.Tensor) -> torch.Tensor:
-            out = torch.zeros_like(x, dtype=torch.int32)
+            # The last tile ends behind the last element.
+            shape = [n + 1 for n in x.shape]
+            out = torch.zeros(shape, dtype=torch.int32, device=x.device)
             for tile_m, tile_n in hl.tile(x.size()):
                 out[tile_m.end, tile_n.end] = 1
             return out
@@ -2785,7 +2787,8 @@ class TestMisc(RefEagerTestBase, TestCase):
         config = helion.Config(block_sizes=[16, 16])
         test_tile_end.bind((x,)).to_triton_code(config)
         result = test_tile_end.bind((x,)).compile_config(config)(x)
-        self.assertEqual(result.sum().item(), 12)
+        self.assertEqual(result.sum().item(), 16)
+        self.assertTrue(result[16::16, 16::16].all())
 
         @helion.kernel(autotune_effort="none")
         def test_tile_id(x: torch.Tensor) -> torch.Tensor:

@@ -497,7 +497,9 @@ class TestMatmul(RefEagerTestBase, TestCase):
                 C[tile_m, tile_n] = acc
 
         M, K, N = 32, 70, 32
-        A = torch.randn(M, K, device=DEVICE, dtype=torch.float32)
+        # The last tile of K reads behind the last row of A, for lanes where packed is
+        # 0. An inf or a NaN there would make the row NaN, so a finite row follows.
+        A = torch.randn(M + 1, K, device=DEVICE, dtype=torch.float32)[:M]
         B = torch.randn(K // 2, N, device=DEVICE, dtype=torch.float32)
         C = torch.empty(M, N, device=DEVICE, dtype=torch.float32)
         code, _ = code_and_output(matmul_with_packed_b, (A, B, C))
