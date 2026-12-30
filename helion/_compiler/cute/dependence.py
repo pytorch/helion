@@ -8,8 +8,9 @@ is computed, the test of a branch or the length of a loop::
         n = n + 2
 
 ``Dependence`` follows the branches and loops.  What the other operations add is up to
-the subclass: whether a value depends on the tile of one loop (``store_order.py``), or
-on which elements (``loop_lengths.py``).
+the subclass: whether a value depends on the tile of one loop (``store_order.py``), on
+which elements (``loop_lengths.py``), or whether each lane of a thread has one of its own
+(``held_by_lanes.py``).
 """
 
 from __future__ import annotations

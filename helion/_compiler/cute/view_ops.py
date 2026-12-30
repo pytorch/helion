@@ -583,6 +583,14 @@ def _depends_on_a_load_at_indices(node: torch.fx.Node) -> bool:
     return False
 
 
+def calls_are_checked(env: CompileEnvironment) -> bool:
+    """Whether every call of the generated code is checked for arguments that share
+    memory.  The standalone module of the ahead-of-time cache checks none, and a binding
+    that the cache has taken runs only what that module can hold."""
+    exported = env.per_call_facts_released and env.config_spec.unversioned_aot_code
+    return env.storage_facts_enforced and not exported
+
+
 def _no_call_is_asked(left: torch.Tensor, right: torch.Tensor) -> bool:
     """Whether two tensor arguments are proven disjoint in code that asks no
     call for its storage facts: never

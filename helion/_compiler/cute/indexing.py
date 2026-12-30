@@ -34,6 +34,10 @@ class CutePackedAffineLoad:
 
 @dataclasses.dataclass(frozen=True)
 class CuteSortableLoad:
+    node: Node
+    # The statements that the load joins, and those that it stands behind.
+    statements: list[ast.AST]
+    ahead: tuple[ast.AST, ...]
     expr: ast.AST
     tensor: torch.Tensor
     value: torch.Tensor

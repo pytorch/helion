@@ -86,6 +86,10 @@ _A = TypeVar("_A", bound=ast.AST)
 # sibling axes that the atomic logically covers.
 HELION_ATOMIC_INDEXED_AXES_ATTR = "_helion_atomic_indexed_axes"
 
+# A loop that copies a row into an array of the thread's own registers and writes
+# nothing else (``scan_ops.cute_reread``).  ``lane_loops.row_copies`` places it.
+HELION_ROW_COPY_ATTR = "_helion_row_copy"
+
 
 # --------------------------------------------------------------------------
 # Names

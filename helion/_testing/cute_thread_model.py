@@ -325,6 +325,14 @@ def execute_thread_program(
             stored.setdefault(key, []).append(float(value))
             storage[offset] = value
 
+    class TensorArgument:
+        def __init__(self, tensor: torch.Tensor) -> None:
+            self.tensor, self.iterator = tensor, Pointer(tensor)
+            self.layout = SimpleNamespace(stride=tensor.stride())
+
+        def __getitem__(self, index: tuple[int, ...]) -> object:
+            return self.tensor[index].item()
+
     def atomic_add(pointer: Pointer, *, val: float, sem: str) -> float:
         old = pointer.load()
         pointer.store(old + val)
@@ -338,11 +346,7 @@ def execute_thread_program(
     ) -> None:
         launches.append((tuple(grid), tuple(block)))
         args = [
-            SimpleNamespace(
-                iterator=Pointer(arg), layout=SimpleNamespace(stride=arg.stride())
-            )
-            if isinstance(arg, torch.Tensor)
-            else arg
+            TensorArgument(arg) if isinstance(arg, torch.Tensor) else arg
             for arg in arguments
         ]
         ctas = list(itertools.product(*(range(size) for size in grid)))
@@ -401,6 +405,11 @@ def execute_thread_program(
                 atomic_add=atomic_add,
             ),
             crd2idx=lambda place, layout: sum(map(operator.mul, place, layout.stride)),
+            # A thread's own array of one dimension, which starts with zeros here.
+            make_rmem_tensor=lambda size, dtype: (
+                [dtype(0)]
+                * operator.index(*size if isinstance(size, tuple) else [size])
+            ),
         ),
         "_default_cute_launcher": launcher,
         "_grouped_reduce": _grouped_reduce,

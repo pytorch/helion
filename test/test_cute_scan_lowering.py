@@ -7,6 +7,7 @@ register / warp-shuffle scan shapes documented in ``cute/scan_ops.py``.
 from __future__ import annotations
 
 import ast
+import math
 import re
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -14,6 +15,7 @@ from typing import Any
 from typing import cast
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 import torch
 
@@ -28,6 +30,8 @@ from helion._compiler.cute.lane_loops.markers import _lane_loop_extent
 from helion._compiler.cute.lane_loops.markers import _reverse_lane_loop_iter
 from helion._compiler.cute.lane_loops.markers import _static_lane_loop_extent
 from helion._compiler.cute.lane_loops.placement import place_kept_lane_loops
+from helion._compiler.cute.state import cute_env_state
+from helion._compiler.tile_dependency import kernel_evaluator
 from helion._testing import patch_cute_mma_support
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_reverse_scan_kernels import (
@@ -54,12 +58,29 @@ from helion._testing.cute_reverse_scan_kernels import (
 from helion._testing.cute_reverse_scan_kernels import (
     root_reverse_row_scan_with_column_counts,
 )
+from helion._testing.cute_stored_row_kernels import clear_ahead_of_a_cumsum
+from helion._testing.cute_stored_row_kernels import clear_ahead_of_a_sort
+from helion._testing.cute_stored_row_kernels import clear_ahead_of_a_top_1
+from helion._testing.cute_stored_row_kernels import cumsum_beside_a_gathered_row
+from helion._testing.cute_stored_row_kernels import cumsum_in_place
+from helion._testing.cute_stored_row_kernels import sort_in_a_branch
+from helion._testing.cute_stored_row_kernels import sort_in_place
+from helion._testing.cute_stored_row_kernels import sort_into_a_view
+from helion._testing.cute_stored_row_kernels import sort_into_the_next_columns
+from helion._testing.cute_stored_row_kernels import sort_later_rows
+from helion._testing.cute_stored_row_kernels import stored_row_results
+from helion._testing.cute_thread_model import execute_thread_program
 from helion._testing.cute_thread_simulator import execute_pointwise_thread_program
+from helion.autotuner.aot_cache import AOTAutotuneCache
 import helion.language as hl
+from helion.language import memory_ops
+from helion.runtime.ref_mode import RefMode
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Iterator
+
+    from torch.fx import Node
 
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
 CPU_DEVICE = torch.device("cpu")
@@ -338,10 +359,14 @@ def _kernel_body(code: str) -> str:
 
 
 def _generated(
-    fn: Callable[..., torch.Tensor], args: tuple[object, ...], **overrides: Any
+    fn: Callable[..., torch.Tensor | None],
+    args: tuple[object, ...],
+    *,
+    static_shapes: bool = True,
+    **overrides: Any,
 ) -> str:
     """The module generated for ``fn`` at its default config with ``overrides``."""
-    kernel = helion.kernel(fn, backend="cute", static_shapes=True)
+    kernel = helion.kernel(fn, backend="cute", static_shapes=static_shapes)
     bound = kernel.bind(args)
     config = bound.config_spec.default_config()
     if overrides:
@@ -505,6 +530,2081 @@ def test_blocked_multi_element_thread_split_keeps_serial_fallback() -> None:
     )
     assert _SERIAL_RESCAN in body
     assert "shuffle_sync" not in body
+
+
+def _permuted_rows(columns: int = 16) -> torch.Tensor:
+    generator = torch.Generator().manual_seed(0)
+    return torch.stack(
+        [torch.randperm(columns, generator=generator) + 1.0 for _ in range(4)]
+    )
+
+
+@pytest.mark.parametrize(
+    ("kernel", "threads", "copied"),
+    [
+        # A thread stores the elements of its first lane before it ranks the row
+        # for its second one, unless it has one lane.
+        (sort_in_place, 4, True),
+        (sort_in_place, 16, False),
+        (sort_into_a_view, 4, True),
+        (sort_into_the_next_columns, 4, True),
+        (sort_into_the_next_columns, 16, False),
+        # The copy stands ahead of the branch, and reads no row behind the last.
+        (sort_in_a_branch, 4, True),
+        (sort_later_rows, 4, True),
+        # A store between the load and the sort, for one lane too.
+        (clear_ahead_of_a_sort, 16, True),
+    ],
+)
+def test_a_sort_reads_its_row_as_it_was_loaded(
+    kernel: Callable[..., None], threads: int, copied: bool
+) -> None:
+    x = _permuted_rows()
+    out = torch.zeros_like(x)
+    expected = stored_row_results(kernel, x)
+    code = _generated(kernel, (x, out), block_sizes=[1], num_threads=[1, threads])
+    execute_thread_program(code, (x, out))
+    assert torch.equal(x, expected[0]) and torch.equal(out, expected[1])
+    assert ("reread_row" in code) is copied
+
+
+def test_a_top_k_of_one_element_keeps_the_loaded_value() -> None:
+    x = _permuted_rows()
+    out = torch.zeros_like(x)
+    expected = stored_row_results(clear_ahead_of_a_top_1, x)
+    code = _generated(
+        clear_ahead_of_a_top_1, (x, out), block_sizes=[1], num_threads=[1]
+    )
+    execute_thread_program(code, (x, out))
+    assert torch.equal(x, expected[0]) and torch.equal(out, expected[1])
+
+
+@pytest.mark.parametrize("kernel", [cumsum_in_place, clear_ahead_of_a_cumsum])
+def test_the_serial_scan_reads_its_row_as_it_was_loaded(
+    kernel: Callable[..., None],
+) -> None:
+    x = _permuted_rows()
+    out = torch.zeros_like(x)
+    expected = stored_row_results(kernel, x)
+    code = _generated(
+        kernel,
+        (x, out),
+        block_sizes=[1, 16],
+        num_threads=[1, 4],
+        cute_lane_layouts=["blocked", "blocked"],
+    )
+    execute_thread_program(code, (x, out))
+    assert torch.equal(x, expected[0]) and torch.equal(out, expected[1])
+    assert _SERIAL_RESCAN in code and "reread_row" in code
+
+
+def test_the_copy_of_a_row_stands_where_a_packet_took_the_statement_ahead() -> None:
+    # The packet of ``source`` takes the load of its row index, the last
+    # statement ahead of the scanned load, out of the loop over its lanes.
+    code = _generated(
+        cumsum_beside_a_gathered_row,
+        (torch.zeros(4, 64), torch.zeros(4, 64)),
+        block_sizes=[1, 64],
+        num_threads=[1, 16],
+        cute_vector_widths=[1, 4],
+    )
+    assert "reread_row" in code
+
+
+def _clear_behind_a_top_3(x: torch.Tensor, out: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        out[row, :3], _ = torch.topk(x[row, :], 3, dim=-1)
+        x[row, :] = 0
+
+
+def _clear_behind_a_top_1_and_a_reverse_scan(
+    x: torch.Tensor, out: torch.Tensor
+) -> None:
+    source = x.clone()
+    for row in hl.tile(x.size(0)):
+        out[row, :1], _ = torch.topk(x[row, :], 1, dim=-1)
+        x[row, :] = hl.cumsum(source[row, :], dim=1, reverse=True)
+
+
+def _top_1_in_place_and_a_reverse_scan(x: torch.Tensor, out: torch.Tensor) -> None:
+    source = x + 0.5
+    for row in hl.tile(x.size(0)):
+        x[row, :1], _ = torch.topk(x[row, :], 1, dim=-1)
+        whole = source[row, :].int().float()
+        out[row, :] = hl.cumsum(whole, dim=1, reverse=True)
+
+
+def test_a_reverse_scan_behind_a_top_1_turns_the_lanes() -> None:
+    # It runs the lanes from the last one on.  With the lanes held in their order for
+    # the top-1, each element of a thread would read all of ``source`` again.
+    x = _permuted_rows()
+    out = torch.zeros_like(x)
+    expected = x.flip(-1).cumsum(-1).flip(-1)
+    code = _generated(
+        _top_1_in_place_and_a_reverse_scan,
+        (x, out),
+        block_sizes=[1],
+        num_threads=[1, 1],
+    )
+    execute_thread_program(code, (x, out))
+    assert torch.equal(out, expected) and _SERIAL_RESCAN not in code
+    # Only the lane that holds the top-1 stores to the row, so it may come last.
+    assert "range(15, -1, -1)" in code and "reread_row" not in code
+
+
+def _top_1_in_place_of_each_slice_and_a_reverse_scan(
+    x: torch.Tensor, z: torch.Tensor, scale: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        factor = scale[row, :]
+        x[row, :, :1], _ = torch.topk(x[row, :, :], 1, dim=-1)
+        back = hl.cumsum(z[row, :, :], dim=2, reverse=True)
+        out[row, :, :] = back * factor[:, None, :]
+
+
+def _top_1_in_place_in_a_branch_and_a_reverse_scan(
+    x: torch.Tensor, z: torch.Tensor, scale: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0) - 1):
+        if scale[0, 0] == 0:
+            x[row + 1, :1], _ = torch.topk(x[row + 1, :], 1, dim=-1)
+        out[row, :] = hl.cumsum(z[row, :], dim=1, reverse=True)
+
+
+@pytest.mark.parametrize(
+    ("kernel", "shape", "static_shapes"),
+    [
+        (_top_1_in_place_of_each_slice_and_a_reverse_scan, (4, 3, 16), False),
+        (_top_1_in_place_in_a_branch_and_a_reverse_scan, (4, 16), True),
+    ],
+)
+def test_a_top_1_in_place_needs_no_copy_in_either_order(
+    kernel: Callable[..., None], shape: tuple[int, ...], static_shapes: bool
+) -> None:
+    # The copy would have no place in these.
+    x = torch.stack([torch.randperm(16) + 1.0 for _ in range(math.prod(shape) // 16)])
+    x, z = x.view(shape), torch.arange(math.prod(shape)).view(shape) % 5 + 1.0
+    scale, out = torch.arange(64.0).view(4, 16), torch.zeros(shape)
+    args = (x, z, scale, out)
+    top, back = x.amax(-1), z.flip(-1).cumsum(-1).flip(-1)
+    code = _generated(
+        kernel,
+        args,
+        static_shapes=static_shapes,
+        block_sizes=[1],
+        num_threads=[1] * len(shape),
+    )
+    execute_thread_program(code, args)
+    assert "range(15, -1, -1)" in code and "reread_row" not in code
+    if kernel is _top_1_in_place_of_each_slice_and_a_reverse_scan:
+        assert torch.equal(x[..., 0], top) and torch.equal(out, back * scale[:, None])
+    else:
+        assert torch.equal(x[1:, 0], top[1:]) and torch.equal(out[:-1], back[:-1])
+
+
+def _clear_behind_a_top_1_and_a_scan_of_the_rows(
+    x: torch.Tensor, out: torch.Tensor
+) -> None:
+    source = x.clone()
+    for row in hl.tile(x.size(0)):
+        out[row, :1], _ = torch.topk(x[row, :], 1, dim=-1)
+        x[row, :] = hl.cumsum(source[row, :], dim=0, reverse=True)
+
+
+def _clear_behind_a_top_1_and_a_reverse_scan_of_a_sorted_row(
+    x: torch.Tensor, out: torch.Tensor
+) -> None:
+    source = x.clone()
+    for row in hl.tile(x.size(0)):
+        for column in hl.tile(x.size(1)):
+            out[row, :1], _ = torch.topk(x[row, column], 1, dim=-1)
+            ordered, _ = torch.sort(source[row, column], dim=-1)
+            x[row, column] = hl.cumsum(ordered, dim=1, reverse=True)
+
+
+def _clear_behind_a_top_1_and_a_reverse_scan_of_one_column(
+    x: torch.Tensor, out: torch.Tensor
+) -> None:
+    source = x[:, 5:6].clone()
+    for row in hl.tile(x.size(0)):
+        out[row, :1], _ = torch.topk(x[row, :], 1, dim=-1)
+        x[row, :] = 0
+        out[row, 1:2] = hl.cumsum(source[row, :], dim=1, reverse=True)
+
+
+def _clear_behind_a_top_3_of_a_tile(x: torch.Tensor, out: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        for column in hl.tile(x.size(1)):
+            out[row, :3], _ = torch.topk(x[row, column], 3, dim=-1)
+            x[row, column] = 0
+
+
+@pytest.mark.parametrize(
+    ("kernel", "k", "blocks", "threads", "copied"),
+    [
+        # The first lanes of four threads hold the first four elements, and the
+        # later ones pick none, whatever they read.
+        (_clear_behind_a_top_3, 3, [1], 4, False),
+        (_clear_behind_a_top_3, 3, [1], 2, True),
+        # A tile gives each thread neighbors.
+        (_clear_behind_a_top_3_of_a_tile, 3, [1, 16], 4, True),
+        # The scan runs the lanes from the last one on.
+        (_clear_behind_a_top_1_and_a_reverse_scan, 1, [1], 1, True),
+        # These do not: they run along the rows, along one element, and by reading the
+        # sorted row again for each lane.
+        (_clear_behind_a_top_1_and_a_scan_of_the_rows, 1, [1], 1, False),
+        (_clear_behind_a_top_1_and_a_reverse_scan_of_one_column, 1, [1], 1, False),
+        (
+            _clear_behind_a_top_1_and_a_reverse_scan_of_a_sorted_row,
+            1,
+            [1, 16],
+            1,
+            False,
+        ),
+    ],
+)
+def test_a_top_k_that_the_first_lanes_hold_reads_memory_again(
+    kernel: Callable[..., None], k: int, blocks: list[int], threads: int, copied: bool
+) -> None:
+    x = _permuted_rows()
+    out = torch.zeros_like(x)
+    expected = x.topk(k, -1).values
+    code = _generated(kernel, (x, out), block_sizes=blocks, num_threads=[1, threads])
+    execute_thread_program(code, (x, out))
+    assert torch.equal(out[:, :k], expected)
+    assert ("reread_row" in code) is copied
+
+
+def _store_ahead_of_a_sort(x: torch.Tensor, out: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        x[row, :] = x[row, :] + 1
+        out[row, :], _ = torch.sort(x[row, :], dim=-1)
+
+
+def _store_ahead_of_a_top_3(x: torch.Tensor, out: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        x[row, :] = x[row, :] + 1
+        out[row, :3], _ = torch.topk(x[row, :], 3, dim=-1)
+
+
+def _store_ahead_of_a_sort_in_a_branch(x: torch.Tensor, out: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        if out[0, 0] == 0:
+            x[row, :] = x[row, :] + 1
+            x[row, :], _ = torch.sort(x[row, :], dim=-1)
+
+
+def _store_through_a_view_ahead_of_a_sort(x: torch.Tensor, out: torch.Tensor) -> None:
+    left, right = x[:, :-1], x[:, 1:]
+    for row in hl.tile(x.size(0)):
+        right[row, :] = 5
+        if row.begin >= 0:
+            if out[0, 0] == 0:
+                out[row, 1:], _ = torch.sort(left[row, :], dim=-1)
+
+
+def _sort_a_row_named_in_a_branch(x: torch.Tensor, out: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0) - 1):
+        if out[0, 0] == 0:
+            x[row + 1, :], _ = torch.sort(x[row + 1, :], dim=-1)
+
+
+@pytest.mark.parametrize(
+    "kernel",
+    [
+        _store_ahead_of_a_sort,
+        _store_ahead_of_a_top_3,
+        _store_ahead_of_a_sort_in_a_branch,
+        _store_through_a_view_ahead_of_a_sort,
+        _sort_a_row_named_in_a_branch,
+    ],
+)
+def test_a_row_without_a_place_for_its_copy_needs_one_lane_to_a_thread(
+    kernel: Callable[..., None],
+) -> None:
+    # The copy belongs behind the stores of all lanes, inside their loop, or
+    # behind the row's index, inside the branch.
+    x = _permuted_rows()
+    out = torch.zeros_like(x)
+    expected = x.clone(), out.clone()
+    helion.kernel(kernel, ref_mode=RefMode.EAGER)(*expected)
+    with pytest.raises(helion.exc.BackendUnsupported, match="would repeat"):
+        _generated(kernel, (x, out), block_sizes=[1], num_threads=[1, 4])
+    code = _generated(kernel, (x, out), block_sizes=[1], num_threads=[1, 16])
+    execute_thread_program(code, (x, out))
+    assert torch.equal(x, expected[0]) and torch.equal(out, expected[1])
+
+
+def _sort_beside_a_store(x: torch.Tensor, out: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        x[row, 8:] = 0
+        out[row, :8], _ = torch.sort(x[row, :8], dim=-1)
+
+
+def _sort_beside_every_second_column(x: torch.Tensor, out: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        x[row, 1::2] = 0
+        out[row, :8], _ = torch.sort(x[row, ::2], dim=-1)
+
+
+def _sort_beside_later_steps(x: torch.Tensor, out: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        x[row, 8::2] = 0
+        out[row, :4], _ = torch.sort(x[row, :8:2], dim=-1)
+
+
+def _sort_the_even_columns(x: torch.Tensor, out: torch.Tensor) -> None:
+    even, odd = x[:, ::2], x[:, 1::2]
+    for row in hl.tile(x.size(0)):
+        odd[row, :] = 0
+        out[row, :8], _ = torch.sort(even[row, :], dim=-1)
+
+
+def _sort_beside_a_later_tile(x: torch.Tensor, out: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        for column in hl.tile(8):
+            x[row, column + 8] = 0
+            out[row, column], _ = torch.sort(x[row, column], dim=-1)
+
+
+def _sort_the_left_half(x: torch.Tensor, out: torch.Tensor) -> None:
+    left, middle = x[:, :8], x[:, 8:12]
+    for row in hl.tile(x.size(0)):
+        middle[row, :] = 0
+        out[row, :8], _ = torch.sort(left[row, :], dim=-1)
+
+
+def _sort_the_right_half(x: torch.Tensor, out: torch.Tensor) -> None:
+    left, right = x[:, :8], x[:, 8:]
+    for row in hl.tile(x.size(0)):
+        left[row, :] = 0
+        out[row, 8:], _ = torch.sort(right[row, :], dim=-1)
+
+
+# Each kernel is another step of the proof, which compares symbols with dynamic shapes.
+@pytest.mark.parametrize("static_shapes", [True, False])
+@pytest.mark.parametrize(
+    ("kernel", "blocks"),
+    [
+        (_sort_beside_a_store, [1]),
+        (_sort_beside_every_second_column, [1]),
+        (_sort_beside_later_steps, [1]),
+        (_sort_the_even_columns, [1]),
+        (_sort_beside_a_later_tile, [1, 8]),
+        (_sort_the_left_half, [1]),
+        (_sort_the_right_half, [1]),
+    ],
+)
+def test_a_store_beside_the_sorted_elements_needs_no_copy_of_them(
+    kernel: Callable[..., None], blocks: list[int], static_shapes: bool
+) -> None:
+    x = _permuted_rows()
+    out = torch.zeros_like(x)
+    half = slice(8, 16) if kernel is _sort_the_right_half else slice(0, 8)
+    loaded = x[:, half]
+    if kernel in (_sort_beside_every_second_column, _sort_the_even_columns):
+        loaded = x[:, ::2]
+    elif kernel is _sort_beside_later_steps:
+        half, loaded = slice(0, 4), x[:, :8:2]
+    expected = loaded.sort(-1).values
+    bound = helion.kernel(kernel, backend="cute", static_shapes=static_shapes).bind(
+        (x, out)
+    )
+    code = bound.to_code(helion.Config(block_sizes=blocks, num_threads=[1, 2]))
+    execute_thread_program(code, (x, out))
+    assert torch.equal(out[:, half], expected) and "reread_row" not in code
+
+
+@pytest.mark.parametrize("rows", [1, 2])
+def test_every_second_column_of_padded_rows(rows: int) -> None:
+    # The rows are 17 columns apart: the odd columns miss the even ones of each row, for
+    # no row reaches the next one.
+    x, out = torch.arange(68.0).view(4, 17)[:, :16], torch.zeros(4, 16)
+    expected = x[:, ::2].clone()
+    code = _generated(
+        _sort_the_even_columns, (x, out), block_sizes=[rows], num_threads=[1, 2]
+    )
+    execute_thread_program(code, (x, out))
+    assert torch.equal(out[:, :8], expected) and "reread_row" not in code
+
+
+def _sort_the_first_heads(x: torch.Tensor, out: torch.Tensor) -> None:
+    left, right = x[:, :2], x[:, 2:]
+    for row, head in hl.tile([x.size(0), 2]):
+        right[row, head, :] = 0
+        out[row, head, :], _ = torch.sort(left[row, head, :], dim=-1)
+
+
+def test_a_tensor_that_is_split_along_a_middle_dimension() -> None:
+    # (With static shapes this kernel takes another sort, in shared memory.)
+    x, out = torch.arange(128.0).flip(0).view(2, 4, 16), torch.zeros(2, 2, 16)
+    expected = x[:, :2].sort(-1).values
+    bound = helion.kernel(
+        _sort_the_first_heads, backend="cute", static_shapes=False
+    ).bind((x, out))
+    code = bound.to_code(helion.Config(block_sizes=[1, 1], num_threads=[1, 1, 2]))
+    execute_thread_program(code, (x, out))
+    assert torch.equal(out, expected) and "reread_row" not in code
+    assert not x[:, 2:].any()
+
+
+def _sort_behind_a_store_from_the_end(x: torch.Tensor, out: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        loaded = x[row.begin, :]
+        x[row.begin - 4, :] = 0  # the same one of four rows
+        out[row.begin, :], _ = torch.sort(loaded, dim=-1)
+
+
+def _sort_behind_a_store_to_a_window(x: torch.Tensor, out: torch.Tensor) -> None:
+    windows = x.view(-1).unfold(0, 16, 8)
+    for row in hl.tile(windows.size(0) - 1):
+        loaded = windows[row, 8:]
+        windows[row + 1, :8] = 0  # the same elements
+        out[row, :8], _ = torch.sort(loaded, dim=-1)
+
+
+def _sort_behind_a_store_to_every_fourth(x: torch.Tensor, out: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        loaded = x[row, ::2]
+        x[row, ::4] = 0
+        out[row, :8], _ = torch.sort(loaded, dim=-1)
+
+
+@pytest.mark.parametrize("static_shapes", [True, False])
+@pytest.mark.parametrize(
+    "kernel",
+    [
+        _sort_behind_a_store_from_the_end,
+        _sort_behind_a_store_to_a_window,
+        _sort_behind_a_store_to_every_fourth,
+    ],
+)
+def test_a_store_to_the_sorted_elements_by_other_indices(
+    kernel: Callable[..., None], static_shapes: bool
+) -> None:
+    x, out = _permuted_rows(), torch.zeros(6, 16)
+    bound = helion.kernel(kernel, backend="cute", static_shapes=static_shapes).bind(
+        (x, out)
+    )
+    code = bound.to_code(helion.Config(block_sizes=[1], num_threads=[1, 1]))
+    assert "reread_row" in code
+    if not static_shapes:
+        return
+    # On one thread: nothing orders the threads of the windows
+    # (KNOWN_GAPS.md, cute-ranked-row-beside-a-store-through-another-name).
+    if kernel is _sort_behind_a_store_from_the_end:
+        expected = x.sort(-1).values
+    elif kernel is _sort_behind_a_store_to_every_fourth:
+        expected = x[:, ::2].sort(-1).values
+    else:
+        expected = x.view(-1).unfold(0, 16, 8)[:6, 8:].sort(-1).values
+    execute_thread_program(code, (x, out))
+    assert torch.equal(out[: len(expected), : expected.size(1)], expected)
+
+
+def _sort_into(x: torch.Tensor, out: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        out[row, :], _ = torch.sort(x[row, :], dim=-1)
+
+
+def test_a_store_to_a_second_slice_asks_for_no_copy() -> None:
+    # Two slices of one buffer may overlap for all that the trace knows.  Nothing would
+    # order a copy and the stores of other threads through the other name.
+    both = torch.stack([_permuted_rows(), torch.zeros(4, 16)])
+    expected = both[0].sort(-1).values
+    code = _generated(
+        _sort_into, (both[0], both[1]), block_sizes=[1], num_threads=[1, 4]
+    )
+    execute_thread_program(code, (both[0], both[1]))
+    assert torch.equal(both[1], expected) and "reread_row" not in code
+
+
+def _store_by_another_name_ahead_of_a_sort(
+    x: torch.Tensor, same: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        same[row, :] = x[row, :] + 1
+        out[row, :], _ = torch.sort(x[row, :], dim=-1)
+
+
+def test_a_store_by_another_name_ahead_of_the_load_is_read_again() -> None:
+    # A copy would move ahead of the store, which has another name, and keep the old row.
+    x, out = torch.arange(64.0).view(4, 16), torch.zeros(4, 16)
+    expected = x + 1
+    code = _generated(
+        _store_by_another_name_ahead_of_a_sort,
+        (x, x, out),
+        block_sizes=[1],
+        num_threads=[1, 1],
+    )
+    execute_thread_program(code, (x, x, out))
+    assert torch.equal(out, expected) and "reread_row" not in code
+
+
+def _sort_in_place_behind_a_store_by_another_name(
+    x: torch.Tensor, same: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        same[row, :] = 0
+        x[row, :], _ = torch.sort(x[row, :], dim=-1)
+
+
+def test_a_sort_in_place_behind_a_store_by_another_name() -> None:
+    # It needs the copy, which would move ahead of the store.
+    x = torch.arange(64.0).view(4, 16)
+    kernel = _sort_in_place_behind_a_store_by_another_name
+    with pytest.raises(helion.exc.BackendUnsupported, match="may have the same memory"):
+        _generated(kernel, (x, x), block_sizes=[1], num_threads=[1, 1])
+    code = _generated(kernel, (x, x), block_sizes=[1], num_threads=[1, 16])
+    execute_thread_program(code, (x, x))
+    assert torch.equal(x, torch.zeros(4, 16))
+    # Two tensors with memory of their own.
+    x, other = _permuted_rows(), torch.ones(4, 16)
+    expected = x.sort(-1).values
+    code = _generated(kernel, (x, other), block_sizes=[1], num_threads=[1, 1])
+    execute_thread_program(code, (x, other))
+    assert torch.equal(x, expected) and torch.equal(other, torch.zeros(4, 16))
+
+
+def _clear_by_two_names_in_a_branch(
+    x: torch.Tensor, same: torch.Tensor, flag: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        if flag[0] == 0:
+            same[row, :] = 0
+            loaded = x[row, :]
+            x[row, :] = 1
+            out[row, :], _ = torch.sort(loaded, dim=-1)
+
+
+@pytest.mark.parametrize("threads", [1, 16])
+def test_a_copy_behind_a_store_by_another_name_is_refused(threads: int) -> None:
+    # No barrier stands between the store of one thread and the copy of another.
+    x = _permuted_rows()
+    kernel, args = _clear_by_two_names_in_a_branch, (torch.zeros(1), torch.ones(4, 16))
+    config = {"block_sizes": [1], "num_threads": [1, threads]}
+    with pytest.raises(helion.exc.BackendUnsupported, match="may have the same memory"):
+        _generated(kernel, (x, x, *args), **config)
+    # Two tensors with memory of their own.
+    expected = x.sort(-1).values
+    code = _generated(kernel, (x, torch.ones(4, 16), *args), **config)
+    execute_thread_program(code, (x, torch.ones(4, 16), *args))
+    assert torch.equal(args[1], expected) and "reread_row" in code
+
+
+def _store_by_another_name_behind_the_load(
+    x: torch.Tensor, same: torch.Tensor, source: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        loaded = x[row, :]
+        same[row, :] = 0
+        x[row, :] = source[row, :]
+        out[row, :], _ = torch.sort(loaded, dim=-1)
+
+
+def test_a_copy_ahead_of_a_store_by_another_name_is_refused() -> None:
+    # Nor does a barrier stand between the copy and a store behind the load.
+    x = _permuted_rows()
+    with pytest.raises(helion.exc.BackendUnsupported, match="may have the same memory"):
+        _generated(
+            _store_by_another_name_behind_the_load,
+            (x, x, x.clone(), torch.zeros(4, 16)),
+            block_sizes=[1],
+            num_threads=[1, 16],
+        )
+
+
+def _sort_beside_a_sum(x: torch.Tensor, scale: torch.Tensor, y: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        factor = scale[row, :]
+        value, _ = torch.sort(x[row, :], dim=-1)
+        x[row, :] = value * factor + y[row, :].sum(-1, keepdim=True)
+
+
+def _sort_a_stored_row_beside_a_sum(
+    x: torch.Tensor, scale: torch.Tensor, y: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        factor = scale[row, :]
+        x[row, :] = x[row, :] + 1
+        value, _ = torch.sort(x[row, :], dim=-1)
+        x[row, :] = value * factor + y[row, :].sum(-1, keepdim=True)
+
+
+def _sort_and_scan_beside_a_sum(
+    x: torch.Tensor, scale: torch.Tensor, y: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        value, _ = torch.sort(x[row, :], dim=-1)
+        factor = hl.cumsum(scale[row, :], dim=1)
+        x[row, :] = value * factor + y[row, :].sum(-1, keepdim=True)
+        scale[row, :] = factor
+
+
+@pytest.mark.parametrize(
+    ("kernel", "threads", "y_columns", "copies"),
+    [
+        # The loop of the sum stands in that over the row, which would copy the row
+        # again for each of its elements.
+        (_sort_beside_a_sum, [1, 1, 1], 8, 1),
+        # One loop adds up and one stores: the copy stands ahead of both.
+        (_sort_beside_a_sum, [1, 1], 16, 1),
+        (_sort_and_scan_beside_a_sum, [1, 1, 1], 8, 2),
+    ],
+)
+def test_a_copy_beside_a_sum_stands_ahead_of_the_stores_to_its_row(
+    kernel: Callable[..., None], threads: list[int], y_columns: int, copies: int
+) -> None:
+    x, scale = _permuted_rows(), torch.arange(64.0).view(4, 16) % 3 + 1
+    y = torch.arange(4.0 * y_columns).view(4, y_columns)
+    factor = scale.clone() if copies == 1 else scale.cumsum(1)
+    expected = x.sort(-1).values * factor + y.sum(-1, keepdim=True)
+    code = _generated(kernel, (x, scale, y), block_sizes=[1], num_threads=threads)
+    execute_thread_program(code, (x, scale, y))
+    assert torch.equal(x, expected) and torch.equal(scale, factor)
+    assert code.count("= cute.make_rmem_tensor(") == copies
+
+
+def test_a_copy_beside_a_sum_leaves_a_loop_that_stores_in_packets() -> None:
+    # The loop collects the row, and the packets are stored behind it: the row was right
+    # without a copy too.
+    code = _generated(
+        _sort_beside_a_sum,
+        (_permuted_rows(), torch.ones(4, 16), torch.ones(4, 16)),
+        block_sizes=[1],
+        num_threads=[1, 1],
+        cute_vector_widths=[4, 4],
+    )
+    copied = code.index("for reread_i in")
+    collected = code.index("for synthetic_lane_1 in", copied)
+    assert collected < code.index("_cute_store_u32_vec(x.iterator")
+
+
+def _sort_in_a_branch_beside_a_sum(
+    x: torch.Tensor, scale: torch.Tensor, y: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0), block_size=1):
+        if row.begin == 0:
+            value, _ = torch.sort(x[row, :], dim=-1)
+            x[row, :] = value
+        else:
+            scale[row, 0] = y[row, :].sum(-1)
+
+
+def test_a_copy_leaves_the_loop_of_a_branch_without_the_sum() -> None:
+    # One loop runs over the elements of both rows.  It was cloned into both branches.
+    x, total, y = _permuted_rows(), torch.zeros(4, 16), torch.arange(64.0).view(4, 16)
+    expected = torch.cat((x[:1].sort(-1).values, x[1:]))
+    code = _generated(_sort_in_a_branch_beside_a_sum, (x, total, y), num_threads=[1])
+    execute_thread_program(code, (x, total, y))
+    assert torch.equal(x, expected) and "reread_row" in code
+    assert torch.equal(total[:, 0], y.sum(-1) * torch.tensor([0, 1, 1, 1]))
+
+
+def _sort_a_masked_row_beside_a_sum(
+    x: torch.Tensor, y: torch.Tensor, flag: torch.Tensor, stored: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        stored[row, 0] = 1
+        live = flag[row, 0] != 0
+        loaded = hl.load(x, [row, slice(None)], extra_mask=live[:, None])
+        value, _ = torch.sort(loaded, dim=-1)
+        x[row, :] = value + y[row, :].sum(-1, keepdim=True)
+
+
+def test_a_copy_beside_a_sum_takes_its_mask_along() -> None:
+    x, y = _permuted_rows(), torch.arange(64.0).view(4, 16)
+    flag = torch.tensor([[0.0], [1.0], [0.0], [2.0]])
+    kernel, args = _sort_a_masked_row_beside_a_sum, (x, y, flag, torch.zeros(4, 1))
+    config = helion.Config(block_sizes=[1], num_threads=[1, 1])
+    expected = x.sort(-1).values * (flag != 0) + y.sum(-1, keepdim=True)
+    bound = helion.kernel(kernel, backend="cute", static_shapes=True).bind(args)
+    code = bound.to_code(config)
+    execute_thread_program(code, args)
+    assert torch.equal(x, expected)
+    ahead = code[: code.index("for synthetic_lane_1 in")]
+    assert "for reread_i in" in ahead and "(flag.iterator" in ahead
+    # A store ahead of the mask that writes the flag stays ahead of both.
+    x = _permuted_rows()
+    expected = x.sort(-1).values + y.sum(-1, keepdim=True)
+    args = (x, y, flag, flag)
+    code = _generated(kernel, args, block_sizes=[1], num_threads=[1, 1])
+    execute_thread_program(code, args)
+    assert torch.equal(x, expected) and "reread_row" in code
+
+
+def _sort_a_masked_row_of_a_new_tensor(
+    y: torch.Tensor, flag: torch.Tensor, stored: torch.Tensor
+) -> torch.Tensor:
+    x = torch.ones_like(y)
+    for row in hl.tile(x.size(0)):
+        stored[row, 0] = 1
+        live = flag[row, 0] != 0
+        loaded = hl.load(x, [row, slice(None)], extra_mask=live[:, None])
+        value, _ = torch.sort(loaded, dim=-1)
+        x[row, :] = value + y[row, :].sum(-1, keepdim=True)
+    return x
+
+
+def test_a_mask_stays_behind_a_store_in_a_module_that_checks_no_call() -> None:
+    # No argument has the memory of the row, but two may have that of the flag.
+    y = torch.arange(64.0).view(4, 16)
+    args = (y, torch.zeros(4, 1), torch.zeros(4, 1))
+    kernel = helion.kernel(
+        _sort_a_masked_row_of_a_new_tensor, backend="cute", static_shapes=True
+    )
+    bound = kernel.bind(args)
+    config = helion.Config(block_sizes=[1], num_threads=[1, 1])
+    with bound.env.without_storage_facts():
+        code = bound.to_code(config)
+    flag = torch.zeros(4, 1)
+    result = execute_thread_program(code, (y, flag, flag)).result
+    assert "reread_row" in code and isinstance(result, torch.Tensor)
+    assert torch.equal(result, 1 + y.sum(-1, keepdim=True).expand(4, 16))
+
+
+def _sort_beside_a_sum_of_equal_numbers(x: torch.Tensor, scale: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        value, _ = torch.sort(x[row, :], dim=-1)
+        total = value.sum(-1, keepdim=True)
+        count = scale[row, 0][:, None].expand(-1, x.size(1)).sum(-1, keepdim=True)
+        x[row, :] = value * count + total
+
+
+def test_a_copy_leaves_the_loop_that_adds_up_its_row() -> None:
+    # The loop adds up both sums.  All that leaves it is the copy: one sum has the same
+    # addend for each element, and counts it 16 times.
+    x, scale = _permuted_rows(), torch.arange(64.0).view(4, 16)
+    expected = x.sort(-1).values * 16 * scale[:, :1] + x.sum(-1, keepdim=True)
+    code = _generated(
+        _sort_beside_a_sum_of_equal_numbers,
+        (x, scale),
+        block_sizes=[1],
+        num_threads=[1, 1],
+    )
+    execute_thread_program(code, (x, scale))
+    assert torch.equal(x, expected) and "reread_row" in code
+
+
+def _scan_rows_of_a_slice_backwards_beside_a_sum(
+    x: torch.Tensor, scale: torch.Tensor, y: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        factor = scale[row, :]
+        value = hl.cumsum(x[row, :, :], dim=2, reverse=True)
+        total = y[row, :].sum(-1)
+        x[row, :, :] = value * factor[:, None, :] + total[:, None, None]
+
+
+def _scan_rows_of_a_slice_backwards_twice_beside_a_sum(
+    x: torch.Tensor, scale: torch.Tensor, y: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        factor = scale[row, :]
+        value = hl.cumsum(x[row, :, :], dim=2, reverse=True)
+        value = value + hl.cumprod(x[row, :, :], dim=2, reverse=True)
+        total = y[row, :].sum(-1)
+        x[row, :, :] = value * factor[:, None, :] + total[:, None, None]
+
+
+@pytest.mark.parametrize(
+    ("kernel", "slices"),
+    [
+        (_scan_rows_of_a_slice_backwards_beside_a_sum, 3),
+        # More than a parallel scan could carry.
+        (_scan_rows_of_a_slice_backwards_beside_a_sum, 300),
+        (_scan_rows_of_a_slice_backwards_twice_beside_a_sum, 3),
+    ],
+)
+def test_a_reverse_scan_on_one_thread_needs_no_copy(
+    kernel: Callable[..., None], slices: int
+) -> None:
+    # Each element takes those behind it, and the loop stores from the first one on.
+    x = torch.arange(64.0 * slices).view(4, slices, 16) % 3
+    scale, y = torch.arange(64.0).view(4, 16) % 3, torch.arange(32.0).view(4, 8)
+    value = x.flip(2).cumsum(2).flip(2)
+    if kernel is _scan_rows_of_a_slice_backwards_twice_beside_a_sum:
+        value = value + x.flip(2).cumprod(2).flip(2)
+    expected = value * scale[:, None] + y.sum(-1)[:, None, None]
+    code = _generated(kernel, (x, scale, y), block_sizes=[1], num_threads=[1, 1, 1, 1])
+    execute_thread_program(code, (x, scale, y))
+    assert torch.equal(x, expected) and "reread_row" not in code
+
+
+def _scan_a_row_backwards_and_store_its_first_element(
+    x: torch.Tensor, y: torch.Tensor, out: torch.Tensor, first: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        value = hl.cumsum(x[row, :], dim=1, reverse=True)
+        value = value + y[row, :].sum(-1, keepdim=True)
+        out[row, :] = value
+        hl.store(x, [row, slice(None)], value, extra_mask=first[row, :] > 0)
+
+
+def test_a_reverse_scan_of_a_row_in_one_address_needs_the_copy() -> None:
+    # What the first lane stores is the whole row for the lanes behind it.
+    x, first = torch.ones(4, 1).expand(4, 16), torch.eye(1, 16).expand(4, 16)
+    out = torch.zeros(4, 16)
+    args = (x, torch.zeros(4, 16), out, first)
+    kernel = _scan_a_row_backwards_and_store_its_first_element
+    code = _generated(kernel, args, block_sizes=[1], num_threads=[1, 1])
+    execute_thread_program(code, args)
+    assert torch.equal(out, torch.arange(16.0, 0.0, -1.0).expand(4, 16))
+    assert torch.equal(x[:, 0], torch.full((4,), 16.0)) and "reread_row" in code
+
+
+def _scan_a_row_backwards_in_a_loop(x: torch.Tensor, weight: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        total = hl.zeros([row, 16])
+        for i in hl.grid(weight.size(0)):
+            total = total + hl.cumsum(x[row, :], dim=1, reverse=True) * weight[i]
+        x[row, :] = total
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+def test_a_reverse_scan_in_a_loop_ahead_of_the_store_needs_no_copy(
+    threads: int,
+) -> None:
+    # Each lane of a thread runs the loop, and stores its element behind it.
+    x, weight = _permuted_rows(), torch.tensor([1.0, 2.0])
+    expected = 3 * x.flip(1).cumsum(1).flip(1)
+    kernel, config = _scan_a_row_backwards_in_a_loop, {"num_threads": [1, threads]}
+    code = _generated(kernel, (x, weight), block_sizes=[1], **config)
+    execute_thread_program(code, (x, weight))
+    assert torch.equal(x, expected) and "reread_row" not in code
+
+
+def _scan_backwards_behind_a_scan_in_a_loop(
+    x: torch.Tensor, y: torch.Tensor, weight: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        total = hl.zeros([row, 16])
+        for i in hl.grid(weight.size(0)):
+            total = total + hl.cumsum(x[row, :16], dim=1, reverse=True) * weight[i]
+        x[row, 16:] = total
+        out[row, :] = hl.cumsum(y[row, :].int().float(), dim=1, reverse=True)
+
+
+def test_a_scan_of_what_no_store_reaches_leaves_the_lanes_to_others() -> None:
+    # The second scan runs the thread's lanes from the last one on.
+    x, y = torch.arange(128.0).view(4, 32) % 5, torch.full((4, 16), 1.5)
+    weight, out = torch.tensor([1.0, 2.0]), torch.zeros(4, 16)
+    expected = 3 * x[:, :16].flip(1).cumsum(1).flip(1)
+    code = _generated(
+        _scan_backwards_behind_a_scan_in_a_loop,
+        (x, y, weight, out),
+        block_sizes=[1],
+        num_threads=[1, 1],
+    )
+    execute_thread_program(code, (x, y, weight, out))
+    assert torch.equal(x[:, 16:], expected) and "reread_row" not in code
+    assert "range(15, -1, -1)" in code
+    assert torch.equal(out, torch.arange(16.0, 0.0, -1.0).expand(4, 16))
+
+
+def _scan_forward_behind_a_reverse_scan(x: torch.Tensor, z: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        back = hl.cumsum(z[row, :], dim=1, reverse=True)
+        x[row, :] = back + hl.cumsum(x[row, :], dim=1)
+
+
+def test_a_scan_forward_needs_no_copy_where_the_lanes_run_down() -> None:
+    # Each element takes those ahead of it, and the loop stores from the last one on.
+    x, z = _permuted_rows(), torch.arange(64.0).view(4, 16) % 3
+    expected = x.cumsum(1) + z.flip(1).cumsum(1).flip(1)
+    code = _generated(
+        _scan_forward_behind_a_reverse_scan,
+        (x, z),
+        block_sizes=[1],
+        num_threads=[1, 1],
+    )
+    execute_thread_program(code, (x, z))
+    assert torch.equal(x, expected) and "reread_row" not in code
+    assert "range(15, -1, -1)" in code
+
+
+def _rank_beside_a_reverse_scan(
+    x: torch.Tensor,
+    z: torch.Tensor,
+    scale: torch.Tensor,
+    y: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    for row in hl.tile(x.size(0)):
+        factor = scale[row, :]
+        out[row, :, :1], _ = torch.topk(x[row, :, :], 1, dim=-1)
+        value = hl.cumsum(z[row, :, :], dim=2, reverse=True)
+        total = y[row, :].sum(-1)
+        x[row, :, :] = value * factor[:, None, :] + total[:, None, None]
+
+
+def _rank_in_a_branch_beside_a_reverse_scan(
+    x: torch.Tensor,
+    z: torch.Tensor,
+    scale: torch.Tensor,
+    y: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    for row in hl.tile(x.size(0)):
+        factor = scale[row, :]
+        if row.block_size == 1:
+            out[row, :, :1], _ = torch.topk(x[row, :, :], 1, dim=-1)
+        value = hl.cumsum(z[row, :, :], dim=2, reverse=True)
+        total = y[row, :].sum(-1)
+        x[row, :, :] = value * factor[:, None, :] + total[:, None, None]
+
+
+@pytest.mark.parametrize(
+    "kernel", [_rank_beside_a_reverse_scan, _rank_in_a_branch_beside_a_reverse_scan]
+)
+def test_a_top_1_beside_a_reverse_scan_that_the_fallback_takes_needs_no_copy(
+    kernel: Callable[..., None],
+) -> None:
+    # The sum leaves the scan to the fallback, which runs the lanes upward.
+    x = torch.stack([torch.randperm(16) for _ in range(12)]).view(4, 3, 16).float()
+    z, scale = torch.arange(192.0).view(4, 3, 16) % 5, torch.arange(64.0).view(4, 16)
+    y, out = torch.arange(32.0).view(4, 8), torch.zeros(4, 3, 16)
+    expected = z.flip(2).cumsum(2).flip(2) * scale[:, None] + y.sum(-1)[:, None, None]
+    args = (x, z, scale, y, out)
+    code = _generated(
+        kernel,
+        args,
+        static_shapes=False,
+        block_sizes=[1],
+        num_threads=[1, 1, 1, 1],
+    )
+    execute_thread_program(code, args)
+    assert torch.equal(x, expected) and "reread_row" not in code
+    assert torch.equal(out[..., 0], torch.full((4, 3), 15.0))
+
+
+def _scan_backwards_in_a_loop_beside_a_sum(
+    x: torch.Tensor, y: torch.Tensor, weight: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        total = hl.zeros([row, 16])
+        for i in hl.grid(weight.size(0)):
+            total = total + hl.cumsum(x[row, :], dim=1, reverse=True) * weight[i]
+        back = hl.cumsum(y[row, :], dim=1, reverse=True)
+        out[row, :] = back + y[row, :].sum(-1, keepdim=True)
+        x[row, :] = total
+
+
+def test_two_reverse_scans_beside_a_sum_need_no_copy() -> None:
+    # The sum leaves the second scan to the fallback too.
+    x, y = _permuted_rows(), torch.arange(64.0).view(4, 16) % 5
+    weight, out = torch.tensor([1.0, 2.0]), torch.zeros(4, 16)
+    expected = 3 * x.flip(1).cumsum(1).flip(1)
+    code = _generated(
+        _scan_backwards_in_a_loop_beside_a_sum,
+        (x, y, weight, out),
+        block_sizes=[1],
+        num_threads=[1, 1],
+    )
+    execute_thread_program(code, (x, y, weight, out))
+    assert torch.equal(x, expected) and "reread_row" not in code
+    back = y.flip(1).cumsum(1).flip(1)
+    assert torch.equal(out, back + y.sum(-1, keepdim=True))
+
+
+def _rank_ahead_of_a_reverse_scan_in_a_while_loop(
+    x: torch.Tensor, z: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        out[row, :1], _ = torch.topk(x[row, :], 1, dim=-1)
+        total, step = hl.zeros([row, 16]), hl.full([], 0, dtype=torch.int32)
+        while step < 1:
+            total = total + hl.cumsum(z[row, :], dim=1, reverse=True)
+            step = step + 1
+        x[row, :] = total
+
+
+def test_a_top_1_ahead_of_a_scan_that_turns_the_lanes_gets_the_copy() -> None:
+    # The lane that holds the top-1 comes last, behind the stores of all others.  The
+    # kernel is generated again when the scan turns the loop.
+    x, z, out = _permuted_rows(), torch.arange(64.0).view(4, 16) % 3, torch.zeros(4, 16)
+    expected = z.flip(1).cumsum(1).flip(1)
+    bound = helion.kernel(
+        _rank_ahead_of_a_reverse_scan_in_a_while_loop,
+        backend="cute",
+        static_shapes=True,
+    ).bind((x, z, out))
+    config = helion.Config(block_sizes=[1], num_threads=[1, 1])
+    code = bound.to_code(config)
+    assert "range(15, -1, -1)" in code and "reread_row" in code
+    execute_thread_program(code, (x, z, out))
+    assert torch.equal(x, expected)
+    assert torch.equal(out[:, 0], torch.full((4,), 16.0))
+    assert not cute_env_state(bound.env).turned_lane_loops
+    assert bound.to_code(config) == code
+
+
+def _rank_a_stored_reverse_scan(
+    x: torch.Tensor, z: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        x[row, :] = hl.cumsum(z[row, :], dim=1, reverse=True)
+        out[row, :1], _ = torch.topk(x[row, :], 1, dim=-1)
+
+
+def _replace_and_rank_ahead_of_a_reverse_scan(
+    x: torch.Tensor, z: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        x[row, :] = z[row, :] * 2
+        out[row, :1], _ = torch.topk(x[row, :], 1, dim=-1)
+        z[row, :] = hl.cumsum(z[row, :], dim=1, reverse=True)
+
+
+def _rank_behind_another_top_1(
+    x: torch.Tensor, z: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        x[row, :1], _ = torch.topk(z[row, :], 1, dim=-1)
+        out[row, :1], _ = torch.topk(x[row, :], 1, dim=-1)
+
+
+def _rank_ahead_of_another_top_1(
+    x: torch.Tensor, z: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        out[row, :1], _ = torch.topk(x[row, :], 1, dim=-1)
+        z[row, :] = hl.cumsum(z[row, :], dim=1, reverse=True)
+        x[row, :1], _ = torch.topk(x[row, :], 1, dim=-1)
+
+
+@pytest.mark.parametrize(
+    ("kernel", "downward"),
+    [
+        # The lane that holds the top-1 comes last, behind the stores of all others.
+        (_rank_a_stored_reverse_scan, True),
+        # The same, but the scan that turns the lanes comes later.
+        (_replace_and_rank_ahead_of_a_reverse_scan, True),
+        # The same lane holds both, and no other one stores to the row.
+        (_rank_behind_another_top_1, False),
+        (_rank_ahead_of_another_top_1, True),
+    ],
+)
+def test_a_top_1_finds_what_the_lanes_ahead_of_it_stored(
+    kernel: Callable[..., None], downward: bool
+) -> None:
+    # ``out`` and ``x`` are slices of one buffer: a copy would be refused.
+    x, out = torch.stack((_permuted_rows(), torch.zeros(4, 16)))
+    z = _permuted_rows().flip(0) + 1
+    if kernel is _rank_a_stored_reverse_scan:
+        stored = z.flip(1).cumsum(1).flip(1)
+    elif kernel in (_rank_behind_another_top_1, _rank_ahead_of_another_top_1):
+        ranked = z if kernel is _rank_behind_another_top_1 else x
+        stored = torch.cat((ranked.amax(-1, keepdim=True), x[:, 1:]), -1)
+    else:
+        stored = z * 2
+    code = _generated(
+        kernel,
+        (x, z, out),
+        static_shapes=False,
+        block_sizes=[1],
+        num_threads=[1, 1],
+    )
+    execute_thread_program(code, (x, z, out))
+    assert ("range(15, -1, -1)" in code) == downward and "reread_row" not in code
+    assert torch.equal(x, stored) and torch.equal(out[:, 0], stored.amax(-1))
+
+
+def _rank_three_behind_a_top_1(
+    x: torch.Tensor, z: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        x[row, :1], _ = torch.topk(z[row, :], 1, dim=-1)
+        out[row, :3], _ = torch.topk(x[row, :], 3, dim=-1)
+
+
+def _sort_behind_a_top_1(x: torch.Tensor, z: torch.Tensor, out: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        x[row, :1], _ = torch.topk(z[row, :], 1, dim=-1)
+        out[row, :], _ = torch.sort(x[row, :], dim=-1)
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+@pytest.mark.parametrize("kernel", [_rank_three_behind_a_top_1, _sort_behind_a_top_1])
+def test_a_reader_behind_a_stored_top_1_needs_no_copy(
+    kernel: Callable[..., None], threads: int
+) -> None:
+    # The first lane stores the top-1 before it ranks the row.  A copy would have to
+    # stand behind that store.
+    x, z, out = _permuted_rows(), _permuted_rows().flip(0) + 1, torch.zeros(4, 16)
+    stored = torch.cat((z.amax(-1, keepdim=True), x[:, 1:]), -1)
+    code = _generated(
+        kernel,
+        (x, z, out),
+        static_shapes=False,
+        block_sizes=[1],
+        num_threads=[1, threads],
+    )
+    execute_thread_program(code, (x, z, out))
+    assert torch.equal(x, stored) and "reread_row" not in code
+    if kernel is _sort_behind_a_top_1:
+        assert torch.equal(out, stored.sort(-1).values)
+    else:
+        assert torch.equal(out[:, :3], stored.topk(3, dim=-1).values)
+
+
+def _clear_a_part_and_sort(x: torch.Tensor, out: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        x[row, :8] = 0
+        out[row, :], _ = torch.sort(x[row, :], dim=-1)
+
+
+def _sort_and_clear_a_column(x: torch.Tensor, out: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        out[row, :], _ = torch.sort(x[row, :], dim=-1)
+        x[row, 3] = 0
+
+
+@pytest.mark.parametrize(
+    ("kernel", "cleared", "num_threads"),
+    [
+        (_clear_a_part_and_sort, slice(0, 8), [1, 8, 1]),
+        (_clear_a_part_and_sort, slice(0, 8), [1, 8, 4]),
+        (_sort_and_clear_a_column, 3, [1, 1]),
+        (_sort_and_clear_a_column, 3, [1, 4]),
+    ],
+)
+def test_a_store_that_no_lane_owns_needs_no_copy(
+    kernel: Callable[..., None], cleared: slice | int, num_threads: list[int]
+) -> None:
+    # It stands ahead of the loop over the row's elements, or behind it.  ``x`` and
+    # ``out`` are slices of one buffer: a copy would be refused.
+    x, out = torch.stack((_permuted_rows(), torch.zeros(4, 16)))
+    stored = x.clone()
+    stored[:, cleared] = 0
+    ranked = stored if kernel is _clear_a_part_and_sort else x.clone()
+    code = _generated(kernel, (x, out), block_sizes=[1], num_threads=num_threads)
+    execute_thread_program(code, (x, out))
+    assert "reread_row" not in code
+    assert torch.equal(x, stored) and torch.equal(out, ranked.sort(-1).values)
+
+
+def _rank_in_place_beside_packets(
+    x: torch.Tensor, y: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        x[row, :1], _ = torch.topk(x[row, :], 1, dim=-1)
+        out[row, :] = y[row, :] * 2
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+def test_a_top_1_beside_packets_needs_no_copy(threads: int) -> None:
+    # Each thread has the row in packets of four.  The first lane of all stores the top-1,
+    # and no other lane picks one.  (The CPU thread model has no packets.)
+    code = _generated(
+        _rank_in_place_beside_packets,
+        (torch.zeros(4, 16), torch.zeros(4, 16), torch.zeros(4, 16)),
+        block_sizes=[1],
+        num_threads=[1, threads],
+        cute_vector_widths=[4, 1],
+    )
+    assert f"in cutlass.range_constexpr({16 // threads}):" in code
+    assert "_cute_store_u32_vec(out.iterator" in code and "reread_row" not in code
+
+
+def _scan_behind_a_top_1(x: torch.Tensor, y: torch.Tensor, out: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        x[row, :1], _ = torch.topk(y[row, :], 1, dim=-1)
+        out[row, :] = hl.cumsum(x[row, :], dim=1)
+
+
+def test_a_scan_in_packets_behind_a_stored_top_1_needs_no_copy() -> None:
+    # A packet is stored behind all of its lanes, but the first lane stores the top-1 at
+    # once.  A copy would have to stand behind that store.
+    code = _generated(
+        _scan_behind_a_top_1,
+        (torch.zeros(4, 16), torch.zeros(4, 16), torch.zeros(4, 16)),
+        block_sizes=[1],
+        num_threads=[1, 4],
+        cute_vector_widths=[4, 1],
+    )
+    assert "_cute_store_u32_vec(out.iterator" in code and "reread_row" not in code
+    assert _SERIAL_RESCAN in code
+
+
+def _clear_behind_a_sort_in_a_branch_beside_a_sum(
+    x: torch.Tensor, y: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0), block_size=1):
+        if row.begin == 0:
+            out[row, :], _ = torch.sort(x[row, :], dim=-1)
+            x[row, 0] = 0
+        else:
+            out[row, 0] = y[row, :].sum(-1)
+
+
+def _clear_behind_a_sort_beside_a_sum(
+    x: torch.Tensor, y: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        value, _ = torch.sort(x[row, :], dim=-1)
+        x[row, 0] = 0
+        out[row, :] = value + y[row, :].sum(-1, keepdim=True)
+
+
+@pytest.mark.parametrize(
+    ("kernel", "added", "config"),
+    [
+        # One loop for the row and the sum, and one inside the other.
+        (_clear_behind_a_sort_in_a_branch_beside_a_sum, 16, {"num_threads": [1]}),
+        (
+            _clear_behind_a_sort_beside_a_sum,
+            8,
+            {"block_sizes": [1], "num_threads": [1, 1, 1]},
+        ),
+    ],
+)
+def test_a_store_that_no_lane_owns_needs_a_copy_beside_a_sum(
+    kernel: Callable[..., None], added: int, config: dict[str, list[int]]
+) -> None:
+    # The passes that split the lanes of the sum may leave the store in the loop that
+    # ranks the row.  The branch was wrong: the first lane cleared the element.
+    x = torch.arange(16.0, 0, -1) + torch.arange(4.0)[:, None]
+    y, out = torch.arange(4.0 * added).view(4, added), torch.zeros(4, 16)
+    cleared = torch.cat((torch.zeros(4, 1), x[:, 1:]), -1)
+    ranked, total = x.sort(-1).values, y.sum(-1, keepdim=True)
+    if kernel is _clear_behind_a_sort_beside_a_sum:
+        expected = ranked + total
+    else:
+        cleared = torch.cat((cleared[:1], x[1:]))
+        ahead = torch.cat((total[1:], torch.zeros(3, 15)), -1)
+        expected = torch.cat((ranked[:1], ahead))
+    code = _generated(kernel, (x, y, out), **config)
+    execute_thread_program(code, (x, y, out))
+    assert torch.equal(x, cleared) and torch.equal(out, expected)
+    assert "reread_row" in code
+
+
+def _store_a_value_from_outside_of_the_branch(
+    x: torch.Tensor, z: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        first = z[row, 0]
+        if row.block_size == 1:
+            x[row, 3] = first
+        out[row, :], _ = torch.sort(x[row, :], dim=-1)
+
+
+def _store_a_value_from_outside_of_the_loop(
+    x: torch.Tensor, z: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        first = z[row, 0]
+        for step in hl.grid(2):
+            x[row, step + 3] = first
+        out[row, :], _ = torch.sort(x[row, :], dim=-1)
+
+
+def _store_a_value_from_outside_of_the_while_loop(
+    x: torch.Tensor, z: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        first, step = z[row, 0], hl.full([], 0, dtype=torch.int32)
+        while step < 1:
+            x[row, 3] = first
+            step = step + 1
+        out[row, :], _ = torch.sort(x[row, :], dim=-1)
+
+
+def _store_a_value_that_the_loop_changes(
+    x: torch.Tensor, z: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        value = z[row, 0] - 1
+        for step in hl.grid(2):
+            value = value + 1
+            x[row, 3] = value - step
+        out[row, :], _ = torch.sort(x[row, :], dim=-1)
+
+
+def _store_a_sum(x: torch.Tensor, z: torch.Tensor, out: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        x[row, 3] = z[row, :].sum(-1)
+        out[row, :], _ = torch.sort(x[row, :], dim=-1)
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+@pytest.mark.parametrize(
+    ("kernel", "columns"),
+    [
+        (_store_a_value_from_outside_of_the_branch, 1),
+        (_store_a_value_from_outside_of_the_loop, 2),
+        (_store_a_value_from_outside_of_the_while_loop, 1),
+        (_store_a_value_that_the_loop_changes, 1),
+        (_store_a_sum, 1),
+    ],
+)
+def test_a_value_that_is_the_same_for_all_lanes_needs_no_copy(
+    kernel: Callable[..., None], columns: int, threads: int
+) -> None:
+    # As above, ``x`` and ``out`` are slices of one buffer: a copy would be refused.  Each
+    # kernel hands the value over in another way.  One thread has the whole row, and of
+    # four each has a part: in both, each lane has to rank the row with the value in it.
+    x, out = torch.stack((_permuted_rows(), torch.zeros(4, 16)))
+    z = torch.arange(20.0, 84.0).view(4, 16)
+    stored = x.clone()
+    stored[:, 3 : 3 + columns] = (
+        z.sum(-1, keepdim=True) if kernel is _store_a_sum else z[:, :1]
+    )
+    code = _generated(kernel, (x, z, out), block_sizes=[1], num_threads=[1, threads])
+    execute_thread_program(code, (x, z, out))
+    assert torch.equal(x, stored) and torch.equal(out, stored.sort(-1).values)
+    assert "reread_row" not in code
+
+
+def _count_and_sort(x: torch.Tensor, out: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        hl.atomic_add(x, [row, 0], 1)
+        out[row, :], _ = torch.sort(x[row, :], dim=-1)
+
+
+def test_an_atomic_on_one_element_needs_no_copy() -> None:
+    x, out = torch.stack((_permuted_rows(), torch.zeros(4, 16)))
+    stored = torch.cat((x[:, :1] + 1, x[:, 1:]), -1)
+    code = _generated(_count_and_sort, (x, out), block_sizes=[1], num_threads=[1, 4])
+    execute_thread_program(code, (x, out))
+    assert torch.equal(x, stored) and torch.equal(out, stored.sort(-1).values)
+    assert "reread_row" not in code
+
+
+def _add_a_row_and_sort(x: torch.Tensor, z: torch.Tensor, out: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        hl.atomic_add(x, [row, slice(None)], z[row, :])
+        out[row, :], _ = torch.sort(x[row, :], dim=-1)
+
+
+def test_an_atomic_on_the_row_is_one_of_each_lane() -> None:
+    # The first lane would rank the row before the others add to it.
+    args = torch.zeros(4, 16), torch.zeros(4, 16), torch.zeros(4, 16)
+    with pytest.raises(helion.exc.BackendUnsupported, match="would repeat"):
+        _generated(_add_a_row_and_sort, args, block_sizes=[1], num_threads=[1, 4])
+
+
+def _repeat_a_top_1_and_clear_its_row(x: torch.Tensor, out: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        value, _ = torch.topk(x[row, :], 1, dim=-1)
+        out[row, :] = value
+        x[row, :] = 0
+
+
+def _repeat_a_top_1_in_place(x: torch.Tensor, out: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        value, _ = torch.topk(x[row, :], 1, dim=-1)
+        x[row, :] = value
+
+
+@pytest.mark.parametrize(
+    "kernel", [_repeat_a_top_1_and_clear_its_row, _repeat_a_top_1_in_place]
+)
+def test_a_top_1_of_every_lane_ranks_a_copy(kernel: Callable[..., None]) -> None:
+    # Each lane needs the element for its own column.  (Only the first lane stores it so
+    # far: the other columns are not checked.)
+    x, out = _permuted_rows(), torch.zeros(4, 16)
+    top = x.amax(-1)
+    code = _generated(kernel, (x, out), block_sizes=[1], num_threads=[1, 1])
+    execute_thread_program(code, (x, out))
+    assert "reread_row" in code
+    stored = x if kernel is _repeat_a_top_1_in_place else out
+    assert torch.equal(stored[:, 0], top)
+
+
+def _repeat_a_top_1_and_sort(
+    x: torch.Tensor, z: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        value, _ = torch.topk(z[row, :], 1, dim=-1)
+        x[row, :] = value
+        out[row, :], _ = torch.sort(x[row, :], dim=-1)
+
+
+def _repeat_a_top_1_along_a_middle_dim_and_sort(
+    x: torch.Tensor, z: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        value, _ = torch.topk(z[row, None, :], 1, dim=-1)
+        x[row, :, None] = value
+        out[row, :], _ = torch.sort(x[row, :], dim=-1)
+
+
+@pytest.mark.parametrize(
+    "kernel", [_repeat_a_top_1_and_sort, _repeat_a_top_1_along_a_middle_dim_and_sort]
+)
+def test_a_sort_does_not_find_a_top_1_that_every_lane_stores(
+    kernel: Callable[..., None],
+) -> None:
+    # The first lane would rank the row before the others store it, and a copy would have
+    # to stand behind their stores.
+    args = _permuted_rows(), _permuted_rows(), torch.zeros(4, 16)
+    with pytest.raises(helion.exc.BackendUnsupported, match="would repeat"):
+        _generated(
+            kernel,
+            args,
+            static_shapes=False,
+            block_sizes=[1],
+            num_threads=[1, 1],
+        )
+
+
+def _rank_through_a_stack_tensor_and_clear(
+    x: torch.Tensor, pointers: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        stacked = hl.stacktensor_like(x, pointers[0])
+        value, _ = torch.topk(x[row, :], 3, dim=-1)
+        stacked[row, :3] = value
+        x[row, :] = 0
+
+
+def test_a_top_3_through_a_stack_tensor_ranks_a_copy() -> None:
+    # Such a store has no guard for the lane, so the later lanes store too.
+    code = _generated(
+        _rank_through_a_stack_tensor_and_clear,
+        (torch.zeros(4, 16), torch.zeros(1, dtype=torch.uint64)),
+        block_sizes=[1],
+        num_threads=[1, 4],
+    )
+    assert "reread_row" in code
+
+
+def _rank_one_row_for_each_and_clear_it(z: torch.Tensor, out: torch.Tensor) -> None:
+    for row in hl.tile(out.size(0)):
+        out[row, :3], _ = torch.topk(z[:, :], 3, dim=-1)
+        z[:, :] = 0
+
+
+def test_a_top_3_for_each_row_needs_no_copy() -> None:
+    # The first lane of the threads holds all three, for each row of the tile.
+    z, out = _permuted_rows()[:1].clone(), torch.zeros(4, 16)
+    ranked = z.topk(3).values
+    code = _generated(
+        _rank_one_row_for_each_and_clear_it,
+        (z, out),
+        static_shapes=False,
+        block_sizes=[4],
+        num_threads=[4, 4],
+    )
+    execute_thread_program(code, (z, out))
+    assert torch.equal(out[:, :3], ranked.expand(4, 3)) and not z.any()
+    assert "reread_row" not in code
+
+
+def _rank_a_row_for_each_row(
+    x: torch.Tensor, z: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        x[row, :3], _ = torch.topk(z[:, :], 3, dim=-1)
+        out[row, :], _ = torch.sort(x[row, :], dim=-1)
+
+
+def _take_the_largest_for_each_row(
+    x: torch.Tensor, z: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        x[row, :1], _ = torch.topk(z[:, :], 1, dim=-1)
+        out[row, :], _ = torch.sort(x[row, :], dim=-1)
+
+
+@pytest.mark.parametrize(
+    ("kernel", "k"),
+    [(_rank_a_row_for_each_row, 3), (_take_the_largest_for_each_row, 1)],
+)
+def test_a_sort_finds_a_top_k_that_is_stored_into_each_row(
+    kernel: Callable[..., None], k: int
+) -> None:
+    # The store repeats the elements over the rows of the tile.  Of the row's lanes the
+    # first ones store them still, before one ranks the row.
+    x, z, out = _permuted_rows(), _permuted_rows()[:1] + 5, torch.zeros(4, 16)
+    stored = torch.cat((z.topk(k).values.expand(4, k), x[:, k:]), -1)
+    code = _generated(
+        kernel, (x, z, out), static_shapes=False, block_sizes=[2], num_threads=[2, 4]
+    )
+    execute_thread_program(code, (x, z, out))
+    assert torch.equal(x, stored) and torch.equal(out, stored.sort(-1).values)
+    assert "reread_row" not in code
+
+
+def _sort_a_cleared_row_a_different_number_of_times(
+    x: torch.Tensor, length: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        for _step in hl.grid(length[row]):
+            if x[row, 0] > 3:
+                loaded = x[row, :]
+                x[row, :] = 0
+                x[row, :], _ = torch.sort(loaded, dim=-1)
+
+
+def test_a_copy_in_a_loop_of_uneven_length_is_refused() -> None:
+    # The copy needs a barrier in the loop, and the threads run it a different number of
+    # times: it would wait forever.
+    args = _permuted_rows(), torch.tensor([1, 3, 2, 0], dtype=torch.int32)
+    with pytest.raises(helion.exc.BackendUnsupported, match="some threads may skip"):
+        _generated(
+            _sort_a_cleared_row_a_different_number_of_times,
+            args,
+            block_sizes=[4],
+            num_threads=[4, 16],
+        )
+
+
+def _sum_and_sort_a_stored_row(
+    x: torch.Tensor, z: torch.Tensor, out: torch.Tensor, total: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        added = z[row, :].sum(-1)
+        x[row, :] = z[row, :]
+        out[row, :], _ = torch.sort(x[row, :], dim=-1)
+        total[row, 0] = added
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+def test_a_copy_stands_between_the_two_passes_of_a_sum(threads: int) -> None:
+    # The first pass over the elements stores the row, the second one ranks the copy.
+    x, z, out = torch.zeros(4, 16), _permuted_rows(), torch.zeros(4, 16)
+    total = torch.zeros(4, 1)
+    code = _generated(
+        _sum_and_sort_a_stored_row,
+        (x, z, out, total),
+        block_sizes=[1],
+        num_threads=[1, threads],
+    )
+    execute_thread_program(code, (x, z, out, total))
+    assert torch.equal(x, z) and "reread_row" in code
+    assert torch.equal(out, z.sort(-1).values)
+    assert torch.equal(total[:, 0], z.sum(-1))
+
+
+def _sum_and_scan_a_row_beside_two_more(
+    x: torch.Tensor, y: torch.Tensor, z: torch.Tensor, total: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        y[row, ::2] = y[row, 1::2]
+        total[row] = x[row, :].sum(-1)
+        x[row, :] = hl.cumsum(x[row, :], dim=1)
+        column = hl.arange(16)
+        z[row, column] = z[row, column] + 1
+
+
+def test_a_sum_beside_a_copy_reads_the_row_before_a_lane_stores_it() -> None:
+    # The lanes of ``y[row, ::2]`` have a loop around the sum and the scan.  Both leave it,
+    # as long as the store to ``y`` is not taken for one to the copy of the row.
+    x, y = torch.arange(128.0).view(4, 32) % 5, torch.arange(128.0).view(4, 32)
+    z, total = torch.zeros(4, 16), torch.zeros(4)
+    results = x.cumsum(1), y.clone(), torch.ones(4, 16), x.sum(-1)
+    results[1][:, ::2] = y[:, 1::2]
+    args = (x, y, z, total)
+    code = _generated(
+        _sum_and_scan_a_row_beside_two_more,
+        args,
+        block_sizes=[1],
+        num_threads=[1, 1, 1],
+    )
+    execute_thread_program(code, args)
+    assert "reread_row" in code
+    for value, expected in zip(args, results, strict=True):
+        assert torch.equal(value, expected), code
+
+
+def _sort_beside_a_row_of_another_length(
+    x: torch.Tensor, y: torch.Tensor, first: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        first[row, 0] = x[row, 0]
+        loaded = x[row, :]
+        x[row, :] = 0
+        out[row, :], _ = torch.sort(loaded, dim=-1)
+        y[row, :] = y[row, :] + 1
+
+
+def _sort_a_tile_beside_its_columns(x: torch.Tensor, y: torch.Tensor) -> None:
+    for tile in hl.tile(x.size(0)):
+        y[:, tile] = y[:, tile] + 1
+        x[tile] = torch.sort(x[tile], dim=-1).values + 1
+
+
+def _sort_each_row_of_a_slice(x: torch.Tensor) -> None:
+    for tile in hl.tile(x.size(1)):
+        x[:, tile] = torch.sort(x[:, tile], dim=-1).values
+
+
+def _scan_each_row_of_a_slice(x: torch.Tensor) -> None:
+    for tile in hl.tile(x.size(1)):
+        x[:, tile] = hl.cumsum(x[:, tile], dim=1)
+
+
+def test_a_copy_takes_the_lanes_of_a_slice_from_around_a_vector_of_rows() -> None:
+    # Else each of the four lanes of ``y[row, :]`` runs all of the body, and the second
+    # one copies the zeros that the first one stored.
+    x, y = _permuted_rows(), torch.arange(32.0).view(4, 8)
+    first, out = torch.zeros(4, 2), torch.zeros(4, 16)
+    results = torch.zeros(4, 16), y + 1, torch.zeros(4, 2), x.sort(-1).values
+    results[2][:, 0] = x[:, 0]
+    args = (x, y, first, out)
+    code = _generated(
+        _sort_beside_a_row_of_another_length,
+        args,
+        block_sizes=[4],
+        num_threads=[1, 16, 2],
+        cute_vector_widths=[1, 1, 4],
+    )
+    execute_thread_program(code, args)
+    for value, expected in zip(args, results, strict=True):
+        assert torch.equal(value, expected), code
+
+
+def test_a_copy_of_a_tile_takes_the_lanes_of_a_slice_from_around_it() -> None:
+    x, y = torch.arange(16.0).flip(0), torch.zeros(8, 16)
+    args = (x, y)
+    expected = x.view(4, 4).sort(-1).values.flatten() + 1
+    code = _generated(
+        _sort_a_tile_beside_its_columns,
+        args,
+        block_sizes=[4],
+        num_threads=[1, 1],
+        reduction_loops=[None],
+        cute_vector_widths=[1, 4],
+    )
+    execute_thread_program(code, args)
+    assert torch.equal(x, expected) and torch.equal(y, torch.ones(8, 16)), code
+
+
+@pytest.mark.parametrize(
+    "kernel", [_sort_each_row_of_a_slice, _scan_each_row_of_a_slice]
+)
+def test_a_slice_with_a_row_for_each_element_has_no_register_tile(
+    kernel: Callable[[torch.Tensor], None],
+) -> None:
+    # In one, each lane of the slice would copy a row of its own.  The rows of the two
+    # tests above are the same for all lanes of the slice.
+    bound = helion.kernel(kernel, backend="cute", static_shapes=True).bind(
+        (_permuted_rows(),)
+    )
+    assert not bound.config_spec.reduction_loops
+    assert not bound.config_spec.cute_register_tile_reduction_blocks
+
+
+def test_a_refusal_waits_for_a_scan_that_turns_the_lanes() -> None:
+    # With static shapes the two slices of one buffer are two memories to the trace: the
+    # first pass has a copy that nothing orders with the store to ``out``.  The scan then
+    # turns the lanes, and no copy is needed.
+    x, out = torch.stack((_permuted_rows(), torch.zeros(4, 16)))
+    z = _permuted_rows().flip(0) + 1
+    stored = z * 2
+    code = _generated(
+        _replace_and_rank_ahead_of_a_reverse_scan,
+        (x, z, out),
+        block_sizes=[1],
+        num_threads=[1, 1],
+    )
+    execute_thread_program(code, (x, z, out))
+    assert "range(15, -1, -1)" in code and "reread_row" not in code
+    assert torch.equal(x, stored) and torch.equal(out[:, 0], stored.amax(-1))
+
+
+def _scan_in_a_loop_and_rank_in_place(
+    x: torch.Tensor, z: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        total = x[row, :] * 0
+        for i in hl.grid(z.size(1)):
+            total = total + hl.cumsum(x[row, :], dim=1, reverse=True) * z[0, i]
+        out[row, :] = total
+        x[row, :1], _ = torch.topk(x[row, :], 1, dim=-1)
+
+
+def _scan_in_a_loop_and_rank_three_in_place(
+    x: torch.Tensor, z: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        total = x[row, :] * 0
+        for i in hl.grid(z.size(1)):
+            total = total + hl.cumsum(x[row, :], dim=1, reverse=True) * z[0, i]
+        out[row, :] = total
+        x[row, :3], _ = torch.topk(x[row, :], 3, dim=-1)
+
+
+@pytest.mark.parametrize(
+    ("kernel", "threads", "k"),
+    [
+        (_scan_in_a_loop_and_rank_in_place, 1, 1),
+        (_scan_in_a_loop_and_rank_three_in_place, 4, 3),
+    ],
+)
+def test_a_reverse_scan_needs_no_copy_beside_a_top_k_of_its_row(
+    kernel: Callable[..., None], threads: int, k: int
+) -> None:
+    # Each lane that holds one of the k elements stores it to its own.  In the inner loop
+    # a copy would be refused.
+    x, z, out = _permuted_rows(), torch.tensor([[1.0, 2.0]]), torch.zeros(4, 16)
+    top, _ = x.topk(k, dim=-1)
+    expected = x.flip(1).cumsum(1).flip(1) * 3, torch.cat((top, x[:, k:]), -1)
+    code = _generated(kernel, (x, z, out), block_sizes=[1], num_threads=[1, threads])
+    execute_thread_program(code, (x, z, out))
+    assert "reread_row" not in code
+    assert torch.equal(out, expected[0]) and torch.equal(x, expected[1])
+
+
+def _rank_in_two_loops_over_one_block(
+    x: torch.Tensor,
+    best: torch.Tensor,
+    y: torch.Tensor,
+    z: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    block = hl.register_block_size(x.size(1))
+    for row in hl.tile(x.size(0)):
+        for column in hl.tile(x.size(1), block_size=block):
+            best[row, :1], _ = torch.topk(x[row, column], 1, dim=-1)
+            x[row, column] = 0
+        for column in hl.tile(y.size(1), block_size=block):
+            top, _ = torch.topk(y[row, column], 1, dim=-1)
+            y[row, column] = 0
+            y[row, :1] = top
+            out[row, column] = hl.cumsum(z[row, column], dim=1, reverse=True)
+
+
+def test_a_scan_that_turns_one_loop_leaves_the_others_as_they_were() -> None:
+    # ``best`` and ``x`` are slices of one buffer: a copy in the first loop is refused.
+    both = torch.stack((_permuted_rows(8), torch.zeros(4, 8)))
+    y, z, out = _permuted_rows(8), torch.arange(32.0).view(4, 8) % 3, torch.zeros(4, 8)
+    args = (both[0], both[1], y, z, out)
+    top_x, top_y = both[0].amax(-1), y.amax(-1)
+    code = _generated(
+        _rank_in_two_loops_over_one_block,
+        args,
+        block_sizes=[8, 1],
+        num_threads=[1, 1],
+    )
+    execute_thread_program(code, args)
+    assert code.count("reread_row = ") == 1 and "range(7, -1, -1)" in code
+    assert torch.equal(both[1][:, 0], top_x) and not both[0].any()
+    assert torch.equal(y[:, 0], top_y) and torch.equal(out, z.flip(1).cumsum(1).flip(1))
+
+
+def _scan_columns_backwards_twice(x: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        value = hl.cumsum(x[row, :, :], dim=1, reverse=True)
+        x[row, :, :] = value + hl.cumprod(x[row, :, :], dim=1, reverse=True)
+
+
+def test_two_reverse_scans_that_the_fallback_takes_need_no_copy() -> None:
+    # Neither turns the loop over the thread's elements: 300 slices are more than a
+    # parallel scan could carry.
+    x = torch.arange(4.0 * 16 * 300).view(4, 16, 300) % 3
+    back = x.flip(1)
+    expected = (back.cumsum(1) + back.cumprod(1)).flip(1)
+    code = _generated(
+        _scan_columns_backwards_twice, (x,), block_sizes=[1], num_threads=[1, 1, 1]
+    )
+    execute_thread_program(code, (x,))
+    assert torch.equal(x, expected) and "reread_row" not in code
+
+
+def _scan_a_sorted_row_backwards(x: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        value, _ = torch.sort(x[row, :], dim=-1)
+        x[row, :] = hl.cumsum(value, dim=1, reverse=True)
+
+
+def test_a_reverse_scan_of_a_sorted_row_needs_the_copy() -> None:
+    # The sort takes all elements of the row for each one that it selects.  (With static
+    # shapes the sorted row of a scan comes out of shared memory.)
+    x = _permuted_rows()
+    expected = x.sort(-1).values.flip(1).cumsum(1).flip(1)
+    code = _generated(
+        _scan_a_sorted_row_backwards,
+        (x,),
+        static_shapes=False,
+        block_sizes=[1],
+        num_threads=[1, 1],
+    )
+    execute_thread_program(code, (x,))
+    assert torch.equal(x, expected) and "reread_row" in code
+
+
+def _scan_rows_of_a_slice_beside_a_sum(
+    x: torch.Tensor, scale: torch.Tensor, y: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        factor = scale[row, :]
+        value = hl.cumsum(x[row, :, :], dim=2)
+        total = y[row, :].sum(-1)
+        x[row, :, :] = value * factor[:, None, :] + total[:, None, None]
+
+
+def _scan_beside_a_sum_and_sort_a_stored_row(
+    x: torch.Tensor, scale: torch.Tensor, y: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        x[row, :] = hl.cumsum(x[row, :], dim=1) + y[row, :].sum(-1, keepdim=True)
+        scale[row, :] = scale[row, :] + 1
+        scale[row, :], _ = torch.sort(scale[row, :], dim=-1)
+
+
+@pytest.mark.parametrize(
+    ("kernel", "shape", "config", "refused"),
+    [
+        # The loop over the row stores to it ahead of the copy and behind it.
+        (
+            _sort_a_stored_row_beside_a_sum,
+            (4, 16),
+            {"num_threads": [1, 1, 1], "reduction_loops": [8]},
+            "a lane-invariant load of x",
+        ),
+        # The copy stands in the loop over the slices, and the loop over the elements of
+        # their rows around that.
+        (
+            _scan_rows_of_a_slice_beside_a_sum,
+            (4, 3, 16),
+            {"num_threads": [1, 1, 1, 1]},
+            "a lane-invariant load of x would repeat after",
+        ),
+        # Of two copies one could leave the loop.
+        (
+            _scan_beside_a_sum_and_sort_a_stored_row,
+            (4, 16),
+            {"num_threads": [1, 1, 1]},
+            "a lane-invariant load of scale would repeat after",
+        ),
+    ],
+)
+def test_a_copy_that_would_repeat_is_refused(
+    kernel: Callable[..., None],
+    shape: tuple[int, ...],
+    config: dict[str, Any],
+    refused: str,
+) -> None:
+    args = (torch.zeros(shape), torch.ones(4, 16), torch.ones(4, 8))
+    with pytest.raises(helion.exc.BackendUnsupported, match=refused):
+        _generated(kernel, args, block_sizes=[1], **config)
+
+
+def test_a_module_that_checks_no_call_takes_two_arguments_for_one_memory() -> None:
+    x = _permuted_rows()
+    bound = helion.kernel(
+        _store_by_another_name_behind_the_load,
+        backend="cute",
+        static_shapes=True,
+        autotune_cache="AOTAutotuneCache",
+    ).bind((x, torch.zeros(4, 16), x.clone(), torch.zeros(4, 16)))
+    config = helion.Config(block_sizes=[1], num_threads=[1, 16])
+    refused = "may have the same memory"
+    # The calls of the binding itself are checked.
+    assert "reread_row" in bound.to_code(config)
+    with (
+        bound.env.without_storage_facts(),
+        pytest.raises(helion.exc.BackendUnsupported, match=refused),
+    ):
+        bound.to_code(config)
+    # Else a search of the cache could choose a config that its module cannot hold.
+    cache = object.__new__(AOTAutotuneCache)
+    cache.kernel = bound
+    cache._hold_to_exported_code(bound)
+    with pytest.raises(helion.exc.BackendUnsupported, match=refused):
+        bound.to_code(config)
+    # As a structural policy leaves these two flags: its module checks each call.
+    bound.config_spec.unversioned_aot_bundle = False
+    bound.config_spec.unversioned_aot_owner = False
+    assert "reread_row" in bound.to_code(config)
+
+
+def test_a_store_beside_the_row_ahead_of_one_to_a_second_slice() -> None:
+    # The two slices of one buffer may overlap for all that the trace knows, and a copy
+    # would have no place behind the store beside the row.
+    both = torch.stack([_permuted_rows(), torch.zeros(4, 16)])
+    expected = both[0, :, :8].sort(-1).values
+    code = _generated(
+        _sort_beside_a_store, (both[0], both[1]), block_sizes=[1], num_threads=[1, 4]
+    )
+    execute_thread_program(code, (both[0], both[1]))
+    assert torch.equal(both[1, :, :8], expected) and "reread_row" not in code
+
+
+def _sort_in_place_and_store_through_a_pointer(
+    x: torch.Tensor, pointers: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        x[row, :], _ = torch.sort(x[row, :], dim=-1)
+        target = hl.stacktensor_like(x, pointers[0])
+        target[row, :] = 0
+
+
+@pytest.mark.parametrize("threads", [4, 16])
+def test_a_store_through_a_pointer_is_none_to_a_loaded_row(threads: int) -> None:
+    # ``hl.store`` rules out that a pointer leads to memory that the kernel loads.
+    args = torch.zeros(4, 16), torch.zeros(1, dtype=torch.uint64)
+    kernel = _sort_in_place_and_store_through_a_pointer
+    code = _generated(kernel, args, block_sizes=[1], num_threads=[1, threads])
+    assert ("reread_row" in code) == (threads == 4)
+
+
+def test_the_bound_of_a_sorted_dimension_has_the_type_of_an_index() -> None:
+    def sort_a_slice(x: torch.Tensor, out: torch.Tensor) -> None:
+        for row in hl.tile(x.size(0)):
+            out[row, :], _ = torch.sort(x[row, :16], dim=-1)
+
+    args = torch.zeros(4, 1).expand(4, 2**31), torch.zeros(4, 16)
+    code = _generated(sort_a_slice, args, block_sizes=[1], num_threads=[1, 4])
+    assert "cutlass.Int64(2147483648)" in code
+    assert "cutlass.Int32(2147483648)" not in code
+
+
+def _addresses(view: torch.Tensor, index: tuple[slice, slice]) -> set[int]:
+    size = view.element_size()
+    rows, columns = (
+        range(*e.indices(n)) for e, n in zip(index, view.shape, strict=True)
+    )
+    first, second = view.stride()
+    return {
+        size * (view.storage_offset() + row * first + column * second) + byte
+        for row in rows
+        for column in columns
+        for byte in range(size)
+    }
+
+
+def test_views_that_share_an_element_do_not_lie_apart() -> None:
+    bound = helion.kernel(sort_in_place, backend="cute", static_shapes=True).bind(
+        (torch.zeros(4, 16), torch.zeros(4, 16))
+    )
+
+    def access(target: Callable[..., object], view: torch.Tensor, index: Any) -> Node:
+        graph = torch.fx.Graph()
+        tensor = graph.placeholder("tensor")
+        tensor.meta["val"] = view
+        value = (0.0,) if target is memory_ops.store else ()
+        return graph.call_function(target, (tensor, [*index], *value, None))
+
+    with bound.env, bound.host_function:
+        buffer = torch.zeros(96)
+        x = buffer.view(6, 16)
+        shifted = buffer[8:88].view(5, 16)
+        windows = buffer.unfold(0, 16, 8)
+        halves = buffer.view(torch.int16).view(12, 16)
+        padded, next_to_it = buffer[:85].view(5, 17), buffer[1:86].view(5, 17)
+        one, repeated = (buffer.as_strided((4, n), (1, 0)) for n in (1, 2))
+        wide = buffer.as_strided((3, 24), (16, 1), 0)
+        wide_below = buffer.as_strided((3, 24), (16, 1), 16)
+        s = np.s_
+        meeting = [
+            # The first row's end is the second one's begin.
+            (x, s[1:2, :8], shifted, s[:1, 8:]),
+            (windows, s[:1, 8:], windows, s[1:2, :8]),
+            (x[:, 4:12], s[1:2, :4], wide, s[:1, 20:]),
+            (x, s[2:3, :4], wide_below, s[:1, 16:20]),
+            (x[2:], s[1:2, 4:12], x, s[3:4, :8]),
+            # Other strides or elements.
+            (x, s[:1, 1:2], x.t(), s[1:2, :1]),
+            (x, s[:1, :8], halves, s[:1, 8:]),
+            # Every second or third column.
+            (x, s[:1, ::2], x, s[:1, 2::4]),
+            (x, s[:1, ::2], x, s[:1, 1::3]),
+            (x, s[:1, ::2], x[:, 1:], s[:1, 1::2]),
+            (x, s[:1, ::2], x, s[:1, 4:5]),
+            (x, s[:1, :9:2], x, s[:1, 8::2]),
+            (x[:, ::2], s[:1, :], x[:, 2::2], s[:1, :]),
+            # Both columns of ``repeated`` are one element.
+            (one, s[:2, :], repeated, s[:2, 1:]),
+            # Column 16 of ``next_to_it`` is column 0 of the next padded row.
+            (padded[:, ::2], s[:2, :], next_to_it[:, ::2], s[:2, :]),
+        ]
+        apart = [
+            (x, s[:2, :8], x, s[:2, 8:]),
+            (x[:, :8], s[:2, :], x[:, 8:], s[:2, :]),
+            (x[:, 8:], s[:2, :], x[:, :8], s[:2, :]),
+            (x[2:], s[:1, :], x, s[1:2, :]),
+            (x[2:], s[1:2, 8:12], x, s[3:4, :8]),
+            (x, s[:2, ::2], x, s[:2, 1::4]),
+            (x, s[:2, ::2], x[:, 1:], s[:2, ::2]),
+            (x[:, 1:], s[:2, 1::4], x, s[:2, ::4]),
+            (x, s[:2, :8:2], x, s[:2, 8::2]),
+            (x[:, ::2], s[:2, :], x[:, 1::2], s[:2, :]),
+            (padded[:, ::2], s[:2, :], padded[:, 1::2], s[:2, :]),
+            (padded[:, 1::2], s[:2, :], padded[:, ::2], s[:2, :]),
+            (padded[:, ::2], s[:2, :8], padded[:, 1::2], s[:2, :]),
+        ]
+        evaluator = kernel_evaluator()
+        for pairs, answer in ((meeting, False), (apart, True)):
+            for read, index, written, other in pairs:
+                shared = _addresses(read, index) & _addresses(written, other)
+                assert (not shared) is answer
+                load = access(memory_ops.load, read, index)
+                store = access(memory_ops.store, written, other)
+                assert scan_ops._lie_apart(evaluator, load, store) is answer
+
+
+def _sort_in_the_branch_of_a_config(x: torch.Tensor, out: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        if out[0, 0] == 0:
+            if row.block_size > 1:
+                x[row, :] = 0
+            else:
+                x[row, :], _ = torch.sort(x[row, :], dim=-1)
+
+
+def test_a_sort_in_the_branch_that_a_config_takes() -> None:
+    x = _permuted_rows()
+    out = torch.zeros_like(x)
+    expected = x.sort(-1).values
+    code = _generated(
+        _sort_in_the_branch_of_a_config, (x, out), block_sizes=[1], num_threads=[1, 4]
+    )
+    execute_thread_program(code, (x, out))
+    assert torch.equal(x, expected)
+
+
+def test_a_sort_whose_call_passes_its_row_as_the_output() -> None:
+    # The barrier needs what a static shape hides: that the two arguments are one memory
+    # (KNOWN_GAPS.md, cute-static-shapes-leave-overlapping-arguments-unordered).
+    x = _permuted_rows()
+    expected = x.sort(-1).values
+    bound = helion.kernel(_sort_into, backend="cute", static_shapes=False).bind((x, x))
+    code = bound.to_code(helion.Config(block_sizes=[1], num_threads=[1, 4]))
+    execute_thread_program(code, (x, x))
+    assert torch.equal(x, expected)
+
+
+def _sort_beside_a_store_that_a_config_drops(
+    x: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        if row.block_size > 1:
+            x[row, :] = 0
+        out[row, :], _ = torch.sort(x[row, :], dim=-1)
+
+
+def test_a_store_that_a_config_drops_needs_no_copy_of_the_row() -> None:
+    x = _permuted_rows()
+    out = torch.zeros_like(x)
+    code = _generated(
+        _sort_beside_a_store_that_a_config_drops,
+        (x, out),
+        block_sizes=[1],
+        num_threads=[1, 4],
+    )
+    execute_thread_program(code, (x, out))
+    assert torch.equal(out, x.sort(-1).values) and "reread_row" not in code
+
+
+def _sort_and_store_later(x: torch.Tensor, out: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        out[row, :], _ = torch.sort(x[row, :], dim=-1)
+    hl.barrier()
+    for row in hl.tile(x.size(0)):
+        x[row, :] = out[row, :]
+
+
+def test_a_store_of_a_later_launch_needs_no_copy_of_the_row() -> None:
+    args = torch.zeros(4, 16), torch.zeros(4, 16)
+    code = _generated(
+        _sort_and_store_later, args, block_sizes=[1, 1], num_threads=[1, 1, 4]
+    )
+    assert "sort_rank" in code and "reread_row" not in code
 
 
 def _add_as_fp32(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:

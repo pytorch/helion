@@ -499,12 +499,16 @@ inputs with two seeds, six element layouts and three loop layouts.
 ## cute-standalone-module-reads-again-behind-an-alias
 
 - Area: CuTe lowerings that read a loaded tensor again (`hl.split`,
-  reshape between threads, matmul K loop), in the standalone
-  ahead-of-time module where `storage_facts_enforced` is false.
-- What is wrong: These lowerings ask `_tensor_written_anywhere`, which
-  treats two arguments as two memories where the binding proved it. A
-  bound kernel binds again for an aliased call, but the module checks no
-  call and runs the same code.
+  reshape between threads, matmul K loop, a sort, a top-k and the serial
+  fallback of a scan), in the standalone ahead-of-time module where
+  `storage_facts_enforced` is false.
+- What is wrong: The first three ask `_tensor_written_anywhere`, which
+  treats two arguments as two memories where the binding proved it. A bound
+  kernel binds again for an aliased call, but the module checks no call and
+  runs the same code. A sort, a top-k and a scan do not use that proof in the
+  module (`_stores_before_reread`): they read their row again where only
+  another argument is stored to, and are refused where the row also needs a
+  copy.
 
   ```
   for rows in hl.tile(x.size(0)):  # x is n x 2
@@ -522,9 +526,11 @@ inputs with two seeds, six element layouts and three loop layouts.
 - Why deferred: Without the binding's proof, a stored argument could alias the
   load. Rejecting every config that rereads an operand would rule out many
   working configs. Of 40 random configs of a 64 x 64 matmul, 9 in fp32 and 29
-  in
-  int32 read an operand again. A fix needs call checks like
-  `_standalone_validate_aliases`.
+  in int32 read an operand again. A sort that copies its row for each store to
+  another argument would be right on one thread only: nothing orders the copy
+  and the stores of other threads
+  (`cute-static-shapes-leave-overlapping-arguments-unordered`). A fix needs call
+  checks like `_standalone_validate_aliases`.
 - Pinned by: none.
 
 ## cute-free-range-load-stored-along-a-symbolic-slice
@@ -7217,50 +7223,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   indices, [gather each tile separately](docs/backends.md#cute-dsl).
 - Pinned by: none.
 
-## cute-serial-scan-rereads-stored-source
-
-- Area: CuTe `hl.cumsum` and `hl.associative_scan` of a loaded tile under
-  a config that takes the serial fallback (`_cute_codegen_serial_scan`,
-  such as a blocked lane layout with several elements per thread), in a
-  kernel that stores to the scanned tensor.
-- What is wrong: The fallback computes each prefix by reading the tile
-  from memory again at the scan, so a store that reaches the source first
-  replaces loaded values.
-
-  ```python
-  import torch
-  import helion
-  import helion.language as hl
-
-  @helion.kernel(
-      backend="cute",
-      static_shapes=True,
-      config=helion.Config(block_sizes=[1, 256], num_threads=[1, 64]),
-  )
-  def cumsum_in_place(x):
-      m, n = x.shape
-      for row in hl.tile(m):
-          for col in hl.tile(n):
-              x[row, col] = hl.cumsum(x[row, col], dim=1)
-      return x
-
-  print(cumsum_in_place(torch.ones(4, 256, device="cuda"))[0])
-  ```
-
-  Each row should hold 1 to 256. On a B200, 764 of 1024 elements were
-  wrong, because each thread's second lane reads prefixes that its first
-  lane stored. A variant that zeroes `x` between the load and an
-  out-of-place `hl.cumsum(saved, dim=1)` had all 1024 elements of `out`
-  wrong. Both are right with `num_threads=[1, 256]` and with
-  `cute_lane_layouts=["blocked", "strided"]`, which take the register
-  scan.
-- Since: On main at `377b8f286` when the entry was added.
-- Why deferred: The loaded values sit in other lanes and threads, and
-  scanning them needs a pass that the register scan lacks for this
-  layout. Keeping the reread needs the store proof that
-  `cute-gather-rereads-loaded-tiles` waits for.
-- Pinned by: none.
-
 ## linear-attention-delta-rule-bf16-backward
 
 - Area: backward of `helion.experimental.linear_attention` `DELTA_RULE`
@@ -10953,6 +10915,58 @@ inputs with two seeds, six element layouts and three loop layouts.
   loops would have to compare where two views lie in the storage.
 - Pinned by: none.
 
+## cute-ranked-row-beside-a-store-through-another-name
+
+- Area: CuTe backend, a sort, a top-k or the serial fallback of a scan of a
+  row, in a loop that stores to the row's memory through another name: a view
+  that the host code makes, a tensor that it picks (`y = x if first > 0 else
+  z`), `y = torch.from_dlpack(x)` as a second argument, or another row of an
+  argument whose rows overlap.
+- What is wrong: these lowerings read their row again for each element, or
+  copy it once if the loop stores to it. The thread barriers compare
+  subscripts alone, so nothing orders either one and the store of another
+  thread through another view. At `block_sizes=[1]`, `num_threads=[1, 8]`
+  each row of `out` should hold the sorted row of `right`, and 5 of the 32
+  elements differ, or 25 if the threads run in the opposite order:
+
+  ```python
+  right, below = x[:, 16:], x[1:, 8:]
+  for row in hl.tile(4):  # x is 8 x 32
+      value, _ = torch.sort(right[row + 1, 8:], dim=-1)
+      below[row, 12:20] = 0
+      out[row, :] = value
+  ```
+
+  A tensor that the host code picks and the DLPack pair are two memories to
+  the trace, and the row is not even copied. With
+  `y = torch.from_dlpack(x)`, `y[row, column], _ =
+  torch.sort(x[row, column], dim=-1)` in nested tile loops has 8,058 of 8,192
+  elements wrong on a B200 at `block_sizes=[1, 64]`, `num_threads=[1, 1]`.
+  Nor is a row whose elements another row of the same argument holds: with
+  symbolic strides the proof takes two rows for apart. With
+  `x = torch.arange(1.0, 25.0).unfold(0, 16, 8)` this returns zeros on one
+  thread, not 9 to 16:
+
+  ```python
+  for row in hl.tile(1):
+      loaded = x[row, 8:]
+      x[row + 1, :8] = 0  # the same eight elements
+      out[row, :], _ = torch.sort(loaded, dim=-1)
+  ```
+
+  The first and the last were run in the CPU thread model
+  (`helion/_testing/cute_thread_model.py`). A plain load in place of the sort
+  has no barrier in the first case either
+  (`cute-overlapping-views-left-unordered`).
+- Since: on `main` when the entry was added.
+- Why deferred: the barriers and the lane loops would have to compare where
+  two names lie in the storage; to refuse such pairs takes kernels that are
+  right, such as one that uses `a[:, :4]` and `a[:, 4:]`. A copy for a name
+  that the trace holds for another memory would be right on one thread only,
+  and could be left inside of the loop over the thread's elements. The row
+  stride of the overlapping argument is a symbol, as that of a padded one is.
+- Pinned by: none.
+
 ## cute-static-shapes-leave-overlapping-arguments-unordered
 
 - Area: CuTe barrier walk for tensor arguments that share storage, with
@@ -10993,6 +11007,11 @@ inputs with two seeds, six element layouts and three loop layouts.
       dst[tile_m, :] = (-x[tile_m, :].to(torch.float32)).to(dst.dtype)
       out[tile_m] = torch.sum(x[tile_m, :].to(torch.float32), dim=-1)
   ```
+
+  A sort, a top-k and the serial fallback of a scan read their row again from
+  memory for each element, so a store through the other argument can come ahead of
+  a read on one thread too
+  (`cute-ranked-row-beside-a-store-through-another-name` has a case).
 
   Both are right with real tensors without `static_shapes`. The outer
   trace case was rendered on CPU and not run on a device.

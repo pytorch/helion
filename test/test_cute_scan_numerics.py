@@ -53,6 +53,20 @@ from helion._testing.cute_reverse_scan_kernels import (
 )
 from helion._testing.cute_scan_kernels import changed_layout_scan_case
 from helion._testing.cute_scan_kernels import pitched_scan
+from helion._testing.cute_stored_row_kernels import clear_ahead_of_a_cumsum
+from helion._testing.cute_stored_row_kernels import clear_ahead_of_a_sort
+from helion._testing.cute_stored_row_kernels import clear_ahead_of_a_top_1
+from helion._testing.cute_stored_row_kernels import cumsum_backwards_in_a_loop
+from helion._testing.cute_stored_row_kernels import cumsum_beside_a_gathered_row
+from helion._testing.cute_stored_row_kernels import cumsum_in_place
+from helion._testing.cute_stored_row_kernels import cumsum_of_a_sorted_row
+from helion._testing.cute_stored_row_kernels import sort_beside_a_sum
+from helion._testing.cute_stored_row_kernels import sort_in_a_branch
+from helion._testing.cute_stored_row_kernels import sort_in_place
+from helion._testing.cute_stored_row_kernels import sort_into_a_view
+from helion._testing.cute_stored_row_kernels import sort_into_the_next_columns
+from helion._testing.cute_stored_row_kernels import sort_later_rows
+from helion._testing.cute_stored_row_kernels import stored_row_results
 import helion.language as hl
 from helion.runtime.ref_mode import is_ref_mode_enabled
 
@@ -308,7 +322,11 @@ _root_reverse_row_scan_after_column_bumps = helion.kernel(
 
 
 def _run(
-    kernel: helion.Kernel, args: tuple[object, ...], **overrides: Any
+    kernel: helion.Kernel,
+    args: tuple[object, ...],
+    *,
+    static_shapes: bool = True,
+    **overrides: Any,
 ) -> tuple[str, Any]:
     """Run ``kernel`` under its default config with ``overrides`` applied.
 
@@ -318,7 +336,7 @@ def _run(
     the ``x`` / ``total`` disjointness and reject the config; that failure
     predates the scan lowering and is not what these tests measure.
     """
-    fresh = helion.kernel(kernel.fn, backend="cute", static_shapes=True)
+    fresh = helion.kernel(kernel.fn, backend="cute", static_shapes=static_shapes)
     bound = fresh.bind(args)
     config: dict[str, Any] = {**bound.config_spec.default_config().config, **overrides}
     return code_and_output(fresh, args, **config)
@@ -873,6 +891,99 @@ def test_serial_scan_across_a_cluster_split() -> None:
             (x.clone(),),
             **config,
         )
+
+
+def _check_stored_rows(
+    kernel: Callable[..., None], x: torch.Tensor, **options: Any
+) -> str:
+    out = torch.zeros_like(x)
+    expected = stored_row_results(kernel, x)
+    code, _ = _run(helion.kernel(kernel), (x, out), **options)
+    torch.testing.assert_close((x, out), expected, atol=0, rtol=0)
+    return code
+
+
+@skipIfNotCUDA()
+@pytest.mark.parametrize(
+    ("kernel", "dtype", "options"),
+    [
+        # The default config gives a thread two of the 64 elements.
+        (sort_in_place, torch.float32, {}),
+        # A byte is loaded as a signed one: half of them have the high bit set.
+        (sort_in_place, torch.uint8, {}),
+        (sort_in_place, torch.int64, {"static_shapes": False}),
+        (sort_into_a_view, torch.float32, {}),
+        (sort_into_the_next_columns, torch.float32, {"static_shapes": False}),
+        (sort_in_a_branch, torch.float32, {}),
+        (
+            sort_later_rows,
+            torch.float32,
+            {"block_sizes": [1], "num_threads": [1, 32]},
+        ),
+        (clear_ahead_of_a_sort, torch.float32, {}),
+        (clear_ahead_of_a_sort, torch.float32, {"num_threads": [1, 64]}),
+        (clear_ahead_of_a_top_1, torch.float32, {}),
+        # With static shapes the sorted row of a scan comes out of shared memory.
+        (cumsum_of_a_sorted_row, torch.float32, {"static_shapes": False}),
+    ],
+)
+def test_a_row_that_the_loop_stores_is_sorted_as_it_was_loaded(
+    kernel: Callable[..., None], dtype: torch.dtype, options: dict[str, Any]
+) -> None:
+    x = torch.stack([torch.randperm(256)[:64] for _ in range(128)])
+    _check_stored_rows(kernel, x.to(DEVICE, dtype), **options)
+
+
+@skipIfNotCUDA()
+@pytest.mark.parametrize(("columns", "packets"), [(16, True), (64, False)])
+def test_a_row_is_sorted_as_it_was_loaded_beside_a_sum(
+    columns: int, packets: bool
+) -> None:
+    # A short row is stored in packets, behind the loop over its elements.
+    x = torch.stack([torch.randperm(256)[:columns] for _ in range(128)])
+    code = _check_stored_rows(
+        sort_beside_a_sum,
+        x.to(DEVICE, torch.float32),
+        block_sizes=[1],
+        num_threads=[1, 1],
+        cute_vector_widths=[4, 4],
+    )
+    assert ("_cute_store_u32_vec(x.iterator" in code) == packets
+
+
+@skipIfNotCUDA()
+@pytest.mark.parametrize(
+    ("kernel", "overrides"),
+    [
+        (cumsum_in_place, {"cute_lane_layouts": ["blocked", "blocked"]}),
+        (clear_ahead_of_a_cumsum, {"cute_lane_layouts": ["blocked", "blocked"]}),
+        (cumsum_beside_a_gathered_row, {"cute_vector_widths": [1, 4]}),
+    ],
+)
+def test_a_row_that_the_loop_stores_is_scanned_as_it_was_loaded(
+    kernel: Callable[..., None], overrides: dict[str, Any]
+) -> None:
+    code = _check_stored_rows(
+        kernel,
+        torch.randint(-4, 5, (4, 256), device=DEVICE).float(),
+        block_sizes=[1, 256],
+        num_threads=[1, 64],
+        **overrides,
+    )
+    assert _SERIAL_RESCAN in code
+
+
+@skipIfNotCUDA()
+def test_a_reverse_scan_of_a_row_in_packets_needs_no_copy() -> None:
+    # One thread has the row, and stores each element behind the loop that needs it.
+    code = _check_stored_rows(
+        cumsum_backwards_in_a_loop,
+        torch.randint(-4, 5, (128, 4), device=DEVICE).float(),
+        block_sizes=[1],
+        num_threads=[1, 1],
+        cute_vector_widths=[4, 2],
+    )
+    assert "cutlass.range_constexpr(4)" in code and "reread_row" not in code
 
 
 @helion.kernel(backend="cute", static_shapes=True)

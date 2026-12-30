@@ -7557,6 +7557,9 @@ class CuteBackend(Backend):
         from .emitters import MMA_DAG_ROOT
         from .idle_blocks import plan_idle_test
 
+        if refused := cute_codegen_state(codegen).unordered_row_copies:
+            # No scan of the root has turned the lanes such that the copy is not needed.
+            raise refused[0]
         if owner is None or owner is MMA_DAG_ROOT:
             plan_idle_test(codegen, root)
 
