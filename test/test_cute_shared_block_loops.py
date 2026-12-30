@@ -241,6 +241,7 @@ from helion.autotuner import PowerOfTwoFragment as Powers
 
 limits = types.ModuleType("limits")
 limits.which = 0
+limits.empty_like = torch.empty_like
 limits.dtype = torch.float32
 limits.specialize, limits.tile = hl.specialize, hl.tile
 limits.fragment = lambda *sizes: Powers(*sizes)
@@ -248,7 +249,7 @@ s = torch.empty(8, 64)
 size = 8
 
 
-@helion.kernel(backend="cute", static_shapes=True)
+@helion.kernel(backend="cute", static_shapes={})
 def store(
     x: torch.Tensor,
     y: torch.Tensor,
@@ -257,6 +258,7 @@ def store(
     out: torch.Tensor,
     n: int,
     tensors: list[torch.Tensor],
+    width: hl.constexpr = 64,
 ) -> torch.Tensor:
     {}
     {}
@@ -277,10 +279,13 @@ _LOOPS = {
 }
 
 
-def _with_rows(before: str, loop: str, path: Path, rows: str = "rows") -> ModuleType:
+def _with_rows(
+    before: str, loop: str, path: Path, rows: str = "rows", static_shapes: bool = True
+) -> ModuleType:
     # (A name of its own for each: code that is compiled for a source is shared.)
     file = path / f"{path.name}_{len(list(path.iterdir()))}.py"
-    file.write_text(_ROWS.format(before, _LOOPS[loop].replace("rows", rows)))
+    body = _LOOPS[loop].replace("rows", rows)
+    file.write_text(_ROWS.format(static_shapes, before, body))
     return load_generated_module(file)
 
 
@@ -293,21 +298,32 @@ def _row_packets(loop: str) -> helion.Config:
     )
 
 
-def _bind_rows(before: str, loop: str, path: Path, rows: str = "rows") -> BoundKernel:
+def _bind_rows(
+    before: str, loop: str, path: Path, rows: str = "rows", static_shapes: bool = True
+) -> BoundKernel:
     args = (*(torch.empty(8, 64) for _ in "xy"), torch.empty(8), torch.empty(8, 64))
-    kernel = _with_rows(before, loop, path, rows).store
+    kernel = _with_rows(before, loop, path, rows, static_shapes).store
     return cpu_bind(kernel, (*args, torch.empty(8, 64), 16, [torch.empty(8, 64)]))
 
 
+def _made(
+    before: str, path: Path, static_shapes: bool = True
+) -> list[tuple[int, ...]] | None:
+    bound = _bind_rows(before, "update", path, static_shapes=static_shapes)
+    with bound.env, bound.host_function:
+        tensors = promote_output_axis._made_tensors(bound.host_function)
+    return None if tensors is None else [tuple(tensor.shape) for tensor in tensors]
+
+
 @pytest.mark.parametrize("loop", _LOOPS)
-def test_only_a_kernel_of_its_arguments_has_packets_in(
-    loop: str, tmp_path: Path
-) -> None:
+def test_a_tensor_that_can_change_has_no_packets_in(loop: str, tmp_path: Path) -> None:
     for before, rows, is_packed in (
         ("m = 8", "rows", True),
+        ("rows = x.new_zeros((8, 64))", "rows", True),
+        ("rows = rows[:8].view(8, 64)", "rows", True),
         ("m = 8", "tensors[0]", False),
         ("m = 8", "s", False),
-        ("rows = x.new_zeros((8, 64))", "rows", False),
+        ("rows = x.new_zeros((8, 64 + (n > 64)))", "rows", False),
         # Python skips the message of an assertion that holds.
         ("assert n > 2, (rows := x)", "rows", False),
         # A launch may have x under that name, or the argument with other strides, from
@@ -323,11 +339,6 @@ def test_only_a_kernel_of_its_arguments_has_packets_in(
 
 
 def test_what_a_wrapper_may_have_beside_its_root_loops(tmp_path: Path) -> None:
-    def is_let_through(before: str) -> bool:
-        bound = _bind_rows(before, "update", tmp_path)
-        with bound.env, bound.host_function:
-            return promote_output_axis._names_only_sizes(bound.host_function)
-
     for before in (
         "m = 8",
         "a, b = x.shape; m = a * b // 2 - n",
@@ -338,12 +349,64 @@ def test_what_a_wrapper_may_have_beside_its_root_loops(tmp_path: Path) -> None:
         "m = x.numel() + x.dim() + x.stride(0) * x.element_size(); c = x.is_contiguous()",
         "assert n > 2, f'{n} of {x.shape[0]:d}'",
         "for i in hl.grid(x.size(0)): steps[i] = n\n    hl.barrier()",
+        "m = helion.cdiv(n, 3)",
     ):
-        assert is_let_through(before), before
-    # Nothing else is, be it harmless or not.
+        assert _made(before, tmp_path) == [], before
+    for before, shape in (
+        ("v = torch.empty([3, 1500], dtype=torch.float32, device=x.device)", (3, 1500)),
+        ("v = torch.zeros(*x.shape, dtype=x.dtype)", (8, 64)),
+        ("a, b = x.shape; v = torch.ones([a, b + 1], dtype=x.dtype)", (8, 65)),
+        ("v: torch.Tensor = torch.full((8, 2), -1.0, dtype=x.dtype)", (8, 2)),
+        ("v = x.new_empty([*x.shape[:-1], helion.cdiv(x.size(1), 7)])", (8, 10)),
+        ("v = x.new_full([x.shape[-1] * 2], 0.0)", (128,)),
+        ("v = torch.empty_like(x)", (8, 64)),
+        ("v = torch.zeros_like(x, dtype=torch.int32)", (8, 64)),
+        ("v = torch.full_like(x[2:4], 1.0)", (2, 64)),
+        ("v = x[:-4]", (4, 64)),
+        ("v = x[:4].view(2, 2, -1)", (2, 2, 64)),
+        ("v = x.view(x.size(0) // 2, 128)", (4, 128)),
+        ("v = x.new_empty((8, hl.specialize(x.size(1)) + width))", (8, 128)),
+    ):
+        assert _made(before, tmp_path) == [shape], (before, _made(before, tmp_path))
     for before in (
-        "v = rows.view((8, 64))",
+        "v = x.new_empty(3); w = v.view(1, 3)",
+        "v, w = x[3:4], torch.empty_like(y)",
+    ):
+        shapes = _made(before, tmp_path)
+        assert shapes is not None and len(shapes) == 2, before
+    # Nothing else is let through, be it harmless or not.
+    for before in (
         "v = rows",
+        "v = rows.reshape((8, 64))",
+        "v = rows[0]",
+        "v = rows[n:]",
+        "v = rows.t()",
+        "v = limits.empty_like(x)",
+        "v = (torch, limits)[limits.which].empty_like(x)",
+        "v = torch.empty_like(s)",
+        "v = hl.zeros((8, 64), dtype=x.dtype)",
+        "v = torch.empty_like(x, dtype=limits.dtype)",
+        "v = torch.empty((8, 64))",
+        "v = torch.empty((8, 64), dtype=None)",
+        "v = torch.empty((8, 64), dtype=x.dtype, out=rows)",
+        "v = torch.empty((8, limits.which), dtype=x.dtype)",
+        # The trace has 64 for each, and a call with n = 17 or 65 the same binding.
+        "v = x.new_empty((8, 64 + (n > 64)))",
+        "m = 3 + (n == 16); v = x.new_empty((8, n + 48))",
+        "v = x.view(n // 2, -1)",
+        "t = x.new_empty((n // 2, 64)); v = t.view(8, -1)",
+        "b = hl.register_block_size(8); v = x.new_empty((8, b))",
+        "t = x.new_empty((8, n + 48)); v = torch.empty_like(t)",
+        "v = x.new_empty((8, 64 + (not n)))",
+        "w = n > 64; v = x.new_empty((8, 64 + w))",
+        "v = x.new_empty((8, 64 + x.is_contiguous()))",
+        "v = x.new_empty((8, x.stride(0)))",
+        "v = x.new_empty((8, helion.cdiv(64 + (n > 64), 1)))",
+        "v = x.new_empty((8, x.shape[n - 15]))",
+        "v = x.new_empty((8, (64 + (n > 64), 2)[0]))",
+        "v = x.new_empty((8, *[64 + (n > 64)]))",
+        "m = 8; m = 64 + (n > 64); v = x.new_empty((8, m))",
+        "torch.empty_like(x)",
         "m = x.is_cuda",
         "m = x.size(limits.which)",
         "m = limits.which",
@@ -355,7 +418,7 @@ def test_what_a_wrapper_may_have_beside_its_root_loops(tmp_path: Path) -> None:
         "m = [i for i in (8, 64)]",
         "m = 8 if n > 2 else 9",
         "m = hl.constexpr(8)",
-        "m = hl.specialize(rows.view(8, 64).shape)",
+        "m = hl.specialize(rows.reshape(8, 64).shape)",
         "m = limits.specialize(n)",
         "m = (hl, limits)[limits.which].specialize(n)",
         "m = hl.register_tunable('m', limits.fragment(1, 8))",
@@ -369,7 +432,52 @@ def test_what_a_wrapper_may_have_beside_its_root_loops(tmp_path: Path) -> None:
         "for i in hl.tile(limits.which + 8): steps[i] = n",
         "return rows.view(8, 64)",
     ):
-        assert not is_let_through(before), before
+        assert _made(before, tmp_path) is None, before
+
+
+def test_what_a_wrapper_may_make_of_tensors_with_dynamic_shapes(tmp_path: Path) -> None:
+    # The key does not hold the strides that a view gets, or a copy of the layout of x.
+    # (For ``empty_like`` the trace has symbols where it cannot tell.)
+    for before, is_let_through in (
+        ("v = x.new_empty(x.shape)", True),
+        ("v = torch.empty([x.size(0), 65], dtype=x.dtype)", True),
+        ("a, b = x.shape; v = x.new_empty((8, -b * 2 % 7 + b // a - 1))", True),
+        # Each is 64 for 64 columns and 65 for 72, and the trace has 64 for some of them.
+        ("v = x.new_empty((8, 64 + (x.size(1) > 64)))", False),
+        ("v = x.new_empty((8, 64 + (not x.size(1) - 72)))", False),
+        ("v = x.new_empty((8, 56 + (x.size(1) >> 3)))", False),
+        ("v = x.new_empty((8, 63 + helion.next_power_of_2(n=x.size(1) // 36)))", False),
+        ("v = x.new_empty((8, ((65,) * (x.size(1) // 36) + (64,))[1]))", False),
+        ("v = x.new_empty((8, (64, 65, 66)[x.size(1) // 36 - 1]))", False),
+        (
+            "t = x.new_empty((64, 65)); v = x.new_empty(t.size(dim=x.size(1) // 72))",
+            False,
+        ),
+        # (The trace has 8192 for a quotient of its own that compares equal to it.)
+        (
+            "p = helion.cdiv(x.size(1), 36); m = 3 + (p == 8192); v = x.new_empty((8, p))",
+            False,
+        ),
+        ("v = torch.empty_like(x)", True),
+        ("v = torch.zeros_like(x)", False),
+        ("v = x[:4]", False),
+        ("v = x.view(x.size(0), -1)", False),
+    ):
+        shapes = _made(before, tmp_path, static_shapes=False)
+        assert (shapes is not None) == is_let_through, before
+
+
+def test_a_tensor_like_one_with_symbolic_strides_can_change(tmp_path: Path) -> None:
+    # A graph with symbolic strides launches the code for a transposed x, too, and with it
+    # ``v`` is transposed.
+    bound = _bind_rows("v = torch.empty_like(x)", "update", tmp_path)
+    env, host = bound.env, bound.host_function
+    x = host.params.arguments["x"]
+    with env, host:
+        (v,) = promote_output_axis._made_tensors(host)
+        assert promote_output_axis.traced_tensor_test()(v)
+        with env.without_dispatch_guards([env.input_sources[x]]):
+            assert not promote_output_axis.traced_tensor_test()(v)
 
 
 def test_a_tensor_with_another_name_is_no_argument(
@@ -377,11 +485,11 @@ def test_a_tensor_with_another_name_is_no_argument(
 ) -> None:
     # The launch passes the tensor of ``y`` as ``rows``.
     bound = _bind_rows("rows = y; y = 0", "later", tmp_path)
-    monkeypatch.setattr(promote_output_axis, "_names_only_sizes", lambda host: True)
+    monkeypatch.setattr(promote_output_axis, "_made_tensors", lambda host: [])
     with bound.env, bound.host_function:
         arguments = bound.host_function.params.arguments
-        is_argument = promote_output_axis.argument_test()
-        names = [name for name in ("x", "y", "out") if is_argument(arguments[name])]
+        is_traced = promote_output_axis.traced_tensor_test()
+        names = [name for name in ("x", "y", "out") if is_traced(arguments[name])]
     assert names == ["x", "out"]
 
 
@@ -404,6 +512,7 @@ _RESIZED = (
     [
         ("rows = x.new_zeros((8, max(n, 64)))", {"n": 65}, 65),
         ("rows = x.new_zeros((8, 64 + (n > 64)))", {"n": 65}, 65),
+        ("m = 3 + (n == 16); rows = x.new_zeros((8, n + 48))", {"n": 17}, 65),
         (
             "rows = x.new_zeros((8, 64), dtype=limits.dtype)",
             {"dtype": torch.bfloat16},
@@ -444,6 +553,41 @@ def test_cuda_a_tensor_that_changes_between_calls_matches_eager(
         assert found.dtype == now.get("dtype", torch.float32)
         assert torch.equal(found[:, :61], expected[:, :61].to(found.dtype))
         assert torch.equal(out[:, :61], added[:, :61])
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize(
+    ("loop", "before", "static_shapes"),
+    [
+        *((loop, "rows = x.new_zeros(x.shape)", True) for loop in _LOOPS),
+        *((loop, "rows = x.new_zeros(x.shape)", False) for loop in _LOOPS),
+        ("later", "base = x.new_zeros((9, 64)); rows = base[1:]", True),
+        ("later", "base = x.new_zeros(512); rows = base.view(8, -1)", True),
+    ],
+)
+def test_cuda_packets_into_tensors_that_the_wrapper_makes_match_eager(
+    loop: str, before: str, static_shapes: bool, tmp_path: Path
+) -> None:
+    kernel = _with_rows(before, loop, tmp_path, static_shapes=static_shapes).store
+    run = bound = None
+    # (With dynamic shapes a call with 8 more values in a row runs the same code.)
+    for width in (64,) if static_shapes else (64, 72):
+        x = (torch.arange(8.0 * width, device=DEVICE) % 113).view(8, width)
+        y = (torch.arange(8.0 * width, device=DEVICE) % 7).view(8, width)
+        steps, out = torch.zeros(8, device=DEVICE), torch.zeros_like(x)
+        args = (x, y, steps, torch.zeros_like(x), out, 16, [steps + 1])
+        if run is None or bound is None:
+            bound = kernel.bind(args)
+            config = _row_packets(loop)
+            assert "_cute_store_u32_vec(rows.iterator" in bound.to_code(config)
+            run = bound.compile_config(config)
+        assert kernel.bind(args) is bound
+        expected = x * (2 if loop == "later" else 1 if loop == "update" else y + 1)
+        found = run(*args)
+        assert found.shape == x.shape
+        assert torch.equal(found[:, :61], expected[:, :61])
+        assert torch.equal(out[:, :61], (x + 1)[:, :61])
 
 
 @pytest.mark.cuda

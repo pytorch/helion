@@ -548,6 +548,36 @@ def test_a_table_off_the_packet_boundary() -> None:
     assert PACKETS[torch.bfloat16] not in code, code
 
 
+def _into_zeros(ids: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    out = torch.zeros([5, x.size(1)], dtype=x.dtype, device=x.device)
+    for i in hl.tile(x.size(0)):
+        row = _centered(x[i, :]).to(out.dtype)
+        hl.atomic_add(out, [ids[i], hl.arange(128)], row)
+    return out
+
+
+def test_lanes_add_in_packets_to_a_table_that_the_wrapper_makes() -> None:
+    code = _codegen(_into_zeros, _args()[:2], _config(32))
+    assert PACKETS[torch.bfloat16] in code, code
+    assert ELEMENT not in code, code
+
+
+def _rows_and_sums() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ids = torch.arange(16, device=DEVICE) % 5
+    x = (torch.arange(2048, device=DEVICE).view(16, 128) % 8).to(torch.bfloat16)
+    sums = torch.zeros(5, 128, device=DEVICE).index_add_(0, ids, x.float() - 3.5)
+    return ids, x, sums
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_cuda_packets_into_a_table_that_the_wrapper_makes() -> None:
+    kernel = helion.kernel(_into_zeros, backend="cute", static_shapes=True)
+    ids, x, sums = _rows_and_sums()
+    run = kernel.bind((ids, x)).compile_config(helion.Config(**_config(32)))
+    torch.testing.assert_close(run(ids, x).float(), sums, rtol=0, atol=0)
+
+
 def _into_new_rows(ids: torch.Tensor, x: torch.Tensor, n: int) -> torch.Tensor:
     out = torch.zeros([5, 128 + (n > 128)], dtype=x.dtype, device=x.device)
     for i in hl.tile(x.size(0)):
@@ -556,7 +586,7 @@ def _into_new_rows(ids: torch.Tensor, x: torch.Tensor, n: int) -> torch.Tensor:
     return out
 
 
-def test_a_table_that_the_wrapper_makes_keeps_its_single_elements() -> None:
+def test_a_table_that_can_change_keeps_its_single_elements() -> None:
     # Of n the key of the binding holds the type.  With 129 values in a row, a packet of
     # the second row stops the GPU (cudaErrorMisalignedAddress).
     code = _codegen(_into_new_rows, (*_args()[:2], 128), _config(32))
@@ -568,17 +598,14 @@ def test_a_table_that_the_wrapper_makes_keeps_its_single_elements() -> None:
 @skipIfNotCUDA()
 def test_cuda_a_table_with_rows_of_another_length() -> None:
     kernel = helion.kernel(_into_new_rows, backend="cute", static_shapes=True)
-    ids = torch.arange(16, device=DEVICE) % 5
-    x = (torch.arange(2048, device=DEVICE).view(16, 128) % 8).to(torch.bfloat16)
+    ids, x, sums = _rows_and_sums()
     bound = kernel.bind((ids, x, 128))
     run = bound.compile_config(helion.Config(**_config(32)))
-    expected = torch.zeros(5, 128, device=DEVICE).index_add_(0, ids, x.float() - 3.5)
     for n in (128, 129):
         assert kernel.bind((ids, x, n)) is bound
         out = run(ids, x, n)
         assert out.shape == (5, n)
-        found = out[:, :128].float()
-        torch.testing.assert_close(found, expected, rtol=0, atol=0)
+        torch.testing.assert_close(out[:, :128].float(), sums, rtol=0, atol=0)
 
 
 def test_code_for_inputs_at_any_address() -> None:

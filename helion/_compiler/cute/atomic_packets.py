@@ -86,7 +86,7 @@ from .persistent_branch_vec import _plain_arithmetic
 from .persistent_branch_vec import _pointer_integer_affine_form
 from .persistent_branch_vec import _range_extent
 from .persistent_branch_vec import _tensor_stride_reference
-from .promote_output_axis import launches_only_arguments
+from .promote_output_axis import launches_traced_tensors
 from .scalar_integer import _integer_expression
 from .scalar_integer import integer_address_parameter_kinds
 
@@ -784,7 +784,7 @@ def pack_lane_adds(
         or capability < _CUTE_VECTOR_ATOMIC_MIN_CAPABILITY
         # (such a bundle runs the code for inputs at any address)
         or env.config_spec.unversioned_aot_code
-        or not launches_only_arguments(device_function)
+        or not launches_traced_tensors(device_function)
     ):
         return body
     tensors = {

@@ -8276,7 +8276,7 @@ inputs with two seeds, six element layouts and three loop layouts.
 
 - Area: CuTe packets into or beside a tensor that the wrapper makes, picks or
   resizes by a value the binding's key does not hold. That is every packet that
-  does not ask `launches_only_arguments()`: those of a kernel's first root loop,
+  does not ask `launches_traced_tensors()`: those of a kernel's first root loop,
   of any root loop whose tiles are whole packets, of the rows of a reduction,
   and those that `cute_asm_packets=True` brings around inline assembly.
 - What is wrong: the trace has that value as a literal, and a later call with
