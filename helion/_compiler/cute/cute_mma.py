@@ -10384,7 +10384,7 @@ def _tcgen05_dual_b_swap_ab_admissible(
 ) -> bool:
     """Whether a dual-B pair may run swapped (``C^T = [Wg; Wu] @ X^T``) on
     1-CTA tcgen05: unbatched rank-2 combined-output dual-B with K-major
-    weights (``[N, K]``) and K-major input (``[M, K]``), broadcast-only aux
+    weights and K-major input (``[M, K]``), broadcast-only aux
     loads (if any), and K a multiple of one 128B swizzle atom. The output
     in this frame is the program's ``out.mT`` for a shared-right pair."""
     dual_b = candidate.dual_b
@@ -10410,9 +10410,6 @@ def _tcgen05_dual_b_swap_ab_admissible(
         return False
     swapped = operands.swapped_view()
     if swapped.lhs.matrix_major != "row" or swapped.rhs.matrix_major != "col":
-        return False
-    rhs2 = dual_b.rhs2_tensor
-    if rhs2.ndim != 2 or _tcgen05_tma_matrix_major(rhs2) != "row":
         return False
     out = dual_b.combined_tensor
     if dual_b.shared_rhs:

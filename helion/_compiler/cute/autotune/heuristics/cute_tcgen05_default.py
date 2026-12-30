@@ -507,8 +507,6 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
 
     @classmethod
     def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
-        if env.config_spec.tcgen05.dual_b_count > 1:
-            return False
         return cls._pick(env, device_ir) is not None
 
     @classmethod
@@ -1458,6 +1456,15 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
         # family, a plain dense GEMM body (``_edge_k_tail_default``).
         if not spec.tcgen05.search_enabled or state.device_sm_count <= 0:
             return None
+        if state.dual_b_count > 1:
+            if not state.swap_ab:
+                return None
+            # silu(x @ g) * (x @ u) over 8 to 48 rows, computed transposed. Persistent
+            # CTAs run it on tensor cores. The base default has flat ones, on which
+            # threads multiply:
+            #     block_sizes=[16, 64, 16], pid_type="flat"
+            swapped = seeds.autotune_seed_configs(state)
+            return Config(**_promoted_values(swapped[0])) if swapped else None
         if not spec.tcgen05.matmul_operands_tma_provable:
             if state.prologue_active and state.swap_ab and not state.kernel_has_atomics:
                 decode_pro = seeds.swapped_decode_prologue_seed_configs(state)

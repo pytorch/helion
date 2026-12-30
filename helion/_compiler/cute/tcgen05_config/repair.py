@@ -9934,6 +9934,10 @@ def _fix_cluster_m1_persistent_search_config(
         and not smem.one_cta_odd_row_bulk_shape(state, bm=bm, bn=bn, bk=bk)
         and not _small_n_persistent_zero_fill_sample(state, config, bm=bm, bn=bn)
         and not (state.dense_swap_ab_eligible and config.get(SWAP_AB_KEY) is True)
+        # Swapped, silu(x @ g) * (x @ u) runs on persistent CTAs only
+        # (_dual_b_config_supported), and its epilogue skips the rows of the last tile
+        # that x does not have: 16 of [32, 128, 64] for 48 rows.
+        and not (state.dual_b_count > 1 and state.swap_ab)
         and not (
             state.prologue_active
             and state.swap_ab
