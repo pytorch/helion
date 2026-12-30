@@ -46,7 +46,10 @@ def _masks(kernel: helion.Kernel, k: int) -> int:
 
 
 def _count_masks(code: str) -> int:
-    return len(re.findall(r"^ *(?:_mask_to|_mask_select)\w* = ", code, re.MULTILINE))
+    # With the dtype asserts a mask is assigned twice: _mask_to = tl.cast(_mask_to, ...)
+    return len(
+        set(re.findall(r"^ *((?:_mask_to|_mask_select)\w*) = ", code, re.MULTILINE))
+    )
 
 
 @helion.kernel(static_shapes=True, autotune_effort="none")
