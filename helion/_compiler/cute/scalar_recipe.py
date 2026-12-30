@@ -162,6 +162,9 @@ OPERAND_TYPED_HELPERS = frozenset(
 # (``join_cast.py``) and the bitwise copysign (``copysign.py``).  Shared with
 # ``tile_strategy``'s relocation proofs.
 PURE_HELPERS = PURE_DECODE_HELPERS | OPERAND_TYPED_HELPERS | {"_cute_join_cast"}
+# Those of torch.fmax and torch.fmin of FP32 and of the exact GELU: a generation of a
+# kernel can take them for calls of unknown effects (``CuteRegeneration.run``).
+DOUBTED_HELPERS = frozenset({"_cute_gelu_erf_exact_f32x2", "_cute_numeric_extremum"})
 # Pure functions of FP32 scalars as well: the forms of torch.erf() and others in
 # ``epilogue_helpers.py``.
 _RECIPE_HELPERS = PURE_HELPERS | {

@@ -1785,7 +1785,7 @@ def test_a_kernel_refused_with_new_packets_loads_elements(kernel: Any) -> None:
     # One thread that sums the tile: the packet's address needs the loaded row ahead
     # of the lanes, where the pass that makes one loop of them takes no load.
     with (
-        patch.object(CuteRegeneration, "run", lambda self, generate: generate()),
+        patch.object(CuteRegeneration, "run", lambda self, generate, _: generate()),
         pytest.raises(helion.exc.BackendUnsupported, match="scalar ownership proof"),
     ):
         _sums_code(bound, 1)
@@ -1856,7 +1856,7 @@ def test_only_a_refusal_after_a_new_packet_generates_again(
         with pytest.raises(
             (helion.exc.BackendUnsupported, helion.exc.InvalidConfig)
         ) as raised:
-            CuteRegeneration().run(generate)
+            CuteRegeneration()._run_without_refused_packets(generate)
     assert disabled == [False, True][:generations]
     assert not state.proven_packets_disabled
     assert f"pass {generations}" in str(raised.value)
