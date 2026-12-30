@@ -5848,6 +5848,29 @@ class PopulationBasedSearch(BaseSearch):
             return []
         return [timed]
 
+    def _timed_module(self, member: PopulationMember) -> str | None:
+        """The generated module that the search timed for ``member``, read from the
+        file that it was loaded from.  None where the kernel names no such file, or
+        where the text in it is not the one that ``member.fn`` was made from, by the
+        hash that the backend attached to the function.
+
+        A render takes seconds for a kernel of many loops, and the finalists would
+        render here one after the other: 72 s of a search over 127 zero fills in one
+        launch."""
+        path = self.kernel.get_cached_path(member.config)
+        if path is None:
+            return None
+        backend = self.config_spec.backend
+        timed = backend.generated_source_hash(member.fn)
+        if timed is None:
+            return None
+        try:
+            # (bytes that are no text any more have another hash below)
+            module = Path(path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        return module if backend.rendered_source_hash(module) == timed else None
+
     def _prefer_backend_preference_within_tolerance(
         self,
         after: PopulationMember,
@@ -5874,7 +5897,8 @@ class PopulationBasedSearch(BaseSearch):
         the hook is a class method, so no backend instance is needed, and a
         search built around a stand-in spec ranks by the real backend's rule.
         The hook reads a finalist's lowering off its rendered module, which
-        it asks for on demand (``BoundKernel.to_code``, once per finalist).
+        it asks for on demand: the one that the search timed
+        (``_timed_module``), else a new render (``BoundKernel.to_code``).
         """
         from .._compiler.backend_registry import get_backend_class
 
@@ -5888,7 +5912,11 @@ class PopulationBasedSearch(BaseSearch):
 
                 def source() -> str:
                     if config not in sources:
-                        sources[config] = self.kernel.to_code(config) or ""
+                        sources[config] = (
+                            self._timed_module(member)
+                            or self.kernel.to_code(config)
+                            or ""
+                        )
                     return sources[config]
 
                 ranks[config] = hook(config, source)
