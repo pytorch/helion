@@ -8,7 +8,10 @@ permuted view. ``mm_mixed_stores`` is its rank-2, aux-only-free core: an FP32
 accumulator store beside a BF16 ``acc + aux`` store. ``mm_and_copy`` puts an
 aux-only ``2 * aux`` store first or last, where it waits for or releases the
 accumulator. ``mm_reread_output`` copies an output the epilogue writes
-itself, which the epilogue must not adopt.
+itself, which the epilogue must not adopt. ``mm_two_stores_in_a_branch``
+computes and stores the first 128 rows only, ``mm_two_stores_in_a_loop`` does it
+with all rows in each of three passes, and ``mm_add_in_a_loop`` adds to its
+output in each pass.
 """
 
 from __future__ import annotations
@@ -97,6 +100,48 @@ def mm_reread_output(
             acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
         acc_out[tile_m, tile_n] = acc.to(torch.bfloat16)
         copy_out[tile_m, tile_n] = acc_out[tile_m, tile_n]
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def mm_two_stores_in_a_branch(
+    a: torch.Tensor, b: torch.Tensor, acc_out: torch.Tensor, twice_out: torch.Tensor
+) -> None:
+    m, k = a.shape
+    n = b.shape[1]
+    for tile_m, tile_n in hl.tile([m, n]):
+        if tile_m.begin < 128:
+            acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+            for tile_k in hl.tile(k):
+                acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+            acc_out[tile_m, tile_n] = acc
+            twice_out[tile_m, tile_n] = acc * 2.0
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def mm_two_stores_in_a_loop(
+    a: torch.Tensor, b: torch.Tensor, acc_out: torch.Tensor, twice_out: torch.Tensor
+) -> None:
+    m, k = a.shape
+    n = b.shape[1]
+    for tile_m, tile_n in hl.tile([m, n]):
+        for _ in hl.tile(3, block_size=1):
+            acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+            for tile_k in hl.tile(k):
+                acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+            acc_out[tile_m, tile_n] = acc
+            twice_out[tile_m, tile_n] = acc * 2.0
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def mm_add_in_a_loop(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
+    m, k = a.shape
+    n = b.shape[1]
+    for tile_m, tile_n in hl.tile([m, n]):
+        for _ in hl.tile(3, block_size=1):
+            acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+            for tile_k in hl.tile(k):
+                acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+            out[tile_m, tile_n] = out[tile_m, tile_n] + acc
 
 
 def bmm_three_stores_args(

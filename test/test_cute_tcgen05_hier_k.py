@@ -333,6 +333,8 @@ class TestCuteTcgen05HierK(TestCase):
                 self.assertIn("'rhs_hier_k_view':", code, label)
                 self.assertIn("'k_total_size': 512", code, label)
                 self.assertIn("cute.local_tile(tma_tensor_a,", code, label)
+                # The outer K loop is a part of the product: no loop runs it again.
+                self.assertNotIn("end_pass", code, label)
 
     def test_hier_k_wgrad_mid_batch_output_and_narrow_n_seed(self) -> None:
         o = torch.empty((2, 32, 2048, 128), dtype=torch.bfloat16)

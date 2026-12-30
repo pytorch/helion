@@ -30318,6 +30318,15 @@ def _emit_mma_pipeline(
     # critical path of the CTAs the hardware dispatches last).
     tcgen05_deferred_barrier_inits: list[str] = []
     tcgen05_deferred_init_warps: set[int] = set()
+    # Whether a loop of the tile loop runs the product and all that is set up
+    # for it, as ``for step in hl.tile(3):`` around the K loop does.
+    tcgen05_runs_again = (
+        fx_node is not None
+        and not (isinstance(mma, _CuteMmaNode) and mma.operands.has_hier_k)
+        and k_loop_in_a_loop(cg.codegen_graphs, fx_node.graph)
+    )
+    # The pipelines and the mbarriers that are set up for the product.
+    tcgen05_barriers: list[str] = []
     # Relinquish the TMEM allocation permit right after the (single)
     # allocation on the plain path, as CUTLASS's sm100 kernels do, so the
     # teardown does not serialize it behind the epilogue drain.
@@ -33239,6 +33248,7 @@ def _emit_mma_pipeline(
                 f"cutlass.pipeline.Agent.Thread, cutlass.Int32({tcgen05_acc_consumer_arrive_count_value}))"
             )
         )
+        tcgen05_barriers.append(plan.tcgen05_plan.acc_pipeline)
         if tcgen05_split_barrier_init:
             # Built without the DSL's warp-0 serial mbarrier init; the inits
             # are emitted ahead of the cluster arrive
@@ -33477,6 +33487,7 @@ def _emit_mma_pipeline(
                         tcgen05_sched_consumer_thread_count
                     )
                     tcgen05_sched_consumer_mask_to_leader = False
+                tcgen05_barriers.append(tcgen05_sched_plan.pipeline)
                 prefix.extend(
                     _emit_sched_pipeline_setup(
                         tcgen05_sched_plan,
@@ -33740,6 +33751,7 @@ def _emit_mma_pipeline(
                             }
                         )
                 df.cute_state.register_tcgen05_aux_pipeline_plan(tcgen05_aux_plan)
+                tcgen05_barriers.append(tcgen05_aux_plan.pipeline)
                 prefix.extend(
                     _emit_tcgen05_aux_pipeline_setup(
                         tcgen05_aux_plan,
@@ -33922,6 +33934,7 @@ def _emit_mma_pipeline(
                     }
                 )
             df.cute_state.register_tcgen05_aux_pipeline_plan(epi_tma_plan)
+            tcgen05_barriers.append(epi_tma_plan.pipeline)
             prefix.extend(
                 _emit_tcgen05_aux_pipeline_setup(
                     epi_tma_plan,
@@ -38492,6 +38505,7 @@ def _emit_mma_pipeline(
                 or (plan.tcgen05_a_source_tmem and plan.tcgen05_cluster_n > 1)
                 else ""
             )
+            tcgen05_barriers.append(tma_pipeline)
             if tcgen05_split_barrier_init:
                 prefix.append(
                     statement_from_string(
@@ -39515,6 +39529,7 @@ def _emit_mma_pipeline(
                 exec_active=plan.tcgen05_plan.exec_active,
             )
             prefix.extend(scalar_smem_sync.setup_stmts())
+            tcgen05_barriers.append(scalar_smem_sync.barrier_ptr)
         if plan.mma_impl == "tcgen05" and plan.tcgen05_use_tma:
             assert plan.tcgen05_plan is not None
             assert tma_warp is not None
@@ -41000,6 +41015,12 @@ def _emit_mma_pipeline(
             tmem_xform_active=tmem_xform_active,
             acc_overlap_cols=plan.tcgen05_acc_overlap_cols,
             acc_total_cols=plan.tcgen05_mma_bn,
+            end_of_pass=(
+                f"{prologue_runtime(df)}.end_pass({', '.join(tcgen05_barriers)}, "
+                f"tma={plan.tcgen05_use_tma})"
+                if tcgen05_runs_again
+                else ""
+            ),
         )
         segment_store_m_offset = ""
         segment_store_start = ""

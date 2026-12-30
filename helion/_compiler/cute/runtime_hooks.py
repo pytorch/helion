@@ -171,10 +171,14 @@ def record_host_structural_facts(
     )
     # ``tcgen05_split_k`` guards only the tcgen05 tile store with its
     # last-arriver check; the knob needs a body whose only side effect is
-    # that store.
-    config_spec.tcgen05.split_k_plain_body = host_function_has_plain_store_body(
-        host_function,
-        allowed_stores=config_spec.tcgen05.dual_b_allowed_stores,
+    # that store.  In a loop of the tile loop, a CTA that is done with a pass
+    # would write the next partial sum over one that is not added up yet.
+    config_spec.tcgen05.split_k_plain_body = (
+        host_function_has_plain_store_body(
+            host_function,
+            allowed_stores=config_spec.tcgen05.dual_b_allowed_stores,
+        )
+        and not config_spec.tcgen05.product_in_a_loop
     )
     # Split K's partial tiles store through the flat-edge TMA path only
     # (``split_k_tiles_supported``).

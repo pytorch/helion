@@ -8622,10 +8622,12 @@ inputs with two seeds, six element layouts and three loop layouts.
   relinquish, relinquish. Measured on a GB300 under [128, 128, 16], the
   two products at K=32 are right on 128 CTAs and do not return within 60 s
   on 1024 or 8192. At K=36 they do not return within 30 s on 128 or 1024
-  CTAs. One product inside `while i < count[0]:` under [128, 128, 64] is
-  off by up to 160 with `count[0]` 2 and exact with 1. No cause is
-  established. A TMEM deadlock between two CTAs on one SM is inferred for
-  K=32 only.
+  CTAs. No cause is established. A TMEM deadlock between two CTAs on one SM
+  is inferred for K=32 only. One product in a loop also allocates in every
+  pass, after it freed the TMEM of the last one. No failure of that is known:
+  on a GB300, 18 kernels with a `for`, a `while` or two nested loops were
+  right under all 1,745 configs that ran, at three to seven sizes (73 more
+  were refused).
 - Since: on `main` when the entry was added.
 - Why deferred: one shared allocation per CTA is a redesign of the TMEM
   lifecycle in code shared by every tcgen05 kernel, so it changes kernels

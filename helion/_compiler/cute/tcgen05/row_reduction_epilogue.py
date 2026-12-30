@@ -1414,12 +1414,14 @@ def codegen_tcgen05_row_reductions(
             )
         ]
     post_loop = (
-        []
-        if claims[0][0]
-        else [
+        [
             statement_from_string(line)
             for line in lifecycle.render_store_post_loop_lines()
         ]
+        if df.cute_state.owns_tcgen05_teardown(
+            value, is_secondary=claims[0][0], is_final=releases
+        )
+        else []
     )
     df.cute_state.register_tcgen05_post_loop_stmts(post_loop)
     return [*prelude, *stmts, *post_loop]

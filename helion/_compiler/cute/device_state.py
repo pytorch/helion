@@ -1363,6 +1363,18 @@ class CuteDeviceFunctionState:
         emitted.add(store_node)
         return is_secondary, len(emitted) == len(expected)
 
+    @staticmethod
+    def owns_tcgen05_teardown(
+        value: CuteTcgen05StoreValue, *, is_secondary: bool, is_final: bool
+    ) -> bool:
+        """Whether a store ends the matmul's pipelines and frees its TMEM.
+
+        The last one does, in whatever block they are: the others load the
+        accumulator before that. A role-local epilogue does it all behind the
+        tile loop. There it is the first one, so that the free does not wait for
+        what the others stored through TMA."""
+        return not is_secondary if value.use_role_local_epi else is_final
+
     def register_tcgen05_matmul_plan(
         self, plan: CuteTcgen05MatmulPlan, *, graph: torch.fx.Graph
     ) -> None:
@@ -1463,12 +1475,10 @@ class CuteDeviceFunctionState:
 
         The persistent codegen path pulls post-loop cleanup out of the work-tile
         loop. The non-persistent (flat-grid) path leaves those statements where
-        the store lowering emitted them. When a single accumulator fans out to
-        multiple stores, the primary store's matmul drain / TMEM-free teardown is
-        emitted inline before later store bodies; the teardown must instead run
-        after every store has read the still-live accumulator TMEM. Moving the
-        tagged statements to the end (preserving relative order) keeps the
-        single-store case a no-op while fixing the fan-out ordering.
+        the last store of each accumulator emitted them
+        (``owns_tcgen05_teardown``). Moving them to the end (preserving relative
+        order) is a no-op with one matmul. With several, each teardown runs
+        behind the stores of all of them.
         """
         post_loop_stmt_ids = self.tcgen05.post_loop_stmt_ids
         if not post_loop_stmt_ids:
