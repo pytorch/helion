@@ -63,6 +63,7 @@ from .dtypes import CUTLASS_DTYPE_NAME
 from .dtypes import CUTLASS_INTEGER_TYPE_NAMES
 from .dtypes import CUTLASS_POINTER_DTYPE_NAME
 from .dtypes import CUTLASS_UNSIGNED_TYPE_NAMES
+from .dtypes import cute_unsigned_buffer_read
 from .interchanged_store_dce import _known_statements
 from .interchanged_store_dce import _known_subscript
 from .interchanged_store_dce import _live_in
@@ -431,6 +432,33 @@ def _read_type(dtype: str) -> str:
     )
 
 
+def _loaded_pointer(call: ast.Call) -> ast.expr | None:
+    """The pointer of a load of one element: ``PTR.load()``, or
+    ``cute.arch.load(PTR, cutlass.Uint8)`` for an element that the DSL cannot load
+    as its own type: a ``float8_e4m3fn`` value or a pair of fp4 values
+    (``_cute_scalar_load_expr``).  Of a wider type the second form can be a packet
+    of elements."""
+    if (
+        call_path_str(call.func) == "cute.arch.load"
+        and len(call.args) == 2
+        and call_path_str(call.args[1]) == "cutlass.Uint8"
+        and not call.keywords
+    ):
+        return call.args[0]
+    return _plain_scalar_load_pointer(call)
+
+
+def _element(
+    call: ast.Call, tensor: str, tensor_dtypes: Mapping[str, str]
+) -> tuple[str | None, bool]:
+    """The type of the element of ``tensor`` that a load or store moves, and whether
+    the load names it (``_loaded_pointer``): such a load gives a value of that type,
+    and not of the signed one (``_read_type``)."""
+    if call_path_str(call.func) == "cute.arch.load":
+        return call_path_str(call.args[1]), True
+    return tensor_dtypes.get(tensor), False
+
+
 def _dtype(
     expression: ast.expr,
     names: Mapping[str, str],
@@ -510,11 +538,14 @@ def _dtype(
             }
             kind = kinds.pop() if len(kinds) == 1 else None
             return None if kind in {"int", "long"} else kind
-        pointer = _plain_scalar_load_pointer(expression)
+        if name == "_cute_fp8e4m3fn_to_float32":
+            return "cutlass.Float32"
+        pointer = _loaded_pointer(expression)
         if pointer is not None:
             parts = _pointer_parts(pointer)
-            dtype = tensor_dtypes.get(parts[0]) if parts is not None else None
-            return None if dtype is None else _read_type(dtype)
+            tensor = parts[0] if parts is not None else ""
+            dtype, typed = _element(expression, tensor, tensor_dtypes)
+            return dtype if typed or dtype is None else _read_type(dtype)
         if name is not None and name.startswith("cute.math."):
             dtypes = {
                 _dtype(argument, names, tensor_dtypes) for argument in expression.args
@@ -579,7 +610,9 @@ def _address_names(statement: ast.stmt) -> set[str]:
     """The names that the addresses of a statement's loads and stores read."""
     store = _single_store(statement)
     calls = [*_memory_load_calls(statement), *([] if store is None else [store])]
-    return {name for call in calls for name in _reads(call.func)}
+    return {
+        name for call in calls for name in _reads(_loaded_pointer(call) or call.func)
+    }
 
 
 def _floating_literal(expression: ast.expr) -> bool:
@@ -757,6 +790,15 @@ class _VectorAccess:
     extent: int = 0
     # The elements that one copy into the stage moves.
     packet: int = 0
+    # Whether the load names its type, which is then ``dtype`` (``_element``).
+    typed: bool = False
+
+    def load(self, offset: str) -> str:
+        """The load of the element at ``offset``, as the row's body has it."""
+        pointer = f"{self.tensor}.iterator + {offset}"
+        if self.typed:
+            return f"cute.arch.load({pointer}, {self.dtype})"
+        return f"({pointer}).load()"
 
     def staged_elements(self, features: int) -> int:
         """The elements the stage holds of a row: one of a value of its own,
@@ -775,13 +817,13 @@ def _window_access(
 ) -> _VectorAccess | None:
     """Stage a load that ``_vector_accesses`` does not take, as a dense span or in
     whole packets."""
-    pointer = _plain_scalar_load_pointer(load)
+    pointer = _loaded_pointer(load)
     expanded = _freeze_definition(pointer, definitions) if pointer is not None else None
     parts = _pointer_parts(expanded) if expanded is not None else None
     if parts is None:
         return None
     tensor, offset = parts
-    dtype = context.tensor_dtypes.get(tensor)
+    dtype, typed = _element(load, tensor, context.tensor_dtypes)
     called = {
         node.func.id
         for node in ast.walk(offset)
@@ -852,6 +894,7 @@ def _window_access(
         window=window,
         extent=context.tensor_extents[tensor],
         packet=window.packet,
+        typed=typed,
     )
 
 
@@ -888,7 +931,7 @@ def _vector_accesses(
         write = False
         if isinstance(statement, ast.Assign) and isinstance(statement.value, ast.Call):
             call = statement.value
-            pointer = _plain_scalar_load_pointer(call)
+            pointer = _loaded_pointer(call)
         elif isinstance(statement, ast.Expr):
             call = _single_store(statement)
             pointer = _plain_scalar_store_pointer(call) if call is not None else None
@@ -902,7 +945,7 @@ def _vector_accesses(
         if parts is None:
             continue
         tensor, offset = parts
-        dtype = context.tensor_dtypes.get(tensor)
+        dtype, typed = _element(call, tensor, context.tensor_dtypes)
         if dtype not in _ELEMENT_BYTES:
             continue
         assert dtype is not None
@@ -933,7 +976,7 @@ def _vector_accesses(
             16, width * _ELEMENT_BYTES[dtype]
         ):
             result[ast.dump(call)] = _VectorAccess(
-                tensor, offset, dtype, write, form[0]
+                tensor, offset, dtype, write, form[0], typed=typed
             )
     return result
 
@@ -1566,7 +1609,7 @@ def _plan(
     owned_stores: set[int] = set()
     for statement in all_statements:
         for load in _memory_load_calls(statement):
-            pointer = _plain_scalar_load_pointer(load)
+            pointer = _loaded_pointer(load)
             if pointer is None:
                 return None
             # The offset may hold a loaded index (``table[ids[row], :]``).
@@ -1895,7 +1938,7 @@ def _plan(
             window = access.window
             return (
                 access.once,
-                access.dtype in CUTLASS_INTEGER_TYPE_NAMES,
+                access.dtype in CUTLASS_INTEGER_TYPE_NAMES and not access.typed,
                 window is not None,
                 window is not None and window.packed,
                 -access.packet * _ELEMENT_BYTES[access.dtype],
@@ -2215,9 +2258,10 @@ def _feature_chunks(
             )
         else:
             assert isinstance(statement, ast.Assign)
+            typed = f", {access.dtype}" if access.typed else ""
             before.append(
                 statement_from_string(
-                    f"{fragment} = _cute_resident_load_vector({access.tensor}, {offset}, {width})"
+                    f"{fragment} = _cute_resident_load_vector({access.tensor}, {offset}, {width}{typed})"
                 )
             )
             assignment = _clone(statement)
@@ -2416,8 +2460,8 @@ class _RowValues:
                     ),
                     *(
                         statement_from_string(
-                            f"{fragment}[{self.index}] = ({access.tensor}.iterator + "
-                            f"{_row_offset(self.plan, access, self.row, '0')}).load()"
+                            f"{fragment}[{self.index}] = "
+                            f"{access.load(_row_offset(self.plan, access, self.row, '0'))}"
                         )
                         for key, fragment in fragments.items()
                         for access in [self.plan.row_loads[key]]
@@ -2512,16 +2556,17 @@ def _shared_loads(
                     f" + cutlass.Int32({column})",
                     mode="eval",
                 ).body
-                staged = _replace(
-                    statement,
-                    load,
-                    f"({shared[key]}.iterator + {ast.unparse(offset)}).load()",
-                )
+                value = f"({shared[key]}.iterator + {ast.unparse(offset)}).load()"
+                if access.typed:
+                    # The read of a tensor over shared memory is a signed byte: a
+                    # compare of 0x80 with zero would be true for it alone.
+                    value = cute_unsigned_buffer_read(value, access.dtype)
+                staged = _replace(statement, load, value)
                 if access.feature_stride and (
                     access.window is None or access.window.packed
                 ):
                     plan.vector_accesses[ast.dump(staged)] = _VectorAccess(
-                        shared[key], offset, access.dtype, False, 1
+                        shared[key], offset, access.dtype, False, 1, typed=access.typed
                     )
         result.append(statement)
     return result

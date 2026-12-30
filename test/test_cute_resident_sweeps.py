@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import functools
 import inspect
 import itertools
 import operator
@@ -36,6 +37,7 @@ from helion._compiler.cute.autotune.heuristics.cute_resident_reductions import (
 )
 from helion._compiler.cute.resident_reduction_runtime import _copy_elements
 from helion._compiler.cute.resident_reduction_runtime import _cute_resident_copy_async
+from helion._compiler.cute.resident_reduction_runtime import _elements_as
 from helion._compiler.cute.resident_reductions import ResidentPassContext
 from helion._compiler.cute.resident_reductions import ResidentReductionLayout
 from helion._compiler.cute.resident_reductions import ResidentReductionOptions
@@ -704,6 +706,10 @@ _COPIED = [
     (torch.float64, 0, 2),
     (torch.float64, 1, 1),
     (torch.float8_e5m2, 0, 16),
+    # A thread loads such a value as its byte.
+    (torch.float8_e4m3fn, 0, 16),
+    (torch.float8_e4m3fn, 8, 8),
+    (torch.float8_e4m3fn, 1, 0),
     (torch.int64, 0, 2),
     (torch.uint64, 1, 1),
     (torch.int32, 0, 4),
@@ -734,6 +740,9 @@ def test_a_row_of_any_type_is_staged_in_the_copies_that_its_start_allows(
         r"_cute_resident_copy_async\(x, .* \+ resident_stage_column\w*, (\d+)", code
     )
     assert {*map(int, copied)} == {packet}
+    # Read from the stage, an fp8 value is an unsigned byte too, for the DSL's compares.
+    named = re.search(r"_load_vector\(resident_shared.*, 4, cutlass\.Uint8\)", code)
+    assert bool(named) is (dtype is torch.float8_e4m3fn)
 
 
 # Each type that a staged row can have, at starts that take copies of 16, 8 and 4
@@ -756,6 +765,60 @@ def test_rows_of_any_type_match_eager(
     row = row - row.sum(-1, keepdim=True)
     assert torch.equal(out, torch.stack((row, row * 2.0)))
     assert torch.equal(partial, row.sum(1))
+
+
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    ignore_warnings=[exc.TensorOperationInWrapper],
+)
+def _compared_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The elements of a row above 0.3, their number by column, and a copy of the row."""
+    splits, rows, hidden = x.shape
+    out = torch.empty(x.shape, dtype=torch.float32, device=x.device)
+    copy = torch.empty_like(x)
+    partial = torch.empty([splits, hidden], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(splits):
+        acc = hl.zeros([tile_s, hidden], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            read = x[tile_s, tile_r, :]
+            row = (read > 0.3).to(torch.float32)
+            copy[tile_s, tile_r, :] = read
+            out[tile_s, tile_r, :] = row - row.sum(-1, keepdim=True)
+            acc = acc + row.sum(1)
+        partial[tile_s, :] = acc
+    return out, partial, copy
+
+
+@functools.cache
+def _compared_plainly() -> tuple[torch.Tensor, ...]:
+    """Every fp8 value in turn, and the outputs of a config that keeps no row."""
+    x = torch.arange(_SPLITS * _ROWS * 256, device=DEVICE).to(torch.uint8)
+    x = x.view(_SPLITS, _ROWS, 256).view(torch.float8_e4m3fn)
+    plain = helion.Config(block_sizes=[1, 1])
+    return x, *_compared_rows.bind((x,)).compile_config(plain)(x)
+
+
+# With and without a stage, one element and four at a time.
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize("vector", [1, 4])
+@pytest.mark.parametrize("schedule", ["resident", "pipelined"])
+def test_a_compared_fp8_row_has_one_result_in_all_configs(
+    schedule: str, vector: int
+) -> None:
+    """The DSL compares two such values by their bytes, as unsigned ones where the row
+    is read as it is.  Shared memory gives a signed byte, for which 0x80 is below 0.3.
+    (The compare itself is KNOWN_GAPS.md, compares-and-float-tests-of-fp8-tensors.)"""
+    x, plain, plain_partial, _ = _compared_plainly()
+    bound = _compared_rows.bind((x,))
+    config = _config(bound, 32, vector, schedule, rows=2)
+    assert "resident_state" in bound.to_code(config)
+    out, partial, copy = bound.compile_config(config)(x)
+    assert torch.equal(out, plain)
+    assert torch.equal(partial, plain_partial)
+    assert torch.equal(copy.view(torch.uint8), x.view(torch.uint8))
 
 
 @helion.kernel(
@@ -1546,7 +1609,7 @@ def test_a_window_copies_the_elements_that_the_tensor_has(offset: int) -> None:
         "cute": SimpleNamespace(assume=lambda value, divby: value),
         "prims": SimpleNamespace(cp_async_shared_global=whole),
     }
-    for function in (_copy_elements, _cute_resident_copy_async):
+    for function in (_elements_as, _copy_elements, _cute_resident_copy_async):
         definition = ast.parse(inspect.getsource(function)).body[0]
         assert isinstance(definition, ast.FunctionDef)
         definition.decorator_list = []
@@ -1555,7 +1618,7 @@ def test_a_window_copies_the_elements_that_the_tensor_has(offset: int) -> None:
     element = SimpleNamespace(width=16)
     namespace["_cute_resident_copy_async"](
         SimpleNamespace(iterator=Pointer(None), element_type=element),
-        SimpleNamespace(iterator=Pointer(stage)),
+        SimpleNamespace(iterator=Pointer(stage), element_type=element),
         Int32(offset),
         16,
         width,

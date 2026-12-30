@@ -9,6 +9,18 @@ import cutlass.experimental.primitives as prims
 
 
 @cute.jit
+def _elements_as(tensor: cute.Tensor, dtype: cutlass.Constexpr) -> cute.Tensor:
+    """``tensor`` over elements of ``dtype``, of the same size: the bytes of a
+    ``float8_e4m3fn`` tensor, of which the DSL cannot load an element.  Read through
+    this tensor, an unsigned element is a signed one (``cute_unsigned_buffer_read``)."""
+    if cutlass.const_expr(tensor.element_type is dtype):
+        return tensor
+    return cute.make_tensor(
+        cute.recast_ptr(tensor.iterator, dtype=dtype), tensor.layout
+    )
+
+
+@cute.jit
 def _cute_resident_copy_async(
     source: cute.Tensor,
     destination: cute.Tensor,
@@ -20,6 +32,7 @@ def _cute_resident_copy_async(
     """Copy ``width`` elements.  A window reaches past the elements that its
     features read, at either end of it: with ``extent``, those that the tensor
     has not are left out."""
+    source = _elements_as(source, destination.element_type)
     byte_count: cutlass.Constexpr = width * source.element_type.width // 8
     whole = source_offset % width == 0
     if cutlass.const_expr(extent is not None):
@@ -167,8 +180,15 @@ def _cute_resident_load_vector(
     tensor: cute.Tensor,
     offset: cutlass.Int32,
     width: cutlass.Constexpr[int],
+    dtype: cutlass.Constexpr = None,
 ) -> cute.Tensor:
-    result = cute.make_rmem_tensor(width, tensor.element_type)
+    """Load ``width`` elements, as values of ``dtype`` if the row's own code names the
+    type that it loads: registers keep an unsigned type."""
+    if cutlass.const_expr(dtype is None):
+        result = cute.make_rmem_tensor(width, tensor.element_type)
+    else:
+        result = cute.make_rmem_tensor(width, dtype)
+        tensor = _elements_as(tensor, dtype)
     # The caller proves the tensor base alignment and complete vector domain.
     # Checking the final Int32 offset also handles a misaligned row/view.
     if offset % width == 0:
