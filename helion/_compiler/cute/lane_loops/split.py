@@ -6235,12 +6235,11 @@ def interchange_lane_outside_serial_reductions(
     both nestings, so emit two specialized loop nests:
 
     * Nest B (grad_w): the original ``for LANE: ... for MB: ...`` loop. Remove
-      reduction-consuming stores and their dead producers when aliasing and
-      exact overwrite coverage are proven; otherwise retain the partial stores,
-      unless a load names the tensor one writes (an in-place update): such a
-      store goes once its overwrite is proven, and the nest is declined when
-      it cannot, or when a load of Nest B left behind would read what it
-      wrote (``drop_read_back_partial_stores``). A reduction-consuming atomic
+      reduction-consuming stores and their dead producers when exact overwrite
+      coverage is proven. The nest is declined when it is not
+      (``overwrites_later_first_pass_write``), or when a load of Nest B left
+      behind would read what such a store wrote (an in-place update,
+      ``drop_read_back_partial_stores``). A reduction-consuming atomic
       is always removed (Nest A applies the full reduction once; the lanes'
       partials must not be added on top), and the nest is declined when it
       cannot be, or when a load of Nest B after the lane prefix may read
@@ -7408,11 +7407,10 @@ def _interchange_one_lane_loop(
     # --- Nest B (grad_w): the original lane loop with markers reverted to their
     # raw per-lane inputs. Its per-feature accumulators (lane-outside-mb) are
     # already correct; its reduction-broadcast store writes a partial (per-lane)
-    # value that Nest A re-stores with the full reduction afterwards. Prune the
-    # first store only after proving it is unobservable and fully overwritten.
-    # When a load names its tensor (an in-place update) it is pruned once the
-    # overwrite is proven, and the nest is declined when it cannot be or when
-    # a load of Nest B still reads what it wrote.
+    # value that Nest A re-stores with the full reduction afterwards. That store
+    # goes once it is proven unobservable and fully overwritten, and the nest is
+    # declined when it cannot be proven, or when a load of Nest B still reads
+    # what the store wrote (an in-place update).
     # An atomic consumer has no such overwrite: Nest A applies the full
     # reduction once, so Nest B must not apply the lanes' partials at all.
     restored_mb_body = list(mb_loop.body)
@@ -7427,10 +7425,12 @@ def _interchange_one_lane_loop(
     from ..interchanged_store_dce import atomic_write_calls
     from ..interchanged_store_dce import carried_lane_updates
     from ..interchanged_store_dce import decline_stale_reads
+    from ..interchanged_store_dce import drop_overwritten_copies
     from ..interchanged_store_dce import drop_read_back_partial_stores
     from ..interchanged_store_dce import eliminate_interchanged_atomics
     from ..interchanged_store_dce import eliminate_interchanged_stores
     from ..interchanged_store_dce import overwrites_later_first_pass_write
+    from ..interchanged_store_dce import overwritten_copies
 
     # Nest A runs the serial loop outside the lane loop, so a value a lane
     # carries from one serial iteration to the next (``running = running +
@@ -7530,19 +7530,22 @@ def _interchange_one_lane_loop(
     # again over the same elements are meant to be overwritten, its atomics
     # after every load of Nest B, and it reruns the lane prefix it needs, its
     # lane-varying part in every ``mb`` iteration.
-    if overwrites_later_first_pass_write(
+    copies = overwritten_copies(
         nest_b,
         mb_loop,
         nest_a,
         [mb_body[index] for index in consumer_indices],
-        proven_disjoint_tensor_pairs,
         protected_names,
+    )
+    if overwrites_later_first_pass_write(
+        nest_b, nest_a, copies.values(), proven_disjoint_tensor_pairs, protected_names
     ):
         raise exc.BackendUnsupported(
             "cute",
             "a final-pass write of an interchanged lane reduction may overwrite "
             "a later first-pass write",
         )
+    drop_overwritten_copies(nest_b, mb_loop, nest_a, copies, protected_names)
     # Each statement of Nest A's serial loop head, with the lane-varying ones
     # it followed in the serial body: it now runs ahead of them in every
     # iteration.

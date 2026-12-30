@@ -1662,12 +1662,19 @@ def test_persistent_loop_rewrites_preserve_constexpr_iterator() -> None:
     serial_loop = ast.parse(
         """
 for mb in range(2):
+    total = total + lane_value
     reduced = _helion_lane_reduce(lane_value, 'sum', cutlass.Float32(0), threads_in_group=32)
-    sink.store(reduced)
+    (sink.iterator + mb).store(reduced)
 """
     ).body[0]
-    lane.body = [*ast.parse("lane_value = lane + 1").body, serial_loop]
-    interchanged = interchange_lane_outside_serial_reductions([lane])
+    lane.body = [
+        *ast.parse("lane_value = lane + 1\ntotal = 0").body,
+        serial_loop,
+        *ast.parse("(sums.iterator + lane).store(total)").body,
+    ]
+    interchanged = interchange_lane_outside_serial_reductions(
+        [lane], proven_disjoint_tensor_pairs={frozenset(("sink", "sums"))}
+    )
     assert (
         ast.unparse(
             ast.Module(body=cast("list[ast.stmt]", interchanged), type_ignores=[])

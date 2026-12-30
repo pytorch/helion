@@ -272,8 +272,9 @@ def _overwritten_stores(
 
     Restrict the proof to scalar stores in a rectangular pair of loops with
     the same bounds and without control transfers, and with ``known_effects``
-    to statements whose effects are known (``_known_statements``, which
-    removing a store and its producers needs; the coverage alone does not).
+    to statements whose effects are known (``_known_statements``).
+    ``eliminate_interchanged_stores`` needs that, as it looks for loads of a
+    store's elements only among ``_memory_load_calls``; the coverage does not.
     Match the cloned final statement, expand assignment-time address/mask
     definitions, and require immutable, identical coverage: built from inputs
     no binding mutates and the two iteration variables only, so it is
@@ -488,8 +489,20 @@ def eliminate_interchanged_stores(
             continue
         removed.add(index)
 
-    if not removed:
-        return 0
+    if removed:
+        _drop_statements(lane_loop, serial_loop, final_flat, removed, protected_names)
+    return len(removed)
+
+
+def _drop_statements(
+    lane_loop: ast.For,
+    serial_loop: ast.For,
+    final_flat: list[ast.stmt],
+    removed: set[int],
+    protected_names: set[str],
+) -> None:
+    """Drop the stores at ``removed`` in ``serial_loop``'s body, which the final pass
+    makes again (``_overwritten_stores``), and what only they needed."""
     serial_loop.body = [
         statement
         for index, statement in enumerate(serial_loop.body)
@@ -502,7 +515,6 @@ def eliminate_interchanged_stores(
     redefined = _redefined_names(final_flat, protected_names)
     _prune_redefined_bindings(lane_loop, serial_loop, redefined)
     _drop_emptied_serial_loop(lane_loop, serial_loop, redefined)
-    return len(removed)
 
 
 def _drop_emptied_serial_loop(
@@ -559,9 +571,8 @@ def _prune_redefined_bindings(
 
 def overwrites_later_first_pass_write(
     lane_loop: ast.For,
-    serial_loop: ast.For,
     final_nest: list[ast.AST],
-    consumers: list[ast.AST],
+    copies: Iterable[ast.Call],
     proven_disjoint_tensor_pairs: set[frozenset[str]],
     protected_names: set[str],
 ) -> bool:
@@ -570,9 +581,9 @@ def overwrites_later_first_pass_write(
 
     The final pass runs after the whole first pass (``lane_loop``), so each
     of its writes lands after every write left there.  A first-pass copy of
-    one of the reduction's consumer stores (``consumers``) writes a partial
-    value the final pass overwrites when it stores again over the same
-    elements (``_overwritten_stores``: coverage independent of the
+    one of the reduction's consumer stores writes a partial value the final
+    pass overwrites when it stores again over the same elements (``copies``,
+    which ``overwritten_copies`` proves: coverage independent of the
     reduction).  Any other first-pass write that may reach a tensor the final
     pass writes may come after it in the tile program (a store only the first
     pass runs, after a consumer store of the same element), and so may a copy
@@ -590,24 +601,7 @@ def overwrites_later_first_pass_write(
     subscript_roots = _subscript_roots(
         [lane_loop, *final_nest], tensor_names, unchecked
     )
-    overwritten: set[int] = set()
-    if any(node is serial_loop for node in lane_loop.body):
-        copies = [
-            index
-            for index, statement in enumerate(serial_loop.body)
-            if any(statement is consumer for consumer in consumers)
-        ]
-        overwritten = {
-            id(store)
-            for store in _overwritten_stores(
-                lane_loop,
-                serial_loop,
-                final_nest,
-                copies,
-                protected_names,
-                known_effects=False,
-            ).values()
-        }
+    overwritten = {id(store) for store in copies}
 
     def writes(nodes: list[ast.AST]) -> list[frozenset[str] | None]:
         roots = [
@@ -631,6 +625,74 @@ def overwrites_later_first_pass_write(
     return _any_may_alias(
         writes(final_nest), writes([lane_loop]), proven_disjoint_tensor_pairs
     )
+
+
+def overwritten_copies(
+    lane_loop: ast.For,
+    serial_loop: ast.For,
+    final_nest: list[ast.AST],
+    consumers: list[ast.AST],
+    protected_names: set[str],
+) -> dict[int, ast.Call]:
+    """The reduction's consumer stores (``consumers``) still in the first pass's serial
+    loop, by their index there, that the final pass makes again over the same
+    elements."""
+    if not any(node is serial_loop for node in lane_loop.body):
+        return {}
+    indices = [
+        index
+        for index, statement in enumerate(serial_loop.body)
+        if any(statement is consumer for consumer in consumers)
+    ]
+    return _overwritten_stores(
+        lane_loop,
+        serial_loop,
+        final_nest,
+        indices,
+        protected_names,
+        known_effects=False,
+    )
+
+
+def drop_overwritten_copies(
+    lane_loop: ast.For,
+    serial_loop: ast.For,
+    final_nest: list[ast.AST],
+    copies: dict[int, ast.Call],
+    protected_names: set[str],
+) -> None:
+    """Drop the first pass's ``copies`` of the reduction's consumer stores
+    (``overwritten_copies``).  ``eliminate_interchanged_stores`` keeps them where it
+    does not know all effects of the first pass (another loop, an atomic, a load with
+    a cache policy).
+
+    Several threads can work on one row.  Each of them would store its partial value,
+    and the split of the final pass can give the complete one to one owner::
+
+        for lane in range(48):
+            for row in range(begin, end):
+                (out.iterator + ...).store(partial)  # by 128 threads
+        for row in range(begin, end):
+            for lane in range(48):
+                if thread_idx()[1] == 0:
+                    (out.iterator + ...).store(value)  # by one of them
+
+    Nothing orders the two, so a late thread could store over the complete value.
+
+    To be called once ``drop_read_back_partial_stores`` and
+    ``overwrites_later_first_pass_write`` have accepted the passes.  Such a copy is
+    dead then: no load reads what it stores, and the final pass stores again over the
+    same elements.  No other write of the first pass may reach these, unless it is such
+    a copy, too.
+    """
+    if copies:
+        _drop_statements(
+            lane_loop,
+            serial_loop,
+            _final_flat(final_nest),
+            set(copies),
+            protected_names,
+        )
 
 
 def atomic_write_calls(statement: ast.AST) -> list[ast.Call]:
