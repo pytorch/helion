@@ -2273,6 +2273,104 @@ inputs with two seeds, six element layouts and three loop layouts.
   where PyTorch has that helper); none for the reader that is no
   rounding, and none for the numbers that miss Python's.
 
+## integer-of-a-tunable-sum-rounds-another-number
+
+- Area: an integer or a condition that a device loop computes from a float
+  sum with a tunable that it declares, on every backend that compiles one.
+  Also a float sum in a nested loop that reads such an integer from outside.
+- What is wrong: the code has the number of SymPy's expression, which adds
+  the constants of the sum first. Python adds from left to right.
+
+  ```python
+  for tile in hl.tile(x.size(0)):
+      h = hl.register_tunable("h", EnumFragment(choices=(-0.3, 0.1)))
+      out[0, tile] = x[tile] * math.ceil(h + 0.1 + 2.2)
+      v = x[tile]
+      if h + 0.1 + 2.2 > 2.0:
+          v = v + 1
+      out[1, tile] = v
+  ```
+
+  For `h = -0.3` and an int32 `x` of ones, Python has 2 and 1. CuTe and
+  Triton store 3 and 2 on a GB300. By CuTe's code, `x[n]` and `hl.tile(n)`
+  for that `n` read element 3 and three elements. A float that the loop
+  computes from the integer, as `math.ceil(h + 0.1 + 2.2) + 0.5`, is right.
+  In a nested loop that has the integer from outside it is right only if
+  the outer loop computes the same sum. The nested loop has the integer as
+  text, and adds the terms in the order of the text, also where the integer
+  itself is right.
+
+  ```python
+  for row in hl.tile(x.size(0)):
+      g = hl.register_tunable("g", EnumFragment(choices=(0.4, 0.2)))
+      n = hl.register_tunable("n", EnumFragment(choices=(3, 5)))
+      whole = math.floor(n * 0.29 * 100)
+      for column in hl.tile(x.size(1)):
+          out[row, column] = x[row, column] * ((g + whole) + g)
+  ```
+
+  For `n = 3` and an fp64 `x` of ones, Python has 86.80000000000001, with
+  86 for the integer. CuTe has the 86 and stores 86.8 on a GB300. A wrong
+  integer also changes a sum that it drops out of, as in
+  `(whole + g) - whole` with `whole = math.floor((h + 1.0) - h) + n`.
+- Since: on `main` when this entry was added.
+- Why deferred: the code has such an integer in many places, and each one
+  prints the expression by itself: the range of a loop, an index, a
+  condition, an exponent. To correct one of them alone would give one name
+  two numbers. A nested loop does not know which operation of the outer
+  loop made the integer, and two of them can have one expression.
+- Pinned by: none.
+
+## float-sum-with-an-argument-adds-in-another-order
+
+- Area: a float sum of tunables that a device loop declares and of a scalar
+  argument of the kernel, on CuTe and Triton. Other backends were not
+  checked.
+- What is wrong: the code adds the terms in the order that SymPy prints
+  them, and `h + h` as `2 * h`. Python adds from left to right.
+
+  ```python
+  def scale(x: torch.Tensor, out: torch.Tensor, m: int):
+      for row in hl.tile(x.size(0)):
+          h = hl.register_tunable("h", EnumFragment(choices=(0.1, 0.7)))
+          g = hl.register_tunable("g", EnumFragment(choices=(-1.1, 0.4)))
+          out[row, :] = x[row, :] * (((h + g) + h) + m)
+  ```
+
+  For `m = 1` and an fp64 `x` of ones, Python has 0.09999999999999998.
+  CuTe stores 0.09999999999999987 on a GB300. Triton's code has the same
+  terms, with the tunables as fp32 (`triton-float-tunable-read-as-fp32-
+  beside-fp64`), and stores 0.10000000149011612. With a float argument the
+  terms come in the same order, and the argument itself is read as an fp32
+  (`float-arguments-read-as-fp32`).
+- Since: on `main` when this entry was added.
+- Why deferred: only the launch knows the argument, so the code has to hold
+  the sum. To keep the order of the source it would have to be lowered from
+  the graph, operation by operation, in place of its expression, which
+  changes the text of every such number.
+- Pinned by: none.
+
+## float-sum-without-its-tunable-folded
+
+- Area: a float sum in which a tunable that the device loop declares
+  cancels, on every backend that compiles one.
+- What is wrong: the code has the number that SymPy's expression has
+  without the tunable. Python adds the numbers of the config.
+
+  ```python
+  for tile in hl.tile(x.size(0)):
+      h = hl.register_tunable("h", EnumFragment(choices=(0.3, 0.7)))
+      out[tile] = x[tile] * ((h + 0.1) - h)
+  ```
+
+  For `h = 0.3` Python has 0.10000000000000003. CuTe and Triton multiply an
+  fp64 `x` by 0.1 on a GB300.
+- Since: on `main` when this entry was added.
+- Why deferred: such a sum is a constant to PyTorch, whose trace puts its
+  number into the graph and keeps no node for the sum. Helion would have to
+  trace the arithmetic of floats by itself.
+- Pinned by: none.
+
 ## float-sum-of-an-int-quotient-folded
 
 - Area: host scalar expressions in device code, every backend that

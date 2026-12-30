@@ -33,6 +33,7 @@ from torch._dynamo.source import TensorPropertySource
 from torch._inductor import inductor_prims
 from torch._inductor.codegen.wrapper import pexpr
 from torch._inductor.decomposition import select_decomp_table
+from torch._inductor.fx_passes import dedupe_symint_uses
 from torch._inductor.lowering import lowerings
 from torch._prims_common import ELEMENTWISE_TYPE_PROMOTION_KIND
 from torch._prims_common import canonicalize_dim
@@ -105,6 +106,7 @@ from .inductor_lowering import ReductionLowering
 from .inductor_lowering import codegen_call_with_graph
 from .inductor_lowering import outer_nodes_of_placeholders
 from .inductor_lowering import prepare_graph_lowerings
+from .inductor_lowering import replays_a_config_scalar
 from .inductor_lowering_extra import HOST_SCALAR_CHECKS
 from .inductor_lowering_extra import INTEGER_POWER_SCALAR
 from .inductor_lowering_extra import HostScalarCheck
@@ -574,6 +576,58 @@ def _slot_itself(slot: object) -> object:
     return slot
 
 
+def _dedupe_symints(graph: torch.fx.Graph) -> None:
+    """PyTorch's ``dedupe_symints``, but two numbers that are computed from floats of the
+    config merge only where one operation computes them from the same operands.
+
+    PyTorch keeps one node for each SymPy expression, and SymPy adds the constants of a
+    sum: ``(h + 0.1) + 2.2`` and ``h + (0.1 + 2.2)`` have one expression.  With one node
+    the code has one number for both, for a tunable ``h`` of -0.3::
+
+        low = cutlass.Float64(2.0)
+        high = cutlass.Float64(2.0)  # Python has 2.0000000000000004
+
+    Only a number that ``config_scalar_value`` can compute from its operands stands for
+    itself.  Any other has the number of its expression, or that of the node that it
+    merges with: in a nested loop ``n + 0.5`` reads ``n = math.ceil(h + 0.1 + 2.2)`` as
+    an expression, and is right where the outer loop has the same sum.
+
+    Of several nodes with one expression the first names it in the code
+    (``GraphInterpreter.names``).
+    """
+    first: dict[object, torch.fx.Node] = {}
+    from_inputs: set[torch.fx.Node] = set()
+    from_floats: set[torch.fx.Node] = set()
+    replayed: set[torch.fx.Node] = set()
+    for node in graph.nodes:
+        value = node.meta.get("val")
+        if not isinstance(value, proxy_tensor.py_sym_types):
+            continue
+        inputs = node.all_input_nodes
+        expression = (type(value), value.node.expr)
+        if node.op == "placeholder":
+            first[expression] = node
+            from_inputs.add(node)
+            replayed.add(node)
+        if isinstance(value, torch.SymFloat) or not from_floats.isdisjoint(inputs):
+            from_floats.add(node)
+        if node.op == "placeholder":
+            continue
+        key: tuple[object, ...] = expression
+        if replays_a_config_scalar(node) and replayed.issuperset(inputs):
+            replayed.add(node)
+            if node in from_floats:
+                # The operands are merged already.  Their text tells -0.0 from 0.0.
+                key = (*expression, node.target, repr(node.args))
+        if key in first:
+            node.replace_all_uses_with(first[key])
+            graph.erase_node(node)
+        elif from_inputs.issuperset(inputs):
+            first[key] = node
+            first.setdefault(expression, node)
+            from_inputs.add(node)
+
+
 def _make_fx(fn: Callable[..., object], *args: object) -> torch.fx.Graph:
     """
     We monkey patch get_proxy_slot to support Tensor/SymInt/SymFloat/SymBool in the
@@ -675,6 +729,7 @@ def _make_fx(fn: Callable[..., object], *args: object) -> torch.fx.Graph:
     with (
         preserve_node_meta(),
         patch.object(proxy_tensor, "get_proxy_slot", _get_proxy_slot),
+        patch.object(dedupe_symint_uses, "dedupe_symints", _dedupe_symints),
         patch.object(
             torch.fx.proxy,
             "_COPY_META_FIELDS",
