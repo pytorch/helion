@@ -1305,6 +1305,9 @@ class CompilerSeeds:
     # default; no other search reads them. They are part of the
     # persistent cache identity (``cache_fingerprint_hash``).
     autotuner_lead_seeds: list[helion.Config] = dataclasses.field(default_factory=list)
+    # Seeds that a heuristic leaves to the backend's postprocessing, which plants them
+    # behind those of every other family.
+    later_seeds: list[helion.Config] = dataclasses.field(default_factory=list)
     # Set by the CuTe seed postprocessing when the compiler seeds held
     # seeds of the gathered pipeline (``cute_collective_compute``
     # ``"tma_gather"``), whether or not it kept them: the pipeline's knobs

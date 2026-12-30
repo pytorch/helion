@@ -20,6 +20,7 @@ from ....runtime_tensor_guards import tensor_pairs_with_proven_disjoint_storage
 from ...emitters.lane_packets import _CUTE_VECTOR_DTYPES
 from ...emitters.lane_packets import _CUTE_VECTOR_MAX_BYTES
 from ...emitters.lane_packets import _CUTE_VECTOR_UNROLL_CARRIER
+from ...emitters.lane_packets import _CUTE_VECTOR_UNROLL_DTYPES
 from ...flat_gather_lane import _packet_layout_aligned
 from ...flat_gather_lane import base_aligned_for_seed
 from ...jam_grid_lanes import MAX_PRIVATE_CACHE_ELEMENTS
@@ -35,6 +36,7 @@ from ...transposed_stores import PermutedInnerStore
 from ...transposed_stores import RolledTransposedStore
 from ...transposed_stores import TransposedStore
 from ...transposed_stores import batched_layout_stores
+from ...transposed_stores import flat_row_store
 from ...transposed_stores import gathered_transposed_stores
 from ...transposed_stores import moves_values
 from ...transposed_stores import permuted_inner_stores
@@ -50,9 +52,12 @@ from .cute import _cached_sweep_values
 from .cute import _device_num_sm
 from .cute import _seq_config_list
 from .cute_nest_storage import addresses_are_traced
+from .cute_nest_storage import host_tensor_accesses
 from .cute_nest_storage import lanes_may_reorder
 
 if TYPE_CHECKING:
+    from collections.abc import Container
+
     import torch
 
     from .....autotuner.config_spec import ConfigSpec
@@ -195,6 +200,8 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
     (``cute_staged_load``, ``_staged_tile_seeds``).  They serve rows of every
     kind, also those that take no packet and have none of the seeds above, in a
     kernel whose wrapper places none of its tensors (``addresses_are_traced``).
+    Some layout changes get one or two more, and register transposes that need the
+    same, behind the seeds of every other family (``CompilerSeeds.later_seeds``).
 
     A looped row reduction that stores its rows transposed
     (``rolled_transposed_stores``: ``out_t[:, tile_r]`` beside ``x[tile_r,
@@ -331,6 +338,7 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> list[Config]:
         seeds: list[Config] = []
+        later: list[Config] = []
         layout_stores: list[BatchedLayoutStore] = []
         stores = cls._stores(env, device_ir)
         host_function = device_ir.host_function
@@ -429,16 +437,73 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
                     env, device_ir
                 ):
                     for store in layout_stores:
-                        for seed in cls._staged_tile_seeds(env, device_ir, store):
+                        tiles, more = cls._staged_tile_seeds(env, device_ir, store)
+                        for seed in tiles:
                             if seed not in seeds:
                                 seeds.append(seed)
                                 env.config_spec.seeds_rest_on_addresses = True
+                        if store.batch:
+                            transposes = cls._register_transpose_seeds(
+                                env, device_ir, store, traced=True
+                            )
+                            more = [*transposes, *more]
+                        more = [seed for seed in more if seed not in seeds]
+                        if more:
+                            # A short search times a quarter of the seeds first, each
+                            # the one that differs most from those before it.  With
+                            # these in the list it could miss the first tile, often the
+                            # fastest of the others: that one leads it, then these.
+                            later.extend((*tiles[:1], *more))
+        # (Once all is done: a heuristic that fails leaves nothing.)
+        env.config_spec.seeds.later_seeds = later
         return seeds
+
+    @staticmethod
+    def _alike(
+        env: CompileEnvironment,
+        device_ir: DeviceIR,
+        store: BatchedLayoutStore,
+        kind: str,
+    ) -> bool:
+        """Whether every tensor the kernel loads (``kind="load"``), or every one it
+        stores (``"store"``), lies as that of ``store``'s layout change does.
+
+        In ``out[z, y, x] = a[z, y, x] + b[...]`` with ``a`` contiguous along ``y`` and
+        ``out`` along ``x``, the loads are alike where ``b[z, y, x]`` is contiguous along
+        ``y`` as well, or ``b[z]`` is one value for the whole tile, but not with a row
+        ``b[x]`` or a column ``b[z, y]``.  Stores are alike where each is contiguous
+        along ``x``, by its strides or at a flat index (``flat_row_store``)."""
+        # The heuristics are imported while ``device_ir`` still is.
+        from ....device_ir import MEMORY_OP_FACT_META
+
+        for node in (node for info in device_ir.graphs for node in info.graph.nodes):
+            for fact in node.meta.get(MEMORY_OP_FACT_META, ()):
+                # (The load of a tile's index vector reads no tensor.)
+                if fact.tensor_name is None or fact.kind != kind:
+                    continue
+                strides: dict[int | None, int] = dict(
+                    zip(fact.subscript_block_ids, fact.subscript_strides, strict=True)
+                )
+                if kind == "store":
+                    flat = flat_row_store(env, node)
+                    in_rows = strides.get(store.contiguous) == 1
+                    alike = flat[1] == store.contiguous if flat else in_rows
+                else:
+                    along_y = strides.get(store.other, 0)
+                    # (Rows at computed indices, those of a join, have no block.)
+                    along_x = strides.get(store.contiguous, strides.get(None, 0))
+                    alike = along_x > 1 if along_y == 1 else along_y == along_x == 0
+                if not alike:
+                    return False
+        return True
+
+    # The tile of ``_staged_tile_seeds`` for rows of 16 values of 2 bytes or less.
+    SHORT_ROW_TILE_BYTES = 4096
 
     @classmethod
     def _staged_tile_seeds(
         cls, env: CompileEnvironment, device_ir: DeviceIR, store: BatchedLayoutStore
-    ) -> list[Config]:
+    ) -> tuple[list[Config], list[Config]]:
         """The tiles of a layout change whose loads go through a shared-memory image
         (``cute_staged_load``), for rows of every kind: whole packets, cropped, or an
         odd number of values.
@@ -452,6 +517,26 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         Each of a warp of x reads its line of ``a`` in the first, and each of two
         warps of x its sector in the second.  A shorter y or x is taken whole.  The
         values of a line follow from the item size: 64 y of bf16, 32 of fp32.
+
+        Some kernels get one or two more, returned apart, where all their stores are
+        alike (``_alike``): beside a store that lies like the loads, none was faster.
+
+        Rows of ``out`` that take packets and hold 16 values of 2 bytes or fewer leave
+        such a tile 2 KB or less.  Where the loads are alike too, they get one on up to
+        two warps: two lines of y, and as many z as fill ``SHORT_ROW_TILE_BYTES``.  Rows
+        of 8 bf16: 2 z by 128 y by 8 x.  (With 4 or 8 fp32 a row, that tile is no faster
+        than the others.)
+
+        Rows that take packets of 8 bytes only, such as 100 bf16, get the tiles above
+        with single values, and one more with these packets: a line of y by a line of
+        x, on four warps, each of which stores two lines of ``out``.
+
+        Where y takes packets of 4 bytes only, such as 74 bf16, the image is filled in
+        those, and no transpose in registers (``_register_transpose_seeds``) stands
+        beside the tiles.  Rows of whole cache lines get one more then, for 2-byte types:
+        half a line of y by a line of x, on two warps that store 16 bytes a thread.  It
+        leaves less of a short y empty: 74 y fill 58% of two tiles of 64, 77% of three
+        of 32.
 
         A thread stores a packet of x where the rows of ``out`` take one, of 32 bytes
         or else of 16, and has one y or a few, as far apart as there are threads along
@@ -474,36 +559,91 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
             or not isinstance(columns, int)
             or not base_aligned_for_seed(env, store.load_tensor, PACKET_BYTES)
         ):
-            return []
+            return [], []
         itemsize, offsets = store.tensor.dtype.itemsize, store.flat_row_shift_gcd
-        packets = (
-            cls._packet(
-                env,
-                device_ir,
-                store.tensor,
-                store.lane_dim,
-                x,
-                size,
-                store.masked,
-                store.shifted,
-            )
-            for size in (2 * PACKET_BYTES, PACKET_BYTES)
+        packets = [
+            packet
+            for size in (2 * PACKET_BYTES, PACKET_BYTES, PACKET_BYTES // 2)
             if offsets is None or offsets % (size // itemsize) == 0
-        )
-        vector = next((packet for packet in packets if packet is not None), 1)
+            if (
+                packet := cls._packet(
+                    env,
+                    device_ir,
+                    store.tensor,
+                    store.lane_dim,
+                    x,
+                    size,
+                    store.masked,
+                    store.shifted,
+                )
+            )
+        ]
+        widest = packets[0] if packets else 1
+        vector = widest if widest * itemsize >= PACKET_BYTES else 1
         line, warp = cls.STAGED_LINE_BYTES // store.load_tensor.dtype.itemsize, 32
         # The rows of a tile higher than a row of ``a`` would meet in its image.
         pitch = store.load_tensor.stride(store.load_blocks.index(x))
         tall = next_power_of_2(rows)
         tall = tall if tall <= pitch else prev_power_of_2(pitch)
         seeds: list[Config] = []
-        for height, width, threads in (
-            (line, warp, 2 * warp),
-            (line, warp, 4 * warp),
-            (line // 4, 2 * warp, 2 * warp),
+        more: list[Config] = []
+        tiles = [
+            (1, line, warp, 2 * warp, vector, seeds),
+            (1, line, warp, 4 * warp, vector, seeds),
+            (1, line // 4, 2 * warp, 2 * warp, vector, seeds),
+        ]
+        row = next_power_of_2(columns)
+        stores_alike = cls._alike(env, device_ir, store, "store")
+
+        def loads(size: int) -> int | None:
+            return cls._packet(
+                env,
+                device_ir,
+                store.load_tensor,
+                store.load_lane_dim,
+                y,
+                size,
+                store.load_masked,
+                store.load_shifted,
+            )
+
+        if (
+            store.batch
+            and vector > 1
+            and itemsize == 2
+            and row * itemsize <= 2 * PACKET_BYTES
+            and stores_alike
+            and cls._alike(env, device_ir, store, "load")
         ):
+            height = min(2 * line, tall)
+            z = cls.SHORT_ROW_TILE_BYTES // (itemsize * row * height)
+            tiles.append((max(1, z), height, row, 2 * warp, vector, more))
+        if widest > vector and row * itemsize >= cls.STAGED_LINE_BYTES and stores_alike:
+            width = cls.STAGED_LINE_BYTES // itemsize
+            tiles.append((1, line, width, 4 * warp, widest, more))
+        if (
+            store.batch
+            and stores_alike
+            and itemsize == 2
+            and columns * itemsize % cls.STAGED_LINE_BYTES == 0
+            and vector * itemsize >= PACKET_BYTES
+            and (loads(PACKET_BYTES // 4) or 1) > 1
+            and not loads(PACKET_BYTES // 2)
+        ):
+            width = cls.STAGED_LINE_BYTES // itemsize
+            tiles.append(
+                (1, line // 2, width, 2 * warp, PACKET_BYTES // itemsize, more)
+            )
+        for batch, height, width, threads, vector, group in tiles:
             sizes = cls._default_block_sizes(spec)
             sizes.update(dict.fromkeys(store.batch, 1))
+            if batch > 1:
+                sizes[store.batch[-1]] = min(
+                    batch,
+                    prev_power_of_2(
+                        spec.block_sizes.block_id_lookup(store.batch[-1]).size_hint
+                    ),
+                )
             sizes[y] = min(height, tall)
             sizes[x] = min(width, next_power_of_2(columns))
             moved = max(vector, sizes[y] * sizes[x] // threads)
@@ -518,7 +658,7 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
                 for b, block in blocks.items()
             ):
                 continue
-            seeds.append(
+            group.append(
                 Config.from_dict(
                     {
                         "block_sizes": _seq_config_list(spec.block_sizes, sizes),
@@ -535,7 +675,7 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
                     }
                 )
             )
-        return seeds
+        return seeds, more
 
     # A batched layout change whose loads ``cute_staged_load`` stages: 16- or
     # 8-byte packets of the store's contiguous tile on
@@ -2154,6 +2294,7 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         env: CompileEnvironment,
         device_ir: DeviceIR,
         store: BatchedLayoutStore,
+        traced: bool = False,
     ) -> list[Config]:
         """Seed 2D register-tile transposes (both load and store axes vectorized)
         when both contiguous dims take aligned packets without shared memory,
@@ -2167,11 +2308,30 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         (2 threads of 32B loads) leaves 16 store threads in the same 32-thread
         warp, coalescing both 64B load sectors and 128B full-line stores with
         zero SMEM and zero barriers (6.91 vs 8.16 us for Triton on GB300).
+
+        ``traced``: where every launch has the tensors at the addresses of the trace
+        (``addresses_are_traced``) and all of them are alike (``_alike``), integers take
+        these packets too, and loads whose rows are whole packets of 8 bytes only.  Such
+        loads get two more shapes,
+
+            8 loads by 2 stores of the widest packet, on 32 threads,
+            4 loads by 4 stores of 8 bytes, on 64 threads,
+
+        and a kernel that loads several tensors of one item size in wider packets gets
+        the second one with loads of 16 bytes, on 32 threads.  The wide-store seed is
+        not among these.
         """
         spec = env.config_spec
+        if traced and not all(
+            cls._alike(env, device_ir, store, kind) for kind in ("load", "store")
+        ):
+            return []
+        dtypes: Container[torch.dtype] = (
+            _CUTE_VECTOR_UNROLL_DTYPES if traced else _CUTE_VECTOR_DTYPES
+        )
         load_packet: int | None = None
         load_bytes = 0
-        for candidate_bytes in (32, 16):
+        for candidate_bytes in (32, 16, 8) if traced else (32, 16):
             pkt = cls._packet(
                 env,
                 device_ir,
@@ -2181,6 +2341,7 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
                 candidate_bytes,
                 store.load_masked,
                 store.load_shifted,
+                dtypes,
             )
             if pkt is not None and pkt >= 2:
                 load_packet = pkt
@@ -2199,6 +2360,7 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
                 candidate_bytes,
                 store.masked,
                 store.shifted,
+                dtypes,
             )
             if (
                 pkt is not None
@@ -2215,8 +2377,10 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
             # contiguous tile exceeds one warp (32), plant a 256-thread-capped
             # wide-store (64 threads = 128B scalar stores) load-packet seed
             # with batch block capped to thread budget (no serial batch loop).
+            # (Not for the packets that ``traced`` adds: copies of integers and of
+            # 60 bf16 along y ran at 0.68x to 1.07x the best tile through shared memory.)
             store_extent = spec.block_sizes.block_id_lookup(store.contiguous).size_hint
-            if store_extent <= 32:
+            if store_extent <= 32 or traced:
                 return []
             cfg = cls._wide_store_load_packet_seed(
                 spec, store, load_packet, budget_batch=True
@@ -2252,6 +2416,8 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
             cand_load_bytes: int,
             load_line_bytes: int,
             target_threads: int,
+            store_packet: int = store_packet,
+            most_store_threads: int = cls.REGISTER_TRANSPOSE_MAX_STORE_THREADS,
         ) -> None:
             want_load_threads = max(1, load_line_bytes // cand_load_bytes)
             load_block = cls._block_size(
@@ -2264,10 +2430,7 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
                 return
             want_store_threads = max(
                 1,
-                min(
-                    target_threads // load_threads,
-                    cls.REGISTER_TRANSPOSE_MAX_STORE_THREADS,
-                ),
+                min(target_threads // load_threads, most_store_threads),
             )
             store_block = cls._block_size(
                 spec, store.contiguous, want_store_threads * store_packet
@@ -2342,9 +2505,45 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
                 16,
                 store.load_masked,
                 store.load_shifted,
+                dtypes,
             )
             if half_pkt is not None and half_pkt >= 2:
                 _append_reg2d_seed(half_pkt, 16, 64, 32)
+        if not traced:
+            return results
+        size = store.tensor.dtype.itemsize
+        accesses = host_tensor_accesses(device_ir)
+        assert accesses is not None  # (``addresses_are_traced``)
+        if load_bytes == 8:
+            widest = cls._packet(
+                env,
+                device_ir,
+                store.tensor,
+                store.lane_dim,
+                store.contiguous,
+                32,
+                store.masked,
+                store.shifted,
+                dtypes,
+            )
+            if widest is None or (store.flat_row_shift_gcd or 0) % widest:
+                widest = store_packet
+            _append_reg2d_seed(
+                load_packet, 8, 64, 32, store_packet=widest, most_store_threads=2
+            )
+        sizes = {tensor.dtype.itemsize for tensor in accesses.tensors.values()}
+        if load_bytes == 8 or (len(accesses.loaded) > 1 and len(sizes) == 1):
+            # Every load holds its own packets in registers.
+            packet = min(load_packet, 16 // store.load_tensor.dtype.itemsize)
+            packet_bytes = packet * store.load_tensor.dtype.itemsize
+            _append_reg2d_seed(
+                packet,
+                packet_bytes,
+                4 * packet_bytes,
+                64 if load_bytes == 8 else 32,
+                store_packet=8 // size,
+                most_store_threads=4,
+            )
         return results
 
     @classmethod
@@ -2652,6 +2851,7 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         packet_bytes: int,
         masked: bool,
         shifted: bool,
+        dtypes: Container[torch.dtype] = _CUTE_VECTOR_DTYPES,
     ) -> int | None:
         """The elements of a ``packet_bytes`` packet of ``tensor`` along
         ``lane_dim``, the dim the tile ``packet_tile`` indexes, or None where
@@ -2661,8 +2861,8 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
 
         A tile's lanes become one packet per thread
         (``memory_ops._cute_vector_load_ctx``) for a bf16, fp16 or fp32
-        tensor (``_CUTE_VECTOR_DTYPES``: the dtypes it stores as packets;
-        the seeds ask the same of a load), no wider than the target's
+        tensor (``dtypes``, ``_CUTE_VECTOR_DTYPES`` by default: the seeds ask
+        the same of a load as of a store), no wider than the target's
         widest (``widest_packet_bytes``: 32 bytes from SM100 on), at a
         vector width the config spec admits, when the tile is a root
         loop's, begins at a static multiple of the packet
@@ -2699,7 +2899,7 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         if (
             masked
             or shifted
-            or tensor.dtype not in _CUTE_VECTOR_DTYPES
+            or tensor.dtype not in dtypes
             or packet_bytes > widest_packet_bytes(spec.target_device_capability)
             or packet not in cast("tuple[int, ...]", widths._fragment(spec).choices)
             or not root_tile_begins_at_multiple(env, device_ir, packet_tile, packet)
