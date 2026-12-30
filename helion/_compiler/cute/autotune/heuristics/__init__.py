@@ -248,6 +248,7 @@ from .cute_row_packets import CuteLaneSplitRowHeuristic
 from .cute_row_packets import CuteLooplessVectorRowHeuristic
 from .cute_row_packets import CuteWideRowReloadHeuristic
 from .cute_row_packets import row_packet_seed_configs
+from .cute_row_packets import streamed_row_default
 from .cute_row_resident import register_row_resident_coverage
 from .cute_row_stream_retention import CuteRowStreamRetentionHeuristic
 from .cute_row_stream_retention import row_stream_retention_seed_configs
@@ -1008,6 +1009,7 @@ def postprocess_seed_configs(
         configs.append(streamed)
         env.config_spec.autotuner_heuristics.append(CuteEvictFirstRowsHeuristic.name)
     # The reload seed reuses the rolled layout of the reduction tile family.
+    reload_seed = None
     if CuteReductionTileHeuristic.name in env.config_spec.autotuner_heuristics:
         reload_seed = CuteWideRowReloadHeuristic.get_seed_config(env, device_ir)
         if reload_seed is not None:
@@ -1073,6 +1075,13 @@ def postprocess_seed_configs(
         configs[1:] = sorted(
             configs[1:], key=lambda seed: seed.config.get(PIPELINE_KEY) != COMPANION
         )
+    if env.config_spec.compiler_default_config is None:
+        streamed = CutePointwiseVecHeuristic.streamed_binary_default(env, device_ir)
+        if streamed is None:
+            streamed = streamed_row_default(env, device_ir, full_chunks, reload_seed)
+        if streamed is not None:
+            configs.append(streamed)
+            env.config_spec.compiler_default_config = streamed
     return configs
 
 
