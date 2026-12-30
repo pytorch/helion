@@ -632,6 +632,35 @@ def test_full_width_sum_of_bf16_exp() -> None:
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _centered(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
+    n = w.size(0)
+    for i in hl.tile(x.size(0)):
+        acc = hl.zeros([i, n], dtype=torch.float32)
+        for t in hl.tile(x.size(1)):
+            acc = torch.addmm(acc, x[i, t], w[:, t].T)
+        out[i, :] = (acc - acc.mean(-1)[:, None]).to(out.dtype)
+
+
+@pytest.mark.parametrize("n", [61, 100, 128])
+def test_a_mean_of_rows_that_end_within_their_tile(n: int) -> None:
+    _requires_sm100()
+    x, w = (
+        torch.randint(-2, 3, (rows, 256), device=DEVICE).bfloat16()
+        for rows in (1024, n)
+    )
+    out = torch.empty(1024, n, device=DEVICE)
+    bound = _centered.bind((x, w, out))
+    code = bound.to_code(bound.config_spec.default_config())
+    # The divisor is the columns that the row has, 61 or 100 of its tile.
+    assert ("/ cutlass.Float32(tcgen05_st_mean_w)" in code) == (n != 128)
+    bound(x, w, out)
+    product = x.double() @ w.double().T
+    expected = (product - product.mean(-1, keepdim=True)).float()
+    # (fp32 rounds the mean, and its difference from the product)
+    torch.testing.assert_close(out, expected, atol=2e-4, rtol=0)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _staged_topk(
     x: torch.Tensor, w: torch.Tensor, softmax: hl.constexpr, renorm: hl.constexpr
 ) -> tuple[torch.Tensor, torch.Tensor]:

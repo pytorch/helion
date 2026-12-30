@@ -1884,7 +1884,7 @@ def codegen_tcgen05_staged_epilogue(
                     pathb_lines.extend(
                         [
                             f"{rem} = cutlass.Int32({plan.n_size}) - ({strip_n_off})",
-                            f"{rem} = cutlass.select_({rem} < cutlass.Int32({mean_w}), {rem}, cutlass.Int32({mean_w}))",
+                            f"{rem} = min({rem}, cutlass.Int32({mean_w}))",
                             f"{red_vars[i]} = {red_vars[i]} / cutlass.Float32({rem})",
                         ]
                     )
