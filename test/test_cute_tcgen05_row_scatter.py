@@ -7,6 +7,8 @@ indirect row stores ``cache[pos[tile_m], tile_n] = chain(acc)`` without a GPU.
 
 from __future__ import annotations
 
+import re
+
 import pytest
 import torch
 
@@ -18,6 +20,7 @@ from helion._compiler.cute.tcgen05_config import surface as tcgen05_surface
 from helion._testing import patch_target_facts
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import forbid_cuda_work
+from helion._testing.cute_codegen import with_index_type
 from helion._testing.cute_dense_tcgen05 import gb300_target
 import helion.language as hl
 
@@ -379,3 +382,27 @@ def test_row_scatter_negative_guards() -> None:
         b_alias.config_spec.tcgen05.search_enabled = True
         with pytest.raises(exc.BackendUnsupported):
             b_alias.to_code(cfg_1cta_pers)
+
+
+def test_lanes_hold_their_other_row_in_the_type_of_the_indices() -> None:
+    # A thread has elements of two rows in a tile of 64 rows on one CTA:
+    #     scat_row1 = cutlass.Int32(-1)
+    #     if c0[i][0] != row:
+    #         scat_row1 = c0[i][0]
+    # The DSL refuses that where a row is an Int64.
+    x = torch.empty((100, 256), dtype=torch.bfloat16)
+    w = torch.empty((1000, 256), dtype=x.dtype)
+    args = x, w, torch.empty(100, dtype=torch.int64), torch.empty(300, 1000)
+    for dtype, name in ((torch.int32, "Int32"), (torch.int64, "Int64")):
+        with gb300_target(), forbid_cuda_work():
+            bound = with_index_type(_mm_index_add, dtype)._bind_isolated(args)
+            values = {
+                **bound.config_spec.default_config().config,
+                "block_sizes": [64, 128, 64],
+                "pid_type": "flat",
+                "tcgen05_cluster_m": 1,
+            }
+            bound.config_spec.normalize(values, _fix_invalid=True)
+            assert values["block_sizes"] == [64, 128, 64]
+            code = bound.to_code(helion.Config(**values))
+        assert re.findall(r"scat_row1 = cutlass\.(\w+)\(", code) == [name, name]

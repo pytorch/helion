@@ -143,6 +143,18 @@ def _dag_used_leaves(
     return used
 
 
+def _or_first(index: str, size: int) -> str:
+    """``index``, or 0 past the end: ``bias[select_(row < 4301, row, 0)]``.
+
+    The two values of a select have one type. With HELION_INDEX_DTYPE=int64 a row is an
+    Int64, but an Int32 if one tile has all rows, so both convert."""
+    integer = CompileEnvironment.current().index_type()
+    return (
+        f"cutlass.select_({index} < cutlass.Int32({size}), "
+        f"{integer}({index}), {integer}(0))"
+    )
+
+
 def _emit_aux_leaf_loads(
     state: CodegenState,
     plan: Tcgen05StagedEpilogue,
@@ -222,11 +234,7 @@ def _emit_aux_leaf_loads(
             tname = df.tensor_arg(aux.tensor).name
             dt_s = _cutlass_dtype(aux.dtype)
             v = df.new_var("tcgen05_st_raux")
-            safe_row = (
-                f"cutlass.select_({row_expr} < cutlass.Int32({m_size}), {row_expr}, cutlass.Int32(0))"
-                if row_guard_needed
-                else row_expr
-            )
+            safe_row = _or_first(row_expr, m_size) if row_guard_needed else row_expr
             raw_v = f"{tname}[{safe_row}]"
             if aux.int64_col_target:
                 raw_i64 = df.new_var("tcgen05_st_raux64")
@@ -315,11 +323,7 @@ def _emit_aux_leaf_loads(
                         if paired_even_odd
                         else f"{sub_coords_var}[_st_ci][1]"
                     )
-                safe_idx = (
-                    f"cutlass.select_({idx_expr} < cutlass.Int32({n_size}), {idx_expr}, cutlass.Int32(0))"
-                    if col_guard_needed
-                    else idx_expr
-                )
+                safe_idx = _or_first(idx_expr, n_size) if col_guard_needed else idx_expr
                 load_rhs = (
                     f"{tname}[{safe_idx}, cutlass.Int32({aux.slice_index})]"
                     if aux.slice_index is not None
@@ -360,9 +364,7 @@ def _emit_aux_leaf_loads(
                 and int(aux.tensor.shape[1]) % c_tile == 0
             ):
                 safe_row_s = (
-                    f"cutlass.select_({row_expr} < cutlass.Int32({m_size}), {row_expr}, cutlass.Int32(0))"
-                    if row_guard_needed
-                    else row_expr
+                    _or_first(row_expr, m_size) if row_guard_needed else row_expr
                 )
                 subtile_lines_by_node[aux.node] = [
                     f"{rmem} = cute.make_rmem_tensor({subtile_shape_var}, {dt_s})",
@@ -387,16 +389,8 @@ def _emit_aux_leaf_loads(
                         if paired_even_odd
                         else f"{sub_coords_var}[_st_ci][1]"
                     )
-                safe_row = (
-                    f"cutlass.select_({r_expr} < cutlass.Int32({m_size}), {r_expr}, cutlass.Int32(0))"
-                    if row_guard_needed
-                    else r_expr
-                )
-                safe_idx = (
-                    f"cutlass.select_({c_expr} < cutlass.Int32({n_size}), {c_expr}, cutlass.Int32(0))"
-                    if col_guard_needed
-                    else c_expr
-                )
+                safe_row = _or_first(r_expr, m_size) if row_guard_needed else r_expr
+                safe_idx = _or_first(c_expr, n_size) if col_guard_needed else c_expr
                 subtile_lines_by_node[aux.node] = [
                     f"{rmem} = cute.make_rmem_tensor({subtile_shape_var}, {dt_s})",
                     (
