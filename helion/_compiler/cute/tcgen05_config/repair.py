@@ -7759,7 +7759,7 @@ def epi_subtile_refusal(
         partial_output_tiles=True,
         allow_epi_tma=True,
         allow_batched=(aux_mode == TCGEN05_AUX_LOAD_MODE_EPI_TMA or value == 16),
-        allow_clc=(epi_warp_groups_knob(config) == 2 or value in (16, 32)),
+        allow_clc=value in (16, 32),
     )
     if reason is not None:
         return f"the configured epilogue subtile {reason}"
@@ -8008,9 +8008,14 @@ def epi_warp_groups_schedule_refusal(
             ),
             aux_only=False,
         )
-    reason = _standard_tma_epilogue_schedule_refusal(
-        state, config, region=region, allow_clc=groups == 2
-    )
+    if (
+        config.get(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY)
+        == Tcgen05PersistenceModel.CLC_PERSISTENT.value
+    ):
+        return (
+            "epilogue warp groups have no place for the scheduler warp of a CLC launch"
+        )
+    reason = _standard_tma_epilogue_schedule_refusal(state, config, region=region)
     if reason is not None:
         return f"epilogue warp groups {reason}"
     pid_type = config.get("pid_type", "flat")
