@@ -6090,13 +6090,18 @@ def _whole_value_axes(
 
 def _keeps_wide_axes(node: Node) -> bool:
     """Whether a view only adds or drops axes of extent 1, as
-    ``w[None, :].squeeze(0)`` or ``w[:].reshape(w.size(0))`` do."""
+    ``w[None, :].squeeze(0)`` or ``w[:].reshape(w.size(0))`` do, or a
+    reduction reduces such axes alone, as ``w[:].unsqueeze(0).sum(0)`` does,
+    so every value keeps its place. The replay of a reduction that
+    ``_whole_value_axes`` keeps reduces the same wider axes
+    (``_replayed_axes``): none."""
     if node.target not in (
         torch.ops.aten.squeeze.default,
         torch.ops.aten.squeeze.dim,
         torch.ops.aten.squeeze.dims,
         torch.ops.aten.unsqueeze.default,
         *_RESHAPES,
+        *_AXIS_REDUCTIONS,
     ):
         return False
     (source,) = [a for a in node.all_input_nodes if _node_ndim(a) is not None]

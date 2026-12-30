@@ -200,6 +200,14 @@ def _tile_long_squeezed(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(autotune_effort="none")
+def _tile_long_unit_axis_summed(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0), block_size=64):
+        out[tile] = x[tile] * w[:].unsqueeze(0).sum(0)
+    return out
+
+
+@helion.kernel(autotune_effort="none")
 def _tile_long_compared(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(x)
     for tile in hl.tile(x.size(0), block_size=64):
@@ -582,6 +590,8 @@ def test_whole_read_along_the_tile_keeps_tile_loads() -> None:
         (_tile_long_reshaped, (x, w), "w_tile = w[tile]", grad_out * w),
         (_tile_long_unsqueezed, (x, w), "w_tile = w[tile]", grad_out * w),
         (_tile_long_squeezed, (x, w), "w_tile = w[tile]", grad_out * w),
+        # So does a sum over such an axis alone, which keeps every value.
+        (_tile_long_unit_axis_summed, (x, w), "w_tile = w[tile]", grad_out * w),
         # So does an axis of extent 1 that pads the meeting with the tile,
         # where the squeeze drops it as the backward reads t without it.
         (_tile_long_compared, (x, t), "t_tile = t[tile]", grad_out * (x > t)),
