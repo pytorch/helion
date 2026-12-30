@@ -275,7 +275,8 @@ _INTERPRETED_LIBDEVICE = (
     "signbit",
     "trunc",
 )
-# Triton compiles libdevice flush-to-zero (``enable_reflect_ftz``): on a GPU
+# Model Triton's default libdevice (``enable_reflect_ftz=True``) even
+# when the launch disables it, to exercise the fallback. On a GPU
 # the float32 forms of these read a subnormal operand as a zero of its sign
 # and return one for a subnormal result (measured on a B200; the float64
 # forms are not flushed).

@@ -526,13 +526,6 @@ class TestMisc(RefEagerTestBase, TestCase):
                 out[6, tile] = g
             return out
 
-        @helion.kernel(autotune_effort="none", static_shapes=False)
-        def negated(x: torch.Tensor) -> torch.Tensor:
-            out = torch.empty_like(x)
-            for tile in hl.tile(x.size(0)):
-                out[tile] = torch.neg(x[tile] + 0)
-            return out
-
         special = [0.5, 1.5, 2.5, -0.5, -2.5, -0.0, float("nan"), float("inf")]
         for dtype in (torch.float32, torch.float16):
             with self.subTest(dtype=str(dtype)):
@@ -555,19 +548,6 @@ class TestMisc(RefEagerTestBase, TestCase):
                         )
                     ]
                 )
-                # Eager negates +0.0 to -0.0.  Triton 3.7 writes a float's
-                # unary minus as ``0 - x``, which is +0.0, in ``torch.neg``
-                # as in the method (KNOWN_GAPS.md,
-                # ``negation-of-positive-zero-is-positive-zero-under-triton-3-7``;
-                # the fix of that gap ends this control).  The control is the
-                # functional form's kernel under the installed Triton: a zero
-                # of the ``neg_`` row takes its sign from it, so the method is
-                # held to its functional form on every build, and to eager
-                # wherever that Triton negates as eager does.
-                zeros = expected[1] == 0
-                self.assertTrue(bool(zeros.any()))
-                _, control = code_and_output(negated, (x,))
-                expected[1] = torch.where(zeros, control, expected[1])
                 self._assert_eagers_bits(result, expected)
 
     @skipIfTileIR("TileIR fails to compile the libdevice calls (PassManager::run)")
@@ -906,7 +886,7 @@ class TestMisc(RefEagerTestBase, TestCase):
         # are subnormal.  A 16-bit power is the fp32 one rounded: eager's
         # without fusion, a rare ulp off with it (two after the product of
         # row 7).  Triton before 3.9 is within five ulps either way and
-        # flushes subnormal results.
+        # can flush subnormal results with Triton's default launch options.
         launches = {
             "without fp fusion": {
                 "_launcher": partial(default_launcher, enable_fp_fusion=False)
@@ -1200,7 +1180,7 @@ class TestMisc(RefEagerTestBase, TestCase):
             return out
 
         inf, nan = float("inf"), float("nan")
-        special = [0.0, -0.0, inf, -inf, nan, -1.0, 2.0, 1e-30, 1e30]
+        special = [0.0, -0.0, inf, -inf, nan, -1.0, 2.0, 1e-30, 1e30, 2.0**-127]
         for dtype in (torch.float64, torch.float32):
             with self.subTest(dtype=str(dtype)):
                 x = torch.rand(4096, device=DEVICE, dtype=torch.float64) * 100
@@ -1216,6 +1196,55 @@ class TestMisc(RefEagerTestBase, TestCase):
                         torch.signbit(result) | result.isnan(),
                         torch.signbit(expected) | expected.isnan(),
                     )
+                )
+
+    @skipUnlessBackends(["triton"])
+    @skipIfNotCUDA()
+    @skipIfRocm("CUDA libdevice")
+    @skipIfTileIR("TileIR fails to compile libdevice.fmod (PassManager::run)")
+    def test_libdevice_preserves_subnormal_operands_and_results(self):
+        @helion.kernel(autotune_effort="none")
+        def compute(x: torch.Tensor, y: torch.Tensor, e: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([7, x.size(0)], dtype=x.dtype, device=x.device)
+            for t in hl.tile(x.size(0)):
+                a = x[t]
+                b = y[t]
+                power = e[t]
+                out[0, t] = torch.rsqrt(a)
+                out[1, t] = torch.exp2(power)
+                out[2, t] = torch.pow(b, power)
+                out[3, t] = torch.fmod(a, b)
+                out[4, t] = a % b
+                out[5, t] = torch.remainder(a, 0.5)
+                out[6, t] = torch.floor(a)
+            return out
+
+        tiny = torch.finfo(torch.float32).tiny
+        for dtype in (torch.float32, torch.bfloat16):
+            x = torch.tensor(
+                [tiny / 2, -tiny / 2, 0.0, 1.5 * tiny], device=DEVICE, dtype=dtype
+            )
+            y = torch.tensor([2.0, tiny, tiny / 4, tiny], device=DEVICE, dtype=dtype)
+            e = torch.tensor([-127, 1, 1, 1], device=DEVICE, dtype=dtype)
+            expected = torch.stack(
+                [
+                    torch.rsqrt(x),
+                    torch.exp2(e),
+                    torch.pow(y, e),
+                    torch.fmod(x, y),
+                    x % y,
+                    torch.remainder(x, 0.5),
+                    torch.floor(x),
+                ]
+            )
+            result = compute(x, y, e)
+            for row in range(len(expected)):
+                # As in test_float_powers_match_eager, libdevice's power
+                # need not be exact. Triton 3.7.1 returns the next fp32
+                # above (tiny / 4)**1. Zero is never close here.
+                tolerance = 16 * torch.finfo(torch.float32).eps if row == 2 else 0
+                torch.testing.assert_close(
+                    result[row], expected[row], rtol=tolerance, atol=0, equal_nan=True
                 )
 
     @skipIfTileIR("TileIR fails to compile libdevice.fmod (PassManager::run)")
@@ -1676,17 +1705,9 @@ class TestMisc(RefEagerTestBase, TestCase):
                 out[3, tile] = v**4.001
             return out
 
-        # Triton before 3.9 flushes a subnormal result of the fp32 pow to
-        # zero: the reciprocal of the largest bf16 values, which the product
-        # of the last row reads.
-        flushes = matchesBackends(
-            ["triton"]
-        ) and _compat.get_triton_version().release < (3, 9)
         for dtype in (torch.float16, torch.bfloat16):
             with self.subTest(dtype=str(dtype)):
                 x, special = self._power_operands(dtype)
-                if flushes:
-                    x = x[x.abs() != torch.finfo(dtype).max]
                 _, result = code_and_output(powers, (x,))
                 expected = torch.stack(
                     [x**0.501, x**-0.4999, (x**-1.00004) * x, x**4.001]

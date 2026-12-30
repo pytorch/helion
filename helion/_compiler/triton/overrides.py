@@ -49,6 +49,7 @@ def _fast_expf_function() -> str:
     if CompileEnvironment.current().backend_name != "triton":
         return libdevice_import("fast_expf", "_helion_libdevice_fast_expf")
     fn = DeviceFunction.current()
+    fn.codegen.device_function.reads_fast_libdevice = True
     # Keep generated aliases clear of inline sources and raw locals,
     # including any that a later snippet introduces.
     names = inline_module_names(fn)
@@ -250,11 +251,9 @@ class HelionTritonOverrides(TritonOverrides):
         ``ex2.approx`` on NVIDIA GPUs.  On AMD GPUs libdevice wraps the
         instruction in a rescaling that keeps results below the normal range
         (``x < -126``), which the hardware form flushes to zero; on MI350 it
-        matches libdevice bit for bit on every other fp32 input.  On NVIDIA
-        GPUs Triton compiles libdevice flush-to-zero, so ``libdevice.exp2``
-        returns zero for those results as well (KNOWN_GAPS.md,
-        triton-libdevice-flushes-subnormals).  fp64 calls libdevice either
-        way.
+        matches libdevice bit for bit on every other fp32 input. On NVIDIA
+        GPUs the exact launch disables libdevice's flush-to-zero as well.
+        fp64 calls libdevice either way.
         """
         # The kernel's own setting, as for exp.
         if CompileEnvironment.current().settings.fast_math:

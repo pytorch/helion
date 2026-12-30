@@ -723,6 +723,8 @@ class DeviceFunction:
         from .helper_function import HelperFunctionManager
 
         self.helper_manager = HelperFunctionManager()
+        self.reads_libdevice = False
+        self.reads_fast_libdevice = False
 
         from .tile_dispatch import TileStrategyDispatch
 
@@ -2811,6 +2813,9 @@ class DeviceFunction:
                 break
             rw = ReadWrites.from_list([*self.pre_wait, *self.preamble, *self.body])
 
+        # Even a plain tl_math.sin can lower to a CUDA libdevice
+        # function, with its denormal handling chosen at link time.
+        self.reads_libdevice = "libdevice" in rw.reads or "tl_math" in rw.reads
         # Drop unused args, but keep placeholder_args (fusion-injected tensor
         # pointers referenced only by placeholder strings, not the AST body).
         # sourceless_prologue_params are intentionally NOT exempted — they are
@@ -2949,6 +2954,14 @@ class DeviceFunction:
         )
         return helper_name, tuple(argument_names)
 
+    _combine_helpers: list[ast.stmt] | None = None
+
+    def combine_helpers(self) -> list[ast.stmt]:
+        """Lower reduction and scan combines once, including their imports."""
+        if self._combine_helpers is None:
+            self._combine_helpers = self.helper_manager.codegen_helper_functions()
+        return self._combine_helpers
+
     def codegen_helper_functions(self) -> list[ast.stmt]:
         """Generate helper function definitions at global scope."""
         existing_module_assignments = {
@@ -2963,7 +2976,7 @@ class DeviceFunction:
             for name, value in self.triton_outlined_helper_constexprs.items()
             if name not in existing_module_assignments
         ]
-        helpers.extend(self.helper_manager.codegen_helper_functions())
+        helpers.extend(self.combine_helpers())
         renames = self.variable_renames()
         argument_by_name = {argument.name: argument for argument in self.arguments}
         decorator = CompileEnvironment.current().backend.helper_decorator

@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import contextlib
 from functools import partial
+import importlib
 import logging
 import math
 import operator
@@ -2865,6 +2866,18 @@ def _inside_cond(tracer: SubgraphTracer | None) -> bool:
     return False
 
 
+def _lookup_unbound_symbols(
+    tracer: SubgraphTracer, value: torch.SymInt | torch.SymFloat
+) -> list[sympy.Symbol]:
+    # Dynamo moved this method to _symbol_binding in pytorch/pytorch#211635.
+    # Both forms read value.node.expr and resolve any lazy proxies on tracer.
+    lookup = getattr(tracer, "lookup_unbound_symbols", None)
+    if lookup is not None:
+        return lookup(value)
+    binding = importlib.import_module("torch._dynamo._symbol_binding")
+    return binding.lookup_unbound_symbols(tracer, value)
+
+
 def _inexpressible_symbols(
     tracer: SubgraphTracer, leaf_specs: list[dict[str, Any]]
 ) -> set[sympy.Symbol]:
@@ -2883,8 +2896,7 @@ def _inexpressible_symbols(
     symbols: set[sympy.Symbol] = set()
     for value in pytree.tree_leaves(leaf_specs):
         if isinstance(value, _SYM_SCALAR_TYPES):
-            # lookup_unbound_symbols only reads node.expr, also for SymFloat.
-            unbound = tracer.lookup_unbound_symbols(cast("torch.SymInt", value))
+            unbound = _lookup_unbound_symbols(tracer, value)
             symbols.update(unbound)
             expr = value.node.expr
             if not _handles(expr) or _float_remainder(expr):
@@ -3034,7 +3046,7 @@ class HelionKernelVariable(VariableTracker):
         def proxy_expr(value: torch.SymInt | torch.SymFloat) -> object:
             # Emit the arithmetic in Dynamo: older make_fx cannot rebuild e.g.
             # a three-factor stride. The lookup resolves lazy symbol proxies.
-            unbound = tracer.lookup_unbound_symbols(cast("torch.SymInt", value))
+            unbound = _lookup_unbound_symbols(tracer, value)
             assert not unbound, f"{value} has unbound symbols {unbound}"
             expr = cast("sympy.Expr", value.node.expr)
             return sympy_interp(_ProxyReferenceAnalysis, tracer.bound_symbols, expr)

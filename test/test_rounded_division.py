@@ -612,7 +612,7 @@ class TestRoundedDivision(TestCase):
 
     @skipIfRefEager("checks the generated code")
     def test_tiny_operands_are_scaled_where_the_remainder_flushes_them(self) -> None:
-        # Triton compiles libdevice flush-to-zero, so ``libdevice.fmod`` takes
+        # With Triton's flush-to-zero option, ``libdevice.fmod`` takes
         # a subnormal float32 for zero: both operands are scaled by 2**64
         # when either is tiny.  No fp16 value is a subnormal float32, but a
         # host scalar beside an fp16 tensor may be one (a literal says so

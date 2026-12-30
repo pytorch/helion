@@ -2597,6 +2597,10 @@ class Backend(abc.ABC):
         combine_fn = get_reduction_combine_fn(reduction_type, dtype)
         return str(combine_fn(acc, val))
 
+    def float_sum_with_identity(self, value: str) -> str:
+        """Include the positive-zero start value of a floating sum."""
+        return value
+
     def reduction_expr(
         self,
         input_name: str,
