@@ -6262,7 +6262,8 @@ def _extract_forward_whole_inputs(
     An input stays out as well when every whole load of it lines up with a
     1-D tile through pointwise ops alone, and its length is that of every
     axis a tile indexes in every call (``_same_extent``): under one tile as
-    long as ``w``, ``x[tile] * w[:]`` reads ``w`` by tile.
+    long as ``w``, ``x[tile] * w[:]`` reads ``w`` by tile. So does an input
+    of one element where every axis that a tile indexes has one.
 
     Also returns why the backward would read an input otherwise than the
     forward, for ``FXToHelionConverter`` to refuse it where the backward
@@ -6327,9 +6328,17 @@ def _extract_forward_whole_inputs(
     for name, full in whole.items():
         # Without a tiled index, as in a loop of hl.grid alone, no read lines
         # up with a tile.
-        if not (full and along_tile[name] and extents):
+        if not (full and extents):
             continue
         wide = [size for size in shapes[name] if _is_wide(size)]
+        if not wide:
+            # A tile of one element reads all of an input of one element; a
+            # longer tile broadcasts it, and its gradient sums across tiles.
+            if all(_same_extent(extent, 1) for extent in extents):
+                whole[name] = False
+            continue
+        if not along_tile[name]:
+            continue
         if (
             only_along_tile[name]
             and len(wide) == 1

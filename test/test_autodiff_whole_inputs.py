@@ -97,6 +97,14 @@ def _tile_long_scaled(x: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(autotune_effort="none")
+def _weighted(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] * w[:]
+    return out
+
+
 @helion.kernel(autotune_effort="none", static_shapes=False)
 def _dynamic_tile_long_scaled(x: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(x)
@@ -459,6 +467,21 @@ def test_whole_read_along_the_tile_keeps_tile_loads() -> None:
         grads, source = _backward_and_source(kernel, grad_out, *args)
         assert load in source
         torch.testing.assert_close(grads[0], grad_x)
+
+
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_one_element_whole_read_in_a_loop_of_one_element() -> None:
+    # The loop's one tile reads all of w, so the gradient of w needs no sum
+    # across tiles; over a longer loop it still does.
+    torch.manual_seed(0)
+    x = torch.randn(1)
+    w = torch.randn(1)
+    grad_out = torch.randn(1)
+    grad_x, grad_w = _backward(_weighted, grad_out, x, w)
+    torch.testing.assert_close(grad_x, grad_out * w)
+    torch.testing.assert_close(grad_w, grad_out * x)
+    with pytest.raises(helion.exc.AutodiffNotSupported, match="sum across tiles"):
+        _backward(_weighted, torch.ones(64), torch.randn(64), w)
 
 
 @skipIfRefEager("reads compiler state, which ref mode does not build")
