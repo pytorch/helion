@@ -2057,7 +2057,7 @@ class CuteWideRowReloadHeuristic(AutotunerHeuristic):
 
     @classmethod
     def get_seed_config(
-        cls, env: CompileEnvironment, device_ir: DeviceIR
+        cls, env: CompileEnvironment, device_ir: DeviceIR, *, chunk: int | None = None
     ) -> Config | None:
         spec = env.config_spec
         if (
@@ -2072,8 +2072,10 @@ class CuteWideRowReloadHeuristic(AutotunerHeuristic):
         plan = _row_plan(env, device_ir)
         if plan is None or plan.vec != 8:
             return None
-        # Cover the padded row in two trips with four or eight warps.
-        chunk = (1 << (plan.extent - 1).bit_length()) // 2
+        # The search seed covers the padded row in two trips. The streamed
+        # default uses the same packet and shared-vector proofs for its trip.
+        if chunk is None:
+            chunk = (1 << (plan.extent - 1).bit_length()) // 2
         threads = chunk // cls.ELEMENTS_PER_TRIP
         if (
             not 4 * WARP_THREADS <= threads <= 8 * WARP_THREADS
@@ -2154,9 +2156,10 @@ def streamed_row_default(
     """Keep a large normalization's row in registers on SM107.
 
     Use the packet families' existing layout and cache proofs. The fp32 path
-    retains 32 values per lane for a max, sum and normalize. The bf16 path
-    retains two trips of 32 values per lane beside a shared weight. Hint
-    retention on the first stream load and on the shared vector alone.
+    processes 32 values per thread per trip for a max, sum and normalize.
+    The bf16 path holds at most 64 values per thread across the trips beside
+    a shared weight. Hint retention on the first stream load and on the
+    shared vector alone.
     """
     spec = env.config_spec
     if (
@@ -2172,7 +2175,7 @@ def streamed_row_default(
     plan = _row_plan(env, device_ir)
     row = spec.block_sizes[0].block_id
     rows = _cute_static_block_extent(env, row)
-    if plan is None or rows is None or plan.extent != 128 * 32:
+    if plan is None or rows is None or plan.extent not in (2048, 4096, 8192):
         return None
     root = device_ir.graphs[device_ir.rolled_reductions[0].original_graph_id]
     # Keep these schedules to the measured dataflows. A masked access,
@@ -2224,12 +2227,19 @@ def streamed_row_default(
         )
         if seed is None:
             return None
+        # Two warps for a short row, four for a full trip. Roll the
+        # longest row in two trips to keep each trip at 32 values per lane.
+        chunk = min(plan.extent, 4096)
         values = deepcopy(seed.config) | {
+            "num_threads": _seq_config_list(
+                spec.num_threads, {row: 1, plan.block_id: chunk // 32}
+            ),
+            "reduction_loops": [chunk],
             "cute_pdl": False,
             "cute_warp_fp32_redux": True,
         }
         values.pop("cute_pdl_spread", None)
-    elif reload_seed is not None and ops == (
+    elif ops == (
         language_load,
         convert,
         aten.mul.Tensor,
@@ -2247,6 +2257,16 @@ def streamed_row_default(
     ):
         dtype = torch.bfloat16
         packet = 32
+        # The ordinary two-trip seed has the 2048-element chunk only for
+        # 4096 columns. For the other widths prove the same chunk directly.
+        chunk = 2048
+        if plan.extent != 2 * chunk:
+            reload_seed = CuteWideRowReloadHeuristic.get_seed_config(
+                env, device_ir, chunk=chunk
+            )
+        if reload_seed is None:
+            return None
+        threads = max(64, plan.extent // 64)
         # The row packet proof checks streams, but the shared weight does
         # not carry the grid axis. It too needs a full aligned load.
         assert device_ir.host_function is not None
@@ -2263,9 +2283,10 @@ def streamed_row_default(
                     return None
         values = deepcopy(reload_seed.config) | {
             "num_threads": _seq_config_list(
-                spec.num_threads, {row: 1, plan.block_id: 64}
+                spec.num_threads, {row: 1, plan.block_id: threads}
             ),
-            "cute_lane_unroll": 2,
+            "cute_lane_unroll": chunk
+            // (threads * CuteWideRowReloadHeuristic.ELEMENTS_PER_TRIP),
             "cute_reduction_reloads": _seq_config_list(
                 spec.cute_reduction_reloads, {plan.block_id: "register"}
             ),
