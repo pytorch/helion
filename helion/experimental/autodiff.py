@@ -5991,13 +5991,21 @@ def _keeps_axes(target: object) -> bool:
     )
 
 
-def _off_the_tile(node: Node) -> bool:
-    """Whether no axis of a value can line up with a tile, as every axis of
-    ``bias[0, :]`` for a ``bias`` of one element has extent 1. A host
-    tensor is not a value."""
-    return getattr(node.target, "__name__", "") != "_host_tensor" and not any(
-        map(_is_wide, node.meta["val"].shape)
-    )
+def _off_the_tile(node: Node, tiles: list[object]) -> bool:
+    """Whether no axis of a value can line up with a tile.
+
+    Every axis of ``bias[0, :]`` for a ``bias`` of one element has extent
+    1, and in a loop with tiles (``_tile_sizes``), no axis of ``z[0:32]``
+    or of ``x[tile_m, :].sum(0)`` has a tile's size. Without tiles, as in a
+    loop of ``hl.grid`` alone, a value with a wider axis counts as the
+    loop's. A host tensor is not a value.
+    """
+    if getattr(node.target, "__name__", "") == "_host_tensor":
+        return False
+    shape = node.meta["val"].shape
+    if tiles:
+        return not any(_same_extent(size, tile) for size in shape for tile in tiles)
+    return not any(map(_is_wide, shape))
 
 
 def _read_as_forward(node: Node) -> _WholeAxes:
@@ -6007,7 +6015,7 @@ def _read_as_forward(node: Node) -> _WholeAxes:
 
 
 def _whole_value_axes(
-    graph: torch.fx.Graph, loads: dict[Node, _WholeAxes]
+    graph: torch.fx.Graph, loads: dict[Node, _WholeAxes], tiles: list[object]
 ) -> tuple[dict[Node, _WholeAxes | None], set[Node]]:
     """Values computed from whole loads, with their axes (``_WholeAxes``).
 
@@ -6035,7 +6043,7 @@ def _whole_value_axes(
             or ndim is None
             or not any(a in axes for a in tensors)
             or any(
-                a not in axes and _node_ndim(a) and not _off_the_tile(a)
+                a not in axes and _node_ndim(a) and not _off_the_tile(a, tiles)
                 for a in tensors
             )
         ):
@@ -6267,6 +6275,24 @@ def _tile_extents(forward_graph: torch.fx.Graph) -> list[object]:
     return extents
 
 
+def _tile_sizes(forward_graph: torch.fx.Graph) -> list[object]:
+    """The block sizes of the tiles that index loads and stores."""
+    sizes: list[object] = []
+    for n in forward_graph.nodes:
+        if n.op != "call_function" or getattr(n.target, "__name__", "") not in (
+            "load",
+            "store",
+        ):
+            continue
+        sub = n.args[1]
+        sizes.extend(
+            idx.meta["val"]
+            for idx in (sub if isinstance(sub, (list, tuple)) else [sub])
+            if _is_tiled_index(idx)
+        )
+    return sizes
+
+
 def _same_in_every_iteration(forward_graph: torch.fx.Graph) -> bool:
     """Whether every iteration of the loop reads and writes the same, as in
     ``for _ in hl.grid(1): out[:] = x[:] * 2``: no subscript of a load or a
@@ -6339,7 +6365,9 @@ def _extract_forward_whole_inputs(
             rest = iter(host_kinds)
             fwd = tuple(False if idx is None else next(rest) for idx in sub_list)
             whole_loads[load] = (fwd + tuple(rest), host_kinds)
-    axes, mismatched = _whole_value_axes(forward_graph, whole_loads)
+    axes, mismatched = _whole_value_axes(
+        forward_graph, whole_loads, _tile_sizes(forward_graph)
+    )
     extents = _tile_extents(forward_graph)
     whole: dict[str, bool] = {}
     along_tile: dict[str, bool] = {}

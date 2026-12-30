@@ -379,6 +379,35 @@ def _rows_times_matrix(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     return out
 
 
+# Neither z[0:32] nor the sum over the tile of rows has the tile's axis.
+@helion.kernel(autotune_effort="none")
+def _rows_scaled_by_a_slice(
+    x: torch.Tensor, w: torch.Tensor, z: torch.Tensor
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile_m in hl.tile(x.size(0)):
+        out[tile_m, :] = x[tile_m, :] * (w[:] * z[0:32])
+    return out
+
+
+@helion.kernel(autotune_effort="none")
+def _rows_scaled_by_a_column_sum(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile_m in hl.tile(x.size(0)):
+        out[tile_m, :] = x[tile_m, :] * (w[:] * x[tile_m, :].sum(0))
+    return out
+
+
+@helion.kernel(autotune_effort="none")
+def _tile_long_sliced_weight(
+    x: torch.Tensor, w: torch.Tensor, z: torch.Tensor
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0), block_size=64):
+        out[tile] = x[tile] * (w[:] * z[0:64])
+    return out
+
+
 @skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_inserted_axis_after_whole_slice_is_rejected() -> None:
     # Without the axis, equal lengths compare x and t pairwise, and the
@@ -476,6 +505,27 @@ def test_matmul_with_one_column_keeps_its_backward() -> None:
 
 
 @skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_whole_read_meets_the_tile_where_the_tile_s_axis_is() -> None:
+    # w meets the columns of x, not its tile of rows, once a value without
+    # the tile's axis has passed it on.
+    torch.manual_seed(0)
+    x = torch.randn(4, 32)
+    w = torch.randn(32)
+    z = torch.randint(0, 5, (32,))
+    grad_out = torch.randn(4, 32)
+    for kernel, args, weight in (
+        (_rows_scaled_by_a_slice, (x, w, z), lambda x, w: w * z),
+        (_rows_scaled_by_a_column_sum, (x, w), lambda x, w: w * x.sum(0)),
+    ):
+        x_ref = x.clone().requires_grad_(True)
+        w_ref = w.clone().requires_grad_(True)
+        (x_ref * weight(x_ref, w_ref)).backward(grad_out)
+        grad_x, grad_w = _backward(kernel, grad_out, *args)[:2]
+        torch.testing.assert_close(grad_x, x_ref.grad)
+        torch.testing.assert_close(grad_w, w_ref.grad)
+
+
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_reload_of_a_stored_value_is_not_a_whole_input() -> None:
     # The reload reads the stored x[tile].unsqueeze(1), which has the axis
     # that out[:, None] inserts.
@@ -538,6 +588,8 @@ def test_whole_read_along_the_tile_keeps_tile_loads() -> None:
         (_tile_long_padded_product, (x, t), "t_tile = t[tile]", grad_out * t),
         # A rank-0 factor before the squeeze brings no axes.
         (_tile_long_padded_scaled, (x, t, s), "t_tile = t[tile_0]", grad_out * t * s),
+        # w meets the tile after a slice that no tile indexes.
+        (_tile_long_sliced_weight, (x, w, t), "w_tile = w[tile]", grad_out * w * t),
         # Without static shapes, x and out have one symbolic length.
         (_dynamic_tile_long_scaled, (x, s), "x_tile = x[tile_0]", grad_out * s),
         (_dynamic_tile_long_viewed, (x, s), "x_tile = x[tile_0]", grad_out * s),
