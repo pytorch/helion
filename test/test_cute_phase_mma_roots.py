@@ -1280,3 +1280,95 @@ def test_fission_plan_keeps_its_whole_kernel_pid_types() -> None:
         "tcgen05_region_pid_types"
         not in _repaired(bound, helion.Config.from_dict(config)).config
     )
+
+
+def _gemm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    m, k = a.size()
+    _, n = b.size()
+    out = torch.empty([m, n], dtype=a.dtype, device=a.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        out[tile_m, tile_n] = acc.to(out.dtype)
+    return out
+
+
+def _gemm_then_scale(
+    a: torch.Tensor, b: torch.Tensor, scratch: torch.Tensor
+) -> torch.Tensor:
+    m, k = a.size()
+    _, n = b.size()
+    out = torch.empty([m, n], dtype=a.dtype, device=a.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        out[tile_m, tile_n] = acc.to(out.dtype)
+    hl.barrier()
+    for tile_r, tile_c in hl.tile([m, k]):
+        scratch[tile_r, tile_c] = scratch[tile_r, tile_c] * 2.0
+    return out
+
+
+def _gemm_then_a_loop_over_its_output(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    m, k = a.size()
+    _, n = b.size()
+    product = torch.empty([m, n], dtype=a.dtype, device=a.device)
+    out = torch.empty([m, n], dtype=a.dtype, device=a.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        product[tile_m, tile_n] = acc.to(out.dtype)
+    for tile_r, tile_c in hl.tile([m, n]):
+        out[tile_r, tile_c] = product[tile_r, tile_c] * 2.0
+    return out
+
+
+def test_a_gemm_left_without_a_pid_type_is_refused_by_name() -> None:
+    # A tcgen05 GEMM whose search keeps the flat grid alone (a multi-root
+    # kernel) in a kernel that needs a persistent one: a second root loop
+    # reads what the first stores. That asks for the kernel's last pid_type
+    # to be taken away, and the refusal names the two requirements that no
+    # pid_type meets.
+    a = torch.empty((72, 4096), dtype=torch.bfloat16)
+    b = torch.empty((4096, 4096), dtype=torch.bfloat16)
+    whole = torch.empty((256, 4096), dtype=torch.bfloat16)
+
+    def bind(fn: object, *args: torch.Tensor, **settings: object) -> BoundKernel[Any]:
+        kernel = helion.kernel(fn, backend="cute", static_shapes=True, **settings)  # pyrefly: ignore[no-matching-overload]
+        return kernel.bind(args)
+
+    # (``ConfigSpec.disallow_pid_type`` names every pid_type with its reason:
+    # the flat grid's and the persistent grids' are the two that conflict)
+    refusal = r"any pid_type for this kernel\. Ruled out flat \({}.*persistent_interleaved \({}"
+    # (The dependency between two roots is scheduled on a CUDA device; on
+    # another one the kernel is refused for the dependency itself.)
+    with (
+        cpu_render_target(
+            mma_support=CuteMmaSupport(
+                universal=True, warp_f16bf16=True, tcgen05_f16bf16=True
+            ),
+            forbid_native=False,
+            fake_device_sm_count=148,
+        ),
+        pytest.raises(
+            helion.exc.BackendUnsupported,
+            match=refusal.format(
+                "local grid barriers require a persistent kernel",
+                "CuTe tcgen05 multi-root kernels do not support persistent",
+            ),
+        ),
+    ):
+        bind(_gemm_then_a_loop_over_its_output, whole, b)
+    # ``hl.barrier()`` phases launch in turn, each on the flat grid,
+    bound = bind(_gemm_then_scale, a, b, a.view_as(a))
+    assert bound.config_spec.allowed_pid_types == ("flat",)
+    # and the forced persistent grid stays where the GEMM has schedules for it.
+    bound = bind(_gemm, whole, b, autotune_force_persistent=True)
+    assert bound.config_spec.allowed_pid_types
+    assert set(bound.config_spec.allowed_pid_types) <= {
+        "persistent_blocked",
+        "persistent_interleaved",
+    }

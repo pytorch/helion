@@ -11,11 +11,17 @@ import tempfile
 from typing import TYPE_CHECKING
 import unittest
 from unittest.mock import Mock
+from unittest.mock import patch
 
 import pytest
+import torch
 
+import helion
 from helion import exc
+from helion._testing import onlyBackends
+from helion._testing import skipIfRefEager
 from helion.autotuner.base_search import BaseSearch
+from helion.autotuner.config_spec import CompilerSeeds
 from helion.autotuner.config_spec import SearchDimensionInfo
 from helion.autotuner.handoff import _HandoffStop
 from helion.autotuner.logger import AutotuningLogger
@@ -27,6 +33,7 @@ from helion.autotuner.search_space_logger import SearchSpaceTracker
 from helion.autotuner.search_space_logger import _dimension_from_info
 from helion.autotuner.search_space_logger import analyze_search_space
 from helion.autotuner.search_space_logger import canonical_config_id
+import helion.language as hl
 from helion.runtime.config import Config
 from helion.runtime.settings import Settings
 
@@ -34,6 +41,13 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 pytestmark = pytest.mark.cpu_only
+
+
+def _add_one(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] + 1
+    return out
 
 
 def test_elapsed_formatter_preserves_plain_messages() -> None:
@@ -443,6 +457,34 @@ class TestDisallowPidTypeReasons(unittest.TestCase):
         spec = self._spec()
         spec.disallow_pid_type("xyz")
         self.assertNotIn("xyz", spec.disallowed_pid_type_reasons)
+
+    def test_the_last_pid_type_is_kept_and_the_refusal_names_the_reasons(
+        self,
+    ) -> None:
+        # The refusal to take a kernel's last pid_type away names that one
+        # with its reason and each of the others with the reason recorded
+        # for it, and records nothing for the one it keeps.
+        spec = self._spec()
+        (*others, last) = spec.allowed_pid_types
+        for index, pid_type in enumerate(others):
+            spec.disallow_pid_type(pid_type, reason=f"reason {index}")
+        with self.assertRaisesRegex(
+            exc.BackendUnsupported, "any pid_type for this kernel"
+        ) as caught:
+            spec.disallow_pid_type(last, reason="the last reason")
+        message = str(caught.exception)
+        self.assertIn(f"{last} (the last reason)", message)
+        for index, pid_type in enumerate(others):
+            self.assertIn(f"{pid_type} (reason {index})", message)
+        self.assertEqual(spec.allowed_pid_types, (last,))
+        self.assertNotIn(last, spec.disallowed_pid_type_reasons)
+        self.assertNotIn(last, spec.disallowed_pid_type_causes)
+        self.assertEqual(spec.default_config().pid_type, last)
+        # One that was taken away before is disallowed again and leaves the
+        # allowed pid types as they are (the cause is recorded beside the
+        # first).
+        spec.disallow_pid_type(others[0], reason="again")
+        self.assertEqual(spec.allowed_pid_types, (last,))
 
     def test_analyze_search_space_surfaces_reason(self) -> None:
         spec = self._spec()
@@ -871,6 +913,46 @@ class TestReportOnSearchFailure(unittest.TestCase):
             )
         self.assertEqual(data["outcome"], "failed")
         self.assertEqual(data["error_type"], "NoConfigFound")
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("the bind compiles the kernel; ref mode does not")
+def test_a_failed_ranking_of_the_seeds_leaves_none_behind() -> None:
+    # A ranking of the compiler seeds that fails, or is interrupted,
+    # raises what it raised. Where the ranking waits for the first read
+    # of the seeds (``Backend.defers_compiler_seeds``), it is forgotten
+    # with the fields it had set when it ended: the next read hands out
+    # no seeds, and does not rank again.
+    x = torch.empty(64)
+    for failure in (IndexError("another failure"), KeyboardInterrupt("interrupted")):
+        ranked = []
+
+        def half_ranked(
+            env: object,
+            device_ir: object,
+            failure: BaseException = failure,
+            ranked: list[object] = ranked,
+        ) -> list[object]:
+            ranked.append(device_ir)
+            seeds = env.config_spec.seeds  # type: ignore[attr-defined]
+            seeds.autotuner_heuristics = ["set before the failure"]
+            seeds.compiler_seed_timeout_retry_repetitions = 3
+            raise failure
+
+        kernel = helion.kernel(
+            _add_one, autotune_effort="none", disable_autotuner_heuristics=False
+        )
+        bound = None
+        with patch("helion.runtime.kernel.compiler_seed_configs", half_ranked):
+            with pytest.raises(type(failure), match=str(failure)):
+                bound = kernel.bind((x,))
+                bound.config_spec.seeds  # noqa: B018 (the first read ranks)
+            assert len(ranked) == 1
+            if bound is not None:
+                assert bound.config_spec.seeds == CompilerSeeds()
+                assert len(ranked) == 1
+        waits = kernel.bind((x,)).env.backend.defers_compiler_seeds
+        assert (bound is not None) == waits, failure
 
 
 if __name__ == "__main__":

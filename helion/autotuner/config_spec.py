@@ -4966,10 +4966,18 @@ class ConfigSpec:
 
     @property
     def seeds(self) -> CompilerSeeds:
-        """The compiler seed ranking's fields, ranked first where deferred."""
+        """The compiler seed ranking's fields, ranked first where deferred.
+        A deferred ranking that fails, or is interrupted, is forgotten,
+        with the fields it had set: later reads hand out no seeds."""
         if (rank := self._deferred_compiler_seeds) is not None:
             self._deferred_compiler_seeds = None  # (the ranking reads its seeds)
-            rank()
+            try:
+                rank()
+            except BaseException:  # (an interrupted ranking as well)
+                # (the ranking sets the heuristics' names and a promoted
+                # default before its last steps)
+                self._seeds = CompilerSeeds()
+                raise
         return self._seeds
 
     def _base_default_config(self) -> helion.Config:
