@@ -793,6 +793,14 @@ def _inline_invariant_aliases_in_body(
         # don't contain ``_copy`` in the target and stay intact.
         return "_copy" in target and target.startswith(rhs)
 
+    if not any(
+        (assignment := name_assignment(stmt)) is not None
+        and isinstance(assignment[1], ast.Name)
+        and _is_helion_snapshot_alias(assignment[0], assignment[1].id)
+        for stmt in body
+    ):
+        return
+
     alias_def_idx: dict[str, int] = {}
     alias_rhs: dict[str, str] = {}
     multi_assigned: set[str] = set()
@@ -2546,7 +2554,9 @@ _REDO_HELPER_PREFIXES = (
     "_cute_exact_div_",
     "_cute_join_cast",
     "_cute_copysign",
+    "_cute_gelu_erf_exact_f32x2",
     "_cute_hypot",
+    "_cute_numeric_extremum",
     "_cute_python_mod",
     "_cute_fp8",
     "_cute_float4_",

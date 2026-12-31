@@ -274,6 +274,15 @@ class TensorStrideOrigin(WrappedOrigin):
 
 
 @dataclasses.dataclass
+class TensorStorageOffsetOrigin(WrappedOrigin):
+    def host_str(self) -> str:
+        return f"{self.value.host_str()}.storage_offset()"
+
+    def suggest_var_name(self) -> str:
+        return f"{self.value.suggest_var_name()}_storage_offset"
+
+
+@dataclasses.dataclass
 class FlattenOrigin(WrappedOrigin):
     """A host tensor with dims ``start..end`` flattened into one (a view)."""
 
@@ -354,7 +363,9 @@ class DeviceOrigin(Origin):
 
 
 @dataclasses.dataclass
-class BlockSizeOrigin(Origin):
+class BlockSizeValueOrigin(Origin):
+    """The configured width as a scalar, including in a memory index."""
+
     block_id: int
 
     def host_str(self) -> str:
@@ -373,6 +384,11 @@ class BlockSizeOrigin(Origin):
 
     def suggest_var_name(self) -> str:
         return f"block_size_{self.block_id}"
+
+
+@dataclasses.dataclass
+class BlockSizeOrigin(BlockSizeValueOrigin):
+    """The tile axis. In a memory index this denotes all its lanes."""
 
 
 @dataclasses.dataclass

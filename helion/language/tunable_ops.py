@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import copy
 from typing import TYPE_CHECKING
 from typing import cast
@@ -20,6 +21,8 @@ from .._compiler.compile_environment import AutoSize
 from .._compiler.compile_environment import CompileEnvironment
 from .._compiler.compile_environment import ConfigValueExpression
 from .._compiler.compile_environment import _symint_expr
+from .._compiler.host_function import HostFunction
+from .._compiler.host_function import _binding_counts
 from .._compiler.type_info import NumericType
 from .._compiler.type_info import TileIndexType
 from .._compiler.type_info import TypeInfo
@@ -39,8 +42,6 @@ from . import _decorators
 from .loops import _normalize_begin_end
 
 if TYPE_CHECKING:
-    import ast
-
     from .._compiler.inductor_lowering import CodegenState
     from .._compiler.variable_origin import Origin
 
@@ -68,6 +69,19 @@ def register_block_size(min_or_max: int, max_or_none: int | None = None, /) -> i
     Where min and max are integers that control the range of block_sizes searched by
     the autotuner.  Both may be symbolic shapes, in which case their size hints are
     used to bound the search.
+
+    ``hl.register_block_size(32, 32)`` asks for one size: a config that names another one
+    runs with 32, or with the least size that the backend takes there.  Where only its own
+    size allows an option of it, the config is repaired as a search repairs its
+    candidates, which drops that option.  ``range_warp_specializes`` is always dropped
+    with a longer block.  Any other option that only code generation or the backend's
+    compiler refuses ends in an error.  ``(ROWS, ROWS)`` asks for one size as
+    well, for the name of a constant of the module or of an ``hl.constexpr`` argument that
+    neither the kernel nor a function in it binds again.  The block of a loop that is
+    known to have one element can be 1 all the same.
+
+    Any other range bounds the search alone, and so does the one of a matmul's block or
+    of a block that is registered again: a config may name a longer block there.
     """
     raise exc.NotInsideKernel
 
@@ -124,6 +138,27 @@ def _same_block_registration(
     )
 
 
+def _asks_for_one_size(call: object) -> bool:
+    """Whether a call of ``hl.register_block_size`` names one number twice, as (32, 32), or
+    (ROWS, ROWS) for a constant of the module or an ``hl.constexpr`` argument."""
+    if (
+        not isinstance(call, ast.Call)
+        or len(call.args) != 2
+        or ast.dump(call.args[0]) != ast.dump(call.args[1])
+    ):
+        return False
+    bound = call.args[0]
+    if isinstance(bound, ast.Constant):
+        return True
+    if not isinstance(bound, ast.Name):
+        return False
+    # A name that the kernel binds itself can have another value each time that the call
+    # runs, as the target of a loop or the parameter of a nested function.
+    host = HostFunction.current()
+    bindings = _binding_counts(host.args, host.body)[bound.id]
+    return bindings == (bound.id in host.constexpr_args)
+
+
 @_decorators.type_propagation(register_block_size)
 def _(
     min_or_max: TypeInfo, max_or_none: TypeInfo | None = None, /, *, origin: Origin
@@ -147,6 +182,9 @@ def _(
     loop_spec.min_size, loop_spec.max_size = bounds
     loop_spec.declared_max_size = loop_spec.max_size
     loop_spec.registered_bounds = (loop_spec.min_size, loop_spec.max_size)
+    # None where hl.register_block_size(1, fixed) names a block again
+    one_size = _asks_for_one_size(ExtendedAST.current()[-1])
+    loop_spec.only_size = loop_spec.max_size if one_size else None
     return BlockSizeType(
         origin,
         env.block_sizes[block_id].var,

@@ -10,6 +10,7 @@ import torch
 
 import helion
 from helion import exc
+from helion._compiler._dynamo.variables import infer_output_spec
 from helion._compiler.utils import host_subscript_geometry
 from helion._testing import DEVICE
 from helion._testing import cpu_render_target
@@ -189,25 +190,45 @@ def test_static_repetition_and_starred_protocols_cannot_borrow_entry_rank():
         for _ in (0, 1):
             rows = x[idx]
             idx.squeeze_(axis)
-        for t in hl.tile(x.size(1)):
-            x[0, t] += 1
+        for r, t in hl.tile(x.shape):
+            x[r, t] += 1
         return rows
 
     @helion.kernel(static_shapes=False)
     def starred(x, idx, record):
         kept = [*record]
         rows = x[idx]
-        for t in hl.tile(x.size(1)):
-            x[0, t] += 1
+        for r, t in hl.tile(x.shape):
+            x[r, t] += 1
         return rows, kept
 
     x = torch.empty(4, 8)
     idx = torch.tensor([1])
     with cpu_render_target():
-        with pytest.raises(exc.InternalError, match="AssertionError"):
-            unrolled.bind((x, torch.tensor([[0], [1]]), 0))
-        with pytest.raises(exc.InternalError, match="AssertionError"):
-            starred.bind((x, idx, _SqueezingIndexRecord(idx)))
+        for kernel, args, changed in (
+            (
+                unrolled,
+                (x, torch.tensor([[0], [1]]), 0),
+                (x, torch.tensor([[0], [1]]), 1),
+            ),
+            (
+                starred,
+                (x, idx, _SqueezingIndexRecord(idx)),
+                (x, idx, _SqueezingIndexRecord(idx)),
+            ),
+        ):
+            bound = kernel.bind(args)
+            launches = []
+            host = load_host_function(
+                bound,
+                bound.config_spec.default_config(),
+                lambda *a, records=launches, **kw: records.append(a),
+            )
+            with pytest.raises(
+                RuntimeError, match="Host tensor subscript changed rank"
+            ):
+                host(*changed)
+            assert not launches
 
 
 @skipIfRefEager("checks symbolic row geometry after a literal integer choice")
@@ -241,11 +262,14 @@ def _squeeze_index_when(idx, n):
 
 
 @skipIfRefEager("a host call can change an advanced index on a reused binding")
-@pytest.mark.parametrize("native", [False, True])
-def test_host_effect_does_not_admit_a_tensor_as_an_unchanged_index(native):
+@pytest.mark.parametrize("method", ["helper", "native", "selection"])
+def test_host_effect_does_not_admit_a_tensor_as_an_unchanged_index(method):
     @helion.kernel(static_shapes=False)
-    def select(x, idx, n: int, method: hl.constexpr):
-        if method:
+    def select(x, idx, other, choose: bool, n: int, method: hl.constexpr):
+        if method == "selection":
+            selected = idx if choose else other
+            selected.squeeze_(n)
+        elif method == "native":
             idx.squeeze_(n)
         else:
             _squeeze_index_when(idx, n)
@@ -255,9 +279,23 @@ def test_host_effect_does_not_admit_a_tensor_as_an_unchanged_index(native):
             out[t] = 1
         return out
 
-    idx = torch.tensor([[0], [1]]) if native else torch.tensor([1])
-    with cpu_render_target(), pytest.raises(exc.InternalError, match="AssertionError"):
-        select.bind((torch.empty(4, 8), idx, 0, native))
+    idx = torch.tensor([[0], [1]]) if method != "helper" else torch.tensor([1])
+    x = torch.empty(4, 8)
+    with cpu_render_target():
+        bound = select.bind((x, idx, idx.clone(), True, 0, method))
+        launches = []
+        host = load_host_function(
+            bound,
+            bound.config_spec.default_config(),
+            lambda kernel, grid, *a, **kw: launches.append(grid),
+        )
+        assert (
+            host(x, idx.clone(), idx.clone(), True, 0, method).numel() == idx.ndim + 1
+        )
+        assert launches.pop() == (idx.ndim + 1,)
+        with pytest.raises(RuntimeError, match="Host tensor subscript changed rank"):
+            host(x, idx.clone(), idx.clone(), True, 1, method)
+        assert not launches
 
 
 @skipIfRefEager("checks the existing diagnostic for a written tuple")
@@ -274,6 +312,51 @@ def test_host_written_tuple_preserves_too_many_indices_diagnostic():
         pytest.raises(exc.TypeInferenceError, match="too many indices"),
     ):
         select.bind((torch.empty(4),))
+
+
+@skipIfRefEager("checks static output shape inference for host views")
+@pytest.mark.parametrize("form", ["module", "name", "tuple"])
+def test_host_newaxis_keeps_the_static_output_size(form):
+    @helion.kernel(static_shapes=True)
+    def copy(x, kind: hl.constexpr):
+        axis = None
+        dots = ...
+        alias = torch.newaxis
+        key = (dots, alias)
+        if kind == "module":
+            view = x[:, torch.newaxis]
+        elif kind == "name":
+            view = x[:, axis]
+        else:
+            view = x[key]
+        out = torch.empty(view.size(0), device=x.device)
+        for t in hl.tile(view.size(0), block_size=4):
+            out[t] = view[t, 0]
+        return out
+
+    with cpu_render_target():
+        spec = infer_output_spec(copy, (torch.arange(4.0), form))
+        assert spec["leaf_specs"][0]["shape"] == [4]
+
+
+@skipIfRefEager("checks host view geometry inside a nested function")
+def test_host_helper_newaxis_preserves_view_geometry():
+    @helion.kernel(static_shapes=False)
+    def copy(x):
+        def expand(dim):
+            dots = ...
+            return x[1:, dim, dots]
+
+        created = expand(torch.newaxis)
+        out = torch.empty_like(created)
+        for tile in hl.tile(created.shape):
+            out[tile] = created[tile]
+        return out
+
+    with cpu_render_target():
+        x = torch.empty_strided((4, 3), (10, 2))
+        bound = copy.bind((x,))
+        _assert_traced_geometry(bound, (x,), x[1:, None, ...], layout=True)
 
 
 @skipIfRefEager("checks the launch produced by a named literal tuple")
@@ -322,18 +405,175 @@ def test_host_literal_row_store_and_augassign_preserve_neighboring_rows():
         torch.testing.assert_close(host(x), expected)
 
 
-@skipIfRefEager("pins the remaining host indexing gap with a computed key")
-def test_computed_host_tuple_index_still_requires_index_kind_provenance():
+@skipIfRefEager("checks both the host view and the root header")
+def test_computed_host_tuple_selects_one_row():
     @helion.kernel(static_shapes=False)
     def select(x, choose: bool):
-        coordinate = (0,) if choose else (1,)
+        coordinate = (0,) if choose else (-1,)
         row = x[coordinate]
-        for t in hl.tile(x.size(1)):
-            x[0, t] += 1
-        return row
+        out = torch.empty(row.size(0), device=x.device)
+        for t in hl.tile(x[coordinate].size(0), block_size=1):
+            out[t] = row[t]
+        return row, out
 
-    with cpu_render_target(), pytest.raises(exc.InternalError, match="AssertionError"):
-        select.bind((torch.empty(4, 8), True))
+    with cpu_render_target():
+        x = torch.arange(32).reshape(4, 8)
+        bound = select.bind((x, True))
+        launches = []
+        host = load_host_function(
+            bound,
+            bound.config_spec.default_config(),
+            lambda fn, grid, *a, **kw: launches.append(grid),
+        )
+        for choose in (True, False):
+            row, out = host(x, choose)
+            assert row.untyped_storage() is x.untyped_storage()
+            torch.testing.assert_close(row, x[0 if choose else -1])
+            assert launches.pop() == out.shape == (8,)
+
+
+def _chosen_indices(choose):
+    return [1, 2] if choose else [0]
+
+
+@skipIfRefEager("checks call results and selected coordinates")
+def test_computed_host_keys_replay_actual_geometry():
+    @helion.kernel(static_shapes=True)
+    def select(x, choose: int, at: int):
+        coords = ((0,), (2,))
+        selected = x[coords[at]]
+        rows = x[_chosen_indices(choose)]
+        out = torch.empty_like(rows)
+        for i, j in hl.tile(rows.size(), block_size=[1, 1]):
+            out[i, j] = rows[i, j] + selected[j]
+        return selected, rows, out
+
+    x = torch.arange(32).reshape(4, 8)
+    with cpu_render_target():
+        bound = select.bind((x, 1, 1))
+        launches = []
+        host = load_host_function(
+            bound,
+            bound.config_spec.default_config(),
+            lambda fn, grid, *a, **kw: launches.append(grid),
+        )
+        for choose in (True, False):
+            row, rows, out = host(x, int(choose), int(choose))
+            torch.testing.assert_close(row, x[2 if choose else 0])
+            assert row.untyped_storage() is x.untyped_storage()
+            torch.testing.assert_close(rows, x[_chosen_indices(choose)])
+            assert rows.untyped_storage() is not x.untyped_storage()
+            assert rows.size() == out.size()
+            expected_grid = (
+                tuple(rows.shape)
+                if bound.settings.backend == "pallas"
+                else (rows.numel(),)
+            )
+            assert launches.pop() == expected_grid
+
+
+@skipIfRefEager("checks that a Python bool index inserts an axis")
+def test_computed_host_bool_index_preserves_the_mask_dimension():
+    @helion.kernel(static_shapes=True)
+    def select(x, keep: bool):
+        selected = x[keep]
+        out = torch.empty(selected.numel() + 1, device=x.device)
+        for tile in hl.tile(out.size(0), block_size=1):
+            out[tile] = selected.dim()
+        return selected, out
+
+    x = torch.arange(8).reshape(2, 4)
+    with cpu_render_target():
+        bound = select.bind((x, True))
+        grids = []
+        host = load_host_function(
+            bound,
+            bound.config_spec.default_config(),
+            lambda fn, grid, *a, **kw: grids.append(grid),
+        )
+        for keep in (False, True):
+            selected, out = host(x, keep)
+            torch.testing.assert_close(selected, x[keep])
+            assert grids.pop() == out.shape == (x[keep].numel() + 1,)
+
+
+@skipIfRefEager("checks rank at the point of indexing, before a metadata change")
+def test_computed_host_view_can_change_rank_after_selection():
+    @helion.kernel(static_shapes=True)
+    def select(x, at: int):
+        choices = ((0,), (1,))
+        row = x[choices[at]]
+        row.unsqueeze_(0)
+        out = torch.empty(row.size(1), device=x.device)
+        for tile in hl.tile(out.size(0), block_size=1):
+            out[tile] = 1
+        return row, out
+
+    x = torch.arange(8).reshape(2, 4)
+    with cpu_render_target():
+        bound = select.bind((x, 1))
+        grids = []
+        host = load_host_function(
+            bound,
+            bound.config_spec.default_config(),
+            lambda fn, grid, *a, **kw: grids.append(grid),
+        )
+        for at in (1, 0):
+            row, out = host(x, at)
+            torch.testing.assert_close(row, x[at : at + 1])
+            assert grids.pop() == out.shape == (4,)
+
+
+@skipIfRefEager("checks captured host tensor metadata in a root header")
+@pytest.mark.parametrize("inline", [False, True])
+def test_computed_host_key_in_root_header_observes_storage_offset(inline):
+    @helion.kernel(static_shapes=True)
+    def from_condition(x, at: int):
+        out = torch.empty(x.numel(), device=x.device)
+        for tile in hl.tile(
+            x[(-1,) if at else (0,)].storage_offset() + 1, block_size=1
+        ):
+            out[tile] = 1
+        return out
+
+    @helion.kernel(static_shapes=True)
+    def from_container(x, at: int):
+        coordinates = ((0,), (-1,))
+        out = torch.empty(x.numel(), device=x.device)
+        for tile in hl.tile(x[coordinates[at]].storage_offset() + 1, block_size=1):
+            out[tile] = 1
+        return out
+
+    x = torch.empty(4, 8)
+    with cpu_render_target():
+        select = from_condition if inline else from_container
+        bound = select.bind((x, 1))
+        grids = []
+        host = load_host_function(
+            bound,
+            bound.config_spec.default_config(),
+            lambda fn, grid, *a, **kw: grids.append(grid),
+        )
+        for at in (0, 1):
+            host(x, at)
+            assert grids.pop() == (x[-at].storage_offset() + 1,)
+
+
+@skipIfRefEager("checks the same host diagnostics as a rank-one source")
+@pytest.mark.parametrize("mask", [True, False])
+def test_short_data_dependent_index_is_refused_at_the_host_subscript(mask):
+    @helion.kernel(static_shapes=True)
+    def select(x, index):
+        created = x[index]
+        for tile in hl.tile(x.size(1)):
+            x[0, tile] += 1
+        return created
+
+    index = torch.tensor([True, False]) if mask else torch.tensor(0)
+    error = exc.DataDependentOutputShapeNotSupported if mask else exc.TypeInferenceError
+    match = "Boolean mask indexing" if mask else "depends on a value"
+    with cpu_render_target(), pytest.raises(error, match=match):
+        select.bind((torch.empty(2, 4), index))
 
 
 @skipIfRefEager("checks host advanced indexing allocates independent storage")
@@ -599,7 +839,18 @@ def _branch_of_kind(code: str, kind: str) -> list[str]:
             if all(
                 isinstance(side, ast.Constant) and side.value == kind for side in sides
             ):
-                statements.extend(ast.unparse(statement) for statement in node.body)
+                for statement in node.body:
+                    # Compare the exact indexing expression, looking
+                    # through the rank check on a computed tuple.
+                    if (
+                        isinstance(statement, ast.Assign)
+                        and isinstance(statement.value, ast.NamedExpr)
+                        and isinstance(call := statement.value.value, ast.Call)
+                        and isinstance(call.func, ast.Name)
+                        and call.func.id == "_helion_check_rank"
+                    ):
+                        statement.value = call.args[0]
+                    statements.append(ast.unparse(statement))
     return statements
 
 
@@ -643,10 +894,7 @@ def test_host_lone_index_leaves_dims_without_one():
     as written, whole: the value of a name or a call decides what it indexes
     (a None, a bool, an ``...``, ``*entries``), and its code has to run where
     it stands (a ``:=`` that another entry reads, a call with an effect).  A
-    lone key stays as written where ``_basic_host_subscript`` admits it (an
-    integer, ``None``, ``...``, a list of integers); the others are
-    KNOWN_GAPS.md,
-    host-subscript-short-of-the-tensors-rank-is-an-internal-error."""
+    lone key always stays as written."""
     kernel = helion.kernel(
         _lone_index_host,
         static_shapes=True,
@@ -872,3 +1120,221 @@ def test_host_symbolic_slice_native_changes_bounds_and_step():
         (1, 4, 1),
     ):
         torch.testing.assert_close(kernel(x, start, stop, step), x[:, start:stop:step])
+
+
+@skipIfRefEager("checks the scope of a host temporary")
+@pytest.mark.parametrize("nested", [True, False])
+def test_computed_host_index_must_be_visible_to_the_launch(nested):
+    @helion.kernel(static_shapes=True)
+    def pick_row(x, choose: bool, use_function: hl.constexpr):
+        def pick(i):
+            return x[i]
+
+        if use_function:
+            row = pick(0 if choose else 1)
+            out = torch.empty_like(row)
+        else:
+            dims = [d + 0 for d in x[0 if choose else 1].shape]
+            out = torch.empty(dims, device=x.device)
+        for t in hl.tile(out.size(0)):
+            out[t] = 1.0
+        return out
+
+    with cpu_render_target():
+        x = torch.ones(2, 4)
+        bound = pick_row.bind((x, True, nested))
+        if nested:
+            with pytest.raises(exc.TypeInferenceError, match="outer function"):
+                bound.to_code(bound.config_spec.default_config())
+        else:
+            # Only the shape is used. The choice changes the storage
+            # offset, which no launch argument needs to read.
+            entry = load_host_function(
+                bound, bound.config_spec.default_config(), lambda *a, **kw: None
+            )
+            for choose in (True, False):
+                assert entry(x, choose, nested).shape == (4,)
+
+
+@skipIfRefEager("checks host subscript typing")
+def test_constant_inline_index_needs_no_nested_temporary():
+    @helion.kernel(static_shapes=True)
+    def pick_row(x, choose: hl.constexpr):
+        def pick():
+            return x[0 if choose else 1]
+
+        row = pick()
+        dims = [d + 0 for d in x[0 if choose else 1].shape]
+        out = torch.empty(dims, device=x.device)
+        for t in hl.tile(row.size(0)):
+            out[t] = row[t]
+        return out
+
+    with cpu_render_target():
+        pick_row.bind((torch.ones(2, 4), True))
+
+
+@skipIfRefEager("executes the generated wrapper")
+def test_host_only_nested_subscript_needs_no_launch_observation():
+    @helion.kernel(static_shapes=True)
+    def select(x):
+        def take(rows):
+            return x[rows]
+
+        picked = take([0, 2])
+        out = torch.empty_like(x)
+        for t in hl.tile(x.size()):
+            out[t] = x[t] + 1
+        return picked, out
+
+    x = torch.arange(32.0).reshape(4, 8)
+    with cpu_render_target():
+        bound = select.bind((x,))
+        entry = load_host_function(
+            bound, bound.config_spec.default_config(), lambda *a, **kw: None
+        )
+        picked, _ = entry(x)
+        torch.testing.assert_close(picked, x[[0, 2]])
+
+
+def _integer_or_axis(choose):
+    return 0 if choose else None
+
+
+@skipIfRefEager("checks the wrapper's rank guard")
+def test_computed_tuple_entry_checks_its_rank():
+    @helion.kernel(static_shapes=True)
+    def select(x, choose: int):
+        row = x[_integer_or_axis(choose), :]
+        out = torch.empty_like(x)
+        for t in hl.tile(x.size()):
+            out[t] = x[t] + 1
+        return row, out
+
+    x = torch.arange(32.0).reshape(4, 8)
+    with cpu_render_target():
+        bound = select.bind((x, 1))
+        run = load_host_function(
+            bound, bound.config_spec.default_config(), lambda *a, **kw: None
+        )
+        assert run(x, 1)[0].shape == (8,)
+        with pytest.raises(RuntimeError, match="subscript changed rank"):
+            run(x, 0)
+
+
+@skipIfRefEager("checks a sampled None both as an axis and as a slice bound")
+def test_host_newaxis_keeps_computed_keys_dynamic():
+    @helion.kernel(static_shapes=True)
+    def select(x, choose: int, stop: int):
+        axis = _integer_or_axis(choose)
+        view = x[..., axis, torch.newaxis]
+        rows = x[: _integer_or_axis(stop), torch.newaxis]
+        out = torch.empty(rows.size(0) + 1, device=x.device)
+        for t in hl.tile(rows.size(0) + 1, block_size=1):
+            out[t] = 1
+        return view, out
+
+    x = torch.arange(4.0)
+    with cpu_render_target():
+        bound = select.bind((x, 0, 0))
+        grids = []
+        run = load_host_function(
+            bound,
+            bound.config_spec.default_config(),
+            lambda fn, grid, *a, **kw: grids.append(grid),
+        )
+        for stop in (0, 1):
+            view, out = run(x, 0, stop)
+            assert view.shape == (4, 1, 1)
+            assert grids.pop() == out.shape == (1 if stop else 5,)
+        with pytest.raises(RuntimeError, match="subscript changed rank"):
+            run(x, 1, 0)
+
+
+def _full_or_short(flag):
+    return (0, 1) if flag else (0,)
+
+
+@skipIfRefEager("checks input layout stability")
+@pytest.mark.parametrize("starred", [False, True])
+def test_computed_key_changing_from_a_full_rank_index_requires_a_guard(starred):
+    @helion.kernel(static_shapes=True)
+    def select(x, choose: int, expand: hl.constexpr):
+        if expand:
+            row = x[(*_full_or_short(choose),)]
+        else:
+            row = x[_full_or_short(choose)]
+        out = torch.empty_like(x)
+        for t in hl.tile(x.size()):
+            out[t] = x[t] + 1
+        return row, out
+
+    x = torch.arange(32.0).reshape(4, 8)
+    with cpu_render_target():
+        bound = select.bind((x, 1, starred))
+        entry = load_host_function(
+            bound, bound.config_spec.default_config(), lambda *a, **kw: None
+        )
+        row, _ = entry(x, 1, starred)
+        torch.testing.assert_close(row, x[0, 1])
+        with pytest.raises(RuntimeError, match="subscript changed rank"):
+            entry(x, 0, starred)
+
+
+@skipIfRefEager("checks the scope of a host temporary")
+@pytest.mark.parametrize("mixed", [False, True])
+def test_computed_keys_in_a_dict_cannot_share_the_last_read(mixed):
+    @helion.kernel(static_shapes=True)
+    def pick(x, y, different_rank: hl.constexpr):
+        if different_rank:
+            rows = {i: (x, y)[i][i] for i in range(2)}
+        else:
+            rows = {i: x[i * 2] for i in range(2)}
+        out = torch.empty_like(y)
+        for t in hl.tile(out.size(0)):
+            out[t] = rows[0][t]
+        return out
+
+    with cpu_render_target():
+        args = (torch.arange(32.0).reshape(4, 8), torch.ones(8), mixed)
+        if mixed:
+            with pytest.raises(exc.TracedArgNotSupported, match="rank"):
+                pick.bind(args)
+        else:
+            bound = pick.bind(args)
+            arguments = []
+            run = load_host_function(
+                bound,
+                bound.config_spec.default_config(),
+                lambda fn, grid, *a, **kw: arguments.extend(a),
+            )
+            run(*args)
+            # This is the address passed to the kernel, not the last
+            # temporary assigned while Python constructs the dictionary.
+            pointers = {a.data_ptr() for a in arguments if isinstance(a, torch.Tensor)}
+            assert args[0][0].data_ptr() in pointers
+            assert args[0][2].data_ptr() not in pointers
+
+
+@skipIfRefEager("executes the generated wrapper")
+def test_nested_comprehension_with_only_host_consumers():
+    @helion.kernel(static_shapes=True)
+    def read(x, w):
+        def inner():
+            return sum(w[i] for i in range(2))
+
+        scale = sum(w[i] for i in range(2))
+        also = inner()
+        out = torch.empty_like(x)
+        for t in hl.tile(x.size(0)):
+            out[t] = x[t]
+        return scale, also, out
+
+    args = torch.arange(8.0), torch.tensor([2.0, 3.0])
+    with cpu_render_target():
+        bound = read.bind(args)
+        entry = load_host_function(
+            bound, bound.config_spec.default_config(), lambda *a, **kw: None
+        )
+        a, b, _ = entry(*args)
+        assert a == b == 5

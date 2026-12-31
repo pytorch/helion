@@ -80,7 +80,11 @@ if TYPE_CHECKING:
     from helion._compiler.device_ir import DeviceIR
     from helion.runtime.kernel import BoundKernel
 
-pytestmark = pytest.mark.cpu_only
+# (Module-wide: the tests share their bound kernels.)
+pytestmark = [
+    pytest.mark.cpu_only,
+    pytest.mark.usefixtures("seeds_by_structure"),
+]
 
 # The heuristics behind the gate, in registry order.  The first five decline
 # a kernel it declines; the loads-first rows keep their knob there.
@@ -370,9 +374,9 @@ def test_warp_rows_take_the_innermost_tile_axis() -> None:
             {1, 2},
             True,
             {
-                "cute_reduction_tile": (4, 4),
-                "cute_rolled_row_ladder": (1, 1),
-                "cute_rolled_row_loads_first": (2, 2),
+                "cute_reduction_tile": (4, 1),
+                "cute_rolled_row_ladder": (1, 0),
+                "cute_rolled_row_loads_first": (2, 1),
             },
             id="half row beside the row",
         ),
@@ -383,9 +387,9 @@ def test_warp_rows_take_the_innermost_tile_axis() -> None:
             {1, 2},
             True,
             {
-                "cute_reduction_tile": (1, 1),
-                "cute_rolled_row_ladder": (1, 1),
-                "cute_rolled_row_loads_first": (2, 2),
+                "cute_reduction_tile": (1, 0),
+                "cute_rolled_row_ladder": (1, 0),
+                "cute_rolled_row_loads_first": (2, 1),
             },
             id="half row reduced first",
         ),
@@ -396,7 +400,7 @@ def test_warp_rows_take_the_innermost_tile_axis() -> None:
             {1, 2},
             True,
             {
-                "cute_reduction_tile": (4, 4),
+                "cute_reduction_tile": (4, 3),
                 "cute_rolled_row_ladder": (1, 1),
                 "cute_rolled_row_loads_first": (2, 2),
             },
@@ -408,7 +412,7 @@ def test_warp_rows_take_the_innermost_tile_axis() -> None:
             2,
             {2, 3},
             False,
-            {"cute_reduction_tile": (4, 4)},
+            {"cute_reduction_tile": (4, 1)},
             id="half row beside the row, two tile axes",
         ),
         pytest.param(
@@ -420,14 +424,14 @@ def test_warp_rows_take_the_innermost_tile_axis() -> None:
             {1, 2},
             True,
             {
-                "cute_reduction_tile": (3, 2),
+                "cute_reduction_tile": (3, 0),
                 "cute_reduction_wide_chunk": (1, 0),
-                "cute_rolled_row_ladder": (1, 1),
-                "cute_rolled_cluster_ladder": (1, 1),
+                "cute_rolled_row_ladder": (1, 0),
+                "cute_rolled_cluster_ladder": (1, 0),
                 # Six register seeds, three gmem seeds, and each one's
                 # independent-reduction twin.
-                "cute_masked_rolled_cluster": (18, 18),
-                "cute_rolled_row_loads_first": (1, 1),
+                "cute_masked_rolled_cluster": (18, 0),
+                "cute_rolled_row_loads_first": (1, 0),
             },
             id="half row beside a wide row",
         ),
@@ -473,10 +477,15 @@ def test_kernel_with_a_second_reduced_block_keeps_seeds_that_render(
 ) -> None:
     bound = _bound(row_and_half_norms, (2048, 256))
     seeds = _ungated(monkeypatch, bound)["cute_reduction_tile"]
-    # Without the gate: the narrow chunk, the one-vector row, and the warp
-    # rows at 2 and 4 rows per CTA, none of which the lowering takes.
+    # Without the gate: the narrow chunk, the one-vector row, which the lowering
+    # does not take, and the warp rows at 2 and 4 rows per CTA.
     assert [seed.config["block_sizes"] for seed in seeds] == [[1], [1], [2], [4]]
-    assert all(_refusal(bound, seed) is not None for seed in seeds)
+    assert [_refusal(bound, seed) is None for seed in seeds] == [
+        True,
+        False,
+        True,
+        True,
+    ]
     # The seeds the kernel keeps render: the loads-first knob, and the seeds
     # of a heuristic that lays out no row.
     kept = bound.config_spec.compiler_seed_configs

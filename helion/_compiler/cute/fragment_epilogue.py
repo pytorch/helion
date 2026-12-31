@@ -2312,23 +2312,15 @@ def _extract_store_region(
     planned_before = _planned_before_the_forms(
         subscripts, value, boundaries, ordinary_forms
     )
-    # The trace hands ``batch.block_size`` on as the batch tile itself, and
-    # the source names one batch with it (batch 1 of a unit tile) where the
-    # store is emitted at the tile's begin.  The two are one subscript here,
-    # so a program that is new with the forms does not lead its store with
-    # either: it names its batch by the tile's begin, by a unit tile's id or
-    # by an index tensor.  What the planner took before (exact tiles under a
-    # value of rank 3) keeps the leading tile.  No config decides this: the
-    # program is declined here, at bind, and its kernel keeps what it had.
+    # Keep the leading batch tile for the original rank-3 programs.
+    # The later forms require a batch coordinate or an index tensor.
     leading = subscripts[0] if subscripts else None
     if isinstance(leading, Node):
         leading = leading.meta.get("val")
     if not planned_before and is_block_size_index(leading):
         raise _UnsupportedFragment(
             "E-STORE",
-            "the store leads with its batch tile or the tile's block size, "
-            "which the trace hands on as the tile (name the batch by the "
-            "tile's begin)",
+            "the store leads with its batch tile (name the batch by the tile's begin)",
             store,
         )
     if not _has_fresh_output_allocation(output_node):

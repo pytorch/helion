@@ -19,6 +19,7 @@ from torch.fx.experimental import proxy_tensor
 
 import helion
 from helion._testing import cpu_render_target
+from helion._testing import matchesBackends
 from helion._testing import skipIfRefEagerMark
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
@@ -282,9 +283,13 @@ def _statements(
 
 
 def test_container_built_in_a_device_branch_may_hold_a_host_tensor() -> None:
-    separate = _statements(_arguments_in_branch)
-    # The table is read by the kernel: the container's tensor reached the load.
-    assert any("table" in line and "load" in line for line in separate)
+    separate, calls = _rendered(_arguments_in_branch)
+    if matchesBackends(["pallas"]):
+        # The gather reads the whole table into the one-hot projection.
+        assert any("table[:]" in line for line in separate)
+        assert "mul.Tensor(load)" in calls, sorted(calls)
+    else:
+        assert any("table" in line and "load" in line for line in separate)
     for packed in (_tuple_in_branch, _list_in_branch, _dict_in_branch):
         assert _statements(packed) == separate, packed.__name__
 

@@ -178,6 +178,39 @@ def _host_memory_effects(
             )
 
 
+def storages_never_written(
+    env: CompileEnvironment, graphs: Sequence[GraphInfo]
+) -> frozenset[torch.UntypedStorage]:
+    """The storages that the kernel loads from and that no store or atomic of it may
+    write, whichever load asks (``host_load_is_readonly``).  None in a distributed
+    kernel, where a peer may write any."""
+    from ..device_ir import reachable_graphs
+    from ..runtime_tensor_guards import storage_query
+
+    if env.process_group_name is not None or has_opaque_inline_asm(graphs):
+        return frozenset()
+    loaded: dict[torch.UntypedStorage, torch.Tensor] = {}
+    written: dict[torch.UntypedStorage, torch.Tensor] = {}
+    for effect, target in _host_memory_effects(
+        reachable_graphs(list(graphs)), loads=True
+    ):
+        if effect.target is not memory_ops.load:
+            if target is None:
+                return frozenset()
+            written.setdefault(target.untyped_storage(), target)
+        elif target is not None:
+            loaded.setdefault(target.untyped_storage(), target)
+    with storage_query(env, allow_unbound=False):
+        return frozenset(
+            storage
+            for storage, tensor in loaded.items()
+            if not any(
+                host_storages_may_alias(env, tensor, target)
+                for target in written.values()
+            )
+        )
+
+
 def host_storages_may_alias(
     env: CompileEnvironment,
     left: torch.Tensor,

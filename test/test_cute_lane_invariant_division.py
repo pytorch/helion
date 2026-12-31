@@ -28,7 +28,7 @@ from helion._testing.cute_index_math import split_row_moments
 from helion._testing.cute_index_math import split_row_moments_dynamic
 import helion.language as hl
 
-pytestmark = pytest.mark.cpu_only
+pytestmark = [pytest.mark.cpu_only, pytest.mark.usefixtures("seeds_by_structure")]
 
 PROLOGUE = """
 pid_flat = cutlass.Int32(cute.arch.block_idx()[0])

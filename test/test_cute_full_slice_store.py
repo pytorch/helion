@@ -1,4 +1,6 @@
-"""The mask of a slice is that of the axis that addresses it, for plain and
+"""CuTe store coordinates and masks for equal-length slices.
+
+The mask of a slice is that of the axis that addresses it, for plain and
 stack-tensor accesses: ``out[tile_z, :, tile_c]`` over a reduction dim and a
 tile ``tile_c`` of the same extent, the rows rolled eight at a time, used to
 take ``tile_c``'s mask for the slice and store the rows past the extent into
@@ -17,6 +19,7 @@ import helion
 from helion._testing import DEVICE
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_thread_model import execute_thread_program
 import helion.language as hl
 
 if TYPE_CHECKING:
@@ -616,3 +619,571 @@ def test_an_expanded_source_retains_independent_store_slots() -> None:
     expected[:2] = x[:, None]
     _store_expanded_rows_in_independent_slots(x, backing[:2])
     torch.testing.assert_close(backing, expected)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _fill_slices(out: torch.Tensor) -> None:
+    for a in hl.tile(out.size(0)):
+        out[a, :, :] = 3.0
+
+
+@pytest.mark.parametrize("columns", [64, 48])
+def test_slice_fill_covers_each_element_once_across_threads(columns: int) -> None:
+    out = torch.zeros(3, 64, columns)
+    bound = cpu_bind(_fill_slices, (out,))
+    source = bound.to_code(bound.config_spec.default_config())
+    run = execute_thread_program(source, (out,))
+    ((_, block),) = run.launches
+    assert block[0] >= 32
+    assert ("slice_lane" in source) == (columns == 64)
+    assert torch.equal(out, torch.full_like(out, 3.0))
+    assert len(run.stored) == out.numel()
+    assert all(len(writes) == 1 for writes in run.stored.values())
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _square_with_mask(x: torch.Tensor, out: torch.Tensor) -> None:
+    for a in hl.tile(x.size(0)):
+        hl.store(
+            out,
+            [a, slice(None), slice(None)],
+            x[a, :][:, :, None],
+            extra_mask=x[a, :][:, None, :] > 0,
+        )
+
+
+def test_value_and_mask_cannot_take_different_slices_of_one_lane() -> None:
+    bound = cpu_bind(_square_with_mask, (torch.empty(3, 8), torch.empty(3, 8, 8)))
+    with pytest.raises(
+        helion.exc.BackendUnsupported, match="store to out.*dims 1 and 2"
+    ):
+        bound.to_code(bound.config_spec.default_config())
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _square_atomic(out: torch.Tensor) -> None:
+    for a in hl.tile(out.size(0)):
+        hl.atomic_add(out, [a, slice(None), slice(None)], 1.0)
+
+
+def test_atomic_still_requires_two_coordinates_for_its_result() -> None:
+    bound = cpu_bind(_square_atomic, (torch.empty(3, 8, 8),))
+    with pytest.raises(helion.exc.BackendUnsupported, match="two axes.*atomic_add"):
+        bound.to_code(bound.config_spec.default_config())
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _split_into_square(x: torch.Tensor, out: torch.Tensor) -> None:
+    for a in hl.tile(x.size(0)):
+        _, odd = hl.split(x[a, :].reshape([a, 8, 2]))
+        out[a, :, :] = odd[:, None, :]
+
+
+def test_a_split_already_supplies_one_slice_coordinate() -> None:
+    x = torch.arange(48.0).reshape(3, 16)
+    out = torch.zeros(3, 8, 8)
+    bound = cpu_bind(_split_into_square, (x, out))
+    source = bound.to_code(bound.config_spec.default_config())
+    assert "slice_lane" not in source
+    execute_thread_program(source, (x, out))
+    assert torch.equal(out, x[:, None, 1::2].expand_as(out))
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _broadcast_slices(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    fill: torch.Tensor,
+    column: torch.Tensor,
+    row: torch.Tensor,
+    scalar: torch.Tensor,
+    unit: torch.Tensor,
+) -> None:
+    for a in hl.tile(x.size(0)):
+        fill[a, :, :] = 3.0
+        column[a, :, :] = y[a, :][:, :, None]
+        row[a, :, :] = y[a, :][:, None, :]
+        scalar[a, :, :] = y[a, 0][:, None, None]
+        unit[a, :, :] = x[a, :, 0:1]
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_broadcast_values_fill_strided_square_slices() -> None:
+    # The seventh lane ends before the block's padding. Check the gaps
+    # between the columns as well as every destination.
+    x = torch.arange(147.0, device=DEVICE).reshape(3, 7, 7)
+    y = torch.arange(21.0, device=DEVICE).reshape(3, 7)
+    values = (3.0, y[:, :, None], y[:, None, :], y[:, 0, None, None], x[:, :, :1])
+    backing = [x.new_full((3, 7, 14), -1) for _ in values]
+    _broadcast_slices(x, y, *(out[:, :, ::2] for out in backing))
+    for actual, value in zip(backing, values, strict=True):
+        expected = torch.full_like(actual, -1)
+        expected[:, :, ::2] = value
+        torch.testing.assert_close(actual, expected)
+
+
+@helion.kernel(backend="cute", static_shapes=False, autotune_effort="none")
+def _literal_expansion(y: torch.Tensor, out: torch.Tensor) -> None:
+    for a in hl.tile(y.size(0)):
+        out[a, :, :] = y[a, :].unsqueeze(-1).expand(-1, -1, 32) * 2
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_literal_expansion_fills_a_symbolic_square() -> None:
+    y = torch.arange(96.0, device=DEVICE).reshape(3, 32)
+    out = y.new_full((3, 32, 32), -1)
+    _literal_expansion(y, out)
+    torch.testing.assert_close(out, y.unsqueeze(-1).expand_as(out) * 2)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _slices_around_indices(cols: torch.Tensor, out: torch.Tensor) -> None:
+    for r, c in hl.tile([out.size(1), cols.size(0)]):
+        out[:, r.index[:, None], None, cols[c][:, None]] = 7
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_first_and_implicit_last_slice_around_two_indices() -> None:
+    out = torch.full((2, 2, 3, 2), -1.0, device=DEVICE)
+    cols = torch.tensor([0, 1], device=DEVICE)
+    expected = out.clone()
+    # Separated index tensors in CuTe each contribute their own axis.
+    expected[:, :, cols, :] = 7
+    _slices_around_indices(cols, out)
+    torch.testing.assert_close(out, expected)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _masked_cube(x: torch.Tensor, out: torch.Tensor) -> None:
+    for a in hl.tile(x.size(0)):
+        hl.store(
+            out,
+            [a, slice(None), slice(None), slice(None)],
+            4.0,
+            extra_mask=x[a, :][:, None, :, None] > 0,
+        )
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_mask_keeps_the_middle_of_three_equal_slices() -> None:
+    x = torch.arange(15.0, device=DEVICE).reshape(3, 5) % 3
+    out = x.new_full((3, 5, 5, 5), -1)
+    expected = torch.where(x[:, None, :, None] > 0, 4.0, out)
+    _masked_cube(x, out)
+    torch.testing.assert_close(out, expected)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _broadcast_reduction(x: torch.Tensor, out: torch.Tensor) -> None:
+    for a in hl.tile(x.size(0)):
+        out[a, :, :] = x[a, :].sum(-1)[:, None, None]
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_slice_loops_after_a_reduction_over_several_lanes() -> None:
+    x = torch.arange(96.0, device=DEVICE).reshape(3, 32)
+    out = x.new_full((3, 32, 32), -1)
+    bound = _broadcast_reduction.bind((x, out))
+    bound.set_config(helion.Config(block_sizes=[1], num_threads=[1, 8]))
+    bound(x, out)
+    torch.testing.assert_close(out, x.sum(-1)[:, None, None].expand_as(out))
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _slices_and_range(
+    x: torch.Tensor,
+    rows: torch.Tensor,
+    parts: torch.Tensor,
+    cube: torch.Tensor,
+    planes: torch.Tensor,
+) -> None:
+    for t in hl.tile(x.size(0)):
+        parts[t, 2:7, 1:11:2] = x[t, :][:, None, :]
+        cube[t, :, hl.arange(4), :] = 3.0
+        planes[rows[t], :, :] = 5.0
+
+
+def test_partial_slices_and_slices_beside_occupied_coordinates() -> None:
+    x = torch.arange(20.0).reshape(4, 5)
+    rows = torch.arange(4).flip(0)
+    parts = torch.full((4, 7, 11), -1.0)
+    cube = torch.zeros(4, 4, 4, 4)
+    planes = torch.zeros(4, 4, 4)
+    args = (x, rows, parts, cube, planes)
+    bound = cpu_bind(_slices_and_range, args)
+    source = bound.to_code(bound.config_spec.default_config())
+    expected = parts.clone()
+    expected[:, 2:7, 1:11:2] = x[:, None, :]
+    execute_thread_program(source, args)
+    assert torch.equal(parts, expected)
+    assert torch.equal(cube, torch.full_like(cube, 3.0))
+    assert torch.equal(planes, torch.full_like(planes, 5.0))
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _copy_table_to_squares(
+    example: torch.Tensor, pointers: torch.Tensor, out: torch.Tensor
+) -> None:
+    for a in hl.tile(example.size(0)):
+        members = hl.stacktensor_like(example, pointers[:, :])
+        out[:, :, a, :, :] = members[a, :, None]
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_table_loop_keeps_its_coordinate_beside_repeated_member_slices() -> None:
+    x = torch.arange(96.0, device=DEVICE).reshape(2, 2, 3, 8)
+    pointers = torch.tensor(
+        [member.data_ptr() for member in x.flatten(0, 1)],
+        device=DEVICE,
+        dtype=torch.uint64,
+    ).reshape(2, 2)
+    out = x.new_full((2, 2, 3, 8, 8), -1)
+    _copy_table_to_squares(x[0, 0], pointers, out)
+    torch.testing.assert_close(out, x.unsqueeze(-1).expand_as(out))
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _indexed_planes(
+    x: torch.Tensor, rows: torch.Tensor, out: torch.Tensor, form: hl.constexpr
+) -> None:
+    for t in hl.tile(x.size(0)):
+        if form == "row":
+            out[rows[t], :, :] = x[t, :][:, None, :]
+        elif form == "constant index":
+            out[t.index * 0, :, :] = x[:, t][None, :, :]
+        elif form == "offset":
+            out[t.index + 1 - t.index, :, :] = x[:, t][None, :, :]
+        elif form == "group":
+            out[rows[t.index // 4], :, :] = x[:, t][None, :, :]
+        elif form == "bounded":
+            out[torch.where(t.index < 4, 0, t.index), :, :] = x[:, t][None, :, :]
+        elif form == "free range":
+            out[rows[hl.arange(t.block_size)], :, :] = x[:, t][None, :, :]
+        else:
+            out[rows[t], :, :] = x[:, t][None, :, :]
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        "row",
+        "constant index",
+        "offset",
+        "group",
+        "bounded",
+        "shared tile",
+        "free range",
+    ],
+)
+def test_slice_beside_a_tensor_index(form: str) -> None:
+    x = torch.arange(16.0).reshape(4, 4)
+    rows = torch.arange(4).flip(0)
+    out = torch.full((4, 4, 4), -1.0)
+    args = (x, rows, out, form)
+    bound = cpu_bind(_indexed_planes, args)
+    config = bound.config_spec.default_config()
+    if form == "shared tile":
+        # Each lane holds only the column of its own index.
+        with pytest.raises(
+            helion.exc.BackendUnsupported, match="store to out.*dims 1 and 2"
+        ):
+            bound.to_code(config)
+        return
+    expected = out.clone()
+    if form == "row":
+        expected[rows] = x[:, None, :]
+    elif form == "free range":
+        # The range has the tile's shape but takes its own thread axis.
+        expected[rows] = x
+    elif form == "group":
+        expected[rows[0]] = x
+    elif form == "offset":
+        expected[1] = x
+    else:
+        expected[0] = x
+    execute_thread_program(bound.to_code(config), args)
+    torch.testing.assert_close(out, expected)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _inactive_tile_beside_square(x: torch.Tensor, out: torch.Tensor) -> None:
+    for a, _ in hl.tile([x.size(0), out.size(2)]):
+        out[a, :, :] = x[a, :][:, None, :]
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_slice_does_not_take_an_inactive_tiles_origin_as_its_column() -> None:
+    x = torch.arange(12.0, device=DEVICE).reshape(3, 4)
+    out = x.new_full((3, 4, 4), -1)
+    _inactive_tile_beside_square(x, out)
+    torch.testing.assert_close(out, x[:, None, :].expand_as(out))
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _planes_at_tile_ends(
+    first: torch.Tensor, last: torch.Tensor, seen: torch.Tensor, width: hl.constexpr
+) -> None:
+    for t in hl.tile(first.size(0), block_size=width):
+        if width > 1:
+            seen[t] = 1.0
+        first[t.begin, :, :] = 3.0
+        last[t.end - 1, :, :] = 5.0
+
+
+@pytest.mark.parametrize("width", [1, 4])
+def test_each_point_selects_a_whole_plane(width: int) -> None:
+    # A bare tile attribute retains its block ID. Arithmetic can lose it.
+    # In either case even an active tile covers only part of a column axis.
+    first = torch.zeros(8, 8, 8)
+    last = torch.zeros_like(first)
+    seen = torch.zeros(8)
+    args = (first, last, seen, width)
+    bound = cpu_bind(_planes_at_tile_ends, args)
+    execute_thread_program(bound.to_code(bound.config_spec.default_config()), args)
+    expected = torch.zeros_like(first)
+    expected[::width] = 3.0
+    torch.testing.assert_close(first, expected)
+    expected.zero_()
+    expected[width - 1 :: width] = 5.0
+    torch.testing.assert_close(last, expected)
+    if width > 1:
+        assert torch.equal(seen, torch.ones_like(seen))
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _plane_after_rolled_sum(
+    x: torch.Tensor, totals: torch.Tensor, out: torch.Tensor
+) -> None:
+    for t in hl.tile(x.size(0), block_size=1):
+        totals[t] = x[t, :].sum(-1)
+        out[t.end - 1, :, :] = x[t.begin, 0]
+
+
+def test_rolled_sum_threads_share_the_plane_after_their_loop() -> None:
+    x = torch.arange(64.0).reshape(8, 8)
+    totals = torch.zeros(8)
+    out = torch.full((8, 8, 8), -1.0)
+    args = (x, totals, out)
+    bound = cpu_bind(_plane_after_rolled_sum, args)
+    config = bound.config_spec.default_config()
+    config.config["reduction_loops"] = [2]
+    code = bound.to_code(config)
+    assert "rindex_lane" in code
+    run = execute_thread_program(code, args)
+    torch.testing.assert_close(totals, x.sum(-1))
+    torch.testing.assert_close(out, x[:, 0, None, None].expand_as(out))
+    # The threads must partition the stores, even for a uniform value.
+    writes = [v for (base, _), v in run.stored.items() if base == out.data_ptr()]
+    assert len(writes) == out.numel()
+    assert all(len(v) == 1 for v in writes)
+
+
+def _complete_tile(x: torch.Tensor, out: torch.Tensor) -> None:
+    for a, b in hl.tile([out.size(0), out.size(2)], block_size=[1, 8]):
+        out[a, :, :] = x[a, :, b]
+
+
+@pytest.mark.parametrize("static", [True, False])
+def test_complete_tile_supplies_the_column_coordinate(static: bool) -> None:
+    x = torch.arange(192.0).reshape(3, 8, 8)
+    out = torch.full_like(x, -1)
+    kernel = helion.kernel(_complete_tile, backend="cute", static_shapes=static)
+    bound = cpu_bind(kernel, (x, out))
+    code = bound.to_code(bound.config_spec.default_config())
+    assert "slice_lane" not in code
+    run = execute_thread_program(code, (x, out))
+    torch.testing.assert_close(out, x)
+    assert all(len(writes) == 1 for writes in run.stored.values())
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _square_in_loop(
+    x: torch.Tensor, out: torch.Tensor, masked: torch.Tensor, serial: torch.Tensor
+) -> None:
+    for a in hl.tile(out.size(0), block_size=1):
+        for t in hl.tile(x.size(0), block_size=1):
+            out[a, :, :] = x[t, 0][None, None, :]
+            hl.store(
+                masked,
+                [a, slice(None), slice(None)],
+                t.begin,
+                extra_mask=x[t, 0][None, None, :] > 0,
+            )
+        for i in hl.grid(x.size(0)):
+            serial[a, :, :] = x[i, 1]
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_inner_iterations_write_all_columns_for_their_value_and_mask() -> None:
+    x = torch.arange(16.0, device=DEVICE).reshape(8, 2)
+    x[-1, 0] = -5
+    out = x.new_full((2, 8, 8), -1)
+    masked, serial = out.clone(), out.clone()
+    _square_in_loop(x, out, masked, serial)
+    torch.testing.assert_close(out, x[-1, 0].expand_as(out))
+    torch.testing.assert_close(masked, torch.full_like(masked, 6))
+    torch.testing.assert_close(serial, x[-1, 1].expand_as(serial))
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _range_and_complete_tile(
+    x: torch.Tensor, out: torch.Tensor, conflict: hl.constexpr
+) -> None:
+    for t in hl.tile(8, block_size=8):
+        if conflict:
+            out[hl.arange(8), :, :] = x[:, t][None, :, :]
+        else:
+            out[hl.arange(8), :, :] = x[t, 0][None, None, :]
+
+
+@pytest.mark.parametrize("conflict", [True, False])
+def test_range_needs_its_own_lane_beside_a_complete_tile(conflict: bool) -> None:
+    x = torch.arange(64.0).reshape(8, 8)
+    out = torch.full((8, 8, 8), -1.0)
+    args = (x, out, conflict)
+    bound = cpu_bind(_range_and_complete_tile, args)
+    config = bound.config_spec.default_config()
+    if conflict:
+        with pytest.raises(
+            helion.exc.BackendUnsupported, match="store to out.*dims 1 and 2"
+        ):
+            bound.to_code(config)
+        return
+    execute_thread_program(bound.to_code(config), args)
+    torch.testing.assert_close(out, x[:, 0][None, None, :].expand_as(out))
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _fill_stack_member(example: torch.Tensor, pointers: torch.Tensor) -> None:
+    for t in hl.tile(example.size(0)):
+        members = hl.stacktensor_like(example, pointers[0])
+        members[t, :, :] = 3.0
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_store_through_a_stack_pointer_fills_the_square() -> None:
+    out = torch.zeros(3, 4, 4, device=DEVICE)
+    pointers = torch.tensor([out.data_ptr()], dtype=torch.uint64, device=DEVICE)
+    _fill_stack_member(out, pointers)
+    torch.testing.assert_close(out, torch.full_like(out, 3.0))
+
+
+@helion.kernel(backend="cute", static_shapes=False, autotune_effort="none")
+def _store_to_indexed_members(
+    x: torch.Tensor, pointers: torch.Tensor, select_one: hl.constexpr
+) -> None:
+    for t in hl.tile(x.size(0), block_size=4):
+        indices = t.index // x.size(0) + 1 if select_one else t.index % 2
+        members = hl.stacktensor_like(x, pointers[indices])
+        members[:, :] = x[:, t][None, :, :]
+
+
+def test_pointer_and_column_cannot_share_the_tile() -> None:
+    args = (torch.empty(4, 4), torch.zeros(2, dtype=torch.uint64), False)
+    bound = cpu_bind(_store_to_indexed_members, args)
+    with pytest.raises(
+        helion.exc.BackendUnsupported, match="store to stack tensor.*dims 0 and 1"
+    ):
+        bound.to_code(bound.config_spec.default_config())
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_a_repeated_pointer_leaves_the_tile_for_columns() -> None:
+    x = torch.arange(16.0, device=DEVICE).reshape(4, 4)
+    out = x.new_full((2, 4, 4), -1)
+    expected = out.clone()
+    expected[1] = x
+    pointers = torch.tensor(
+        [member.data_ptr() for member in out], dtype=torch.uint64, device=DEVICE
+    )
+    _store_to_indexed_members(x, pointers, True)
+    torch.testing.assert_close(out, expected)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _member_column(
+    example: torch.Tensor, pointers: torch.Tensor, out: torch.Tensor, part: hl.constexpr
+) -> None:
+    for t in hl.tile(example.size(0)):
+        if part:
+            one = hl.stacktensor_like(example, pointers[0])
+            out[t, 1:5, 2:6] = one[t, :, None]
+        else:
+            all_members = hl.stacktensor_like(example, pointers[:])
+            out[:, t, :, :] = all_members[t, :, None]
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("part", [True, False])
+def test_stack_load_broadcasts_over_whole_and_partial_slices(part: bool) -> None:
+    x = torch.arange(24.0, device=DEVICE).reshape(2, 3, 4)
+    pointers = torch.tensor(
+        [member.data_ptr() for member in x], dtype=torch.uint64, device=DEVICE
+    )
+    out = x.new_full((3, 6, 7) if part else (2, 3, 4, 4), -1)
+    expected = out.clone()
+    if part:
+        expected[:, 1:5, 2:6] = x[0, :, :, None]
+    else:
+        expected[:] = x[:, :, :, None]
+    _member_column(x[0], pointers, out, part)
+    torch.testing.assert_close(out, expected)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _expanded_tile_and_slices(
+    x: torch.Tensor, rows: torch.Tensor, out: torch.Tensor
+) -> None:
+    for t in hl.tile(x.size(0), block_size=4):
+        v = x[t, :]
+        value = v[:, None, :, None].expand(-1, v.size(0), -1, -1)
+        hl.store(out, [rows[t], t.index, slice(None), slice(None)], value)
+
+
+def test_slice_loop_beside_an_expanded_tile() -> None:
+    x = torch.arange(40.0).reshape(8, 5)
+    rows = torch.arange(8).flip(0)
+    out = torch.full((8, 8, 5, 5), -1.0)
+    expected = out.clone()
+    for start in (0, 4):
+        tile = slice(start, start + 4)
+        expected[rows[tile], tile] = x[tile, None, :, None]
+    args = (x, rows, out)
+    bound = cpu_bind(_expanded_tile_and_slices, args)
+    code = bound.to_code(bound.config_spec.default_config())
+    assert "for slice_lane" in code and "for bcast_lane" in code
+    execute_thread_program(code, args)
+    torch.testing.assert_close(out, expected)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _gather_and_broadcast(
+    table: torch.Tensor, rows: torch.Tensor, out: torch.Tensor
+) -> None:
+    for t in hl.tile(rows.size(0)):
+        out[t, :, :, :] = table[rows[t, :, None], :]
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_repeated_slices_before_a_gathered_trailing_slice() -> None:
+    table = torch.arange(7.0, device=DEVICE).reshape(7, 1)
+    rows = (torch.arange(12, device=DEVICE).reshape(3, 4) * 3) % 7
+    out = table.new_full((3, 4, 4, 1), -1)
+    bound = _gather_and_broadcast.bind((table, rows, out))
+    config = bound.config_spec.default_config()
+    code = bound.to_code(config)
+    assert "for slice_lane" in code and "for slice_idx" in code
+    bound.compile_config(config)(table, rows, out)
+    torch.testing.assert_close(out, table[rows[:, :, None]].expand_as(out))

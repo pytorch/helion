@@ -1735,6 +1735,23 @@ def test_facts_under_new_axes_are_the_facts_without_them(
     assert {fact.new_axes for fact in twin.memory_op_facts} == {0}
 
 
+def test_newaxis_leaves_room_for_implicit_and_ellipsis_slices() -> None:
+    def copy(x: torch.Tensor) -> torch.Tensor:
+        out = torch.empty_like(x)
+        axis = torch.newaxis
+        for m in hl.tile(x.size(0)):
+            out[m, axis, ...] = x[m, torch.newaxis]
+        return out
+
+    spec = _spec(copy, (_X,))
+    (row,) = spec.block_sizes.valid_block_ids()
+    assert {fact.kind for fact in spec.memory_op_facts} == {"load", "store"}
+    for fact in spec.memory_op_facts:
+        assert fact.new_axes == 1
+        assert fact.subscript_block_ids == (row, None)
+        assert fact.subscript_extents == (16, 256)
+
+
 def test_a_tile_behind_a_new_axis_is_on_the_dim_it_indexes() -> None:
     """The tuples themselves: ``bias[None, tile_n]`` and ``table[None, 1,
     tile_n]`` have one entry, the column tile on their stride-1 dim, and a

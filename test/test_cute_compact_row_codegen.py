@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
@@ -21,6 +22,7 @@ from helion._compiler.cute.register_tile_admission import RegisterTileUnsupporte
 from helion._compiler.cute.state import cute_env_state
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_render_target
+from helion._testing.cute_source import transform_kernel
 import helion.language as hl
 
 if TYPE_CHECKING:
@@ -221,6 +223,52 @@ def test_compact_rows_resolve_ordinary_defaults(
             pytest.raises(exc.InvalidConfig, match="disjoint stripe ownership"),
         ):
             bound.to_code(cfg)
+
+
+class _RegisteredRows(ast.NodeTransformer):
+    """``_observable_row_width`` with tiles of 32 rows, the one size registered."""
+
+    count = 0
+
+    def visit_Call(self, node: ast.Call) -> ast.expr:
+        if ast.unparse(node) != "hl.tile(rows)":
+            return self.generic_visit(node)
+        self.count += 1
+        size = "hl.register_block_size(32, 32)"
+        return ast.parse(f"hl.tile(rows, block_size={size})", mode="eval").body
+
+
+def test_a_registered_size_drops_the_compact_rows_of_a_longer_block() -> None:
+    """Compact rows need a block of 64, and the config names one.  Its rows run in the
+    registered block of 32, as those of the same config without compact rows."""
+    rows = _RegisteredRows()
+    kernel = transform_kernel(
+        _observable_row_width, rows, name="registered", filename="<registered>"
+    )
+    assert rows.count == 1
+    x = torch.empty(512, dtype=torch.bfloat16)
+    w = torch.empty(768, 512, dtype=torch.bfloat16)
+    outputs = (torch.empty(768), torch.empty(768))
+    plain = {
+        "block_sizes": [256, 32, 64],
+        "num_threads": [1, 32, 1],
+        "pid_type": "persistent_interleaved",
+        "num_sm_multiplier": 1,
+        "cute_fragment_row_carry": True,
+        "cute_fragment_reduction": "warp",
+    }
+    with cpu_render_target(fake_device_sm_count=148):
+        bound = cpu_bind(kernel, (x, w, *outputs, "scalar_publication"))
+        spec = bound.config_spec
+        config = spec.normalized_config(plain | {"cute_fragment_compact_rows": True})
+        assert config.block_sizes == [256, 32, 32]
+        assert config == spec.normalized_config(plain)
+        # A config that is not valid with its own block either is refused as before.
+        with pytest.raises(exc.InvalidConfig, match="one explicit thread"):
+            spec.normalized_config(
+                plain | {"num_threads": [1, 32, 32], "cute_fragment_compact_rows": True}
+            )
+        bound.to_code(config)
 
 
 def test_compact_rows_reapply_after_register_tile_retry() -> None:

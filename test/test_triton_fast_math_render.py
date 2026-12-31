@@ -13,6 +13,7 @@ import io
 import sys
 from types import FunctionType
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -45,6 +46,65 @@ def _rsqrt(x: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(x)
     for tile in hl.tile(x.size()):
         out[tile] = torch.rsqrt(x[tile])
+    return out
+
+
+def _mixed_fast_and_exact(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size()):
+        value = x[tile]
+        out[tile] = torch.rsqrt(value) + torch.exp(value)
+    return out
+
+
+def _raw_local_rsqrt(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size()):
+        value = hl.inline_triton(
+            "fast_expf = {value}\nfast_expf",
+            args={"value": x[tile]},
+            output_like=x[tile],
+        )
+        out[tile] = torch.rsqrt(value)
+    return out
+
+
+def _combine_exp(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    return torch.log(torch.exp(a) + torch.exp(b))
+
+
+def _combine_prim_exp(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    return torch.log(torch.ops.prims.exp.default(a) + torch.ops.prims.exp.default(b))
+
+
+def _reduce_prim_exp(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0)], dtype=x.dtype, device=x.device)
+    for t in hl.tile(x.size(0)):
+        out[t] = hl.reduce(_combine_prim_exp, x[t, :], dim=1, other=-float("inf"))
+    return out
+
+
+def _reduce_exp(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0)], dtype=x.dtype, device=x.device)
+    for t in hl.tile(x.size(0)):
+        out[t] = hl.reduce(_combine_exp, x[t, :], dim=1, other=-float("inf"))
+    return out
+
+
+def _sin(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size()):
+        out[tile] = torch.sin(x[tile])
+    return out
+
+
+def _inline_exp2(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size()):
+        value = x[tile]
+        out[tile] = hl.inline_triton(
+            "tl.extra.libdevice.exp2({0})", args=[value], output_like=value
+        )
     return out
 
 
@@ -136,6 +196,35 @@ def _render(
         bound = kernel._bind_isolated((torch.empty([64, 128], dtype=dtype),))
         code = bound.to_code(bound.config_spec.default_config())
     return code, buffer.getvalue()
+
+
+@skipIfRefEager("checks the generated launcher")
+def test_libdevice_launch_option(cpu_codegen: None) -> None:
+    option = "enable_reflect_ftz"
+    with patch(
+        "helion._compat._supported_launch_options", return_value=frozenset({option})
+    ):
+        code, _ = _render(_rsqrt, torch.float32, fast_math=False)
+        if "libdevice.rsqrt" in code:
+            assert code.count("enable_reflect_ftz=False") == 1
+        code, _ = _render(_mixed_fast_and_exact, torch.float32, fast_math=True)
+        assert "fast_expf" in code
+        assert option not in code
+        code, _ = _render(_raw_local_rsqrt, torch.float32, fast_math=True)
+        assert "enable_reflect_ftz=False" in code
+        for fn in (_reduce_exp, _reduce_prim_exp):
+            code, _ = _render(fn, torch.float32, fast_math=True)
+            assert "fast_expf" in code
+            assert option not in code
+        for fn in (_inline_exp2, _sin):
+            code, _ = _render(fn, torch.float32, fast_math=False)
+            assert code.count("enable_reflect_ftz=False") == 1
+        code, _ = _render(_reciprocal, torch.float32, fast_math=False)
+        assert option not in code
+
+    with patch("helion._compat._supported_launch_options", return_value=frozenset()):
+        code, _ = _render(_rsqrt, torch.float32, fast_math=False)
+        assert option not in code
 
 
 @pytest.mark.parametrize(

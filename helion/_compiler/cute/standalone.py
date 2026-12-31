@@ -39,6 +39,8 @@ from ..compile_environment import _replay_tensor_input_source
 from ..host_function import ReproValues
 from ..output_code_utils import _check_kernel_name_not_shadowed
 from ..output_code_utils import _GlobalToNonlocal
+from ..output_code_utils import needs_kernel_scope
+from ..output_code_utils import scope_kernel_globals
 from ..runtime_tensor_guards import _TENSOR_DISJOINT_MATRIX_SPECIALIZATION_KEY
 from .grouped_row_placement import PLACED_ROWS_ONE_DEVICE_KEY
 from .memory_ops import _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY
@@ -1062,14 +1064,14 @@ def _without_host_checks(source: str, kernel_name: str) -> str:
         for alias in statement.names
         if alias.name == "builtins"
     }
-    if not aliases:
-        return source
     for statement in tree.body:
         if isinstance(statement, ast.FunctionDef) and statement.name == kernel_name:
             statement.body = [
                 kept for kept in statement.body if not _is_host_check(kept, aliases)
             ]
-    return ast.unparse(tree)
+    if needs_kernel_scope(tree, kernel_name):
+        return ast.unparse(scope_kernel_globals(tree, kernel_name))
+    return ast.unparse(tree) if aliases else source
 
 
 def build_standalone_code(
@@ -1220,17 +1222,23 @@ def build_standalone_code(
         ).body,
         *guards,
     ]
+    # When the host is published from private globals, its launcher must
+    # already see the generated wrappers and launch table at definition time.
+    scoped = needs_kernel_scope(tree, bound.kernel.name)
+    position = body.index(host) if scoped else len(body)
     body_root = ast.Module(
         body=[
             *runtime,
             *helper_statements,
             *ast.parse(f"{schema_name} = {_schema_repr(argument_specs)}").body,
-            *body,
+            *body[:position],
             *wrappers,
             *ast.parse(table).body,
+            *body[position:],
         ],
         type_ignores=[],
     )
     ast.fix_missing_locations(body_root)
-    _check_kernel_name_not_shadowed(body_root, import_lines, bound.kernel.name)
+    if not scoped:
+        _check_kernel_name_not_shadowed(body_root, import_lines, bound.kernel.name)
     return body_root

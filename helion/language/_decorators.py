@@ -340,9 +340,7 @@ def register_fake(
         assert original_fn._fake_fn is None
         original_fn._fake_fn = fake_fn
         if original_fn._type_function is None:
-            original_fn._type_function = _default_type_function(
-                fake_fn, original_fn._tiles_as_sizes
-            )
+            original_fn._type_function = _default_type_function(fake_fn, original_fn)
         return _no_call
 
     # pyrefly: ignore [bad-return]
@@ -466,8 +464,13 @@ def ref(
 
 
 def _default_type_function(
-    fake_fn: Callable[..., object], tiles_as_sizes: bool
+    fake_fn: Callable[..., object], api: APIFunc
 ) -> Callable[..., TypeInfo]:
+    # Memory APIs take their subscript in the index parameter. Typing
+    # calls the fake directly, bypassing the device walk's prepare_args.
+    parameters = tuple(api._signature.parameters)
+    index = parameters.index("index") if "index" in parameters else None
+
     def type_prop_with_fake_fn(
         *args: object, origin: Origin, **kwargs: object
     ) -> TypeInfo:
@@ -475,7 +478,16 @@ def _default_type_function(
         from .tile_proxy import Tile
 
         args, kwargs = tree_map_only(TypeInfo, _to_proxy, (args, kwargs))
-        if tiles_as_sizes:
+        if api._tiles_as_sizes:
+            if index is not None:
+                if len(args) > index:
+                    args = (
+                        *args[:index],
+                        Tile._tiles_to_sizes_for_index(args[index]),
+                        *args[index + 1 :],
+                    )
+                elif "index" in kwargs:
+                    kwargs["index"] = Tile._tiles_to_sizes_for_index(kwargs["index"])
             args, kwargs = Tile._tiles_to_sizes((args, kwargs))
         return TypeInfo.from_example(fake_fn(*args, **kwargs), origin)
 

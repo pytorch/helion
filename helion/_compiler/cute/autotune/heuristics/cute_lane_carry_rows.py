@@ -12,6 +12,7 @@ import torch
 from .....autotuner.config_fragment import EnumFragment
 from .....exc import InvalidConfig
 from .....language.atomic_ops import atomic_add as language_atomic_add
+from .....language.atomic_ops import atomic_extra_mask
 from .....language.atomic_ops import plain_relaxed_atomic_add
 from .....language.memory_ops import load as language_load
 from .....language.memory_ops import store as language_store
@@ -30,15 +31,23 @@ from ..search_surface import cute_lane_carry_row
 from .cute import _cute_static_block_extent
 from .cute import _device_l2_bytes
 from .cute import _seq_config_list
+from .cute_nest_storage import accessed_place
+from .cute_nest_storage import host_calls
 from .cute_nest_storage import host_tensor_accesses
 from .cute_nest_storage import inputs
 from .cute_nest_storage import proven_apart
 from .cute_nest_storage import reduces
+from .cute_nest_storage import row_dims
+from .cute_nest_storage import stores_where_loaded
+from .cute_nest_storage import tensors_lie_as_traced
+from .cute_resident_reductions import _with_host_sums
 from .cute_row_stream_retention import _stream_bytes
 from .cute_row_stream_retention import row_streams
 
 if TYPE_CHECKING:
     from collections.abc import Collection
+
+    import sympy
 
     from ....autotuner_heuristics.registry import CompilerHeuristicSpecializationFact
     from ....compile_environment import CompileEnvironment
@@ -68,10 +77,16 @@ class _CarryRowPlan:
     # The row's length and its ``(threads, vec)`` layouts, widest vector first.
     size: int
     layouts: tuple[tuple[int, int], ...]
+    # Whether the layouts share a warp among several splits.
+    short: bool
     # The rows a thread may walk per trip of the device loop
     # (``lane_loops/tile_trips.py``), most first; empty where the tile's
     # reductions feed more than the carried values or for warp-rounded layouts.
     trips: tuple[int, ...]
+    # The threads a row may have there (``_trip_threads``).
+    trip_threads: frozenset[int]
+    # Whether the loop stores a reduction of each row in one element.
+    stores_row_sums: bool
     # Whether the planted layouts need ``cute_unpadded_rows=True`` (exact
     # whole-warp non-power-of-two rows; false for power-of-two and warp-rounded
     # masked layouts).
@@ -137,7 +152,7 @@ def _nest_facts(
                     and node.target not in (language_load, language_store)
                 ):
                     return None
-    accesses = host_tensor_accesses(device_ir, include_atomic_add=True)
+    accesses = host_tensor_accesses(device_ir, include_atomics=True)
     if accesses is None:
         return None
     loop_stores = accesses.stored(loops[0].graph_id)
@@ -170,15 +185,87 @@ def _nest_facts(
     return not any(inputs(node) & folds for node in stores)
 
 
+def _sums_behind(device_ir: DeviceIR, row: sympy.Expr, size: int) -> bool:
+    """Whether the kernel reduces something along the row outside its device loop."""
+    from ....device_ir import RootGraphInfo
+
+    return any(
+        reduces(node, row, size)
+        for info in device_ir.graphs
+        if isinstance(info, RootGraphInfo)
+        for node in info.graph.nodes
+    )
+
+
+def _loop_writes(device_ir: DeviceIR) -> list[torch.fx.Node]:
+    """The stores and atomic updates of the device loop."""
+    from ....device_ir import ForLoopGraphInfo
+
+    return [
+        node
+        for info in device_ir.graphs
+        if isinstance(info, ForLoopGraphInfo)
+        for node in info.graph.nodes
+        if node.target in (language_store, language_atomic_add)
+    ]
+
+
+def _trip_threads(
+    device_ir: DeviceIR,
+    layouts: tuple[tuple[int, int], ...],
+    splits: int | None,
+    row: sympy.Expr,
+    size: int,
+) -> frozenset[int]:
+    """The threads, of ``layouts``, for which a short row gets seeds with several rows a trip.
+    These run as a serial loop, which takes no branch, and some writes bring one:
+
+    * One with a mask (``hl.store(..., extra_mask=)``).
+    * An atomic update of one element, which one of the row's threads makes.
+    * An atomic update, or a store of one element, with the check of its bounds ahead of
+      it.  Both have that check where the row shares its warp with other splits and the last
+      tile of the ``splits`` is not full, the store also with an index tensor::
+
+          if indices_0 < 300:
+              (out.iterator + ...).store(sum_1)
+
+    A store along the row has none where it goes in packets, which take the check as an
+    argument.  Whether it does is left to the lowering, at one compile per seed.  (Where a
+    row sum reads a row that is loaded ahead of the loop, the kernel is one block of 128
+    threads, and any write would do.)"""
+
+    def takes(node: torch.fx.Node, threads: int) -> bool:
+        atomic = node.target is language_atomic_add
+        along_row = bool(row_dims(node, row, size))
+        if (atomic_extra_mask(node.args) if atomic else node.args[3]) is not None:
+            return False
+        if along_row and not atomic:
+            return True
+        shared = max(1, WARP_THREADS // threads)
+        if shared > 1 and (splits is None or splits % shared):
+            return False
+        if atomic:
+            return along_row or threads == 1
+        return not any(isinstance(at, torch.Tensor) for at in accessed_place(node)[1])
+
+    writes = _loop_writes(device_ir)
+    return frozenset(
+        threads
+        for threads, _vec in layouts
+        if all(takes(node, threads) for node in writes)
+    )
+
+
 class CuteLaneCarryRowHeuristic(AutotunerHeuristic):
-    """Seed the multi-warp vector row of a persistent row reduction inside a
+    """Seed the vector row of a persistent row reduction inside a
     device loop under a grid tile: a mix-order reduction, whose rows are
     reduced over their columns while per-column partials are carried over a
     split's rows (a LayerNorm backward).
 
-    One thread owns V consecutive columns (one packet per operand), the row
-    takes ``row_len / V`` threads in whole warps, and both tile axes run on
-    one thread.  The lanes then carry their partials through the row loop in
+    One thread owns V consecutive columns (one packet per operand). When
+    ``row_len / V`` fills whole warps, both tile axes run on one thread.
+    Shorter rows can share a warp across independent grid splits. In both
+    cases the lanes carry their partials through the row loop in
     one nest (``lane_loops/split.py``, ``_lane_carry_nest``): each row's
     packets are loaded once, where the scalar lanes the search reaches
     otherwise walk the rows twice.  The layouts are V = 8, 4 and 2 where one
@@ -189,9 +276,12 @@ class CuteLaneCarryRowHeuristic(AutotunerHeuristic):
     rewrites every element on the widest packets), so each is planted.  A
     row whose length is not a power of two runs unpadded
     (``cute_unpadded_rows``), as the lone row of
-    ``CutePersistentUnpaddedRowsHeuristic`` does; when no whole warps of
-    vectors tile the row exactly (for example, 144 = 18 * 8), the heuristic
-    falls back to warp-rounded ``trip=1`` masked layouts (such as 32 x 8,
+    ``CutePersistentUnpaddedRowsHeuristic`` does. Where no whole warps of
+    vectors tile the row exactly, power-of-two rows use one subgroup per
+    split and several splits per warp, and layouts that give a whole CTA to
+    the rows of one split (``_long_split_seeds``), where
+    ``tensors_lie_as_traced``. Other rows (for example, 144 = 18 * 8)
+    fall back to warp-rounded ``trip=1`` masked layouts (such as 32 x 8,
     64 x 4, and 96 x 2 for 144) with active-element masks on the trailing
     threads.
 
@@ -202,7 +292,7 @@ class CuteLaneCarryRowHeuristic(AutotunerHeuristic):
     A small grid leaves few warps per SM, and a row's loads then wait behind
     the previous row's barriers: four rows per trip ran a 512-CTA LayerNorm
     backward 15% faster than one.  ``U`` is 4 and 2 where it divides the
-    loop's static extent (exact whole-warp layouts only).
+    loop's static extent (exact layouts only, including subwarps).
 
     The seeds are planted where the device IR shows what the lowering
     proves (``_nest_facts``): carried partials may also read a finalized row
@@ -233,7 +323,10 @@ class CuteLaneCarryRowHeuristic(AutotunerHeuristic):
         ):
             return None
         (grid_block_id, loop_block_id), reduction_block_id = blocks
+        loop = spec.block_sizes.block_id_lookup(loop_block_id)
+        rows = _cute_static_block_extent(env, loop_block_id)
         size = spec.cute_static_reduction_extents[reduction_block_id]
+        row = env.block_sizes[reduction_block_id].symbol()
         non_pow2 = size & (size - 1) != 0
         itemsize = spec.cute_row_itemsizes.get(reduction_block_id)
         maximum = min(cls.MAX_THREADS, cast("int", spec.max_reduction_threads))
@@ -245,11 +338,49 @@ class CuteLaneCarryRowHeuristic(AutotunerHeuristic):
             and size // vec <= maximum
             and fits_row_packets(itemsize, vec, spec.target_device_capability)
         )
-        warp_rounded = not exact_layouts
-        if not warp_rounded:
+        if exact_layouts:
             if non_pow2 and not spec.supports_config_key("cute_unpadded_rows"):
                 return None
             layouts = exact_layouts
+        elif not non_pow2:
+            # No whole warp of packets fits. Rather than one scalar load per
+            # thread of a 32-column row, try several splits per warp, e.g.:
+            #   block=(8, 4, 1)
+            #   for row in range(...):
+            #       packet = ...  # four adjacent columns of this split
+            #       total = cute.arch.warp_reduction_sum(partial, threads_in_group=8)
+            # A subgroup owns its columns for the entire loop. Putting those
+            # four threads on the loop axis instead would need to combine
+            # their four partials of each column on every trip.  A row of one
+            # packet has one thread, and the warp 32 splits: block=(32, 1, 1).
+            # Their packets rest on where each tensor starts, also a view of an argument:
+            # ``x.as_strided(size, stride, 5)`` starts at another element where ``x``
+            # itself is a view (``KNOWN_GAPS.md``,
+            # cute-packet-base-proof-places-views-on-the-stand-in).
+            accesses = host_tensor_accesses(device_ir, include_atomics=True)
+            if (
+                # Several splits share a warp, so the lowering has to know where each store
+                # goes.  The rows are those of a loop over a dim of its own, not of the grid
+                # tile (``hl.tile(tile.begin, tile.end)``), the code holds their number, and
+                # no index is loaded (``out[ids[tile_s, tile_r]]``).
+                rows is None
+                or stores_where_loaded(device_ir)
+                # Nor has it a layout for a sum over the partials behind the loop.
+                or _sums_behind(device_ir, row, size)
+                or accesses is None
+                or not tensors_lie_as_traced(env, device_ir, accesses)
+                or host_calls(device_ir, frozenset({"as_strided"}))
+            ):
+                return None
+            grid = spec.block_sizes.block_id_lookup(grid_block_id)
+            layouts = tuple(
+                (threads, vec)
+                for vec in cls.VECTORS
+                if 1 <= (threads := size // vec) < WARP_THREADS
+                and threads <= maximum
+                and WARP_THREADS // threads <= grid.max_size
+                and fits_row_packets(itemsize, vec, spec.target_device_capability)
+            )
         else:
             rounded: list[tuple[int, int]] = []
             for vec in cls.VECTORS:
@@ -265,6 +396,7 @@ class CuteLaneCarryRowHeuristic(AutotunerHeuristic):
                 ):
                     rounded.append((threads, vec))
             layouts = tuple(rounded)
+        short = not exact_layouts and not non_pow2
         if not layouts:
             return None
         folds_feed_carries = _nest_facts(
@@ -272,11 +404,15 @@ class CuteLaneCarryRowHeuristic(AutotunerHeuristic):
         )
         if folds_feed_carries is None:
             return None
-        rows = _cute_static_block_extent(env, loop_block_id)
-        loop = spec.block_sizes.block_id_lookup(loop_block_id)
+        splits = _cute_static_block_extent(env, grid_block_id)
+        trip_threads = (
+            _trip_threads(device_ir, layouts, splits, row, size)
+            if short
+            else frozenset(threads for threads, _vec in layouts)
+        )
         trips = (
             ()
-            if warp_rounded
+            if (non_pow2 and not exact_layouts) or not trip_threads
             else tuple(
                 trip
                 for trip in cls.TRIPS
@@ -293,13 +429,22 @@ class CuteLaneCarryRowHeuristic(AutotunerHeuristic):
             reduction_block_id,
             size,
             layouts,
+            short,
             trips,
-            unpadded=not warp_rounded and non_pow2,
+            trip_threads,
+            stores_row_sums=any(
+                write.target is language_store
+                and not row_dims(write, row, size)
+                and any(reduces(node, row, size) for node in inputs(write))
+                for write in _loop_writes(device_ir)
+            ),
+            unpadded=bool(exact_layouts) and non_pow2,
         )
 
     @classmethod
     def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
-        return cls._plan(env, device_ir) is not None
+        plan = cls._plan(env, device_ir)
+        return plan is not None and not plan.short
 
     @classmethod
     def get_seed_config(
@@ -313,13 +458,76 @@ class CuteLaneCarryRowHeuristic(AutotunerHeuristic):
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> list[Config] | None:
         plan = cls._plan(env, device_ir)
-        if plan is None:
-            return None
+        return None if plan is None or plan.short else cls._row_seeds(env, plan)
+
+    @classmethod
+    def short_row_seed_configs(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> list[Config]:
+        """The seeds of rows that share a warp, the first with each form of the host's sum
+        over the splits.  They go behind the seeds of the other families
+        (``postprocess_seed_configs``), which can be faster: one thread that holds a vector
+        of the rows (``CuteTileVecHeuristic``), or the default config with the sum in the
+        kernel."""
+        plan = cls._plan(env, device_ir)
+        if plan is None or not plan.short:
+            return []
+        seeds = cls._row_seeds(env, plan) + cls._long_split_seeds(env, plan)
+        return [
+            seed
+            for first in seeds[:1]
+            for seed in _with_host_sums(env.config_spec, first.config)
+        ] + seeds[1:]
+
+    @classmethod
+    def _row_seeds(cls, env: CompileEnvironment, plan: _CarryRowPlan) -> list[Config]:
         return [
             Config(**cls._seed(env, plan, trip, threads, vec))
             for trip in (1, *plan.trips)
             for threads, vec in plan.layouts
+            if trip == 1 or threads in plan.trip_threads
         ]
+
+    @classmethod
+    def _long_split_seeds(
+        cls, env: CompileEnvironment, plan: _CarryRowPlan
+    ) -> list[Config]:
+        """The seeds of short rows that give the threads to one split: one for each
+        column, and the others to its rows, with 1, 4 and 16 warps a CTA.  Every other
+        count that a CTA can have is a factor of two from one of these, a step of a
+        search.  4 columns and 100 rows on one warp::
+
+            block = (4, 8, 1)
+            for row in range(0, 100, 32):  # four rows of each thread
+                ...
+                total = cute.arch.warp_reduction_sum(partial, ...)  # of a column
+
+        A thread has one row at a time where the loop stores a reduction of each row in
+        one element: the lowering finds no owner for such a store in a lane loop over rows.
+
+        The seeds that put several splits on a warp leave a GPU idle where the splits
+        are few and long: 1073 splits of 32 rows and 8 columns are 135 warps for the
+        148 SMs of a B200, and take 25 us against 3 us of the four warps here.  Where
+        both fill the GPU, either can win.  (A kernel whose splits fill half a warp of
+        those seeds or less has no plan, and none of these either.)"""
+        spec = env.config_spec
+        rows = _cute_static_block_extent(env, plan.loop_block_id) or 0
+        loop = spec.block_sizes.block_id_lookup(plan.loop_block_id)
+        most = min(rows, loop.max_size)
+        seeds = []
+        for warps in (1, 4, 16):
+            threads = warps * WARP_THREADS // plan.size
+            trips = (1,) if plan.stores_row_sums else (*cls.TRIPS, 1)
+            trip = next((t for t in trips if t * threads <= most), None)
+            if threads > 1 and trip is not None:
+                blocks = {plan.grid_block_id: 1, plan.loop_block_id: trip * threads}
+                counts = {
+                    plan.grid_block_id: 1,
+                    plan.loop_block_id: threads,
+                    plan.reduction_block_id: plan.size,
+                }
+                seeds.append(Config(**cls._config(env, plan, blocks, counts, 1)))
+        return seeds
 
     @classmethod
     def _seed(
@@ -330,31 +538,45 @@ class CuteLaneCarryRowHeuristic(AutotunerHeuristic):
         threads: int,
         vec: int,
     ) -> dict[str, Any]:
-        """The seed of ``trip`` rows per trip of the device loop, each row on
-        ``threads`` threads of ``vec`` columns."""
+        """Walk ``trip`` rows at a time on ``threads`` threads of ``vec``
+        columns. The grid tile holds as many independent splits as it takes
+        to fill at least one warp, one grid thread per split."""
+        splits = max(1, WARP_THREADS // threads)
+        blocks = {plan.grid_block_id: splits, plan.loop_block_id: trip}
+        counts = {
+            plan.grid_block_id: splits,
+            plan.loop_block_id: 1,
+            plan.reduction_block_id: threads,
+        }
+        seed = cls._config(env, plan, blocks, counts, vec)
+        if plan.unpadded:
+            seed["cute_unpadded_rows"] = True
+        if trip > 1:
+            seed["cute_lane_unroll"] = trip
+        return seed
+
+    @staticmethod
+    def _config(
+        env: CompileEnvironment,
+        plan: _CarryRowPlan,
+        blocks: dict[int, int],
+        counts: dict[int, int],
+        vec: int,
+    ) -> dict[str, Any]:
+        """The block sizes ``blocks`` and thread counts ``counts``, by block id, with
+        rows in vectors of ``vec`` columns and no schedule of the rows."""
         spec = env.config_spec
-        tiles = (plan.grid_block_id, plan.loop_block_id)
         seed: dict[str, Any] = {
-            "block_sizes": _seq_config_list(
-                spec.block_sizes,
-                {plan.grid_block_id: 1, plan.loop_block_id: trip},
-            ),
-            "num_threads": _seq_config_list(
-                spec.num_threads,
-                {**dict.fromkeys(tiles, 1), plan.reduction_block_id: threads},
-            ),
+            "block_sizes": _seq_config_list(spec.block_sizes, blocks),
+            "num_threads": _seq_config_list(spec.num_threads, counts),
             "cute_vector_widths": _seq_config_list(
                 spec.cute_vector_widths, {plan.reduction_block_id: vec}
             ),
         }
-        if plan.unpadded:
-            seed["cute_unpadded_rows"] = True
         if spec.cute_sequence_reduction_blocks:
             seed["cute_reduction_sequence"] = "scalar"
         if spec.cute_resident_reduction_blocks:
             seed["cute_reduction_schedule"] = "scalar"
-        if trip > 1:
-            seed["cute_lane_unroll"] = trip
         return seed
 
 
@@ -583,9 +805,10 @@ class CuteLaneCarryOneWaveHeuristic(AutotunerHeuristic):
       1.26 at 10 configs (1.11 to 1.05 behind flush and sweep) and from
       1.06 to 1.00 at 100.
 
-    Where (``_grid``, ``_minimum``): the loop's rows divide by two and its
-    tile's sums feed only the carried values (``_CarryRowPlan.trips``), the
-    grid's extent is static and not empty, a searched
+    Where (``_grid``, ``_minimum``): a row takes whole warps (one split per
+    CTA), the loop's rows divide by two and its tile's sums feed only the
+    carried values (``_CarryRowPlan.trips``), the grid's extent is static
+    and not empty, a searched
     ``cute_min_blocks_per_mp`` is at least the grid's CTAs per SM, and that
     many CTAs of the widest layout leave a thread ``REGISTERS`` registers.
     The seed leads where it was timed (``lead_seed_configs``): on a grid of
@@ -633,10 +856,17 @@ class CuteLaneCarryOneWaveHeuristic(AutotunerHeuristic):
     @classmethod
     def _grid(cls, env: CompileEnvironment, plan: _CarryRowPlan) -> int | None:
         """The grid's extent, one CTA per split, where the seed's conditions
-        that do not depend on the device hold: two rows per trip and a static
-        grid that is not empty.  None elsewhere."""
+        that do not depend on the device hold: whole warps per row, two rows
+        per trip and a static grid that is not empty. None elsewhere."""
         grid = _cute_static_block_extent(env, plan.grid_block_id)
-        if cls.ROWS_PER_TRIP not in plan.trips or grid is None or grid <= 0:
+        # block=(8, 4, 1) walks four splits per CTA. Neither its CTA count
+        # nor its register budget follows the one-split-per-CTA model here.
+        if (
+            plan.short
+            or cls.ROWS_PER_TRIP not in plan.trips
+            or grid is None
+            or grid <= 0
+        ):
             return None
         return grid
 

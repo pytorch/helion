@@ -154,8 +154,24 @@ def _reduce_multi_dim_tile(x: torch.Tensor, op: hl.constexpr) -> torch.Tensor:
         elif op == "sum_fp32":
             out[tile] = v.to(torch.float32).sum(dim=(1, 2))
         elif op == "centered":
-            # v has another user, so neither reduction is merged
+            # v has another user: Triton merges neither reduction
             out[tile] = (v - v.mean(dim=(1, 2), keepdim=True)).amax(dim=(1, 2))
+    return out
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _reduce_dim_by_dim(x: torch.Tensor, op: hl.constexpr) -> torch.Tensor:
+    out = torch.empty([x.size(0)], device=x.device, dtype=x.dtype)
+    for tile in hl.tile(x.size(0)):
+        v = x[tile, :, :]
+        if op == "sum":
+            out[tile] = v.sum(-1).sum(-1)
+        elif op == "mean":
+            out[tile] = v.mean(-1, keepdim=True).mean(-2, keepdim=True).flatten()
+        elif op == "amax":
+            out[tile] = v.amax(-2).amax(-1)
+        elif op == "norm":
+            out[tile] = torch.sqrt((v * v).sum(-1).sum(-1))
     return out
 
 
@@ -494,15 +510,11 @@ class TestReductions(RefEagerTestBase, TestCase):
             x = x.transpose(1, 2)
         # One-signed extrema inputs expose contributions from padded lanes.
         x = {"amax": -x.abs() - 1, "amin": x.abs() + 1}.get(op, x)
-        if _get_backend() == "cute" and (transpose or op == "centered"):
-            with self.assertRaisesRegex(
-                helion.exc.BackendUnsupported, "multi-dimensional reduction"
-            ):
-                _reduce_multi_dim_tile.bind((x, op))
-            return
+        cute = _get_backend() == "cute"
         bound = _reduce_multi_dim_tile.bind((x, op))
         retired = [info for info in bound.env.block_sizes if info.retired]
-        merged = not transpose and op != "centered"
+        # CuTe merges the dims of a value that has two users for both.
+        merged = not transpose and (cute or op != "centered")
         # A unit axis leaves the surviving reduction extent unchanged and live.
         self.assertEqual(
             bool(retired), merged and all(size > 1 for size in x.shape[1:])
@@ -512,10 +524,13 @@ class TestReductions(RefEagerTestBase, TestCase):
         n_loops = len(spec.reduction_loops)
         if merged:
             self.assertEqual(n_loops, 1)
-        if _get_backend() == "cute":
+        if cute and merged:
             self.assertEqual(len(spec.cute_reduction_reloads.valid_block_ids()), 1)
             self.assertEqual(len(spec.cute_vector_widths.valid_block_ids()), 2)
             self.assertEqual(len(spec.cute_lane_layouts.valid_block_ids()), 2)
+        if cute and not merged:
+            # One of two reductions behind each other is no loop.
+            chunk = None
         self.assertEqual(
             "flatten(1, 2)" in bound.to_triton_code(spec.default_config()), merged
         )
@@ -538,6 +553,27 @@ class TestReductions(RefEagerTestBase, TestCase):
                     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
                 else:
                     torch.testing.assert_close(actual, expected)
+
+    @onlyBackends(["triton", "cute"])
+    @skipIfRefEager("checks the generated code")
+    @parametrize("op", ("sum", "mean", "amax", "norm"))
+    def test_reductions_one_behind_the_other(self, op):
+        # CuTe lowers them as one, like a reduction over both dims, but for a mean of
+        # means: the sum of all elements could overflow where that does not.
+        x = exact_fp32_sum_input((6, 33, 40)).to(DEVICE)
+        merged = _get_backend() == "cute" and op != "mean"
+        configs = [{"block_sizes": [2]}]
+        if merged:
+            configs = [{"block_sizes": [2], "reduction_loops": [n]} for n in (None, 64)]
+        eager = {
+            "amax": lambda: x.amax((1, 2)),
+            "norm": lambda: x.norm(dim=(1, 2)),
+        }.get(op, lambda: getattr(x, op)((1, 2)))
+        for config in configs:
+            with self.subTest(config=config):
+                code, output = code_and_output(_reduce_dim_by_dim, (x, op), **config)
+                torch.testing.assert_close(output, eager())
+                self.assertEqual("flatten(1, 2)" in code, merged)
 
     @onlyBackends(["triton", "cute"])
     @skipIfRefEager("checks the generated code")
@@ -592,8 +628,6 @@ class TestReductions(RefEagerTestBase, TestCase):
         # An fp32 input is first cast to dtype=: 1 + 2**-11 rounds to 1 in
         # fp16, so eager gives 771; without that cast the result is 771.5.
         # Transposed inputs take the chained path, which must round once too.
-        if transpose and _get_backend() == "cute":
-            self.skipTest("CuTe cannot lower chained reductions")
         ones = torch.ones(6, 3, 257, device=DEVICE, dtype=torch.bfloat16)
         near_one = torch.full((6, 3, 257), 1 + 2**-11, device=DEVICE)
         if transpose:

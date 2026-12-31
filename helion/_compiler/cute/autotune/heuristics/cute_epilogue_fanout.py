@@ -14,6 +14,7 @@ from .....autotuner.compiler_coverage import CoverageDependency
 from .....autotuner.compiler_coverage import CoverageWitness
 from .....exc import InvalidConfig
 from .....runtime.config import Config
+from .....runtime.config import same_config_values
 from ...epilogue_fanout import FANOUT_CONFIG_KEY
 from ...epilogue_fanout import FANOUT_MODES
 from ...epilogue_fanout import prove_paired_fanout
@@ -54,6 +55,13 @@ if TYPE_CHECKING:
     from ....device_ir import DeviceIR
     from ...epilogue_fanout import PairedFanoutPlan
     from ...tcgen05_config import CuteTcgen05Config
+
+
+def _add_carriers(sources: list[Config], witnesses: Sequence[CoverageWitness]) -> None:
+    """Append the carriers of ``witnesses`` that ``sources`` lacks, each once."""
+    for carrier in (witness.carrier for witness in witnesses):
+        if not any(same_config_values(carrier.config, each.config) for each in sources):
+            sources.append(carrier)
 
 
 def coverage_seed_carriers(spec: ConfigSpec) -> list[Config]:
@@ -793,10 +801,7 @@ def register_aux_fragment_hoist_coverage(
         # enters the search through this group where a pair tile divides the
         # output.
         sources.extend(_synthesized_pair_fanout_carriers(spec, state))
-        for witness in groups[0].witnesses:
-            carrier = witness.carrier
-            if carrier not in sources:
-                sources.append(carrier)
+        _add_carriers(sources, groups[0].witnesses)
     else:
         for candidate in coverage_seed_carriers(spec):
             try:
@@ -917,10 +922,7 @@ def register_epi_warp_groups_coverage(
         if not groups:
             return
         sources.extend(_synthesized_pair_fanout_carriers(spec, state))
-        for witness in groups[0].witnesses:
-            carrier = witness.carrier
-            if carrier not in sources:
-                sources.append(carrier)
+        _add_carriers(sources, groups[0].witnesses)
     else:
         for candidate in coverage_seed_carriers(spec):
             try:

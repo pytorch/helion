@@ -64,6 +64,7 @@ def cpu_only() -> Iterator[None]:
 )
 # Pins this family after the older ones; the unrolled masked row's seeds,
 # appended after every family, are pinned in their own module.
+@pytest.mark.usefixtures("seeds_by_structure")
 @without_unrolled_masked_row_seeds()
 def test_one_reference_carrier_preserves_all_prior_seeds_and_default(
     size: int, dtype: torch.dtype, static: bool, layout: str

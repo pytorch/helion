@@ -65,6 +65,7 @@ import functools
 import itertools
 import math
 import operator
+import sys
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Literal
@@ -1375,6 +1376,12 @@ _STORE_DTYPES: tuple[torch.dtype, ...] = (
     torch.float16,
     torch.float32,
 )
+# What a fragment is stored as besides (a quantized result; ``vec_stores`` and
+# the carries' seeds take the dtypes above only).
+_FRAGMENT_STORE_DTYPES: tuple[torch.dtype, ...] = (
+    *_STORE_DTYPES,
+    torch.float8_e4m3fn,
+)
 AXIS_ROOT = "root"
 AXIS_RDIM = "rdim"
 AXIS_LOOP = "loop"
@@ -1682,17 +1689,20 @@ class RowGather:
     """How the elements along one axis of an access reach the tensor dim
     behind it: element ``r`` sits at index ``index[r]``, a one-dim integer
     value over the axis that every thread can compute by itself -- a table's
-    entries (``k[b, best[b, t, tile_j], :]``), a tile at a runtime offset
-    (``q[starts[b] + tile_r.index, :]``), or a masked read of either
+    entries (``k[b, best[b, t, tile_j], :]``), a tile at an offset
+    (``q[starts[b] + tile_r.index, :]``, ``x[tile_i.index - 1, :]``) that may
+    end past the tensor, where it reads zero, or a masked read of either
     (``ids[first + tile_i.index]``).  ``mask`` is the access's own
     ``extra_mask`` along the axis (None: every element is read): a load
     reads zero where it is false, a store writes nothing.  ``loads`` are the
     side loads the two read, ``loops`` the device loops they vary in, the
     loop that declares the access included.
 
-    Only the consumers that evaluate the recipe lower such an access: the
-    ``cp.async`` staging of an operand tile, the per-element side loads and
-    the per-lane stores of the warp mode."""
+    Only the consumers that evaluate the recipe lower such an access: in the
+    warp mode the ``cp.async`` staging of an operand tile, the per-element
+    side loads and the stores; in the tensor-memory mode the packets of an
+    operand tile (``Tcgen05MmaDagEmitter.emit_packet_pass``) and the stores
+    behind the loops (``emit_direct_store``)."""
 
     index: Node
     mask: Node | None
@@ -2484,10 +2494,11 @@ class MmaDagProgram:
         return derived.loop < 0 and not access.loops and len(access.tile_dims) == 2
 
     def loop_has_ring(self, loop: int) -> bool:
-        """Whether loop ``loop`` stages tiles through the cp.async ring (its
-        exchange tiles of the carry at entry are then double-buffered by
-        iteration parity; without a ring the trailing barrier of every
-        iteration orders them)."""
+        """Whether innermost loop ``loop`` reads a tile that varies with it,
+        which the cp.async ring can stage if packets fit
+        (``MmaDagPlan.has_async_tiles``).  Its exchange tiles of the carry at
+        entry are then double-buffered by iteration parity; without such a tile
+        the trailing barrier of every iteration orders them."""
         return any(
             self.is_ring(dot, operand)
             for dot in self.dots
@@ -3486,6 +3497,15 @@ class MmaDagPlan:
         loop when omitted), in program order."""
         return self.ring_pairs(loop, (ROUTE_DIRECT, ROUTE_INPLACE, ROUTE_CONVERT))
 
+    def has_async_tiles(self, loop: int) -> bool:
+        """Whether innermost loop ``loop`` stages a tile through the cp.async
+        ring: ahead of the iteration that reads it, or at the top of that
+        iteration with one stage.  A loop may have none though
+        ``MmaDagProgram.loop_has_ring`` is true: the threads fill the tile of an
+        operand that no packet fits themselves (``ROUTE_SYNC``), and read a
+        derived value's ``DERIVED_GLOBAL`` load from global memory."""
+        return bool(self.ring_operands(loop) or self.ring_derived(loop))
+
     def staged_operands(
         self, region: int, routes: tuple[str, ...] | None = None
     ) -> tuple[tuple[Dot, Operand], ...]:
@@ -3513,7 +3533,7 @@ class MmaDagPlan:
         ``stages - 1`` nested iterations go out, overlapping the epilogue
         instead of being waited on right after they are issued.  A loop
         qualifies when it has exactly one nested loop, an innermost one
-        with a ring at more than one stage, whose bounds name no loop's
+        that copies tiles ahead at more than one stage, whose bounds name no loop's
         index (the prologue evaluates them ahead of the iteration), and no
         shared tile its own steps read (operands, derived tiles, exchange
         tiles, staging) overlaps the nested loop's frame: the prologue
@@ -3537,7 +3557,7 @@ class MmaDagPlan:
             if len(nested) != 1 or not nested[0].innermost:
                 continue
             inner = nested[0]
-            if not program.loop_has_ring(inner.index):
+            if not self.has_async_tiles(inner.index):
                 continue
             if any(
                 _bound_symbols(bound) & loop_symbols
@@ -6314,6 +6334,50 @@ def _resolve(node: Node, aliases: Mapping[Node, Node]) -> Node:
             return node
 
 
+def _is_whole_slice(node: Node) -> bool:
+    """Whether an ``aten.slice`` keeps every element (``v[:]``)."""
+    whole = {"start": 0, "end": sys.maxsize, "step": 1}
+    bounds = dict(zip(("dim", *whole), node.args[1:], strict=False))
+    bounds.update(node.kwargs)
+    return all(
+        bounds.get(name) is None
+        or (isinstance(bounds[name], int) and bounds[name] == value)
+        for name, value in whole.items()
+    )
+
+
+def added_dims(node: Node) -> list[object] | None:
+    """The index of a view that adds dims, None for any other node: of ``subscript``
+    as written, and of the two other ways to write ``v[:, None]`` spelled the same
+    way.  They are ``unsqueeze``, which the subscript of a computed value traces to,
+    and ``v.reshape([tile_m, 1])``, with which Inductor broadcasts a column."""
+    from ...language import view_ops
+
+    if _is_call(node, view_ops.subscript):
+        index = node.args[1] if len(node.args) > 1 else None
+        return list(index) if isinstance(index, (list, tuple)) else [index]
+    value = node.meta.get("val")
+    if not isinstance(value, torch.Tensor):
+        return None
+    if _is_call(node, torch.ops.aten.unsqueeze.default):
+        dims: list[object] = [slice(None)] * value.ndim
+        dims[int(cast("int", node.args[1])) % value.ndim] = None
+        return dims
+    if not _is_call(node, torch.ops.aten.view.default):
+        return None
+    source = cast("Node", node.args[0]).meta["val"]
+    ones = [isinstance(size, int) and size == 1 for size in value.shape]
+    kept = [size for size, one in zip(value.shape, ones, strict=True) if not one]
+    known_equal = CompileEnvironment.current().known_equal
+    if (
+        not any(ones)
+        or len(kept) != source.ndim
+        or not all(map(known_equal, kept, source.shape))
+    ):
+        return None
+    return [None if one else slice(None) for one in ones]
+
+
 def _is_swap_permute(node: object) -> bool:
     """A permute / transpose that swaps the two trailing dims."""
     if not isinstance(node, torch.fx.Node) or node.op != "call_function":
@@ -6336,6 +6400,8 @@ def _is_pointwise(node: Node) -> bool:
 
     if isinstance(node.meta.get("lowering"), PointwiseLowering):
         return True
+    if _bit_view(node):
+        return True
     return node.op == "call_function" and node.target in (
         torch.ops.aten.where.self,
         torch.ops.aten.scalar_tensor.default,
@@ -6344,31 +6410,17 @@ def _is_pointwise(node: Node) -> bool:
     )
 
 
-def _view_index(node: Node) -> Sequence[object] | None:
-    """``[:, None]`` of ``v[:, None]``, also written ``v.reshape([tile_m, 1])``
-    (the way Inductor broadcasts a column over the tile), or None."""
-    from ...language import view_ops
-
-    if _is_call(node, view_ops.subscript):
-        index = node.args[1] if len(node.args) > 1 else None
-        return index if isinstance(index, (list, tuple)) else None
-    if not _is_call(node, torch.ops.aten.view.default):
-        return None
-    value = node.meta.get("val")
-    source = cast("Node", node.args[0]).meta.get("val")
-    if not isinstance(value, torch.Tensor) or not isinstance(source, torch.Tensor):
-        return None
-    ones = [isinstance(size, int) and size == 1 for size in value.shape]
-    kept = [size for size, one in zip(value.shape, ones, strict=True) if not one]
-    known_equal = CompileEnvironment.current().known_equal
-    # Only inserted singletons: [tile_m] -> [tile_m, 1]
-    if (
-        not any(ones)
-        or len(kept) != source.ndim
-        or not all(map(known_equal, kept, source.shape))
-    ):
-        return None
-    return [None if one else slice(None) for one in ones]
+def _bit_view(node: Node) -> bool:
+    """Whether ``node`` reads fp32 values as int32 words or back
+    (``x.view(torch.int32)``: the exponent of a power-of-two scale)."""
+    if node.op != "call_function" or node.target is not torch.ops.aten.view.dtype:
+        return False
+    source = node.args[0]
+    assert isinstance(source, torch.fx.Node)
+    return {source.meta["val"].dtype, node.meta["val"].dtype} == {
+        torch.float32,
+        torch.int32,
+    }
 
 
 def _uniform_input(node: Node) -> bool:
@@ -6799,6 +6851,8 @@ class _Matcher:
         self.scalar_loads: dict[Node, Access] = {}
         self.uniform_values: dict[Node, None] = {}
         self.aux_indices: dict[Node, sympy.Expr] = {}
+        # The loops whose indices the recipe of a gather under match reads.
+        self.gather_loops: set[int] | None = None
         self.index_loads: dict[Node, tuple[sympy.Symbol, Access]] = {}
         self.index_values: dict[Node, tuple[sympy.Symbol, tuple[int, ...]]] = {}
         self.index_exprs: dict[Node, sympy.Expr] = {}
@@ -8048,6 +8102,11 @@ class _Matcher:
         dims = cast("tuple[Axis, ...]", value_dims)
         if any(axis.kind == AXIS_LEAD or axis.dynamic for axis in dims):
             raise _NotMine
+        for axis in dims:
+            if axis.kind in (AXIS_ROOT, AXIS_LOOP):
+                # (The rows are picked from the tile's index, and which of them
+                # exist is read off its extent.)
+                self.bound_coordinate_axis(axis.block_id)
         strides = [self.baked_stride(fake, dim) for dim in range(fake.ndim)]
         subscripts: list[Subscript] = []
         dim_strides: list[int] = []
@@ -8072,6 +8131,14 @@ class _Matcher:
                 if is_tile_subscript(index)
                 else None
             )
+            val = index.meta.get("val") if isinstance(index, torch.fx.Node) else None
+            if (
+                tile is not None
+                and isinstance(val, torch.Tensor)
+                and not self.env.known_equal(tile.offset, 0)
+            ):
+                # (Rows a constant away from the tile's: picked, like any.)
+                tile = None
             if tile is not None and self.canonical(tile.block_id) in (
                 *self.root_block_ids,
                 *self.loop_blocks,
@@ -8092,7 +8159,6 @@ class _Matcher:
                 continue
             if tile is not None:
                 raise _NotMine
-            val = index.meta.get("val") if isinstance(index, torch.fx.Node) else None
             if isinstance(val, torch.Tensor) and val.ndim == 1:
                 if (
                     gathered is not None
@@ -8119,14 +8185,18 @@ class _Matcher:
         if gathered is None or len(dim_strides) != len(dims):
             raise _NotMine
         entry, index_node = gathered
-        if len(dims) == 2 and (
-            dim_strides[1] != 1 or (dim_strides[0] * fake.dtype.itemsize) % 16
+        if (
+            is_load
+            and len(dims) == 2
+            and (dim_strides[1] != 1 or (dim_strides[0] * fake.dtype.itemsize) % 16)
         ):
-            # (The rows move as whole packets.)
+            # (The rows are read as whole packets.  They are stored as the strides
+            # allow: an image's channels element by element.)
             raise _NotMine
         side: list[Access] = []
         seen: set[Node] = set()
-        self.aux_dag(index_node, side, seen)
+        loops: set[int] = set()
+        self.gather_recipe(index_node, side, seen, loops)
         if mask is not None:
             if not isinstance(mask, torch.fx.Node):
                 raise _NotMine
@@ -8137,10 +8207,10 @@ class _Matcher:
                     mask_axes, start=len(dims) - len(mask_axes)
                 )
             ):
-                # (A mask along the columns would cut packets.)
+                # (A mask along the columns would cut a load's packets, and a store's
+                # guard is one of its rows.)
                 raise _NotMine
-            self.aux_dag(mask, side, seen)
-        loops: set[int] = set()
+            self.gather_recipe(mask, side, seen, loops)
         for access in side:
             loops |= access.loops
         for visited in seen:
@@ -8168,6 +8238,17 @@ class _Matcher:
         )
         self.mapped_accesses[node] = access
         return access
+
+    def gather_recipe(
+        self, node: Node, side: list[Access], seen: set[Node], loops: set[int]
+    ) -> None:
+        """``aux_dag`` of a gather's index or mask, which may also read the
+        indices of the loops around it: they join ``loops``."""
+        outer, self.gather_loops = self.gather_loops, loops
+        try:
+            self.aux_dag(node, side, seen)
+        finally:
+            self.gather_loops = outer
 
     def merged_view(self, node: Node) -> Node:
         """The only reader of load ``node``: a view that merges its leading
@@ -9138,7 +9219,6 @@ class _Matcher:
         """The vector leaves under ``node`` (through pointwise ops, views,
         ``_new_var`` and aliases), in input order, each once."""
         from ...language import memory_ops
-        from ...language import view_ops
 
         result: list[Node] = []
         seen: set[Node] = set()
@@ -9156,7 +9236,7 @@ class _Matcher:
             if current.op != "call_function" or _is_call(current, memory_ops.load):
                 return
             if (
-                _is_call(current, view_ops.subscript)
+                added_dims(current) is not None
                 or _is_call(current, torch.ops.aten.expand.default)
                 or _is_pointwise(current)
             ):
@@ -9193,7 +9273,6 @@ class _Matcher:
         Other register consumers evaluate vector side inputs in place.
         """
         from ...language import _tracing_ops
-        from ...language import view_ops
 
         pending = [node]
         seen: set[Node] = set()
@@ -9210,7 +9289,7 @@ class _Matcher:
                 if (
                     _is_pointwise(user)
                     or _is_swap_permute(user)
-                    or _is_call(user, view_ops.subscript)
+                    or added_dims(user) is not None
                     or _is_call(user, torch.ops.aten.expand.default)
                     or _is_call(user, _tracing_ops._new_var)
                     or _is_call(user, _tracing_ops._mask_to)
@@ -9267,7 +9346,6 @@ class _Matcher:
         from ...language import _tracing_ops
         from ...language import creation_ops
         from ...language import memory_ops
-        from ...language import view_ops
 
         if node in seen:
             return
@@ -9300,8 +9378,12 @@ class _Matcher:
             if loops and vecs is None:
                 # Operand passes can run ahead of the iteration they feed.
                 # Admit composed loop indices through the fragment recipe
-                # callers that provide a vector dependency list.
-                raise _NotMine
+                # callers that provide a vector dependency list, and for the
+                # rows a gather picks, whose recipe is evaluated at the
+                # iteration it is issued for (``_GatherEvaluator``).
+                if self.gather_loops is None:
+                    raise _NotMine
+                self.gather_loops.update(loops)
             self.aux_indices[node] = expr
             return
         if _is_call(node, torch.ops.aten.expand.default):
@@ -9360,7 +9442,11 @@ class _Matcher:
             self.shape_axes(node)
             return
         if _is_call(node, torch.ops.aten.scalar_tensor.default):
-            if not isinstance(node.args[0], (int, float)):
+            fill = node.args[0]
+            if isinstance(fill, torch.fx.Node):
+                # (A number the kernel was called with, or a size.)
+                self.aux_dag(fill, aux, seen, vecs)
+            elif not isinstance(fill, (int, float)):
                 raise _NotMine
             return
         if _is_call(node, torch.ops.aten.full.default):
@@ -9396,11 +9482,9 @@ class _Matcher:
             self.repeats[node] = repeat
             self.aux_dag(repeat[0], aux, seen, vecs)
             return
-        if _is_call(node, view_ops.subscript):
-            index = node.args[1] if len(node.args) > 1 else None
-            if not isinstance(index, (list, tuple)) or any(
-                item is not None and item != slice(None) for item in index
-            ):
+        index = added_dims(node)
+        if index is not None:
+            if any(item is not None and item != slice(None) for item in index):
                 raise _NotMine
             self.shape_axes(node)
             inner = self.resolve(cast("Node", node.args[0]))
@@ -9851,7 +9935,6 @@ class _Matcher:
         """The nodes consuming ``leaf``'s value, looked through the
         transparent nodes (``_new_var``, permutes, views, pointwise ops)."""
         from ...language import _tracing_ops
-        from ...language import view_ops
 
         consumers: list[Node] = []
         seen: set[Node] = set()
@@ -9871,7 +9954,7 @@ class _Matcher:
                     or _is_call(user, _tracing_ops._mask_to)
                     or user in self.aliases
                     or _is_swap_permute(user)
-                    or _is_call(user, view_ops.subscript)
+                    or added_dims(user) is not None
                     or _is_pointwise(user)
                 ):
                     stack.append(user)
@@ -9984,7 +10067,6 @@ class _Matcher:
         registered), and with ``products`` every dot does."""
         from ...language import _tracing_ops
         from ...language import memory_ops
-        from ...language import view_ops
 
         result: list[Node] = []
         seen: set[Node] = set()
@@ -10011,7 +10093,7 @@ class _Matcher:
                         result.append(current)
                 return
             if (
-                _is_call(current, view_ops.subscript)
+                added_dims(current) is not None
                 or _is_swap_permute(current)
                 or _is_pointwise(current)
                 or _is_call(current, _tracing_ops._new_var)
@@ -10048,7 +10130,6 @@ class _Matcher:
         every use of those values is a dot operand read through an odd number of
         permutes (None: one is not)."""
         from ...language import _tracing_ops
-        from ...language import view_ops
 
         parities: list[bool] = []
         partners: set[Node] = set()
@@ -10068,7 +10149,7 @@ class _Matcher:
                 elif (
                     _is_call(user, _tracing_ops._new_var)
                     or _is_call(user, _tracing_ops._mask_to)
-                    or _is_call(user, view_ops.subscript)
+                    or added_dims(user) is not None
                     or _is_pointwise(user)
                 ):
                     others = [
@@ -10107,7 +10188,6 @@ class _Matcher:
         ``skip`` names users that read nothing (a loop's own carry
         placeholder and phi when ``node`` is the loop)."""
         from ...language import _tracing_ops
-        from ...language import view_ops
 
         stack = [leaf]
         seen: set[Node] = set()
@@ -10135,7 +10215,7 @@ class _Matcher:
                     continue
                 if (
                     _is_swap_permute(user)
-                    or _is_call(user, view_ops.subscript)
+                    or added_dims(user) is not None
                     or _is_call(user, torch.ops.aten.expand.default)
                     or _is_pointwise(user)
                 ):
@@ -10151,6 +10231,21 @@ class _Matcher:
             return None
         return program if self.key_baked_metadata() else None
 
+    def host_picks_layout(self, fake: torch.Tensor) -> bool:
+        """Whether a call may give ``fake`` other strides than the trace has, as in::
+
+            out = torch.empty([m, n]) if rows else torch.empty([n, m]).T
+
+        An address made of them, ``out.iterator.toint() + md_a1 * 2 + md_a2 *
+        2048``, would store the other layout transposed. The same holds for a
+        clone of such a tensor, and for one that a call in the host code can lay
+        out anew. The layout of ``torch.empty_like(x)`` is also read at run time,
+        but follows from ``x``."""
+        layout: torch.Tensor | None = fake
+        while layout is not None and self.env.tensor_has_runtime_layout(layout):
+            layout = self.env.empty_like_template(layout)
+        return layout is None
+
     def key_baked_metadata(self) -> bool:
         """Key the binding by the input strides and sizes the matched
         program bakes in that no binding fact covers; False when one of them
@@ -10158,13 +10253,18 @@ class _Matcher:
 
         A runtime extent keys no exact input metadata (the DAG heuristic's
         ``seed_specialization_facts``): a stride the program bakes in must
-        be one every call has (``known_stride``).  An input's stride becomes
+        be one every call has (``known_stride``), and none of a layout that the
+        host code picks (``host_picks_layout``).  An input's stride becomes
         one by specializing it, as ``hl.specialize(x.stride(d))`` in the
         kernel would: the binding is then keyed by it and a call with
         another layout binds anew.  A size the program bakes in, likewise."""
         from torch._dynamo.source import TensorProperty
         from torch._dynamo.source import TensorPropertySource
 
+        if any(
+            self.host_picks_layout(fake) for fake, _ in self.unkeyed_strides.values()
+        ):
+            return False
         if (self.hinted_metadata or self.unkeyed_sizes) and not self.mapped_rows:
             # (Only the programs with row-mapped accesses bake in a runtime
             # size or a stride over one so far.)
@@ -10180,7 +10280,7 @@ class _Matcher:
         sources = []
         for fake, dim in self.unkeyed_strides.values():
             source = self.env.tensor_input_source(fake)
-            if source is None or self.env.tensor_has_runtime_layout(fake):
+            if source is None:
                 return False
             sources.append(TensorPropertySource(source, TensorProperty.STRIDE, dim))
         if any(
@@ -10221,6 +10321,15 @@ class _Matcher:
         from .cute_mma import analyze_cute_mma_node
 
         graphs = self.graphs
+        self.aliases.update(
+            # (``x.view(torch.int32)`` traces as the view and its alias, and
+            # ``v[:, None]`` of a computed value slices the whole dim first.)
+            (node, cast("Node", node.args[0]))
+            for graph in graphs
+            for target in (torch.ops.aten.alias.default, torch.ops.aten.slice.Tensor)
+            for node in graph.graph.find_nodes(op="call_function", target=target)
+            if target is torch.ops.aten.alias.default or _is_whole_slice(node)
+        )
         roots = [graph for graph in graphs if isinstance(graph, RootGraphInfo)]
         loops = [
             graph
@@ -10523,14 +10632,20 @@ class _Matcher:
         # A tensor the program both loads and stores (through any name or
         # view: by storage) is not staged: its tiles and side loads would
         # be read ahead of the stores.
+        # A computed host subscript can have synthetic storage even
+        # when the launch returns a view. Check every possible owner on
+        # both sides before prefetching a read ahead of a snapshot.
         stored = {
-            _storage(store.access) for store in (*program.stores, *program.vec_stores)
+            storage
+            for store in (*program.stores, *program.vec_stores)
+            for storage in self.env.tensor_storage_alternatives(store.access.fake)
         }
         if any(
-            not _is_call(access.node, memory_ops.store) and _storage(access) in stored
+            not _is_call(access.node, memory_ops.store)
+            and not stored.isdisjoint(self.env.tensor_storage_alternatives(access.fake))
             for access in program.accesses
         ) or any(
-            StorageWeakRef(fake.untyped_storage()) in stored
+            not stored.isdisjoint(self.env.tensor_storage_alternatives(fake))
             for fake, _name in program.side_tensors
         ):
             raise _NotMine
@@ -11380,7 +11495,6 @@ class _Matcher:
         """The scalar / vector loads under a vector value beside its vector
         leaves."""
         from ...language import memory_ops
-        from ...language import view_ops
 
         aux: list[Access] = []
         seen: set[Node] = set()
@@ -11393,7 +11507,7 @@ class _Matcher:
             if _is_call(current, memory_ops.load):
                 return
             if not (
-                _is_call(current, view_ops.subscript)
+                added_dims(current) is not None
                 or _is_call(current, torch.ops.aten.expand.default)
                 or _is_pointwise(current)
             ):
@@ -11730,7 +11844,6 @@ class _Matcher:
         """The permute parity between ``node`` and one of its sources (the
         path is unique: pointwise DAGs are trees over their sources)."""
         from ...language import _tracing_ops
-        from ...language import view_ops
 
         def visit(current: Node, parity: bool) -> bool | None:
             if current is source:
@@ -11745,7 +11858,7 @@ class _Matcher:
                 return None
             if _is_swap_permute(current):
                 parity = not parity
-            elif not (_is_call(current, view_ops.subscript) or _is_pointwise(current)):
+            elif not (added_dims(current) is not None or _is_pointwise(current)):
                 return None
             for inp in _node_inputs(current):
                 result = visit(inp, parity)
@@ -11763,7 +11876,6 @@ class _Matcher:
         inputs with no source go through ``aux_dag``; the program's vectors
         among them to ``vecs``)."""
         from ...language import memory_ops
-        from ...language import view_ops
 
         aux: list[Access] = []
         seen: set[Node] = set()
@@ -11776,7 +11888,7 @@ class _Matcher:
             if _is_call(current, memory_ops.load):
                 return
             if not (
-                _is_call(current, view_ops.subscript)
+                added_dims(current) is not None
                 or _is_swap_permute(current)
                 or _is_pointwise(current)
             ):
@@ -11844,7 +11956,7 @@ class _Matcher:
             if vec is None:
                 raise _NotMine
             return VecStore(access=access, value=value, vec=vec, loop=loop)
-        if len(access.tile_dims) != 2 or access.dtype not in _STORE_DTYPES:
+        if len(access.tile_dims) != 2 or access.dtype not in _FRAGMENT_STORE_DTYPES:
             raise _NotMine
         vecs: list[Node] = []
         leaf, swap, _aux = self.frag_value(value, vecs)
@@ -12274,8 +12386,12 @@ def element_store(store: Store) -> bool:
     instruction 32 consecutive elements of one row (``WarpMmaDagEmitter.
     emit_element_store``), where the tile fits (``plan_mma_dag``). Window attention's 49 x 49 bf16 scores (98-byte
     rows), 4096 matrices on 64x64 tiles: 29.0 us with the fragment stores,
-    6.5 us without any store."""
+    6.5 us without any store.
+
+    An fp8 store into rows of whole 16-byte packets goes the same way, as
+    packets: its fragment pairs would store two bytes per lane."""
     access = store.access
+    fp8 = access.dtype == torch.float8_e4m3fn
     return (
         store.region == "epilogue"
         and not store.swap
@@ -12283,9 +12399,20 @@ def element_store(store: Store) -> bool:
         and access.index_map is None
         and len(access.tile_dims) == 2
         and access.tile_dim_strides[1] == 1
-        and access.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and (fp8 or access.dtype in (torch.bfloat16, torch.float16, torch.float32))
         and not access.windows
-        and contiguous_granule_bytes(access) == access.dtype.itemsize
+        and contiguous_granule_bytes(access) == (16 if fp8 else access.dtype.itemsize)
+    )
+
+
+def packet_store(env: CompileEnvironment, store: Store, cols: int) -> bool:
+    """Whether the ``cols``-wide rows of an ``element_store`` are written as
+    16-byte packets: from an aligned base, a whole number per row."""
+    from .memory_ops import cute_tensor_base_is_aligned
+
+    access = store.access
+    return cols * access.dtype.itemsize % 16 == 0 and cute_tensor_base_is_aligned(
+        env, access.fake, 16, symbolic_sizes=True
     )
 
 
@@ -13886,6 +14013,10 @@ def plan_mma_dag(graphs: Sequence[GraphInfo], config: object) -> MmaDagPlan | No
         for store in program.stores
         if store_mode in (MMA_DAG_STORE_STAGED, MMA_DAG_STORE_TMA)
         and element_store(store)
+        and (
+            store.access.dtype.itemsize != 1
+            or packet_store(env, store, sizes[store.access.tile_dims[1].index])
+        )
     )
     if element_stores and facts.smem_capacity:
         # The staging tiles take shared memory the estimate does not charge
@@ -14193,10 +14324,8 @@ def mma_dag_aux_rings(plan: MmaDagPlan) -> tuple[dict[int, AuxRing], int]:
     for loop in program.loops:
         if not loop.innermost:
             continue
-        # The emitter's ring (an operand whose source the packets cannot
-        # stage takes the synchronous route and stages nothing): the aux
-        # copies ride its issues.
-        if not (plan.ring_operands(loop.index) or plan.ring_derived(loop.index)):
+        # The aux copies ride the issues of the emitter's ring.
+        if not plan.has_async_tiles(loop.index):
             continue
         ring = mma_dag_aux_ring(
             env, program, loop, plan.sizes, plan.threads, plan.stages

@@ -159,6 +159,17 @@ def runtime_lane_expr(index_type: str) -> str:
     )
 
 
+_RUNTIME_LANES = {
+    ast.dump(ast.parse(runtime_lane_expr(index_type), mode="eval").body): index_type
+    for index_type in ("cutlass.Int32", "cutlass.Int64")
+}
+
+
+def runtime_lane_type(lane: ast.AST) -> str | None:
+    """The index type of ``lane``, a :func:`runtime_lane_expr` (None: it is none)."""
+    return _RUNTIME_LANES.get(ast.dump(lane))
+
+
 def int_keyword(call: ast.Call, name: str) -> int | None:
     """The literal ``int`` value of keyword ``name`` of ``call``, else None."""
     for keyword in call.keywords:
@@ -179,6 +190,25 @@ def integer_bounds(dtype: str) -> tuple[int, int] | None:
     bits = int(match.group(2))
     lowest = 0 if match.group(1) == "Uint" else -(1 << (bits - 1))
     return lowest, lowest + (1 << bits) - 1
+
+
+# How the generated code combines two values in the warp reductions that CuTe has no
+# function for. ``direct_reduction_op`` reads what these wrote.
+DIRECT_COMBINES = {
+    "min": "_cute_nan_min",
+    "prod": "lambda a, b: (a * b)",
+    "any": "lambda a, b: (a | b)",
+}
+_DIRECT_OPS = {
+    ast.unparse(ast.parse(combine, mode="eval")): op
+    for op, combine in DIRECT_COMBINES.items()
+}
+
+
+def direct_reduction_op(combine: ast.expr) -> str | None:
+    """The reduction of ``cute.arch.warp_reduction(x, combine)``, or None for a
+    combine that is not one of ``DIRECT_COMBINES``."""
+    return _DIRECT_OPS.get(ast.unparse(combine))
 
 
 def extremum_identity(dtype: str, maximum: bool) -> str | None:

@@ -548,6 +548,41 @@ def test_cdna_tunables_follow_the_spec_device(start: int) -> None:
         _compat._amd_base_arch_for_index.cache_clear()
 
 
+def test_grid_floors_follow_the_bound_nvidia_gpu() -> None:
+    def props(device):
+        idx = device.index if isinstance(device, torch.device) else device
+        return SimpleNamespace(multi_processor_count=(128, 148, 148)[idx])
+
+    with (
+        cpu_render_target(),
+        patch.object(torch.version, "hip", None),
+        patch.object(torch.cuda, "is_available", return_value=True),
+        patch.object(torch.cuda, "device_count", return_value=3),
+        patch.object(torch.cuda, "current_device", return_value=0) as current,
+        patch.object(torch.cuda, "get_device_properties", side_effect=props),
+        patch("helion.autotuner.config_spec.device_num_sm", _compat.device_num_sm),
+        patch("helion.runtime.kernel.target_device_capability", return_value=(10, 0)),
+    ):
+        implicit = torch.device("cuda")
+        for target, minimum in ((implicit, 32), (torch.device("cuda", 1), 16)):
+            current.return_value = 0
+            spec = ConfigSpec(
+                backend=TritonBackend(),
+                device=target,
+                target_device_capability=(10, 0),
+                num_sm=120,
+            )
+            current.return_value = 1 if minimum == 32 else 0
+            grid = BlockSizeSpec(block_id=0, size_hint=262145)
+            spec.grid_block_ids.append(0)
+            spec.block_sizes.append(grid)
+            spec.raise_grid_block_minimums()
+            assert grid.autotuner_min == minimum
+            assert spec.grid_needs_device_key()
+            with patch("helion.autotuner.config_spec.device_num_sm", return_value=148):
+                assert not spec.grid_needs_device_key()
+
+
 @pytest.mark.parametrize("implicit", [False, True])
 def test_same_arch_partitions_and_indexless_spec(implicit: bool) -> None:
     def props(device):

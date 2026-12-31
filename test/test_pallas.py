@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import gc
 import math
 import os
 import re
+import sys
+import types
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Callable
@@ -70,6 +73,8 @@ _geglu_pallas_example = import_example("geglu")._geglu_pallas
 _swiglu_fwd_pallas_example = import_example("swiglu")._swiglu_fwd_pallas
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from helion.autotuner.base_search import PopulationBasedSearch
     from helion.autotuner.base_search import PopulationMember
 
@@ -3516,18 +3521,9 @@ class TestPallas(TestCase):
                 # Two tiles cover [4, 12), and each reports a count of two.
                 torch.testing.assert_close(out, torch.full_like(out, 4.0))
 
-    @unittest.expectedFailure  # KNOWN_GAPS.md: pallas-nested-dma-scratch-binds-outer
-    def test_fori_loop_nested_same_tensor_scratch_miscompiles(self) -> None:
-        """Nested fori_loops that scratch-route the same tensor miscompile.
-
-        ``out`` is DMA-routed by both the outer ``tile_m`` loop (full row) and
-        the inner ``tile_n`` loop (column slice).  The inner RMW's load/store
-        bind to the *first* matching scratch (the outer loop's) via
-        ``_find_dma_scratch_loop``, while its DMA uses the inner loop's scratch,
-        so each inner iteration adds to the whole-row buffer -- producing a wrong
-        result (x + 5 instead of x + 3) with no error.  See ``KNOWN_GAPS.md``,
-        ``pallas-nested-dma-scratch-binds-outer``.
-        """
+    @parametrize("loop_type", ["fori_loop", "emit_pipeline"])
+    def test_nested_same_tensor_scratch(self, loop_type: str) -> None:
+        """The inner update must read and change only the selected columns."""
 
         @helion.kernel(backend="pallas", static_shapes=True)
         def nested_same_output(x: torch.Tensor) -> torch.Tensor:
@@ -3545,7 +3541,7 @@ class TestPallas(TestCase):
             nested_same_output,
             (x,),
             block_sizes=[128, 128],
-            pallas_loop_type="fori_loop",
+            pallas_loop_type=loop_type,
         )
         torch.testing.assert_close(out, x + 3.0)
 
@@ -3734,6 +3730,46 @@ class TestPallas(TestCase):
         )
         self.assertNotIn("in_specs=", code_sib)
         torch.testing.assert_close(out_sib, (x * 2.0).sum(-1), rtol=0.0, atol=0.0)
+
+    @parametrize("loop_type", ["fori_loop", "emit_pipeline"])
+    def test_loop_shares_windows_with_conditional_accesses(
+        self, loop_type: str
+    ) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def publish(
+            x: torch.Tensor,
+            out: torch.Tensor,
+            y: torch.Tensor,
+            flag: int,
+            read_first: hl.constexpr,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            for tm in hl.tile(out.size(0)):
+                for tn in hl.tile(out.size(1)):
+                    if read_first:
+                        if flag > 0:
+                            y[tm, tn] = out[tm, tn] * 2.0
+                        out[tm, tn] = x[tm, tn]
+                    else:
+                        y[tm, tn] = out[tm, tn] + x[tm, tn]
+                        if flag > 0:
+                            out[tm, tn] = y[tm, tn] + 1.0
+            return out, y
+
+        for read_first in (True, False):
+            out = torch.full((128, 256), 3.0, device=DEVICE)
+            x = torch.full_like(out, 5.0)
+            _, (result, saved) = code_and_output(
+                publish,
+                (x, out, torch.zeros_like(x), 1, read_first),
+                block_sizes=[128, 128],
+                pallas_loop_type=loop_type,
+            )
+            torch.testing.assert_close(
+                result, torch.full_like(result, 5 if read_first else 9)
+            )
+            torch.testing.assert_close(
+                saved, torch.full_like(saved, 6 if read_first else 8)
+            )
 
     def test_emit_pipeline_branch_read_write(self) -> None:
         """If-branch loads before a store exclude out_specs, while loads after
@@ -3988,9 +4024,9 @@ class TestPallas(TestCase):
                 torch.testing.assert_close(result, expected)
                 self.assertIn("one_hot", code)
                 self.assertIn("jnp.triu", code)
-                self.assertIn("jnp.eye", code)
+                self.assertIn("row_to_lane", code)
                 self.assertIn("jnp.swapaxes", code)
-                self.assertIn("jnp.ones_like", code)
+                self.assertIn("bitcast_convert_type", code)
                 self.assertIn("jnp.where", code)
                 self.assertIn("dot_general", code)
 
@@ -10139,6 +10175,144 @@ class TestPallas(TestCase):
         ref = _cumsum_broadcast_ref(a, b, block_k=128)
         torch.testing.assert_close(result, ref, rtol=1e-2, atol=1e-2)
 
+    def test_pre_broadcast_keeps_an_implicit_trailing_dimension(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def scan(x: torch.Tensor, mixed: hl.constexpr) -> torch.Tensor:
+            out = torch.empty((x.size(0), 8, 8), device=x.device, dtype=x.dtype)
+            for b in hl.tile(x.size(0)):
+                running = hl.zeros([b, 8], dtype=torch.float32)
+                acc = hl.zeros([b, 8, 8], dtype=torch.float32)
+                for k in hl.tile(x.size(2)):
+                    running = running + x[b, :, k].sum(-1)
+                    if mixed:
+                        acc = acc + running[:, :, None]
+                    else:
+                        acc = acc + running[:, None]
+                out[b, :, :] = acc + running[:, None]
+            return out
+
+        x = (
+            torch.arange(8, device=DEVICE, dtype=torch.float32)[None, :, None]
+            .expand(8, 8, 256)
+            .contiguous()
+        )
+        acc = x[:, :, :128].sum(-1) + x.sum(-1)
+        for mixed in (False, True):
+            expected = (acc[:, :, None] if mixed else acc[:, None]) + x.sum(-1)[:, None]
+            for pre in (False, True):
+                code, result = code_and_output(
+                    scan,
+                    (x, mixed),
+                    block_sizes=[8, 128],
+                    pallas_loop_type="emit_pipeline",
+                    pallas_pre_broadcast=pre,
+                )
+                if mixed and pre:
+                    self.assertIn("((8, 8, 128), 'jnp.float32', 'vmem')", code)
+                else:
+                    self.assertIn("running[:, None, :]", code)
+                torch.testing.assert_close(result, expected.expand_as(result))
+
+    def test_pre_broadcast_mixed_subscripts_with_a_later_carry(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def scan(
+            x: torch.Tensor, unit: hl.constexpr, stepped: hl.constexpr
+        ) -> torch.Tensor:
+            out = torch.empty((x.size(0), 8, 8), device=x.device, dtype=x.dtype)
+            for b in hl.tile(x.size(0)):
+                if unit:
+                    running = hl.zeros([b, 1], dtype=torch.float32)
+                else:
+                    running = hl.zeros([b, 8], dtype=torch.float32)
+                acc = hl.zeros([b, 8, 8], dtype=torch.float32)
+                for k in hl.tile(x.size(2)):
+                    if unit:
+                        running = running + 1.0
+                    else:
+                        running = running + x[b, :, k].sum(-1)
+                    acc = acc + running[:, :, None] + running[:, None]
+                if stepped:
+                    for _col in hl.grid(0, 4, 2):
+                        running = running + 1.0
+                else:
+                    for _col in hl.tile(x.size(2)):
+                        running = running + 1.0
+                out[b, :, :] = acc + running[:, None]
+            return out
+
+        x = torch.ones(8, 8, 256, device=DEVICE)
+        for unit, stepped in ((False, False), (True, False), (True, True)):
+            with self.subTest(unit=unit, stepped=stepped):
+                code, actual = code_and_output(
+                    scan,
+                    (x, unit, stepped),
+                    block_sizes=[8, 128] if stepped else [8, 128, 128],
+                    pallas_loop_type="fori_loop",
+                    pallas_pre_broadcast=True,
+                )
+                step = 1 if unit else 128
+                torch.testing.assert_close(
+                    actual, torch.full_like(actual, 8 * step + 2)
+                )
+
+    def test_pre_broadcast_mixed_subscripts_in_one_loop(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def scan(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty((x.size(0), 8, 8), device=x.device, dtype=x.dtype)
+            for b in hl.tile(x.size(0)):
+                running = hl.zeros([b, 8], dtype=torch.float32)
+                acc = hl.zeros([b, 8, 8], dtype=torch.float32)
+                for k in hl.tile(x.size(2)):
+                    running = running + x[b, :, k].sum(-1)
+                    acc = acc + running[:, :, None] + running[:, None]
+                out[b, :, :] = acc + running[:, :, None] + running[:, None]
+            return out
+
+        x = torch.randn(8, 8, 256, device=DEVICE)
+        code, result = code_and_output(
+            scan,
+            (x,),
+            block_sizes=[8, 128],
+            pallas_loop_type="fori_loop",
+            pallas_pre_broadcast=True,
+        )
+        self.assertIn("((8, 8, 128), 'jnp.float32', 'vmem')", code)
+        expected = x[:, :, :128].sum(-1) + 2 * x.sum(-1)
+        torch.testing.assert_close(
+            result, expected[:, :, None] + expected[:, None], atol=1e-4, rtol=1e-4
+        )
+
+    def test_pre_broadcast_preserves_earlier_unit_axis(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def scan(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty((x.size(0), 3, 2, 128), device=x.device, dtype=x.dtype)
+            for b in hl.tile(x.size(0)):
+                running = hl.zeros([b, 2], dtype=torch.float32)
+                acc = hl.zeros([b, 3, 2, 128], dtype=torch.float32)
+                for k in hl.tile(x.size(2)):
+                    running = running + x[b, :, k].sum(-1)
+                    acc = acc + running[:, None, :, None]
+                out[b, :, :, :] = acc + running[:, None, :, None]
+            return out
+
+        x = torch.randn(8, 2, 256, device=DEVICE)
+        for mode in ("fori_loop", "emit_pipeline"):
+            code, result = code_and_output(
+                scan,
+                (x,),
+                block_sizes=[8, 128],
+                pallas_loop_type=mode,
+                pallas_pre_broadcast=True,
+            )
+            self.assertIn("((8, 2, 128), 'jnp.float32', 'vmem')", code)
+            expected = x[:, :, :128].sum(-1) + 2 * x.sum(-1)
+            torch.testing.assert_close(
+                result,
+                expected[:, None, :, None].expand_as(result),
+                atol=1e-4,
+                rtol=1e-4,
+            )
+
     def test_pre_broadcast_double_outer_use(self) -> None:
         """Pre-broadcast value used twice via [:, :, None] in the outer scope.
 
@@ -11021,13 +11195,14 @@ class TestPallasIndirectGather(TestCase):
         return gather
 
     @parametrize("static_shapes", (True, False))
-    def test_gather_fp32_uses_highest_precision(self, static_shapes: bool) -> None:
+    def test_gather_fp32_projects_exact_fields(self, static_shapes: bool) -> None:
         gather = self._gather_2d_kernel(static_shapes=static_shapes)
         table = torch.randn(16, 64, device=DEVICE, dtype=torch.float32)
         indices = torch.randint(0, 16, (256,), device=DEVICE, dtype=torch.int32)
         code, result = code_and_output(gather, (indices, table), block_sizes=[128, 64])
         self.assertIn("one_hot", code)
-        self.assertIn("HIGHEST", code)
+        self.assertEqual(code.count("Precision.DEFAULT"), 3)
+        self.assertIn("bitcast_convert_type", code)
         if not static_shapes:
             self.assertIn(".shape[0]", code)
         ref = table.cpu()[indices.long().cpu()].to(device=DEVICE)
@@ -11040,12 +11215,190 @@ class TestPallasIndirectGather(TestCase):
         indices = torch.randint(0, 16, (256,), device=DEVICE, dtype=torch.int32)
         code, result = code_and_output(gather, (indices, table), block_sizes=[128, 64])
         self.assertIn("one_hot", code)
-        self.assertNotIn("HIGHEST", code)
+        self.assertEqual(code.count("Precision.DEFAULT"), 2)
         self.assertNotIn("astype(jnp.float32)", code)
         if not static_shapes:
             self.assertIn(".shape[0]", code)
         ref = table.cpu()[indices.long().cpu()].to(device=DEVICE)
         torch.testing.assert_close(result, ref)
+
+    def test_one_hot_projection_preserves_nonfinite_and_signed_zero(self) -> None:
+        gather = self._gather_2d_kernel()
+        # Row 7 is never read. The earlier writer to row 8 loses a duplicate
+        # within the tile. Neither may affect any projected element.
+        indices = torch.arange(128, dtype=torch.int32)
+        indices[7] = 8
+        indices[9] = -119
+        for dtype in (torch.float32, torch.bfloat16, torch.float16):
+            with self.subTest(dtype=dtype):
+                table = torch.randn(128, 128, dtype=dtype)
+                table[7, 3] = table[8, 4] = float("nan")
+                table[7, 5] = table[8, 9] = float("inf")
+                table[9, 7] = -float("inf")
+                table[10, 1] = -0.0
+                table[11, 2] = torch.finfo(dtype).max
+                args = (indices.to(DEVICE), table.to(DEVICE))
+                gather_code, rows = code_and_output(
+                    gather, args, block_sizes=[128, 128]
+                )
+                scatter_code, stored = code_and_output(
+                    pallas_scatter_store, args[::-1], block_sizes=[128, 128]
+                )
+                if dtype == torch.float16:
+                    # Interpret mode accepts FP16 vector loads and stores.
+                    # Mosaic requires the bitcast on the refs themselves.
+                    for code, source in (
+                        (gather_code, "table"),
+                        (scatter_code, "values"),
+                    ):
+                        self.assertIn(f"{source}.bitcast(jnp.int16)[:, :]", code)
+                        self.assertIn("out.bitcast(jnp.int16)[:, :] =", code)
+                        self.assertNotIn("jnp.float16", code)
+                expected = table.clone()
+                expected[7].zero_()
+                for actual, ref in ((rows, table[indices.long()]), (stored, expected)):
+                    actual = actual.cpu()
+                    torch.testing.assert_close(
+                        actual, ref, equal_nan=True, rtol=0, atol=0
+                    )
+                    zeros = ref == 0
+                    self.assertTrue(
+                        torch.equal(actual[zeros].signbit(), ref[zeros].signbit())
+                    )
+
+    @skipIfPallasTpu("Exercises the CPU interpreter's partial pipeline transfers")
+    @parametrize("rows,cols", ((128, 129), (131, 255), (131, 128)))
+    def test_fp16_projection_partial_tiles(self, rows: int, cols: int) -> None:
+        # Neither kernel reads tile.end. The column tail affects both sides
+        # of the transfer. With a row tail alone, only the scatter inputs
+        # need padding since the output keeps its entire row axis resident.
+        bits = torch.arange(rows * cols, dtype=torch.int32).short().reshape(rows, cols)
+        table = bits.view(torch.float16)
+        indices = torch.arange(rows, dtype=torch.int32) - 1
+        gather = self._gather_2d_kernel(static_shapes=False)
+        _, gathered = code_and_output(gather, (indices, table), block_sizes=[128, 128])
+        _, stored = code_and_output(
+            pallas_scatter_store, (table, indices), block_sizes=[128, 128]
+        )
+
+        # The negative index must address the logical last row. A padded
+        # index of zero must not overwrite the real writer to row zero.
+        expected = torch.empty_like(bits)
+        expected[indices.long()] = bits
+        for actual, ref in ((gathered, bits[indices.long()]), (stored, expected)):
+            self.assertEqual(actual.dtype, torch.float16)
+            torch.testing.assert_close(actual.view(torch.int16), ref, check_stride=True)
+
+    @parametrize("integer_storage", (True, False))
+    def test_fp16_projection_odd_table_and_eight_row_windows(
+        self, integer_storage: bool
+    ) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def project(table, values, dst):
+            out = torch.empty_like(values)
+            for m, n in hl.tile(values.shape):
+                index = (m.index * 7 + 3) % table.size(0) - table.size(0)
+                out[m, n] = table[index, n]
+                dst[index, n] = values[m, n]
+            return out, dst
+
+        def upload(words):
+            if integer_storage:
+                return words.to(DEVICE).view(torch.float16)
+            return words.view(torch.float16).to(DEVICE)
+
+        # Include words that would be subnormals and NaNs in BF16.
+        bits = torch.arange(17 * 128, dtype=torch.int32).short().reshape(17, 128)
+        bits[1] = bits[0] + 0x7F80
+        bits[2, 0] = -32768
+        table = upload(bits)
+        values = upload(bits[:16].flip(0))
+        # The untouched row must survive the initial in-place copy too.
+        stored = bits[0].repeat(17, 1)
+        dst = upload(stored.clone())
+        indices = (torch.arange(16) * 7 + 3) % 17 - 17
+        expected = bits[indices]
+        stored[indices] = bits[:16].flip(0)
+        _, (out, result) = code_and_output(
+            project, (table, values, dst), block_sizes=[8, 128]
+        )
+        for actual, ref in ((out, expected), (result, stored)):
+            self.assertEqual(actual.dtype, torch.float16)
+            if integer_storage or actual.device.type == "cpu":
+                torch.testing.assert_close(actual.view(torch.int16).cpu(), ref)
+            else:
+                # A TPU FP16 transfer can canonicalize NaNs. Require the
+                # same NaN positions and exact bits everywhere else.
+                words = actual.cpu().view(torch.int16)
+                nan = ref.view(torch.float16).isnan()
+                torch.testing.assert_close(words.view(torch.float16).isnan(), nan)
+                torch.testing.assert_close(words[~nan], ref[~nan])
+
+    def test_fp16_projection_integer_storage(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def project(table, values, dst):
+            out = torch.empty_like(values)
+            for m, n in hl.tile(values.shape):
+                index = (m.index * 37 + 13) % values.size(0) - table.size(0)
+                out[m, n] = table[index, n]
+                dst[index, n] = values[m, n]
+            return out, dst
+
+        # Keep the underlying buffers integer from upload through readback.
+        # This isolates the kernel from any FP16 canonicalization by XLA.
+        # All 65,536 encodings cross both the odd byte and paired row layouts.
+        bits = torch.arange(513 * 128, dtype=torch.int32).short().reshape(513, 128)
+        values = bits[:512].flip(0)
+        dst = torch.full_like(bits, 0x7FFF)
+        indices = (torch.arange(512) * 37 + 13) % 512
+        expected = dst.clone()
+        expected[indices] = values
+        args = tuple(x.to(DEVICE).view(torch.float16) for x in (bits, values, dst))
+        _, (out, result) = code_and_output(project, args, block_sizes=[128, 128])
+        self.assertIs(result, args[2])
+        for actual, ref in ((out, bits[indices]), (result, expected)):
+            self.assertEqual(actual.dtype, torch.float16)
+            torch.testing.assert_close(actual.view(torch.int16).cpu(), ref)
+
+    def test_fp16_projection_scatter_into_a_padded_table(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def permute(table, rows):
+            for m, n in hl.tile(table.shape):
+                table[rows[m], n] = table[m, n]
+            return table
+
+        # The direct read pads the resident table to 32 rows. The scatter
+        # in this one program must still count backwards from 17.
+        table = torch.arange(17 * 128, dtype=torch.float32).reshape(17, 128).half()
+        rows = torch.arange(-1, -18, -1, dtype=torch.int32)
+        _, result = code_and_output(
+            permute, (table.clone().to(DEVICE), rows.to(DEVICE)), block_sizes=[32, 128]
+        )
+        self.assertTrue(torch.equal(result.cpu(), table.flip(0)))
+
+    def test_fp16_projection_keeps_masked_rows_in_place(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def copy_rows(table, indices, out):
+            for rows, cols in hl.tile([indices.size(0) - 1, table.size(1)]):
+                index = indices[rows]
+                out[index, cols] = table[index, cols]
+            return out
+
+        # The masked lane reads index zero. It must neither displace row
+        # zero's writer nor overwrite the original bits of the last row.
+        indices = torch.arange(128, dtype=torch.int32)
+        indices[-1] = 0
+        table = torch.full((128, 128), 1.25, dtype=torch.float16)
+        table[0, 0] = -0.0
+        initial = torch.full_like(table, -3.5)
+        initial[-1, 1] = -0.0
+        args = (table.to(DEVICE), indices.to(DEVICE), initial.clone().to(DEVICE))
+        _, result = code_and_output(copy_rows, args, block_sizes=[128, 128])
+        expected = table.clone()
+        expected[-1] = initial[-1]
+        self.assertTrue(
+            torch.equal(result.cpu().view(torch.int16), expected.view(torch.int16))
+        )
 
     @staticmethod
     def _state_args(
@@ -12145,11 +12498,39 @@ class TestPallasJaxFn(TestCase):
         self.assertEqual(result.shape, x.shape)
         self.assertTrue(bool(jnp.all(result == x + 1.0)))
 
+    @contextlib.contextmanager
+    def _standalone_module(self, code: str) -> Iterator[types.ModuleType]:
+        name = f"_precompiled_{self._testMethodName}"
+        module = types.ModuleType(name)
+        sys.modules[name] = module
+        try:
+            exec(compile(code, name, "exec"), module.__dict__)
+            yield module
+        finally:
+            sys.modules.pop(name, None)
+
+    def test_jax_standalone_preserves_unvisited_grid_panels(self) -> None:
+        jax, jnp = self._import_jax()
+
+        @helion.kernel(
+            backend="pallas", static_shapes=True, config=helion.Config(block_sizes=[])
+        )
+        def update(x: torch.Tensor) -> torch.Tensor:
+            for i in hl.grid(1, x.size(0), 2):
+                x[i, :, :] = x[i, :, :] + 1
+            return x
+
+        sample = torch.zeros(6, 8, 128, device=DEVICE)
+        code = update.bind((sample,)).to_code(
+            options=helion.OutputCodeOptions(allow_helion_deps=False, jax_fn=True)
+        )
+        with self._standalone_module(code) as module:
+            x = jnp.arange(sample.numel(), dtype=jnp.float32).reshape(sample.shape)
+            out = jax.block_until_ready(jax.jit(module.update)(x))
+            self.assertTrue(bool(jnp.all(out == x.at[1::2].add(1))))
+
     def test_jax_standalone_captures_inplace_scratch_and_output_only(self) -> None:
         """Metadata capture mirrors the launcher's output-only return contract."""
-        import sys
-        import types
-
         jax, jnp = self._import_jax()
 
         @helion.kernel(
@@ -12171,18 +12552,12 @@ class TestPallasJaxFn(TestCase):
                 jax_fn=True,
             )
         )
-        name = "precompiled_mixed_alias_test"
-        module = types.ModuleType(name)
-        sys.modules[name] = module
-        try:
-            exec(compile(code, name, "exec"), module.__dict__)
+        with self._standalone_module(code) as module:
             x = jnp.zeros((128, 128), dtype=jnp.float32)
             out = jax.block_until_ready(
                 jax.jit(module.mutate_and_scale)(x, jnp.empty_like(x))
             )
             self.assertTrue(bool(jnp.all(out == 2.0)))
-        finally:
-            sys.modules.pop(name, None)
 
 
 if __name__ == "__main__":

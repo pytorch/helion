@@ -23,6 +23,7 @@ read or write the name that the second assigns, or leave the list.
 from __future__ import annotations
 
 import ast
+from itertools import starmap
 from typing import NamedTuple
 
 from ..ast_extension import statement_from_string
@@ -117,11 +118,13 @@ def _shared(first: _Half, second: _Half) -> ast.stmt:
 def _pairs(statements: list[ast.stmt]) -> list[tuple[_Half, _Half]]:
     """The calls to share in one statement list, the earlier of a pair first."""
     found = []
+    halves = list(starmap(_half, enumerate(statements)))
+    if len(halves) - halves.count(None) < 2:
+        return found
     values = _Values()
     # The last call of each value that no call of the other function followed.
     waiting: dict[object, _Half] = {}
-    for index, statement in enumerate(statements):
-        half = _half(index, statement)
+    for index, (statement, half) in enumerate(zip(statements, halves, strict=True)):
         value = None if half is None else values.of(half.call.args[0])
         if half is not None and value is not None:
             key = value, tuple(ast.unparse(option) for option in half.call.keywords)

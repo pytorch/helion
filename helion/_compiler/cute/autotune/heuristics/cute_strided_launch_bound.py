@@ -89,6 +89,11 @@ class CuteStridedLaunchBoundHeuristic(AutotunerHeuristic):
     move to a bound of 2 already reached a bounded seed, and they stay
     within 2%.
 
+    Partial sums of int32 and int16 gain as those of floats do: over six
+    shapes on a B200, with and without a store of the slab, 40 twins ran
+    1.12 times as fast as their seeds (geometric mean, 0.88 to 2.60), and
+    1.10 times (0.89 to 2.14) in fp32 and bf16.
+
     Only where that was measured and the registers are known to be there:
 
     - a grid axis beside the tile.  With the tile as its one axis a narrow

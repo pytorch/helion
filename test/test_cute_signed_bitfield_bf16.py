@@ -488,6 +488,24 @@ def test_config_roundtrip_and_no_default_promotion():
     )
 
 
+def test_sm107_seeds_eight_lanes_over_shorter_packets():
+    spec = ConfigSpec(
+        backend=CuteBackend(),
+        target_device_capability=(10, 7),
+        num_sm=212,
+        device=torch.device("cpu"),
+    )
+    spec.cute_signed_bitfield_bf16_available = True
+    env = SimpleNamespace(config_spec=spec)
+    short = [Config(cute_vector_widths=[n]) for n in (2, 4)]
+    assert add_signed_bitfield_seeds(env, short) == short
+    seeds = [*short, Config(cute_vector_widths=[8])]
+    assert add_signed_bitfield_seeds(env, seeds) == [
+        *seeds,
+        Config(cute_vector_widths=[8], **{sb.KEY: True}),
+    ]
+
+
 @pytest.mark.parametrize("shift", range(8))
 def test_actual_rshift_operator_and_prims_cast(shift):
     case = _graph(shift, 8 - shift, identity=shift == 0, shift_only=shift != 0)

@@ -143,9 +143,10 @@ def _check_store_target(cg: CodegenInterface, node: Node) -> None:
     diagonal where eager writes the whole tile.  An axis takes the block of
     its tile, or of the dims a tensor index contributes as Helion's indexing
     shapes them (``out[c, idx[c]]``, ``out[c, c.index + 1]``; tensor indices
-    broadcast together give their dims once).  Not counted: full slices,
-    whose sharing of a reduction dim is beyond this check, and a block of one
-    element in the config being compiled, whose diagonal is the whole tile.
+    broadcast together give their dims once).  Slices get their coordinates
+    later: ``memory_ops._store_slice_loops`` sees which still share a lane
+    after the store rewrites. A block of one element in the config being
+    compiled needs no check, since its diagonal is the whole tile.
     Exempt: a value whose own shape repeats the block (checked on its own
     node), and the stores ``_codegen_cute_store_expand_broadcast_tile``
     lowers, whose ``expand`` value is broadcast along a tile of the block and

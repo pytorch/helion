@@ -37,6 +37,7 @@ from torch._dynamo.source import TensorPropertySource
 
 from ..._utils import next_power_of_2
 from ...autotuner.benchmark_provider import _SEARCHING_CANDIDATES
+from ...autotuner.benchmark_provider import _MultiShapeAutotuneArgs
 from ...language.atomic_ops import ATOMIC_OPS
 from ...runtime.cute.structural_policy import CuteStructuralPolicy
 from ...runtime.kernel import PreparedMetadataSpecializationExtractor
@@ -171,10 +172,24 @@ def record_host_structural_facts(
     )
     # ``tcgen05_split_k`` guards only the tcgen05 tile store with its
     # last-arriver check; the knob needs a body whose only side effect is
-    # that store.
-    config_spec.tcgen05.split_k_plain_body = host_function_has_plain_store_body(
-        host_function,
-        allowed_stores=config_spec.tcgen05.dual_b_allowed_stores,
+    # that store.  In a loop of the tile loop, a CTA that is done with a pass
+    # would write the next partial sum over one that is not added up yet.
+    # A staged epilogue stores outside the check. For
+    # ``acc - acc.mean(-1)[:, None]`` a CTA with only its part of the K sum
+    # would store, too:
+    #     tcgen05_st_p2 = tcgen05_st_acc2 - tcgen05_st_r0
+    #     cute.copy(tcgen05_tma_store_atom, ...)
+    # The values are wrong. With pid_type="flat" the launch never finishes:
+    # every CTA but the last releases its accumulator twice, after it has
+    # shared its part and in the epilogue:
+    #     tcgen05_acc_pipeline.consumer_release(tcgen05_acc_consumer_state)
+    tc = config_spec.tcgen05
+    tc.split_k_plain_body = (
+        not tc.staged_epilogue
+        and not tc.product_in_a_loop
+        and host_function_has_plain_store_body(
+            host_function, allowed_stores=tc.dual_b_allowed_stores
+        )
     )
     # Split K's partial tiles store through the flat-edge TMA path only
     # (``split_k_tiles_supported``).
@@ -370,10 +385,23 @@ def register_compiled(bound: BoundKernel[Any], config: Config) -> None:
     register_reduction_extent_specializations(bound, config)
 
 
-def begin_search(bound: BoundKernel[Any]) -> None:
+def begin_search(bound: BoundKernel[Any], args: Sequence[object]) -> None:
     """A search starts on ``bound``: forget the configs of the last one
-    (``register_outgrown_reduction_extents``)."""
-    cute_env_state(bound.env).searched_reduction_extents.clear()
+    (``register_outgrown_reduction_extents``).
+
+    A search over several inputs starts from the seeds of the first one, and
+    launches them on every other.  The seeds of a reduction of integers are known to
+    be right only for an input that matches
+    (``CuteStridedReductionHeuristic.strided_reduction``): such a search ranks the
+    seeds again without them, and the next search of ``bound`` alone with them."""
+    state = cute_env_state(bound.env)
+    state.searched_reduction_extents.clear()
+    first = args.cases[0][1] if isinstance(args, _MultiShapeAutotuneArgs) else None
+    if state.joint_search == (first is not None):
+        return
+    state.joint_search = first is not None
+    if bound.config_spec.cute_strided_integer_sites:
+        bound._rank_compiler_seeds_again(args if first is None else first)
 
 
 def render_record(bound: BoundKernel[Any], config: Config) -> object:

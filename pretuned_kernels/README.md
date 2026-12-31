@@ -29,6 +29,10 @@ merged Qwen3.5 layer (`qwen3_5_moe_tp4/qwen3_5_layer_tp4.py`) is timed against
 its two standalone kernels. The Inkling-2-Small kernels (`inkling2_small/`) run
 inside vLLM and have neither (see their README).
 
+[Apple M5 Max](m5/README.md) has a separate Metal sweep with 290 attention
+and packed linear cases, pinned configurations and PyTorch references. It
+runs on a physical Mac, not in the CUDA/ROCm dispatch matrix.
+
 ## File structure
 
 ```

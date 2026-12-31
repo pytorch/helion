@@ -193,6 +193,8 @@ def test_scalar_policy_helper_bits_and_memory_effects():
     from helion._compiler.cute.l2_policy import scalar_policy_load
 
     class Address:
+        alignment = 8
+
         def __init__(self, value):
             self.value = value
 

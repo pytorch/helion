@@ -349,9 +349,20 @@ def simulate_independent_fragment(
             return node
 
     tree = ast.parse(source)
+    # A host name that shadows a builtin puts the device function and
+    # its module constants together inside a definitions function.
+    definitions = next(
+        (
+            node.body
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name.startswith("_kernel_definitions")
+        ),
+        tree.body,
+    )
     function = next(
         node
-        for node in tree.body
+        for node in definitions
         if isinstance(node, ast.FunctionDef) and node.name.startswith("_helion_")
     )
     function.decorator_list = []
@@ -359,7 +370,7 @@ def simulate_independent_fragment(
     SerialElements().visit(function)
     constants = [
         node
-        for node in tree.body
+        for node in definitions
         if isinstance(node, ast.Assign)
         and all(isinstance(target, ast.Name) for target in node.targets)
     ]
@@ -400,6 +411,7 @@ def simulate_independent_fragment(
                         np.maximum(a, b) if propagate_nan else np.fmax(a, b)
                     ),
                     tanh=np.tanh,
+                    sqrt=np.sqrt,
                 ),
                 make_layout=lambda shape: shape,
                 assume=lambda value, *, divby: value,

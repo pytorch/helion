@@ -11,6 +11,7 @@ from .._compiler.fill_value import fill_value_ast
 from ..exc import NotInsideKernel
 from . import _decorators
 from .ref_tile import RefTile
+from .tile_ops import _EXPLICIT_BLOCK_SIZE
 
 if TYPE_CHECKING:
     import ast
@@ -110,6 +111,19 @@ def full(
         - :func:`~helion.language.arange`: For creating sequences
     """
     raise NotInsideKernel
+
+
+@_decorators.post_create_proxy(full)
+def _record_block_axes(
+    node: torch.fx.Node, shape: Sequence[object], *args: object
+) -> None:
+    # Only an explicit tile.block_size declares the entire block. Both
+    # full([tile]) and full(x[tile].shape) keep the tile's live extent.
+    node.meta["full_block_axes"] = tuple(
+        axis
+        for axis, dim in enumerate(shape)
+        if isinstance(dim, torch.SymInt) and getattr(dim, _EXPLICIT_BLOCK_SIZE, False)
+    )
 
 
 @_decorators.register_fake(full)

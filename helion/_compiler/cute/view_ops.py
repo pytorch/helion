@@ -583,6 +583,14 @@ def _depends_on_a_load_at_indices(node: torch.fx.Node) -> bool:
     return False
 
 
+def calls_are_checked(env: CompileEnvironment) -> bool:
+    """Whether every call of the generated code is checked for arguments that share
+    memory.  The standalone module of the ahead-of-time cache checks none, and a binding
+    that the cache has taken runs only what that module can hold."""
+    exported = env.per_call_facts_released and env.config_spec.unversioned_aot_code
+    return env.storage_facts_enforced and not exported
+
+
 def _no_call_is_asked(left: torch.Tensor, right: torch.Tensor) -> bool:
     """Whether two tensor arguments are proven disjoint in code that asks no
     call for its storage facts: never
@@ -1054,10 +1062,15 @@ def _split_leaf_expr(
     flat_index: str,
 ) -> ast.AST | None:
     """Resolve a shape-chain leaf at ``flat_index`` by re-reading its load."""
+    from ..device_ir import copied_tensor
+    from .cute_reshape import _resolve_shape_chain_expr
     from .memory_ops import cute_reindexed_scalar_load_expr
 
     if node.op != "call_function":
         return None
+    if (tile := copied_tensor(node)) is not None:
+        # A loop changes the tile, or the one that it is a view of.
+        return _resolve_shape_chain_expr(ctx, tile, flat_index, _split_leaf_expr)
     if node.target in _CAST_TARGETS:
         source = node.args[0]
         value = node.meta.get("val")
@@ -1085,7 +1098,7 @@ def _cast_reread(
     ``integer_to_float_expr``, and any other conversion by what the element
     is (``conversion_by_source_expr``: an int8 that holds -5 is 2**32 - 5 as
     a uint32, where the direct cast zero-extends it to 251; an fp8 element
-    through its fp32 value; a float to uint8 through int64; a float64 to an
+    through its fp32 value; a float to uint8 as through int64; a float64 to an
     fp8 dtype as eager rounds it).  An integer that becomes a float is converted
     by the first and everything else by the second: no element takes both.
     The re-read of a ``float8_e4m3fn`` element is its byte, as the load's
@@ -1243,6 +1256,11 @@ def _(state: CodegenState) -> list[ast.AST]:
     from .cute_reshape import _get_node_dim_local_coord
     from .cute_reshape import _get_tile_shape
     from .cute_reshape import _subtile_coord_expr
+    from .cute_reshape import _tile_smem_load
+    from .cute_reshape import _tile_smem_masks
+    from .cute_reshape import _tile_smem_storage
+    from .cute_reshape import _tile_smem_store
+    from .cute_reshape import _tile_smem_value
     from .cute_reshape import check_flattened_view_coord
     from .cute_reshape import resolve_cute_shape_chain_value_at
     from .indexing import CuteShapeChainView
@@ -1318,7 +1336,7 @@ def _(state: CodegenState) -> list[ast.AST]:
         src_flat,
         [lo_flat, hi_flat],
     )
-    dtype_str = env.backend.dtype_str(input_val.dtype)
+    dtype_str = _tile_smem_storage(input_val.dtype)
     smem_ptr = df.new_var("split_smem_ptr")
     smem = df.new_var("split_smem")
 
@@ -1340,11 +1358,20 @@ def _(state: CodegenState) -> list[ast.AST]:
         raise exc.BackendUnsupported(
             "cute", f"hl.split of an unresolved view chain: {input_node.name}"
         )
-    stage = statement_from_string(f"{smem}[{src_flat}] = {{_inp}}", _inp=staged)
-    reads = [
-        statement_from_string(f"{lo_var} = {smem}[{lo_flat}]"),
-        statement_from_string(f"{hi_var} = {smem}[{hi_flat}]"),
-    ]
+    stage = statement_from_string(
+        f"{smem}[{src_flat}] = {{_inp}}", _inp=_tile_smem_value(input_val.dtype, staged)
+    )
+    mask, read_mask = _tile_smem_masks(cg, src_flat, out_flat_base)
+    (stage,) = _tile_smem_store(mask, [stage])
+    reads = []
+    for var, index in ((lo_var, lo_flat), (hi_var, hi_flat)):
+        read = _tile_smem_load(
+            read_mask,
+            dtype_str,
+            f"{smem}[{index}]",
+            predicate=input_val.dtype is torch.bool,
+        )
+        reads.append(statement_from_string(f"{var} = {read}"))
     if verified:
         # The check proved, over every thread and lane iteration, that each
         # slot read was staged in the same iteration ahead of the barrier;

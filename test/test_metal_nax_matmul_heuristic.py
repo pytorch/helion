@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     import helion
 
 # Metal codegen only: other backends' CPU lanes skip the module.
-pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["metal"])]
+pytestmark = [pytest.mark.cpu_only, pytest.mark.m5, skipUnlessBackends(["metal"])]
 
 BF16 = torch.bfloat16
 

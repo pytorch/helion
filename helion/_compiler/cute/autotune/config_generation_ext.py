@@ -1826,14 +1826,23 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
             flat_config[prefetch[0][0]] = 0
 
     def _repair_reduction_pipeline_depth(self, flat_config: FlatConfig) -> None:
-        """Keep inactive ring coordinates at the existing two-slot default."""
+        """Keep the coordinates of an inactive ring (its depth, and where
+        it keeps the rows' own values) at their defaults, and that of the
+        loads that a resident row repeats where no row is resident."""
         layout = self.generation._key_to_flat_indices
-        depth = layout.get("cute_reduction_pipeline_depth")
         schedule = layout.get("cute_reduction_schedule")
-        if depth is None or schedule is None:
+        if schedule is None or flat_config[schedule[0][0]] == "pipelined":
             return
-        if flat_config[schedule[0][0]] != "pipelined":
-            flat_config[depth[0][0]] = 2
+        for key, default, schedules in (
+            ("cute_reduction_pipeline_depth", 2, ("scalar", "resident")),
+            ("cute_reduction_row_values", "stage", ("scalar", "resident")),
+            ("cute_reduction_repeated_loads", "row", ("scalar",)),
+        ):
+            if (
+                flat_config[schedule[0][0]] in schedules
+                and (indices := layout.get(key)) is not None
+            ):
+                flat_config[indices[0][0]] = default
 
     def _repair_reduction_sequence(self, flat_config: FlatConfig) -> None:
         """Run a threaded reduction sequence ``scalar`` where no tile of

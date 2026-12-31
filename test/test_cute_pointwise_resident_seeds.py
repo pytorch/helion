@@ -121,6 +121,47 @@ def test_equal_streams_have_no_resident_variant() -> None:
         assert _resident_input_eviction_policies(bound.env) is None
 
 
+def test_sm107_streamed_binary_default_keeps_the_reference_scalar() -> None:
+    args = tuple(torch.empty((16384, 8192), dtype=torch.bfloat16) for _ in range(2))
+    kernel = helion.kernel(_two_streams, backend="cute", static_shapes=True)
+    bound = cpu_bind(kernel, args, capability=(10, 7))
+    spec = bound.config_spec
+    default = spec.default_config()
+    assert spec.compiler_default_config in spec.compiler_seed_configs
+    assert _geometry(default) == ((32, 256), (32, 8))
+    assert default.config["cute_vector_widths"] == [1, 8]
+    assert default.config["loop_orders"] == [[1, 0]]
+    assert default.config["load_eviction_policies"] == ["l1_l2_last"] * 2
+    assert spec.autotune_reference_config().config["cute_vector_widths"] == [1, 1]
+    code = bound.to_code(default)
+    assert code.count("_cute_load_l1_l2_evict_last(") == 2
+    assert "_cute_store_u16_vec(" in code
+
+
+@pytest.mark.parametrize(
+    "case", ["sm103", "dynamic", "small", "ragged", "broadcast", "unaligned"]
+)
+def test_streamed_binary_default_requires_aligned_full_tiles_on_sm107(
+    case: str,
+) -> None:
+    rows, cols = (64, 512) if case == "small" else (16384, 8192)
+    if case == "ragged":
+        cols += 8
+    x = torch.empty((rows, cols), dtype=torch.bfloat16)
+    if case == "broadcast":
+        y = torch.empty((1, cols), dtype=x.dtype).expand_as(x)
+    elif case == "unaligned":
+        y = torch.empty(x.numel() + 1, dtype=x.dtype)[1:].view_as(x)
+    else:
+        y = torch.empty_like(x)
+    kernel = helion.kernel(
+        _two_streams, backend="cute", static_shapes=case != "dynamic"
+    )
+    capability = (10, 3) if case == "sm103" else (10, 7)
+    spec = cpu_bind(kernel, (x, y), capability=capability).config_spec
+    assert spec.compiler_default_config is None
+
+
 def test_reversed_root_loop_order_lists_the_last_axis_first() -> None:
     bound = _bind(_rope_like, *_rope_args(k_heads=4))
     with bound.env:
@@ -357,6 +398,7 @@ def test_a_cta_of_rows_only_where_a_row_leaves_its_warp_idle(
     assert bool(rows) == planted
 
 
+@pytest.mark.usefixtures("seeds_by_structure")
 def test_a_row_tile_another_family_plants_is_not_planted_twice() -> None:
     """With a y of 8 the rows go to y, whose tile of 8 rows of 16 packets
     the packet tile family already plants, its lanes on thread x too: the

@@ -36,7 +36,7 @@ from .._compiler.cute import cute_mma
 from .._compiler.cute import tcgen05_constants
 from .._compiler.cute.cutedsl_compat import _cute_backend_requirement_error
 from .._compiler.cute.full_tile_bounds import prove_full_tile_launch
-from .._compiler.cute.lane_loops.barriers import is_barrier as is_barrier
+from .._compiler.cute.lane_loops.statements import is_barrier as is_barrier
 from .._compiler.cute.target_facts import B200
 from .._compiler.tensor_utils import host_dispatch_mode
 from .._compiler.tensor_utils import host_function_mode
@@ -340,16 +340,17 @@ def priced_smem_allocations(
             ``tcgen05_grouped_worklist_smem_bytes`` with its geometry bound.
 
     Returns:
-        The ``(bytes, alignment)`` allocations the bound lays out, in order,
-        and its total. Tests compare the allocations with those of a rendered
-        kernel (``smem_allocations``).
+        The ``(bytes, alignment)`` allocations the bound lays out, in the
+        order in which the kernel makes them, and its total. Tests compare the
+        allocations with those of a rendered kernel (``smem_allocations``).
     """
-    append = tcgen05_constants._append_aligned_tcgen05_smem
+    layout = tcgen05_constants.tcgen05_smem_layout_bytes
     with patch.object(
-        tcgen05_constants, "_append_aligned_tcgen05_smem", wraps=append
-    ) as appended:
+        tcgen05_constants, "tcgen05_smem_layout_bytes", wraps=layout
+    ) as laid_out:
         total = footprint()
-    return [call.args[1:] for call in appended.call_args_list], total
+    ((allocations,), _) = laid_out.call_args
+    return allocations, total
 
 
 def cpu_bind(
@@ -393,6 +394,15 @@ def with_index_type(
         settings=dataclasses.replace(kernel.settings, index_dtype=index_dtype),
         key=kernel._key_fn,
     )
+
+
+def multi_shape_fingerprint(
+    bound_kernel: BoundKernel[Any],
+) -> tuple[tuple[str | int, ...], ...]:
+    """What ``Kernel.autotune_multi`` compares of two bindings without overrides."""
+    spec = bound_kernel.config_spec
+    optional = spec.search_surface.multi_shape_optional_fields(spec)
+    return tuple(row for row in spec.structural_fingerprint() if row[0] not in optional)
 
 
 def cpu_bind_in_outer_trace(
@@ -1056,12 +1066,6 @@ def cuda_metadata_trace() -> Generator[None, None, None]:
         with ExitStack() as stack:
             if not torch.backends.cuda.is_built():
                 stack.enter_context(_FakeCudaDeviceGuardBypassMode())
-                stack.enter_context(
-                    patch(
-                        "torch.cuda.memory.get_allocator_backend",
-                        return_value="native",
-                    )
-                )
             stack.enter_context(
                 patch_target_facts(
                     capability=(10, 0),

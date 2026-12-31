@@ -820,6 +820,51 @@ def test_resident_sequence_multitrip_cross_loop_cuda_parity() -> None:
 CUDA_DEVICE = "cuda"
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _peaks_flags_and_counts(x: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    rows, columns = x.shape
+    top = torch.empty([rows], dtype=torch.float32, device=x.device)
+    bad = torch.empty([rows], dtype=torch.bool, device=x.device)
+    positive = torch.empty([rows], dtype=torch.int64, device=x.device)
+    for i in hl.tile(rows):
+        peak = hl.full([i], float("-inf"), dtype=torch.float32)
+        flag = hl.full([i], False, dtype=torch.bool)
+        count = hl.zeros([i], dtype=torch.int64)
+        for j in hl.tile(columns):
+            row = x[i, j]
+            peak = torch.maximum(peak, torch.amax(row, -1))
+            flag = flag | torch.any(~torch.isfinite(row), -1)
+            count = count + torch.sum(row > 0, -1)
+        top[i] = peak
+        bad[i] = flag
+        positive[i] = count
+    return top, bad, positive
+
+
+# One warp, which combines in registers, and two, which do in shared memory.
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("threads", [32, 64])
+@pytest.mark.parametrize("schedule", ["resident", "reload"])
+def test_flags_and_counts_match_eager(schedule: str, threads: int) -> None:
+    generator = torch.Generator(CUDA_DEVICE).manual_seed(3)
+    x = torch.randn(5, 1000, device=CUDA_DEVICE, generator=generator)
+    # A flag in the first and the last place, in two places, and in none.
+    x[0, 0] = x[1, -1] = x[2, 70] = x[2, 900] = float("inf")
+    x[3, 500] = float("nan")
+    config = helion.Config(
+        block_sizes=[2, 256],
+        num_threads=[2, threads],
+        cute_vector_widths=[1, 2],
+        cute_lane_layouts=["blocked", "strided"],
+        cute_reduction_sequence=schedule,
+    )
+    top, bad, positive = _peaks_flags_and_counts.bind((x,)).compile_config(config)(x)
+    torch.testing.assert_close(top, x.amax(-1), rtol=0, atol=0, equal_nan=True)
+    assert torch.equal(bad, ~x.isfinite().all(-1))
+    assert torch.equal(positive, (x > 0).sum(-1))
+
+
 @pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize(

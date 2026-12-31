@@ -412,12 +412,9 @@ def refuse_unheld_launches(
     No key holds the class of a tensor argument beyond its metadata, nor
     the torch modes of a call, so a later call with an instance of a tensor
     subclass, or under a torch mode, reaches the bind that was made for a
-    plain call; and the kernel keeps a bind under more keys than its own (a
-    call that leaves out a default that keys the same in every call is
-    looked up by a shorter key, read before the bind's own: KNOWN_GAPS.md,
-    bind-kept-under-a-shorter-key-that-disagrees-with-its-own). Such a call
-    of a held bind is refused here (``exc.BackendUnsupported``) before
-    anything of it runs. Every call is asked
+    plain call. Such a call of a held bind is refused here
+    (``exc.BackendUnsupported``) before anything of it runs. Every call
+    is asked
 
     - its torch modes (``tensor_utils.launch_modes_held``);
     - of every tensor argument of the trace, its class
@@ -772,26 +769,13 @@ def _key_not_held() -> str | None:
     key of a call is taken, before the bind is made, with the arguments in
     its hands. No bind of such a kernel is held.
 
-    A call that leaves out a default that keys the same in every call
-    (``kernel._default_key_is_fixed``) is keyed by the arguments that it
-    passes: ``Kernel._bind`` makes the bind of the call with the defaults
-    applied and stores it under the shorter key as well. So the shorter
-    key holds nothing of such a default, and every call that leaves it out
-    gets that bind, whichever call made the bind (a function among them,
-    while it has the code object that the bind was traced over:
-    ``Kernel._default_codes``). (A call that leaves another default out,
-    as a list that grows in place, is keyed as the call that passes it.)
-    A default is held where it can become nothing else: a value of the
-    kinds that the trace takes as they are (``_constant``); a kernel with
-    any other default has no held bind. The
-    shorter key is read before the arguments are completed and the bind's
-    own key after, and only the bind's own key is compared with the trace
-    (``_keyed_as_traced``): where code of the caller's changes an argument
-    between the two readings, the bind is kept under a shorter key that
-    disagrees with its own (KNOWN_GAPS.md,
-    bind-kept-under-a-shorter-key-that-disagrees-with-its-own), and a held
-    bind refuses a call whose tensors are not as its own key has them
-    (``refuse_unheld_launches``).
+    A call that omits a fixed default (``kernel._default_key_is_fixed``)
+    can reuse a bind under the shorter key of the arguments it passes.
+    ``Kernel._bind`` checks that the two keys agree on those arguments.
+    The shorter key holds nothing of the default itself. The proof
+    requires every default to be a constant that the trace takes as it
+    is (``_constant``), even where the kernel would include a mutable
+    default in its key or track a function by its code object.
 
     An environment that no bind of a call made shows nothing."""
     made_for = cute_env_state(CompileEnvironment.current()).bound_kernel
@@ -1341,11 +1325,8 @@ def key_the_caller() -> str | None:
     where the bind's own key holds the element type, sizes and strides that
     the trace has of it (``_keyed_as_traced``); a kernel with a key
     function of its own, which is such code, has no held bind
-    (``_key_not_held``, which asks the defaults of the kernel too). The
-    kernel keeps a bind under a shorter key as well, which is read before
-    the bind's own and is not compared with it, so a call can come to a
-    bind by a key that holds other sizes or strides than the bind's own; a
-    held bind compares the element type, sizes and strides of every tensor
+    (``_key_not_held``, which asks the defaults of the kernel too). A held
+    bind compares the element type, sizes and strides of every tensor
     of a call with its own key before it launches
     (``refuse_unheld_launches``). What is not modelled is code of the
     caller's that changes an argument after that comparison and before the

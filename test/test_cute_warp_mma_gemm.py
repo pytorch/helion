@@ -944,10 +944,9 @@ def test_root_statements_outside_the_gemm_fail_closed(kernel_fn: object) -> None
     # it is refused instead of silently dropping that store.  The default (tcgen05)
     # config of the same kernel runs the rest of the tile body once per thread beside
     # its matmul.  After the K loop the tcgen05 epilogue stores ``flag`` itself, reading
-    # ``other`` per subtile (``aux_tensor.tcgen05_aux_only_epilogue_stores``); ahead of
+    # ``other`` per subtile (``aux_tensor.tcgen05_aux_only_epilogue_stores``).  Ahead of
     # it the store lowers before the epilogue exists, with no lane coordinates for its
-    # per-element store, and refuses rather than emitting a kernel that reads undefined
-    # lane indices.
+    # per-element store, so the kernel has no tcgen05 config and runs lane loops.
     bound = _bind(
         kernel_fn,
         torch.empty((256, 256), dtype=torch.float16, device=CPU_DEVICE),
@@ -962,15 +961,17 @@ def test_root_statements_outside_the_gemm_fail_closed(kernel_fn: object) -> None
                 bound.host_function.device_ir, mma_node, separate_launches=False
             )
         )
-    with pytest.raises(InvalidConfig, match="not admitted"):
+    after = kernel_fn is _extra_root_store_after
+    with pytest.raises(
+        InvalidConfig,
+        match="not admitted" if after else "only supported for tcgen05-enabled",
+    ):
         _strict(bound, _warp_config([16, 8, 128], 1))
     with bound.env:
         default = bound.config_spec.default_config()
-    if kernel_fn is _extra_root_store_after:
-        assert "tcgen05_tma_store_atom_1" in bound.to_code(default)
-    else:
-        with pytest.raises(BackendUnsupported, match="beside a collective matmul"):
-            bound.to_code(default)
+    code = bound.to_code(default)
+    assert ("tcgen05_tma_store_atom_1" in code) is after
+    assert ("cute.gemm(" in code) is after
 
 
 def test_admission_mirrors_the_detector_gates() -> None:
@@ -1046,7 +1047,9 @@ def test_a_second_product_or_k_loop_is_not_admitted(kernel_fn: object) -> None:
     # over the GEMM's K, or a K loop that the root does not call declines
     # every seed of the family ("the K loop must hold exactly one dense
     # matmul", "the K reduction must be one device loop", "exactly one root
-    # tile loop must call the K loop"). The tcgen05 surface stays.
+    # tile loop must call the K loop"). The tcgen05 surface stays, but for the
+    # K sums: no tcgen05 config can load the elements that they add up.
+    sums = kernel_fn is _gemm_then_k_sums
     bound = _bind(
         kernel_fn,
         torch.empty((256, 32), dtype=torch.bfloat16, device=CPU_DEVICE),
@@ -1056,14 +1059,17 @@ def test_a_second_product_or_k_loop_is_not_admitted(kernel_fn: object) -> None:
     )
     with bound.env:
         spec = bound.config_spec
-        assert spec.tcgen05.search_enabled
+        assert spec.tcgen05.search_enabled is not sums
         assert not spec._cute_tcgen05_config.warp_mma_admitted
         assert seeds._warp_mma_seed_configs(spec._cute_tcgen05_config) == []
         assert not any(
             seed.get(FAMILY) == family.MATMUL_FAMILY_WARP_MMA
             for seed in spec.compiler_seed_configs
         )
-    with pytest.raises(InvalidConfig, match="not admitted"):
+    with pytest.raises(
+        InvalidConfig,
+        match="only supported for tcgen05-enabled" if sums else "not admitted",
+    ):
         _strict(bound, _warp_config([16, 8, 32], 1))
 
 
@@ -1106,8 +1112,9 @@ def test_a_body_the_detector_declines_is_not_admitted(
                 bound.host_function.device_ir, k_product, separate_launches=False
             )
         )
+    others = [16] * (len(bound.config_spec.block_sizes) - 3)
     with pytest.raises(InvalidConfig, match="not admitted|tcgen05-enabled"):
-        _strict(bound, _warp_config([16, 8, 32], 1))
+        _strict(bound, _warp_config([16, 8, 32, *others], 1))
 
 
 def _scale_then_gemm(
@@ -2074,19 +2081,26 @@ def test_m_major_int16_cast_operand_matches_torch() -> None:
 def test_extra_root_store_fails_closed_on_the_family(kernel_fn) -> None:
     # The family is not admitted to a kernel whose root tile loop holds a
     # store it did not match, and a config naming it is refused instead of
-    # dropping that store.  (The default tcgen05 config of this
-    # kernel fails to compile at the base commit as well -- ``indices_0`` is
-    # undefined for the SIMT store next to the role body -- a pre-existing
-    # defect outside this family, recorded in the lane report.)
+    # dropping that store.  The default runs both stores: the tcgen05 epilogue
+    # stores ``flag`` after the K loop, and ahead of it the kernel has no
+    # tcgen05 config and runs lane loops.
     torch.manual_seed(0)
     a = _randn(256, 256, dtype=torch.float16)
     b = _randn(256, 256, dtype=torch.float16)
     other = _randn(256, 256, dtype=torch.float16)
     kernel = helion.kernel(kernel_fn, backend="cute", static_shapes=True)
     bound = kernel.bind((a, b, other))
-    with pytest.raises(InvalidConfig, match="not admitted"):
+    after = kernel_fn is _extra_root_store_after
+    with pytest.raises(
+        InvalidConfig,
+        match="not admitted" if after else "only supported for tcgen05-enabled",
+    ):
         bound.set_config(_config([16, 8, 128], 1))
         bound(a, b, other)
+    bound.set_config(bound.config_spec.default_config())
+    out, flag = bound(a, b, other)
+    _check(out, torch.matmul(a.float(), b.float()))
+    torch.testing.assert_close(flag, other * 2, atol=0, rtol=0)
 
 
 @_sm100_gpu

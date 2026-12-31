@@ -111,10 +111,10 @@ def _wide_index_sum(x: torch.Tensor, out: torch.Tensor) -> None:
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
-def _row_cumsum(x: torch.Tensor) -> torch.Tensor:
+def _largest_so_far(x: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(x)
     for row in hl.tile(x.size(0)):
-        out[row, :] = torch.cumsum(x[row, :], dim=1)
+        out[row, :] = hl.associative_scan(torch.maximum, x[row, :], dim=1)
     return out
 
 
@@ -369,8 +369,10 @@ def test_a_scanned_row_keeps_cyclic_lanes(vec_width: int) -> None:
     # The parallel scan walks cyclic lanes (``cute_lane_axis``); chunks would
     # leave the row to the serial rescan.  Normalization knows the scanned
     # row (``cute_scanned_block_ids``) and keeps the unroll its lanes take.
+    # (Of another dtype than an unsigned one it takes packets of its own:
+    # ``cute/packet_scans.py``.)
     with mock_cuda_unavailable(), forbid_native_compile():
-        bound = cpu_bind(_row_cumsum, (torch.empty((4, 512)),))
+        bound = cpu_bind(_largest_so_far, (torch.empty((4, 512), dtype=torch.uint8),))
         config = _config(bound, vec_width)
         config.config["cute_lane_unroll"] = 2
         normalized = bound.config_spec.normalized_config(config)

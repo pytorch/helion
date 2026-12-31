@@ -27,8 +27,7 @@ program for these loads, and the kernels here have none.
 
 The rows named ``_pin`` hold what KNOWN_GAPS.md records for these kernels:
 a contraction under a device branch
-(cute-persistent-tcgen05-contraction-under-an-if), a subscript that is the
-tile's block size (tile-block-size-subscript-read-as-the-tile), and the
+(cute-persistent-tcgen05-contraction-under-an-if) and the
 right programs that do not compile under their own default config
 (cute-batch-tile-scalars-refused).
 
@@ -688,7 +687,6 @@ _OWNERSHIP = "thread-local epilogue ownership proof rejected this config"
 _REFUSED_INSIDE = [
     "store at the end",
     "compared value stored at the end",
-    "store at the end, a marked loop behind",
     "operands at the end from batch 1",
     "store at the end from batch 1",
 ]
@@ -705,16 +703,15 @@ _REFUSED_LEAVING = [
     "store at the end into four batches",
     "operands at the end, a shared left operand",
     "operands at the end, hl.dot",
-    "operands at the end, a marked loop behind",
     "a dot of rank three, its operand at the end",
     "table-scaled, stored by a call at the end",
 ]
 
 
-# Twelve cases on one axis: each is a way to name a batch off its tile's
-# begin that the contraction's matcher takes (a store at the end or at the
-# count, by assignment or by a call, plain or compared, beside a second loop
-# or under a branch; an operand in four spellings).
+# Ten cases on one axis: each is a way to name a batch off its tile's begin
+# that the contraction's matcher takes (a store at the end or at the count, by
+# assignment or by a call, plain or compared or under a branch; an operand in
+# three spellings).
 @pytest.mark.parametrize(
     "case", [*_REFUSED_INSIDE, *_REFUSED_RACING, *_REFUSED_LEAVING]
 )
@@ -724,14 +721,14 @@ def test_a_batch_off_its_tiles_begin_is_refused_pin(case: str) -> None:
     its default config loads or stores the tile's own batch (for the kernels
     from batch 1, a flat config's; their default ends in an internal error
     there).  Here that lowering refuses: the default config with the batch's
-    own text, the first seed of the search (the kernel with a second loop
-    has none) and a flat config of a pipeline's tile with that text or with
-    the plan's (a config that the fragment epilogue does not plan).
+    own text, the first seed of the search and a flat config of a pipeline's
+    tile with that text or with the plan's (a config that the fragment
+    epilogue does not plan).
 
     The rows of ``_REFUSED_INSIDE`` are right programs, which KNOWN_GAPS.md
     records (cute-batch-tile-scalars-refused): a store at the tile's end
-    into an output of a batch more, with a compared value and beside a loop
-    of its own; and the two kernels from batch 1, which run their
+    into an output of a batch more, plain and with a compared value; and the
+    two kernels from batch 1, which run their
     contraction under a branch that keeps every load and store inside
     (``if batch.end < batches``).  The store at the tile's count
     (``_REFUSED_RACING``) is inside that output as well, but the count is
@@ -741,8 +738,8 @@ def test_a_batch_off_its_tiles_begin_is_refused_pin(case: str) -> None:
     the end into the operands' own batches, by assignment and, under a value of
     rank 3 that the fragment epilogue plans, by ``hl.store``; and an operand
     at the end in each spelling that the matcher takes with a scalar for the
-    batch (a left operand that the batches share, ``hl.dot``, ``addmm``
-    beside a loop of its own, a broadcasting ``hl.dot`` of rank 3).  The
+    batch (a left operand that the batches share, ``hl.dot``, a
+    broadcasting ``hl.dot`` of rank 3).  The
     every-seed count is in the commit's message."""
     require_cute_codegen()
     with cpu_render_target(mma_support=tcgen05_mma_support()):
@@ -820,6 +817,24 @@ def test_a_region_stored_at_its_batch_tile_keeps_the_fused_epilogue(case: str) -
     candidate, code = _default(case)
     assert candidate
     assert "nvgpu.tcgen05" in code
+
+
+@pytest.mark.parametrize("end", ["out", "a"], ids=["the store", "the operands"])
+def test_a_batch_off_its_tiles_begin_beside_a_loop_keeps_the_generic_lowering(
+    end: str,
+) -> None:
+    """Beside a loop of its own a batched GEMM never takes the tcgen05
+    pipeline: the launch that the loops share has no warp for each role.  The
+    default config renders the generic lowering, which loads or stores the
+    batch that the source names."""
+    case = "store at the end" if end == "out" else "operands at the end"
+    _, code = _default(f"{case}, a marked loop behind")
+    assert "nvgpu.tcgen05" not in code and "cute.gemm(" not in code
+    batches = {"a": _BEGIN, "w": _BEGIN, "out": _BEGIN}
+    for tensor in ("out",) if end == "out" else ("a", "w"):
+        batches[tensor] = _END
+    for tensor, batch in batches.items():
+        assert re.search(rf"\({tensor}\.iterator \+ {batch}", code), tensor
 
 
 def test_a_refused_kernel_keeps_the_generic_lowering_under_other_block_sizes() -> None:
@@ -1045,12 +1060,14 @@ _WIDTHS: dict[str, object] = {
 # a config of two batches.  Both axes are needed: the tensor-core lowerings
 # take a batch tile of one batch alone, so a refusal is one of that width,
 # and over every wider tile a kernel keeps the generic lowering of ``main``.
+# The launch is planned before an argument is known to be 1, so a tile of that
+# width runs in an ordinary launch and keeps the generic lowering, too.
 _OVER_WIDTHS = [
-    ("a product", "P GG G P G"),
-    ("a product of the operands at the end", "R GG G R G"),
-    ("a product stored at the end", "R GG G R G"),
-    ("a product stored at the end of its output", "R GG G R G"),
-    ("a product stored at the end, into an argument's batches", "R GG G R G"),
+    ("a product", "P GG G G G"),
+    ("a product of the operands at the end", "R GG G G G"),
+    ("a product stored at the end", "R GG G G G"),
+    ("a product stored at the end of its output", "R GG G G G"),
+    ("a product stored at the end, into an argument's batches", "R GG G G G"),
     ("an entry at the begin", "- - - - -"),
     ("an entry at begin + 1", "R RG G R G"),
 ]
@@ -1104,8 +1121,9 @@ def test_a_batch_off_its_tiles_begin_over_every_width_of_the_batch_tile(
     keeps the pipeline over a tile of one batch.  A product that names a
     batch off its tile's begin is refused under its default config over a
     tile of one batch, where ``main`` renders the pipeline with the tile's
-    own batch, and keeps the generic lowering of ``main`` over a wider tile,
-    where no plan is asked.  A load of one entry at the tile's begin ends
+    own batch, and keeps the generic lowering of ``main`` over a wider tile
+    or one that an argument sizes, where no plan is asked.  A load of one
+    entry at the tile's begin ends
     the bind under every width, where ``main`` ends it in an IndexError, and
     one at ``begin + 1`` is refused by the plan over a tile of one batch."""
     assert _outcome_over(form, width) == letters
@@ -1195,44 +1213,27 @@ def test_a_branch_around_a_batched_contraction_is_refused_under_its_default_pin(
     _assert_pipeline_takes_the_batch_at_the_begin(code)
 
 
-def test_a_block_size_subscript_stores_the_tiles_own_batch_pin() -> None:
-    """KNOWN_GAPS.md, tile-block-size-subscript-read-as-the-tile:
-    ``out[batch.block_size]`` names batch 1 on every tile of a root in tiles
-    one batch wide.  The trace hands the lowerings the tile's own symbol for
-    it, and each stores the tile's own batch: the pipeline of the default
-    config, and the generic lowering on a target without tensor cores."""
-    candidate, code = _default("store at the block size")
-    assert candidate
-    _assert_pipeline_takes_the_batch_at_the_begin(code)
-    no_tensor_cores = SimpleNamespace(
-        universal=False, warp_f16bf16=False, tcgen05_f16bf16=False
-    )
-    with cpu_render_target(mma_support=no_tensor_cores):
-        bound = _batch_root._bind_isolated(_args("store at the block size"))
+def test_a_block_size_subscript_stores_one_batch() -> None:
+    """The GEMM reads at the batch's begin and writes at its width."""
+    case = "store at the block size"
+    candidate, code = _default(case)
+    assert not candidate
+    assert "a.iterator.toint() + cutlass.Int64(tile_offset_0)" in code
+    assert "out.iterator.toint() + cutlass.Int64(1) * 524288" in code
+    with cpu_render_target(mma_support=_WITHOUT_TCGEN05["no MMA"]):
+        bound = _batch_root._bind_isolated(_args(case))
         code = bound.to_code(
-            bound.config_spec.default_config(), output_origin_lines=False
+            helion.Config(block_sizes=[16, 16, 16]), output_origin_lines=False
         )
     assert "nvgpu.tcgen05" not in code and "cute.gemm(" not in code
-    assert "indices_0 = tile_offset_0\n" in code
-    assert re.search(rf"\(out\.iterator \+ {_INT}\(indices_0\) \*", code)
+    assert re.search(rf"\(out\.iterator \+ {_INT}\(1\) \*", code)
 
 
-def test_a_block_size_subscript_under_a_scaled_value_ends_the_bind_pin() -> None:
-    """KNOWN_GAPS.md, tile-block-size-subscript-read-as-the-tile: the store
-    at ``out[batch.block_size]`` of a value scaled by ``scale[batch.end]``.
-    The load of one entry at the tile's end ends the bind
-    (test_a_load_of_one_entry_at_a_tiles_scalar_ends_the_bind_pin), so
-    under CuTe the kernel does not reach the store."""
+def test_a_scaled_store_keeps_the_block_size_distinct_from_the_end() -> None:
     case = "scaled by the entry at the end, stored at the block size"
-    require_cute_codegen()
-    with (
-        cpu_render_target(mma_support=tcgen05_mma_support()),
-        pytest.raises(
-            helion.exc.BackendUnsupported,
-            match="a load of one entry at a scalar of a tile",
-        ),
-    ):
-        _CASES[case][0]._bind_isolated(_args(case))
+    _, code = _default(case)
+    assert re.search(r"scale\.iterator .*tile_offset_0 \+ _BLOCK_SIZE_0", code)
+    assert re.search(rf"\(out\.iterator \+ {_INT}\(1\) \*", code)
 
 
 def _launch(kernel: helion.Kernel, *args: object) -> None:

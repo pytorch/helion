@@ -2,15 +2,17 @@
 load's own ``extra_mask`` states.
 
 Role: general-purpose analysis of the memory lowering
-(``cute_guarded_lanes``, ``cute_vloop_sink``, ``cute_predicated_element_loads``)
-and of the dead fill of a rolled reduction's packets
+(``cute_guarded_lanes``, ``cute_vloop_sink``, ``cute_predicated_element_loads``,
+``cute_indexed_packets`` in a rolled row) and of the dead fill of a rolled
+reduction's packets
 (``memory_ops._cute_reduction_packet_fill_is_dead``, which models a
 coordinate the reduction's loop graph takes as an input: ``outer_value``).
 
 A load through a computed coordinate, ``x[tile_n, tile_h.index * 2 + 1,
 tile_c]``, is masked by the masks of the tiles its coordinates read and by an
 ``index < size`` term of each coordinate (a signed int32 compare; nothing
-checks ``index >= 0``).  Where the coordinate is a function of tile indices
+checks ``index >= 0``, except where the term is an unsigned compare:
+``cutlass.Uint32(-2) < size`` is false).  Where the coordinate is a function of tile indices
 over static extents that the analysis models (below), its range on the
 lanes those masks admit is known: a tile's index lies in ``[begin, begin + numel)`` wherever the tile's
 mask holds, and on every lane of a tile whose mask the strategy elided.
@@ -29,6 +31,9 @@ intermediate that could leave the int32 range, a tile index a matmul operand
 re-materializes, and every operation other than ``+``, ``-`` and ``*`` of tile
 indices and integers, floor division and remainder of a nonnegative value by
 a positive int32, under ``None`` / ``:`` views and views that add unit dims.
+For a load that steps through a rolled row it models the row's own index as well
+(``_row_index_interval``): in ``x[32 * (r // 30) + r % 30]`` over a row of 3840
+elements the term ``< 4096`` repeats ``r < 3840``.
 
 ``mask_bounded_gather_positions`` finds the term in the program's own mask
 instead (``cute_predicated_element_loads``): a padded window masks each tap
@@ -71,11 +76,14 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from ...language.memory_ops import is_tile_index_load
+from ...language.memory_ops import load
 from ...language.tile_ops import tile_index
 from ...language.view_ops import subscript as view_subscript
 from ..compile_environment import CompileEnvironment
 from .emitters.memory_access import _cute_index_override
 from .emitters.memory_access import _cute_remap_block_id
+from .indexing import is_cute_direct_iota_index
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -155,6 +163,33 @@ def _tile_index_interval(
     return _checked(begin, begin + extent - 1)
 
 
+def _row_index_interval(
+    state: CodegenState, iota: torch.fx.Node, blocks: set[int]
+) -> _Interval | None:
+    """The values of the own index of a rolled row, ``hl.arange(n)``, on the lanes that
+    the row's mask admits: ``index < n``, or all of them where the strategy elided it
+    because no lane lies past the row.  The block of a row with a mask joins
+    ``blocks``."""
+    env = CompileEnvironment.current()
+    index = iota.meta["val"]
+    size = index.size(0)
+    if (
+        not is_cute_direct_iota_index(iota)
+        # (In 16 bits ``r * -40`` wraps: 25536 for an ``r`` of 1000.)
+        or index.dtype not in (torch.int32, torch.int64)
+        # (The lowering prints the loop's index for such a range.)
+        or state.codegen.rolled_reduction_index_var(size) is None
+        or (block_id := env.resolve_block_id(size)) is None
+    ):
+        return None
+    numel = env.block_sizes[block_id].numel
+    if not numel.is_Integer:
+        return None
+    if state.codegen.mask_var(block_id) is not None:
+        blocks.add(block_id)
+    return _checked(0, int(numel) - 1)
+
+
 def outer_value(value: object, graphs: Sequence[GraphInfo]) -> object:
     """``value``, or for an input of a rolled reduction's loop graph the node
     of the enclosing graph it stands for, followed out.  Such a graph takes
@@ -180,12 +215,19 @@ def _interval(
     value: object,
     blocks: set[int],
     through_loop_inputs: bool = False,
+    in_rolled_row: bool = False,
 ) -> _Interval | None:
     """The range of an integer coordinate on the lanes the masks of the tiles
     it reads admit, or None when it is not modeled; the blocks of those
     tiles join ``blocks``.  With ``through_loop_inputs`` an input of a rolled
     reduction's loop graph is the value of the enclosing graph it stands for
-    (``outer_value``)."""
+    (``outer_value``).  ``in_rolled_row`` models the row's own index and
+    ``tile.index[:, None]`` too, as in ``x[2048 * tile_y.index[:, None] + 32 * (r //
+    30) + r % 30]``."""
+
+    def of(operand: object) -> _Interval | None:
+        return _interval(state, operand, blocks, through_loop_inputs, in_rolled_row)
+
     if through_loop_inputs:
         value = outer_value(value, state.codegen.codegen_graphs)
     if type(value) is int:
@@ -195,12 +237,18 @@ def _interval(
     target = value.target
     if target is tile_index:
         return _tile_index_interval(state, value, blocks)
+    if in_rolled_row and target is torch.ops.prims.iota.default:
+        return _row_index_interval(state, value, blocks)
+    if in_rolled_row and target is load and is_tile_index_load(value):
+        if not _is_broadcast_index(value.args[1]) or value.args[2:] != (None, None):
+            return None
+        return of(value.args[0])
     if target is view_subscript:
         if not _is_broadcast_view(value):
             return None
-        return _interval(state, value.args[0], blocks, through_loop_inputs)
+        return of(value.args[0])
     if target in _UNIT_DIM_VIEWS and _adds_unit_dims(value):
-        return _interval(state, value.args[0], blocks, through_loop_inputs)
+        return of(value.args[0])
     if (
         target in (torch.ops.aten.div.Tensor_mode, torch.ops.aten.remainder.Scalar)
         and len(value.args) == 2
@@ -215,7 +263,7 @@ def _interval(
             return None
         if target is torch.ops.aten.remainder.Scalar and value.kwargs:
             return None
-        dividend = _interval(state, value.args[0], blocks, through_loop_inputs)
+        dividend = of(value.args[0])
         if dividend is None or dividend[0] < 0:
             return None
         low, high = dividend
@@ -232,8 +280,8 @@ def _interval(
         torch.ops.aten.mul.Tensor,
     ):
         return None
-    left = _interval(state, value.args[0], blocks, through_loop_inputs)
-    right = _interval(state, value.args[1], blocks, through_loop_inputs)
+    left = of(value.args[0])
+    right = of(value.args[1])
     if left is None or right is None:
         return None
     if target is torch.ops.aten.add.Tensor:
@@ -275,13 +323,15 @@ def proven_gather_positions(
     subscript: Sequence[object],
     *,
     through_loop_inputs: bool = False,
+    in_rolled_row: bool = False,
     require_nonnegative: bool = False,
 ) -> frozenset[int]:
     """The positions of ``subscript`` whose gathered coordinate stays below
     the size of its dim of ``tensor`` on every lane the masks of its tiles
     admit (module docstring); empty when the load's FX node is not at hand.
     With ``through_loop_inputs`` a coordinate a rolled reduction's loop graph
-    receives from its enclosing graph is modeled there (``outer_value``)."""
+    receives from its enclosing graph is modeled there (``outer_value``), and with
+    ``in_rolled_row`` the own index of a rolled row."""
     env = CompileEnvironment.current()
     fx_node = state.fx_node
     fx_index = (
@@ -289,6 +339,7 @@ def proven_gather_positions(
     )
     if not isinstance(fx_index, (list, tuple)) or len(fx_index) != len(subscript):
         return frozenset()
+    signed_bound = env.backend.tile_index_dtype(env.index_dtype).is_signed
     proven: set[int] = set()
     tensor_dim = 0
     for position, (index, fx_entry) in enumerate(zip(subscript, fx_index, strict=True)):
@@ -302,23 +353,28 @@ def proven_gather_positions(
             size = tensor.shape[tensor_dim]
             blocks: set[int] = set()
             interval = (
-                _interval(state, fx_entry, blocks, through_loop_inputs)
+                _interval(state, fx_entry, blocks, through_loop_inputs, in_rolled_row)
                 if isinstance(size, int)
                 else None
             )
             # An ordinary load checks only the upper bound. A protected
-            # numerical coordinate must also stay nonnegative.
+            # numerical coordinate must also stay nonnegative, and so must one
+            # whose bound is an unsigned compare, which masks a negative index:
+            #     load = (...).load() if cutlass.Uint32(-2 * r) < 8192 else 0
+            # (``torch.uint16`` indices are compared as ``cutlass.Int32``.)
             if (
                 interval is not None
                 and interval[1] < size
-                and (not require_nonnegative or interval[0] >= 0)
+                and (interval[0] >= 0 or (signed_bound and not require_nonnegative))
+                # The mask of the load holds the masks of the tiles and the
+                # rolled row whose sizes are dims of the coordinate
+                # (``_cute_combined_mask``), so the range has to be one over
+                # these.  The operations modeled keep the dim of every tile
+                # they read (a broadcast, a ``None`` / ``:`` view), but in a
+                # tile of one element that dim is 1, which names no tile:
+                # ``tile.index.reshape([tile, 1])`` keeps its bound there.
+                and blocks <= {env.get_block_id(dim) for dim in index.shape}
             ):
-                # The mask of the load holds the masks of the tiles whose
-                # sizes are dims of the coordinate (``_cute_combined_mask``),
-                # and the operations modeled keep the dim of every tile they
-                # read (a broadcast, a ``None`` / ``:`` view): the range was
-                # taken over tiles the load masks.
-                assert blocks <= {env.get_block_id(dim) for dim in index.shape}
                 proven.add(position)
         tensor_dim += 1
     return frozenset(proven)
@@ -346,8 +402,13 @@ def _is_broadcast_view(node: torch.fx.Node) -> bool:
     return (
         node.op == "call_function"
         and node.target is view_subscript
-        and isinstance(index, (list, tuple))
-        and all(entry is None or entry == slice(None) for entry in index)
+        and _is_broadcast_index(index)
+    )
+
+
+def _is_broadcast_index(index: object) -> bool:
+    return isinstance(index, (list, tuple)) and all(
+        entry is None or entry == slice(None) for entry in index
     )
 
 

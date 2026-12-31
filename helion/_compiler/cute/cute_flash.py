@@ -19488,6 +19488,7 @@ def _fa4_schedule_spec(
         kv_tile_n=ctx.kv_n,
         uneven_kv_ring=ctx.uneven_kv_ring,
         output_over_query=o_over_q,
+        output_tiles=1 if ctx.cfg.o_stage == 1 else None,
     )
 
 

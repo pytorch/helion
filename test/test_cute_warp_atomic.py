@@ -175,6 +175,32 @@ def test_every_emitted_atomic_helper_is_a_write_of_its_tensor() -> None:
         assert reduction_hoist._is_atomic_call(call), callee
         assert _is_store_call(call), callee
         assert _store_tensor_roots(call, {"x"}) == {"x"}, callee
+        (operation,) = {"add", "max", "min"} & {*callee.split("_")}
+        assert lane_statements._commuting_update(call) == operation, callee
+
+
+@pytest.mark.parametrize("width", [1, 2])
+@pytest.mark.parametrize("warp", [False, True], ids=["cute_arch", "warp"])
+def test_a_thread_takes_the_tickets_of_two_elements(warp: bool, width: int) -> None:
+    """A thread takes both tickets of one element before those of the other.  Between
+    the threads a barrier orders the two atomics, as something reads the tickets."""
+    args = (
+        torch.empty(1027, dtype=torch.int32),
+        torch.empty(1027, dtype=torch.bool),
+        torch.empty(5, dtype=torch.int32),
+    )
+    with mock_cuda_unavailable(), _target(), forbid_native_compile():
+        bound = cpu_bind(_tickets, args)
+        config = helion.Config(
+            block_sizes=[256],
+            num_threads=[128],
+            cute_vector_widths=width,
+            cute_warp_aggregated_atomics=warp,
+        )
+        code = bound.to_code(config, output_origin_lines=False)
+    kernel = code[code.index("def _helion_") :]
+    assert kernel.count("fetch_add" if warp else "arch.atomic_add") == 2, code
+    assert kernel.count("sync_threads") == 1, code
 
 
 # Nine cases: the counts end in one partial warp (8), in a partial warp

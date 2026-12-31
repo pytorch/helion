@@ -29,7 +29,7 @@ from helion._testing.cute_sass import skip_unless_nvdisasm_runs
 import helion.language as hl
 from helion.runtime.cute import sass_check
 
-pytestmark = pytest.mark.cpu_only
+pytestmark = [pytest.mark.cpu_only, pytest.mark.usefixtures("seeds_by_structure")]
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -58,6 +58,12 @@ def _column_partial_sums(x: torch.Tensor) -> torch.Tensor:
     for tile_s, tile_c in hl.tile([splits, columns]):
         out[tile_s, tile_c] = torch.sum(x[tile_s, :, tile_c].to(torch.float32), dim=1)
     return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _column_partial_sums_into(x: torch.Tensor, out: torch.Tensor) -> None:
+    for tile_s, tile_c in hl.tile([x.size(0), x.size(2)]):
+        out[tile_s, tile_c] = torch.sum(x[tile_s, :, tile_c].to(out.dtype), dim=1)
 
 
 _overridden_column_partial_sums = helion.kernel(
@@ -343,6 +349,24 @@ def test_strided_seeds_of_a_resident_grid_get_bounded_twins(
     expected: list[tuple[int, int, int, int, int]],
 ) -> None:
     assert _twins(_bound(_column_partial_sums, shape, dtype, num_sm)) == expected
+
+
+@pytest.mark.parametrize(
+    ("splits", "dtype", "expected"),
+    [
+        (64, torch.int16, [(128, 16, 8, 8, 3), (256, 32, 8, 8, 2)]),
+        (8, torch.int32, [(64, 16, 8, 8, 1), (128, 32, 8, 8, 1)]),
+    ],
+)
+def test_strided_seeds_of_integers_get_the_twins_of_floats_of_their_size(
+    render_target: None,
+    splits: int,
+    dtype: torch.dtype,
+    expected: list[tuple[int, int, int, int, int]],
+) -> None:
+    args = (torch.empty(splits, 128, 768, dtype=dtype), torch.empty(splits, 768))
+    bound = cpu_bind(_column_partial_sums_into, args, num_sm=148)
+    assert _twins(bound) == expected
 
 
 @pytest.mark.parametrize(

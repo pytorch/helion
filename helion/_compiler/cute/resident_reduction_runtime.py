@@ -9,16 +9,37 @@ import cutlass.experimental.primitives as prims
 
 
 @cute.jit
+def _elements_as(tensor: cute.Tensor, dtype: cutlass.Constexpr) -> cute.Tensor:
+    """``tensor`` over elements of ``dtype``, of the same size: the bytes of a
+    ``float8_e4m3fn`` tensor, of which the DSL cannot load an element.  Read through
+    this tensor, an unsigned element is a signed one (``cute_unsigned_buffer_read``)."""
+    if cutlass.const_expr(tensor.element_type is dtype):
+        return tensor
+    return cute.make_tensor(
+        cute.recast_ptr(tensor.iterator, dtype=dtype), tensor.layout
+    )
+
+
+@cute.jit
 def _cute_resident_copy_async(
     source: cute.Tensor,
     destination: cute.Tensor,
     source_offset: cutlass.Int32,
     destination_offset: cutlass.Int32,
     width: cutlass.Constexpr[int],
+    extent: cutlass.Constexpr = None,
 ) -> None:
+    """Copy ``width`` elements.  A window reaches past the elements that its
+    features read, at either end of it: with ``extent``, those that the tensor
+    has not are left out."""
+    source = _elements_as(source, destination.element_type)
     byte_count: cutlass.Constexpr = width * source.element_type.width // 8
+    whole = source_offset % width == 0
+    if cutlass.const_expr(extent is not None):
+        # (against constants: a sum with the offset could wrap)
+        whole = whole and source_offset >= 0 and source_offset <= extent - width
     if cutlass.const_expr(byte_count in (4, 8, 16)):
-        if source_offset % width == 0:
+        if whole:
             prims.cp_async_shared_global(
                 destination.iterator + cute.assume(destination_offset, divby=width),
                 source.iterator + cute.assume(source_offset, divby=width),
@@ -26,12 +47,30 @@ def _cute_resident_copy_async(
                 "cg" if cutlass.const_expr(byte_count == 16) else "ca",
             )
         else:
-            for lane in cutlass.range_constexpr(width):
-                (destination.iterator + destination_offset + lane).store(
-                    (source.iterator + source_offset + cutlass.Int32(lane)).load()
-                )
+            _copy_elements(
+                source, destination, source_offset, destination_offset, width, extent
+            )
     else:
-        for lane in cutlass.range_constexpr(width):
+        _copy_elements(
+            source, destination, source_offset, destination_offset, width, extent
+        )
+
+
+@cute.jit
+def _copy_elements(
+    source: cute.Tensor,
+    destination: cute.Tensor,
+    source_offset: cutlass.Int32,
+    destination_offset: cutlass.Int32,
+    width: cutlass.Constexpr[int],
+    extent: cutlass.Constexpr,
+) -> None:
+    for lane in cutlass.range_constexpr(width):
+        if (
+            cutlass.const_expr(extent is None)
+            or source_offset >= -lane
+            and source_offset < extent - lane
+        ):
             (destination.iterator + destination_offset + lane).store(
                 (source.iterator + source_offset + cutlass.Int32(lane)).load()
             )
@@ -92,7 +131,9 @@ def _cute_resident_sums_disjoint(
 ) -> cute.Tensor:
     # The caller supplies disjoint row slices and the retirement barrier.
     # A serial deferred caller proves its next-group ready barrier dominates
-    # same-slice reuse; this helper retains the full-CTA publication barrier.
+    # same-slice reuse. A caller with two or more dependent sums relies on
+    # each sum's publication barrier to retire the previous sum's slice. This
+    # helper retains the full-CTA publication barrier (one warp has none).
     result = cute.make_rmem_tensor(values.shape, cutlass.Float32)
     if cutlass.const_expr(threads <= 32):
         for index in cutlass.range_constexpr(cute.size(values)):
@@ -139,8 +180,15 @@ def _cute_resident_load_vector(
     tensor: cute.Tensor,
     offset: cutlass.Int32,
     width: cutlass.Constexpr[int],
+    dtype: cutlass.Constexpr = None,
 ) -> cute.Tensor:
-    result = cute.make_rmem_tensor(width, tensor.element_type)
+    """Load ``width`` elements, as values of ``dtype`` if the row's own code names the
+    type that it loads: registers keep an unsigned type."""
+    if cutlass.const_expr(dtype is None):
+        result = cute.make_rmem_tensor(width, tensor.element_type)
+    else:
+        result = cute.make_rmem_tensor(width, dtype)
+        tensor = _elements_as(tensor, dtype)
     # The caller proves the tensor base alignment and complete vector domain.
     # Checking the final Int32 offset also handles a misaligned row/view.
     if offset % width == 0:

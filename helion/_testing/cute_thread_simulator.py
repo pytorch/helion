@@ -237,6 +237,15 @@ def execute_pointwise_thread_program(
                 thread_idx=lambda: current["thread"],
                 atomic_add=lambda pointer, val, sem=None: pointer.add(val),
             ),
+            # Of two values of one type; a NaN stays where the call says so.
+            math=SimpleNamespace(
+                max=lambda a, b, propagate_nan=False: type(a)(
+                    (np.maximum if propagate_nan else np.fmax)(a, b)
+                ),
+                min=lambda a, b, propagate_nan=False: type(a)(
+                    (np.minimum if propagate_nan else np.fmin)(a, b)
+                ),
+            ),
             crd2idx=lambda coordinates, layout: sum(
                 int(coordinate) * int(stride)
                 for coordinate, stride in zip(coordinates, layout.stride, strict=True)

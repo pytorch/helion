@@ -49,6 +49,11 @@ from torch.fx.interpreter import Interpreter
 from torch.fx.node import Argument
 from torch.fx.node import Node
 from torch.fx.node import map_arg
+from torch.utils._sympy.functions import CeilToInt
+from torch.utils._sympy.functions import FloorToInt
+from torch.utils._sympy.functions import IntTrueDiv
+from torch.utils._sympy.functions import RoundToInt
+from torch.utils._sympy.functions import TruncToInt
 
 from .. import exc
 from ..exc import InductorLoweringError
@@ -82,6 +87,7 @@ from .inductor_lowering_extra import compound_sixteen_bit_dtype
 from .inductor_lowering_extra import fp32_operands
 from .inductor_lowering_extra import host_number_read_in
 from .inductor_lowering_extra import int_past_a_double
+from .inductor_lowering_extra import names_a_carried_value
 from .inductor_lowering_extra import power_keeps_eagers_steps
 from .inductor_lowering_extra import settled_by_the_config
 from .inductor_lowering_extra import wrapped_by_eagers_sub
@@ -422,17 +428,24 @@ def _with_the_scale_eager_reads(
     from its double.  The dtype is the one the operands promote to
     (``division_dtype``): ``x.add_(y, alpha=n)`` with a float32 ``x`` and a
     float64 ``y`` is computed in float64, with the int's double.
-    ``torch.sub`` reads its ``alpha`` in its own lowering."""
+    ``torch.sub`` reads its ``alpha`` in its own lowering.
+
+    The sum of booleans is their ``or``, and eager reads its scale as a boolean
+    too.  Inductor's lowering takes the ``or`` of the one term and the product of
+    the other, which is an int64 for an int: 2 for ``alpha=2``."""
     keyword = _SCALE_KEYWORDS.get(functional_target(node))
-    if keyword is None or division_dtype(node) not in (
-        torch.float16,
-        torch.bfloat16,
-        torch.float32,
-    ):
+    if keyword is None:
         return arguments
     args, kwargs = arguments
     assert isinstance(kwargs, dict)
-    if not int_past_a_double(kwargs.get(keyword)):
+    dtype = division_dtype(node)
+    if dtype is torch.bool and isinstance(kwargs.get(keyword), int):
+        return args, {**kwargs, keyword: bool(kwargs[keyword])}
+    if dtype not in (
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+    ) or not int_past_a_double(kwargs.get(keyword)):
         return arguments
     scale = host_number_read_in(kwargs[keyword], torch.float32)
     return args, {**kwargs, keyword: scale}
@@ -1375,7 +1388,28 @@ class PointwiseLowering(InductorLowering):
             result = backend.cast_ast(result, dtype)
         result = backend.pointwise_result_ast(node, result)
 
-        return self._reshape_for_size1_reduction(ctx, node, result, input_asts)
+        result = self._reshape_for_size1_reduction(ctx, node, result, input_asts)
+        # A singleton reduction became a pointwise load in Inductor,
+        # bypassing the backend's reduction_expr. It still adds +0.0.
+        if node.target in (
+            torch.ops.aten.sum.default,
+            torch.ops.aten.sum.dim_IntList,
+            torch.ops.aten.mean.default,
+            torch.ops.aten.mean.dim,
+        ):
+            output = node.meta["val"]
+            source = node.args[0]
+            if (
+                isinstance(output, torch.Tensor)
+                and output.dtype.is_floating_point
+                and isinstance(source, torch.fx.Node)
+                and size1_reduction_positions(source.meta["val"].shape, output.shape)
+                is not None
+            ):
+                result = expr_from_string(
+                    backend.float_sum_with_identity("{value}"), value=result
+                )
+        return result
 
     def _check_position_preserving_load(
         self,
@@ -1827,16 +1861,14 @@ class ReductionLowering(InductorLowering):
             # TODO(jansel): combine multiple inputs into a single fake value
             raise NotImplementedError("reductions with >1 input")
 
-        dims = self._get_reduction_dims(node.meta["orig_node"], repr_input)
+        dims = self.reduced_dims(node, repr_input)
         if len(dims) != 1:
             raise exc.MultipleReductionDims
 
         env = CompileEnvironment.current()
 
-        active_block_id = (
-            env.backend.reduction_active_block_id(state, node, repr_input.size(dims[0]))
-            if not env.block_sizes[self.block_index].reduction
-            else None
+        active_block_id = env.backend.reduction_active_block_id(
+            state, node, dims[0], repr_input.size(dims[0])
         )
         if active_block_id is not None:
             strategy = env.backend.create_block_reduction_strategy(
@@ -1903,6 +1935,10 @@ class ReductionLowering(InductorLowering):
             # accumulator. A plain interpreter cast can drop a subnormal.
             return env.backend.cast_where_arm(result_ast, torch.float32, desired_dtype)
         return env.backend.cast_ast(result_ast, desired_dtype)
+
+    def reduced_dims(self, node: torch.fx.Node, fake_input: torch.Tensor) -> list[int]:
+        """The dims of ``fake_input``, the operand of ``node``, that it reduces."""
+        return self._get_reduction_dims(node.meta["orig_node"], fake_input)
 
     def get_masked_value(self, node: torch.fx.Node) -> float | bool | None:
         # reduction types that preserve zeroness
@@ -2076,6 +2112,68 @@ _SCALAR_OPERATIONS: frozenset[object] = frozenset(
 )
 
 
+def _is_of_tunables_exactly(node: Node) -> bool:
+    """Whether ``node`` is an integer whose expression has the number that Python has:
+    integer arithmetic on tunables that the device loop declares, where a float is only
+    rounded, and only a tunable itself or a quotient of integers.  ``n // 2``,
+    ``math.ceil(g) + 5`` and ``math.ceil(n / 3)`` are such integers.
+
+    A nested loop has an integer from outside as its expression only.  Where another
+    float is rounded, as in ``math.ceil(h + 0.1 + 2.2)`` or
+    ``math.floor(n * 0.29 * 100)``, sympy combines the constants, and the integer can be
+    another one.
+
+    Each loop reads its own copy of a tunable, which counts as the tunable here.  If a
+    loop assigns the copy again, ``config_scalar_value`` has no number for the integer
+    (``names_a_carried_value``).
+    """
+    from .compile_environment import CompileEnvironment
+
+    value = node.meta.get("val")
+    if not isinstance(value, torch.SymInt):
+        return False
+    host = HostFunction.current()
+    expression = host.compiler_state.float_source_expr(value._sympy_())
+    origins = host.expr_to_origin
+    declared = {
+        symbol
+        for tunable in CompileEnvironment.current().tunable_values.values()
+        if isinstance(tunable, (torch.SymInt, torch.SymFloat))
+        and (symbol := tunable._sympy_()) not in origins
+    }
+
+    def exact(part: sympy.Basic) -> bool:
+        if isinstance(part, (CeilToInt, FloorToInt, RoundToInt, TruncToInt)):
+            (number,) = part.args
+            return number in declared or (
+                isinstance(number, IntTrueDiv) and all(map(exact, number.args))
+            )
+        # pyrefly: ignore [missing-attribute]
+        return bool(part.is_integer) and all(map(exact, part.args))
+
+    return (
+        bool(expression.free_symbols)
+        and expression.free_symbols <= declared
+        and exact(expression)
+    )
+
+
+def replays_a_config_scalar(node: Node) -> bool:
+    """Whether ``config_scalar_value`` knows the operation of ``node``."""
+    from ..language import _tracing_ops
+    from ..language.tunable_ops import _get_tunable
+
+    return (
+        node.op == "call_function"
+        and not node.kwargs
+        and (
+            node.target in _SCALAR_OPERATIONS
+            or node.target in (_get_tunable, _tracing_ops._new_var)
+            or _is_of_tunables_exactly(node)
+        )
+    )
+
+
 def config_scalar_value(
     node: object, config: Config, graph_infos: Sequence[GraphInfo]
 ) -> object:
@@ -2111,7 +2209,7 @@ def config_scalar_value(
             if not isinstance(info, NodeArgsGraphInfo):
                 raise _NoConfigScalar
             node = info.placeholder_to_outer_arg(node)
-        if node.op != "call_function" or node.kwargs:
+        if not replays_a_config_scalar(node):
             raise _NoConfigScalar
         if node.target is _get_tunable:
             (name,) = node.args
@@ -2121,7 +2219,13 @@ def config_scalar_value(
             (copied,) = node.args
             return value(copied)
         if node.target not in _SCALAR_OPERATIONS:
-            raise _NoConfigScalar
+            expression = node.meta["val"]._sympy_()
+            if names_a_carried_value(expression, graph_infos):
+                raise _NoConfigScalar
+            host = HostFunction.current()
+            expression = host.compiler_state.float_source_expr(expression)
+            assert isinstance(expression, sympy.Expr)
+            return host.resolve_tunable_expr(expression, config)
         operation = cast("Callable[..., object]", node.target)
         return operation(*map(value, node.args))
 
@@ -2170,9 +2274,13 @@ class SympyExprLowering(Lowering):
                     # A statement that takes a variable.  The expression is
                     # one where it names a copy (``q = t``, ``e = q + 0.25``):
                     # the number gets that variable.  Where it is a number
-                    # too (``e = t + 0.25``) there is none, as there was.
+                    # too (``e = t + 0.25``) there is none, as there was.  In
+                    # ``((q + 2.0) + 1.0) - 1.0`` the text of the expression is
+                    # the number that its first step got, so the symbols count.
                     expression = device_function.user_sympy_expr(self.expr)
-                    if isinstance(expr_from_string(expression), ast.Constant):
+                    if isinstance(
+                        expr_from_string(expression), ast.Constant
+                    ) and not device_function.reads_a_variable(self.expr):
                         raise backend.unsupported(
                             "a float that the device loop computes from "
                             "tunables that it declares (`e = t + 0.25`) and that "
@@ -2261,6 +2369,9 @@ def libdevice_import(name: str, alternate: str) -> str:
     from .triton.inline_triton_ops import inline_module_names
 
     fn = DeviceFunction.current()
+    # Record the compiler's own calls, including ones that will be
+    # outlined and those lowered on a temporary helper DeviceFunction.
+    fn.codegen.device_function.reads_fast_libdevice = True
     names = inline_module_names(fn)
     if (
         name not in names
@@ -3000,6 +3111,12 @@ class GraphInterpreter(LoweringContext, Interpreter):
         super().__init__(_LazyGraphModule({}, graph), garbage_collect_values=False)
         self.cg = cg
         self.env = self.env
+        # The first node with each expression, which names it in the code.
+        self.names: dict[object, Node] = {}
+        for node in graph.nodes:
+            value = node.meta.get("val")
+            if isinstance(value, (torch.SymInt, torch.SymFloat, torch.SymBool)):
+                self.names.setdefault((type(value), value.node.expr), node)
 
     def to_ast(self, value: object) -> ast.AST:
         """
@@ -3144,9 +3261,24 @@ class GraphInterpreter(LoweringContext, Interpreter):
         its variable (KNOWN_GAPS.md, tile-index-written-by-a-loop-or-branch).
         And a kernel that updates a value in place, except for ``clone``, which
         sees no update: it may have to reach the other names, which takes their
-        variable (second-holder-reads-the-rebound-value)."""
-        from ..language import _tracing_ops
+        variable (second-holder-reads-the-rebound-value).
+
+        In the loop over the chunks of a row, CuTe has no statement for a range of the
+        row's columns either: its result is the loop's index, which the loads and the
+        stores in the loop read.  With ``c = c + 1`` in a loop behind
+        ``c = hl.arange(row.size(0))`` they would be three columns too far:
+
+            for roffset_1 in range(0, 65, _REDUCTION_BLOCK_1):
+                rindex_1 = roffset_1 + thread
+                for t in range(3):
+                    rindex_1 = rindex_1 + 1
+                load = x[row, rindex_1]
+
+        So the range needs a variable where a statement rebinds it, and wherever the
+        kernel updates a value in place: that value can be a view of the range, which
+        has the variable of the range."""
         from ..language import tile_index
+        from .device_ir import statements_that_part
         from .device_ir import statements_that_rebind
         from .generate_ast import GenerateAST
 
@@ -3158,35 +3290,28 @@ class GraphInterpreter(LoweringContext, Interpreter):
         def is_result(value: object) -> bool:
             return isinstance(value, ast.Name) and value.id == result.id
 
+        updates_in_place = HostFunction.current().compiler_state.updates_in_place
+        val = node.meta.get("val")
+        if isinstance(val, torch.Tensor) and any(
+            codegen.rolled_reduction_index_var(size) == result.id for size in val.shape
+        ):
+            return updates_in_place or any(
+                statements_that_rebind(node, codegen.get_graph)
+            )
         if not any(is_result(self.env[arg]) for arg in node.all_input_nodes):
             return False
         others = [other for other, value in self.env.items() if is_result(value)]
-        rebinds = {
-            value: {*statements_that_rebind(value, codegen.get_graph)}
-            for value in (node, *others)
-        }
-
-        def needs(value: Node, statement: Node) -> bool:
-            # A branch reads what it takes ahead of its merge, a loop in every
-            # pass.  Two values that one statement rebinds need two variables.
-            is_loop = statement.target is not _tracing_ops._if
-            return statement in rebinds[value] or any(
-                user > statement or (is_loop and user is statement)
-                for user in value.users
-            )
-
         return (
             any(
-                statement > node and needs(kept, statement)
+                statement > node
                 for other in others
-                for start, kept in ((node, other), (other, node))
-                for statement in rebinds[start]
+                for statement in statements_that_part(node, other, codegen.get_graph)
             )
             and (
-                not HostFunction.current().compiler_state.updates_in_place
+                not updates_in_place
                 or HostFunction.current().compiler_state.is_kernels_clone(node)
             )
-            and all(value.target is not tile_index for value in rebinds)
+            and all(value.target is not tile_index for value in (node, *others))
         )
 
     def _record_final_codegen_result(self, node: Node, result: object) -> None:
@@ -3277,7 +3402,16 @@ class GraphInterpreter(LoweringContext, Interpreter):
                             val, torch.SymInt
                         ):
                             expr = val._sympy_()
-                        if isinstance(expr, sympy.Expr) and len(expr.free_symbols) > 0:
+                        # The first of the nodes that ``_dedupe_symints`` keeps
+                        # apart names their expression, as the only one would.  With
+                        # a later one's number ``n + (h + -0.0)`` in a nested loop
+                        # is ``2.0 + 0.7 + g``, and not ``2.0 + g + h_0``: the text
+                        # of an expression sorts its terms.
+                        if (
+                            isinstance(expr, sympy.Expr)
+                            and len(expr.free_symbols) > 0
+                            and self.names.get((type(val), val.node.expr), n) is n
+                        ):
                             env = CompileEnvironment.current()
                             # Keep track of what variable symints are stored in to support DeviceFunction.sympy_expr()
                             with contextlib.suppress(Exception):
@@ -3329,15 +3463,18 @@ def codegen_call_with_graph(
     args: list[ast.AST],
     *,
     copy_named_args: bool = True,
+    copies: dict[str, str] | None = None,
 ) -> list[object]:
+    """Emit the statements of ``graph`` with ``args`` for its inputs, and return its
+    outputs.  ``copies`` receives the variable that each copy is of."""
+    from .device_ir import uses_input
+
     with compile_lock:
         CompileEnvironment.current().backend.prepare_graph_codegen(cg, graph)
         new_args = []
         placeholders = graph.find_nodes(op="placeholder")
         for arg, placeholder in zip(args, placeholders, strict=True):
-            if all(
-                user.target == torch.ops.aten.sym_size.int for user in placeholder.users
-            ):
+            if not uses_input(placeholder, cg.get_graph):
                 # TODO(jansel): we should remove these sym_size-only args from the graph
                 new_args.append(arg)
             elif copy_named_args and isinstance(arg, ast.Name):
@@ -3350,6 +3487,8 @@ def codegen_call_with_graph(
                         statement_from_string(f"{copy_name} = {{arg}}", arg=arg)
                     )
                 new_args.append(expr_from_string(copy_name))
+                if copies is not None:
+                    copies[copy_name] = arg.id
             else:
                 with cg.statement_owner_node(placeholder):
                     new_args.append(cg.lift(arg))

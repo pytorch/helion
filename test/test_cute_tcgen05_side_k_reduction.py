@@ -719,6 +719,7 @@ def test_side_k_reduction_declines_and_envelope_guards() -> None:
             "cute_pdl": False,
         }
         b_ln_sc.config_spec.normalize(cfg_ln_clc, _fix_invalid=True)
+        assert cfg_ln_clc["tcgen05_persistence_model"] == "static_persistent"
         src_ln_clc = b_ln_sc.to_code(helion.Config(**cfg_ln_clc))
         assert "'helion_tcgen05_side_k_stats'" in src_ln_clc
         assert "_helion_cute_disable_bake_tensor_shapes" not in src_ln_clc
@@ -734,22 +735,6 @@ def test_side_k_reduction_declines_and_envelope_guards() -> None:
         assert "'helion_tcgen05_side_k_stats'" not in b_ln_sc.to_code(
             helion.Config(**cfg_ln_nosc)
         )
-        # Hoisted griddepcontrol_wait sits inside the xform role prelude BEFORE
-        # the persistent while loop (zero per-tile waits).
-        xform_if = next(
-            node
-            for node in ast.walk(ast.parse(src_ln_clc))
-            if isinstance(node, ast.If)
-            and "_cute_ld_acquire_gpu_u32" in ast.unparse(node)
-        )
-        while_idx = next(
-            i for i, st in enumerate(xform_if.body) if isinstance(st, ast.While)
-        )
-        assert any(
-            "griddepcontrol_wait()" in ast.unparse(st)
-            for st in xform_if.body[:while_idx]
-        )
-        assert "griddepcontrol_wait()" not in ast.unparse(xform_if.body[while_idx])
         b_ln_4k = cpu_bind(
             _layernorm_fold_mm,
             (
@@ -780,6 +765,22 @@ def test_side_k_reduction_declines_and_envelope_guards() -> None:
         assert "_helion_cute_disable_bake_tensor_shapes" not in src_ln_cn2
         assert "is_preferred_cluster((2, 2, 1))" in src_ln_cn2
         assert "tcgen05_fallback_cluster: cutlass.Constexpr" in src_ln_cn2
+        # Cluster launch control starts the kernel early even if cute_pdl is
+        # off. The xform warps wait once, BEFORE the persistent while loop.
+        xform_if = next(
+            node
+            for node in ast.walk(ast.parse(src_ln_cn2))
+            if isinstance(node, ast.If)
+            and "_cute_ld_acquire_gpu_u32" in ast.unparse(node)
+        )
+        while_idx = next(
+            i for i, st in enumerate(xform_if.body) if isinstance(st, ast.While)
+        )
+        assert any(
+            "griddepcontrol_wait()" in ast.unparse(st)
+            for st in xform_if.body[:while_idx]
+        )
+        assert "griddepcontrol_wait()" not in ast.unparse(xform_if.body[while_idx])
         # Strict refusal & repair on TMEM-A, single N-tile, and prologue-attached.
         cfg_tmem_sc = dict(cfg_ln_clc) | {"tcgen05_a_source": "tmem"}
         with pytest.raises(helion.exc.InvalidConfig):

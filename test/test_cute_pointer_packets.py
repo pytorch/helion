@@ -1319,6 +1319,7 @@ def _row_args(kernel: Any, rows: int, width: int) -> tuple[Any, ...]:
     )
 
 
+@pytest.mark.usefixtures("seeds_by_structure")
 @pytest.mark.parametrize(
     "kernel,rows,seen",
     [

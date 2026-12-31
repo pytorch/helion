@@ -19,6 +19,7 @@ import cuda.bindings.driver as _standalone_cuda_driver
 # pyrefly: ignore [missing-import]
 from cuda.bindings.driver import CUstream  # noqa: F401  # Emitted wrapper annotation.
 import cutlass
+from cutlass._mlir import ir as _standalone_ir
 from cutlass.base_dsl.compiler import ExtraCompilerOpts
 import cutlass.cute as cute
 from cutlass.cute.runtime import make_ptr
@@ -175,24 +176,84 @@ def _standalone_validate_alignment(
         )
 
 
+# A frozen copy of ``helion._compiler.runtime_tensor_guards.elements_lie_apart``
+# (this module stays Helion-free; a test keeps them equal).
+def _standalone_elements_lie_apart(left: torch.Tensor, right: torch.Tensor) -> bool:
+    itemsize = left.dtype.itemsize
+    if not left.numel() or not right.numel():
+        return True
+    if itemsize != right.dtype.itemsize:
+        return False
+    offset = right.data_ptr() - left.data_ptr()
+    if offset < 0:
+        left, right, offset = right, left, -offset
+    if offset % itemsize:
+        return False
+    offset //= itemsize
+    if offset > sum(
+        (size - 1) * stride
+        for size, stride in zip(left.shape, left.stride(), strict=True)
+    ):
+        return True
+    if left.ndim != right.ndim:
+        return False
+    # Per stride, the elements of each along it; stride 1 may be no dim's, as
+    # in ``x[::2]`` beside ``x[1::2]``.
+    extents: dict[int, tuple[int, int]] = {}
+    for n, s, m, t in zip(
+        left.shape, left.stride(), right.shape, right.stride(), strict=True
+    ):
+        if n == 1 and m == 1:
+            continue
+        stride = t if n == 1 else s
+        if (n > 1 and m > 1 and s != t) or stride == 0 or stride in extents:
+            return False
+        extents[stride] = n, m
+    extents.setdefault(1, (1, 1))
+    apart = False
+    steps = []
+    for stride in sorted(extents, reverse=True):
+        n, m = extents[stride]
+        start, offset = divmod(offset, stride)
+        apart = apart or start >= n
+        steps.append((stride, max(n, start + m)))
+    # The coordinates of both boxes name distinct addresses where each stride
+    # steps past all the ones below it.
+    reach = 0
+    for stride, extent in reversed(steps):
+        if stride <= reach:
+            return False
+        reach += stride * (extent - 1)
+    return apart
+
+
 def _standalone_validate_aliases(
-    args: Sequence[torch.Tensor], expected: tuple[bool, ...]
+    args: Sequence[torch.Tensor], expected: tuple[bool | str, ...]
 ) -> None:
+    """Raise unless each pair of tensors is as at the export: storages that lie
+    apart (True), two views of one that share no element ("elements"), or neither
+    (False).  Views that share no element are as good as the last."""
     spans = []
     for tensor in args:
         storage = tensor.untyped_storage()
         start = storage.data_ptr()
         spans.append((tensor.device, start, start + storage.nbytes()))
-    disjoint = tuple(
+    actual = tuple(
         left[1] == left[2]
         or right[1] == right[2]
         or left[0] != right[0]
         or left[2] <= right[1]
         or right[2] <= left[1]
+        or (_standalone_elements_lie_apart(args[index], args[other]) and "elements")
         for index, left in enumerate(spans)
-        for right in spans[index + 1 :]
+        for other, right in enumerate(spans[index + 1 :], index + 1)
     )
-    if disjoint != expected:
+    # Code for tensors that may meet keeps their order, which views that do not
+    # meet can take as well.
+    if any(
+        now != then and (then or now is True)
+        for now, then in zip(actual, expected, strict=True)
+    ):
         raise ValueError("Tensor aliasing does not match the exported CuTe workload")
 
 
@@ -209,7 +270,8 @@ def _standalone_validate_one_device(
 def _standalone_validate_mma_dag_aliases(
     args: Sequence[object], indices: tuple[int, ...], stored: tuple[bool, ...]
 ) -> None:
-    """The cute_mma_dag alias guard: the byte span of every tensor argument
+    """The cute_mma_dag alias guard, without its proof for columns of one matrix
+    (``MmaDagAliasGuard``), which an export refuses: the byte span of every tensor argument
     the kernel stores to is disjoint from every other tensor argument's
     (the kernel was compiled against distinct storages and reads them as
     such; two loads may alias)."""
@@ -339,6 +401,50 @@ cast("Any", _StandaloneCuTeDSL).mangle_name = _standalone_mangler(
 )
 
 
+def _standalone_align_int64(_dsl: object, module: Any, _name: str) -> None:  # noqa: ANN401
+    """State the alignment of the loads and stores of 64-bit integers.
+
+    The DSL's ``Pointer.load`` and ``Pointer.store`` state none, and LLVM then
+    takes that of its default data layout, 4 bytes for an ``i64`` (8 for a
+    ``double``). NVPTX splits an access that is aligned to less than its size, so
+    an ``int64`` element was read by two ``ld.global.b32`` and written by two
+    ``st.global.b32``. The DSL knows the alignment of a tensor's pointer, which
+    the launch checked: an address that is a multiple of 4 alone keeps the two
+    accesses. (An address that the kernel reads itself, a row of a stack tensor,
+    was one access before: ``cute.make_ptr`` tells LLVM that it is a multiple of
+    the element's size.)
+
+    The DSL calls it with the traced module, before its passes
+    (``trace_finalize_hooks``)."""
+
+    ir = cast("Any", _standalone_ir)
+    advance = ir.WalkResult.ADVANCE
+    int64 = ir.IntegerType.get_signless(64, context=module.context)
+    eight = ir.IntegerAttr.get(int64, 8)
+
+    def visit(op: Any) -> object:  # noqa: ANN401
+        if op.name == "llvm.load":
+            word, address = op.results[0], op.operands[0]
+        elif op.name == "llvm.store":
+            word, address = op.operands
+        else:
+            return advance
+        source = address.owner
+        if (
+            word.type != int64
+            or "alignment" in op.attributes
+            or isinstance(source, ir.Block)
+            or source.name != "builtin.unrealized_conversion_cast"
+        ):
+            return advance
+        pointer = source.operands[0]
+        if isinstance(pointer, cute.Pointer) and pointer.alignment >= 8:
+            op.attributes["alignment"] = eight
+        return advance
+
+    module.operation.walk(visit)
+
+
 def _standalone_compile(
     wrapper: object,
     launch_args: Sequence[object],
@@ -444,7 +550,9 @@ def _standalone_compile(
         outer = _STANDALONE_NAMES.neutral
         _STANDALONE_NAMES.neutral = True
         try:
-            return cute.compile[tuple(compile_options)](wrapper, *launch_args)
+            return cute.compile[tuple(compile_options)](
+                wrapper, *launch_args, trace_finalize_hooks=_standalone_align_int64
+            )
         finally:
             _STANDALONE_NAMES.neutral = outer
             # The DSL keeps the functions of its last trace, which it does not read

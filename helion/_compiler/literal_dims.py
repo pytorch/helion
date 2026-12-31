@@ -21,6 +21,7 @@ its lowering cannot address (CuTe's ``cute/literal_dims.py``, Metal's
 from __future__ import annotations
 
 from itertools import starmap
+import math
 import operator
 from typing import TYPE_CHECKING
 from typing import cast
@@ -106,13 +107,16 @@ _NOT_POINTWISE = MATMUL_TARGETS | {_reduce, _associative_scan}
 
 
 def tile_block(
-    env: CompileEnvironment, config: Config, block_id: int | None
+    env: CompileEnvironment, config: Config | None, block_id: int | None
 ) -> int | None:
-    """``block_id``'s canonical id if it is a tile block wider than 1."""
+    """``block_id``'s canonical id if it is a tile block wider than 1 (of any
+    width without a ``config``)."""
     if block_id is None:
         return None
     block_id = env.canonical_block_id(block_id)
-    if env.block_sizes[block_id].reduction or block_extent(env, config, block_id) == 1:
+    if env.block_sizes[block_id].reduction or (
+        config is not None and block_extent(env, config, block_id) == 1
+    ):
         return None
     return block_id
 
@@ -150,7 +154,7 @@ def describe_holder(holder: Holder) -> str:
 
 
 class LiteralDimAnalysis:
-    def __init__(self, graphs: Sequence[GraphInfo], config: Config) -> None:
+    def __init__(self, graphs: Sequence[GraphInfo], config: Config | None) -> None:
         from .device_ir import reachable_graphs
 
         self.env = CompileEnvironment.current()
@@ -344,6 +348,13 @@ class LiteralDimAnalysis:
     ) -> tuple[Holder, ...]:
         return tuple(starmap(_merge, zip(left, right, strict=True)))
 
+    def extent(self, size: int | torch.SymInt) -> int | torch.SymInt:
+        """``size``, or its value where the backend knows it under the config."""
+        return size
+
+    def unit(self, size: int | torch.SymInt) -> bool:
+        return self.env.known_equal(self.extent(size), 1)
+
     def keeps_dims(self, node: Node) -> bool:
         """Whether a view keeps its source's non-unit dims in order (adding or
         dropping unit dims only)."""
@@ -351,10 +362,11 @@ class LiteralDimAnalysis:
         value = self.value(node)
         if source is None or value is None:
             return False
-        source_sizes = [s for s in source.shape if not self.env.known_equal(s, 1)]
-        sizes = [s for s in value.shape if not self.env.known_equal(s, 1)]
+        source_sizes = [s for s in source.shape if not self.unit(s)]
+        sizes = [s for s in value.shape if not self.unit(s)]
         return len(source_sizes) == len(sizes) and all(
-            starmap(self.env.known_equal, zip(source_sizes, sizes, strict=True))
+            self.env.known_equal(self.extent(left), self.extent(right))
+            for left, right in zip(source_sizes, sizes, strict=True)
         )
 
     def aligned_dims(self, node: Node, value: torch.Tensor) -> tuple[Holder, ...]:
@@ -368,11 +380,11 @@ class LiteralDimAnalysis:
         source_dims = [
             dim
             for dim in range(source_val.ndim)
-            if not self.env.known_equal(source_val.shape[dim], 1)
+            if not self.unit(source_val.shape[dim])
         ]
         holders: list[Holder] = []
         for size in value.shape:
-            if self.env.known_equal(size, 1):
+            if self.unit(size):
                 holders.append(None)
                 continue
             if not source_dims:
@@ -554,3 +566,91 @@ class LiteralDimAnalysis:
             if not changed:
                 break
         self.final = True
+
+
+class _SplitTileDims(LiteralDimAnalysis):
+    """Also follows a tile through a view that splits it: ``t.view(parts, 16,
+    tile_n)`` with ``parts = tile_m.block_size // 16`` holds the rows of
+    ``tile_m`` in its literal dim, whether or not the parts are merged with
+    the dims in front of them."""
+
+    def compute(self, info: GraphInfo, node: Node) -> tuple[Holder, ...] | None:
+        value = self.value(node)
+        source = node.args[0] if node.target in VIEW_TARGETS else None
+        source_val = self.value(source)
+        if value is None or source_val is None or self.keeps_dims(node):
+            return super().compute(info, node)
+        assert isinstance(source, Node)
+        # The view keeps the dims around the one that it splits.
+        added = value.ndim - source_val.ndim
+        same = self.env.known_equal
+        first = 0
+        while first < min(source_val.ndim, value.ndim) and same(
+            source_val.shape[first], value.shape[first]
+        ):
+            first += 1
+        if (
+            added <= 0
+            or first == source_val.ndim
+            or not all(
+                same(source_val.shape[dim], value.shape[dim + added])
+                for dim in range(first + 1, source_val.ndim)
+            )
+        ):
+            holders = super().compute(info, node)
+            extent, tile = value.shape[-1], source_val.shape[-1]
+            if (
+                holders is None
+                or not isinstance(extent, int)
+                or extent <= 0
+                or not same(
+                    math.prod(value.shape[:-1]),
+                    math.prod(source_val.shape[:-1]) * (tile // extent),
+                )
+            ):
+                return holders
+            # t.reshape(tile_m.block_size * parts, 16) with parts =
+            # tile_n.block_size // 16 merges the rows with the parts. Its
+            # literal dim still holds columns of tile_n.
+            return *holders[:-1], self.dim_holder(source, source_val.ndim - 1)
+        return tuple(
+            self.dim_holder(source, min(dim, max(first, dim - added))) if lit else None
+            for dim, lit in enumerate(self.literal_dims(value))
+        )
+
+
+def tile_reductions(graphs: Sequence[GraphInfo]) -> dict[Node, tuple[int, int]]:
+    """The reductions over a literal dim that holds a tile's elements, with
+    the tile's block and the dim's extent.
+
+    ``torch.sum(t.view(parts, 16, tile_n), 1)`` with ``parts =
+    tile_m.block_size // 16`` adds the rows that ``tile_m`` indexes. The
+    reduction block of 16 indexes none of them: a loop over it in chunks of 8
+    would add the same rows twice, and each of its threads would hold them all.
+    """
+    from .inductor_lowering import ReductionLowering
+
+    env = CompileEnvironment.current()
+    literal: list[tuple[Node, Node, int, int]] = []
+    for info in graphs:
+        for node in info.graph.nodes:
+            lowering = node.meta.get("lowering")
+            if not isinstance(lowering, ReductionLowering):
+                continue
+            for operand in node.all_input_nodes:
+                value = operand.meta.get("val")
+                if not isinstance(value, torch.Tensor):
+                    continue
+                for dim in lowering.reduced_dims(node, value):
+                    extent = value.shape[dim]
+                    if isinstance(extent, int) and literal_extent(env, extent):
+                        literal.append((node, operand, dim, extent))
+    if not literal:
+        return {}
+    analysis = _SplitTileDims(graphs, None)
+    analysis.propagate()
+    return {
+        node: (tile, extent)
+        for node, operand, dim, extent in literal
+        if isinstance(tile := analysis.dim_holder(operand, dim), int)
+    }

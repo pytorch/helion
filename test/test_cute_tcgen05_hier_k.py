@@ -333,6 +333,8 @@ class TestCuteTcgen05HierK(TestCase):
                 self.assertIn("'rhs_hier_k_view':", code, label)
                 self.assertIn("'k_total_size': 512", code, label)
                 self.assertIn("cute.local_tile(tma_tensor_a,", code, label)
+                # The outer K loop is a part of the product: no loop runs it again.
+                self.assertNotIn("end_pass", code, label)
 
     def test_hier_k_wgrad_mid_batch_output_and_narrow_n_seed(self) -> None:
         o = torch.empty((2, 32, 2048, 128), dtype=torch.bfloat16)
@@ -399,7 +401,7 @@ class TestCuteTcgen05HierK(TestCase):
                 baked=True,
             )
 
-    def test_hier_k_bk_clamped_and_non_divisible_refused(self) -> None:
+    def test_hier_k_bk_clamped_and_non_divisible_declined(self) -> None:
         o = torch.empty((8, 16, 1024, 96), dtype=torch.bfloat16)
         w = torch.empty((1536, 1536), dtype=torch.bfloat16)
         with (
@@ -427,10 +429,11 @@ class TestCuteTcgen05HierK(TestCase):
                 tcgen05_cluster_m=1,
                 tcgen05_ab_stages=2,
             )
-            with self.assertRaisesRegex(
-                helion.exc.BackendUnsupported, "hierarchical-K"
-            ):
-                bk.to_triton_code(bad)
+            # No TMA box covers the 96 columns of a head in tiles of 64. The
+            # scalar dot adds them, with a mask past the last one.
+            code = bk.to_triton_code(bad)
+            self.assertNotIn("tcgen05_warp_idx", code)
+            self.assertIn("mask_4 = indices_4 < 96", code)
 
         # FP8 e4m3 has mma_k=32; K_in=48 yields max_hier_bk=16 < mma_k and
         # cleanly declines tcgen05 search rather than producing max < min.

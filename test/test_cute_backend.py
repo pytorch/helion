@@ -13551,12 +13551,13 @@ class TestCuteBackend(TestCase):
                 {None, "explicit_epi_tile"},
             ),
             (
+                # TMA loads a w that all matrices of the batch read by columns, too.
                 cute_rhs_batched_dot_tcgen05,
                 (
                     torch.empty(64, 256, device=DEVICE, dtype=torch.bfloat16).T,
                     torch.empty(2, 64, 256, device=DEVICE, dtype=torch.bfloat16),
                 ),
-                {None},
+                {None, "explicit_epi_tile"},
             ),
         )
         with patch(

@@ -85,6 +85,7 @@ from helion._compiler.cute.autotune.mma_dag_surface import enable_cute_mma_dag_s
 from helion._testing import DEVICE
 from helion._testing import import_example
 from helion._testing import skipIfRefEagerMark
+from helion._testing.cute_dense_tcgen05 import wrapper_plans
 from helion._testing.cute_mma_dag import DETERMINISM_LAUNCHES
 from helion._testing.cute_mma_dag import LAUNCHES
 from helion._testing.cute_mma_dag import assert_close
@@ -1499,9 +1500,10 @@ def test_the_persistent_launch_loops_over_tiles_around_one_setup() -> None:
     assert fixed.get("pid_type", "flat") == "flat" and "num_sm_multiplier" not in fixed
 
 
-def test_an_offset_tile_that_can_leave_the_tensor_is_not_mine() -> None:
-    # seqlen 500: the last chunk's tile reads rows 384..511 of a 500-row x,
-    # which the masked scalar lowering zero-fills.
+def test_an_offset_tile_that_can_leave_the_tensor_is_loaded_by_rows() -> None:
+    # seqlen 500: the last chunk's tile reads rows 384..511 of a 500-row x.  No
+    # tensor-map box holds such a tile: each row is a load of its own, zeros past the
+    # end as in the ordinary lowering, which only the warp mode has here.
     helion_mamba2_chunk_state_kernel = import_example(
         "mamba2_chunk_state"
     ).helion_mamba2_chunk_state_kernel
@@ -1509,7 +1511,14 @@ def test_an_offset_tile_that_can_leave_the_tensor_is_not_mine() -> None:
     bound = _bind_fn(
         helion_mamba2_chunk_state_kernel.fn, _chunk_state_inputs(seqlen=500)
     )
-    assert bound.config_spec.cute_mma_dag is None
+    spec = bound.config_spec
+    assert spec.cute_mma_dag is not None
+    config = helion.Config(
+        block_sizes=[64, 64, 64], cute_mma_dag="warp", cute_mma_dag_warps=4
+    )
+    code = bound.to_code(spec.normalized_config(config))
+    assert re.search(r"cutlass\.Int32\(16\) if md_gi\w* < 500 else", code)
+    assert "cp_async_16_zfill(" in code
 
 
 # --------------------------------------------------------------------------
@@ -8577,6 +8586,38 @@ def test_lane_loads_and_the_lookahead_schedule_never_share_a_subject() -> None:
     assert lane_survives and ahead_survives
 
 
+def _two_products(
+    a: torch.Tensor, b: torch.Tensor, c: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    left = a.new_empty([a.size(0), b.size(1)], dtype=torch.float32)
+    right = torch.empty_like(left)
+    for tile_m, tile_n in hl.tile(left.shape):
+        first = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        second = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(a.size(1)):
+            first = torch.addmm(first, a[tile_m, tile_k], b[tile_k, tile_n])
+            second = torch.addmm(second, a[tile_m, tile_k], c[tile_k, tile_n])
+        left[tile_m, tile_n] = first
+        right[tile_m, tile_n] = second
+    return left, right
+
+
+def test_an_expanded_row_takes_no_tensor_map() -> None:
+    # ``b = row.expand(256, -1)`` has strides (0, 1). A map takes the dim with
+    # the smallest stride as the contiguous one and would fetch b[1] from the
+    # bytes behind ``row``. The lanes load such a tile.
+    args = tuple(torch.empty(256, n, dtype=torch.bfloat16) for n in (256, 128, 128))
+    maps = {}
+    for name in ("plain", "expanded"):
+        if name == "expanded":
+            args = (args[0], args[1][:1].expand(256, -1), args[2])
+        bound = _bind_fn(_two_products, args)
+        code = bound.to_code(_config(64, 16, 32, warps=4, stages=2))
+        (plan,) = [p for p in wrapper_plans(code) if p["kind"] == "helion_mma_dag_tma"]
+        maps[name] = [plan[f"tma{i}_idx"] for i in range(plan["tma_count"])]
+    assert maps == {"plain": [0, 1, 2], "expanded": [0, 2]}
+
+
 def test_a_tf32_tile_read_k_major_and_mn_major_takes_the_32_byte_unit_swizzle() -> None:
     # full_gla's training backward without the gate gradient
     # (``chunk_bwd_dqkg_scalar_helion(diag_anchored=True, compute_dg=False)``):
@@ -10620,6 +10661,24 @@ def test_fp32_gla_output_reads_h_mn_major_by_tma(
     ref = run_triton(fn, args, block_sizes)
     for lhs, rhs in zip(out, ref, strict=True):
         assert torch.equal(lhs, rhs)
+
+
+@_COMPILED_PATH
+@_SM100_GPU
+@pytest.mark.cuda
+@pytest.mark.parametrize("expanded", (0, 1, 2), ids=("a", "b", "c"))
+def test_products_of_an_expanded_row_match_torch(expanded: int) -> None:
+    args = [
+        torch.randint(-2, 3, (256, n), device=DEVICE).bfloat16()
+        for n in (256, 128, 128)
+    ]
+    args[expanded] = args[expanded][:1].expand(256, -1)
+    a, b, c = args
+    _source, (left, right) = _run_cute(
+        _two_products, tuple(args), _device_config([64, 16, 32], 4, 2)
+    )
+    assert torch.equal(left, a.float() @ b.float())
+    assert torch.equal(right, a.float() @ c.float())
 
 
 @_COMPILED_PATH

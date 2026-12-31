@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import enum
 import math
 import operator
 from typing import TYPE_CHECKING
@@ -53,12 +54,14 @@ from .._compiler.inductor_matmul import MatmulFacts
 from .._compiler.inductor_matmul import MatmulPlan
 from .._compiler.metal._constants import MAX_THREADS_PER_THREADGROUP
 from . import config
+from .codegen.bucketize import wave_of_threads
 from .codegen.kernel import MATMUL_WELFORD
 from .codegen.kernel import ONE_TRIP_PACKET_BYTES
 from .codegen.kernel import PARTS_KEPT_WHOLE
 from .codegen.kernel import RDIM_SEGMENT_MIN
 from .codegen.kernel import RDIM_SEGMENTS_MAX
 from .codegen.kernel import SPLIT_LAYOUT
+from .codegen.kernel import SPLIT_ONCE
 from .codegen.kernel import UNROLL_RUNS_MAX
 from .codegen.kernel import HelionKernel
 from .codegen.kernel import binade_sums_exact
@@ -67,6 +70,7 @@ from .codegen.kernel import matmul_welford_stage
 from .codegen.kernel import partial_is_result
 from .codegen.tiling import REDUCTION_RUNS_MAX
 from .codegen.tiling import UNROLLED_RDIM_MAX
+from .codegen.tiling import rereads_rdim
 from .support import MATMUL_DTYPES
 from .support import MIX_ORDER_FINISHES
 from .support import MIX_ORDER_REDUCTION
@@ -77,6 +81,8 @@ from .support import native_matmul_enabled
 from .support import python_wrapper
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from collections.abc import Iterable
     from collections.abc import Iterator
     from collections.abc import Sequence
 
@@ -84,6 +90,8 @@ if TYPE_CHECKING:
     from torch._inductor.ir import IRNode
     from torch._inductor.loop_body import LoopBody
     from torch._inductor.scheduler import Scheduler
+
+    from .codegen.scheduling import HelionScheduling
 
 
 # The reductions that keep Triton's rule for a persistent rdim
@@ -125,42 +133,6 @@ PERSISTENT_WELFORD_RDIM = 2**18
 # HelionChoices.parts_stay_persistent() asks it while lowering, where only the
 # split's inner_reduction is known).
 STOCK_PERSISTENT_RDIM = {"inner": 1024 * 16, "other": 64 * 16}
-
-
-def rereads_rdim(features: SIMDKernelFeatures, reduction_type: str) -> bool:
-    """Whether a kernel with a reduction of ``reduction_type`` (an online
-    softmax or a Welford reduction) reads each rdim again after it: another
-    reduction over the rdim or a value of each element of it that depends on
-    the reduction's results, as the output of softmax(x, -1) or the sum of it,
-    or a LayerNorm's normalized values. Its loop then reads the rdim twice,
-    where one block reads it once; a kernel that only reduces the rdim, as
-    cross-entropy's max and log-sum-exp, reads it once either way, and one
-    block of 262144 lanes is slower than the loop for them. So does one that
-    also writes a value of each element the reduction's results do not reach,
-    as the logits y = x * 2 that a cross-entropy of y returns beside its loss:
-    the loop writes it in the pass that reduces the rdim."""
-    total = sympy.Mul(features.numel, features.reduction_numel)
-    nodes = features.scheduler_nodes()
-    # The buffers the reduction's results reach, in kernel order: its own, then
-    # those of the nodes that read one of them.
-    reached = OrderedSet(
-        name
-        for node in nodes
-        if isinstance(node.node, ComputedBuffer)
-        and node.node.get_reduction_type() == reduction_type
-        for name in node.get_buffer_names()
-    )
-    for node in nodes:
-        if not isinstance(node.node, ComputedBuffer) or not any(
-            dep.name in reached for dep in node.read_writes.reads
-        ):
-            continue
-        if node.is_reduction() or V.graph.sizevars.statically_known_equals(
-            sympy_product(node.get_ranges()[0]), total
-        ):
-            return True
-        reached.update(node.get_buffer_names())
-    return False
 
 
 def rereads_one_pass_rdim(features: SIMDKernelFeatures) -> bool:
@@ -572,6 +544,100 @@ def transposes_onto(node: SchedulerNode, name: str, inner_loop: int) -> bool:
     return False
 
 
+class PointwiseLoops:
+    """The pointwise loops and group before or after trying a split."""
+
+    def __init__(self, node: BaseSchedulerNode) -> None:
+        self.node = node
+        self.group = node.group
+        self.states = [
+            (sn, sn.snapshot_loop_state())
+            for sn in node.get_nodes()
+            if isinstance(sn, SchedulerNode)
+        ]
+
+    def install(self) -> None:
+        for sn, state in self.states:
+            sn.restore_loop_state(state)
+        if isinstance(self.node, FusedSchedulerNode):
+            self.node.group = self.group
+            refresh_group_node_dependencies(self.node)
+
+
+class ProducerOrder(enum.Enum):
+    """When the splits of a graph take their producers, in one run of the fusion. An
+    order holds within a round: Inductor collects the pairs that can fuse, takes them
+    one by one, and starts again."""
+
+    # Before any other pair. For
+    #     y = x.relu(); return y, y.sum(-1), (y * x).sum(0)
+    # the split of the last sum takes y, and only y.sum(-1) reads y back. If the
+    # two sums join each other first, their kernel loads y and x, and so x is
+    # loaded twice.
+    FIRST = enum.auto()
+    # After all other pairs. For
+    #     y = x * w; return y, y.amax(), (y * x).sum(-1)
+    # the sum takes y, and only the split of y.amax() reads y back.
+    LAST = enum.auto()
+    # After the pairs of two pointwise nodes or two reductions, and before the
+    # other pairs of a pointwise node and a reduction. Inductor compares this only
+    # for pairs whose memory scores are within 16 times of each other, and takes the
+    # higher score otherwise. For
+    #     y = x.relu(); z = y * x; return y, z, (y * x).sum(0), z.sum(-1)
+    # y and z join each other, then the split takes both. A split that comes first
+    # takes y alone. One that comes last leaves both to z.sum(-1). In either case
+    # the kernel without y loads x and y again.
+    BETWEEN = enum.auto()
+
+    def rank(self, score: FusionScore) -> FusionScore:
+        if self is ProducerOrder.BETWEEN:
+            # 1 for two nodes of one kind, 0 for a pointwise node and a reduction
+            return dataclasses.replace(score, node_type_score=cast("int", 0.5))
+        # The score that Inductor compares first
+        end = math.inf if self is ProducerOrder.FIRST else -math.inf
+        return dataclasses.replace(score, template_score=cast("int", end))
+
+
+@dataclasses.dataclass
+class SplitReindex:
+    """What a trial of reindex_onto_reduction() found for one pair."""
+
+    score: FusionScore
+    loops: PointwiseLoops
+
+
+@dataclasses.dataclass
+class OrderedFusion:
+    """One run of the fusion with an order for the splits (fusion_plan)."""
+
+    order: ProducerOrder
+    # By the pair of a producer and a split, until the two fuse.
+    reindexes: dict[tuple[BaseSchedulerNode, BaseSchedulerNode], SplitReindex] = (
+        dataclasses.field(default_factory=dict)
+    )
+
+
+def ordered_fusion(
+    scheduler: Scheduler, node1: BaseSchedulerNode, node2: BaseSchedulerNode
+) -> OrderedFusion | None:
+    """The run that decides whether the reduction `node2` takes the pointwise `node1`,
+    None in Inductor's own."""
+    if (
+        inductor_config.cuda_backend == "helion"
+        and not node1.is_reduction()
+        and node2.is_reduction()
+        and (device := node1.get_device()) is not None
+        and device.type == "cuda"
+    ):
+        return cast("HelionScheduling", scheduler.get_backend(device)).ordered_fusion
+    return None
+
+
+def is_split(node: SchedulerNode) -> bool:
+    """Whether this is the first kernel of a split reduction."""
+    return isinstance(node.node, ComputedBuffer) and node.node._split_size is not None
+
+
 def reindex_onto_reduction(
     scheduler: Scheduler, node1: BaseSchedulerNode, node2: BaseSchedulerNode
 ) -> int:
@@ -623,7 +689,13 @@ def reindex_onto_reduction(
     pointwise node that writes or reads the buffer once per element in some
     order of its loops, a reduction that reads it once per element. That is
     what makes the reindex a bijection between their iterations. A pointwise
-    node that mutates or aliases a buffer keeps its loops too."""
+    node that mutates or aliases a buffer keeps its loops too.
+
+    A run of the fusion with an order for the splits (fusion_plan) keeps the
+    new loops for the pair alone, from the scheduler's dependency check
+    (HelionScheduling.can_fuse_vertical()) until fuse(): on the node they would
+    change the score of its other pairs. There a split that has already joined
+    other nodes can take the pointwise node too."""
     device = node1.get_device()
     if not (
         device is not None
@@ -633,6 +705,22 @@ def reindex_onto_reduction(
     ):
         return 0
     pointwise, reduction = (node2, node1) if node1.is_reduction() else (node1, node2)
+    run = ordered_fusion(scheduler, node1, node2)
+    if run is not None and type(node2) is FusedSchedulerNode:
+        # For y = x * w; z = y.relu(), the splits of z.sum(0) and (z * x).sum(0)
+        # can join each other before either can take z, which first waits for y.
+        # The producers then take the loops of a split in the group, and the
+        # scheduler still checks them against the whole group.
+        reduction = next(
+            (
+                sn
+                for sn in node2.get_nodes()
+                if isinstance(sn, SchedulerNode)
+                and is_split(sn)
+                and pointwise.get_operation_names() & sn.ancestors
+            ),
+            node2,
+        )
     if not isinstance(reduction, SchedulerNode) or reduction._body is None:
         return 0
     if not all(isinstance(sn, SchedulerNode) for sn in pointwise.get_nodes()):
@@ -655,10 +743,7 @@ def reindex_onto_reduction(
     # each tile_x (in0[:, tile_x]) of both inputs and took 37.0 us, against
     # 25.3 us for the pointwise kernel and 5.0 us for the sums over y that
     # read its output back (GB300).
-    if not (
-        isinstance(reduction.node, ComputedBuffer)
-        and reduction.node._split_size is not None
-    ):
+    if not is_split(reduction):
         return 0
     # The reindex sticks once the pair passes can_fuse(), which the scheduler
     # asks of every candidate pair before it picks one: a pointwise node that
@@ -676,7 +761,9 @@ def reindex_onto_reduction(
         # A buffer's defining op is the node that wrote it, never a fused group.
         producer = scheduler.name_to_buf[dep.name].defining_op
         if isinstance(producer, SchedulerNode) and not producer.is_reduction():
-            return 0
+            # A smaller output, 0.1 * x.mean(0), fuses with neither.
+            if run is None or V.graph.get_numel(dep.name) == pointwise.group[1][0]:
+                return 0
     snodes = cast("list[SchedulerNode]", pointwise.get_nodes())
     if pointwise.has_aliasing_or_mutation() or any(
         sn._sizes != snodes[0]._sizes for sn in snodes
@@ -708,7 +795,10 @@ def reindex_onto_reduction(
         pointwise.read_writes.buffer_names() & reduction.read_writes.buffer_names(),
         key=lambda name: (
             -V.graph.sizevars.optimization_hint(
-                V.graph.get_buffer(name).get_numel(), fallback=0
+                # The kernel that wrote b[mask] = v in place has no tensor output:
+                # ask for b itself.
+                V.graph.get_numel(scheduler.mutation_real_name.get(name, name)),
+                fallback=0,
             )
         ),
     )
@@ -734,15 +824,10 @@ def reindex_onto_reduction(
     if plan is None:
         return 0
     shared, red_order, pw_vars, pw_order = plan
-    states = [(sn, sn.snapshot_loop_state()) for sn in snodes]
-    group = pointwise.group
+    original = PointwiseLoops(pointwise)
 
     def restore() -> int:
-        for sn, state in states:
-            sn.restore_loop_state(state)
-        if isinstance(pointwise, FusedSchedulerNode):
-            pointwise.group = group
-            refresh_group_node_dependencies(pointwise)
+        original.install()
         return 0
 
     # 1. The pointwise loops in the shared buffer's memory order (loops of one
@@ -759,7 +844,10 @@ def reindex_onto_reduction(
     for sn in snodes:
         if in_memory_order != sorted(in_memory_order):
             sn.apply_new_loop_order(in_memory_order)
-        sn.apply_loop_reindexing(red_dims)
+        # With config.avoid_modular_indexing Inductor can refuse new loops
+        # (older versions return None).
+        if sn.apply_loop_reindexing(red_dims) is False:
+            return restore()
         if to_reduction != sorted(to_reduction):
             sn.apply_new_loop_order(to_reduction)
     inner_loop = shared_inner_loop(snodes, shared)
@@ -781,8 +869,14 @@ def reindex_onto_reduction(
     score = scheduler.score_fusion_memory(node1, node2)
     if score <= 0:
         return restore()
+    if run is not None:
+        ranking = InductorChoices.score_fusion(scheduler, node1, node2)
+        run.reindexes[node1, node2] = SplitReindex(
+            cast("FusionScore", ranking), original
+        )
+        return score
     names = frozenset(pointwise.get_operation_names())
-    for sn, state in states:
+    for sn, state in original.states:
         # The loops before the first reindex of the node, kept until a
         # reduction takes it or its kernel is emitted
         # (restore_unfused_reindex()).
@@ -796,6 +890,24 @@ def reindex_onto_reduction(
 _UNFUSED_REINDEX: weakref.WeakKeyDictionary[
     SchedulerNode, tuple[frozenset[str], tuple[Any, ...]]
 ] = weakref.WeakKeyDictionary()
+
+
+def save_unfused_reindexes(nodes: Iterable[object]) -> Callable[[], None]:
+    """What puts back the loops that `nodes` have here to be restored, after another
+    run of the fusion (fusion_plan)."""
+    entries = {
+        node: _UNFUSED_REINDEX.get(node)
+        for node in nodes
+        if isinstance(node, SchedulerNode)
+    }
+
+    def put_back() -> None:
+        for node, entry in entries.items():
+            _UNFUSED_REINDEX.pop(node, None)
+            if entry is not None:
+                _UNFUSED_REINDEX[node] = entry
+
+    return put_back
 
 
 def fused_reindex(node: BaseSchedulerNode) -> None:
@@ -1181,7 +1293,16 @@ def project_dot_prologue(
     ]
     if store_perm != sorted(store_perm):
         producer.apply_new_loop_order(store_perm)
-    producer.apply_loop_reindexing([*dims, sympy.S.One] if axis is not None else dims)
+    sizes = [*dims, sympy.S.One] if axis is not None else dims
+    # For (x * s).reshape(128, 256) @ w with an s of [1, 16, 1, 32] the kernel loads
+    #     tmp1 = in1[32*(tile_y.index % 16) + tile_r.index % 32]
+    # Under config.avoid_modular_indexing Inductor refuses such loops and keeps the
+    # four of x * s, which `perm` does not fit: "Expected old_sizes[0] length 4 to
+    # equal new_order length 3". So x * s is stored. (`is False`, as PyTorch 2.16
+    # always takes the new loops and returns None.)
+    if producer.apply_loop_reindexing(sizes) is False:
+        producer.restore_loop_state(state)
+        return 0
     producer.apply_new_loop_order(perm)
     if axis is not None:
         producer.expand_dimension_for_pointwise_node(axis, extent)
@@ -1227,6 +1348,132 @@ def project_dot_prologue(
     return score
 
 
+def searches(node: BaseSchedulerNode) -> list[SchedulerNode]:
+    """The ops of `node` that search in the kernel (ops.bucketize()). A template, as of
+    a @helion.kernel that the program calls, has no body."""
+    return [
+        sn
+        for sn in node.get_nodes()
+        if isinstance(sn, SchedulerNode)
+        and sn._body is not None
+        and sn._body.op_counts["bucketize"]
+    ]
+
+
+def loads_through(node: BaseSchedulerNode, found: list[SchedulerNode]) -> bool:
+    """Whether `node` loads from an address that one of the searches `found` stores, as
+    table[i, :] with i = torch.bucketize(x, edges)."""
+    positions = OrderedSet(name for sn in found for name in sn.get_buffer_names())
+    return any(
+        isinstance(sn, SchedulerNode)
+        and sn._body.indirect_vars
+        and any(dep.name in positions for dep in sn.read_writes.reads)
+        for sn in node.get_nodes()
+    )
+
+
+def computed_with_its_reduction(scheduler: Scheduler, node: BaseSchedulerNode) -> bool:
+    """Whether Inductor can fuse pointwise `node` into the kernel of a reduction or a
+    matrix product that it reads. With q = x.sum(-1) it can for
+    q * table[torch.bucketize(y, edges)], but neither for q[torch.bucketize(y, edges)]
+    nor for q + table[torch.bucketize(q, edges)], where the search stands between."""
+    producers = OrderedSet(
+        scheduler.name_to_fused_node[scheduler.name_to_buf[name].defining_op_name()]
+        for name in (
+            scheduler.mutation_renames.get(dep.name, dep.name)
+            for dep in node.unmet_dependencies
+        )
+    )
+    return any(
+        producer.is_reduction() and scheduler.can_fuse(producer, node, can_reorder=True)
+        for producer in producers
+    )
+
+
+def search_apart(
+    scheduler: Scheduler, node1: BaseSchedulerNode, node2: BaseSchedulerNode
+) -> bool:
+    """Whether a binary search stays out of the kernel of a reduction or a template, or
+    away from an op that the kernel of a reduction computes.
+
+    It shares only the kernel of a reduction that reads what it finds, as in
+    table[torch.bucketize(x, edges)].sum(-1), and there
+    - without tuning, whose grid suits the reduction alone, if it searches once a
+      row while all lanes of all rows are resident at once: every lane of the row
+      searches for the same value;
+    - with tuning, whose grid can suit both, but for fewer rows than the GPU has SMs,
+      where the reduction leaves SMs idle that a kernel of the search uses;
+    - not for a matrix product. Inductor would fuse it only into one with a vector. Of
+      eight tuned ones six would be faster in one kernel, but an untuned one slower
+      than with ATen's search: 22 us instead of 18 for fp32 512 x 512 on a GB300.
+
+    Behind a reduction, as in torch.bucketize(x.softmax(-1), edges), it has a kernel of
+    its own. In one kernel another order of the sum moves a few values over an edge, and
+    the tuner takes a position that is off by one for a wrong result: it kept a config
+    of 66 us for 64 rows of 4,096 on a GB300, where two kernels take 4.
+
+    An op that the kernel of a reduction can compute stays there, as beside ATen's
+    search. If the last step of F.group_norm(x, 8) * table[torch.bucketize(y, edges)]
+    joined the search, no op of the reduction's kernel would read whole rows, and it
+    would loop over them: 80 us on a GB300 instead of 8.
+
+    With bounds checks, an op that loads table[i, :] has to compute i itself. Loaded
+    from another kernel, i is not known to be in 0 <= i <= len(edges), and the check
+    does not compile ("Unsupported: check_bounds")."""
+    if (
+        inductor_config.cuda_backend != "helion"
+        or (device := node1.get_device()) is None
+        or device.type != "cuda"
+    ):
+        return False
+    count = V.graph.sizevars.optimization_hint
+    for group, other in ((node1, node2), (node2, node1)):
+        if not (found := searches(group)):
+            continue
+        if other.is_template():
+            # Behind a @helion.kernel, Triton would search in its epilogue, whose
+            # code names the edges as no argument of that kernel is named:
+            #     tmp0 = triton_helpers.bucketize_binary_search(v_0, in_ptr0, 31, ...)
+            # ("in_ptr0 is not defined").
+            return True
+        if inductor_config.assert_indirect_indexing and loads_through(other, found):
+            return False
+        if not other.is_reduction():
+            if (
+                not group.is_reduction()
+                and not searches(other)
+                and computed_with_its_reduction(scheduler, other)
+            ):
+                return True
+            continue
+        reductions = [sn for sn in other.get_nodes() if sn.is_reduction()]
+        if any(
+            not sn.ancestors.isdisjoint(reduction.get_operation_names())
+            for sn in found
+            for reduction in reductions
+        ):
+            return True
+        if group.is_reduction():
+            continue
+        in_front = all(
+            any(
+                not reduction.ancestors.isdisjoint(sn.get_operation_names())
+                for reduction in reductions
+            )
+            for sn in found
+        )
+        if not in_front or other.is_native_matmul():
+            return True
+        rows, length = map(count, cast("tuple[sympy.Expr, ...]", other.group[1]))
+        if config.autotune_effort != "none":
+            return rows < DeviceProperties.create(device).multi_processor_count
+        queries = max(
+            count(cast("tuple[sympy.Expr, ...]", sn.group[1])[0]) for sn in found
+        )
+        return queries > rows or rows * length > wave_of_threads(device)
+    return False
+
+
 def masked_loads(sn: BaseSchedulerNode) -> int:
     """How many masked subblocks (ops.masked(): a cat's parts, a pad's
     source) the body of pointwise node `sn` has; 0 for any other node."""
@@ -1248,11 +1495,13 @@ def segments_masked_parts(node: BaseSchedulerNode) -> bool:
     emits as segments of that dim whose loads carry no mask
     (HelionKernel.pointwise_segments()). That kernel cuts an axis at every
     comparison of an index with an integer in any member
-    (HelionKernel.note_predicate()), and gets no segments when another
-    comparison cuts a second axis, when two cats cut theirs where the cuts
-    leave unequal segments, or when the cat is read through a gather. So the
-    cat's own masks, a >= and a < per part as pointwise_cat() builds them,
-    must be all the members compare, and none may index indirectly: z =
+    (HelionKernel.note_predicate()), and another comparison may take the
+    segments away: a second cat whose cuts leave unequal segments of the same
+    axis, or equal ones of another. This predicate does not tell when: the
+    cat's own masks, a >= and a < per part as pointwise_cat() builds them, must
+    be all the members compare, though the segments would stay beside a pad's
+    unequal cuts of a second axis and beside cuts of a quotient, y // 16 < 2.
+    A cat read through a gather has none, so no member may index indirectly: z =
     torch.where(w < 4608, cat, 0) over a W index w fuses as before, in the
     cat's node or beside it. The count is deliberately conservative: a
     comparison of values (a ReLU backward's <=) keeps the veto off as well,
@@ -1314,10 +1563,10 @@ def looped_split_first_kernel(node: BaseSchedulerNode) -> bool:
     64 values): those first kernels are not held here."""
     return any(
         isinstance(sn, SchedulerNode)
-        and isinstance(sn.node, ComputedBuffer)
-        and sn.node._split_size is not None
+        and is_split(sn)
         and V.graph.sizevars.statically_known_gt(
-            sympy_product(sn.node.get_reduction_size()), UNROLLED_RDIM_MAX
+            sympy_product(cast("ComputedBuffer", sn.node).get_reduction_size()),
+            UNROLLED_RDIM_MAX,
         )
         for sn in node.get_nodes()
     )
@@ -3000,8 +3249,10 @@ class HelionChoices(InductorChoices):
                 shared_data_score = (
                     project_dot_prologue(scheduler, node1, node2) or shared_data_score
                 )
-        if masked_into_looped_split(node1, node2) or (
-            reduction_beside_parts_kept_whole(node1, node2)
+        if (
+            masked_into_looped_split(node1, node2)
+            or reduction_beside_parts_kept_whole(node1, node2)
+            or search_apart(scheduler, node1, node2)
         ):
             return False
         # FusedMixOrderReductions also asks can_fuse() about extending
@@ -3024,14 +3275,27 @@ class HelionChoices(InductorChoices):
             and (holds_reduction_prologue(node1, node2) or not orders_partials(node2))
         ):
             return False
+        run = ordered_fusion(scheduler, node1, node2)
         if HelionChoices.mix_order_reductions(node1, node2):
             shared_data_score = max(
                 shared_data_score, MixOrderReduction.get_fusion_score(node1, node2)
             )
-        elif shared_data_score == 0:
-            shared_data_score = reindex_onto_reduction(
-                scheduler, node1, node2
-            ) or HelionChoices.align_matmul_reduction(node1, node2)
+        elif shared_data_score == 0 or (
+            # An input smaller than y that both read decides nothing. For
+            # y = x * c with a scalar c, the split of (y * x * c).sum(0) reads
+            # c as y does. It can still take y. (Less than a byte for each
+            # element of y is smaller in any dtype.)
+            run is not None
+            and V.graph.sizevars.statically_known_lt(
+                sympy.Integer(shared_data_score),
+                cast("sympy.Expr", node1.group[1][0]),
+            )
+        ):
+            shared_data_score = (
+                reindex_onto_reduction(scheduler, node1, node2)
+                or shared_data_score
+                or HelionChoices.align_matmul_reduction(node1, node2)
+            )
         return InductorChoices.can_fuse(scheduler, node1, node2, shared_data_score)
 
     @staticmethod
@@ -3066,7 +3330,27 @@ class HelionChoices(InductorChoices):
         terminal sum or maximum, prefer the dot and pointwise pair on a
         tie so both readers can use the dot tile. For a returned matmul
         epilogue read by a row reduction, break ties with the proximity
-        score only (reduce_matmul_side_output())."""
+        score only (reduce_matmul_side_output()). In a run with an order for
+        the splits, a producer of a split has the score of its trial, ranked
+        by the order (ProducerOrder.rank())."""
+        run = ordered_fusion(scheduler, node1, node2)
+        if (
+            run is not None
+            and node1.get_operation_names() & node2.ancestors
+            and any(
+                isinstance(sn, SchedulerNode) and is_split(sn)
+                for sn in node2.get_nodes()
+            )
+        ):
+            trial = run.reindexes.get((node1, node2))
+            return run.order.rank(
+                trial.score
+                if trial is not None
+                else cast(
+                    "FusionScore",
+                    InductorChoices.score_fusion(scheduler, node1, node2),
+                )
+            )
         # InductorChoices.score_fusion() returns a FusionScore, typed Sortable.
         score = cast(
             "FusionScore", InductorChoices.score_fusion(scheduler, node1, node2)
@@ -3171,14 +3455,28 @@ class HelionChoices(InductorChoices):
                 reduction_numel_hint // layout,
             )
             return layout
-        if split <= 1 or reduction_numel_hint % split == 0:
-            return split
-        divisors = [
-            d
-            for d in sympy.divisors(reduction_numel_hint)
-            if max(2, split // 2) <= d <= 2 * split
-        ]
-        return min(divisors, key=lambda d: abs(d - split), default=split)
+        if split > 1 and reduction_numel_hint % split:
+            divisors = [
+                d
+                for d in sympy.divisors(reduction_numel_hint)
+                if max(2, split // 2) <= d <= 2 * split
+            ]
+            split = min(divisors, key=lambda d: abs(d - split), default=split)
+        outputs = numel_hint * split
+        if (
+            split > 1
+            and node is not None
+            and SPLIT_ONCE in node.meta
+            # Reduction.num_splits() asks no more from 64 outputs per SM on.
+            and outputs < 64 * DeviceProperties.create(device).multi_processor_count
+        ):
+            # Inductor would split the chunks again, for a third kernel: an rdim of 2600
+            # into 20 chunks of 130, and those into 2 of 65. Split it into the 40 at
+            # once.
+            split *= self.reduction_split_factor(
+                device, -(-reduction_numel_hint // split), outputs, inner_reduction
+            )
+        return split
 
     @staticmethod
     def layout_split_pays(reduction_numel: int, numel: int) -> bool:

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import ast
 from itertools import combinations
+import math
+import re
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import patch
@@ -85,6 +87,10 @@ def _interchanged(loop: ast.For) -> tuple[ast.For, ast.For, list[ast.AST], set[i
         patch(
             "helion._compiler.cute.interchanged_store_dce.eliminate_interchanged_stores",
             return_value=0,
+        ),
+        patch(
+            "helion._compiler.cute.interchanged_store_dce.drop_overwritten_copies",
+            return_value=None,
         ),
         patch(
             "helion._compiler.cute.interchanged_store_dce.drop_read_back_partial_stores",
@@ -338,12 +344,12 @@ def test_a_load_that_only_may_alias_the_store_declines_the_interchange() -> None
         )
 
 
-def test_an_unresolved_read_of_a_disjoint_tensor_keeps_the_store() -> None:
+def test_an_unmodeled_subscript_keeps_no_first_pass_store() -> None:
     """The final pass loads ``weight`` through a local pointer, which names
-    no tensor, and the first pass holds a subscript the elimination does not
-    model (of a local tuple), so the store cannot be dropped.  That load only
-    may read the store: the first pass keeps it, as before, and the final
-    pass overwrites it with the right values (``weight`` is not ``output``)."""
+    no tensor, and the first pass holds a subscript that
+    ``eliminate_interchanged_stores`` does not model (of a local tuple).  The
+    pointer's definition shows that the load reads ``weight``, not ``output``,
+    so ``drop_overwritten_copies`` drops the store."""
     loop = _program()
     loop.body = (
         ast.parse(
@@ -361,7 +367,7 @@ def test_an_unresolved_read_of_a_disjoint_tensor_keeps_the_store() -> None:
     body = interchange_lane_outside_serial_reductions(
         [loop], proven_disjoint_tensor_pairs=_PAIRS
     )
-    assert _first_pass_stores(body) == 1
+    assert _first_pass_stores(body) == 0
     buffers = _execute(body, 3, 2, 3)
     mask = (np.arange(3)[:, None] < 2) & (np.arange(4)[None, :] < 3)
     masked = np.where(mask, buffers["source"].values.reshape(3, 4), 0.0)
@@ -491,6 +497,111 @@ def test_a_load_that_may_read_the_update_is_not_hoisted_above_it(
             ),
             None,
         ),
+        # The masked tail of an extent of 1000.
+        (
+            (
+                "range(cutlass.Int32(t), cutlass.Int32(cutlass.Int32(t + 128) if "
+                "cutlass.Int32(t + 128) < cutlass.Int32(1000) else "
+                "cutlass.Int32(1000)))"
+            ),
+            127,
+        ),
+        # A constant that is no Int32: the cast makes 1294967296 of it.
+        (
+            (
+                "range(cutlass.Int32(t), cutlass.Int32(cutlass.Int32(t + 128) if "
+                "cutlass.Int32(t + 128) < -3000000000 else -3000000000))"
+            ),
+            None,
+        ),
+        # A constant beside it that the DSL computes in 8 bits: 255 for the -1.
+        (
+            (
+                "range(cutlass.Int32(t), cutlass.Int32(cutlass.Int32(t + 2 + "
+                "-cutlass.Uint8(1)) if cutlass.Int32(t + 2 + -cutlass.Uint8(1)) < "
+                "cutlass.Int32(3) else cutlass.Int32(3)))"
+            ),
+            None,
+        ),
+        # An unsigned comparison: at n = -3 the end is 5, not -3.
+        (
+            (
+                "range(cutlass.Int32(n - 4), cutlass.Int32(cutlass.Int32(n) if "
+                "cutlass.Int32(n) < cutlass.Uint32(5) else cutlass.Uint32(5)))"
+            ),
+            None,
+        ),
+        # An unsigned cast makes 2**32 - 5 of the end.
+        (
+            (
+                "range(cutlass.Uint32(t), cutlass.Uint32(cutlass.Int32(t + 128) if "
+                "cutlass.Int32(t + 128) < cutlass.Int32(-5) else cutlass.Int32(-5)))"
+            ),
+            None,
+        ),
+        # An arm without a cast: at t = 2**32 the loop runs from 0 to 1000.
+        (
+            (
+                "range(cutlass.Int32(t), cutlass.Int32(t + 4 if t + 4 < "
+                "cutlass.Int32(1000) else 1000))"
+            ),
+            None,
+        ),
+        # Two conditions that differ in the type of a sum: at n = 0 the first is true,
+        # and the second is not, since its sum wraps.
+        (
+            (
+                "range(cutlass.Int32(cutlass.Int32(0) if n < 2147483647 + 1 else "
+                "cutlass.Int32(3)), cutlass.Int32({b} if {b} < cutlass.Int32(3) else "
+                "cutlass.Int32(3)))"
+            ).format(
+                b="cutlass.Int32(cutlass.Int32(0) if n < cutlass.Int32(2147483647) + 1 "
+                "else cutlass.Int32(3))"
+            ),
+            None,
+        ),
+        # Steps that the DSL wraps to a negative number.
+        *(
+            (
+                (
+                    "range(cutlass.Int32(t), cutlass.Int32(cutlass.Int32(t + 1) if "
+                    "cutlass.Int32(t + 1) < cutlass.Int32(0) else cutlass.Int32(0)), "
+                    f"{step})"
+                ),
+                None,
+            )
+            for step in (
+                "cutlass.Int32(cutlass.Int8(127) + cutlass.Int8(1))",
+                "cutlass.Int32(2147483647) + 1",
+                # (-2 at t = 4: the sum in the second condition wraps)
+                (
+                    "cutlass.Int32((cutlass.Int32(0) if t < 2147483647 + 1 else "
+                    "cutlass.Int32(3)) - (cutlass.Int32(0) if t < "
+                    "cutlass.Int32(2147483647) + 1 else cutlass.Int32(3)) + 1)"
+                ),
+            )
+        ),
+        # A sum in the type of a name: with t = cutlass.Uint8(128) the loop runs from
+        # 0 to 3, though its end is one past t + t.
+        (
+            (
+                "range(cutlass.Int32(t + t), cutlass.Int32({a} if {a} < "
+                "cutlass.Int32(3) else cutlass.Int32(3)))"
+            ).format(a="cutlass.Int32(cutlass.Int32(t) + t + 1)"),
+            None,
+        ),
+        # Floats: the first sum rounds to 2 ahead of its cast, and the loop runs from 0.
+        *(
+            (
+                (
+                    f"range(cutlass.Int32({offset}), cutlass.Int32(cutlass.Int32("
+                    f"{offset} + 1) if cutlass.Int32({offset} + 1) < cutlass.Int32(3) "
+                    "else cutlass.Int32(3)))"
+                ),
+                None,
+            )
+            for offset in ("0.9999999999999999", "t / 3", "cutlass.Float32(t)")
+        ),
         # Only one bound narrowed: at n = 2**32 the loop runs at 0 and 2**32.
         ("range(cutlass.Int32(n), n + 1, n)", None),
         # A wrapped descending difference with an ascending step.
@@ -517,6 +628,20 @@ def test_a_load_that_may_read_the_update_is_not_hoisted_above_it(
         "both_wrapped",
         "masked_tail",
         "masked_tail_wrapping_arm",
+        "masked_tail_constant",
+        "masked_tail_constant_past_int32",
+        "masked_tail_constant_beside_uint8",
+        "masked_tail_constant_uint32",
+        "masked_tail_constant_in_uint32",
+        "masked_tail_constant_uncast_arm",
+        "masked_tail_constant_two_conditions",
+        "masked_tail_constant_int8_step",
+        "masked_tail_constant_int32_step",
+        "masked_tail_constant_two_conditions_step",
+        "masked_tail_constant_uint8_name",
+        "masked_tail_constant_float",
+        "masked_tail_constant_quotient",
+        "masked_tail_constant_float_cast",
         "begin_only",
         "wrong_way",
         "floordiv",
@@ -1016,6 +1141,56 @@ def _scale_and_sum_rows_in_place(
     return x, sums
 
 
+def _center_rows_of_splits(
+    x: torch.Tensor, out: torch.Tensor, sums: torch.Tensor
+) -> None:
+    """The rows of ``x`` centered, beside the column sums of every 16 of them.  The
+    reduction dim has the threads of ``split`` too, which all work on one row."""
+    for split in hl.tile(x.size(0), block_size=hl.register_block_size(16, 16)):
+        columns = hl.zeros([split, x.size(1)]).size(1)
+        total = hl.zeros([columns], dtype=torch.float32)
+        for tile in hl.tile(split.begin, split.end):
+            row = x[tile, :].to(torch.float32)
+            out[tile, :] = row - row.sum(-1, keepdim=True)
+            total = total + row.sum(0)
+        sums[split.id, :] = total
+
+
+def _center_rows_and_add_atomically(
+    x: torch.Tensor, out: torch.Tensor, sums: torch.Tensor
+) -> None:
+    """``_center_rows_of_splits`` with one column sum, which every split adds to."""
+    for split in hl.tile(x.size(0), block_size=hl.register_block_size(16, 16)):
+        columns = hl.zeros([split, x.size(1)]).size(1)
+        total = hl.zeros([columns], dtype=torch.float32)
+        for tile in hl.tile(split.begin, split.end):
+            row = x[tile, :]
+            out[tile, :] = row - row.sum(-1, keepdim=True)
+            total = total + row.sum(0)
+        hl.atomic_add(sums, [slice(None)], total)
+
+
+# 16 threads work on each row, and one of them stores it.
+_ONE_OWNER = {"block_sizes": [16, 1, 1], "num_threads": [16, 1, 1, 2]}
+
+
+def _center_rows_and_add_others(
+    x: torch.Tensor, others: torch.Tensor, out: torch.Tensor, sums: torch.Tensor
+) -> None:
+    """``_center_rows_of_splits`` with a second loop over the rows, which the first pass
+    runs, too."""
+    for split in hl.tile(x.size(0), block_size=hl.register_block_size(16, 16)):
+        columns = hl.zeros([split, x.size(1)]).size(1)
+        total = hl.zeros([columns], dtype=torch.float32)
+        for tile in hl.tile(split.begin, split.end):
+            row = x[tile, :]
+            out[tile, :] = row - row.sum(-1, keepdim=True)
+            total = total + row.sum(0)
+        for tile in hl.tile(split.begin, split.end):
+            total = total + others[tile, :].sum(0)
+        sums[split.id, :] = total
+
+
 def _default_code(
     fn: object,
     args: tuple[object, ...],
@@ -1040,14 +1215,17 @@ def _default_code(
         return bound.to_code(helion.Config(**{**config.config, **overrides}))
 
 
-def _top_loops(code: str) -> list[ast.For]:
-    """The loops at the top of the generated device kernel."""
-    kernel = next(
+def _device_kernel(code: str) -> ast.FunctionDef:
+    return next(
         node
         for node in ast.walk(ast.parse(code))
         if isinstance(node, ast.FunctionDef) and node.name.startswith("_helion_")
     )
-    return [node for node in kernel.body if isinstance(node, ast.For)]
+
+
+def _top_loops(code: str) -> list[ast.For]:
+    """The loops at the top of the generated device kernel."""
+    return [node for node in _device_kernel(code).body if isinstance(node, ast.For)]
 
 
 def _accesses(node: ast.AST, tensor: str) -> tuple[int, int]:
@@ -1061,6 +1239,98 @@ def _accesses(node: ast.AST, tensor: str) -> tuple[int, int]:
         and f"{tensor}.iterator" in ast.unparse(call.func.value)
     ]
     return calls.count("load"), calls.count("store")
+
+
+def _one_thread_stores(code: str, tensor: str) -> bool:
+    """Whether one of the threads on a row stores ``tensor`` in the device kernel."""
+    return any(
+        isinstance(node, ast.If)
+        and ast.unparse(node.test) == "cutlass.Int32(cute.arch.thread_idx()[1]) == 0"
+        and _accesses(node, tensor) == (0, 1)
+        for node in ast.walk(_device_kernel(code))
+    )
+
+
+@pytest.mark.parametrize(
+    ("dtype", "policy", "hint"),
+    [
+        (torch.float32, "", ").load()"),
+        (torch.float32, "first", ", cutlass.Float32, 'first')"),
+        (torch.float32, "last", ", cutlass.Float32, 'last')"),
+        (torch.float32, "streaming", ", cutlass.Float32, 'streaming')"),
+        (torch.float8_e4m3fn, "", ", cutlass.Uint8)"),
+    ],
+)
+def test_no_form_of_a_load_keeps_the_first_pass_store(
+    dtype: torch.dtype, policy: str, hint: str
+) -> None:
+    """One of the 16 threads of a row stores it in the final nest.  A store left in the
+    first nest would run on all 16, and could come after that one."""
+    code = _default_code(
+        _center_rows_of_splits,
+        (torch.empty(100, 96, dtype=dtype), torch.empty(100, 96), torch.empty(7, 96)),
+        block_sizes=[16, 1],
+        num_threads=[16, 1, 2],
+        load_eviction_policies=[policy],
+    )
+    first, final = _top_loops(code)
+    assert (_accesses(first, "out"), _accesses(final, "out")) == ((0, 0), (0, 1)), code
+    assert re.search(rf"\(x\.iterator .*{re.escape(hint)} if ", ast.unparse(first))
+    assert _one_thread_stores(code, "out"), code
+
+
+@pytest.mark.parametrize(
+    "pid_type", ["flat", "persistent_blocked", "persistent_interleaved"]
+)
+def test_a_second_loop_keeps_no_first_pass_store(pid_type: str) -> None:
+    """The elimination does not know the effects of the loop over ``others``."""
+    code = _default_code(
+        _center_rows_and_add_others,
+        (*(torch.empty(100, 96) for _ in range(3)), torch.empty(7, 96)),
+        **_ONE_OWNER,
+        pid_type=pid_type,
+    )
+    loops = [
+        node
+        for node in ast.walk(_device_kernel(code))
+        if isinstance(node, ast.For) and "lane" in ast.unparse(node.target)
+    ]
+    assert [_accesses(loop, "out") for loop in loops].count((0, 1)) == 1, code
+    assert _accesses(_device_kernel(code), "out") == (0, 1), code
+    assert _one_thread_stores(code, "out"), code
+
+
+def test_an_atomic_keeps_no_first_pass_store() -> None:
+    """Nor does it know those of the atomic behind the row loop."""
+    code = _default_code(
+        _center_rows_and_add_atomically,
+        (torch.empty(100, 96), torch.empty(100, 96), torch.empty(96)),
+        block_sizes=[16, 1],
+        num_threads=[16, 1, 2],
+    )
+    first, final = _top_loops(code)
+    assert (_accesses(first, "out"), _accesses(final, "out")) == ((0, 0), (0, 1)), code
+    assert _one_thread_stores(code, "out"), code
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_a_row_stored_by_one_owner_matches_eager() -> None:
+    x, others = (
+        torch.randint(-3, 4, (100000, 96), device=DEVICE).float() for _ in range(2)
+    )
+    out, sums = torch.empty_like(x), torch.empty(6250, 96, device=DEVICE)
+    kernel = helion.kernel(
+        _center_rows_and_add_others, backend="cute", autotune_effort="none"
+    )
+    code, _ = code_and_output(kernel, (x, others, out, sums), **_ONE_OWNER)
+    assert _one_thread_stores(code, "out"), code
+    # With a second store the values can still come out right.
+    assert _accesses(_device_kernel(code), "out") == (0, 1), code
+    torch.testing.assert_close(out, x - x.sum(-1, keepdim=True), rtol=0, atol=0)
+    torch.testing.assert_close(
+        sums, (x + others).reshape(-1, 16, 96).sum(1), rtol=0, atol=0
+    )
 
 
 def test_an_in_place_row_update_keeps_no_first_pass_store() -> None:
@@ -1155,11 +1425,15 @@ def test_an_in_place_softmax_matches_eager() -> None:
     torch.testing.assert_close(out, expected, rtol=1e-4, atol=1e-4)
 
 
-def test_an_in_place_update_beside_a_column_sum_keeps_its_own_rows_load() -> None:
+# The row loop of a last tile of 255 rows ends at ``min(offset + block, 255)``.
+@pytest.mark.parametrize("rows", [256, 255])
+def test_an_in_place_update_beside_a_column_sum_keeps_its_own_rows_load(
+    rows: int,
+) -> None:
     """The first nest keeps loading the rows it sums ahead of the update:
     each iteration of the row loop loads only the rows it updates, so the
     partial store still goes."""
-    code = _default_code(_center_rows_and_sum_columns, (torch.randn(256, 1024),))
+    code = _default_code(_center_rows_and_sum_columns, (torch.randn(rows, 1024),))
     first, final = _top_loops(code)
     assert _accesses(first, "x") == (1, 0), code
     assert _accesses(final, "x") == (2, 1), code
@@ -1167,8 +1441,9 @@ def test_an_in_place_update_beside_a_column_sum_keeps_its_own_rows_load() -> Non
 
 @pytest.mark.cuda
 @skipIfNotCUDA()
-def test_an_in_place_update_beside_a_column_sum_matches_eager() -> None:
-    x = torch.randn(256, 1024, device=DEVICE)
+@pytest.mark.parametrize("rows", [256, 255])
+def test_an_in_place_update_beside_a_column_sum_matches_eager(rows: int) -> None:
+    x = torch.randn(rows, 1024, device=DEVICE)
     expected = x - x.mean(-1, keepdim=True)
     kernel = helion.kernel(
         _center_rows_and_sum_columns, backend="cute", autotune_effort="none"
@@ -1177,8 +1452,9 @@ def test_an_in_place_update_beside_a_column_sum_matches_eager() -> None:
     first, _final = _top_loops(code)
     assert _accesses(first, "x") == (1, 0), code
     torch.testing.assert_close(out, expected, rtol=1e-4, atol=1e-4)
+    tiles = x.split(math.ceil(rows / sums.size(0)))
     torch.testing.assert_close(
-        sums, x.reshape(sums.size(0), -1, x.size(1)).sum(1), rtol=1e-4, atol=1e-4
+        sums, torch.stack([tile.sum(0) for tile in tiles]), rtol=1e-4, atol=1e-4
     )
 
 
@@ -1218,14 +1494,14 @@ def test_an_own_rows_load_under_a_dynamic_row_loop_is_exact() -> None:
     """With dynamic shapes the row loop over a block's masked tail ends at
     ``min(offset + block, size)``, which the block size bounds: the first
     nest's load of the rows it updates is still proven its own, and its
-    partial store stays for the final nest to overwrite."""
+    partial store goes."""
     code = _default_code(
         _center_other_rows_and_sum_columns,
         (torch.randn(256, 1024), torch.randn(256, 1024)),
         static_shapes=False,
     )
     first, final = _top_loops(code)
-    assert _accesses(first, "x") == (1, 1), code
+    assert _accesses(first, "x") == (1, 0), code
     assert _accesses(final, "x") == (0, 1), code
 
 
@@ -1399,9 +1675,14 @@ def test_norm_backward_emits_one_dx_store(name: str) -> None:
         return_value=128 * 1024,
     ):
         code = bound.to_code(bound.env.config_spec.default_config())
-        with patch(
-            "helion._compiler.cute.interchanged_store_dce.eliminate_interchanged_stores",
-            return_value=0,
+        with (
+            patch(
+                "helion._compiler.cute.interchanged_store_dce.eliminate_interchanged_stores",
+                return_value=0,
+            ),
+            patch(
+                "helion._compiler.cute.interchanged_store_dce.drop_overwritten_copies"
+            ),
         ):
             original = bound.to_code(bound.env.config_spec.default_config())
 

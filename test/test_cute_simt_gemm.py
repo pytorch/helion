@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import functools
+
 import pytest
 import torch
 
@@ -9,12 +11,13 @@ import helion
 from helion import exc
 from helion._testing import DEVICE
 from helion._testing import import_example
+from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
 import helion.language as hl
 
-pytestmark = skipUnlessBackends(["cute"])
+pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
 
 
 def _mm_ieee(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -103,6 +106,153 @@ def _assert_staged_gemm(code: str, *, root_lane: str = "lane_0") -> None:
     assert code.index("cute.math.fma(") < code.index(f"for {root_lane} in range(")
 
 
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize(
+    ("m", "k", "n", "pitch", "tile", "threads"),
+    [
+        (64, 32, 64, 32, [8, 32, 8], [1, 32, 0]),
+        # 512 threads copy 128 A values. Only participating threads publish.
+        (64, 137, 64, 137, [16, 64, 8], [16, 32, 0]),
+        (768, 1212, 768, 1216, [8, 16, 128], [0, 1, 0]),
+    ],
+)
+def test_simt_gemm_lane_and_copy_values(
+    m: int, k: int, n: int, pitch: int, tile: list[int], threads: list[int]
+) -> None:
+    # Every partial sum is exactly representable, including the K tail.
+    gen = torch.Generator(device=DEVICE).manual_seed(9331)
+    a = torch.randint(
+        -2, 3, (m, pitch), device=DEVICE, generator=gen, dtype=torch.float32
+    )[:, :k]
+    b = torch.randint(-2, 3, (k, n), device=DEVICE, generator=gen, dtype=torch.float32)
+    bound = _kernel(_mm_ieee).bind((a, b))
+    config = _simt_config(
+        bound, block_sizes=tile, num_threads=threads, cute_simt_mma=True
+    )
+    expected = bound.compile_config(bound.config_spec.default_config())(a, b)
+    assert torch.equal(expected, a @ b)
+    assert torch.equal(bound.compile_config(config)(a, b), expected)
+
+
+def _two_products(
+    a: torch.Tensor, b: torch.Tensor, c: torch.Tensor, d: torch.Tensor
+) -> torch.Tensor:
+    m, k = a.shape
+    _, n = b.shape
+    out = torch.empty((m, n), dtype=a.dtype, device=a.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        left = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            left = torch.addmm(left, a[tile_m, tile_k], b[tile_k, tile_n])
+        right = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            right = torch.addmm(right, c[tile_m, tile_k], d[tile_k, tile_n])
+        out[tile_m, tile_n] = left + right
+    return out
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize("bk", [64, 128])
+def test_simt_gemm_two_products(bk: int) -> None:
+    # Keep the first product live across another staged K loop. On SM103
+    # ptxas 13.4 used a value of A as threadIdx.y in the first tile store.
+    m, n, k = 128, 1536, 1020
+    a = torch.ones((m, k), device=DEVICE)
+    b = torch.ones((n, k), device=DEVICE).T
+    c, d = a.clone(), b.clone()
+    args = a, b, c, d
+    bound = _kernel(_two_products).bind(args)
+    config = _simt_config(
+        bound,
+        block_sizes=[32, 16, bk, bk],
+        num_threads=[8, 8, 1, 0],
+        loop_orders=[[1, 0]],
+        cute_simt_mma=True,
+        cute_collective_mma=False,
+    )
+    compiled = bound.compile_config(config)
+    assert torch.equal(compiled(*args), a @ b + c @ d)
+    # Vary every row and column while keeping each partial sum exact.
+    gen = torch.Generator(device=DEVICE).manual_seed(167)
+    for tensor in args:
+        tensor.random_(-2, 3, generator=gen)
+    assert torch.equal(compiled(*args), a @ b + c @ d)
+
+
+def test_simt_gemm_prefetch_with_multiple_products() -> None:
+    a = torch.ones(128, 1020)
+    b = torch.ones(1536, 1020).T
+
+    def generated(*, pair: bool, bk: int) -> str:
+        bound = (
+            cpu_bind(_kernel(_two_products), (a, b, a.clone(), b.clone()))
+            if pair
+            else cpu_bind(_kernel(_mm_ieee), (a, b))
+        )
+        config = _simt_config(
+            bound,
+            block_sizes=[32, 16, bk, bk] if pair else [32, 16, bk],
+            num_threads=[8, 8, 1, 0] if pair else [8, 8, 1],
+            loop_orders=[[1, 0]],
+            cute_simt_mma=True,
+            cute_collective_mma=False,
+        )
+        return bound.to_code(config)
+
+    assert "simt_stage_a" not in generated(pair=False, bk=128)
+    assert "simt_stage_a" in generated(pair=True, bk=64)
+    code = generated(pair=True, bk=128)
+    assert code.count("cute.math.fma(") == 2
+    assert "simt_stage_a" not in code and "simt_stage_b" not in code
+
+
+def test_simt_gemm_prefetch_includes_load_addresses() -> None:
+    bound = cpu_bind(
+        _kernel(_mm_ieee), (torch.ones(512, 1024), torch.ones(1024, 1024).T)
+    )
+
+    def generated(bk: int, threads: list[int]) -> str:
+        config = _simt_config(
+            bound,
+            block_sizes=[32, 32, bk],
+            num_threads=threads,
+            cute_simt_mma=True,
+            cute_collective_mma=False,
+        )
+        code = bound.to_code(config)
+        _assert_staged_gemm(code)
+        return code
+
+    assert "simt_stage_a" in generated(128, [16, 8, 1])
+    code = generated(64, [8, 4, 0])
+    assert "simt_stage_a" not in code and "simt_stage_b" not in code
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_simt_gemm_one_warp_transposed_weight() -> None:
+    # With the unrolled prefetch on SM103 the first loads could read
+    # outside the inputs or yield 256 instead of 1024 for every element.
+    a = torch.ones((512, 1024), device=DEVICE)
+    b = torch.ones((1024, 1024), device=DEVICE).T
+    bound = _kernel(_mm_ieee).bind((a, b))
+    config = _simt_config(
+        bound,
+        block_sizes=[32, 32, 64],
+        num_threads=[8, 4, 0],
+        cute_simt_mma=True,
+        cute_collective_mma=False,
+    )
+    compiled = bound.compile_config(config)
+    assert torch.equal(compiled(a, b), a @ b)
+    gen = torch.Generator(device=DEVICE).manual_seed(9331)
+    for tensor in (a, b):
+        tensor.random_(-2, 3, generator=gen)
+    assert torch.equal(compiled(a, b), a @ b)
+
+
 def test_simt_gemm_plain_matmul_codegen() -> None:
     kernel = _kernel(_mm_ieee)
     bound = cpu_bind(kernel, (torch.ones(64, 256), torch.ones(256, 64)))
@@ -178,7 +328,12 @@ def test_split_k_barrier_ordered_phases_and_seeds() -> None:
     split_k_matmul = import_example("split_k_barrier").split_k_matmul
 
     kernel = _kernel(split_k_matmul.fn)
-    bound = cpu_bind(kernel, (torch.ones(128, 4096), torch.ones(4096, 128)))
+    # (a device from before sm_100, which has the packed layout's own seeds)
+    bound = cpu_bind(
+        kernel,
+        (torch.ones(128, 4096), torch.ones(4096, 128)),
+        capability=(9, 0),
+    )
     spec = bound.config_spec
     # ``hl.register_tunable`` and the ``cdiv`` / ``next_power_of_2`` prelude
     # are pure metadata: the barrier phases may launch in order.
@@ -256,10 +411,23 @@ def test_simt_gemm_root_layout_predicate() -> None:
     )
 
 
+@pytest.mark.cuda
 @skipIfNotCUDA()
-@pytest.mark.parametrize("layout", ["blocked", "strided"])
-@pytest.mark.parametrize("shape", [(64, 256, 64), (65, 130, 70)])
-def test_simt_gemm_matches_reference(shape: tuple[int, int, int], layout: str) -> None:
+@pytest.mark.parametrize(
+    ("shape", "layout", "threads"),
+    [
+        ((64, 256, 64), "blocked", (16, 16)),
+        ((64, 256, 64), "strided", (16, 16)),
+        ((65, 130, 70), "blocked", (16, 16)),
+        ((65, 130, 70), "strided", (16, 16)),
+        # One thread along an output axis.
+        ((65, 130, 70), "blocked", (1, 64)),
+        ((65, 130, 70), "strided", (64, 1)),
+    ],
+)
+def test_simt_gemm_matches_reference(
+    shape: tuple[int, int, int], layout: str, threads: tuple[int, int]
+) -> None:
     m, k, n = shape
     a = torch.randn(m, k, device=DEVICE)
     b = torch.randn(n, k, device=DEVICE).T
@@ -268,7 +436,7 @@ def test_simt_gemm_matches_reference(shape: tuple[int, int, int], layout: str) -
     config = _simt_config(
         bound,
         block_sizes=[64, 64, 8],
-        num_threads=[16, 16, 0],
+        num_threads=[*threads, 0],
         cute_simt_mma=True,
         cute_simt_mma_layout=layout,
     )
@@ -279,6 +447,87 @@ def test_simt_gemm_matches_reference(shape: tuple[int, int, int], layout: str) -
         torch.testing.assert_close(compiled(a, b), a @ b, atol=1e-3, rtol=1e-3)
 
 
+@helion.kernel(backend="cute", static_shapes=True, dot_precision="ieee")
+def _product_from_column_one(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    m, k = a.shape
+    _, n = b.shape
+    out = torch.empty((m, n), device=a.device, dtype=a.dtype)
+    for tile_m, tile_n in hl.tile([0, 1], [m, n + 1]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        out[tile_m, tile_n.index - 1] = acc
+    return out
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize("layout", ["blocked", "strided"])
+def test_a_grid_past_the_operand_reads_zeros(layout: str) -> None:
+    # 64 columns are two tiles of 32, and the second one ends at column 64.
+    a = torch.randn(32, 64, device=DEVICE)
+    b = torch.randn(64, 64, device=DEVICE)
+    bound = _product_from_column_one.bind((a, b))
+    config = _simt_config(
+        bound,
+        block_sizes=[32, 32, 8],
+        num_threads=[16, 16, 0],
+        cute_simt_mma=True,
+        cute_simt_mma_layout=layout,
+    )
+    product = bound.compile_config(config)(a, b)
+    torch.testing.assert_close(product[:, :-1], (a @ b)[:, 1:], atol=1e-4, rtol=1e-4)
+    assert torch.equal(product[:, -1], torch.zeros(32, device=DEVICE))
+
+
+@functools.cache
+def _blocked_product() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Operands whose tiles pass both ends, and their product by the blocked
+    layout: for every element the fused multiply-adds in the order of k."""
+    a = torch.randn(130, 200, device=DEVICE)
+    b = torch.randn(200, 140, device=DEVICE)
+    bound = _kernel(_mm_ieee).bind((a, b))
+    config = _simt_config(
+        bound, block_sizes=[64, 64, 8], num_threads=[16, 16, 0], cute_simt_mma=True
+    )
+    return a, b, bound.compile_config(config)(a, b)
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0), reason="the packed layout needs sm_100")
+@pytest.mark.parametrize(
+    ("storage", "groups"),
+    [("rows", 1), ("rows", 2), ("columns", 1), ("unaligned", 1)],
+)
+def test_packed_gemm_has_the_bits_of_the_blocked_layout(
+    storage: str, groups: int
+) -> None:
+    a, b, blocked = _blocked_product()
+    if storage == "columns":
+        a, b = a.T.contiguous().T, b.T.contiguous().T
+    elif storage == "unaligned":
+        a = torch.cat([a.new_zeros(1), a.flatten()])[1:].view(a.shape)
+        b = torch.cat([b.new_zeros(1), b.flatten()])[1:].view(b.shape)
+    bound = _kernel(_mm_ieee).bind((a, b))
+    config = _simt_config(
+        bound,
+        block_sizes=[64, 64, 64],
+        num_threads=[2, 64, 0],
+        cute_simt_mma=True,
+        cute_simt_mma_layout="packed",
+        cute_simt_mma_k_groups=groups,
+    )
+    product = bound.compile_config(config)(a, b)
+    if groups == 1:
+        assert torch.equal(product, blocked)
+    else:
+        # Each group's k steps are summed on their own.
+        exact = (a.double() @ b.double()).float()
+        torch.testing.assert_close(product, exact, atol=1e-4, rtol=0)
+
+
+@pytest.mark.cuda
 @skipIfNotCUDA()
 def test_split_k_barrier_simt_gemm_matches_reference() -> None:
     split_k_matmul = import_example("split_k_barrier").split_k_matmul
@@ -291,10 +540,24 @@ def test_split_k_barrier_simt_gemm_matches_reference() -> None:
     first = next(
         seed for seed in spec.compiler_seed_configs if seed.config.get("cute_simt_mma")
     )
-    # The first seed, and the lead where this device's SM count gives one:
+    # The first seed, and the lead where this device's SM count gives another one:
     # the only seed that sizes the reducer's tiles.
-    for seed in (first, *spec.autotuner_lead_seeds):
-        compiled = bound.compile_config(seed)
+    configs = [first, *(lead for lead in spec.autotuner_lead_seeds if lead != first)]
+    if first.config["cute_simt_mma_layout"] == "packed":
+        # And the layout of the seeds of older devices.
+        configs.append(
+            helion.Config.from_dict(
+                {
+                    **first.config,
+                    "block_sizes": [64, 64, 16, *first.block_sizes[3:]],
+                    "num_threads": [16, 16, 0, *first.num_threads[3:]],
+                    "cute_simt_mma_layout": "blocked",
+                    "cute_simt_mma_k_groups": 1,
+                }
+            )
+        )
+    for config in configs:
+        compiled = bound.compile_config(config)
         for _ in range(3):
             a.normal_()
             b.normal_()
@@ -351,6 +614,7 @@ def test_simt_knob_unavailable_for_tf32_contractions() -> None:
     )
 
 
+@pytest.mark.cuda
 @skipIfNotCUDA()
 def test_seeded_subrange_k_matches_reference() -> None:
     a = torch.randn(32, 4096, device=DEVICE)
@@ -363,6 +627,7 @@ def test_seeded_subrange_k_matches_reference() -> None:
     torch.testing.assert_close(tmp.sum(-1), expected, atol=1e-2, rtol=1e-3)
 
 
+@pytest.mark.cuda
 @skipIfNotCUDA()
 @pytest.mark.parametrize("knob", [False, True])
 def test_nested_subrange_k_matches_reference(knob: bool) -> None:

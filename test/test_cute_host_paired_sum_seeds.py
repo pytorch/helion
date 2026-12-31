@@ -160,6 +160,13 @@ def test_ordinary_pair_gets_valid_reachable_seeds_with_independent_nested_lists(
     assert [seed.config for seed in seeds] == before
 
 
+def _with_other_sums(seed: helion.Config) -> list[helion.Config]:
+    return [
+        helion.Config.from_dict(seed.config | {PAIRED_SUM_KEY: layout})
+        for layout in ("mapped", "narrow")
+    ]
+
+
 def test_seed_overlay_retains_every_existing_producer_in_order() -> None:
     bound = cpu_bind(_paired, _args())
     producers = [
@@ -176,6 +183,26 @@ def test_seed_overlay_retains_every_existing_producer_in_order() -> None:
     assert [seed for seed in result if PAIRED_SUM_KEY not in seed.config] == producers
     assert result[0] is producers[0]
     assert len(result) == len(producers) + 2
+
+
+@pytest.mark.parametrize("plain", [True, False])
+def test_unstaged_rows_have_every_sum_beside_a_staged_primary(plain: bool) -> None:
+    """The first seed that does not stage its rows has the other sums as well, behind all
+    seeds, or the default config where every seed stages them."""
+    bound = cpu_bind(_paired, _args())
+    producers = [
+        helion.Config(block_sizes=[4, 32], cute_reduction_schedule=schedule)
+        for schedule in ("pipelined", "resident", *(["scalar"] if plain else []))
+    ]
+    with bound.env:
+        result = add_host_sum_seeds(bound.env, producers)
+    base = producers[-1] if plain else bound.config_spec.default_config()
+    assert result == [
+        producers[0],
+        *_with_other_sums(producers[0]),
+        *producers[1:],
+        *_with_other_sums(base),
+    ]
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")

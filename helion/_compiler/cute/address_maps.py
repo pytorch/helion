@@ -34,7 +34,8 @@ contiguous ``offset + tid * lanes + lane`` with ``lane < lanes``, a
 flattened ``tid_x + tid_y * 32`` with ``tid_x < 32``, and a swizzled
 shared-memory address whose dimensions ``a % m`` and ``a // m`` together
 determine ``a`` (and ``(x % m) // d`` alongside ``x % d`` when ``d | m``
-determines ``x % m``).  The ranges come from the launch thread counts (refined
+determines ``x % m``, and ``x // d % m`` alongside ``x // (d * m)`` determines
+``x // d``).  The ranges come from the launch thread counts (refined
 by a conjunct ``thread_idx()[axis] < c`` or a termwise non-negative sum mask
 ``... + c * thread_idx()[axis] < bound`` of the branches enclosing both
 accesses), the lane loops' trip counts and the literal bounds of the loops
@@ -52,7 +53,9 @@ remainder may be negative stays one quantity as well, but has no range.
 Beside another term a bound tells little (``base + lane`` of a vector whose
 first element alone is under the mask is one value for two bases), while
 the radices of the parts may tell the threads apart, so terms that are plain
-sums are compared as such too (``_plain_sum``).  A conjunct bounding the
+sums are compared as such too (``_plain_sum``), and so are two indices whose
+quotients and remainders by one number are equal (``e = base + lane`` in the
+address ``288 * (e // 286) + e % 286``).  A conjunct bounding the
 index by a uniform value instead (the end a kernel argument: a dynamic
 shape's size, a segment's end every thread loads alike) makes that value a
 radix of the argument: the terms
@@ -96,7 +99,9 @@ ascending literal step it is itself the unknown.
 from __future__ import annotations
 
 import ast
+import copy
 import dataclasses
+import enum
 import math
 import re
 from typing import TYPE_CHECKING
@@ -105,6 +110,7 @@ from typing import cast
 import sympy
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
     from collections.abc import Iterable
     from collections.abc import Mapping
     from collections.abc import Sequence
@@ -242,6 +248,31 @@ def _simplify_divmod_op(
     return cast("sympy.Expr", function(expanded_left, expanded_right))
 
 
+def _is_digit_of(
+    first: sympy.Expr, second: sympy.Expr, whole: sympy.Expr, other: sympy.Expr
+) -> bool:
+    """Whether ``first`` and ``second`` are ``p // d % m`` and ``q // d % m`` for the
+    ``p // (d * m)`` and ``q // (d * m)`` of ``whole`` and ``other``, with literals
+    above zero for ``d`` and ``m``."""
+    if not (
+        whole.func is other.func is _FLOOR_DIVIDE
+        and first.func is second.func is _MODULO
+        and first.args[0].func is second.args[0].func is _FLOOR_DIVIDE
+    ):
+        return False
+    divisor = cast("sympy.Expr", first.args[0].args[1])
+    modulus = cast("sympy.Expr", first.args[1])
+    return (
+        (divisor, modulus) == (second.args[0].args[1], second.args[1])
+        and isinstance(divisor, sympy.Integer)
+        and isinstance(modulus, sympy.Integer)
+        and min(int(divisor), int(modulus)) > 0
+        and (first.args[0].args[0], second.args[0].args[0])
+        == (whole.args[0], other.args[0])
+        and sympy.Mul(divisor, modulus) == whole.args[1] == other.args[1]
+    )
+
+
 def _simplify_divmod(expr: sympy.Expr) -> sympy.Expr:
     """Re-apply ``_simplify_divmod_op`` bottom-up after unwrapping ``_BOUNDED``
     atoms so both sides of a pair share the same canonical div/mod form."""
@@ -335,6 +366,20 @@ def whole_quantities(bounds: Mapping[sympy.Expr, Bound]) -> frozenset[sympy.Expr
         for quantity, bound in bounds.items()
         if not isinstance(bound, sympy.Symbol)
     )
+
+
+class _Approximation(enum.Flag):
+    """What a term takes for what it is on most addresses only (``_plain_sum``)."""
+
+    NONE = 0
+    # A quotient or a remainder, of a number that may have wrapped.
+    DIVISION = enum.auto()
+    # One that the model has in another form, as ``4 * n`` for ``(n * 2**26) // 2**24``:
+    # another number where the dividend wrapped.
+    FOLDED = enum.auto()
+    # A part that may have another value: a cast to 8 or 16 bits, a name that may be a
+    # float, the variable of a loop that another statement assigns too.
+    VALUE = enum.auto()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -533,9 +578,9 @@ class AddressMaps:
         self.unknowns: set[sympy.Symbol] = set()
         self._unknowns_by_node: dict[int, sympy.Symbol] = {}
         # The terms with a part that the model may take for another value than it
-        # has (``_plain_sum``), and whether the translation at hand has met one.
-        self._approximate: set[sympy.Expr] = set()
-        self._approximates = False
+        # has (``_plain_sum``), and what the translation at hand has met of them.
+        self._approximate: dict[sympy.Expr, _Approximation] = {}
+        self._approximates = _Approximation.NONE
         self.locals: dict[int, _Local] = {}
         # A statement's surroundings: no definitions of its own, every name
         # as the definitions reaching the body left it (``nest``); the
@@ -830,12 +875,19 @@ class AddressMaps:
         )
         key = (id(local), id(node), bounded)
         if key not in self._translations:
-            self._approximates = False
+            self._approximates = _Approximation.NONE
             value = self._translate(node, local, frozenset(), bounded)
-            if self._approximates and value is not None:
-                self._approximate.add(value)
+            if value is not None:
+                self._approximates_too(value, self._approximates)
             self._translations[key] = value
         return self._translations[key]
+
+    def _approximates_too(self, term: sympy.Expr, how: _Approximation) -> None:
+        """Note that ``term`` stands for an address of which the model has ``how`` approximately."""
+        if how:
+            self._approximate[term] = how | self._approximate.get(
+                term, _Approximation.NONE
+            )
 
     def _translate(
         self,
@@ -954,22 +1006,33 @@ class AddressMaps:
             return sympy.Add(left, sympy.Mul(-1, right))
         if isinstance(op, ast.Mult):
             return sympy.Mul(left, right)
-        # Of a number that wrapped, a quotient or a remainder is another one, also where
-        # the model has a plain sum for it.
-        self._approximates = True
         if isinstance(op, ast.FloorDiv):
-            return _divided(ast.FloorDiv, left, right)
+            return self._division(left, right, _divided(ast.FloorDiv, left, right))
         if isinstance(op, ast.Mod):
             modulo = _simplify_divmod_op(ast.Mod, left, right)
             # A multiple of the divisor leaves 0 whatever the signs are.
             if modulo == 0 or (
                 right.is_Integer and int(right) > 0 and self._nonnegative(left)
             ):
-                return modulo
-            return cast(
-                "sympy.Expr", _REMAINDER(sympy.expand(left), sympy.expand(right))
-            )
+                return self._division(left, right, modulo)
+            remainder = _REMAINDER(sympy.expand(left), sympy.expand(right))
+            return self._division(left, right, cast("sympy.Expr", remainder))
+        self._approximates |= _Approximation.DIVISION
         return None
+
+    def _division(
+        self, left: sympy.Expr, right: sympy.Expr, result: sympy.Expr
+    ) -> sympy.Expr:
+        """``result``, the model's quotient or remainder of ``left`` by ``right``.  Of a
+        number that wrapped it is another one, also where the model has a plain sum
+        for it."""
+        self._approximates |= _Approximation.DIVISION
+        if result.func not in (_FLOOR_DIVIDE, _MODULO, _REMAINDER) or result.args != (
+            sympy.expand(left),
+            sympy.expand(right),
+        ):
+            self._approximates |= _Approximation.FOLDED
+        return result
 
     def _call(
         self,
@@ -984,7 +1047,7 @@ class AddressMaps:
         cast_to = _INTEGER_CAST.match(function)
         if (cast_to or function == "int") and len(node.args) == 1:
             if cast_to and int(cast_to[1]) < 32:
-                self._approximates = True
+                self._approximates |= _Approximation.VALUE
             return self._translate(node.args[0], local, active, bounded)
         if function in _OPERATORS:
             op = _OPERATORS[function]()
@@ -1002,8 +1065,7 @@ class AddressMaps:
                 left, right = operands
                 assert left is not None and right is not None
                 if function == "_cute_python_mod":
-                    self._approximates = True
-                    return _divided(ast.Mod, left, right)
+                    return self._division(left, right, _divided(ast.Mod, left, right))
                 return self._arithmetic(op, left, right)
             return None
         if function in _UNIFORM_CALLS:
@@ -1025,7 +1087,7 @@ class AddressMaps:
         # barrier to the approximations of the proof (KNOWN_GAPS.md,
         # cute-barrier-proof-takes-operations-approximately), of which this is one.
         if name in self._reassigned:
-            self._approximates = True
+            self._approximates |= _Approximation.VALUE
         variable = self._variables.get(loop_symbol(name))
         if variable is not None:
             return variable.value
@@ -1058,7 +1120,7 @@ class AddressMaps:
     def _argument(self, name: str) -> sympy.Symbol:
         """The uniform value of ``name``.  No name carries a type here: it may be a
         float, of which a cast truncates a sum once and not each term."""
-        self._approximates = True
+        self._approximates |= _Approximation.VALUE
         return uniform_symbol(name)
 
     def uniform_load(self, name: str) -> bool:
@@ -1141,8 +1203,7 @@ class AddressMaps:
     def moved(self, term: sympy.Expr, by: sympy.Symbol) -> sympy.Expr:
         """``term + by``, as approximate as ``term`` (``_plain_sum``)."""
         result = sympy.Add(term, by)
-        if term in self._approximate:
-            self._approximate.add(result)
+        self._approximates_too(result, self._approximate.get(term, _Approximation.NONE))
         return result
 
     # -- bounds ----------------------------------------------------------------
@@ -1361,6 +1422,16 @@ class AddressMaps:
 
     # -- proofs ----------------------------------------------------------------
 
+    def with_one_thread(self, axes: Collection[int]) -> AddressMaps:
+        """These maps, in a launch with one thread along each of ``axes``."""
+        if not axes:
+            return self
+        result = copy.copy(self)
+        result._proofs = {}
+        result.axis_sizes = {**self.axis_sizes, **dict.fromkeys(axes, 1)}
+        result.ranges = {**self.ranges, **{thread_symbol(axis): 1 for axis in axes}}
+        return result
+
     def same_thread(
         self,
         first: Sequence[sympy.Expr | None],
@@ -1393,7 +1464,11 @@ class AddressMaps:
             differing,
             exact,
             # The translation of another access may find the same term approximate.
-            frozenset(self._approximate.intersection((*first, *second))),
+            tuple(
+                self._approximate.get(term)
+                for term in (*first, *second)
+                if term is not None
+            ),
         )
         if key not in self._proofs:
             self._proofs[key] = self._prove(first, second, ranges, differing, exact)
@@ -1588,33 +1663,56 @@ class AddressMaps:
         }
         # (a term of the first access, the same term of the second, the
         # modulus the equation holds under; zero for equality).
-        equations: list[_Equation] = [
+        unwrapped = [
             (
-                _simplify_divmod(a.xreplace(unwrap).xreplace(modelled)),
-                _simplify_divmod(b.xreplace(unwrap).xreplace(modelled)),
-                0,
+                a.xreplace(unwrap).xreplace(modelled),
+                b.xreplace(unwrap).xreplace(modelled),
             )
             for a, b in zip(first, second, strict=True)
             if a is not None and b is not None
         ]
+        equations: list[_Equation] = [
+            (_simplify_divmod(a), _simplify_divmod(b), 0) for a, b in unwrapped
+        ]
         known = set(equations)
         proven: set[sympy.Symbol] = set()
-        # The same equations with each bounded index as its parts, in which their
-        # radices (a vector's lane, the threads, the lanes, the chunk) count.
+        # Where only quotients and remainders in the form they have in the address make it
+        # approximate, the ones of a number give the number, and its parts stand for it:
+        # ``e // 286`` and ``e % 286`` name one ``e``, also where it wrapped.  An index
+        # that is no quantity here may fold as well.
+        exact_dividends = not any(
+            self._approximate.get(term, _Approximation.NONE)
+            & (_Approximation.FOLDED | _Approximation.VALUE)
+            for term in (*first, *second)
+            if term is not None
+        ) and all(
+            (a, b) == equation[:2]
+            for (a, b), equation in zip(unwrapped, equations, strict=True)
+        )
         unbounded = self.pair_ranges({}, {})
-        for a, b in zip(first, second, strict=True):
-            if a is None or b is None or not (a.has(_BOUNDED) or b.has(_BOUNDED)):
-                continue
+
+        def equal_by_parts(a: sympy.Expr, b: sympy.Expr) -> bool:
+            """Whether ``a == b`` has a solution with each bounded index as its parts, in
+            which their radices (a vector's lane, the threads, the lanes, the chunk)
+            count.  What it forces equal is proven."""
+            if not (a.has(_BOUNDED) or b.has(_BOUNDED)):
+                return True
             mine = self._plain_sum(a, modelled, differing)
             theirs = self._plain_sum(b, modelled, differing)
             if mine is None or theirs is None:
-                continue
+                return True
             outcome = self._forced_equal(
                 mine, theirs, substitution, unbounded, variables, 0
             )
-            if outcome is not None:
-                proven |= outcome[0]
-            elif exact:
+            if outcome is None:
+                return False
+            proven.update(outcome[0])
+            return True
+
+        for a, b in zip(first, second, strict=True):
+            if a is None or b is None:
+                continue
+            if not equal_by_parts(a, b) and exact:
                 return frozenset(variables)
         while equations:
             a, b, modulus = equations.pop()
@@ -1650,6 +1748,13 @@ class AddressMaps:
                     in known
                 ):
                     derived.append((dividend, other_dividend, 0))
+                    # The next round takes a bounded index in it as one quantity.
+                    if (
+                        exact_dividends
+                        and not equal_by_parts(dividend, other_dividend)
+                        and exact
+                    ):
+                        return frozenset(variables)
                 # ``(x % m) // d == (y % m) // d`` and ``x % d == y % d``
                 # (when ``d | m``) together give ``x % m == y % m``.
                 if (
@@ -1693,6 +1798,37 @@ class AddressMaps:
                                         0,
                                     )
                                 )
+                # ``p // d % m == q // d % m`` and ``p // (d * m) == q // (d * m)``
+                # together give ``p // d == q // d``: the middle one of three indices
+                # that a flat offset gives, ``p // 35``, ``p // 7 % 5``, ``p % 7``.  The
+                # next rounds take ``p`` for a number that has not wrapped.
+                if modulus == 0 and exact_dividends:
+                    for ka, kb, kmod in known:
+                        whole, digit = (
+                            ((a, b), (ka, kb))
+                            if a.func is _FLOOR_DIVIDE
+                            else ((ka, kb), (a, b))
+                        )
+                        if (
+                            kmod == 0
+                            and _is_digit_of(*digit, *whole)
+                            and all(
+                                self._plain_sum(
+                                    cast("sympy.Expr", term.args[0]),
+                                    modelled,
+                                    differing,
+                                )
+                                is not None
+                                for term in whole
+                            )
+                        ):
+                            derived.append(
+                                (
+                                    cast("sympy.Expr", digit[0].args[0]),
+                                    cast("sympy.Expr", digit[1].args[0]),
+                                    0,
+                                )
+                            )
                 # ``p % m == q % m`` alone gives ``p == q (mod m)``.
                 if (
                     modulus == 0

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import functools
 import itertools
+import re
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -10,6 +11,7 @@ import pytest
 import sympy
 import torch
 from torch._inductor import config
+from torch._inductor import metrics
 from torch._inductor.codecache import PyCodeCache
 from torch._inductor.codegen.common import CSEVariable
 from torch._inductor.codegen.common import IndentedBuffer
@@ -17,6 +19,7 @@ from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
 from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import FixedLayout
 from torch._inductor.ir import InputBuffer
+from torch._inductor.lowering import user_lowerings
 from torch._inductor.utils import sympy_index_symbol
 from torch._inductor.virtualized import V
 import torch.nn.functional as F
@@ -27,6 +30,8 @@ from torch.utils._sympy.value_ranges import ValueRanges
 
 import helion
 from helion._compat import requires_torch_version
+from helion._compiler.cute import fuse_two_pass_loads
+from helion._compiler.metal._constants import MAX_DIRECT_BUFFER_SLOTS
 from helion._compiler.tile_dispatch import TileStrategyDispatch
 from helion._testing import TestCase
 from helion._testing import cpu_render_target
@@ -49,9 +54,14 @@ from helion._testing.inductor_cpu import helion_sources
 from helion._testing.inductor_cpu import inductor_names_z0
 from helion._testing.inductor_cpu import stock_inductor_fusion
 from helion._testing.inductor_cpu import symbolic_size
+from helion.inductor.codegen import bucketize as bucketize_helper
 from helion.inductor.codegen.kernel import HelionKernel
 from helion.inductor.codegen.kernel import misplaces_a_term
+from helion.inductor.codegen.kernel import split_low_part
 from helion.inductor.codegen.unroll_runs import unroll_runs
+from helion.inductor.lowering import register_lowerings
+from helion.inductor.lowering.bucketize import BUCKETIZE
+from helion.inductor.lowering.bucketize import SEARCH
 from helion.runtime.settings import _get_backend
 
 pytestmark = pytest.mark.cpu_only
@@ -67,6 +77,677 @@ z0_axis = skipIfFn(
 def features(numel: int) -> SIMDKernelFeatures:
     """The features of a pointwise kernel of `numel` elements and no nodes."""
     return SIMDKernelFeatures([], sympy.Integer(numel))
+
+
+def norm(x: torch.Tensor) -> torch.Tensor:
+    return torch.nn.functional.layer_norm(x, x.shape[-1:])
+
+
+class TestBucketize(TestCase):
+    def test_bucketize_in_gather(self):
+        def fn(x, edges, data):
+            return data[torch.bucketize(-x, edges[1::2])]
+
+        (source,) = helion_sources(
+            fn,
+            cuda_tensor(37),
+            cuda_tensor(12),
+            cuda_tensor(7),
+            assert_indirect_indexing=True,
+        )
+        self.assertIn("binary_search(", source)
+        self.assertNotIn(" < 0", source)
+        self.assertIn(", 6, 2, 1, False, torch.int64, lookahead=True)", source)
+        self.assertIn("in2[tmp", source)
+
+    @skipUnlessBackends(["cute"])
+    @skipUnlessCuteAvailable("the two-sweep load cache is CuTe's")
+    def test_bucketize_gather_across_reduction_sweeps(self):
+        def center(x, edges, table):
+            a = table[torch.bucketize(x, edges)]
+            return a - a.mean(-1, True)
+
+        shapes = [(2048,), (63,), (64, 128)]
+        (source,) = helion_sources(
+            center,
+            *itertools.starmap(cuda_tensor, shapes),
+            assert_indirect_indexing=True,
+        )
+        self.assertIn("binary_search(", source)
+        self.assertIn("torch.sum(", source)
+        # Even six search steps used to make the key for a single load
+        # several times longer than the entire kernel. Watch the keys, not
+        # the emitted code alone: it only contains the short index name.
+        keys = []
+        canonical = fuse_two_pass_loads._canonical_load_text
+
+        def record(*args, **kwargs):
+            key = canonical(*args, **kwargs)
+            keys.append(key)
+            return key
+
+        args = tuple(torch.empty(s) for s in [*shapes, (2048, 128)])
+        with (
+            cpu_target(),
+            patch.object(fuse_two_pass_loads, "_canonical_load_text", record),
+        ):
+            bound = cpu_bind(PyCodeCache.load(source).kernel, args)
+            # Two sweeps over the row, and a cache of the first one's loads.
+            config = helion.Config(
+                block_sizes=[32],
+                num_threads=[8, 8],
+                cute_vector_widths=[1, 4],
+                reduction_loops=[None],
+            )
+            code = bound.to_code(config)
+        self.assertLess(max(len(key) for key in keys if key is not None), len(code))
+        self.assertIn(None, keys)
+        self.assertEqual(code.count("in2.iterator"), 2)
+
+    @skipUnlessBackends(["triton", "cute"])
+    def test_search_beside_a_reduction(self):
+        # HelionChoices.can_fuse() by search_apart(): the kernels of a search and
+        # a reduction over the last dim, of [X, R] elements.
+        def once_a_row(x, edges):
+            i = torch.bucketize(x[:, 0].contiguous(), edges)
+            return (x * i[:, None]).sum(-1)
+
+        def in_front(x, edges):
+            return torch.bucketize(x, edges).float().sum(-1)
+
+        rows = {"few": cuda_tensor(16, 512), "many": cuda_tensor(4096, 512)}
+        for fn, count, effort, kernels in (
+            # Without tuning, one kernel searches for a value of the row while all
+            # lanes of all rows are resident, but not for each element.
+            (once_a_row, "few", "none", 1),
+            (once_a_row, "many", "none", 2),
+            (in_front, "few", "none", 2),
+            (in_front, "many", "none", 2),
+            # With tuning, one kernel but for fewer rows than the GPU has SMs.
+            (once_a_row, "many", "quick", 1),
+            (in_front, "many", "quick", 1),
+            (once_a_row, "few", "quick", 2),
+            (in_front, "few", "quick", 2),
+        ):
+            if effort == "none" and _get_backend() == "triton":
+                continue  # ATen searches.
+            with (
+                self.subTest(f"{fn.__name__} {count} {effort}"),
+                config.patch(assert_indirect_indexing=False),
+            ):
+                sources = helion_sources(
+                    fn,
+                    rows[count],
+                    cuda_tensor(31),
+                    backend=_get_backend(),
+                    autotune_effort=effort,
+                )
+                self.assertEqual(len(sources), kernels)
+                searches = {s for s in sources if "binary_search(" in s}
+                self.assertEqual(len(searches), 1)
+
+    @skipUnlessBackends(["triton", "cute"])
+    def test_search_behind_or_beside_a_reduction(self):
+        # A kernel of its own (search_apart()), without tuning and with it, and the
+        # reduction's kernel keeps what computes the queries or reads its result
+        # beside the search: its store, over whole rows where they are elements.
+        x, y, row = cuda_tensor(64, 512), cuda_tensor(64, 512), cuda_tensor(64)
+        w, bias = cuda_tensor(512, 512), cuda_tensor(512)
+        elements, rows = "[tile_x, :] = ", "[tile_x] = "
+        for name, fn, args, store in (
+            (
+                "softmax",
+                lambda x, e, t: torch.bucketize(x.softmax(-1), e),
+                (x,),
+                elements,
+            ),
+            ("norm", lambda x, e, t: t[torch.bucketize(norm(x), e)], (x,), elements),
+            (
+                "both",
+                lambda x, e, t: (q := norm(x), torch.bucketize(q, e)),
+                (x,),
+                elements,
+            ),
+            ("mean", lambda x, e, t: torch.bucketize(x.mean(-1) + 1, e), (x,), rows),
+            ("product", lambda x, w, e, t: torch.bucketize(x @ w, e), (x, w), None),
+            (
+                "bias",
+                lambda x, w, b, e, t: (q := x @ w + b, torch.bucketize(q, e)),
+                (x, w, bias),
+                None,
+            ),
+            # The last op reads the sum as well, but the search stands between them.
+            (
+                "reader",
+                lambda x, e, t: (q := x.sum(-1)) + t[torch.bucketize(q, e)],
+                (x,),
+                rows,
+            ),
+            # The sum's kernel cannot load its own result at another row.
+            (
+                "other row",
+                lambda x, v, e, t: x.sum(-1)[torch.bucketize(v, e)],
+                (x, row),
+                rows,
+            ),
+            # Beside a search for something else.
+            (
+                "sum",
+                lambda x, y, e, t: (x.sum(-1), torch.bucketize(y, e)),
+                (x, y),
+                rows,
+            ),
+            (
+                "scaled",
+                lambda x, y, e, t: norm(x) * t[torch.bucketize(y, e)],
+                (x, y),
+                elements,
+            ),
+            ("own", lambda x, e, t: norm(x) * t[torch.bucketize(x, e)], (x,), elements),
+            (
+                "per row",
+                lambda x, v, e, t: x.mean(-1) * t[torch.bucketize(v, e)],
+                (x, row),
+                rows,
+            ),
+            (
+                "gemm",
+                lambda x, w, y, e, t: x @ w + t[torch.bucketize(y, e)],
+                (x, w, y),
+                None,
+            ),
+        ):
+            for effort in ("none", "quick"):
+                if effort == "none" and _get_backend() == "triton":
+                    continue  # ATen searches.
+                with (
+                    self.subTest(f"{name} {effort}"),
+                    config.patch(assert_indirect_indexing=False),
+                ):
+                    sources = helion_sources(
+                        fn,
+                        *args,
+                        cuda_tensor(31),
+                        cuda_tensor(32),
+                        backend=_get_backend(),
+                        autotune_effort=effort,
+                    )
+                    self.assertEqual(len(sources), 2)
+                    ((search,), (reduction,)) = (
+                        [s for s in sources if ("binary_search(" in s) == found]
+                        for found in (True, False)
+                    )
+                    products = ("torch.sum(", "torch.amax(", "mm(")
+                    self.assertFalse(any(p in search for p in products), search)
+                    self.assertTrue(any(p in reduction for p in products), reduction)
+                    if store is not None:
+                        self.assertIn(store, reduction)
+                    if name == "bias":
+                        self.assertIn(" + ", reduction.split("mm(")[-1])
+
+    @skipUnlessBackends(["cute"])
+    def test_search_in_front_of_a_matrix_product(self):
+        # The kernel of a matrix-vector product can compute what scales a row, but
+        # does not search for it (search_apart()).
+        def fn(x, values, vector, edges, table):
+            return (table[torch.bucketize(values, edges)][:, None] * x) @ vector
+
+        args = (cuda_tensor(512, 512), cuda_tensor(512), cuda_tensor(512, 1))
+        for effort in ("none", "quick"):
+            with self.subTest(effort), config.patch(assert_indirect_indexing=False):
+                sources = helion_sources(
+                    fn, *args, cuda_tensor(31), cuda_tensor(32), autotune_effort=effort
+                )
+                self.assertEqual(len(sources), 2)
+                ((product,), (search,)) = (
+                    [s for s in sources if ("mm(" in s) == found]
+                    for found in (True, False)
+                )
+                self.assertNotIn("binary_search(", product)
+                self.assertIn("binary_search(", search)
+
+    @skipUnlessBackends(["cute"])
+    def test_bounds_checks_keep_the_search_beside_its_gather(self):
+        # Both searches run once a row, for more lanes than the GPU holds at once.
+        def gathered(x, edges, table):
+            i = torch.bucketize(x[:, 0].contiguous(), edges)
+            return i, table[i].sum(-1)
+
+        def gathered_and_once_a_row(x, edges, table):
+            i = torch.bucketize(x[:, 0].contiguous(), edges)
+            return torch.bucketize(table[i].sum(-1), edges[:15])
+
+        def scaled(x, edges, table):
+            i = torch.bucketize(x[:, 0].contiguous(), edges)
+            return x.sum(-1) * table[i, 0]
+
+        def reader(x, edges, table):
+            q = x.sum(-1)
+            return q + table[torch.bucketize(q, edges), 0]
+
+        # The second gather reads the first sum as data, not as its index.
+        def behind(x, edges, table):
+            i = torch.bucketize(x[:, 0].contiguous(), edges)
+            q = table[i].sum(-1) + 1
+            return table[torch.bucketize(q, edges), 0]
+
+        args = (cuda_tensor(4096, 512), cuda_tensor(31), cuda_tensor(32, 512))
+        for fn, checks, kernels in (
+            (gathered, False, 2),
+            (gathered, True, 1),
+            # Only the search for i stays with the gather.
+            (gathered_and_once_a_row, False, 3),
+            (gathered_and_once_a_row, True, 2),
+            # The gather leaves the reduction that it scales for its search.
+            (scaled, False, 2),
+            (scaled, True, 2),
+            (reader, False, 2),
+            (reader, True, 2),
+            (behind, False, 3),
+            (behind, True, 2),
+        ):
+            with self.subTest(fn=fn.__name__, checks=checks):
+                sources = helion_sources(fn, *args, assert_indirect_indexing=checks)
+                self.assertEqual(len(sources), kernels)
+                self.assertIn("binary_search(", "".join(sources))
+
+    @skipUnlessBackends(["cute"])
+    def test_aten_searches_beside_checked_loads_through_other_indices(self):
+        # Only the kernel that computes i knows its range. A search in a kernel could
+        # take i, or what is loaded through it, away from the sum.
+        def index(x):
+            return torch.arange(4096, device=x.device).unsqueeze(0)
+
+        def computed(x, edges, table):
+            i = index(x)
+            return i, torch.bucketize(i, edges), x[i].sum(-1)
+
+        def masked(x, edges, table):
+            i = index(x)
+            j = torch.nn.functional.pad(i, (1, 0))[:, 1:]
+            return i, torch.bucketize(i, edges), x[j].sum(-1)
+
+        def copied(x, edges, table):
+            i = (torch.arange(4096, device=x.device) // 128)[:, None]
+            j = i.expand(4096, 512).clone()
+            return i, j, torch.bucketize(i, edges), (x * table[j, 0]).sum(-1)
+
+        def loaded(x, edges, table):
+            i = index(x)
+            y = x[i]
+            return i, y, torch.bucketize(y, edges), y.sum(-1)
+
+        # ATen looks up the positions here, so that nothing checks them.
+        def looked_up(x, edges, table):
+            i = index(x)
+            p = torch.bucketize(i, edges)
+            weights = torch.nn.functional.embedding(p, table, sparse=True)
+            return i, p, x[i].sum(-1), weights
+
+        args = (cuda_tensor(4096, 512), cuda_tensor(31), cuda_tensor(32, 512))
+        for fn in (computed, masked, copied, loaded, looked_up):
+            for checks in (False, True):
+                with self.subTest(fn=fn.__name__, checks=checks):
+                    with config.patch(assert_indirect_indexing=checks):
+                        code = helion_output_code(fn, *args, backend="cute")
+                    self.assertEqual("aten.bucketize.Tensor(" in code, checks)
+                    self.assertEqual("binary_search(" in code, not checks)
+
+        # The only index here is a position, whose range the kernel knows.
+        def histogram(x, edges, table):
+            y = x[:, 0].contiguous()
+            return table[:, 0].scatter_add(0, torch.bucketize(y, edges), y)
+
+        with config.patch(assert_indirect_indexing=True):
+            code = helion_output_code(histogram, *args, backend="cute")
+        self.assertIn("binary_search(", code)
+
+    def test_indices_are_stored_dense(self):
+        # Inductor would store rows of 1042 with a stride of 1056. The search
+        # then loops over [32, 1042], and a sum in chunks of 521 over [32, 2].
+        def fn(x, edges, table):
+            return table[torch.bucketize(x, edges)].sum(-1)
+
+        x, edges, table = cuda_tensor(32, 1042), cuda_tensor(31), cuda_tensor(32)
+        with config.patch(assert_indirect_indexing=False):
+            code = helion_output_code(fn, x, edges, table)
+        self.assertIn("in hl.tile(33344):", code)
+        self.assertIn("empty_strided_cuda((32, 1042), (1042, 1), torch.int64)", code)
+
+    def test_a_search_looks_ahead_up_to_two_thirds_of_a_wave_of_queries(self):
+        # A wave has 2,048 threads for each of 152 SMs.
+        for queries, edges, lookahead in (
+            (4096, 4, True),
+            (207530, 31, True),
+            (207531, 31, False),
+            (207530, 2**16, True),
+        ):
+            (source,) = helion_sources(
+                torch.bucketize, cuda_tensor(queries), cuda_tensor(edges)
+            )
+            self.assertIn("binary_search(", source)
+            self.assertEqual("lookahead=True" in source, lookahead)
+
+    @skipUnlessBackends(["cute"])
+    def test_untuned_cute_keeps_atens_search_where_no_probe_waits(self):
+        # Its kernel would have the tile of every pointwise loop, 32 threads a block.
+        for queries, edges, effort, searched in (
+            (4096, 1, "none", False),
+            (311297, 1, "none", False),
+            # For few queries all three probes of three edges start at once,
+            (4096, 3, "none", False),
+            (4096, 4, "none", True),
+            # and for many the second probe waits for the first.
+            (311297, 2, "none", True),
+            (4096, 1, "quick", True),
+        ):
+            with self.subTest(queries=queries, edges=edges, effort=effort):
+                code = helion_output_code(
+                    torch.bucketize,
+                    cuda_tensor(queries),
+                    cuda_tensor(edges),
+                    autotune_effort=effort,
+                )
+                self.assertEqual("binary_search(" in code, searched)
+
+    def test_binary_search_matches_eager(self):
+        def load(tensor, index):
+            return tensor[index[0]]
+
+        nan, inf = float("nan"), float("inf")
+        with patch.object(bucketize_helper.hl, "load", load):
+            for n in (1, 2, 4, 5, 128, 255, 256, 257, 1024):
+                for nans in {0, 1, n // 2}:
+                    # Two rows with equal edges and with NaNs at the end.
+                    edges = torch.arange(2 * n).view(2, n) // 3 + 0.0
+                    edges[:, 0] -= 1
+                    edges[:, n - nans :] = nan
+                    x = torch.cat(
+                        [
+                            edges,
+                            edges - 1,
+                            edges + 0.5,
+                            edges.new([[nan, inf, -inf]] * 2),
+                        ],
+                        dim=1,
+                    )
+                    base = n * torch.arange(2).view(2, 1)
+                    for right in (False, True):
+                        want = torch.searchsorted(edges, x, right=right)
+                        for ahead in (False, True):
+                            got = bucketize_helper.binary_search(
+                                x, edges.view(-1), n, 1, base, right, torch.int64, ahead
+                            )
+                            case = (n, nans, right, ahead)
+                            self.assertTrue(torch.equal(got, want), case)
+
+    def test_searchsorted_broadcast(self):
+        def fn(x, edges):
+            return torch.searchsorted(edges, x.expand(5, 17), side="right")
+
+        (source,) = helion_sources(fn, cuda_tensor(17), cuda_tensor(5, 13))
+        self.assertIn("13*tile_y.index", source)
+        self.assertIn(".reshape([tile_y, 1])", source)
+        self.assertIn("binary_search(", source)
+        self.assertIn("out0[tile_y, tile_x]", source)
+
+    def test_bucketize_dynamic(self):
+        # Two of n edges have a static size and start at n - 2. No tile
+        # index holds that offset ("Unsupported: dynamic_index").
+        def search_a_slice_twice(x, edges):
+            # The first search stores (x + 1), which gives the slice a layout.
+            part = (x + 1)[edges.size(0) :][:2]
+            return torch.bucketize(x, part), torch.bucketize(x, part, right=True)
+
+        def search_a_half_slice(x, edges):
+            # No kernel rounds the slice for ATen, which would load at n, too.
+            part = (x.half() + 1)[edges.size(0) :][:2]
+            return torch.bucketize(part, x.int())
+
+        mode, n = symbolic_size(28)
+        x, edges = cuda_tensor(64, mode=mode), cuda_tensor(n, mode=mode)
+        for fn in (
+            lambda x, edges: torch.bucketize(x, edges),
+            # Nor does one convert n edges, "Unsupported: dynamic_shape".
+            lambda x, edges: torch.bucketize(x.double(), edges),
+            lambda x, edges: torch.bucketize(edges, x.double()),
+            search_a_half_slice,
+            lambda x, edges: torch.bucketize(x, edges[-2:]),
+            lambda x, edges: torch.bucketize(edges[-2:], x),
+            lambda x, edges: torch.bucketize(x, (x + 1)[edges.size(0) :][:2]),
+            lambda x, edges: torch.bucketize((x + 1)[edges.size(0) :][:2], x),
+            search_a_slice_twice,
+        ):
+            # Tuned, for which CuTe takes a search in two edges, too.
+            code = helion_output_code(fn, x, edges, autotune_effort="quick")
+            self.assertIn("aten.bucketize.Tensor(", code)
+            self.assertNotIn("binary_search(", code)
+        # A static input takes the dtype of n edges in the kernel that computes it.
+        # ATen would convert it in a kernel of its own.
+        code = helion_output_code(
+            lambda x, edges: torch.bucketize(x.sigmoid(), edges),
+            x,
+            cuda_tensor(n, dtype=torch.float64, mode=mode),
+        )
+        self.assertRegex(code, r" = \w+\.to\(torch\.float64\)\n")
+        # A row of a computed tensor starts where the tile index says.
+        code = helion_output_code(
+            lambda x, edges: torch.bucketize(x, (x + 1).view(8, 8)[2]), x, edges
+        )
+        self.assertIn("binary_search(", code)
+
+    @skipUnlessBackends(["triton"])
+    def test_triton_searches_only_with_tuning(self):
+        # Without it the kernel would have the tile of a pointwise loop
+        # (_outruns_untuned_kernel()).
+        for effort, searched in (("none", False), ("quick", True), ("full", True)):
+            with self.subTest(effort):
+                code = helion_output_code(
+                    torch.bucketize,
+                    cuda_tensor(4096),
+                    cuda_tensor(1023),
+                    backend="triton",
+                    autotune_effort=effort,
+                )
+                self.assertEqual("binary_search(" in code, searched)
+                self.assertEqual("aten.bucketize.Tensor(" in code, not searched)
+
+    @skipUnlessBackends(["triton"])
+    def test_aten_searches_promoted_queries(self):
+        def code(x, edges):
+            return helion_output_code(
+                lambda x, edges: torch.bucketize(x + 0.0001, edges),
+                x,
+                edges,
+                backend=_get_backend(),
+            )
+
+        # The kernel that computes x + 0.0001 stores the fp64 that ATen compares
+        # with fp64 edges, instead of fp32 for ATen to convert.
+        promoted = code(cuda_tensor(64), cuda_tensor(1, dtype=torch.float64))
+        self.assertIn("aten.bucketize.Tensor(", promoted)
+        self.assertIn(".to(torch.float64)", promoted)
+
+    @skipUnlessBackends(["cute"])
+    def test_a_16_bit_value_is_searched_as_computed(self):
+        def code(fn, *dtypes):
+            args = [
+                cuda_tensor(n, dtype=t) for n, t in zip((64, 5), dtypes, strict=True)
+            ]
+            text = helion_output_code(fn, *args, backend="cute")
+            self.assertNotIn("aten.bucketize.Tensor(", text)
+            return text
+
+        def beside(y, edges):
+            return torch.bucketize(y, edges) - y.float()
+
+        half, eps = torch.float16, 2**-12
+        # The search and the subtraction take one value.
+        text = code(lambda x, edges: beside(x + eps, edges), half, half)
+        self.assertRegex(text, r"(tmp\d+) = tmp\d+ \+ tmp\d+\n.*binary_search\(\1, ")
+        self.assertRegex(text, r"binary_search\((tmp\d+), (?s:.*) - \1\n")
+        self.assertEqual(text.count(".to(torch.float16)"), 0)
+        # A cast of the program rounds for both, and so does the conversion of
+        # bucketize itself.
+        rounded = r"\.to\(torch\.float16\)\n *(tmp\d+) = tmp\d+\.to\(torch\.float32\)"
+        text = code(
+            lambda x, edges: beside((x + eps).half(), edges), torch.float32, half
+        )
+        self.assertRegex(text, rounded + r"\n.*binary_search\(\1, (?s:.*) - \1\n")
+        text = code(torch.bucketize, torch.int64, half)
+        self.assertRegex(text, rounded + r"\n.*binary_search\(\1, ")
+
+    @skipUnlessBackends(["cute"])
+    def test_a_16_bit_value_behind_a_reduction_is_stored_as_the_edges(self):
+        def fn(x, edges):
+            return torch.bucketize(x.amax(-1) + 2**-12, edges)
+
+        x = cuda_tensor(64, 512, dtype=torch.float16)
+        for dtype, stored in (
+            (torch.float16, r"tmp\d+\.to\(torch\.float16\)\n"),
+            (torch.float32, r"tmp\d+\n"),
+        ):
+            reduction, search = helion_sources(fn, x, cuda_tensor(4, dtype=dtype))
+            self.assertRegex(reduction, r"out0\[tile_x\] = " + stored)
+            self.assertIn("binary_search(", search)
+
+    @skipUnlessBackends(["cute"])
+    def test_aten_searches_computed_16_bit_edges(self):
+        # As computed, 1 + 2**-12 is behind the edge that holds it, 1 in fp16.
+        x, edges = (cuda_tensor(64, dtype=torch.float16) for _ in range(2))
+        eps = 2**-12
+        for search, in_kernel in (
+            (lambda x, _: torch.searchsorted(y := x + eps, y), False),
+            (lambda x, _: torch.searchsorted(y := x + eps, y.flip(0)), False),
+            (lambda x, _: torch.bucketize((y := x + eps).flip(0), y), False),
+            (
+                lambda x, _: torch.searchsorted(
+                    (y := x + eps).flip(0).sort().values, y
+                ),
+                False,
+            ),
+            (lambda x, _: torch.searchsorted((y := x + eps).cumsum(0), y), False),
+            (lambda x, edges: torch.bucketize(edges, x * 2), False),
+            (lambda x, _: torch.searchsorted(y := x.float() + eps, y), True),
+            (lambda x, edges: torch.searchsorted(edges, x + eps), True),
+        ):
+            text = helion_output_code(search, x, edges, backend="cute")
+            self.assertEqual("binary_search(" in text, in_kernel, text)
+
+    @skipUnlessBackends(["cute"])
+    def test_aten_rejects_an_unknown_side(self):
+        def search(side):
+            return lambda x, edges: torch.searchsorted(edges, x, side=side)
+
+        args = [cuda_tensor(n) for n in (64, 5)]
+        for side, searched in (("left", True), ("right", True), ("middle", False)):
+            with self.subTest(side=side):
+                code = helion_output_code(search(side), *args, backend="cute")
+                self.assertEqual("binary_search(" in code, searched, code)
+                self.assertEqual("side='middle'" in code, not searched, code)
+
+    @skipUnlessBackends(["cute"])
+    def test_aten_rejects_too_many_edges_for_int32(self):
+        def bucketize(x, edges):
+            return torch.bucketize(x, edges, out_int32=True)
+
+        def searchsorted(x, edges):
+            return torch.searchsorted(edges, x, out_int32=True)
+
+        for fn in (bucketize, searchsorted):
+            for n, searched in ((2**31 - 2, True), (2**31 - 1, False)):
+                with self.subTest(fn=fn.__name__, n=n):
+                    with FAKE_MODE:
+                        edges = cuda_tensor(1).expand(n)
+                    code = helion_output_code(
+                        fn, cuda_tensor(64), edges, backend="cute"
+                    )
+                    self.assertEqual("binary_search(" in code, searched, code)
+                    self.assertEqual("out_int32=True" in code, not searched, code)
+
+    @skipUnlessBackends(["cute"])
+    def test_calls_with_keywords(self):
+        # A pass of the user can write a call so.
+        def keywords(graph):
+            for target, kept in ((BUCKETIZE, 1), (SEARCH, 0)):
+                names = [argument.name for argument in target._schema.arguments]
+                for node in graph.find_nodes(op="call_function", target=target):
+                    named = dict(zip(names[kept:], node.args[kept:], strict=False))
+                    node.args, node.kwargs = node.args[:kept], named | node.kwargs
+
+        for fn in (torch.bucketize, lambda x, edges: torch.searchsorted(edges, x)):
+            code = helion_output_code(
+                fn,
+                cuda_tensor(64),
+                cuda_tensor(5),
+                backend="cute",
+                post_grad_custom_pre_pass=keywords,
+            )
+            self.assertIn("binary_search(", code)
+
+    def test_query_views(self):
+        # Keep ATen for bitcasts ("Unsupported: to_dtype_bitcast").
+        x, edges = cuda_tensor(7)[:6], cuda_tensor(4)
+
+        def search(view):
+            return lambda x, edges: torch.bucketize(view(x), edges)
+
+        for view, searched in (
+            (lambda x: x.as_strided((2, 3), (1, 2)), True),
+            (lambda x: x.narrow(0, 1, 2), True),
+            (lambda x: x.as_strided((3,), (3,)), True),
+            (lambda x: x[1:3].as_strided((3,), (0,), 6), True),
+            (lambda x: x.view(torch.int32), False),
+            (lambda x: (x + 1).view(torch.int32), False),
+            (lambda x: (x.short() + 1).view(torch.float16), False),
+        ):
+            with self.subTest(searched=searched):
+                code = helion_output_code(search(view), x, edges)
+                self.assertEqual("binary_search(" in code, searched)
+
+    def test_a_replaced_lowering_sees_every_search(self):
+        # A sorter keeps ATen, but only after the lowering that was there.
+        seen = []
+
+        def declining(a, b, **kwargs):
+            seen.append(sorted(kwargs))
+
+        with patch.dict(user_lowerings, {BUCKETIZE: declining, SEARCH: declining}):
+            register_lowerings()
+            code = helion_output_code(
+                lambda x, edges, order: (
+                    torch.searchsorted(edges, x, sorter=order),
+                    torch.bucketize(x, edges),
+                ),
+                cuda_tensor(17),
+                cuda_tensor(9),
+                cuda_tensor(9, dtype=torch.int64),
+            )
+        self.assertEqual(len(seen), 2)
+        self.assertIn("aten.searchsorted.Tensor(", code)
+        self.assertIn("binary_search(", code)
+
+    def test_searchsorted_wide_base(self):
+        with FAKE_MODE:
+            edges = cuda_tensor(2**31 + 2, dtype=torch.int8).as_strided(
+                (2, 2), (2**31, 1)
+            )
+        code = helion_output_code(
+            lambda x, edges: torch.searchsorted(edges, x, out_int32=True),
+            cuda_tensor(2, 1, dtype=torch.int8),
+            edges,
+            autotune_effort="quick",
+        )
+        self.assertIn("aten.searchsorted.Tensor(", code)
+
+    def test_searchsorted_sorter(self):
+        code = helion_output_code(
+            lambda x, edges, order: torch.searchsorted(edges, x, sorter=order),
+            cuda_tensor(17),
+            cuda_tensor(9),
+            cuda_tensor(9, dtype=torch.int64),
+        )
+        self.assertIn("aten.searchsorted.Tensor(", code)
 
 
 class TestIndexWidening(TestCase):
@@ -283,6 +964,427 @@ class TestIndexTensorExpr(TestCase):
             "((-2147483648) + tile_x.index + 8*tile_y.index.reshape([tile_y, 1])"
             " + 16*tmp0.reshape([tile_y, 1])).expand(tile_z, tile_y, tile_x)",
         )
+
+
+class TestSplitLowPart(TestCase):
+    """split_low_part(): what of an index cannot carry into the rest leaves its
+    comparisons (HelionKernel.compare_high_part())."""
+
+    def test_splits(self):
+        r, y, x = (sympy_index_symbol(name) for name in ("r0_index", "y", "x"))
+        ranges = {
+            r: ValueRanges(0, 143),
+            y: ValueRanges(0, 15),
+            x: ValueRanges(0, 999),
+        }
+        back = ModularIndexing(y - 1, 1, 16)
+        cases = (
+            # An rdim of 144 in groups 144 apart, and in groups 288 apart.
+            (r + 144 * x, 55296, (x, 144, r)),
+            (r + 288 * x, 55296, (x, 288, r)),
+            # An offset goes where it fits: 7 with r in groups 288 apart, a
+            # pad's -144 with the multiples of 144.
+            (r + 288 * x + 7, 55296, (x, 288, r + 7)),
+            (r + 144 * x - 144, 55296, (x - 1, 144, r)),
+            # Two tiles below a third, a strided one, a group read backwards.
+            (r + 144 * y + 2304 * x, 4608, (x, 2304, r + 144 * y)),
+            (4 * y + 64 * x, 1024, (x, 64, 4 * y)),
+            (r - 144 * x, 55296, (-x, 144, r)),
+            # The other tiles by quotient and modulo, as a flattened axis.
+            (
+                r + 144 * ModularIndexing(x, 1, 8) + 1152 * FloorDiv(x, 8),
+                2304,
+                (FloorDiv(x, 8), 1152, r + 144 * ModularIndexing(x, 1, 8)),
+            ),
+            # The low part may carry: groups overlap, start 7 elements in or 96
+            # before their multiple, or the modulus cuts a group.
+            (r + 100 * x, 55296, None),
+            (r + 144 * x + 7, 55296, None),
+            (r + 144 * x - 96, 55296, None),
+            (r + 144 * x, 55260, None),
+            (r, 80, None),
+            # (y - 1) % 16 at y = 0 is -1 to bound_sympy() and 15 as printed.
+            (4 + 4 * back + 64 * x, 1024, None),
+            (r + 144 * back + 144, 1152, None),
+            # So are x // -2 and a remainder by -3.
+            (2 + 64 * x - ModularIndexing(r, -2, 3), 1024, None),
+            (64 * x + ModularIndexing(r, 1, -3), 1024, None),
+        )
+        for index, whole, expected in cases:
+            split = split_low_part(index, whole, ranges)
+            self.assertEqual(split, expected, f"{index} by {whole}")
+            if split is not None:
+                high, step, low = split
+                self.assertEqual(sympy.expand(step * high + low - index), 0)
+
+    @staticmethod
+    def rms_of_groups(*parts: torch.Tensor) -> torch.Tensor:
+        y = torch.cat(parts, 1).view(64, -1, 32)
+        return y * torch.rsqrt(y.square().mean(-1, keepdim=True) + 1e-6)
+
+    def test_a_group_is_in_one_part_of_a_cat(self):
+        # An RMSNorm over groups of 32 values of three tensors side by side: 4,
+        # 8 and 4 groups. One mask for each group, over tile_x alone.
+        parts = [cuda_tensor(64, size) for size in (128, 256, 128)]
+        (source,) = helion_sources(self.rms_of_groups, *parts)
+        self.assertIn("for tile_y, tile_x in hl.tile([64, 16]):", source)
+        self.assertIn(" = (tile_x.index).to(torch.int64)", source)
+        for load in ("in0", "in1", "in2"):
+            self.assertRegex(
+                source,
+                load + r", \[[^\n]*slice\(None\)\], extra_mask=[^\n]*tile_x, 1\]",
+            )
+
+        def lane_comparisons(source: str) -> list[str]:
+            """The comparisons of (hl.arange(rdim) + 32*tile_x.index...)."""
+            (lane,) = re.findall(r"(tmp\d+) = \(hl\.arange\(rdim\) \+ 32", source)
+            return re.findall(rf"(tmp\d+) = {lane} (?:<|>=)", source)
+
+        self.assertEqual(lane_comparisons(source), [])
+        # Parts of 100 and 412 values cut the fourth group: its lanes ask.
+        parts = [cuda_tensor(64, size) for size in (100, 412)]
+        (source,) = helion_sources(self.rms_of_groups, *parts)
+        self.assertGreater(
+            max(
+                len(re.findall(rf"\b{name}\b", source))
+                for name in lane_comparisons(source)
+            ),
+            1,
+        )
+
+    def test_a_group_of_a_cat_cuts_no_tile(self):
+        # tile_x.index < 16 of 32 groups is one mask for each rdim, and no cut of
+        # tile_x into two segments (HelionKernel.pointwise_segments()), whose kernel
+        # would hold the norm twice. So for the variances of 12 groups of 3136, whose
+        # rdim is a loop: one for the groups of both parts.
+        parts = [cuda_tensor(64, 512) for _ in range(2)]
+        (source,) = helion_sources(self.rms_of_groups, *parts)
+        self.assertIn("for tile_y, tile_x in hl.tile([64, 32]):", source)
+        self.assertEqual(source.count("torch.sum("), 1)
+        parts = [cuda_tensor(64, 3136 * groups) for groups in (4, 8)]
+        (source,) = helion_sources(
+            lambda a, b: torch.cat([a, b], 1).view(64, 12, 3136).var(-1),
+            *parts,
+        )
+        self.assertIn("for tile_y, tile_x in hl.tile([64, 12]):", source)
+        self.assertEqual(source.count("for tile_r in hl.tile("), 1)
+
+    def test_two_batches_are_segments_of_their_rows(self):
+        # The rows of cat([a, b]), two [8, 256, 3000] batches, are one axis of 4096.
+        # Its cut is x // 256 < 8: the kernel tiles the 2048 rows of a part, and
+        # reads and writes both as views. One tile over all rows loaded each part
+        # behind a mask, and selected between them for every element.
+        def fn(a, b):
+            z = torch.cat([a.relu(), b.relu()])
+            return z, z.mean(-1)
+
+        parts = [cuda_tensor(8, 256, 3000) for _ in range(2)]
+        (source,) = helion_sources(fn, *parts)
+        self.assertIn("for tile_x in hl.tile(2048):", source)
+        self.assertNotIn("torch.where", source)
+        self.assertEqual(len(re.findall(r" = in\d\[tile_x, :\]\n", source)), 2)
+        self.assertEqual(len(re.findall(r"out\d\[tile_x, :\] = ", source)), 2)
+
+    @skipUnlessBackends(["cute"])
+    @skipUnlessCuteAvailable("the refused configs are the CuTe backend's")
+    def test_parts_beside_an_update_in_place_keep_one_tile(self):
+        # The joined rows, times w, are stored over w, and each is centered. A view
+        # of w for each part would be another tensor to CuTe that may overlap the
+        # rest: no config of a row of 2048 compiled ("synthetic-lane reduction
+        # would reorder a potentially aliasing write").
+        def fn(a, b, w):
+            z = torch.cat([a, b]) * w
+            w.copy_(z)
+            return z - z.mean(-1, keepdim=True)
+
+        parts = [cuda_tensor(16, 2048) for _ in range(2)]
+        (source,) = helion_sources(fn, *parts, cuda_tensor(32, 2048))
+        self.assertIn("for tile_x in hl.tile(32):", source)
+        self.assertEqual(source.count("extra_mask="), 2)
+        kernel = PyCodeCache.load(source).kernel
+        shapes = {
+            name: (16 if f"hl.load({name}," in source else 32, 2048)
+            for name in re.findall(r"(\w+): torch\.Tensor", source)
+        }
+        with cpu_target():
+            bound = cpu_bind(kernel, [torch.empty(shape) for shape in shapes.values()])
+            self.assertIn(
+                "_helion_kernel", bound.to_code(bound.config_spec.default_config())
+            )
+
+    def test_parts_stored_through_one_parameter_keep_one_tile(self):
+        # The cat of two [2, 64, 2, 64] parts is stored as it is and transposed, beside
+        # the maximum of each row. No view over the rows reads the transposed store, so
+        # two segments of 256 rows would store flat through one parameter. CuTe refused
+        # the default config of that ("threads sharing a tile axis race on a tensor in a
+        # body a later pass rewrites").
+        def fn(a, b):
+            z = torch.cat([a + 1, b])
+            return z.amax(-1), z.transpose(0, 1).contiguous(), z
+
+        parts = [cuda_tensor(2, 64, 2, 64) for _ in range(2)]
+        metrics.reset()
+        (source,) = helion_sources(fn, *parts)
+        self.assertIn("for tile_x in hl.tile(512):", source)
+        self.assertEqual(source.count("extra_mask="), 2)
+        # The kernel of the declined segments does not count.
+        self.assertEqual(metrics.generated_kernel_count, 1)
+
+    def test_a_rolled_reduction_of_two_batches_keeps_one_loop(self):
+        # A reduction that loops over tile_r is cut only where the index itself is
+        # compared, as in cat([x[:, :1], y], 1): x // 16 < 4 leaves one loop over
+        # tile_r with both parts behind masks, where a loop for each part would
+        # stand twice in the kernel.
+        def fn(a, b):
+            z = torch.cat([a.relu(), b.relu()])
+            return z, z.mean(-1)
+
+        parts = [cuda_tensor(4, 16, 70000) for _ in range(2)]
+        rolled, final = helion_sources(fn, *parts)
+        self.assertEqual(rolled.count("for tile_r in hl.tile("), 1)
+        self.assertIn("extra_mask=", rolled)
+        self.assertNotIn("tile_r", final)
+
+    @z0_axis
+    def test_segments_of_a_dim_that_a_store_moves(self):
+        # Parts of [16, maps, rows, 60], joined and stored with the maps behind their
+        # rows. Inductor tiles maps and rows as one axis, which the store reads as
+        # y // 32 and y % 32: the kernel tiles both dims again
+        # (HelionKernel.axis_splits()), and in the segments of equal parts, too.
+        def fn(*parts):
+            z = torch.cat([part[..., :60] for part in parts], 1)
+            return z.view(16, -1, 32, 60).permute(0, 2, 1, 3).contiguous()
+
+        for shapes, tiles, stores in (
+            # Cut at 64 of 128.
+            ([(2, 32)] * 2, "[16, 2, 32, 60]", 2),
+            # In a segment of 32, y // 32 is a constant.
+            ([(2, 16)] * 4, "[16, 32, 60]", 4),
+            # Cut at 64 of 160: no equal segments.
+            ([(2, 32), (3, 32)], "[16, 5, 32, 60]", 1),
+        ):
+            with self.subTest(shapes=shapes):
+                parts = [cuda_tensor(16, *shape, 64) for shape in shapes]
+                (source,) = helion_sources(fn, *parts)
+                self.assertIn(f"in hl.tile({tiles}):", source)
+                views = re.findall(r"out\d\[tile_\w+(?:, tile_\w+)+\] = ", source)
+                self.assertEqual(len(views), stores)
+
+    @z0_axis
+    def test_unequal_maps_leave_the_segments_of_another_cat(self):
+        # cat([a, b], 1) cuts 128 rows at 64, into two segments. The cut of
+        # cat([c, d], 1), 2 and 6 maps of 16 rows, at 32, as y // 16 < 2, leaves them
+        # alone, and that cat keeps its masks.
+        def fn(a, b, c, d):
+            return torch.cat([a, b], 1) * torch.cat([c, d], 1).view(16, 128, 300)
+
+        parts = [cuda_tensor(16, 64, 300) for _ in range(2)]
+        maps = [cuda_tensor(16, count, 16, 300) for count in (2, 6)]
+        (source,) = helion_sources(fn, *parts, *maps)
+        self.assertIn("in hl.tile([16, 64, 300]):", source)
+        self.assertEqual(
+            len(re.findall(r"out\d\[tile_\w+(?:, tile_\w+)+\] = ", source)), 2
+        )
+
+    def test_cuts_of_an_index_come_before_those_of_a_quotient(self):
+        # Of 128 rows and 64 columns: x < 64, y < 32 and x // 16 < 2, by their cuts.
+        halves = {"x": [64], "y": [32]}
+        graph = GraphLowering(torch.fx.symbolic_trace(lambda x: x + 1))
+        for plain, quotient, expected in (
+            ({"x": [64]}, {"x": [32]}, ("x", [(0, 64), (64, 128)], False)),
+            ({}, {"x": [64]}, ("x", [(0, 64), (64, 128)], False)),
+            ({"y": [8]}, {"x": [64]}, ("x", [(0, 64), (64, 128)], False)),
+            # Two axes in equal parts have no segments, and a cut of x that leaves its
+            # parts unequal does not decide for y.
+            (halves, {}, None),
+            (halves, {"x": [32]}, None),
+            ({}, halves, None),
+        ):
+            with (
+                self.subTest(plain=plain, quotient=quotient),
+                V.set_graph_handler(graph),
+            ):
+                kernel = HelionKernel(
+                    {"y": sympy.Integer(64), "x": sympy.Integer(128)},
+                    features=features(64 * 128),
+                )
+                for cuts, noted in (
+                    (plain, kernel.axis_cuts),
+                    (quotient, kernel.quotient_cuts),
+                ):
+                    noted.update({a: OrderedSet(at) for a, at in cuts.items()})
+                self.assertEqual(kernel.pointwise_segments(), expected)
+
+    def test_segments_fit_the_buffer_slots_of_metal(self):
+        # Every segment has views of its own: four parts, their output and the six
+        # tensors added to them are 32 buffers of the shader, one more than Metal binds
+        # (and 36 parameters, four of which no segment reads). That kernel keeps one
+        # tile and its 11 tensors. With three tensors added, the parameters are 24.
+        def fn(*tensors):
+            z = torch.cat(tensors[:4])
+            for tensor in tensors[4:]:
+                z = z + tensor
+            return z
+
+        parts = [cuda_tensor(64, 300) for _ in range(4)]
+        for count, rows in ((3, 64), (6, 256)):
+            with self.subTest(count=count):
+                added = [cuda_tensor(256, 300) for _ in range(count)]
+                (source,) = helion_sources(fn, *parts, *added, backend="metal")
+                self.assertIn(f"in hl.tile([{rows}, 300]):", source)
+                signature = source[
+                    source.index("def kernel(") : source.index("-> None")
+                ]
+                self.assertLessEqual(
+                    signature.count("torch.Tensor"), MAX_DIRECT_BUFFER_SLOTS
+                )
+
+    def test_a_cat_beside_the_sum_of_one_is_stored_whole(self):
+        # The sum reads the first cat back from what the kernel stores of it: the
+        # kernel names an rdim of 768, and no other of 512 or 256 for the second cat
+        # (HelionScheduling.rdim_segments()).
+        def fn(a, b, c, d):
+            x = torch.cat([a, b], -1)
+            return x, torch.cat([c, d], -1) * x.float().mean(-1, keepdim=True)
+
+        parts = [cuda_tensor(64, size, dtype=torch.bfloat16) for size in (512, 256)]
+        (source,) = helion_sources(fn, *parts, *parts)
+        self.assertIn("out1[tile_x, :] = ", source)
+        self.assertNotRegex(source, r"\d+:\d+\]")
+
+    def test_an_inspected_group_counts_once(self):
+        # A variance over groups of 2048 is emitted to tell what it needs of its rdim,
+        # to tell whether it would loop with r in its comparisons, and for good:
+        # metrics.generated_kernel_count, which tests compare with the kernels a graph
+        # launches, has one kernel.
+        def fn(x):
+            groups = torch.cat([x[:8], x[8:]], 1).view(8, 4, -1)
+            return torch.var_mean(groups, -1)
+
+        metrics.reset()
+        options = {"split_reductions": False, "triton.multi_kernel": 1}
+        (source,) = helion_sources(fn, cuda_tensor(16, 4096), **options)
+        self.assertNotIn("for tile_r in", source)
+        self.assertEqual(metrics.generated_kernel_count, 1)
+
+    def test_a_comparison_stays_in_its_range(self):
+        # (r - 32*x + 224).to(torch.uint8) < 160 is -x < -2, which is 254 in uint8,
+        # and (r - 16*x + 112).to(torch.uint8) < 112 is -x < 0, where -1 is 255.
+        def first(a, b):
+            x, r = (torch.arange(n, device=a.device) for n in (8, 32))
+            i = (224 - 32 * x[:, None] + r).to(torch.uint8)
+            return torch.where(i < 160, a, b).sum(-1)
+
+        def second(a, b):
+            x, r = (torch.arange(n, device=a.device) for n in (8, 16))
+            i = (112 - 16 * x[:, None] + r).to(torch.uint8)
+            return torch.where(i < 112, a, b).sum(-1)
+
+        # The product wraps in int64 at x = 2, where the minimum is no longer 3.
+        def wraps(a, b):
+            y, x = (torch.arange(n, device=a.device) for n in (3, 16))
+            low = torch.minimum(x * (2**62 + 1), torch.full_like(x, 3))
+            return torch.where(4 * y[:, None] + low < 4, a, b).sum(-1)
+
+        (source,) = helion_sources(wraps, cuda_tensor(3, 1), cuda_tensor(16))
+        self.assertRegex(source, r"(tmp\d+) = .*torch\.minimum\((.|\n)*= \1 < tmp")
+
+        # The bound of these would be 2**63: an offset of -2**62 pairs, and the
+        # pairs below 2**64.
+        def third(a, b):
+            x, r = (torch.arange(n, device=a.device) for n in (2, 16))
+            i = (r - 8) * (2**60 + 2) + 16 + x[:, None]
+            return torch.where(i <= 2**63 - 1, a, b).sum(-1)
+
+        def fourth(a, b):
+            x, r = (torch.arange(n, device=a.device) for n in (2, 16))
+            i = (2 * r + x[:, None]).to(torch.uint64)
+            return torch.where(i <= 2**64 - 1, a, b).sum(-1)
+
+        args = cuda_tensor(2, 1), cuda_tensor(16)
+        for fn in (third, fourth):
+            (source,) = helion_sources(fn, *args)
+            self.assertNotIn(f"hl.full([], {2**63}", source)
+        for fn, sizes, index, bound in (
+            (first, (8, 32), "(-1)*tile_x.index", -2),
+            (second, (8, 16), "(-1)*tile_x.index", 0),
+        ):
+            args = cuda_tensor(*sizes), cuda_tensor(sizes[1])
+            (source,) = helion_sources(fn, *args)
+            self.assertIn(f" = ({index}).to(torch.int64)", source)
+            self.assertIn(f" = hl.full([], {bound}, dtype=torch.int64)", source)
+
+    def test_a_pointwise_kernel_compares_each_element(self):
+        # It has no rdim to share a mask: the select of a cat of [n, 16, 32] and
+        # [n, 8, 32] values over tiles of 24 and 32 is as without groups.
+        def fn(a, w, b):
+            scaled = (a.view(64, 16, 32) * w).view(64, 512)
+            return torch.cat([scaled, b], 1)
+
+        args = cuda_tensor(64, 512), cuda_tensor(32), cuda_tensor(64, 256)
+        (source,) = helion_sources(fn, *args)
+        self.assertIn(" = (tile_x.index + 32*tile_y.index", source)
+        self.assertNotIn(" = (tile_y.index).to(torch.int64)", source)
+
+    def test_a_comparison_leaves_one_value_in_an_rdim(self):
+        # With r + 8*x < 128 as x < 16 the value is the same on all lanes of an
+        # rdim, and its sum is 8 times the value (HelionKernel.reduce_one_value()).
+        def fn(a, b):
+            i = torch.arange(384, device=a.device).view(48, 8)
+            return torch.where(i < 128, a, b).sum(-1)
+
+        b = cuda_tensor(48, 1)
+        (source,) = helion_sources(fn, b, b)
+        self.assertIn(" = 8.0\n", source)
+        self.assertNotIn("torch.sum(", source)
+        # Also where another node of the kernel has the index than the one that
+        # compares it.
+
+        def apart(a, b):
+            i = torch.arange(384, device=a.device).as_strided((48, 8), (8, 1))
+            return torch.where(i < 128, a, b).sum(-1)
+
+        (source,) = helion_sources(apart, b, b)
+        self.assertIn(" = 8.0\n", source)
+        self.assertNotIn("torch.sum(", source)
+        # With an `a` that has the rdim one mask for each rdim is enough.
+        (source,) = helion_sources(fn, cuda_tensor(48, 8), b)
+        self.assertIn(" = (tile_x.index).to(torch.int64)", source)
+
+        # Over 4 runs of 12 (tile_q, reduced behind the loop over tile_r).
+        def runs(a, b):
+            i = torch.arange(48 * 4 * 12, device=a.device).view(48, 4, 12)
+            return torch.where(i < 1152, a[:, None], b[:, None]).sum((1, 2))
+
+        a = cuda_tensor(48, 12)
+        (source,) = helion_sources(runs, a, a)
+        self.assertIn("(tile_r.index + 12*tile_q.index", source)
+        self.assertNotIn(".expand(tile_x, tile_q, tile_r)", source)
+
+        # In the segment of the first 32 of 64 x, where x + r is below 64.
+        def segments(a, b, c):
+            x = torch.arange(32, device=a.device)[:, None]
+            r = torch.arange(8, device=a.device)
+            chosen = torch.where(64 * (x // 3) + x + r < 128, a, b)
+            return torch.cat([chosen, c.expand(32, 8)], 0).sum(-1)
+
+        a = cuda_tensor(32, 1)
+        (source,) = helion_sources(segments, a, a, a)
+        self.assertIn("for tile_x in hl.tile(32):", source)
+        self.assertRegex(source, r"= \(hl\.arange\(rdim\) \+ tile_x.*\+ 64\*\(tile_x")
+        self.assertNotIn("(tile_x.index // 3).to(", source)
+
+        # The pad's tile_x.index >= 32 would cut x into segments, and
+        # 16*x + 2*r < 511 is true all over the first and false in the second.
+        def constant_segments(a, b, c):
+            i = torch.arange(0, 1024, 2, device=a.device).view(64, 8)
+            tail = F.pad(c.expand(256), (256, 0)).view(64, 8)
+            return (torch.where(i < 511, a, b) + tail).sum(-1)
+
+        args = cuda_tensor(64, 1), cuda_tensor(64, 1), cuda_tensor(1)
+        (source,) = helion_sources(constant_segments, *args)
+        self.assertIn("for tile_x in hl.tile(64):", source)
+        self.assertNotIn(".expand(tile_x, rdim)", source)
 
 
 class TestSpanSubscript(TestCase):
@@ -1390,6 +2492,36 @@ class TestPersistentLoad(TestCase):
                 "cute_reduction_reloads": ["register"],
             }
             self.assertIn("_helion_kernel", bound.to_code(helion.Config(**lanes)))
+
+    def test_a_norm_over_a_cat_keeps_one_rdim(self):
+        # LayerNorm over cat([a, b], -1), 512 and 256 values: its sums read the
+        # whole rdim under the masks of the parts, and so does the pass that writes
+        # it. As slices, out0[tile_x, 0:512] and out0[tile_x, 512:768], that pass
+        # would have two rdims of its own.
+        def norm(a, b, w, v):
+            return torch.nn.functional.layer_norm(torch.cat([a, b], -1), (768,), w, v)
+
+        parts = [cuda_tensor(64, size, dtype=torch.bfloat16) for size in (512, 256)]
+        args = [*parts, *(cuda_tensor(768, dtype=torch.bfloat16) for _ in range(2))]
+        for backend, effort in itertools.product(("cute", "triton"), ("none", "quick")):
+            with self.subTest(backend, effort=effort):
+                (source,) = helion_sources(
+                    norm, *args, backend=backend, autotune_effort=effort
+                )
+                self.assertIn("out0[tile_x, :] = ", source)
+                self.assertNotRegex(source, r"\d+:\d+\]")
+
+        # An RMSNorm of whole rdims whose result is written in swapped halves
+        # (RoPE's rotate_half) reads no part in its sum, and keeps the slices.
+        def rotated(x):
+            y = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-6)
+            return torch.cat([-y[:, 128:], y[:, :128]], -1)
+
+        (source,) = helion_sources(
+            rotated, cuda_tensor(64, 256), autotune_effort="quick"
+        )
+        for part in ("0:128", "128:256"):
+            self.assertIn(f"out0[tile_x, {part}] = ", source)
 
     def test_short_rdim_is_named_by_an_input(self):
         # A softmax over rdims of 9 (ConvBert's dynamic convolution), its

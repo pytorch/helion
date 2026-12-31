@@ -92,8 +92,8 @@ What the pass proves before it rewrites:
   not to share memory with any staged tensor (``proven_disjoint_tensor_pairs``:
   two arguments may be one tensor or overlapping views), and none sits
   between the staging point and the last staged load: the image holds what
-  the original loads would have read.  The packed fp32
-  arithmetic of ``cute_pair_lane_math`` writes registers only.
+  the original loads would have read.  The packed calls
+  of ``cute_pair_lane_math`` (``PACKED_LANE_CALLS``) write registers only.
 * The budget.  The images (each part the span of indices the lanes of axis 0
   read, in packets) fit the target's per-block shared memory together with
   what the body already allocates (``kernel_smem_footprint``'s upper bound
@@ -159,6 +159,7 @@ from .one_trip_packets import _stored_names
 from .one_trip_packets import _writes
 from .one_trip_packets import single_definitions
 from .packet_access import match_packet_access
+from .pair_lane_math import PACKED_LANE_CALLS
 from .smem_footprint import _CUTLASS_TYPE_BYTES
 from .thread_budget import thread_idx_axis
 from .uniform_comparison import match_uniform_float_gt
@@ -178,17 +179,11 @@ _INTEGER_CASTS = frozenset(
 _SYNC_CALLS = ("barrier", "warp_reduction", "reduce", "shuffle", "sync")
 IMAGE_PREFIX = "_shr_img_"
 VALUE_PREFIX = "_shr_val_"
-# The packed fp32 arithmetic ``cute_pair_lane_math`` emits: register-only,
-# which ``call_write_roots`` does not list (it treats an unlisted call as
-# writing anything).
-_REGISTER_CALLS = frozenset(
-    {
-        "cute.arch.add_packed_f32x2",
-        "cute.arch.fma_packed_f32x2",
-        "cute.arch.mul_packed_f32x2",
-        "cute.arch.sub_packed_f32x2",
-    }
-)
+# What ``cute_pair_lane_math`` puts into a lane loop for code that this proof takes:
+# calls that write registers only, which ``call_write_roots`` does not list (it treats
+# an unlisted call as writing anything).  Not the packed division, whose scalar form it
+# declines, too.
+_REGISTER_CALLS = PACKED_LANE_CALLS
 
 
 @dataclasses.dataclass

@@ -589,6 +589,129 @@ def _fp4_rows_by_tokens_reference() -> tuple[tuple[torch.Tensor, ...], torch.Ten
 
 
 @helion.kernel(static_shapes=True, backend="gluon")
+def mxfp4_rows_by_tokens(
+    w: torch.Tensor, w_scale: torch.Tensor, x: torch.Tensor, x_scale: torch.Tensor
+) -> torch.Tensor:
+    """MXFP4 weight rows (``w``: [rows, steps, 128] bytes) times 16 MXFP8 (E4M3)
+    tokens in 256-wide K steps (kind::f8f6f4, which reads E2M1 padded beside 8
+    bits): each 128-row tile's step scales as stored for tcgen05.cp
+    (``w_scale[tile, step]``, [4, 256] viewed [128, 8]), the tokens' as loaded
+    ([16, 8], through registers)."""
+    n, steps, _ = w.size()
+    tokens = x.size(0)
+    x_steps = x.view(tokens, steps, 256)
+    x_scale_steps = x_scale.view(tokens, steps, 8)
+    out = torch.empty([n, tokens], dtype=torch.float32, device=w.device)
+    for tile in hl.tile(n // 128, block_size=1):
+        acc = hl.zeros([128, tokens], dtype=torch.float32)
+        for step in hl.tile(steps, block_size=1):
+            acc = hl.dot_scaled(
+                w[tile.begin * 128 + hl.arange(128), step.begin, :],
+                w_scale[tile.begin, step.begin, :, :]
+                .reshape(2, 32, 4, 4)
+                .permute(2, 1, 0, 3)
+                .reshape(128, 8),
+                "e2m1",
+                x_steps[:, step.begin, :].T,
+                x_scale_steps[:, step.begin, :],
+                "e4m3",
+                acc=acc,
+            )
+        out[tile.begin * 128 + hl.arange(128), :] = acc
+    return out
+
+
+def _mxfp4_rows_by_tokens_args(offset: int = 0) -> tuple[torch.Tensor, ...]:
+    """``mxfp4_rows_by_tokens`` inputs in 12 K steps; the weight starts
+    ``offset`` bytes into its storage."""
+    n, steps = 768, 12
+    w = torch.randint(
+        0, 256, [offset + n * steps * 128], dtype=torch.uint8, device=DEVICE
+    )[offset:].view(n, steps, 128)
+    x = (torch.randn([16, steps * 256], device=DEVICE) * 0.5).to(torch.float8_e4m3fn)
+    w_scale = torch.randint(
+        122, 130, [n // 128, steps, 4, 256], dtype=torch.uint8, device=DEVICE
+    )
+    x_scale = torch.randint(122, 130, [16, steps * 8], dtype=torch.uint8, device=DEVICE)
+    return w, w_scale, x, x_scale
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def bf16_then_mxfp4(
+    x: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    w2_scale: torch.Tensor,
+    t: torch.Tensor,
+    t_scale: torch.Tensor,
+) -> torch.Tensor:
+    """A BF16 dot's steps, then an MXFP4 x MXFP8 dot's (``mxfp4_rows_by_tokens``)
+    on the same rows: the ring's lanes hold both steps' operands."""
+    n, k1 = w1.size()
+    _, steps, _ = w2.size()
+    tokens = x.size(0)
+    t_steps = t.view(tokens, steps, 256)
+    t_scale_steps = t_scale.view(tokens, steps, 8)
+    out = torch.empty([n, tokens], dtype=torch.float32, device=x.device)
+    for tile in hl.tile(n // 128, block_size=1):
+        acc = hl.zeros([128, tokens], dtype=torch.float32)
+        for kk in hl.tile(k1, block_size=128):
+            acc = hl.dot(w1[tile.begin * 128 + hl.arange(128), kk], x[:, kk].T, acc=acc)
+        acc2 = hl.zeros([128, tokens], dtype=torch.float32)
+        for step in hl.tile(steps, block_size=1):
+            acc2 = hl.dot_scaled(
+                w2[tile.begin * 128 + hl.arange(128), step.begin, :],
+                w2_scale[tile.begin, step.begin, :, :]
+                .reshape(2, 32, 4, 4)
+                .permute(2, 1, 0, 3)
+                .reshape(128, 8),
+                "e2m1",
+                t_steps[:, step.begin, :].T,
+                t_scale_steps[:, step.begin, :],
+                "e4m3",
+                acc=acc2,
+            )
+        out[tile.begin * 128 + hl.arange(128), :] = acc + acc2
+    return out
+
+
+def _ring_slot_layout(code: str, name: str) -> str:
+    """The slot layout (last argument) of the host ring descriptor of ``name``."""
+    call = "_helion_ring.ring_descriptor("
+    start = code.index(f"{call}{name}, ") + len(call)
+    depth, end = 1, start
+    while depth:
+        depth += {"(": 1, ")": -1}.get(code[end], 0)
+        end += 1
+    return code[start : end - 1].rsplit(", ", 1)[1]
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def mixed_mm_nt(
+    x: torch.Tensor, x_scale: torch.Tensor, y: torch.Tensor, y_scale: torch.Tensor
+) -> torch.Tensor:
+    """MXFP8 (E4M3) rows times MXFP4 columns, both K-major: B's E2M1 beside A's
+    8 bits."""
+    m, k = x.size()
+    n = y.size(0)
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n], block_size=[128, 64]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for kk in hl.grid(k // 128):
+            acc = hl.dot_scaled(
+                x[tile_m, kk * 128 + hl.arange(128)],
+                x_scale[tile_m, kk * 4 + hl.arange(4)],
+                "e4m3",
+                y[tile_n, kk * 64 + hl.arange(64)].T,
+                y_scale[tile_n, kk * 4 + hl.arange(4)],
+                "e2m1",
+                acc=acc,
+            )
+        out[tile_m, tile_n] = acc
+    return out
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
 def fp4_mm_nt(
     x: torch.Tensor,
     x_scale: torch.Tensor,
@@ -1905,6 +2028,128 @@ class TestGluonRing(TestCase):
         code, out = code_and_output(fp4_mm_nt, (*args, 8), **RING)
         torch.testing.assert_close(out, expected, atol=0, rtol=0)
         self.assertIn("_helion_gluon.tmem_dot_scaled(", code)
+
+    @skipUnlessGluon()
+    @skipIfRefEager("checks generated code")
+    def test_dot_scaled_fp4_padded_slot(self) -> None:
+        """An E2M1 operand beside an E4M3 one (kind::f8f6f4) takes a padded slot
+        (16U4_ALIGN16B TMA, ``gluon_ring.SlotLayout.FP4_PADDED``) that tcgen05
+        reads in place, where a packed slot is restaged through registers at
+        every step; the weight's block scales ([4, 256] a step, four rows) land
+        in an unswizzled slot that tcgen05.cp copies.  Every ring depth (and a
+        weight typed float4_e2m1fn_x2) reproduces the one-stage output
+        exactly."""
+        args = _mxfp4_rows_by_tokens_args()
+        _, expected = code_and_output(
+            mxfp4_rows_by_tokens, args, **{**RING, "num_stages": 1}
+        )
+        for stages in (2, 4):
+            with self.subTest(num_stages=stages):
+                code, out = code_and_output(
+                    mxfp4_rows_by_tokens, args, **{**RING, "num_stages": stages}
+                )
+                torch.testing.assert_close(out, expected, atol=0, rtol=0)
+                self.assertEqual(_ring_slot_layout(code, "w"), "'fp4_padded'")
+                self.assertEqual(_ring_slot_layout(code, "w_scale"), "False")
+                # The weight scale is copied (tcgen05.cp), the tokens' stored
+                # from registers.
+                self.assertRegex(
+                    code, r"_helion_gluon\.tmem_dot_scaled\([^\n]*True, False, False, "
+                )
+        fp4 = (args[0].view(torch.float4_e2m1fn_x2), *args[1:])
+        code, out = code_and_output(mxfp4_rows_by_tokens, fp4, **RING)
+        torch.testing.assert_close(out, expected, atol=0, rtol=0)
+        self.assertEqual(_ring_slot_layout(code, "w.view(torch.uint8)"), "'fp4_padded'")
+
+    @skipUnlessGluon()
+    @skipIfRefEager("checks generated code")
+    def test_dot_scaled_fp4_padded_needs_32_byte_base(self) -> None:
+        """A padded TMA map needs a 32-byte aligned base: a weight 16 bytes into
+        its storage keeps the packed (restaged) slot, and the kernel is keyed on
+        that alignment, so an aligned weight then gets the padded slot."""
+        args = _mxfp4_rows_by_tokens_args(offset=16)
+        aligned = (args[0].clone(), *args[1:])
+        _, expected = code_and_output(
+            mxfp4_rows_by_tokens, aligned, **{**RING, "num_stages": 1}
+        )
+        code, out = code_and_output(mxfp4_rows_by_tokens, args, **RING)
+        torch.testing.assert_close(out, expected, atol=0, rtol=0)
+        self.assertEqual(_ring_slot_layout(code, "w"), "True")
+        code, out = code_and_output(mxfp4_rows_by_tokens, aligned, **RING)
+        torch.testing.assert_close(out, expected, atol=0, rtol=0)
+        self.assertEqual(_ring_slot_layout(code, "w"), "'fp4_padded'")
+
+    @skipUnlessGluon()
+    @skipIfRefEager("checks dispatch keys")
+    def test_dot_scaled_fp4_padded_guard_follows_indexing(self) -> None:
+        """The padded slot's 32-byte base guard keys only configs that load the
+        weight through a descriptor: under pointer indexing, weights aligned
+        to 16 bytes and to 32 share one bound kernel."""
+        args = _mxfp4_rows_by_tokens_args(offset=16)
+        aligned = (args[0].clone(), *args[1:])
+        for indexing, count in (("pointer", 1), ("tensor_descriptor", 2)):
+            with self.subTest(indexing=indexing):
+                kernel = helion.kernel(
+                    mxfp4_rows_by_tokens.fn,
+                    static_shapes=True,
+                    backend="gluon",
+                    config=helion.Config(**{**RING, "indexing": indexing}),
+                )
+                kernel.bind(args)
+                kernel.bind(aligned)
+                self.assertEqual(len(kernel._bound_kernels), count)
+
+    @skipUnlessGluon()
+    @skipIfRefEager("checks generated code")
+    def test_dot_scaled_fp4_padded_views_a_lane(self) -> None:
+        """A padded slot (twice its box's bytes) views the lane an equally wide
+        BF16 slot of an earlier step allocates; its expect stays its box's
+        bytes."""
+        n, k1, steps, tokens = 512, 512, 8, 16
+        args = (
+            torch.randn(tokens, k1, device=DEVICE, dtype=torch.bfloat16),
+            torch.randn(n, k1, device=DEVICE, dtype=torch.bfloat16),
+            torch.randint(0, 256, [n, steps, 128], dtype=torch.uint8, device=DEVICE),
+            torch.randint(
+                122, 130, [n // 128, steps, 4, 256], dtype=torch.uint8, device=DEVICE
+            ),
+            (torch.randn(tokens, steps * 256, device=DEVICE) * 0.5).to(
+                torch.float8_e4m3fn
+            ),
+            torch.randint(
+                122, 130, [tokens, steps * 8], dtype=torch.uint8, device=DEVICE
+            ),
+        )
+        _, expected = code_and_output(
+            bf16_then_mxfp4, args, **{**RING, "num_stages": 1}
+        )
+        for stages in (2, 3):
+            with self.subTest(num_stages=stages):
+                code, out = code_and_output(
+                    bf16_then_mxfp4, args, **{**RING, "num_stages": stages}
+                )
+                torch.testing.assert_close(out, expected, atol=0, rtol=0)
+                self.assertEqual(_ring_slot_layout(code, "w2"), "'fp4_padded'")
+                self.assertRegex(
+                    code,
+                    r"_helion_ring\.ring_view\(_helion_ring_buf\d+, w2_ring_desc",
+                )
+
+    @skipUnlessGluon()
+    @skipIfRefEager("checks generated code")
+    def test_dot_scaled_fp4_padded_b(self) -> None:
+        """An E2M1 B beside an E4M3 A takes the padded slot too, read K-major
+        through its transpose."""
+        x = (torch.randn([256, 512], device=DEVICE) * 0.5).to(torch.float8_e4m3fn)
+        y = torch.randint(0, 256, [128, 256], dtype=torch.uint8, device=DEVICE)
+        x_scale = torch.randint(124, 130, [256, 16], device=DEVICE, dtype=torch.uint8)
+        y_scale = torch.randint(124, 130, [128, 16], device=DEVICE, dtype=torch.uint8)
+        args = (x, x_scale, y, y_scale)
+        _, expected = code_and_output(mixed_mm_nt, args, **{**RING, "num_stages": 1})
+        code, out = code_and_output(mixed_mm_nt, args, **RING)
+        torch.testing.assert_close(out, expected, atol=0, rtol=0)
+        self.assertEqual(_ring_slot_layout(code, "y"), "'fp4_padded'")
+        self.assertEqual(_ring_slot_layout(code, "x"), "True")
 
     @skipIfRefEager("checks generated code")
     @skipUnlessGluon()

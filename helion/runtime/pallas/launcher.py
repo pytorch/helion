@@ -15,6 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import functools
 import inspect
+from itertools import starmap
 import os
 import struct
 from typing import TYPE_CHECKING
@@ -30,8 +31,16 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Iterable
     from collections.abc import Mapping
+    from collections.abc import Sequence
+    from types import ModuleType
 
     import jax
+
+    class _PanelSpec(Protocol):
+        # Root grid specs use plain, unsqueezed blocks.
+        block_shape: tuple[int, ...]
+        memory_space: Callable[..., object] | None
+        index_map: Callable[..., tuple[jax.Array, ...]]
 
 
 class _TorchTensorOrJaxArray(Protocol):
@@ -53,7 +62,11 @@ class _TorchTensorOrJaxArray(Protocol):
 _PALLAS_UNSUPPORTED_DTYPES = frozenset({torch.int64, torch.uint64, torch.float64})
 
 _BlockSpecGridDim = (
-    int | tuple[int, int, int] | tuple[Literal["scalar"], int, int] | None
+    int
+    | tuple[int, int, int]
+    | tuple[Literal["scalar"], int, int]
+    | tuple[Literal["grid"], int, int, int]
+    | None
 )
 
 
@@ -147,6 +160,12 @@ def _pallas_make_block_spec(
         if g is None:
             return jnp.int32(0)  # pyrefly: ignore[missing-attribute]
         if isinstance(g, tuple):
+            if len(g) == 4:
+                _, axis, begin, step = g
+                index = begin + grid_args[axis] * step  # type: ignore[operator]
+                if begin < 0 or step < 0:
+                    index = jnp.where(index < 0, index + tensor_shape[d], index)  # pyrefly: ignore[missing-attribute]
+                return jnp.clip(index, 0, max_block_index[d])  # pyrefly: ignore[missing-attribute]
             if g[0] == "scalar":
                 kind, scalar_pos, work_grid_dim = g
                 assert kind == "scalar"
@@ -451,8 +470,8 @@ def _estimate_pallas_vmem_bytes(
 
 
 # Per-tensor block spec info: see ``_pallas_make_block_spec``.
-# grid_dims entries are int (direct grid dim), tuple (flat decomposition),
-# or None (untiled dim).
+# Each grid dimension is a direct axis, a flat decomposition, a tagged
+# scalar index or (grid, axis, begin, step), or None for an untiled dim.
 _BlockSpecInfo = list[
     tuple[
         tuple[int | None, ...],
@@ -483,9 +502,101 @@ def _pallas_grid_dims_used_by_block_spec(
     for grid_dim in grid_dims:
         if isinstance(grid_dim, int):
             used.add(grid_dim)
+        elif isinstance(grid_dim, tuple) and len(grid_dim) == 4:
+            used.add(grid_dim[1])
         elif isinstance(grid_dim, tuple):
             used.add(grid_dim[2] if isinstance(grid_dim[0], str) else grid_dim[0])
     return used
+
+
+def _pallas_grid_covers_output(
+    grid: tuple[int, ...],
+    shape: tuple[int, ...],
+    block_info: tuple[tuple[int | None, ...], tuple[_BlockSpecGridDim, ...]] | None,
+) -> bool:
+    """Prove that every block is visited by the pipeline's index map.
+
+    A short grid can leave a suffix untouched. Reusing one grid coordinate
+    for two dimensions can leave holes even when each axis is fully covered.
+    For a flattened grid, distinct digits of one coordinate are independent.
+    """
+    if block_info is None or not grid:
+        return True  # whole-array BlockSpec
+    blocks, coordinates = block_info
+    digits: dict[int, list[tuple[int, int, int]]] = {}
+    for size, block, coordinate in zip(shape, blocks, coordinates, strict=True):
+        if block is None or size <= block:
+            continue
+        needed = -(-size // block)
+        if isinstance(coordinate, int):
+            axis, stride, count = coordinate, 1, grid[coordinate]
+        elif (
+            isinstance(coordinate, tuple)
+            and len(coordinate) == 3
+            and isinstance(coordinate[0], int)
+        ):
+            axis, stride, count = coordinate
+            assert isinstance(axis, int)
+        else:
+            return False
+        if count < needed:
+            return False
+        digits.setdefault(axis, []).append((stride, count, needed))
+
+    for axis, parts in digits.items():
+        period = 1
+        last = 0
+        for stride, count, needed in sorted(parts):
+            if stride % period:
+                return False
+            period = stride * count
+            last += (needed - 1) * stride
+        if last >= grid[axis]:
+            return False
+    return True
+
+
+def _pallas_grid_repeats_panel(
+    grid: tuple[int, ...],
+    shape: tuple[int, ...],
+    block_info: tuple[tuple[int | None, ...], tuple[_BlockSpecGridDim, ...]] | None,
+) -> bool:
+    """Can a transformed root grid visit the same output panel twice?
+
+    Within [-size, size), two distinct coordinates alias exactly when
+    they differ by size. Outside that range the index map also clamps.
+    Test the concrete grid here so a shift or a negative start alone
+    does not take a streaming kernel off its normal pipeline.
+    """
+    if block_info is None or not grid:
+        return False
+    repeated: set[int] = set()
+    unique: set[int] = set()
+    for size, block, coord in zip(shape, *block_info, strict=True):
+        if isinstance(coord, int):
+            # Even a plain grid coordinate is clamped at the last
+            # block. A later masked program must not undo its writes.
+            panels = max(1, -(-size // max(1, block or size)))
+            (repeated if grid[coord] > panels else unique).add(coord)
+            continue
+        if not isinstance(coord, tuple) or len(coord) != 4:
+            continue
+        _, axis, start, step = coord
+        if grid[axis] <= 1:
+            continue
+        last = start + (grid[axis] - 1) * step
+        if (
+            min(start, last) < -size
+            or max(start, last) >= size
+            or not step
+            or (abs(last - start) >= size and size % step == 0)
+        ):
+            repeated.add(axis)
+        else:
+            unique.add(axis)
+    # Another dimension indexed by the same coordinate can still
+    # distinguish the panels, as in out[i, i] with unequal extents.
+    return bool(repeated - unique)
 
 
 def _pallas_shared_output_plan(
@@ -1255,8 +1366,14 @@ def _pallas_do_smem_inplace_copy(
 
 
 def _pallas_inplace_copy(in_ref: object, out_ref: object, *, is_smem: bool) -> None:
+    import jax.numpy as jnp
+
     if is_smem:
         _pallas_do_smem_inplace_copy(in_ref, out_ref)
+    elif in_ref.dtype == jnp.float16 and in_ref.ndim >= 2:  # type: ignore[attr-defined]
+        # Initialize untouched rows through the same 16-bit view as the
+        # one-hot store. Ref.bitcast requires a second-minor dimension.
+        out_ref.bitcast(jnp.int16)[...] = in_ref.bitcast(jnp.int16)[...]  # type: ignore[attr-defined]
     else:
         out_ref[...] = in_ref[...]  # type: ignore[index]
 
@@ -1722,8 +1839,8 @@ def _pallas_kernel_scratch_kwarg(pl: object) -> str:
 
 
 def _pallas_pl_kernel_jit_fn(
-    pl: object,
-    pltpu: object,
+    pl: ModuleType,
+    pltpu: ModuleType,
     reordered_kernel: object,
     *,
     out_shape_arg: object,
@@ -1731,11 +1848,13 @@ def _pallas_pl_kernel_jit_fn(
     in_specs: list[object],
     out_specs: object,
     scratch_shapes: list[object],
-    n_inputs: int,
+    input_args: list[_TorchTensorOrJaxArray],
     n_outputs: int,
     hbm_in_positions: set[int],
     hbm_out_positions: set[int],
     input_output_aliases: dict[int, int],
+    partial_outputs: set[int],
+    repeated_outputs: set[int],
     interpret: bool,
     collective_id: int | None,
     use_low_level_scheduler: bool,
@@ -1745,6 +1864,9 @@ def _pallas_pl_kernel_jit_fn(
     The kernel body receives ANY-space refs ``[inputs..., outputs...,
     scratch...]`` and iterates the grid with ``pltpu.emit_pipeline``.
 
+    - Partially covered outputs can alias the input carrying their prior
+      contents. Repeated panels stage synchronously so a later update
+      observes the previous one.
     - Tensors at *hbm_in_positions* / *hbm_out_positions* are not pipelined:
       ``emit_pipeline`` rejects ANY-space buffer specs, so their raw refs are
       closure-captured and stitched back into position for the kernel to DMA
@@ -1754,6 +1876,10 @@ def _pallas_pl_kernel_jit_fn(
     - No ``dimension_semantics``: ``TensorCoreMesh`` forbids it, and
       ``emit_pipeline`` runs grid steps sequentially in ascending order.
     """
+    import jax
+    import jax.numpy as jnp
+
+    n_inputs = len(input_args)
     out_specs_seq = (
         list(out_specs) if isinstance(out_specs, (list, tuple)) else [out_specs]
     )
@@ -1762,17 +1888,21 @@ def _pallas_pl_kernel_jit_fn(
         if n_outputs > 1 and isinstance(out_shape_arg, (list, tuple))
         else [out_shape_arg]
     )
-    hbm_alias_input_by_output = {
+    # A streamed output is otherwise fresh storage. The per-step copy
+    # initializes visited windows only. Keep the original backing buffer
+    # when the grid may miss some windows, just as for direct HBM writes.
+    alias_input_by_output = {
         out_pos: in_pos
         for in_pos, out_pos in input_output_aliases.items()
-        if in_pos in hbm_in_positions and out_pos in hbm_out_positions
+        if out_pos in partial_outputs
+        or (in_pos in hbm_in_positions and out_pos in hbm_out_positions)
     }
-    hbm_alias_input_positions = set(hbm_alias_input_by_output.values())
+    alias_input_positions = set(alias_input_by_output.values())
     kernel_input_positions = [
-        pos for pos in range(n_inputs) if pos not in hbm_alias_input_positions
+        pos for pos in range(n_inputs) if pos not in alias_input_positions
     ]
     kernel_output_positions = [
-        pos for pos in range(n_outputs) if pos not in hbm_alias_input_by_output
+        pos for pos in range(n_outputs) if pos not in alias_input_by_output
     ]
     pipeline_grid = grid or (1,)
     n_io = n_inputs + n_outputs
@@ -1789,6 +1919,109 @@ def _pallas_pl_kernel_jit_fn(
     mesh = pltpu.TensorCoreMesh(axis_name="_helion_core", num_cores=1)  # type: ignore[union-attr]
     scratch_kw = _pallas_kernel_scratch_kwarg(pl)
 
+    # A repeated panel can be revisited after the pipeline recycled its
+    # VMEM slot. Prefetching its original input would erase earlier stores.
+    # Stage only these outputs synchronously from their current HBM window.
+    n_scratch = len(scratch_shapes)
+    scratch_shapes = list(scratch_shapes)
+    repeated_specs: dict[int, _PanelSpec] = {}
+    for pos in sorted(repeated_outputs):
+        spec = cast("_PanelSpec", out_specs_seq[pos])
+        repeated_specs[n_inputs + pos] = spec
+        memory = spec.memory_space or pltpu.VMEM
+        output = cast("jax.ShapeDtypeStruct", out_shape_seq[pos])
+        scratch_shapes.append(memory(spec.block_shape, output.dtype))
+
+    # A fixed-size sync_copy would overrun a partial last panel. Native
+    # emit_pipeline handles short transfers, but its dynamic DMA size is a
+    # tracer that the CPU interpreter cannot use as a slice shape. Pad the
+    # backing storage to the actual (possibly clamped) BlockSpec, keeping
+    # the index maps and caller metadata logical.
+    input_padding: dict[int, tuple[tuple[int, int], ...]] = {}
+    output_slices: dict[int, tuple[slice, ...]] = {}
+    pad_positions = list(repeated_specs)
+    if interpret:
+        pad_positions.extend(pipe_positions)
+    for p in pad_positions:
+        spec = cast("_PanelSpec", all_specs[p])
+        shape = (
+            _pallas_logical_shape(input_args[p])
+            if p < n_inputs
+            else cast("jax.ShapeDtypeStruct", out_shape_seq[p - n_inputs]).shape
+        )
+        padding = tuple(
+            (0, -size % block if size else block)
+            for size, block in zip(shape, spec.block_shape, strict=True)
+        )
+        if not any(pad for _, pad in padding):
+            continue
+        if p < n_inputs:
+            input_padding[p] = padding
+            continue
+        pos = p - n_inputs
+        output = cast("jax.ShapeDtypeStruct", out_shape_seq[pos])
+        padded_shape = tuple(
+            size + pad for size, (_, pad) in zip(shape, padding, strict=True)
+        )
+        out_shape_seq[pos] = jax.ShapeDtypeStruct(padded_shape, output.dtype)
+        output_slices[pos] = tuple(slice(size) for size in shape)
+        if pos in alias_input_by_output:
+            input_padding[alias_input_by_output[pos]] = padding
+
+    def with_padding(kernel: Callable[..., object]) -> Callable[..., object]:
+        if not input_padding and not output_slices:
+            return kernel
+
+        # torch_tpu resolves the signature in module globals. JAX is
+        # an optional, function-local import here.
+        def padded_kernel(*inputs: object) -> object:
+            args = list(inputs)
+            for pos, padding in input_padding.items():
+                arg = cast("jax.Array", args[pos])
+                # CPU padding can flush BF16 subnormals and change NaN payloads.
+                if interpret and arg.dtype == jnp.bfloat16:
+                    args[pos] = jnp.pad(arg.view(jnp.uint16), padding).view(arg.dtype)
+                else:
+                    args[pos] = jnp.pad(arg, padding)
+            result = kernel(*args)
+            results = list(result) if isinstance(result, (tuple, list)) else [result]
+            for pos, slices in output_slices.items():
+                results[pos] = cast("jax.Array", results[pos])[slices]
+            return results[0] if n_outputs == 1 else tuple(results)
+
+        return padded_kernel
+
+    def run_pipeline(
+        io_any: Sequence[object], scratch_refs: tuple[object, ...]
+    ) -> None:
+        def pipeline_body(*block_refs: object) -> None:
+            merged = list(io_any)
+            for p, block in zip(pipe_positions, block_refs, strict=True):
+                merged[p] = block
+            windows = []
+            for (p, spec), block in zip(
+                repeated_specs.items(), scratch_refs[n_scratch:], strict=True
+            ):
+                indices = spec.index_map(*(pl.program_id(i) for i in range(len(grid))))
+                slices = tuple(
+                    pl.ds(index * size, size)
+                    for index, size in zip(indices, spec.block_shape, strict=True)
+                )
+                window = cast("jax.Ref", io_any[p]).at[slices]
+                pltpu.sync_copy(window, block)
+                merged[p] = block
+                windows.append((window, block))
+            reordered_kernel(*merged, *scratch_refs[:n_scratch])  # type: ignore[operator]
+            for window, block in windows:
+                pltpu.sync_copy(block, window)
+
+        pltpu.emit_pipeline(  # type: ignore[union-attr]
+            pipeline_body,
+            grid=pipeline_grid,
+            in_specs=pipe_in_specs,
+            out_specs=pipe_out_specs,
+        )(*(io_any[p] for p in pipe_positions))
+
     # ``jax.new_ref`` models physical HBM aliases for real TPU execution, but
     # interpret-mode refs do not expose the same memory-space behavior. Remote
     # DMA itself is unsupported in interpret mode, so retain the direct IO path
@@ -1798,28 +2031,14 @@ def _pallas_pl_kernel_jit_fn(
         def interpret_kernel_body(*refs: object) -> None:
             io_any = refs[:n_io]
             scratch_refs = refs[n_io:]
-            for out_pos, in_pos in hbm_alias_input_by_output.items():
+            for out_pos, in_pos in alias_input_by_output.items():
                 pltpu.sync_copy(io_any[in_pos], io_any[n_inputs + out_pos])  # type: ignore[union-attr]
-            pipe_any = [io_any[p] for p in pipe_positions]
+            run_pipeline(io_any, scratch_refs)
 
-            def pipeline_body(*block_refs: object) -> None:
-                merged = list(io_any)
-                for p, block in zip(pipe_positions, block_refs, strict=True):
-                    merged[p] = block
-                reordered_kernel(*merged, *scratch_refs)  # type: ignore[operator]
-
-            pltpu.emit_pipeline(  # type: ignore[union-attr]
-                pipeline_body,
-                grid=pipeline_grid,
-                in_specs=pipe_in_specs,
-                out_specs=pipe_out_specs,
-            )(*pipe_any)
-
-        return cast(
-            "Callable[..., object]",
+        return with_padding(
             pl.kernel(  # type: ignore[union-attr]
                 interpret_kernel_body,
-                out_shape_arg,
+                out_shape_seq[0] if n_outputs == 1 else tuple(out_shape_seq),
                 mesh=mesh,
                 interpret=True,
                 **{scratch_kw: scratch_shapes},
@@ -1847,33 +2066,18 @@ def _pallas_pl_kernel_jit_fn(
             for position in range(n_inputs):
                 io_any.append(
                     alias_refs[position]
-                    if position in hbm_alias_input_positions
+                    if position in alias_input_positions
                     else next(input_refs)
                 )
             for position in range(n_outputs):
-                alias_input = hbm_alias_input_by_output.get(position)
+                alias_input = alias_input_by_output.get(position)
                 io_any.append(
                     alias_refs[alias_input]
                     if alias_input is not None
                     else next(output_refs)
                 )
             assert len(io_any) == n_io
-            pipe_any = [io_any[p] for p in pipe_positions]
-
-            # block_refs are the per-step windowed buffers (VMEM, or SMEM for
-            # SMEM-spec'd args), one per pipe_positions entry.
-            def pipeline_body(*block_refs: object) -> None:
-                merged = list(io_any)
-                for p, block in zip(pipe_positions, block_refs, strict=True):
-                    merged[p] = block
-                reordered_kernel(*merged, *scratch_refs)  # type: ignore[operator]
-
-            pltpu.emit_pipeline(  # type: ignore[union-attr]
-                pipeline_body,
-                grid=pipeline_grid,
-                in_specs=pipe_in_specs,
-                out_specs=pipe_out_specs,
-            )(*pipe_any)
+            run_pipeline(io_any, scratch_refs)
 
         kernel_kwargs: dict[str, object] = {scratch_kw: scratch_shapes}
         compiler_params: dict[str, object] = {
@@ -1897,15 +2101,13 @@ def _pallas_pl_kernel_jit_fn(
             ),
         )
 
-    if not hbm_alias_input_positions:
-        return make_kernel({})
-
-    import jax
+    if not alias_input_positions:
+        return with_padding(make_kernel({}))
 
     def ref_jit_fn(*inputs: object) -> object:
         alias_refs = {
             position: jax.new_ref(inputs[position])
-            for position in hbm_alias_input_positions
+            for position in alias_input_positions
         }
         kernel_inputs = [inputs[position] for position in kernel_input_positions]
         kernel = make_kernel(alias_refs)
@@ -1920,7 +2122,7 @@ def _pallas_pl_kernel_jit_fn(
         result_iter = iter(kernel_results_seq)
         results = []
         for position in range(n_outputs):
-            alias_input = hbm_alias_input_by_output.get(position)
+            alias_input = alias_input_by_output.get(position)
             results.append(
                 alias_refs[alias_input][...]
                 if alias_input is not None
@@ -1928,7 +2130,7 @@ def _pallas_pl_kernel_jit_fn(
             )
         return results[0] if len(results) == 1 else tuple(results)
 
-    return ref_jit_fn
+    return with_padding(ref_jit_fn)
 
 
 @dataclass(slots=True)
@@ -2093,6 +2295,86 @@ def _pallas_scalar_prefetch_jit_fn(
     return _x64_scoped_jit_fn(jit_fn)
 
 
+def _pallas_fp16_projection_layout(
+    args: tuple[object, ...],
+    projection_args: tuple[int, ...],
+    tensor_positions: dict[int, int],
+    block_spec_info: _BlockSpecInfo | None,
+) -> tuple[dict[int, jax.ShapeDtypeStruct], _BlockSpecInfo | None]:
+    """Match Mosaic's Ref.bitcast to int16 on the second-minor axis.
+
+    Scale the array and its windows together so block indices, byte counts
+    and aliases are unchanged. Never edit the launcher's cached templates.
+    """
+    import jax
+    import jax.numpy as jnp
+
+    specs = None if block_spec_info is None else block_spec_info.copy()
+    layouts = {}
+    for arg in projection_args:
+        shape = _pallas_logical_shape(cast("_TorchTensorOrJaxArray", args[arg]))
+        rows = shape[-2]
+        pos = tensor_positions[arg]
+        entry = specs[pos] if specs is not None else None
+        block = entry[0][-2] if entry is not None else None
+        # A partial window must still be a multiple of eight rows after
+        # packing. Splitting each word into two byte rows keeps the same
+        # byte count without adding a row that would shift negative indices.
+        use_bytes = rows % 2 != 0 or (
+            block is not None and block < rows and block % 16 != 0
+        )
+        # The TPU custom call accepts E8M0 but not integer bytes. E8M0
+        # has neither subnormals nor multiple NaN encodings. Move only
+        # its raw bits, without doing any floating-point arithmetic.
+        dtype = jnp.dtype(jnp.float8_e8m0fnu if use_bytes else jnp.int32)
+        packed_shape = (*shape[:-2], 2 * rows // dtype.itemsize, shape[-1])
+        layouts[arg] = jax.ShapeDtypeStruct(packed_shape, dtype)
+        if specs is not None and entry is not None and block is not None:
+            blocks, coords = entry
+            packed_block = 2 * block // dtype.itemsize
+            specs[pos] = ((*blocks[:-2], packed_block, blocks[-1]), coords)
+    return layouts, specs
+
+
+def _pallas_fp16_projection_wrapper(
+    kernel: Callable[..., object],
+    input_layouts: dict[int, jax.ShapeDtypeStruct],
+    output_positions: tuple[int, ...],
+) -> Callable[..., object]:
+    """Pack and unpack raw int16 words, including for the TorchTPU callable.
+
+    Mosaic rejects both FP16 and int16 arguments. A VMEM Ref.bitcast alone
+    leaves the kernel's HBM arguments unchanged. BF16 transfers can flush
+    subnormals or canonicalize NaNs, so carry pairs of words in int32 or
+    individual words as pairs of E8M0 bytes.
+    Use ordinary JAX operations since pltpu.bitcast requires a JIT trace.
+    """
+    import jax
+    import jax.numpy as jnp
+
+    def bitcast_rows(value: jax.Array, dtype: jax.typing.DTypeLike) -> jax.Array:
+        # lax.bitcast_convert_type adds/removes a trailing pair. Ref.bitcast
+        # pairs adjacent rows at each column, in both directions.
+        *batch, rows, cols = value.shape
+        if value.dtype.itemsize < jnp.dtype(dtype).itemsize:
+            pairs = value.reshape(*batch, rows // 2, 2, cols)
+            return jax.lax.bitcast_convert_type(pairs.swapaxes(-1, -2), dtype)
+        pairs = jax.lax.bitcast_convert_type(value, dtype)
+        return pairs.swapaxes(-1, -2).reshape(*batch, rows * 2, cols)
+
+    def wrapper(*inputs: object) -> object:
+        args = list(inputs)
+        for pos, layout in input_layouts.items():
+            args[pos] = bitcast_rows(cast("jax.Array", args[pos]), layout.dtype)
+        result = kernel(*args)
+        outputs = list(result) if isinstance(result, (tuple, list)) else [result]
+        for pos in output_positions:
+            outputs[pos] = bitcast_rows(cast("jax.Array", outputs[pos]), jnp.int16)
+        return outputs[0] if len(outputs) == 1 else tuple(outputs)
+
+    return wrapper
+
+
 def _pallas_compile_jit_fn(
     pallas_kernel: object,
     grid: tuple[int, ...],
@@ -2161,6 +2443,19 @@ def _pallas_compile_jit_fn(
         placeholder_fn=placeholder_fn,
     )
 
+    layouts: dict[int, jax.ShapeDtypeStruct] = {}
+    if projection_args := getattr(pallas_kernel, "_helion_fp16_projection_args", ()):
+        layouts, _block_spec_info = _pallas_fp16_projection_layout(
+            args,
+            projection_args,
+            _pallas_tensor_pos_map(tensor_arg_indices, output_only_indices),
+            _block_spec_info,
+        )
+        args = tuple(starmap(layouts.get, enumerate(args)))
+        out_shapes = tuple(
+            starmap(layouts.get, zip(_output_indices, out_shapes, strict=True))
+        )
+
     # Only the copy guards are consumed; the dimension semantics are implied
     # by emit_pipeline's sequential in-order grid execution.
     copy_guards, _ = _pallas_shared_output_plan(
@@ -2203,7 +2498,6 @@ def _pallas_compile_jit_fn(
             output_only_indices,
             smem_arg_indices=_smem_arg_indices,
         )
-        skip_inplace_copy: set[int] = set(_hbm_arg_indices or [])
     else:
         in_specs, out_specs = _pallas_build_block_specs(
             pl,
@@ -2218,7 +2512,26 @@ def _pallas_compile_jit_fn(
             output_only_indices,
         )
         scratch_shapes = []
-        skip_inplace_copy = set()
+
+    hbm_set = set(_hbm_arg_indices or [])
+    partial_outputs: set[int] = set()
+    repeated_outputs: set[int] = set()
+    if _block_spec_info is not None and grid:
+        positions = _pallas_tensor_pos_map(tensor_arg_indices, output_only_indices)
+        for out_pos, arg in enumerate(_output_indices):
+            if arg in hbm_set:
+                continue
+            tensor = args[arg]
+            assert _is_torch_tensor_or_jax_array(tensor)
+            shape = _pallas_logical_shape(tensor)
+            block_info = _block_spec_info[positions[arg]]
+            if _pallas_grid_repeats_panel(grid, shape, block_info):
+                repeated_outputs.add(out_pos)
+                hbm_set.add(arg)
+            elif arg in inplace_positions and not _pallas_grid_covers_output(
+                grid, shape, block_info
+            ):
+                partial_outputs.add(out_pos)
 
     reordered_kernel = _pallas_make_reordered_kernel(
         pallas_kernel,
@@ -2230,7 +2543,7 @@ def _pallas_compile_jit_fn(
         inplace_positions,
         arg_to_tensor_pos,
         n_extra_refs=len(scratch_shapes),
-        skip_inplace_copy=skip_inplace_copy,
+        skip_inplace_copy=hbm_set,
         _smem_arg_indices=_smem_arg_indices,
         _copy_guards=copy_guards,
     )
@@ -2309,7 +2622,6 @@ def _pallas_compile_jit_fn(
             out_list = [_full_spec(idx) for idx in _output_indices]
             launch_out_specs = out_list if len(out_list) > 1 else out_list[0]
 
-        hbm_set = set(_hbm_arg_indices or [])
         jit_fn = _pallas_pl_kernel_jit_fn(
             pl,
             pltpu,
@@ -2319,7 +2631,9 @@ def _pallas_compile_jit_fn(
             in_specs=launch_in_specs,  # pyrefly: ignore[bad-argument-type]
             out_specs=launch_out_specs,
             scratch_shapes=scratch_shapes,
-            n_inputs=len(tensor_arg_indices),
+            input_args=[
+                cast("_TorchTensorOrJaxArray", args[idx]) for idx in tensor_arg_indices
+            ],
             n_outputs=len(_output_indices),
             hbm_in_positions={
                 i for i, idx in enumerate(tensor_arg_indices) if idx in hbm_set
@@ -2328,11 +2642,26 @@ def _pallas_compile_jit_fn(
                 i for i, idx in enumerate(_output_indices) if idx in hbm_set
             },
             input_output_aliases=pallas_aliases,
+            partial_outputs=partial_outputs,
+            repeated_outputs=repeated_outputs,
             interpret=interpret,
             collective_id=_collective_id,
             use_low_level_scheduler=_use_low_level_scheduler,
         )
         jit_fn = _x64_scoped_jit_fn(jit_fn)
+
+    if layouts:
+        projection_inputs = {
+            arg_to_tensor_pos[arg]: layout
+            for arg, layout in layouts.items()
+            if arg in arg_to_tensor_pos
+        }
+        projection_outputs = tuple(
+            pos for pos, arg in enumerate(_output_indices) if arg in layouts
+        )
+        jit_fn = _pallas_fp16_projection_wrapper(
+            jit_fn, projection_inputs, projection_outputs
+        )
 
     return _PallasCompileResult(
         jit_fn=jit_fn,
@@ -2392,6 +2721,35 @@ def _pallas_jax_call(
     and the jax_fn precompiled standalone -- neither touches torch. ``compact``
     carries the compact-worklist kwargs when the kernel uses that lowering.
     """
+    import jax.numpy as jnp
+
+    # Keep the public FP16 bitcasts outside all data movement, including
+    # padding of resident tables and slicing of padded outputs.
+    projection_args = (
+        getattr(pallas_kernel, "_helion_fp16_projection_args", ())
+        if compact is None
+        else ()
+    )
+    if projection_args:
+        jax_args = tuple(
+            cast("jax.Array", arg).view(jnp.int16) if i in projection_args else arg
+            for i, arg in enumerate(jax_args)
+        )
+    # Older standalone wrappers supply orig_shapes and already padded inputs.
+    if ds_pad_dims and orig_shapes is None:
+        orig_shapes = {}
+        padded = list(jax_args)
+        for pos, dim, block_size, extra_pad in ds_pad_dims:
+            value = cast("jax.Array", padded[pos])
+            pad_amount = (-value.shape[dim]) % block_size + extra_pad
+            if pad_amount:
+                if pos in output_indices:
+                    orig_shapes.setdefault(pos, value.shape)
+                widths = [(0, 0)] * value.ndim
+                widths[dim] = (0, pad_amount)
+                padded[pos] = jnp.pad(value, widths)
+        jax_args = tuple(padded)
+
     if compact is not None:
         if collective_id is not None:
             raise RuntimeError(
@@ -2462,6 +2820,12 @@ def _pallas_jax_call(
                     cast("torch.Size", orig_shape),
                 )
 
+    if projection_args:
+        for i, orig_pos in enumerate(output_orig_pos):
+            if orig_pos in projection_args:
+                output_results[i] = cast("jax.Array", output_results[i]).view(
+                    jnp.float16
+                )
     return output_results
 
 
@@ -2735,7 +3099,36 @@ def default_pallas_launcher(
     scratch_key = tuple(
         (tuple(shape), dtype, kind) for shape, dtype, kind in (_scratch_shapes or [])
     )
-    specialization_key = (_pallas_argument_key(args), scratch_key)
+    specialization_key = (
+        _pallas_argument_key(args),
+        scratch_key,
+        tuple(_block_spec_info or ()),
+    )
+    # TorchTPU can return integer storage through an FP16 view without
+    # materializing a floating-point result in XLA. Use the same word
+    # views for inputs, padding, contiguous copies and aliased writeback.
+    projection_args = (
+        () if compact else getattr(pallas_kernel, "_helion_fp16_projection_args", ())
+    )
+    original_args = args
+    writeback: list[tuple[torch.Tensor, torch.Tensor]] | None = None
+    if projection_args:
+        word_args = list(args)
+        writeback = []
+        inplace = _output_indices if _inplace_indices is None else _inplace_indices
+        for pos in projection_args:
+            tensor = cast("torch.Tensor", args[pos])
+            # A dtype view cannot represent a lazy negation and drops
+            # autograd history. In these cases keep the original FP16
+            # copy_ for writeback, including its in-place autograd checks.
+            value = tensor.detach().resolve_neg() if tensor.is_neg() else tensor
+            if inplace and pos in inplace:
+                if value is tensor and tensor.requires_grad and torch.is_grad_enabled():
+                    value = tensor.detach().clone()
+                if value is not tensor:
+                    writeback.append((tensor, value))
+            word_args[pos] = value.view(torch.int16)
+        args = tuple(word_args)
     cache = getattr(pallas_kernel, _PALLAS_CACHE_ATTR, None)
     if (
         cache is None
@@ -2795,13 +3188,28 @@ def default_pallas_launcher(
                 _pipeline_vmem_bytes=_pipeline_vmem_bytes,
             )
 
-    return _pallas_invoke_cached_launcher(
+    result = _pallas_invoke_cached_launcher(
         pallas_kernel,
         cache,
         args,
         cache_attr=_PALLAS_CACHE_ATTR,
         _ds_pad_dims=_ds_pad_dims,
     )
+    if writeback is None:
+        return result
+    for tensor, value in writeback:
+        tensor.copy_(value)
+    if result is None:
+        return result
+    outputs = list(result) if isinstance(result, tuple) else [result]
+    fast_path = cast("_LauncherFastPath", cache[4])
+    for i, (_, pos) in enumerate(fast_path.output_only_descriptors):
+        if pos in projection_args:
+            outputs[i] = _pallas_restore_output_metadata(
+                cast("torch.Tensor", outputs[i]).view(torch.float16),
+                cast("torch.Tensor", original_args[pos]),
+            )
+    return outputs[0] if len(outputs) == 1 else tuple(outputs)
 
 
 def _compact_window_block_spec(

@@ -9,13 +9,11 @@ from typing import TYPE_CHECKING
 import torch
 
 from ..ast_extension import expr_from_string
-from ..indexing_strategy import SubscriptIndexing
+from ..utils import indexed_dims
 from . import codegen as pallas_codegen
 from .plan_tiling import pattern_value_dims
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
-
     from ...runtime.config import Config
     from ..inductor_lowering import CodegenState
     from .memory_access import MemoryAccess
@@ -32,9 +30,10 @@ def one_hot_access_supported(access: MemoryAccess) -> bool:
     if len(positions) != 1 or memory_access_mask(access) is not None:
         return False
     position = positions[0]
+    dim = indexed_dims(access.tensor.ndim, access.subscript)[position]
     if access.kind is MemoryAccessKind.LOAD:
         return access.tensor.dtype.is_floating_point or (
-            position == 0 and access.tensor.dtype == torch.int32
+            dim == 0 and access.tensor.dtype == torch.int32
         )
     if access.kind is not MemoryAccessKind.STORE:
         return False
@@ -42,7 +41,7 @@ def one_hot_access_supported(access: MemoryAccess) -> bool:
     index_value = index.meta.get("val") if isinstance(index, torch.fx.Node) else None
     return (
         access.tensor.dtype.is_floating_point
-        and position == 0
+        and dim == 0
         and isinstance(index_value, torch.Tensor)
         and index_value.ndim == 1
     )
@@ -80,28 +79,21 @@ def one_hot_access_may_fit_vmem(
 
 @dataclass(frozen=True)
 class GatherPlan:
-    # Position of the index tensor in the subscript.  The emitter takes it for
-    # the table dim that the index tensor indexes and for that dim's axis in
-    # the resident block, which holds while no other entry stands ahead of
-    # it that is no dim of both: a scalar index is declined for a float table
-    # in ``build_gather_plan`` (an int32 table has its index tensor first), a
-    # ``None`` in ``plan_tiling.minimum_resident_block_elements``.
+    # A None consumes no table dim. A scalar consumes a table dim but
+    # removes it from the block contracted with the one-hot matrix.
     indirect_pos: int
-    jnp_dtype: str
+    table_dim: int
+    block_dim: int
     # Rank of the resident block ``table[<the other entries>]``, which keeps
     # the index tensor's dim whole: a scalar index takes its dim away.
     resident_ndim: int
     index_ndim: int
     emit_select: bool
-    use_highest_precision: bool
 
 
 @dataclass(frozen=True)
 class ScatterPlan:
     indirect_pos: int
-    jnp_dtype: str
-    target_ndim: int
-    index_ndim: int
 
 
 def build_gather_plan(
@@ -113,7 +105,6 @@ def build_gather_plan(
     has_extra_mask: bool,
 ) -> GatherPlan:
     """Validate the gather site and return its plan. Runs during plan_tiling."""
-    from ..compile_environment import CompileEnvironment
     from .plan_tiling import resident_block_elements
 
     if has_extra_mask:
@@ -126,7 +117,9 @@ def build_gather_plan(
         )
     indirect_pos = indirect_positions[0]
     emit_select = not tensor.dtype.is_floating_point
-    if emit_select and indirect_pos != 0:
+    table_dim = indexed_dims(tensor.ndim, subscript)[indirect_pos]
+    assert table_dim is not None
+    if emit_select and table_dim != 0:
         raise NotImplementedError(
             "Pallas gather: integer table gather on non-zero dim is not yet supported"
         )
@@ -140,37 +133,21 @@ def build_gather_plan(
         for position, pattern in enumerate(patterns)
         if pattern_value_dims(pattern) == 0
     ]
-    if not emit_select and any(position < indirect_pos for position in scalar_entries):
-        # The dot product contracts axis ``indirect_pos`` of the resident
-        # block, which has lost the dim of a scalar index ahead of the index
-        # tensor: the wrong dim where the two extents are equal, an error in
-        # ``dot_general`` otherwise.  The right axis is ``indirect_pos`` less
-        # the scalar entries ahead, which this lowering does not take: the
-        # form is declined.
-        raise NotImplementedError(
-            "Pallas gather: a scalar index ahead of the index tensor is not "
-            "supported for a floating-point table"
-        )
-
     elements = resident_block_elements(tensor, patterns, config)
     _check_resident_block_size(
         elements * tensor.dtype.itemsize if elements is not None else None
     )
 
-    # MXU truncates fp32 to bf16 without HIGHEST. For bf16/fp16 the truncation is a no-op.
-    use_highest = tensor.dtype not in (torch.bfloat16, torch.float16)
-
-    jnp_dtype = CompileEnvironment.current().backend.dtype_str(tensor.dtype)
     idx_element = subscript[indirect_pos]
     index_ndim = idx_element.meta["val"].ndim  # type: ignore[union-attr]
 
     return GatherPlan(
         indirect_pos=indirect_pos,
-        jnp_dtype=jnp_dtype,
+        table_dim=table_dim,
+        block_dim=table_dim - sum(pos < indirect_pos for pos in scalar_entries),
         resident_ndim=tensor.ndim - len(scalar_entries),
         index_ndim=index_ndim,
         emit_select=emit_select,
-        use_highest_precision=use_highest,
     )
 
 
@@ -194,8 +171,6 @@ def build_scatter_plan(
     has_extra_mask: bool,
 ) -> ScatterPlan:
     """Validate a Pallas scatter site and return its one-hot plan."""
-    from ..compile_environment import CompileEnvironment
-
     if not tensor.dtype.is_floating_point:
         raise NotImplementedError(
             f"Pallas scatter: only floating-point output dtypes are supported, "
@@ -210,27 +185,105 @@ def build_scatter_plan(
             "Pallas scatter: multiple indirect dims are not supported"
         )
     indirect_pos = indirect_positions[0]
-    if indirect_pos != 0:
+    if indexed_dims(tensor.ndim, subscript)[indirect_pos] != 0:
         raise NotImplementedError("Pallas scatter: only indirect dim 0 is supported")
-    if any(index is None for index in subscript):
-        # ``emit_scatter_store`` projects the value of the subscript's shape
-        # onto the rows of a block that has no axis for a ``None``.
-        raise NotImplementedError(
-            "Pallas scatter: a new axis (None) in the subscript is not supported"
-        )
     idx_element = subscript[indirect_pos]
     index_ndim = idx_element.meta["val"].ndim  # type: ignore[union-attr]
     if index_ndim != 1:
         raise NotImplementedError(
             "Pallas scatter: only rank-1 tensor indices are supported"
         )
-    jnp_dtype = CompileEnvironment.current().backend.dtype_str(tensor.dtype)
-    return ScatterPlan(
-        indirect_pos=indirect_pos,
-        jnp_dtype=jnp_dtype,
-        target_ndim=tensor.ndim,
-        index_ndim=index_ndim,
+    return ScatterPlan(indirect_pos=indirect_pos)
+
+
+def _project_float_bits(
+    state: CodegenState,
+    matrix: str,
+    values: ast.AST,
+    dimensions: str,
+    dtype: torch.dtype,
+    jnp_dtype: str,
+) -> ast.AST:
+    """Apply a matrix with at most one 1 per row, preserving every source bit.
+
+    A direct dot spreads NaNs and infinities through zero products and loses
+    negative zero. Instead transport disjoint bit fields as normal bfloat16
+    values, which are finite and exactly representable at DEFAULT precision.
+    A dot starting from positive zero leaves all-zero bits for an
+    unselected row, even for a product of negative zero.
+
+    Use same-width bitcasts to preserve the layout. In fp32 the bfloat16 bits
+    occupy the upper half of the word. Three default-precision products replace
+    one HIGHEST product, without building an [indices, rows, columns] tensor.
+    """
+    half = dtype in (torch.float16, torch.bfloat16)
+    uint = "jnp.uint16" if half else "jnp.uint32"
+    word = "jnp.bfloat16" if half else "jnp.float32"
+    if dtype.itemsize < 2:
+        # The previous fp8 projection widened to fp32 on the MXU.
+        values = expr_from_string("{value}.astype(jnp.float32)", value=values)
+    bits = state.codegen.lift(
+        expr_from_string(
+            f"jax.lax.bitcast_convert_type({{value}}, {uint})", value=values
+        ),
+        dce=True,
+        prefix="bits",
+    ).id
+    # For 16-bit words split the exponent between two complementary
+    # fields. Each has a fixed zero and one in the exponent, so no shifts
+    # or widening are needed. For fp32 place 11 bits at a time in [16, 27).
+    fields = (
+        ((0x0FFF, 0x3000, 0), (0xF000, 0x0400, 0))
+        if half
+        else (
+            (0x000007FF, 0x38000000, 16),
+            (0x003FF800, 0x38000000, 5),
+            (0xFFC00000, 0x38000000, -6),
+        )
     )
+
+    def shifted(expr: str, amount: int) -> str:
+        if amount == 0:
+            return expr
+        op = "<<" if amount > 0 else ">>"
+        return f"({expr} {op} {abs(amount)})"
+
+    parts = []
+    for mask, prefix, shift in fields:
+        mask_expr = f"{uint}({mask})"
+        payload = shifted(f"({bits} & {mask_expr})", shift)
+        encoded = f"jax.lax.bitcast_convert_type({payload} | {prefix}, {word})"
+        projected = state.codegen.lift(
+            expr_from_string(
+                f"jax.lax.dot_general({matrix}, {encoded}, {dimensions}, "
+                "preferred_element_type=jnp.float32, precision=jax.lax.Precision.DEFAULT)"
+                f".astype({word})"
+            ),
+            dce=True,
+            prefix="projected",
+        ).id
+        decoded = f"jax.lax.bitcast_convert_type({projected}, {uint})"
+        parts.append(f"({shifted(decoded, -shift)} & {mask_expr})")
+    result = " | ".join(parts)
+    result_dtype = jnp_dtype if half else word
+    expr = f"jax.lax.bitcast_convert_type({result}, {result_dtype})"
+    if result_dtype != jnp_dtype:
+        expr += f".astype({jnp_dtype})"
+    return expr_from_string(expr)
+
+
+def _projection_sizes(
+    state: CodegenState, tensor: torch.Tensor, name: str, dim: int
+) -> tuple[str, str]:
+    """Return the one-hot width and the extent for wrapping indices."""
+    width = f"{name}.shape[{dim}]"
+    # A direct tile on this same axis can require host padding for pl.ds,
+    # even if the direct access is emitted later. Only the matrix uses the
+    # padding. For a purely indirect axis the ref already has the right size.
+    tilings = state.device_function.pallas_tensor_dim_tilings.get(id(tensor))
+    if tilings and tilings[dim].block_ids:
+        return width, pallas_codegen.scalar_extent(tensor, name, dim)
+    return width, width
 
 
 def emit_gather(
@@ -238,13 +291,7 @@ def emit_gather(
     plan: GatherPlan,
     name: str,
 ) -> ast.AST:
-    """Emit ``one_hot(idx, V) @ table``.
-
-    MXU accumulates in fp32 via ``preferred_element_type``. fp32 tables need
-    HIGHEST and fp32 one_hot; bf16/fp16 stay in the table dtype (MXU truncation
-    is a no-op and we avoid a VMEM upcast).
-
-    Contracting dim is ``jnp.ndim(idx)``: one_hot adds one trailing axis.
+    """Gather the selected rows of the resident table block.
 
     An index element in ``[-V, 0)`` counts from the end of the table's dim;
     one outside ``[-V, V)`` selects no row and gathers 0.
@@ -260,6 +307,13 @@ def emit_gather(
     assert isinstance(subscript, (list, tuple))
 
     parts, value_none_dims = pallas_codegen.index_parts(state, subscript, tensor)
+    # The one-hot matrix selects only the indirect axis. Normalize any
+    # scalar panel selectors before loading the resident table, as for a
+    # direct load. Mosaic does not wrap negative ref indices.
+    pallas_codegen.prepare_scalar_access(
+        state, tensor, name, parts, list(subscript), masked=False
+    )
+    jnp_dtype = pallas_codegen.memory_dtype_str(state, tensor)
     base_index = ", ".join(parts)
     table_expr = f"{name}[{base_index}]"
 
@@ -267,87 +321,60 @@ def emit_gather(
     # table's dim, as ``tensor[index]`` counts it.  ``jax.nn.one_hot`` has no
     # row for an element outside ``[0, V)``, so one outside ``[-V, V)``
     # selects no row.
-    p = plan.indirect_pos
-    rows = _rows_of_index(state, p, idx_name, f"{name}.shape[{p}]")
+    p = plan.block_dim
+    size, extent = _projection_sizes(state, tensor, name, plan.table_dim)
+    rows = _rows_of_index(state, plan.indirect_pos, idx_name, extent)
 
+    none_positions = [
+        position for position, index in enumerate(subscript) if index is None
+    ]
     if plan.emit_select:
-        mask_expr = f"jax.nn.one_hot({rows}, {name}.shape[{p}], dtype={plan.jnp_dtype})"
+        mask_expr = f"jax.nn.one_hot({rows}, {size}, dtype={jnp_dtype})"
         for _ in range(plan.resident_ndim - 1):
             mask_expr = f"jnp.expand_dims({mask_expr}, axis=-1)"
         result = expr_from_string(
             f"jnp.sum({table_expr} * {mask_expr}, "
             f"axis=jnp.ndim({idx_name}[...])"
-            f").astype({plan.jnp_dtype})"
+            f").astype({jnp_dtype})"
         )
-        result = pallas_codegen.select_gathered_by_load_mask(
-            state, subscript, tensor, result
-        )
-        return pallas_codegen.with_unit_axes(result, value_none_dims)
-
-    if plan.use_highest_precision:
-        oh_dtype = "jnp.float32"
-        table_dot_expr = f"{table_expr}.astype(jnp.float32)"
-        precision_arg = "precision=jax.lax.Precision.HIGHEST, "
-    else:
-        oh_dtype = plan.jnp_dtype
-        table_dot_expr = table_expr
-        precision_arg = ""
-
-    none_positions = [
-        position for position, index in enumerate(subscript) if index is None
-    ]
-    if none_positions != value_none_dims:
-        # A ``None`` whose unit axis stands at another dim of the value than
-        # its position in the subscript: behind an index tensor of two or
-        # more dims, or behind a scalar index.  The row is selected by the
-        # one-hot mask, not multiplied by it: a product spreads a NaN or an
-        # infinity of the table to the rows that do not select it
-        # (``0 * nan``).  An index selects one row at most, so the maximum
-        # over the rows with every other row at ``-inf`` is that row's
-        # element as it is, a ``-0.0`` included (a sum would start from
-        # ``0.0`` and lose the sign).  A selected NaN is not left to the
-        # maximum, which runs over the elements that are not NaN: the mask
-        # names it.  What a reduction by maximum makes of a NaN depends on
-        # the JAX build (the CPU reduction of jaxlib 0.12.0.1 loses it
-        # from 4,096 input elements on).  An index outside ``[-V, V)``
-        # selects no row and gives 0, as the product does.  Same layout as
-        # the product's: the index tensor's dims, then the block's other
-        # dims.
+    elif plan.resident_ndim == 1 and none_positions != value_none_dims:
+        # Keep the vector selection path for these gathers. A maximum
+        # preserves a selected -0.0, but reductions can lose a selected
+        # NaN, so check for that separately. For a matrix use the bit
+        # projection below, which also works on int16 views of FP16 refs
+        # and avoids expanding the mask across columns.
         selected = state.codegen.lift(
-            expr_from_string(
-                f"jax.nn.one_hot({rows}, {name}.shape[{p}], dtype=jnp.bool_)"
-            ),
+            expr_from_string(f"jax.nn.one_hot({rows}, {size}, dtype=jnp.bool_)"),
             dce=True,
             prefix="selected",
         ).id
-        mask_expr = selected
-        any_expr = f"jnp.any({selected}, axis=-1)"
-        for _ in range(plan.resident_ndim - 1):
-            mask_expr = f"jnp.expand_dims({mask_expr}, axis=-1)"
-            any_expr = f"jnp.expand_dims({any_expr}, axis=-1)"
-        rows_expr = table_expr if p == 0 else f"jnp.moveaxis({table_expr}, {p}, 0)"
         nan_rows = state.codegen.lift(
-            expr_from_string(f"jnp.isnan({rows_expr})"), dce=True, prefix="nan_rows"
+            expr_from_string(f"jnp.isnan({table_expr})"), dce=True, prefix="nan_rows"
         ).id
         rows_axis = f"jnp.ndim({idx_name}[...])"
         result = expr_from_string(
-            f"jnp.where({any_expr}, "
-            f"jnp.where(jnp.any({mask_expr} & {nan_rows}, axis={rows_axis}), "
-            f"jnp.asarray(jnp.nan, dtype={plan.jnp_dtype}), "
-            f"jnp.max(jnp.where({mask_expr} & ~{nan_rows}, {rows_expr}, "
-            f"jnp.asarray(-jnp.inf, dtype={plan.jnp_dtype})), "
+            f"jnp.where(jnp.any({selected}, axis=-1), "
+            f"jnp.where(jnp.any({selected} & {nan_rows}, axis={rows_axis}), "
+            f"jnp.asarray(jnp.nan, dtype={jnp_dtype}), "
+            f"jnp.max(jnp.where({selected} & ~{nan_rows}, {table_expr}, "
+            f"jnp.asarray(-jnp.inf, dtype={jnp_dtype})), "
             f"axis={rows_axis})), "
-            f"jnp.asarray(0, dtype={plan.jnp_dtype}))"
+            f"jnp.asarray(0, dtype={jnp_dtype}))"
         )
     else:
-        result = expr_from_string(
-            "jax.lax.dot_general("
-            f"jax.nn.one_hot({rows}, {name}.shape[{p}], dtype={oh_dtype}), "
-            f"{table_dot_expr}, "
-            f"(((jnp.ndim({idx_name}[...]),), ({p},)), ((), ())), "
-            "preferred_element_type=jnp.float32, "
-            f"{precision_arg}"
-            f").astype({plan.jnp_dtype})"
+        oh_dtype = "jnp.bfloat16" if tensor.dtype.itemsize == 2 else "jnp.float32"
+        matrix = state.codegen.lift(
+            expr_from_string(f"jax.nn.one_hot({rows}, {size}, dtype={oh_dtype})"),
+            dce=True,
+            prefix="one_hot",
+        ).id
+        result = _project_float_bits(
+            state,
+            matrix,
+            expr_from_string(table_expr),
+            f"((({plan.index_ndim},), ({p},)), ((), ()))",
+            tensor.dtype,
+            jnp_dtype,
         )
     if p > 0:
         n = plan.index_ndim
@@ -356,8 +383,11 @@ def emit_gather(
         result = expr_from_string(
             f"jnp.moveaxis({{result}}, {src}, {dst})", result=result
         )
-    # The tiles' mask, ahead of the unit axes: it is laid out for the value's
-    # other dims.
+    # After restoring table order, pad the same clamped tiles as an ordinary
+    # load. The tile mask expects block widths and excludes the unit axes.
+    result = pallas_codegen._padded_value_for_load(
+        state, tensor, subscript, parts, result, ref_name=name
+    )
     result = pallas_codegen.select_gathered_by_load_mask(
         state, subscript, tensor, result
     )
@@ -435,7 +465,9 @@ def _scatter_one_hot_name(
     # the index 0 and the value 0: left in, it stores that 0 into row 0, and
     # as a later lane it wins over an element that really stores there.
     index_tensor = _scatter_index_tensor(state, plan)
-    lanes = _scatter_lane_terms(state, plan, [*index_tensor.size()], 0)
+    lanes = pallas_codegen.index_tensor_mask_terms(
+        state, index_tensor, [*index_tensor.size()], 0, "jnp.float32"
+    )
     if not lanes:
         return one_hot
     return state.codegen.lift(
@@ -453,65 +485,6 @@ def _scatter_index_tensor(state: CodegenState, plan: ScatterPlan) -> torch.Tenso
     return index_tensor
 
 
-def _scatter_lane_terms(
-    state: CodegenState,
-    plan: ScatterPlan,
-    sizes: Sequence[int | torch.SymInt],
-    first_dim: int,
-) -> list[str]:
-    """The masks of the index tensor's tiles, each laid out for its dim of a
-    value of ``sizes`` whose dims from ``first_dim`` on are the index
-    tensor's: the lanes of the store that name no row.
-
-    None where an active inner loop stages the target through a scratch or
-    a pipeline buffer.  The store keeps the block's content in the rows that
-    no lane names, and nothing fills such a scratch or buffer (KNOWN_GAPS.md,
-    pallas-index-tensor-store-in-an-inner-loop-loses-unnamed-rows): there a
-    row that only a masked lane names would go from that lane's 0 to the
-    scratch's content.
-    """
-    tensor = state.proxy_arg(0)
-    assert isinstance(tensor, torch.Tensor)
-    if pallas_codegen._tensor_routed_to_dma_scratch(state, tensor):
-        return []
-    return pallas_codegen.index_tensor_mask_terms(
-        state, _scatter_index_tensor(state, plan), sizes, first_dim, "jnp.float32"
-    )
-
-
-def _scatter_value_of_its_lanes(
-    state: CodegenState, plan: ScatterPlan, value: ast.AST, rows: str, size: str
-) -> ast.AST:
-    """``value`` with 0 in the lanes that name no row of the target: a row
-    outside ``[0, V)`` (an index outside ``[-V, V)``, a position past a
-    slice's stop) and a lane that the index tensor's tile masks.
-
-    The one-hot gives such a lane no row, and the projections still multiply
-    its value by that 0.  The value is what the statement computes from the
-    0 of a padded load, which need not be finite (``1.0 / values[tile]``,
-    ``1.0 / x[b : b + 2]`` past the stop of a clipped slice), and
-    ``0 * inf`` is NaN in every row of the block: a select takes it out.
-    """
-    tensor = state.proxy_arg(0)
-    subscript = state.proxy_arg(1)
-    assert isinstance(tensor, torch.Tensor)
-    assert isinstance(subscript, (list, tuple))
-    sizes = SubscriptIndexing.compute_shape(tensor, [*subscript])
-    # Laid out by the value's own rank: the value keeps each tile's dim, as
-    # a flattened loop flattens the grid only (``expand_str`` works from the
-    # compact shape, which groups a flattened tile).  The index tensor is
-    # the value's first dim (``build_scatter_plan``).
-    assert plan.indirect_pos == 0
-    expand = f"[:{', None' * (len(sizes) - 1)}]" if len(sizes) > 1 else ""
-    named = f"((({rows} >= 0) & ({rows} < {size})).astype(jnp.float32){expand})"
-    lanes = [named, *_scatter_lane_terms(state, plan, sizes, plan.indirect_pos)]
-    return state.codegen.lift(
-        pallas_codegen.select_by_mask(value, "*".join(lanes), tensor.dtype),
-        dce=True,
-        prefix="lane_values",
-    )
-
-
 def emit_scatter_store(
     state: CodegenState,
     plan: ScatterPlan,
@@ -524,65 +497,61 @@ def emit_scatter_store(
     ``base_index`` is the target block with the indirect dimension replaced by
     ``:``. For ``target[idx, cols] = value`` this is ``target[:, cols]``.
 
-    The lowering builds:
-      - ``oh``: one-hot source-lane-to-target-row map, shape ``[M, V]``.  A
-        lane whose row is outside ``[0, V)`` has no row and its value is 0
-        (``_scatter_value_of_its_lanes``), and so has a lane that the index
-        tensor's tile masks, where no inner loop stages the target
-        (``_scatter_lane_terms``).
-      - ``same_output_row``/``is_lane_j_after_i``/``is_last_writer``: local duplicate
-        detection. If two lanes in this program target the same row, only the
-        last source lane is kept.
-      - ``row_to_lane``: target-row-to-source-lane map, shape ``[V, M]``.
-      - ``updates``: projected values for every row in ``base_index``.
-      - ``mask``: rows touched by this program.
+    Keep only the last lane targeting each row. A lane masked by its tile
+    or outside the target has no row, so it cannot displace a real writer.
+    Transposing the filtered map gives the projection from lanes to rows.
 
     The final expression is ``where(mask, updates, old_target_block)`` so
-    untouched rows keep their previous value.  It reads the block that it
-    stores into: where an inner loop stages the target, that block is a
-    scratch or a buffer that nothing filled (KNOWN_GAPS.md,
-    pallas-index-tensor-store-in-an-inner-loop-loses-unnamed-rows).
+    untouched rows keep their previous value. A staged target therefore
+    needs an input transfer, even when the source kernel only stores.
     Duplicate handling is local to this Pallas program; duplicate writes from
     different programs have the same unspecified winner semantics as regular
     parallel stores in other backends.
     """
 
-    size = f"{name}.shape[{plan.indirect_pos}]"
-    rows = _scatter_rows(state, plan, size)
-    value = _scatter_value_of_its_lanes(state, plan, value, rows, size)
-    oh = _scatter_one_hot_name(state, plan, rows, size)
+    tensor = state.proxy_arg(0)
+    assert isinstance(tensor, torch.Tensor)
+    size, extent = _projection_sizes(state, tensor, name, 0)
+    rows = _scatter_rows(state, plan, extent)
+    oh = state.codegen.lift(
+        expr_from_string(_scatter_one_hot_name(state, plan, rows, size)),
+        dce=True,
+        prefix="scatter_rows",
+    ).id
     m = f"jnp.shape({oh})[0]"
-    eye = f"jnp.eye({m}, dtype=jnp.float32)"
     is_lane_j_after_i = f"jnp.triu(jnp.ones(({m}, {m}), dtype=jnp.float32), k=1)"
     same_output_row = (
         f"jax.lax.dot_general({oh}, jnp.swapaxes({oh}, 0, 1), (((1,), (0,)), ((), ())))"
     )
     is_last_writer = f"(jnp.sum(({same_output_row}) * ({is_lane_j_after_i}), axis=1) == 0).astype(jnp.float32)"
-    row_to_lane = (
-        f"jax.lax.dot_general(jnp.swapaxes({oh}, 0, 1), "
-        f"({eye}) * jnp.expand_dims({is_last_writer}, axis=0), "
-        "(((1,), (0,)), ((), ())))"
+    row_to_lane = state.codegen.lift(
+        expr_from_string(
+            f"jnp.swapaxes({oh} * jnp.expand_dims({is_last_writer}, axis=1), 0, 1)"
+        ),
+        dce=True,
+        prefix="row_to_lane",
+    ).id
+    matrix = (
+        f"{row_to_lane}.astype(jnp.bfloat16)"
+        if tensor.dtype.itemsize == 2
+        else row_to_lane
     )
-    updates = expr_from_string(
-        "jax.lax.dot_general("
-        f"{row_to_lane}, "
-        "{value}.astype(jnp.float32), "
-        "(((1,), (0,)), "
-        "((), ())), "
-        "preferred_element_type=jnp.float32, "
-        "precision=jax.lax.Precision.HIGHEST"
-        f").astype({plan.jnp_dtype})",
-        value=value,
+    jnp_dtype = pallas_codegen.memory_dtype_str(state, tensor)
+    lane_values = state.codegen.lift(
+        expr_from_string(f"jnp.asarray({{value}}, dtype={jnp_dtype})", value=value),
+        dce=True,
+        prefix="lane_values",
     )
-    mask_expr = (
-        "jax.lax.dot_general("
-        f"{row_to_lane}, "
-        "jnp.ones_like({value}, dtype=jnp.float32), "
-        "(((1,), (0,)), ((), ()))"
-        ") > 0"
+    updates = _project_float_bits(
+        state,
+        matrix,
+        lane_values,
+        "(((1,), (0,)), ((), ()))",
+        tensor.dtype,
+        jnp_dtype,
     )
+    mask_expr = f"(jnp.sum({row_to_lane}, axis=1) > 0).reshape(({size},) + (1,) * ({lane_values.id}.ndim - 1))"
     return expr_from_string(
         f"jnp.where({mask_expr}, {{updates}}, {name}[{base_index}])",
         updates=updates,
-        value=value,
     )

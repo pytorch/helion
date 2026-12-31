@@ -7,7 +7,6 @@ import pytest
 import torch
 
 import helion
-from helion import exc
 import helion._compiler.cute.cute_epilogue as cute_epilogue
 from helion._testing import TestCase
 from helion._testing import onlyBackends
@@ -159,7 +158,7 @@ class TestCuteTcgen05EpiloguePackedF32x2(TestCase):
     @onlyBackends(["cute"])
     def test_tcgen05_stride0_expanded_scalar_and_guards(self) -> None:
         """Stride-0 expanded scalars hoist as ``tcgen05_scalar`` (no SMEM row
-        stage); scalar clamps and boolean-destination stores refuse cleanly."""
+        stage). Clamps lower to fmax and boolean stores use Uint8."""
 
         def mm_stride0(
             x: torch.Tensor, wt: torch.Tensor, st: torch.Tensor
@@ -197,9 +196,7 @@ class TestCuteTcgen05EpiloguePackedF32x2(TestCase):
                 out[tm, tn] = (acc * torch.clamp(scale[()], min=0.0)).to(x.dtype)
             return out
 
-        def mm_bool_out(
-            x: torch.Tensor, wt: torch.Tensor, from_float: hl.constexpr
-        ) -> torch.Tensor:
+        def mm_bool_out(x: torch.Tensor, wt: torch.Tensor) -> torch.Tensor:
             m, k = x.size()
             _, n = wt.size()
             out = torch.empty([m, n], dtype=torch.bool, device=x.device)
@@ -207,21 +204,8 @@ class TestCuteTcgen05EpiloguePackedF32x2(TestCase):
                 acc = hl.zeros([tm, tn], dtype=torch.float32)
                 for tk in hl.tile(k):
                     acc = torch.addmm(acc, x[tm, tk], wt[tk, tn])
-                out[tm, tn] = (acc * 2.0).to(torch.bool) if from_float else acc <= 0.0
+                out[tm, tn] = (acc * 2.0).to(torch.bool)
             return out
-
-        with (
-            self.subTest(case="bare_bool"),
-            tcgen05_target(),
-            patch_target_facts(num_sm=152),
-        ):
-            bound_refused = helion.kernel(
-                mm_bool_out, backend="cute", static_shapes=True
-            )._bind_isolated((a, w, False))
-            seeds_refused = bound_refused.config_spec.autotune_seed_configs()
-            self.assertTrue(seeds_refused)
-            with self.assertRaises(exc.BackendUnsupported):
-                bound_refused.to_code(seeds_refused[0].config)
 
         # Scalar-only extremum (torch.clamp on rank-0 scalar tensor) is now
         # supported via PointwiseLowering scalar fmax/fmin.
@@ -239,19 +223,15 @@ class TestCuteTcgen05EpiloguePackedF32x2(TestCase):
             self.assertIn("tcgen05_tma_store", code_clamp)
             self.assertIn("cute.arch.fmax(", code_clamp)
 
-        # Explicit float -> torch.bool terminal cast is now supported via uint8 TMA store.
-        with (
-            self.subTest(case="cast_to_bool"),
-            tcgen05_target(),
-            patch_target_facts(num_sm=152),
-        ):
-            bound_bool = helion.kernel(
+        with tcgen05_target(), patch_target_facts(num_sm=152):
+            bound = helion.kernel(
                 mm_bool_out, backend="cute", static_shapes=True
-            )._bind_isolated((a, w, True))
-            seeds_bool = bound_bool.config_spec.autotune_seed_configs()
-            self.assertTrue(seeds_bool)
-            code_bool = bound_bool.to_code(seeds_bool[0].config)
-            self.assertIn("cutlass.Uint8", code_bool)
+            )._bind_isolated((a, w))
+            seeds = bound.config_spec.autotune_seed_configs()
+            self.assertTrue(seeds)
+            code = bound.to_code(seeds[0].config)
+            self.assertIn("cutlass.Uint8", code)
+            self.assertIn("tcgen05_tma_store", code)
 
     @onlyBackends(["cute"])
     def test_tcgen05_cluster_n2_seed_guard_odd_n_and_n_edge(self) -> None:

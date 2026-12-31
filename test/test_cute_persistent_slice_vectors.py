@@ -274,6 +274,7 @@ def test_values_holding_both_axes_do_not_share_a_thread_axis(cpu_only: None) -> 
     assert "block=(8, 8, 1)" in code
 
 
+@pytest.mark.usefixtures("seeds_by_structure")
 def test_pointwise_seeds_cover_the_persistent_slice(cpu_only: None) -> None:
     bound = cpu_bind(rope_like, _rope_args())
     spec = bound.env.config_spec
@@ -334,6 +335,7 @@ def test_rope_like_matches_the_reference_on_the_gpu() -> None:
     torch.testing.assert_close(k_out, expected_k, rtol=1e-2, atol=1e-2)
 
 
+@pytest.mark.usefixtures("seeds_by_structure")
 def test_row_reduction_over_two_tile_axes_gets_the_reduction_tile_seeds(
     cpu_only: None,
 ) -> None:

@@ -596,6 +596,29 @@ class TestPreparedCall(RefEagerTestDisabled, TestCase):
         torch.testing.assert_close(first, x + 1)
         torch.testing.assert_close(second, other + 1)
 
+    def test_call_under_another_default_dtype_is_another_program(self) -> None:
+        @helion.kernel(autotune_effort="none")
+        def thirds(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            ones = torch.ones([x.size(0)], device=x.device)
+            out = torch.empty([x.size(0)], device=x.device)
+            tenths = torch.empty([x.size(0)], dtype=torch.float64, device=x.device)
+            for i in hl.tile(x.size(0)):
+                out[i] = ones[i] / 3.0
+                tenths[i] = (x[i] * 0.1).to(torch.float64)
+            return out, tenths
+
+        x = torch.arange(64, dtype=torch.int32, device=DEVICE)
+        self.addCleanup(torch.set_default_dtype, torch.get_default_dtype())
+        for dtype in (torch.float32, torch.float64, torch.float16, torch.float32):
+            torch.set_default_dtype(dtype)
+            out, tenths = thirds(x)
+            self.assertIs(out.dtype, dtype)
+            tolerances = {"rtol": 2 * torch.finfo(dtype).eps, "atol": 0}
+            torch.testing.assert_close(out, torch.ones_like(out) / 3.0, **tolerances)
+            torch.testing.assert_close(
+                tenths, (x * 0.1).to(torch.float64), **tolerances
+            )
+
     def test_callable_argument_uses_prepared_call(self) -> None:
         """Callable arguments (score-modifier style hooks) key by code object,
         so repeat calls skip ``bind()``; a different function re-dispatches."""
@@ -1295,6 +1318,41 @@ class TestPreparedCall(RefEagerTestDisabled, TestCase):
         managed_bound = _bind_kernel_for_lowering(add_one, (x,))
         self.assertTrue(managed_bound._cache_managed)
         self.assertIn(managed_bound, add_one._bound_kernels.values())
+
+    def test_a_retained_selection_is_read_without_the_bind_lock(self) -> None:
+        # A lowering of Inductor reads it with Dynamo's compile lock held, for which
+        # an eager bind may wait that holds this one.
+        add_one = _make_add_one()
+        add_one.settings.force_autotune = False
+        bound = add_one._bind_isolated((torch.randn(64, device=DEVICE),))
+        bound.set_config(bound.config_spec.default_config())
+        lock_held, release_lock = threading.Event(), threading.Event()
+
+        def hold_bind_lock() -> None:
+            with add_one._bind_lock:
+                lock_held.set()
+                self.assertTrue(release_lock.wait(5))
+
+        with (
+            patch.dict(os.environ, {"HELION_SKIP_CACHE": "0"}),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            holder = pool.submit(hold_bind_lock)
+            self.assertTrue(lock_held.wait(5))
+            try:
+                pool.submit(bound._remember_fresh_selection, "key").result(timeout=2)
+                # It warns once that it cannot keep the selection.
+                with patch.object(bound.env, "requires_fresh_binding", True):
+                    pool.submit(bound._remember_fresh_selection, None).result(timeout=2)
+                with patch.object(type(bound), "_fresh_selection_key", "key"):
+                    selection = pool.submit(bound._retained_fresh_selection)
+                    kept = selection.result(timeout=2)
+                    self.assertEqual(kept, bound._config_in_place)
+            finally:
+                release_lock.set()
+            holder.result(timeout=5)
+        add_one.reset()
+        self.assertFalse(add_one._fresh_selections)
 
     def test_cache_key_generation_preserves_late_specializations(self) -> None:
         scale = _make_scale()

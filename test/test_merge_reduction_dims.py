@@ -5,6 +5,7 @@ from itertools import starmap
 import operator
 import pickle
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from typing import cast
 from unittest.mock import Mock
 from unittest.mock import patch
@@ -23,10 +24,14 @@ from helion._compiler.device_ir import RootGraphInfo
 from helion._compiler.device_ir import _get_custom_decomp_table
 from helion._compiler.host_function import HostFunction
 from helion._compiler.merge_reduction_dims import _META_KEY
+from helion._compiler.merge_reduction_dims import _tag_written_chains
 from helion._compiler.variable_origin import BlockSizeOrigin
 from helion.language._tracing_ops import _get_symnode
 from helion.language._tracing_ops import _host_tensor
 from helion.language.memory_ops import store
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 pytestmark = pytest.mark.cpu_only
 
@@ -52,6 +57,49 @@ def test_reduction_metadata_survives_copy_and_pickle() -> None:
         )
     cloned = copy.deepcopy(graph)
     torch.testing.assert_close(cloned(x), 2 * op(x, [0, 1]))
+
+
+def _two_users(x: torch.Tensor) -> torch.Tensor:
+    rows = x.sum(-1)
+    return rows.sum(-1) + rows.amax(-1)
+
+
+@pytest.mark.parametrize(
+    ("reduce", "dims"),
+    [
+        (lambda x: x.sum(-1).sum(-1), [1, 2]),
+        (lambda x: x.sum(0).sum(1), [0, 2]),
+        (lambda x: x.amax(1).amax(0).amax(0), [0, 1, 2]),
+        (lambda x: x.amin(2, keepdim=True).amin(1, keepdim=True), [1, 2]),
+        # Means, whose sum of all elements can overflow, two kinds, an inner value
+        # that is read twice, and two shapes.
+        (lambda x: x.mean(2, keepdim=True).mean(1, keepdim=True), None),
+        (lambda x: x.amax(-1).sum(-1), None),
+        (_two_users, None),
+        (lambda x: x.sum(-1, keepdim=True).sum(1), None),
+    ],
+)
+def test_reductions_one_behind_the_other_are_one_chain(
+    reduce: Callable[[torch.Tensor], torch.Tensor], dims: list[int] | None
+) -> None:
+    graph = make_fx(reduce)(torch.randn(2, 3, 5)).graph
+    _tag_written_chains(graph)
+    tags = {n: n.meta[_META_KEY] for n in graph.nodes if _META_KEY in n.meta}
+    assert [tag.dims for tag in tags.values()] == ([] if dims is None else [dims])
+    for node, tag in tags.items():
+        assert tag.written and node in graph.output_node().all_input_nodes
+        assert len(tag.nodes) == len(tag.dims)
+
+
+def test_the_reductions_of_one_over_two_dims_are_no_written_chain() -> None:
+    """Its tag stands on the cast behind them."""
+    graph = make_fx(
+        lambda x: x.sum((1, 2)), decomposition_table=_get_custom_decomp_table()
+    )(torch.randn(2, 3, 5, dtype=torch.bfloat16)).graph
+    before = {n: n.meta[_META_KEY] for n in graph.nodes if _META_KEY in n.meta}
+    _tag_written_chains(graph)
+    after = {n: n.meta[_META_KEY] for n in graph.nodes if _META_KEY in n.meta}
+    assert len(before) == 1 and after == before
 
 
 def test_logical_size_preserves_capture_identity_and_arange_extent() -> None:

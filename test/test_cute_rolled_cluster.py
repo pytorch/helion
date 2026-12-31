@@ -82,6 +82,21 @@ def int_row_extremes_rolled_kernel(
 
 
 @helion.kernel(backend="cute")
+def flag_product_and_largest_rolled_kernel(
+    x: torch.Tensor, y: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    m, n = x.size()
+    flag = torch.empty([m], dtype=torch.bool, device=x.device)
+    product = torch.empty([m], dtype=torch.float32, device=x.device)
+    largest = torch.empty([m], dtype=torch.int32, device=x.device)
+    for tile_m in hl.tile(m):
+        flag[tile_m] = torch.any(x[tile_m, :] > 2, dim=-1)
+        product[tile_m] = torch.prod(x[tile_m, :], dim=-1)
+        largest[tile_m] = torch.amax(y[tile_m, :], dim=-1)
+    return flag, product, largest
+
+
+@helion.kernel(backend="cute")
 def double_rowsum_rolled_kernel(x: torch.Tensor) -> torch.Tensor:
     m, n = x.size()
     out = torch.empty([m], dtype=torch.float64, device=x.device)
@@ -302,9 +317,38 @@ class TestCuteRolledCluster(TestCase):
         self.assertIn("'min', cutlass.Int64(", code)
         self.assertEqual(code.count("= _cute_grouped_reduce_cluster("), 2)
 
+    def test_rolled_cluster_flag_product_and_int32(self) -> None:
+        """Every operation of a reduction crosses the cluster, and an int32
+        partial, a flag's among them, in four bytes of its own type."""
+        x = torch.ones(6, 8192, device=DEVICE)
+        # A number above 2 in the first and in the last place, and in two; the
+        # last rows have none.
+        x[0, 0] = x[1, -1] = 4.0
+        x[2, 100] = x[2, 5000] = 4.0
+        x[3, 1:14] = 0.5
+        x[4, 8000] = -1.0
+        y = torch.randint(
+            -(2**31), 2**31 - 1, x.shape, device=DEVICE, dtype=torch.int32
+        )
+        for cluster in (2, 8):
+            code, (flag, product, largest) = code_and_output(
+                flag_product_and_largest_rolled_kernel,
+                (x, y),
+                block_sizes=[1],
+                num_threads=[1, 128],
+                reduction_loops=[1024],
+                cute_vector_widths=[1, 1],
+                cute_cluster_n=cluster,
+            )
+            self.assertTrue(torch.equal(flag, (x > 2).any(dim=-1)))
+            self.assertTrue(torch.equal(product, x.prod(dim=-1)))
+            self.assertTrue(torch.equal(largest, y.amax(dim=-1)))
+            self.assertEqual(code.count("= _cute_grouped_reduce_cluster("), 3)
+            self.assertIn("'any', cutlass.Int32(0)", code)
+
     @skipIfRefEager("checks the generated code")
     def test_rolled_cluster_rejects_fp64_acc(self) -> None:
-        """The cluster exchange has a remote store for fp32 and int64
+        """The cluster exchange has a remote store for fp32, int32 and int64
         partials only; any other accumulator must hard-fail."""
         x = torch.randn(16, 4096, device=DEVICE, dtype=torch.float32)
         cfg = {
@@ -319,7 +363,7 @@ class TestCuteRolledCluster(TestCase):
         )
         torch.testing.assert_close(out, x.to(torch.float64).sum(dim=-1))
         with self.assertRaisesRegex(
-            helion.exc.BackendUnsupported, "fp32 or int64 reduction accumulator"
+            helion.exc.BackendUnsupported, "fp32, int32 or int64 reduction accumulator"
         ):
             code_and_output(double_rowsum_rolled_kernel, (x,), **cfg, cute_cluster_n=2)
 

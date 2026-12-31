@@ -218,6 +218,18 @@ def masked_fill_fp32_mm_into(
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def masked_mm_into(
+    a: torch.Tensor, b: torch.Tensor, mask: torch.Tensor, out: torch.Tensor
+) -> None:
+    """The gradient ``where(mask, 0, a @ b)`` of a ``masked_fill``."""
+    for rows, cols in hl.tile(out.shape):
+        acc = hl.zeros((rows, cols), dtype=torch.float32)
+        for inner in hl.tile(a.shape[1]):
+            acc = torch.addmm(acc, a[rows, inner], b[inner, cols])
+        out[rows, cols] = torch.where(mask[rows, cols], 0.0, acc).to(out.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def bf16_literal_where_mm_into(
     a: torch.Tensor, b: torch.Tensor, mask: torch.Tensor, out: torch.Tensor
 ) -> None:

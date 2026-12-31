@@ -30,6 +30,7 @@ from ..variable_origin import TileEndOrigin
 from .fragment_context import Fragment
 from .fragment_context import FragmentContext
 from .fragment_context import _loop_carry_slots
+from .fragment_context import broadcast_reads
 from .fragment_range import device_range_expr
 from .fragment_range import dynamic_fragment_step
 from .integer_atomic_epochs import can_defer_integer_epoch
@@ -387,39 +388,27 @@ class FragmentControlFlow(FragmentContext):
                 private_loop_outputs=private_outputs,
             )
             assert isinstance(results, list)
-            # Snapshot every value that reads a carry before writing any carry.
-            # Disjoint recipes can write directly: none of their inputs changes
-            # during the parallel assignment. Keep both sets live throughout.
-            snapshots = []
-            self.held.extend([results, snapshots])
-            destinations = self.referenced_buffers(carries)
+            self.held.append(results)
             in_place = {
                 i for i, (_, target) in private_outputs.items() if results[i] is target
             }
-            for i, result in enumerate(results):
-                value = cast("Fragment", result)
-                if i in in_place:
-                    # The certified native transition has already written this
-                    # result to its private target and synchronized the CTA.
-                    snapshots.append(value)
-                    continue
-                snapshots.append(
-                    self.materialize(value, copy=True)
-                    if self.referenced_buffers([value]) & destinations
-                    and id(value) not in self.local_logical_sizes
-                    else value
-                )
-            for i, (target, source) in enumerate(zip(carries, snapshots, strict=True)):
-                if i in in_place:
-                    continue
-                if id(target) in self.local_logical_sizes:
-                    if source is not target:
+            for i, target in enumerate(carries):
+                if i not in in_place and id(target) in self.local_logical_sizes:
+                    if results[i] is not target:
                         raise exc.InvalidConfig(
                             "CTA-local atomic loop changed its allocation"
                         )
-                else:
-                    self.copy(source, target)
-            self.held.pop()
+                    in_place.add(i)
+            # (A certified native transition has already written its result to its
+            # private target and synchronized the CTA.)
+            self.assign_carries(
+                {
+                    i: (cast("Fragment", result), carries[i])
+                    for i, result in enumerate(results)
+                    if i not in in_place
+                },
+                carries,
+            )
             self.held.pop()
             # The backedge can revisit the same atomic target. Finish this
             # iteration's epoch even when no loop carry was materialized.
@@ -639,6 +628,80 @@ class FragmentControlFlow(FragmentContext):
             dependencies=(value,),
             logical_domain=value.logical_domain,
         )
+
+    def assign_carries(
+        self, pending: dict[int, tuple[Fragment, Fragment]], carries: list[Fragment]
+    ) -> None:
+        """Write the values of an iteration to the carries of a loop, as at once.
+
+        A value that reads the element of its own carry which it replaces, and no other
+        of it, is written over it (``acc = acc * w[:, None] + x``); one that reads
+        another carry is written before that one is.  Any other value, and one of each
+        circle of such reads, is stored apart first.
+        """
+        destinations = self.referenced_buffers(carries)
+        snapshots: list[Fragment] = []
+        self.held.append(snapshots)
+        reads: dict[int, set[str]] = {}
+
+        def snapshot(i: int) -> None:
+            value, target = pending[i]
+            copy = self.materialize(value, copy=True)
+            snapshots.append(copy)
+            pending[i] = copy, target
+            reads[i] = set()
+
+        # (Values in registers have owners of their own.)
+        shared = self.warp_producer_recorder is None and not self.snapshot_shapes
+        for i, (value, target) in pending.items():
+            reads[i] = self.referenced_buffers([value]) & destinations
+            if id(value) in self.local_logical_sizes:
+                reads[i] = set()
+            elif shared and self.replaces_elements(value, target):
+                reads[i].discard(cast("str", target.storage))
+            elif reads[i] and (not shared or target.storage in reads[i]):
+                snapshot(i)
+        while pending:
+            wanted = {name: i for i, names in reads.items() for name in names}
+            ready = next(
+                (i for i, (_, to) in pending.items() if to.storage not in wanted), None
+            )
+            if ready is None:
+                # Each carry has a reader: going from one to the next ends in a circle.
+                seen: set[int] = set()
+                i = next(iter(pending))
+                while i not in seen:
+                    seen.add(i)
+                    i = wanted[cast("str", pending[i][1].storage)]
+                snapshot(i)
+                continue
+            self.copy(*pending.pop(ready))
+            del reads[ready]
+        self.held.pop()
+
+    def replaces_elements(self, value: Fragment, target: Fragment) -> bool:
+        """Whether each element of ``value`` reads its own element of ``target`` and no
+        other: one thread does both."""
+        if value.tile_reads is None or value.shape != target.shape:
+            return False
+        own = broadcast_reads((target,), len(target.shape))
+        if own != {read for read in value.tile_reads if read.tile == target.storage}:
+            return False
+        if not target.shape:
+            return True
+        # ``tile_reads`` leaves out the one element that a 0-d operand reads.
+        operands, seen = [value], set()
+        while operands:
+            operand = operands.pop()
+            if id(operand) in seen:
+                continue
+            seen.add(id(operand))
+            if not operand.shape and target.storage in self.referenced_buffers(
+                [operand]
+            ):
+                return False
+            operands.extend(operand.dependencies)
+        return True
 
     def resident_while(self, node: Node, values: dict[Node, object]) -> list[Fragment]:
         from .gather_domains import loop_domain_facts
@@ -962,6 +1025,7 @@ class FragmentControlFlow(FragmentContext):
             self.synchronize()
         incoming_pending = self.pending_local_atomics.copy()
         branches: list[list[ast.AST]] = []
+        arms: list[list[Fragment]] = [[], []]
         for side in range(2):
             if composed_tree is not None:
                 self.pending_local_atomics = incoming_pending.copy()
@@ -998,6 +1062,7 @@ class FragmentControlFlow(FragmentContext):
                     )
                     assert isinstance(source, Fragment)
                     self.copy(source, target)
+                    arms[side].append(source)
                 self.held.pop()
             branches.append(body or [ast.Pass()])
         statement = statement_from_string(f"if {test}:\n    pass")
@@ -1012,4 +1077,5 @@ class FragmentControlFlow(FragmentContext):
         self.held.pop()
         if local_inputs is not None:
             self.held.pop()
+        merged = self.with_common_lengths(node, merged, arms)
         return [*merged, *merged]

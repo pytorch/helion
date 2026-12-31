@@ -44,6 +44,8 @@ from .results import block_medians
 from .results import block_stats
 from .results import cell_key
 from .results import write_reports
+from .timing import NOISE_MULTIPLIER as NOISE_MULTIPLIER
+from .timing import ratio_spread as ratio_spread
 
 if TYPE_CHECKING:
     from types import ModuleType
@@ -53,8 +55,6 @@ if TYPE_CHECKING:
     from .providers import Bound
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-# A change is real when it exceeds this multiple of the calibrated noise.
-NOISE_MULTIPLIER = 2.0
 # Steps that belong to the whole cell rather than to one provider; a process
 # death in one of them ends the cell instead of being retried.
 CELL_STEPS = ("setup", "sync_floor")
@@ -787,11 +787,6 @@ def calibrate(
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(calibration, indent=1))
     return calibration
-
-
-def ratio_spread(ratios: list[float]) -> float:
-    """The largest relative deviation of one block's ratio from 1."""
-    return max(*ratios, 1 / min(ratios)) - 1
 
 
 def load_calibration(env: dict[str, Any]) -> dict[str, Any] | None:

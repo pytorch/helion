@@ -2290,6 +2290,8 @@ def optional_fragments(
         or state.grouped_row_union_paired_clc_eligible
         or state.dual_b_count > 1
         or state.row_reduction_aux_rides_required
+        # only the TMA store addresses a view/permute
+        or state.matmul_radix_store is not None
     )
     fragments[TCGEN05_C_STORE_MODE_CONFIG_KEY] = EnumFragment(
         (TCGEN05_C_STORE_MODE_NORMAL, TCGEN05_C_STORE_MODE_DIRECT)
@@ -2299,18 +2301,31 @@ def optional_fragments(
         if for_search and direct_store_inert
         else None,
     )
-    # Validation admits every aligned width; search admits the proved ones.
+    # Validation admits every aligned width. On SM107 the wave model may
+    # seed different widths or no swap at all as M changes. Keep both
+    # coordinates in the same autotune_multi layout across shapes, even
+    # where the dense proof declines. Only seeds propose the aligned pair;
+    # _normalize_dense_aligned_n checks it against each binding's facts.
     if not for_search:
         fragments[TILE_N_KEY] = EnumFragment((0, *ALL_ALIGNED_N_CHOICES))
         fragments[SWAP_AB_KEY] = EnumFragment((False, True))
-    elif all_aligned_widths or (
-        all_aligned_widths := facts.region_all_aligned_n_widths(state)
-    ):
-        # (a merged launch of independent roots reads its ring depth from
-        # ``tcgen05_region_ab_stages``, which its widths leave alone)
-        fragments[TILE_N_KEY] = EnumFragment((0, *all_aligned_widths))
-    if for_search and (swapped_aligned_widths or dense_swap_ab_search_enabled(state)):
-        fragments[SWAP_AB_KEY] = EnumFragment((False, True))
+    elif state.config_spec.target_device_capability == (10, 7):
+        fragments[TILE_N_KEY] = EnumFragment(
+            (0, *ALL_ALIGNED_N_CHOICES), search_choices=(0,)
+        )
+        fragments[SWAP_AB_KEY] = EnumFragment(
+            (False, True),
+            search_choices=None if dense_swap_ab_search_enabled(state) else (False,),
+        )
+    else:
+        if all_aligned_widths or (
+            all_aligned_widths := facts.region_all_aligned_n_widths(state)
+        ):
+            # A merged launch of independent roots reads its ring depth from
+            # ``tcgen05_region_ab_stages``, which its widths leave alone.
+            fragments[TILE_N_KEY] = EnumFragment((0, *all_aligned_widths))
+        if swapped_aligned_widths or dense_swap_ab_search_enabled(state):
+            fragments[SWAP_AB_KEY] = EnumFragment((False, True))
     # The register-MMA GEMM family and its warp count are searched only
     # where the plan admitted the family (``warp_mma_admitted``); every
     # tcgen05-enabled kernel validates the keys so an explicit request on
@@ -3049,6 +3064,19 @@ def grouped_mn_search_widths(state: CuteTcgen05Config) -> tuple[int, ...]:
     )
 
 
+def sm107_grouped_seeds_only(state: CuteTcgen05Config) -> bool:
+    """SM107 offers grouped seeds without opening a worklist search.
+
+    Use the same gate as the physical K field. A different stride of the
+    live offsets can cost a bind its seed without changing the fields that
+    autotune_multi needs to exchange between binds.
+    """
+    return (
+        state.config_spec.target_device_capability == (10, 7)
+        and state.grouped_ab_k_fusion_supported
+    )
+
+
 def flat_fields(
     state: CuteTcgen05Config,
 ) -> dict[str, BlockIdSequence[Any] | ConfigSpecFragment]:
@@ -3090,8 +3118,18 @@ def flat_fields(
             search_choices=fragment.search_choices or fragment.choices,
             original=fragment,
         )
+    grouped_seeds = seeds
+    if sm107_grouped_seeds_only(state):
+        grouped_seeds = []
+        fields[TCGEN05_GROUPED_MODE_CONFIG_KEY] = EnumFragment(
+            (None, TCGEN05_GROUPED_MODE_WORKLIST_NM), search_choices=(None,)
+        )
+        fields[TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY] = EnumFragment(
+            (None, TCGEN05_GROUPED_WORKLIST_MEDIUM_SOURCE_M_TILE),
+            search_choices=(None,),
+        )
     modes = _compiler_seed_values(
-        seeds,
+        grouped_seeds,
         TCGEN05_GROUPED_MODE_CONFIG_KEY,
         str,
         lambda value: value in TCGEN05_GROUPED_MODES,
@@ -3236,7 +3274,7 @@ def flat_fields(
             )
         )
     source_m_tiles = _compiler_seed_values(
-        seeds,
+        grouped_seeds,
         TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY,
         int,
         lambda value: value in TCGEN05_GROUPED_WORKLIST_DEVICE_SOURCE_M_TILE_CHOICES,

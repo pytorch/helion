@@ -16,6 +16,8 @@ from helion.autotuner.config_spec import ConfigSpec
 from helion.autotuner.config_spec import NumThreadsSpec
 from helion.autotuner.config_spec import ReductionLoopSpec
 from helion.autotuner.external import UserConfigSpec
+from helion.autotuner.external import _ExternalKernelAdapter
+from helion.autotuner.external import create_user_config_spec
 from helion.autotuner.llm.configs import describe_fragment
 from helion.autotuner.llm.feedback import format_config_for_prompt
 from helion.autotuner.llm.prompting import build_initial_prompt
@@ -138,6 +140,75 @@ def test_flash_guidance_uses_available_knobs_and_fixed_tiles(
     else:
         assert "About two thirds" in refinement
         assert "Recent rounds had many failures" not in refinement
+
+
+def test_initial_prompt_uses_the_bound_devices_grid_budget() -> None:
+    spec = _generic_config_spec("triton")
+    kernel = SimpleNamespace(
+        config_spec=spec,
+        settings=Settings(backend="triton"),
+        env=SimpleNamespace(device=torch.device("cpu")),
+    )
+    args = (torch.empty(1024, 64), torch.empty(64, 2176))
+    # 16 * 34 blocks clear the four-waves threshold on only one device.
+    with (
+        patch(
+            "helion.autotuner.llm.workload.num_compute_units",
+            side_effect=AssertionError,
+        ),
+        patch(
+            "helion.autotuner.llm.prompting.detect_workload_traits",
+            return_value=frozenset({"matmul"}),
+        ),
+    ):
+        for units in (128, 148):
+            with patch.object(ConfigSpec, "grid_compute_units", return_value=units):
+                prompt = build_initial_prompt(
+                    kernel=kernel,
+                    args=args,
+                    config_spec=spec,
+                    configs_per_round=4,
+                    compile_timeout_s=60,
+                )
+            assert f"Compute units (SMs): {units}" in prompt
+            assert "Matmul-like:" in prompt
+            assert ("Problem large enough for persistent kernels" in prompt) is (
+                units == 128
+            )
+
+
+def test_external_prompt_uses_the_adapters_target_device() -> None:
+    spec = create_user_config_spec({})
+    args = (torch.empty(1024, 64), torch.empty(64, 2176))
+    target = torch.device("cuda", 1)
+    kernel = _ExternalKernelAdapter(
+        spec, lambda config: lambda: None, args, device=target
+    )
+    with (
+        patch.object(spec, "_grid_device", torch.device("cuda", 0)),
+        patch.object(torch.cuda, "is_available", return_value=True),
+        patch.object(torch.cuda, "device_count", return_value=2),
+        patch.object(torch.cuda, "get_device_properties", side_effect=RuntimeError),
+        patch("helion.autotuner.llm.workload.get_device_name", return_value="target"),
+        patch(
+            "helion.autotuner.config_spec.device_num_sm",
+            side_effect=lambda device: 148 if device == target else 128,
+        ),
+        patch(
+            "helion.autotuner.llm.prompting.detect_workload_traits",
+            return_value=frozenset({"matmul"}),
+        ),
+    ):
+        prompt = build_initial_prompt(
+            kernel=kernel,
+            args=args,
+            config_spec=spec,
+            configs_per_round=4,
+            compile_timeout_s=60,
+        )
+    assert "Compute units (SMs): 148" in prompt
+    assert "Matmul-like:" in prompt
+    assert "Problem large enough for persistent kernels" not in prompt
 
 
 def test_initial_flash_prompt_preserves_defaults_and_compiler_seeds() -> None:

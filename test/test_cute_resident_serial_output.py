@@ -21,10 +21,12 @@ from helion._compiler.cute.autotune.heuristics.cute_resident_reductions import (
 )
 from helion._compiler.cute.resident_reductions import _packed_terminal_body
 from helion._compiler.cute.resident_reductions import _terminal_output_product
+from helion._testing import cpu_render_target
 from helion._testing.cute_resident_reductions import _namespace
 from helion._testing.cute_resident_reductions import _rewrite
 from helion._testing.cute_resident_reductions import _run_pipeline
 from helion._testing.cute_resident_reductions import _source
+from helion._testing.placed_rows import placed_rows
 from helion.autotuner.compiler_coverage import append_compiler_coverage
 from helion.autotuner.config_generation import ConfigGeneration
 
@@ -32,6 +34,7 @@ pytestmark = pytest.mark.cpu_only
 
 ROW = "cute_reduction_row_schedule"
 PACK = "cute_reduction_pack_output"
+SCHEDULE = "cute_reduction_schedule"
 
 
 def _carrier(bound):
@@ -99,9 +102,12 @@ def test_full_population_reaches_coupled_carrier_and_preserves_old_seed_prefix(
         assert spec.compiler_seed_configs[: len(old)] == old
         assert spec.compiler_default_config == old_default
         appended = spec.compiler_seed_configs[len(old) :]
+        # RMS ends in a subtraction.  Packing an earlier product would expand this
+        # terminal-only transformation's arithmetic scope, so it has no packed seed.
+        packed = [("serial_deferred", True)] if kind == "layer" else []
         assert [
             (config[ROW], config.config.get(PACK, False)) for config in appended
-        ] == [("serial", False), ("serial_deferred", False), ("serial_deferred", True)]
+        ] == [("serial", False), ("serial_deferred", False), *packed]
         generation = ConfigGeneration(spec)
         base = generation.random_population_flat(100)
         population, outcomes = append_compiler_coverage(
@@ -116,15 +122,44 @@ def test_full_population_reaches_coupled_carrier_and_preserves_old_seed_prefix(
             outcome.outcome in ("added", "already_present") for outcome in outcomes
         )
     for config in appended:
-        if kind == "rms" and config.config.get(PACK):
-            # RMS ends in a subtraction. Packing an earlier product would
-            # expand this terminal-only transformation's arithmetic scope.
-            with pytest.raises(helion.exc.BackendUnsupported):
-                bound.to_code(config)
-        else:
-            assert "_cute_resident_sums_disjoint" in bound.to_code(config)
+        assert "_cute_resident_sums_disjoint" in bound.to_code(config)
     if kind == "layer":
         assert "mul_packed_f32x2" in bound.to_code(appended[-1])
+    else:
+        with pytest.raises(helion.exc.BackendUnsupported):
+            bound.to_code(helion.Config.from_dict(appended[-1].config | {PACK: True}))
+
+
+@pytest.mark.parametrize(
+    "kind,columns,dtype",
+    (
+        ("layer", 4096, torch.bfloat16),
+        # RMS ends in no product, and the stages hold no six rows of 8192 fp32 values.
+        ("rms", 4096, torch.bfloat16),
+        ("rms", 8192, torch.float32),
+        ("placed", 4096, torch.float32),
+    ),
+)
+def test_random_configs_keep_the_modes_that_no_seed_shows(kind, columns, dtype):
+    with cpu_render_target(reduction_smem_budget_bytes=232_448):
+        if kind == "placed":
+            bound = helion.kernel(
+                placed_rows,
+                backend="cute",
+                static_shapes=True,
+                autotune_effort="none",
+                ignore_warnings=[helion.exc.TensorOperationInWrapper],
+            ).bind((torch.empty(64, 8, columns, dtype=dtype),))
+        else:
+            bound, _args = _bind(256, columns, kind=kind, dtype=dtype)
+        spec = bound.config_spec
+        view = spec.create_config_generation().initial_population_view()
+        configs = [view.unflatten(flat) for flat in view.random_population_flat(100)]
+    assert any(config[SCHEDULE] == "pipelined" for config in configs)
+    for key, default in ((ROW, "batched"), (PACK, False)):
+        shown = {seed.config.get(key, default) for seed in spec.compiler_seed_configs}
+        drawn = {config.config.get(key, default) for config in configs}
+        assert drawn <= shown | {default}, (key, drawn)
 
 
 def test_default_modes_are_omitted_and_do_not_change_generated_source():
@@ -172,19 +207,20 @@ def test_default_modes_are_omitted_and_do_not_change_generated_source():
 def test_terminal_matcher_rejects_changed_math_extra_uses_and_narrow_products():
     source = "result = left * right\ncast = cutlass.BFloat16(result)\n(out.iterator + column).store(cast)"
     types = dict.fromkeys(("left", "right", "result"), "cutlass.Float32")
-    assert _terminal_output_product(ast.parse(source).body, types, {}) == "result"
+    body = ast.parse(source).body
+    assert _terminal_output_product(body, set(), types, {}) == "result"
+    # Not a value that the rows carry, nor a cast of the product that they do.
+    for carry in ("result", "cast"):
+        assert _terminal_output_product(body, {carry}, types, {}) is None
     for wrong in (
         source.replace("left * right", "left + right"),
         source.replace("cast =", "extra = result + left\ncast ="),
         source.replace("cast = cutlass.BFloat16(result)", "cast = result + right"),
     ):
-        assert _terminal_output_product(ast.parse(wrong).body, types, {}) is None
-    assert (
-        _terminal_output_product(
-            ast.parse(source).body, types | {"left": "cutlass.BFloat16"}, {}
-        )
-        is None
-    )
+        wrong_body = ast.parse(wrong).body
+        assert _terminal_output_product(wrong_body, set(), types, {}) is None
+    narrow = types | {"left": "cutlass.BFloat16"}
+    assert _terminal_output_product(body, set(), narrow, {}) is None
 
 
 class _Term:

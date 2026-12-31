@@ -21,6 +21,7 @@ from helion._testing import skipUnlessGluon
 from helion._testing.dot_scaled import decode_e2m1
 from helion._testing.dot_scaled import with_sign_bits
 from helion._testing.gluon_kernels import dot_mm
+from helion._testing.gluon_kernels import half_mm
 from helion._testing.gluon_kernels import nvfp4_mm
 from helion._testing.gluon_kernels import paired_attention
 from helion._testing.gluon_kernels import panel_mm
@@ -602,6 +603,31 @@ class TestGluon(TestCase):
         out = torch.zeros(64, 64, device=DEVICE)
         code_and_output(mm_add, (x, y, out), block_sizes=[4, 8, 128], num_warps=2)
         torch.testing.assert_close(out, x.float() @ y.float(), rtol=1e-2, atol=1e-1)
+
+    def test_a_batch_of_matrices_by_a_column(self) -> None:
+        # Four matrices in each warp.
+        @helion.kernel(
+            backend="gluon",
+            static_shapes=True,
+            config=helion.Config(block_sizes=[16], num_warps=4),
+        )
+        def product(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
+            for h in hl.tile(a.size(0)):
+                out[h, :, :] = torch.bmm(a[h, :, :], b[h, :, :])
+
+        a = torch.randint(-3, 4, (32, 16, 32), device=DEVICE).float()
+        b = torch.randint(-3, 4, (32, 32, 1), device=DEVICE).float()
+        out = torch.full((32, 16, 1), -1.0, device=DEVICE)
+        product(a, b, out)
+        self.assertTrue(torch.equal(out, a @ b))
+
+    def test_an_fp16_accumulator_is_added_up_in_fp32(self) -> None:
+        # In fp16 the sum over the first K tile, 65552, is infinite.
+        x = torch.full((64, 128), 256.0, device=DEVICE, dtype=torch.float16)
+        y = torch.zeros(128, 64, device=DEVICE, dtype=torch.float16)
+        y[0], y[1], y[-1] = 256, 0.0625, -256
+        _, out = code_and_output(half_mm, (x, y), block_sizes=[64, 64, 32])
+        self.assertTrue(torch.equal(out, torch.full_like(out, 16)))
 
     def test_load_read_once(self) -> None:
         # A small tile's load stays one load: its second use does not re-read

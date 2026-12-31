@@ -13,7 +13,10 @@ from .epilogue_fanout import prove_paired_fanout
 from .pipeline_smem import has_other_store
 from .state import cute_env_state
 from .tcgen05_constants import TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES
+from .tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_M
+from .tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_N
 from .tcgen05_constants import TCGEN05_TWO_CTA_MAX_K_TILES
+from .tcgen05_constants import TCGEN05_WHOLE_K_TILE_MIN
 from .tcgen05_constants import tcgen05_role_local_schedule
 
 if TYPE_CHECKING:
@@ -263,6 +266,38 @@ def _tensor_is_loaded(graphs: Sequence[GraphInfo], tensor: torch.Tensor) -> bool
     )
 
 
+def _sm107_dense_pair(gemm: NativeGemm) -> bool:
+    """The plain BF16 pair whose search can also tile the transposed product.
+
+    On SM107 a physical width of 224 can fill the last wave better than 256.
+    Require whole tiles in the original orientation. The aligned-N planner
+    separately proves the clipped edge of each physical tile it proposes.
+    """
+    facts = prove_full_tile_schedule_facts(gemm, output_dtypes=(torch.bfloat16,))
+    return (
+        facts is not None
+        and facts.dtype == torch.bfloat16
+        and gemm.owns_output_ring
+        and not gemm.chain.steps
+        and not gemm.row_reduction_partials
+        and gemm.candidate.k_parts is None
+        and facts.lhs_k_major
+        and not facts.rhs_k_major
+        and not gemm.candidate.output_column_major
+        and tuple(gemm.output.shape) == facts.shape[:2]
+        and full_tile_schedule_supported(
+            facts,
+            (
+                TCGEN05_TWO_CTA_BLOCK_M,
+                TCGEN05_TWO_CTA_BLOCK_N,
+                TCGEN05_WHOLE_K_TILE_MIN,
+            ),
+            cluster_m=2,
+            cluster_n=1,
+        )
+    )
+
+
 def analyze_native_gemm(
     env: CompileEnvironment, device_ir: DeviceIR
 ) -> NativeGemm | None:
@@ -279,10 +314,19 @@ def analyze_native_gemm(
     is_row_stats_fission = isinstance(fission, MaterializedFissionPlan) and bool(
         fission.row_stats_region_indices
     )
+    capability = env.config_spec.target_device_capability
     if (
         not state.search_enabled
         or device_ir.host_function is None
-        or env.config_spec.target_device_capability not in ((10, 0), (10, 3))
+        or capability not in ((10, 0), (10, 3), (10, 7))
+        or (
+            capability == (10, 7)
+            and (
+                fission is not None
+                or not env.settings.static_shapes
+                or state.matmul_input_dtype != torch.bfloat16
+            )
+        )
         or shape is None
         or any(type(value) is not int or value <= 0 for value in shape)
         or axes is None
@@ -306,7 +350,7 @@ def analyze_native_gemm(
             return None
         target_graphs = device_ir.graphs
         owns_output_ring = fission is None
-    return _analyze_native_gemm_in(
+    gemm = _analyze_native_gemm_in(
         env,
         device_ir,
         target_graphs,
@@ -315,6 +359,9 @@ def analyze_native_gemm(
         owns_output_ring=owns_output_ring,
         allow_swapped_grid=is_row_stats_fission,
     )
+    if capability == (10, 7) and gemm is not None and not _sm107_dense_pair(gemm):
+        return None
+    return gemm
 
 
 def analyze_region_native_gemm(

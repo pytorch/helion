@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import itertools
+import math
 import re
 
 import pytest
@@ -22,6 +23,7 @@ from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_fragment_index_domains import dot_then_reduce
 from helion._testing.cute_fragment_index_domains import indexed_gemm
 from helion._testing.cute_fragment_index_domains import reshaped_dot_then_max
+from helion._testing.cute_fragment_simulator import simulate_independent_fragment
 import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
@@ -301,6 +303,43 @@ def test_broadcast_axis_alias_cannot_replace_a_real_variable(monkeypatch) -> Non
         ) == (bound == 1)
 
 
+def test_reduction_ownership_keeps_the_external_bound() -> None:
+    source = Fragment(
+        (8, 4),
+        torch.float32,
+        lambda _: "0",
+        logical_domain=lambda c: (f"{c[0]} < limit",),
+    )
+    domain = fragment_domain.reduction_output_domain(
+        source.domain, source.shape, [1], axes=("r", "k"), keepdim=False
+    )
+    assert domain is not None
+    (term,) = domain(("row",))
+    assert term.coordinates == {"row", "limit"}
+
+
+def test_unproved_projection_searches_one_common_coordinate() -> None:
+    clauses = ("k < length", "(row + k) % 5 < 2", "k >= row")
+    projected = fragment_domain.project_or_search(
+        ownership_terms(clauses), {"row": 8, "k": 8}, "k"
+    )
+    for length, row in itertools.product((0, 3, 8), range(8)):
+        expected = length == 0 or any(
+            (row + k) % 5 < 2 and k >= row for k in range(length)
+        )
+        names = {
+            "length": length,
+            "row": row,
+            "range": range,
+            "any": any,
+            "__builtins__": {},
+        }
+        assert (
+            all(eval(render_ownership(term), names) for term in projected) == expected
+        )
+        assert all("k" not in term.coordinates for term in projected)
+
+
 @pytest.mark.parametrize(
     "clauses",
     [
@@ -359,7 +398,7 @@ def test_empty_k_does_not_turn_a_mixed_domain_into_an_output_veto() -> None:
 
 
 @pytest.mark.parametrize("half_mma", [False, True])
-def test_reshaped_dot_projects_the_flat_logical_bound(half_mma) -> None:
+def test_reshaped_dot_projects_the_logical_row_bound(half_mma) -> None:
     bound = cpu_bind(
         reshaped_dot_then_max,
         (
@@ -380,12 +419,12 @@ def test_reshaped_dot_projects_the_flat_logical_bound(half_mma) -> None:
         and isinstance(node.target, ast.Name)
         and node.target.id.startswith("fragment_reduce_index")
     ]
+    # The 56 live elements form seven complete rows of eight.
     assert any(
         isinstance(node, ast.Compare)
-        and any(
-            isinstance(value, ast.Constant) and value.value == 56
-            for value in node.comparators
-        )
+        and isinstance(node.ops[0], ast.Lt)
+        and isinstance(node.comparators[0], ast.Constant)
+        and node.comparators[0].value == 7
         for loop in loops
         for node in ast.walk(loop)
     )
@@ -496,3 +535,96 @@ def test_literal_fragment_row_addresses_match_positive_coordinates(slab, indirec
             exc.InvalidConfig, match="requires a complete fragment root"
         ):
             source(-3, 0)
+
+
+def test_view_reads_the_element_of_its_source() -> None:
+    shapes = [
+        shape
+        for rank in range(4)
+        for shape in itertools.product((1, 2, 3, 4, 6, 8, 12, 24), repeat=rank)
+        if math.prod(shape) in (1, 6, 24)
+    ]
+    for source, view in itertools.product(shapes, shapes):
+        if math.prod(source) != math.prod(view):
+            continue
+        values = torch.arange(math.prod(source)).reshape(source)
+        names = tuple(f"i{dim}" for dim in range(len(view)))
+        mapped = FragmentContext.source_coordinates(names, view, source)
+        at = compile(
+            f"values[({''.join(f'{index}, ' for index in mapped)})]", "", "eval"
+        )
+        for indices in itertools.product(*map(range, view)):
+            read = eval(
+                at, {"values": values, **dict(zip(names, indices, strict=True))}
+            )
+            assert read == values.reshape(view)[indices], (source, view, mapped)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _sums_of_parts(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0), 4], dtype=x.dtype, device=x.device)
+    for row in hl.tile(x.size(0)):
+        out[row, :] = x[row, :].reshape(row.block_size, 4, 16).sum(-1)
+    return out
+
+
+@skipIfRefEager("inspects the generated index")
+def test_view_divides_no_sum_of_coordinates() -> None:
+    # The view splits the columns and keeps the rows.  Were both computed from one
+    # index for the whole tile, ``flat = i * 64 + j * 16 + k``, the loop over ``k``
+    # would hold ``flat // 64 % 2`` and compare and select for the sign of ``flat``.
+    x = torch.randint(-8, 9, (6, 64), generator=torch.Generator().manual_seed(0))
+    x = x.to(torch.float32)
+    code = cpu_bind(_sums_of_parts, (x,)).to_code(
+        helion.Config(block_sizes=[2], reduction_loops=[None])
+    )
+    (loop,) = [
+        node
+        for node in ast.walk(ast.parse(code))
+        if isinstance(node, ast.For)
+        and ast.unparse(node.target) == "fragment_reduce_index"
+    ]
+    local = {
+        node.targets[0].id: node.value
+        for node in loop.body
+        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+    }
+
+    class Inline(ast.NodeTransformer):
+        def visit_Name(self, node: ast.Name) -> ast.expr:
+            return self.visit(local[node.id]) if node.id in local else node
+
+    (load,) = [node for node in ast.walk(loop) if isinstance(node, ast.Subscript)]
+    quotients = [
+        node
+        for node in ast.walk(Inline().visit(load.slice))
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.FloorDiv, ast.Mod))
+    ]
+    assert quotients
+    for quotient in quotients:
+        assert not any(isinstance(node, ast.Add) for node in ast.walk(quotient))
+    actual = torch.full((6, 4), -9.0)
+    simulate_independent_fragment(code, {"x": x}, {"out": actual}, 3)
+    torch.testing.assert_close(actual, x.reshape(6, 4, 16).sum(-1), rtol=0, atol=0)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _largest_of_products(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0), x.size(1)], device=x.device)
+    for batch in hl.grid(x.size(0)):
+        product = hl.dot(x[batch, :, :].unsqueeze(0), y[batch, :, :].unsqueeze(0))
+        out[batch, :] = product.amax(-1).squeeze(0)
+    return out
+
+
+@skipIfRefEager("renders code only")
+def test_view_of_an_empty_tile_passes_its_dims_through() -> None:
+    # Which elements a dot owns is read from these coordinates.  With a zero
+    # divisor in them a tile without rows was refused: "mixed fragment ownership is
+    # not bounded affine".
+    names = ("a", "b", "c")
+    assert FragmentContext.source_coordinates(names, (1, 0, 16), (0, 16)) == ("b", "c")
+    assert FragmentContext.source_coordinates(names, (1, 8, 0), (8, 0)) == ("b", "c")
+    args = (torch.zeros(2, 0, 16), torch.zeros(2, 16, 8))
+    bound = cpu_bind(_largest_of_products, args)
+    assert "SmemAllocator" in bound.to_code(bound.config_spec.default_config())

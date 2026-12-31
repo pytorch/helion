@@ -499,6 +499,7 @@ def test_thread_tiles_cover_the_innermost_tile_and_thread_the_outermost(
     assert "for lane" not in code
 
 
+@pytest.mark.usefixtures("seeds_by_structure")
 def test_literal_tiles_keep_their_threads() -> None:
     """Kernels the pointwise heuristic seeds nothing for.  A block of one
     row and a width of both bounds is one tile; a literal tile between two
@@ -649,6 +650,7 @@ def test_a_tile_loop_inside_the_grid_takes_no_thread_tile() -> None:
         )
 
 
+@pytest.mark.usefixtures("seeds_by_structure")
 def test_two_atomics_commute() -> None:
     """The lowering runs two atomics of one tensor in a lane loop and refuses
     an atomic beside a store of it.  Neither kernel is a pointwise one, so

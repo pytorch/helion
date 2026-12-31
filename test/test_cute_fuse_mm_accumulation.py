@@ -227,8 +227,10 @@ def test_aot_source_uses_half_mma_with_fp32_accumulator(
         dot_precision="ieee",
     )
     with cpu_target():
+        # As written: the pass for plain products would give it an ``hl.dot``.
         bound = kernel._bind_isolated(
-            (torch.empty((m, k), dtype=dtype), torch.empty((k, n), dtype=dtype))
+            (torch.empty((m, k), dtype=dtype), torch.empty((k, n), dtype=dtype)),
+            rewrite_ast=False,
         )
         assert bound.env.config_spec.tcgen05.search_enabled
         assert bound.host_function is not None
@@ -323,11 +325,13 @@ def test_mma_proof_keeps_cast_and_mask_semantics(change: str) -> None:
         autotune_effort="none",
     )
     with cpu_target():
+        # As written: the pass for plain products would give it an ``hl.dot``.
         bound = kernel._bind_isolated(
             (
                 torch.empty((64, 64), dtype=torch.bfloat16),
                 torch.empty((64, 32), dtype=torch.bfloat16),
-            )
+            ),
+            rewrite_ast=False,
         )
         assert bound.host_function is not None
         with bound.env, bound.host_function:
@@ -341,6 +345,7 @@ def test_mma_proof_keeps_cast_and_mask_semantics(change: str) -> None:
             node, candidate = candidates[0]
             conversion = candidate.lhs
             load = candidate.operands.lhs.load
+            assert conversion is not load
             graph = node.graph
             if change == "masked_load":
                 load.args = (*load.args[:2], False, None)

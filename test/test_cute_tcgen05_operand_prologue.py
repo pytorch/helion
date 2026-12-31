@@ -197,7 +197,10 @@ class TestCuteTcgen05OperandPrologueCPU(TestCase):
                     if m == 1024:  # whole tiles
                         self.assertIn("cute.gemm(", code)
                         continue
-                    self.assertIn("dot_acc = dot_acc +", code)
+                    if heads:
+                        self.assertIn("dot_acc = dot_acc +", code)
+                    else:  # the register MMA stores rows at computed indices
+                        self.assertIn("helion_mma_dag_tma", code)
                     code = bound.to_code(spec.autotune_reference_config())
                     self.assertIn("dot_acc = dot_acc +", code)
 
@@ -1660,7 +1663,9 @@ class TestCuteTcgen05OperandPrologueCPU(TestCase):
             sc = torch.empty((256,), dtype=torch.bfloat16)
             ex = torch.empty((256, 256), dtype=torch.bfloat16)
             bk_sh = cpu_bind(_shared_mn_two_loops, (a, b, sc, ex))
-            self.assertTrue(bk_sh.config_spec.tcgen05.prologue_active)
+            # The search does not offer it: no tcgen05 config has elements for
+            # red[tm, tk2] beside the matmul.
+            self.assertFalse(bk_sh.config_spec.tcgen05.search_enabled)
             dir_sh = bk_sh.host_function.device_ir
             with bk_sh._env, bk_sh.host_function:
                 addmms = [
@@ -2300,7 +2305,9 @@ class TestCuteTcgen05OperandPrologueCPU(TestCase):
             self.assertNotIn("prologue_raw_full_mbar", mr_code)
 
             # 6c. Single-root kernel with a rolled root reduction (two RootGraphInfo
-            # descriptors after build_codegen_graphs) keeps the operand prologue.
+            # descriptors after build_codegen_graphs) keeps the operand prologue of
+            # its candidate.  The search does not offer it: no tcgen05 config has
+            # rows for row_sum[tm] = rs beside the matmul.
             @helion.kernel(static_shapes=True, backend="cute")
             def _rolled_root_relu(
                 x: torch.Tensor, w: torch.Tensor, aux: torch.Tensor
@@ -2326,8 +2333,11 @@ class TestCuteTcgen05OperandPrologueCPU(TestCase):
                     torch.empty((512, 2048), dtype=bf),
                 ),
             )
-            self.assertTrue(bk_rr.config_spec.tcgen05.prologue_active)
+            self.assertFalse(bk_rr.config_spec.tcgen05.search_enabled)
             self.assertFalse(bk_rr.config_spec.tcgen05.multi_root_kernel)
+            self.assertNotIn(
+                "cute.gemm(", bk_rr.to_code(bk_rr.config_spec.default_config())
+            )
             with bk_rr.env, bk_rr.host_function:
                 rolled_graphs = bk_rr.host_function.device_ir.build_codegen_graphs(
                     helion.Config(

@@ -8,21 +8,22 @@ from __future__ import annotations
 import operator
 from typing import TYPE_CHECKING
 from typing import Any
+from typing import cast
 
 import sympy
 import torch
 from torch._inductor import config as inductor_config
 from torch._inductor import ir
 from torch._inductor.lowering import lowerings
-from torch._inductor.lowering import make_pointwise
 from torch._inductor.lowering import user_lowerings
 from torch._inductor.virtualized import V
-from torch._inductor.virtualized import ops
 
 from .. import config as helion_config
 from ..choices import HelionChoices
 from ..fx_passes.cat_reductions import STORAGE_OPS
 from ..fx_passes.cat_reductions import UNMARKED_VIEWS
+from ..fx_passes.explicit_casts import round_to
+from .strided_inputs import AS_STRIDED
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -54,8 +55,8 @@ def _returns_alias(
 
 
 def _read_past(node: torch.fx.Node) -> bool:
-    """Whether something can read the storage behind `node`, a slice of the
-    padded product, past it into the pad: the graph's output, an op other
+    """Whether something can read the storage behind the slices of `node`, the
+    padded product, past them into the pad: the graph's output, an op other
     than ATen's or prims' (a custom or higher-order op), or one that addresses
     storage (an as_strided), reached through `node` or views of it."""
     views = [node]
@@ -130,7 +131,8 @@ def _zero_pad_source(
     """(source, pad, read_past) where operand `operand` (0: mat1, 1: mat2) of
     the aten.mm being lowered is a zero pad of only the end of its M (mat1) or
     N (mat2) by `pad` elements, as pad_mm writes it, mm(a, constant_pad_nd(b,
-    [0, 1]))[:, :197951], and every reader of the product slices the pad off;
+    [0, 1]))[:, :197951], and every reader of the product slices the pad off or is
+    an as_strided();
     read_past says whether something can read past the slices (_read_past()).
     The source must be a graph input or a value still live at the mm (not an
     in-graph view, such as a Linear's w.t(), that only the pad reads), not
@@ -161,8 +163,10 @@ def _zero_pad_source(
     if not isinstance(padded, (int, sympy.Integer)):
         return None  # a dynamic M or N, as static_layout() declines
     size = int(padded)
+    # (take_as_strided_of_values() leaves no slice ahead of an as_strided().)
     if not all(
-        _slices_keep(user, operand, size - pads[hi], size) for user in node.users
+        user.target in AS_STRIDED or _slices_keep(user, operand, size - pads[hi], size)
+        for user in node.users
     ):
         return None
     source = arg.args[0]
@@ -177,10 +181,10 @@ def _zero_pad_source(
     # read the source
     if not isinstance(tensor, ir.TensorBox) or _written_in_place(tensor):
         return None
-    return tensor, pads[hi], any(_read_past(user) for user in node.users)
+    return tensor, pads[hi], _read_past(node)
 
 
-def _computed_in_kernel(node: ir.IRNode) -> bool:
+def computed_in_kernel(node: ir.IRNode) -> bool:
     """Whether a kernel that reads `node` may compute it itself and hold it in
     the compute type rather than as stored: an operation not yet stored, or a
     ComputedBuffer whose kernel the reader's may fuse with. A graph input, a
@@ -190,13 +194,6 @@ def _computed_in_kernel(node: ir.IRNode) -> bool:
         return True
     storage, _ = ir.as_storage_and_layout(node, freeze=False)
     return isinstance(storage.data, ir.ComputedBuffer)
-
-
-def _rounded_to_dtype(value: ir.IRNode) -> Any:  # noqa: ANN401
-    dtype = value.get_dtype()
-    return make_pointwise(
-        lambda x: ops.to_dtype(ops.to_dtype(x, dtype, use_compute_types=False), dtype)
-    )(value)
 
 
 def _register_product(
@@ -233,7 +230,7 @@ def _register_product(
             ):
                 product = lowerings[op](mat1, mat2, *args, **kwargs)
                 if product.get_dtype() == mat1.get_dtype():
-                    return _rounded_to_dtype(product)
+                    return round_to(product, product.get_dtype())
                 return product
             return None
 
@@ -250,9 +247,9 @@ def _pad_of_product(other: ir.IRNode, operand: int, size: list[Any]) -> Any:  # 
     pad's `size`: sum_k |other| * 0, +0 or NaN where `other`'s row (column)
     holds inf or NaN. |x| * 0 keeps every term +0 or NaN, so no reduction
     order gives -0. `other` is read as the dot reads it, rounded to its dtype,
-    where the kernel may compute it in fp32 (_computed_in_kernel())."""
-    if _computed_in_kernel(other):
-        other = _rounded_to_dtype(other)
+    where the kernel may compute it in fp32 (computed_in_kernel())."""
+    if computed_in_kernel(other):
+        other = round_to(cast("ir.TensorBox", other), other.get_dtype())
     zeros = lowerings[aten.mul](lowerings[aten.abs](other), 0)
     # K is mat1's dim 1 and mat2's dim 0
     return lowerings[aten.expand](lowerings[aten.sum](zeros, [operand], True), size)

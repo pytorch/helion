@@ -117,8 +117,9 @@ def streaming_store_rendered(source: str) -> bool:
 
     The autotuner's final selection asks this of a
     finalist's rendered source (``CuteBackend.finalist_preference``):
-    ``source`` is the text ``BoundKernel.to_code`` rendered in this process,
-    or the empty string for a kernel without generated code, so it parses.
+    ``source`` is the module that the search timed, by its hash, or the text
+    that ``BoundKernel.to_code`` rendered in this process, or the empty string
+    for a kernel without generated code, so it parses.
     """
     module = ast.parse(source)
     streaming = frozenset(PACKET_FLUSH_STREAMING.values())

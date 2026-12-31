@@ -33,10 +33,13 @@ from .scalar_recipe import ROUNDED_MULTIPLY_FORMS
 from .scalar_recipe import _clone
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Mapping
     from collections.abc import Sequence
 
     from torch.fx import Node
+
+    from ..device_ir import GraphInfo
 
 _Kind = Literal["fp32", "literal"] | None
 _FLOAT_MATH_CALLS = _MATH_CALLS - {"isfinite", "isinf", "isnan"}
@@ -90,7 +93,9 @@ _VALUE_VIEWS = frozenset(
 )
 
 
-def mark_narrowed_fp32_multiplies(graph: torch.fx.Graph) -> None:
+def mark_narrowed_fp32_multiplies(
+    graph: torch.fx.Graph, get_graph: Callable[[int], GraphInfo]
+) -> None:
     """Flag FP32 products that an explicit cast rounds before more arithmetic.
 
     ``(a.float() * b.float()).to(half) - (c.float() * d.float()).to(half)``
@@ -144,7 +149,7 @@ def mark_narrowed_fp32_multiplies(graph: torch.fx.Graph) -> None:
         ):
             node.meta[FP32_MULTIPLY_ROUNDING_META_KEY] = True
             flagged.append(node)
-    narrow_exact_products(graph, flagged)
+    narrow_exact_products(graph, flagged, get_graph)
 
 
 def _upcast_source(value: object) -> Node | None:
@@ -177,7 +182,11 @@ def _product_factors(product: Node) -> tuple[object, object] | None:
     return product.args
 
 
-def narrow_exact_products(graph: torch.fx.Graph, products: Sequence[Node]) -> None:
+def narrow_exact_products(
+    graph: torch.fx.Graph,
+    products: Sequence[Node],
+    get_graph: Callable[[int], GraphInfo],
+) -> None:
     """Multiply 16-bit operands directly where that is bit-identical.
 
     For ``(a.float() * b.float()).to(a.dtype)`` with ``a`` and ``b`` of one
@@ -199,8 +208,11 @@ def narrow_exact_products(graph: torch.fx.Graph, products: Sequence[Node]) -> No
     7.8), so a bfloat16 product is rewritten only for a known target of at
     least that capability and otherwise keeps the FP32 form, which is legal
     on every CuTe target; ``mul.rn.f16`` needs only sm_53.
+
+    ``get_graph`` gives the graph of a loop or a branch.
     """
     from ..compile_environment import CompileEnvironment
+    from ..device_ir import merge_equal_values
     from ..inductor_lowering import prepare_added_node_lowering
 
     env = CompileEnvironment.current()
@@ -245,8 +257,7 @@ def narrow_exact_products(graph: torch.fx.Graph, products: Sequence[Node]) -> No
         # The graph's lowerings are already prepared: give the new node its own.
         prepare_added_node_lowering(graph, narrow)
         for user in casts:
-            user.replace_all_uses_with(narrow)
-            graph.erase_node(user)
+            merge_equal_values(narrow, user, get_graph)
         upcasts = dict.fromkeys(
             factor for factor in factors if isinstance(factor, torch.fx.Node)
         )

@@ -844,16 +844,29 @@ def _supports_maxnreg() -> bool:
     )
 
 
+def _triton_launch_backend() -> str | None:
+    if torch.version.hip is not None:
+        return "hip"
+    if torch.version.cuda is None or not triton_is_available():
+        return None
+    # The TileIR fork can select either compiler even for an explicit
+    # backend="triton" kernel. Follow JITFunction.run without initializing
+    # a driver. Newer builds can override the import-time enable_tile flag.
+    tileir = getattr(triton_jit.JITFunction, "enable_tile", False)
+    if enabled := getattr(triton_jit, "_is_tileir_enabled", None):
+        tileir = enabled(tileir)
+    return "tileir" if tileir else "cuda"
+
+
 def supported_launch_options() -> frozenset[str] | None:
     """Names of the compile options the active Triton backend accepts as
     launch keyword arguments (``num_warps``, ``maxnreg``, fbtriton's
     ``maxRegAutoWS``, ...), or ``None`` when the backend cannot be probed."""
-    # call private func we can patch in testing
-    return _supported_launch_options()
+    return _supported_launch_options(_triton_launch_backend())
 
 
 @functools.cache
-def _supported_launch_options() -> frozenset[str] | None:
+def _supported_launch_options(backend: str | None) -> frozenset[str] | None:
     import dataclasses
 
     if not triton_is_available():
@@ -861,9 +874,12 @@ def _supported_launch_options() -> frozenset[str] | None:
     options: object = None
     try:
         # The option dataclasses are plain classes: no driver initialization.
-        if torch.version.hip is not None:
+        if backend == "hip":
             from triton.backends.amd.compiler import HIPOptions as options
-        elif torch.version.cuda is not None:
+        elif backend == "tileir":
+            # pyrefly: ignore [missing-import]
+            from triton.backends.tileir.compiler import TileIROptions as options
+        elif backend == "cuda":
             from triton.backends.nvidia.compiler import CUDAOptions as options
         else:
             from triton.compiler.compiler import make_backend
@@ -958,6 +974,28 @@ def _sm100_dot_tmem_lhs_broken(device: torch.device) -> bool:
     """
     capability = target_device_capability(device)
     return capability is not None and capability[0] == 10
+
+
+def batched_dot_by_a_column_broken(device: torch.device) -> bool:
+    # call private func we can patch in testing
+    return _batched_dot_by_a_column_broken(device)
+
+
+def _batched_dot_by_a_column_broken(device: torch.device) -> bool:
+    """Whether a tensor-core ``tl.dot`` of a batch with one column mixes its matrices up.
+
+    A warp that holds several matrices keeps the results of one behind those of
+    another.  Triton's MMAv2 lowering counts how many registers a matrix takes, and
+    misses the ones that repeat its single column.  So the results of one matrix
+    overwrite those of the next.  Fixed by triton-lang/triton#12404, which Triton 3.10
+    has.  Worked around in ``emit_tl_dot_with_padding`` with the column twice.
+    """
+    return (
+        device.type == "cuda"
+        and not is_hip()
+        and triton_is_available()
+        and get_triton_version().release < (3, 10)
+    )
 
 
 @functools.cache

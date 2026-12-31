@@ -44,18 +44,10 @@ from ..source_location import SyntheticLocation
 from .reduce_call import GROUPED_SHARED_REDUCES
 from .reduce_call import ReduceCall
 from .reduce_call import int_keyword
-from .reduce_call import runtime_lane_expr
+from .reduce_call import runtime_lane_type
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
-
-# Runtime lane dump -> the ``thread_idx()[0]`` lane of the same index type.
-_X_LANE_BY_RUNTIME_DUMP = {
-    ast.dump(ast.parse(runtime_lane_expr(index_type), mode="eval").body): (
-        f"{index_type}(cute.arch.thread_idx()[0])"
-    )
-    for index_type in ("cutlass.Int32", "cutlass.Int64")
-}
 
 
 class _Finalize(ast.NodeTransformer):
@@ -121,9 +113,10 @@ class _Finalize(ast.NodeTransformer):
             and isinstance(node.targets[0], ast.Name)
         ):
             return node
-        x_lane = _X_LANE_BY_RUNTIME_DUMP.get(ast.dump(node.value))
-        if x_lane is None:
+        index_type = runtime_lane_type(node.value)
+        if index_type is None:
             return node
+        x_lane = f"{index_type}(cute.arch.thread_idx()[0])"
         self.changed = True
         # Compiler-synthesized: carries no source comment of the current
         # location.

@@ -1390,6 +1390,28 @@ def _two_output_clc_gelu(
     return pre, out
 
 
+def test_a_clc_launch_takes_one_group_of_warps() -> None:
+    # Its scheduler warp comes behind the epilogue warps, where the second group would
+    # be. The config was taken, and its launch then failed to compile: "needs the
+    # standard role-local TMA-store epilogue (... no scheduler / C-input / store warps".
+    x, w = (torch.empty(4096, 4096, dtype=torch.bfloat16) for _ in range(2))
+    bound = _two_output_clc_gelu._bind_isolated((x, w))
+    (group,) = (
+        group
+        for group in bound.config_spec.compiler_coverage_groups
+        if group.mechanism == "cute.epilogue_fanout_pair_clc"
+    )
+    clc = dict(group.witnesses[0].carrier.config, tcgen05_ab_stages=2)
+    assert clc["tcgen05_persistence_model"] == "clc_persistent"
+    normalized(bound, clc)
+    grouped = clc | {GROUPS: 2, SUBTILE: 64}
+    with pytest.raises(InvalidConfig, match="scheduler warp of a CLC launch"):
+        normalized(bound, clc | {GROUPS: 2})
+    repaired = normalized(bound, grouped, fix_invalid=True)
+    assert repaired[GROUPS] == 1
+    assert render(bound, normalized(bound, repaired))
+
+
 @pytest.mark.cuda
 def test_pair_fanout_clc_shared_ring_matches_torch_cuda() -> None:
     """Numeric SM100 check of the cute.epilogue_fanout_pair_clc 2x2 CLC witness."""

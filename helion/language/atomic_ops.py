@@ -73,7 +73,7 @@ def _prepare_mem_args(
                 "the value of an atomic operation (`tile.index` is its indices)"
             )
     index = Tile._prepare_index(index)
-    index = Tile._tiles_to_sizes_for_index(index)
+    index = Tile._tiles_to_sizes_for_index(index, target)
     index = normalize_index_slices(target.shape, index)
     return (target, index, *values, sem, extra_mask)
 

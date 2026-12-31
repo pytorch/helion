@@ -51,6 +51,15 @@ def _config_spec(
     return spec
 
 
+def test_flash_fragment_cache_tracks_target_capability() -> None:
+    spec = _config_spec(32, head_dim=128, dtype=torch.bfloat16)
+    key = cute_flash.FLASH_ROWMAX_KEY
+    for minor in (0, 3, 0):
+        spec.target_device_capability = (10, minor)
+        choices = _cute_flash_autotune_fragments(spec)[key].search_values()
+        assert choices == (["software", "tmem"] if minor == 3 else ["software"])
+
+
 def _fixed_config(values: dict[str, object]) -> helion.Config:
     return helion.Config.from_dict({"block_sizes": [1, 128, 128], **values})
 

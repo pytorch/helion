@@ -137,8 +137,10 @@ def call_modes_held() -> bool:
     of host_modes_trusted, which asks a mode's class and ``__dict__`` by
     their own answers.
 
-    The pre-dispatch stack is empty; every function mode is a stock
-    torch.device context whose class keeps its import-time
+    The pre-dispatch stack is empty; every function mode is an instance of
+    exactly a class of HOST_FUNCTION_MODES (the stock torch.device context,
+    or a mode of Helion's CPU codegen harness, whose hook calls no method of
+    the instance), by identity, that keeps its registered
     ``__torch_function__`` and which holds none of its own
     (``_holds_none_of_its_own``); every dispatch mode is an instance of
     exactly a class of HOST_DISPATCH_MODES, by identity, that keeps its
@@ -186,7 +188,7 @@ def launch_modes_held() -> bool:
     keeps in C++), no mode's Python can run inside a host torch call, and
     nothing more is read; with one active the question is
     ``call_modes_held`` itself, which lets a stock ``torch.device`` context
-    and Helion's own dispatch modes pass."""
+    and Helion's own function and dispatch modes pass."""
     return (
         not (
             torch._C._len_torch_function_stack()

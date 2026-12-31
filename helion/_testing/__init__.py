@@ -1063,24 +1063,6 @@ def skipIfXPU(reason: str) -> Callable[[Callable], Callable]:
     return unittest.skipIf(torch.xpu.is_available(), reason)
 
 
-def xfailIfXPU(reason: str) -> Callable[[Callable], Callable]:
-    """Mark test as expected failure when it fails on Intel XPU (compiled mode)."""
-
-    def decorator(test_item: Callable) -> Callable:
-        @functools.wraps(test_item)
-        def wrapper(*args: object, **kwargs: object) -> object:
-            if not is_xpu() or in_ref_eager_mode():
-                return test_item(*args, **kwargs)
-            try:
-                return test_item(*args, **kwargs)
-            except Exception:
-                pytest.xfail(reason)
-
-        return wrapper
-
-    return decorator
-
-
 def skipUnlessPallas(reason: str) -> Callable[[Callable], Callable]:
     """Skip test unless JAX Pallas TPU backend or interpret mode is available."""
 

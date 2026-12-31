@@ -40,18 +40,36 @@ def _row_sum(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _row_by_index(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    out = x.new_empty([8])
+    for tile in hl.tile(8):
+        row = 4096 * tile.index[:, None] + hl.arange(w[:].size(0))[None, :]
+        out[tile] = (x[row] * w[None, :]).sum(-1)
+    return out
+
+
 # The int32 prefix reaches the fragment knobs' fact hooks
 # (FragmentKnobHeuristic.register_facts) and the row sum the CuTe seed
 # post-processing (CuteFullChunkRowHeuristic.get_seed_configs), both of
-# which read CompileEnvironment.current(). The row sum always has seeds of
-# its own, so its comparison is not one of two empty lists.
+# which read CompileEnvironment.current(). The row read by an index reaches
+# indexed_row_packet_seed_configs, which reads HostFunction.current() as well
+# (without static shapes also for the blocks of a seed's rows). The rows always
+# have seeds of their own, so their comparison is not one of two empty lists.
 @pytest.mark.parametrize(
     ("kernel", "args", "seeded"),
     [
         (_exclusive_prefix, (torch.zeros((4, 352), dtype=torch.int32),), False),
         (_row_sum, (torch.zeros((8, 512), dtype=torch.float32),), True),
+        *(
+            (
+                helion.kernel(_row_by_index, backend="cute", static_shapes=static),
+                (torch.zeros(8 * 4096), torch.zeros(4096)),
+                True,
+            )
+            for static in (True, False)
+        ),
     ],
-    ids=["int32-prefix", "row-sum"],
+    ids=["int32-prefix", "row-sum", "row-by-index", "dynamic-row-by-index"],
 )
 def test_a_call_outside_an_environment_gives_the_seeds_of_one_inside(
     kernel: helion.Kernel, args: tuple[torch.Tensor, ...], seeded: bool
@@ -71,4 +89,6 @@ def test_a_call_outside_an_environment_gives_the_seeds_of_one_inside(
     assert not CompileEnvironment.has_current()
     assert outside == inside
     assert inside or not seeded
+    by_index = "cute_indexed_row_packets" in bound.config_spec.autotuner_heuristics
+    assert by_index is (kernel.fn is _row_by_index)
     assert outside_facts == inside_facts

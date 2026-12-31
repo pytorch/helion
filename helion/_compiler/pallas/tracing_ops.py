@@ -57,7 +57,9 @@ from .dma import is_tpu_dma_aligned_shape
 from .memory_access import MEMORY_ACCESS_META
 from .memory_access import MemoryAccess
 from .memory_access import MemoryAccessKind
+from .tensorcore_plan import TENSORCORE_PLAN_META
 from .tensorcore_plan import DmaAccessPlan
+from .tensorcore_plan import OneHotScatterPlan
 from .tensorcore_plan import build_dma_access_candidates
 
 log = logging.getLogger(__name__)
@@ -656,35 +658,6 @@ def _classify_loop_tensors(
                     stored_tensors[key] = (fake, tensor_node, sub_vals)
 
     return loaded_tensors, stored_tensors
-
-
-def _decline_new_axis_write_beside_a_branch(
-    graph_info: object, state: CodegenState
-) -> None:
-    """``_classify_loop_tensors`` reads an inner loop's own statements and
-    not the arms of an ``if`` in its body, so a tensor that only an arm
-    loads or stores is not filled or not copied out (KNOWN_GAPS.md,
-    pallas-inner-loop-staging-misses-branch-accesses).  A store with a
-    ``None`` in its subscript in a loop whose body holds such an ``if``,
-    among the loop's statements or below them, is declined rather than
-    added to the kernels that reach the gap."""
-    if not any(
-        node.op == "call_function" and node.target is _if
-        for node in graph_info.graph.nodes  # type: ignore[union-attr]
-    ):
-        return
-    below = _descendant_memory_accesses(graph_info, state)
-    if not below:
-        return
-    for access in (*_own_memory_accesses(graph_info), *below):
-        if access.kind is MemoryAccessKind.STORE and any(
-            entry is None for entry in access.subscript
-        ):
-            raise BackendUnsupported(
-                "pallas",
-                "a new axis (None) in the subscript of a store in an inner "
-                "loop whose body holds an if",
-            )
 
 
 def _scalar_address_expr(
@@ -2670,7 +2643,10 @@ def _apply_pre_broadcast_transform(
         ):
             candidates[i] = placeholders[i]
     _apply_pre_broadcast_to_scratch(state, candidates, scratch_names, args)
-    _rewrite_outer_subscripts_for_pre_broadcast(state.fx_node, candidates, state.config)
+    # The loop returns only carried values; read-only inputs have no
+    # corresponding getitem in the outer graph.
+    results = {pos for pos, i in enumerate(sorted(carried)) if i in candidates}
+    _rewrite_outer_subscripts_for_pre_broadcast(state.fx_node, results, state.config)
     _annotate_pre_broadcast(graph, pre_broadcast_nodes, block_ids, env, state.config)
 
 
@@ -2989,16 +2965,59 @@ def _tile_pre_broadcast_inputs(
         consumer.args = tuple(args)
 
 
+def _rewrite_pre_broadcast_subscript(node: torch.fx.Node) -> None:
+    # Scratch supplies the trailing broadcast axis. Earlier unit axes
+    # still come from the subscript, e.g. [:, None, :, None] -> [:, None, :, :].
+    base, indices = node.args
+    assert isinstance(indices, (list, tuple)) and indices[-1] is None
+    node.args = (base, [*indices[:-1], slice(None)])
+    value = node.meta["val"]
+    node.meta["val"] = value.new_empty([*value.shape[:-1], PRE_BROADCAST_SIZE])
+
+
+def _restore_pre_broadcast_rank(
+    base: torch.fx.Node,
+    value: torch.Tensor,
+    users: list[torch.fx.Node],
+    new_nodes: list[torch.fx.Node],
+) -> None:
+    """Give ordinary consumers one copy of a replicated scratch value."""
+    from ...language.view_ops import subscript as _subscript_op
+    from .view_ops import STATIC_BASIC_VALUE_SUBSCRIPT_META
+
+    if not users:
+        return
+    with base.graph.inserting_after(base):
+        logical = base.graph.call_function(
+            _subscript_op, args=(base, [slice(None)] * value.ndim + [0])
+        )
+    logical.meta = {
+        "val": value,
+        "location": users[0].meta["location"],
+        STATIC_BASIC_VALUE_SUBSCRIPT_META: True,
+    }
+    new_nodes.append(logical)
+    for user in users:
+        user.replace_input_with(base, logical)
+        if is_for_loop_target(user.target):
+            # The next loop matches carried inputs to their phi by
+            # identity. Its initial value is now the logical tensor too.
+            for output in user.users:
+                for phi in list(output.users):
+                    if phi.target is _phi and phi.args[0] is base:
+                        phi.replace_input_with(base, logical)
+
+
 def _rewrite_outer_subscripts_for_pre_broadcast(
     for_loop_node: torch.fx.Node | None,
-    candidates: dict[int, torch.fx.Node],
+    candidates: Collection[int],
     config: Config,
 ) -> None:
-    """Rewrite outer-scope subscript[..., None] to identity for pre-broadcast results.
+    """Use the pre-broadcast scratch axis for a trailing outer-scope None.
 
     After pre-broadcast, loop-carried values read from scratch have an extra
     trailing PRE_BROADCAST_SIZE dim. The outer graph's subscript(val, [..., None])
-    would add yet another dim. Instead, rewrite to identity slicing.
+    would add yet another dim. Slice the scratch axis and keep earlier unit axes.
     """
     from torch._inductor.virtualized import V
 
@@ -3010,61 +3029,49 @@ def _rewrite_outer_subscripts_for_pre_broadcast(
     if for_loop_node is None:
         return
 
-    # The _for_loop result is a tuple. Each result index i corresponds
-    # to proxy_args[i]. candidates maps arg index → inner placeholder.
-    # Track which result indices are pre-broadcast.
-    pre_broadcast_result_indices = set(candidates.keys())
-
-    # Find getitem nodes that extract pre-broadcast results
-    pre_broadcast_outer_nodes: set[str] = set()
-    for user in for_loop_node.users:
-        if user.op == "call_function" and user.target is operator.getitem:
-            idx = user.args[1]
-            if isinstance(idx, int) and idx in pre_broadcast_result_indices:
-                pre_broadcast_outer_nodes.add(user.name)
-                # Follow through _phi nodes
-                pre_broadcast_outer_nodes.update(
-                    phi_user.name for phi_user in user.users
-                )
-
-    # Rewrite subscript[:, :, None] → [:, :] for pre-broadcast outer nodes
-    reshaped: list[torch.fx.Node] = []
-    reshaped_bases: set[str] = set()
+    # Only a trailing None can consume the extra scratch axis. Expose
+    # one copy of the original value to every other user, including a
+    # subscript like [:, None, :] and a direct store of the loop result.
     outer_graph = for_loop_node.graph
-    for node in outer_graph.nodes:
-        if node.op != "call_function" or node.target is not _subscript_op:
+    bases: set[torch.fx.Node] = set()
+    for user in for_loop_node.users:
+        if user.target is operator.getitem and user.args[1] in candidates:
+            bases.add(user)
+            bases.update(phi for phi in user.users if phi.target is _phi)
+
+    reshaped: list[torch.fx.Node] = []
+    all_pre_broadcast_outer: set[str] = set()
+    for base in list(outer_graph.nodes):
+        if base not in bases:
             continue
-        base = node.args[0]
-        idx = node.args[1]
-        if (
-            isinstance(base, torch.fx.Node)
-            and base.name in pre_broadcast_outer_nodes
-            and isinstance(idx, (list, tuple))
-            and len(idx) > 0
-            and idx[-1] is None
-        ):
-            new_idx = [i for i in idx if i is not None]
-            node.args = (base, new_idx)
-            base_val = base.meta.get("val", None)
-            if isinstance(base_val, torch.Tensor):
-                if base.name not in reshaped_bases:
-                    new_val = base_val.new_empty([*base_val.shape, PRE_BROADCAST_SIZE])
-                    base.meta["val"] = new_val
-                    reshaped_bases.add(base.name)
-                    reshaped.append(base)
-                node.meta["val"] = base.meta["val"].new_empty(
-                    list(base.meta["val"].shape)
-                )
-                reshaped.append(node)
+        users = [user for user in base.users if user.target is not _phi]
+        if not users:
+            continue
+        value = base.meta["val"]
+        base.meta["val"] = value.new_empty([*value.shape, PRE_BROADCAST_SIZE])
+        reshaped.append(base)
+        ordinary = []
+        for user in users:
+            if user.target is _subscript_op:
+                indices = user.args[1]
+                if (
+                    isinstance(indices, (list, tuple))
+                    and indices
+                    and indices[-1] is None
+                ):
+                    _rewrite_pre_broadcast_subscript(user)
+                    all_pre_broadcast_outer.add(user.name)
+                    reshaped.append(user)
+                    continue
+            ordinary.append(user)
+        _restore_pre_broadcast_rank(base, value, ordinary, reshaped)
 
     # Insert _pre_broadcast_tile where pre-broadcast outer nodes feed wider-dim ops.
     # First, propagate pre-broadcast status transitively through indirect consumers.
-    # After rewriting subscript[:, :, None] → subscript[:, :], downstream nodes
+    # After replacing the trailing None with a full slice, downstream nodes
     # (e.g. add, rsqrt) may still have stale meta shapes (u0, u1, 1) from trace
     # time. We identify them by checking if any arg is pre-broadcast — if so,
     # the node is also pre-broadcast (its real last dim is PRE_BROADCAST_SIZE).
-    all_pre_broadcast_outer: set[str] = set(pre_broadcast_outer_nodes)
-    all_pre_broadcast_outer.update(node.name for node in reshaped)
     for node in outer_graph.nodes:
         if node.op != "call_function" or node.name in all_pre_broadcast_outer:
             continue
@@ -3157,25 +3164,40 @@ def _annotate_pre_broadcast(
     # --- Step 1: append PRE_BROADCAST_SIZE to meta shapes for pre-broadcast nodes ---
     # Skip nodes that already have PRE_BROADCAST_SIZE as last dim (subscript
     # unsqueezes with shape [..., 1] will be handled in Step 2).
-    for node in graph.nodes:
+    original_nodes = list(graph.nodes)
+    for node in original_nodes:
         if node.name not in pre_broadcast_nodes:
             continue
         val = _node_val(node)
         if val is None:
             continue
-        if isinstance(val.shape[-1], int) and val.shape[-1] == PRE_BROADCAST_SIZE:
+        if (
+            node.target is _subscript_op
+            and isinstance(node.args[1], (list, tuple))
+            and node.args[1]
+            and node.args[1][-1] is None
+        ):
+            # Step 2 widens only the axis inserted by this subscript.
+            # A carried tensor can itself have a trailing unit axis.
             continue
-        if isinstance(val.shape[-1], int) and val.shape[-1] == 1:
+        # A simultaneous [:, None, :] use needs the logical tensor.
+        # Visit only original consumers below so the extraction itself
+        # is never tiled.
+        ordinary = [
+            user
+            for user in node.users
+            if user.target is _subscript_op and user.name not in pre_broadcast_nodes
+        ]
+        _restore_pre_broadcast_rank(node, val, ordinary, new_nodes)
+        if isinstance(val.shape[-1], int) and val.shape[-1] == PRE_BROADCAST_SIZE:
             continue
         new_val = val.new_empty([*val.shape, PRE_BROADCAST_SIZE])
         node.meta["val"] = new_val
         reshaped_nodes.append(node)
 
-    # --- Step 2: rewrite subscript(base, [:, :, None]) → subscript(base, [:, :]) ---
-    # The subscript was an unsqueeze from 2D→3D. Now the base is already 3D,
-    # so we change it to an identity slice. Also update the subscript's meta
-    # shape from [a,b,1] to [a,b,PRE_BROADCAST_SIZE] to match the base.
-    for node in list(graph.nodes):
+    # --- Step 2: slice the new trailing axis and update its metadata ---
+    # Earlier None entries still insert unit axes at their original positions.
+    for node in original_nodes:
         if node.op != "call_function" or node.target is not _subscript_op:
             continue
         if node.name not in pre_broadcast_nodes:
@@ -3189,14 +3211,10 @@ def _annotate_pre_broadcast(
             and len(idx) > 0
             and idx[-1] is None
         ):
-            new_idx = [i for i in idx if i is not None]
-            node.args = (base, new_idx)
-            base_val = _node_val(base)
-            if base_val is not None:
-                node.meta["val"] = base_val.new_empty(list(base_val.shape))
+            _rewrite_pre_broadcast_subscript(node)
 
     # --- Step 3: insert _pre_broadcast_tile where pre-broadcast values feed wider-dim ops ---
-    for node in list(graph.nodes):
+    for node in original_nodes:
         _tile_pre_broadcast_inputs(
             graph, node, lambda arg: arg.name in pre_broadcast_nodes, new_nodes
         )
@@ -3474,7 +3492,6 @@ def _build_inner_loop_window(
 ) -> InnerLoopWindow:
     """Build the iteration window for an inner tile loop."""
     loaded, stored = _classify_loop_tensors(graph_info, state)
-    _decline_new_axis_write_beside_a_branch(graph_info, state)
     _record_aligned_tiles(
         state,
         env,
@@ -3525,6 +3542,7 @@ def _codegen_emit_pipeline(state: CodegenState) -> object:
     from ..generate_ast import GenerateAST
     from ..inductor_lowering import codegen_call_with_graph
     from ..tile_strategy import EmitPipelineLoopState
+    from . import codegen as pallas_codegen
 
     graph_info = state.get_graph(state.proxy_arg(0))
     assert isinstance(graph_info, ForLoopGraphInfo)
@@ -3600,11 +3618,16 @@ def _codegen_emit_pipeline(state: CodegenState) -> object:
     # grid_block_ids (which is logical order), so that program_id(g)
     # correctly maps to the block_id at grid dimension g.
     from ..device_function import DeviceFunction as _DF
+    from .plan_tiling import root_grid_origin
 
     _bid_to_pid_var: dict[int, str] = {}
     device_fn = _DF.current()
     if device_fn.pid is not None:
         for g, pid in enumerate(device_fn.pid.pid_info):
+            if root_grid_origin(env, pid.block_id) != ():
+                # The scalar grid coordinate already includes its start and step.
+                _bid_to_pid_var[pid.block_id] = state.codegen.offset_var(pid.block_id)
+                continue
             pid_var = f"_outer_pid_{g}"
             state.add_statement(
                 statement_from_string(f"{pid_var} = pl.program_id({g})")
@@ -3613,6 +3636,9 @@ def _codegen_emit_pipeline(state: CodegenState) -> object:
 
     # VMEM bytes of this pipeline's double-buffered blocks (static dims only).
     pipeline_block_bytes: list[int] = []
+    block_id_to_info = _loop_dim_infos(
+        state, block_ids, env, state.device_function.aligned_tiles
+    )
 
     def _make_block_spec(
         fake: torch.Tensor, subscript_meta: Sequence[object], is_store: bool = False
@@ -3638,6 +3664,7 @@ def _codegen_emit_pipeline(state: CodegenState) -> object:
 
         for dim_idx in range(len(shape)):
             bid = dim_to_bid.get(dim_idx)
+            idx_meta = _subscript_at_dim(tensor_subscripts, dim_idx)
             if bid is not None and bid in block_ids:
                 # Inner pipeline dim -- tiled by pipeline grid
                 bid_idx = block_ids.index(bid)
@@ -3657,40 +3684,47 @@ def _codegen_emit_pipeline(state: CodegenState) -> object:
                 begin_is_zero = begin_expr == "0"
                 end_expr = loop_window.end_exprs[bid_idx]
                 dim_size = shape[dim_idx]
-                # Whether this loop spans the ENTIRE backing tensor dim, i.e.
-                # ``[0, dim_size)`` with a compile-time-constant extent. Only
-                # then is a full-block store safe: a partial final tile overruns
-                # past ``dim_size`` into padding, which the host-side pad handles.
-                # For any sub-range -- a jagged ``hl.tile(start, end)``, a
-                # ``hl.tile(0, dynamic_end)``, or even a static ``hl.tile(0, k)``
-                # with ``k < dim_size`` -- a full-block store would overrun into
-                # live rows of the tensor, so the extent must be clamped.
-                covers_full_dim = begin_is_zero and (
-                    (
-                        _is_static_int(end_expr)
-                        and isinstance(dim_size, int)
-                        and int(end_expr) == dim_size
-                    )
-                    or (
-                        bool(state.device_function.carry_tiles)
-                        and isinstance(
-                            size := env.block_sizes[bid].size,
-                            (int, torch.SymInt),
-                        )
-                        and env.known_equal(size, dim_size)
-                    )
+                # When the loop ends on a block boundary, every transfer
+                # has a fixed size even if the backing extent is symbolic.
+                # A dynamic size here prevents JAX from interpreting it.
+                end = int(end_expr) if _is_static_int(end_expr) else None
+                width = state.device_function.resolved_block_size(bid)
+                ends_on_block = (
+                    end is not None
+                    and iter_step_expr == slice_size_expr
+                    and isinstance(width, int)
+                    and end % (width * group_size) == 0
                 )
+                # A full final block is also safe if its tail lands in
+                # host padding beyond the end of the tensor.
+                covers_dim = (isinstance(dim_size, int) and end == dim_size) or (
+                    bool(state.device_function.carry_tiles)
+                    and isinstance(
+                        size := env.block_sizes[bid].size, (int, torch.SymInt)
+                    )
+                    and env.known_equal(size, dim_size)
+                )
+                if (
+                    env.settings.pallas_interpret
+                    and is_store
+                    and begin_is_zero
+                    and not (ends_on_block or covers_dim)
+                ):
+                    # The interpreter needs static DMA sizes. If the end
+                    # matches the output extent, key the binding on that
+                    # equality before relying on the host-padded last tile.
+                    covers_dim = block_id_to_info[bid].is_end_matching_keyed(dim_size)
                 # Set when the emitted access is clamped to the backing tensor,
                 # so it cannot overrun and needs no host-side padding.
                 clamped_to_tensor = False
                 # Loads need a dynamic ``pl.ds`` only for a non-zero begin (a
                 # block-aligned index can't express an arbitrary start; the
                 # over-read past ``end`` is zeroed by the inner-loop mask).
-                # Stores need it whenever they target a sub-range (not the full
-                # dim), so the extent can be clamped and a partial final tile
-                # does not overrun live rows. Full-dim, from-zero loops keep the
-                # original block-index codegen (no change).
-                if not begin_is_zero or (is_store and not covers_full_dim):
+                # Stores also need a clamped extent when a partial final
+                # tile could overwrite live rows beyond the end of the loop.
+                if not begin_is_zero or (
+                    is_store and not (ends_on_block or covers_dim)
+                ):
                     # Dynamic ``pl.ds`` at the true element offset, with a
                     # ``pl.BoundedSlice`` block shape (required for ds-style
                     # index maps). Lifts the "emit_pipeline fails on unaligned
@@ -3797,7 +3831,11 @@ def _codegen_emit_pipeline(state: CodegenState) -> object:
                     _record_loop_pad(state, fake, dim_idx, bid)
                 else:
                     block_shape_parts.append(str(int(shape[dim_idx])))
-                lambda_parts.append(pid_var)
+                lambda_parts.append(
+                    pallas_codegen.root_grid_index(
+                        state, fake, dim_idx, idx_meta, pid_var
+                    )
+                )
             elif bid is not None and is_dynamic_bound_tile(state, bid):
                 # Jagged row tile from an inner pipeline. Always emitted, as
                 # sibling loops reference the same jagged dim. Must precede the
@@ -3822,7 +3860,6 @@ def _codegen_emit_pipeline(state: CodegenState) -> object:
                     block_shape_parts.append(str(int(shape[dim_idx])))
                 lambda_parts.append("0")
             else:
-                idx_meta = _subscript_at_dim(tensor_subscripts, dim_idx)
                 from helion._utils import is_scalar_index
 
                 if is_scalar_index(idx_meta):
@@ -3832,7 +3869,9 @@ def _codegen_emit_pipeline(state: CodegenState) -> object:
                         lambda_parts.append(var_name)
                     else:
                         lambda_parts.append(
-                            state.device_function.literal_expr(idx_meta)
+                            pallas_codegen.root_grid_index(
+                                state, fake, dim_idx, idx_meta
+                            )
                         )
                 else:
                     block_shape_parts.append(str(int(shape[dim_idx])))
@@ -4010,11 +4049,6 @@ def _codegen_emit_pipeline(state: CodegenState) -> object:
             )
         ]
 
-    # Build block_id_to_info for the pipeline state
-    block_id_to_info = _loop_dim_infos(
-        state, block_ids, env, state.device_function.aligned_tiles
-    )
-
     strategy = _find_strategy(state, block_ids)
     # Emit offset_<bid>/indices_<bid> at the body prologue.
     _emit_inner_loop_offset_indices(
@@ -4104,8 +4138,6 @@ def _codegen_emit_pipeline(state: CodegenState) -> object:
             fake, sub_meta, body_params[idx]
         )
         idx += 1
-
-    from . import codegen as pallas_codegen
 
     pallas_codegen.note_staging_loop(state, tensor_to_dma_scratch)
     # Create the pipeline loop state
@@ -4591,15 +4623,34 @@ def _emit_pipeline_read_before_write_storages(device_ir: DeviceIR) -> set[int]:
     return rw_storages
 
 
-def _scalar_panel_direct_storages(state: CodegenState, device_ir: DeviceIR) -> set[int]:
-    """Decide which panels need ordinary references across all sibling loops.
+def _full_axis_slice(index: slice, size: object) -> bool:
+    """A full transfer needs no literal bound, even on a symbolic axis."""
+    return (
+        index.start in (None, 0)
+        and index.step in (None, 1)
+        and (index.stop is None or (isinstance(size, int) and index.stop == size))
+    )
 
-    The memory space belongs to the whole kernel, but only writes within
-    the loop can invalidate its prefetched metadata. A write before the
-    loop is already visible when its first transfer starts.
+
+def _reads_scatter_target(access: MemoryAccess) -> bool:
+    """One-hot stores merge the new values with rows already in the target."""
+    return access.kind is MemoryAccessKind.STORE and isinstance(
+        access.node.meta.get(TENSORCORE_PLAN_META), OneHotScatterPlan
+    )
+
+
+def _loop_direct_storages(state: CodegenState, device_ir: DeviceIR) -> set[int]:
+    """Use one backing reference for accesses that cannot share a staged tile.
+
+    The memory space belongs to the whole kernel. An inner branch may
+    read a write-only scratch or update a read-only one. Nested loops
+    can also select different windows of the same tensor before either
+    writes back. In both cases the outer reference preserves program
+    order and lets each access apply its own tile coordinates.
     """
     from ...language.memory_ops import load
     from ..device_ir import ForLoopGraphInfo
+    from ..device_ir import control_flow_child_graph_ids
     from .plan_tiling import ContiguousRangeIndexPattern
 
     def reads_written_storage(index: torch.fx.Node, written: set[int]) -> bool:
@@ -4622,19 +4673,83 @@ def _scalar_panel_direct_storages(state: CodegenState, device_ir: DeviceIR) -> s
             pending.extend(node.all_input_nodes)
         return False
 
-    direct: set[int] = set()
     pipeline = state.config.get("pallas_loop_type") == "emit_pipeline"
+    direct = _emit_pipeline_read_before_write_storages(device_ir) if pipeline else set()
+    conditional_groups: list[set[int]] = []
+    interpret = CompileEnvironment.current().settings.pallas_interpret
+
+    def window(access: MemoryAccess) -> tuple[object, ...] | None:
+        # New axes change the value's rank but consume no tensor axis.
+        return _normalize_subscript_key([i for i in access.subscript if i is not None])
+
+    def branch_storages(owner: GraphInfo) -> set[int]:
+        # An if or elif does not introduce a new staging scope. Stop at
+        # nested loops, which schedule their own windows.
+        storages: set[int] = set()
+        pending = [owner]
+        while pending:
+            current = pending.pop()
+            for node in current.graph.nodes:
+                if node.target is _if:
+                    for child_id in control_flow_child_graph_ids(node):
+                        child = state.get_graph(child_id)
+                        pending.append(child)
+                        storages.update(
+                            id(a.tensor.untyped_storage())
+                            for a in _own_memory_accesses(child)
+                        )
+        return storages
+
+    for graph_id in device_ir.root_ids:
+        direct.update(branch_storages(state.get_graph(graph_id)))
     for info in device_ir.graphs:
         if not isinstance(info, ForLoopGraphInfo):
             continue
         loop = state.get_graph(info.graph_id)
         accesses = _own_memory_accesses(loop)
+        descendants = _descendant_memory_accesses(loop, state)
+        if descendants:
+            own: dict[int, list[MemoryAccess]] = {}
+            for access in accesses:
+                own.setdefault(id(access.tensor.untyped_storage()), []).append(access)
+            for child in descendants:
+                storage = id(child.tensor.untyped_storage())
+                if not (owners := own.get(storage)):
+                    continue
+                key = window(child)
+                if (
+                    key is None
+                    or any(window(a) != key for a in owners)
+                    or not pipeline
+                    and not any(a.kind == child.kind for a in owners)
+                ):
+                    direct.add(storage)
+            branches = branch_storages(loop)
+            direct.update(branches.difference(own))
+            if pipeline and interpret and branches:
+                conditional_groups.append(branches.union(own))
+        # Only writes inside this loop can invalidate prefetched metadata.
         written = {
             id(access.tensor.untyped_storage())
-            for access in (*accesses, *_descendant_memory_accesses(loop, state))
+            for access in (*accesses, *descendants)
             if access.kind is not MemoryAccessKind.LOAD
         }
         for access in accesses:
+            # emit_pipeline loads the whole axis and slices in VMEM.
+            # Its outputs, however, cannot leave any columns unwritten.
+            # A fori DMA would pair a narrow HBM slice with a wide scratch.
+            if not pipeline or access.kind is MemoryAccessKind.STORE:
+                if any(
+                    isinstance(index, slice)
+                    and not _full_axis_slice(index, access.tensor.shape[dim])
+                    for dim, index in enumerate(
+                        _tensor_dim_subscripts(access.subscript)
+                    )
+                ):
+                    direct.add(id(access.tensor.untyped_storage()))
+            if pipeline and _reads_scatter_target(access):
+                # An output buffer starts uninitialized in emit_pipeline.
+                direct.add(id(access.tensor.untyped_storage()))
             for index, pattern in zip(access.subscript, access.patterns, strict=True):
                 if isinstance(pattern, ContiguousRangeIndexPattern):
                     # The window is a vector but its address is scalar.
@@ -4654,6 +4769,16 @@ def _scalar_panel_direct_storages(state: CodegenState, device_ir: DeviceIR) -> s
                     ):
                         direct.add(id(access.tensor.untyped_storage()))
                         break
+    # JAX interpret cannot discharge a conditional's mutable references
+    # alongside buffered arguments. Propagate that constraint across
+    # shared operands after all direct accesses are known.
+    while conditional_groups:
+        previous = len(direct)
+        for group in conditional_groups:
+            if group & direct:
+                direct.update(group)
+        if len(direct) == previous:
+            break
     return direct
 
 
@@ -4738,13 +4863,7 @@ def _classify_pipelined_tensors(
             if isinstance(val, torch.Tensor):
                 atomic_storages.add(id(val.untyped_storage()))
 
-    direct_storages = atomic_storages | _scalar_panel_direct_storages(state, device_ir)
-    emit_pipeline_rw_storages: set[int] = (
-        _emit_pipeline_read_before_write_storages(device_ir)
-        if state.config.get("pallas_loop_type", "unroll") == "emit_pipeline"
-        else set()
-    )
-
+    direct_storages = atomic_storages | _loop_direct_storages(state, device_ir)
     pipelined_ids: set[int] = set()
     for (fake, sub_meta, direction), vmem_shape in zip(
         all_tensor_info, vmem_shapes, strict=True
@@ -4798,8 +4917,6 @@ def _classify_pipelined_tensors(
         if id(fake) in outer_access_tensor_ids:
             continue
         if id(fake.untyped_storage()) in direct_storages:
-            continue
-        if id(fake.untyped_storage()) in emit_pipeline_rw_storages:
             continue
         if range_patterns := contiguous_ranges.get(id(fake)):
             can_render_ranges = all(
@@ -5237,24 +5354,22 @@ def _codegen_fori_loop(state: CodegenState, *, static_unroll: bool = False) -> o
     loop_window = _build_inner_loop_window(state, graph_info, block_ids, env)
     grid_parts = loop_window.grid_parts
     placeholders = list(graph_info.graph.find_nodes(op="placeholder"))
-    # A scalar bounds check may skip a store. Preserve the original
-    # contents of the selected panel in that case, even for a store-only
-    # buffer. Keep the DMA path so writeback still trims the final tile.
+    # A masked scalar store can be skipped, and a one-hot scatter
+    # preserves rows it does not name. Prefill the existing output
+    # scratch, retaining the store node for its scalar panel address.
     initial_reads = dict(loop_window.loaded)
     for access in _own_memory_accesses(graph_info):
         key = id(access.tensor)
-        if (
-            key in loop_window.stored
-            and access.kind is MemoryAccessKind.STORE
-            and access.node.args[3] is True
+        if key not in loop_window.stored or access.kind is not MemoryAccessKind.STORE:
+            continue
+        subscript = loop_window.stored[key][2]
+        if _reads_scatter_target(access) or (
+            access.node.args[3] is True
             and any(
-                isinstance(idx, torch.Tensor) and idx.ndim == 0
-                for idx in loop_window.stored[key][2]
+                isinstance(idx, torch.Tensor) and idx.ndim == 0 for idx in subscript
             )
         ):
-            initial_reads.setdefault(
-                key, (access.tensor, access.node, loop_window.stored[key][2])
-            )
+            initial_reads.setdefault(key, (access.tensor, access.node, subscript))
 
     scalar_index_nodes: dict[int, torch.fx.Node] = {}
     for _fake, load_node, _subscript in initial_reads.values():
@@ -5651,6 +5766,10 @@ def _codegen_fori_loop(state: CodegenState, *, static_unroll: bool = False) -> o
         assert len(iteration_indices) == len(block_ids)
         dim_to_bid = _get_dim_block_ids(subscript_meta, env)
         tensor_subscripts = _tensor_dim_subscripts(subscript_meta)
+        # We know which loops tile each dimension before emitting DMA.
+        # A later loop can still request padding, so bound even a bare
+        # full slice of a tiled dimension by its logical extent.
+        tilings = state.device_function.pallas_tensor_dim_tilings.get(id(fake))
         shape = fake.shape
         hbm_parts: list[str] = []
         vmem_parts: list[str] = []
@@ -5663,6 +5782,7 @@ def _codegen_fori_loop(state: CodegenState, *, static_unroll: bool = False) -> o
                 vmem_parts.append(":")
                 continue
             bid = dim_to_bid.get(dim_idx)
+            idx_meta = _subscript_at_dim(tensor_subscripts, dim_idx)
             range_pattern = contiguous_ranges.get(id(fake), {}).get(dim_idx)
             if range_pattern is not None:
                 base_expr = _contiguous_range_base_expr(
@@ -5737,14 +5857,15 @@ def _codegen_fori_loop(state: CodegenState, *, static_unroll: bool = False) -> o
                 grid_loops = state.codegen.active_device_loops.get(bid)
                 if grid_loops:
                     if resident_source:
-                        idx_meta = _subscript_at_dim(tensor_subscripts, dim_idx)
                         pattern = _subscript_at_dim(indexing_patterns or [], dim_idx)
                         from .plan_tiling import ArbitraryIndexPattern
                         from .plan_tiling import TileBeginWithOffsetPattern
 
                         if isinstance(pattern, ArbitraryIndexPattern):
                             hbm_parts.append(
-                                state.device_function.literal_expr(idx_meta)
+                                pallas_codegen.root_grid_index(
+                                    state, fake, dim_idx, idx_meta
+                                )
                             )
                         elif isinstance(pattern, TileBeginWithOffsetPattern):
                             dim_tilings = (
@@ -5765,15 +5886,20 @@ def _codegen_fori_loop(state: CodegenState, *, static_unroll: bool = False) -> o
                                             pattern.offset
                                         )
                                     )
-                                hbm_parts.append(offset)
+                                hbm_parts.append(
+                                    pallas_codegen.root_grid_index(
+                                        state, fake, dim_idx, idx_meta, offset
+                                    )
+                                )
                         else:
                             hbm_parts.append(":")
                         hbm_needs_slice = True
                         vmem_parts.append(":")
                         continue
-                    offset = _annotate_provable_sublane_alignment(
-                        state, bid, state.codegen.offset_var(bid)
+                    offset = pallas_codegen.root_grid_index(
+                        state, fake, dim_idx, idx_meta, state.codegen.offset_var(bid)
                     )
+                    offset = _annotate_provable_sublane_alignment(state, bid, offset)
                     bs_var = state.device_function.block_size_var(bid)
                     if bs_var and not _is_unaligned_full_dim(
                         state, env, fake, dim_idx, bid
@@ -5787,7 +5913,6 @@ def _codegen_fori_loop(state: CodegenState, *, static_unroll: bool = False) -> o
                     hbm_parts.append(":")
                 vmem_parts.append(":")
             else:
-                idx_meta = _subscript_at_dim(tensor_subscripts, dim_idx)
                 from helion._utils import is_scalar_index
 
                 if is_scalar_index(idx_meta):
@@ -5823,7 +5948,9 @@ def _codegen_fori_loop(state: CodegenState, *, static_unroll: bool = False) -> o
                             raise InvalidConfig(
                                 "Pallas cannot stage this scalar tensor DMA offset"
                             )
-                        offset_expr = state.device_function.literal_expr(idx_meta)
+                        offset_expr = pallas_codegen.root_grid_index(
+                            state, fake, dim_idx, idx_meta
+                        )
                     if isinstance(idx_meta, torch.Tensor):
                         from .codegen import scalar_extent
                         from .codegen import scalar_tensor_offset
@@ -5856,14 +5983,24 @@ def _codegen_fori_loop(state: CodegenState, *, static_unroll: bool = False) -> o
                         offset_expr if resident_source else f"pl.ds({offset_expr}, 1)"
                     )
                     hbm_needs_slice = True
-                elif isinstance(idx_meta, slice) and idx_meta != slice(None):
+                elif isinstance(idx_meta, slice) and (
+                    idx_meta != slice(None) or (tilings and tilings[dim_idx].block_ids)
+                ):
+                    # A sibling tile may pad HBM past the logical size.
+                    # For a symbolic full slice use the actual scratch
+                    # extent, counting from the end past a buffer axis.
                     start = 0 if idx_meta.start is None else idx_meta.start
                     stop = shape[dim_idx] if idx_meta.stop is None else idx_meta.stop
-                    if not isinstance(start, int) or not isinstance(stop, int):
+                    if isinstance(start, int) and isinstance(stop, int):
+                        hbm_parts.append(f"pl.ds({start}, {stop - start})")
+                    elif _full_axis_slice(idx_meta, shape[dim_idx]):
+                        hbm_parts.append(
+                            f"pl.ds(0, {vmem_name}.shape[{dim_idx - len(shape)}])"
+                        )
+                    else:
                         raise NotImplementedError(
                             "Pallas DMA requires concrete bounded slice extents"
                         )
-                    hbm_parts.append(f"pl.ds({start}, {stop - start})")
                     hbm_needs_slice = True
                 else:
                     hbm_parts.append(":")

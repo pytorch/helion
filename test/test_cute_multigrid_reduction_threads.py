@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections import Counter
+from contextlib import ExitStack
 import re
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -9,13 +11,20 @@ import torch
 
 import helion
 from helion import exc
+from helion._compiler.cute import fuse_two_pass_loads
+from helion._compiler.cute import hoist_lane_invariant_loads
+from helion._compiler.device_function import DeviceFunction
 from helion._compiler.reduction_strategy import ReductionStrategy
 from helion._compiler.tile_dispatch import TileStrategyDispatch
 from helion._testing import DEVICE
 from helion._testing import cpu_render_target
 from helion._testing import skipIfNotCUDA
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.cute_dense_tcgen05 import gb300_target
+from helion._testing.cute_sibling_roots import ROW_MAXIMA_CONFIG
+from helion._testing.cute_sibling_roots import row_maxima_beside_a_matmul
 from helion._testing.cute_sibling_roots import row_sums_beside_a_wider_tile
 from helion._testing.cute_sibling_roots import sibling_config
 import helion.language as hl
@@ -727,3 +736,246 @@ def test_cuda_device_loops_of_three_roots_match_eager() -> None:
     for out, arg in zip(kernel(*args), args, strict=True):
         ref = arg.float() - arg.float().sum(-1, keepdim=True)
         torch.testing.assert_close(out.float(), ref, rtol=2e-2, atol=2e-1)
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _three_fills(
+    x0: torch.Tensor,
+    x1: torch.Tensor,
+    x2: torch.Tensor,
+) -> None:
+    n = x0.size(0)
+    size = hl.register_block_size(4096)
+    for i in hl.tile(n, block_size=size):
+        x0[i] = 0
+    for i in hl.tile(n, block_size=size):
+        x1[i] = 0
+    for i in hl.tile(n, block_size=size):
+        x2[i] = 0
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _six_fills(
+    x0: torch.Tensor,
+    x1: torch.Tensor,
+    x2: torch.Tensor,
+    x3: torch.Tensor,
+    x4: torch.Tensor,
+    x5: torch.Tensor,
+) -> None:
+    n = x0.size(0)
+    size = hl.register_block_size(4096)
+    for i in hl.tile(n, block_size=size):
+        x0[i] = 0
+    for i in hl.tile(n, block_size=size):
+        x1[i] = 0
+    for i in hl.tile(n, block_size=size):
+        x2[i] = 0
+    for i in hl.tile(n, block_size=size):
+        x3[i] = 0
+    for i in hl.tile(n, block_size=size):
+        x4[i] = 0
+    for i in hl.tile(n, block_size=size):
+        x5[i] = 0
+
+
+def test_root_loops_over_one_block_ask_for_the_thread_axes_once_each() -> None:
+    """Each root loop asks for the thread axes of the launch. When the answer was put
+    together from all root loops each time, 128 zero fills took 13 s to render, and 4 s
+    since."""
+
+    def calls(kernel: helion.Kernel, roots: int) -> tuple[int, int]:
+        axis = TileStrategyDispatch.thread_axis_for_strategy
+        layout = TileStrategyDispatch._root_branches
+        with (
+            patch.object(
+                TileStrategyDispatch,
+                "thread_axis_for_strategy",
+                autospec=True,
+                side_effect=axis,
+            ) as axes,
+            patch.object(
+                TileStrategyDispatch,
+                "_root_branches",
+                autospec=True,
+                side_effect=layout,
+            ) as layouts,
+        ):
+            bound = cpu_bind(kernel, tuple(torch.empty(8192) for _ in range(roots)))
+            bound.to_code(bound.config_spec.default_config())
+        return axes.call_count, layouts.call_count
+
+    axes_of_three, layouts_of_three = calls(_three_fills, 3)
+    axes_of_six, layouts_of_six = calls(_six_fills, 6)
+    assert 0 < axes_of_six <= 2 * axes_of_three
+    assert 0 < layouts_of_six == layouts_of_three
+
+
+def test_the_passes_read_the_whole_kernel_as_often_for_six_root_loops() -> None:
+    """The passes that turn a tile into packets come to each root loop. While some of them
+    read the whole kernel each time, 127 zero fills took 250 s to render under 32 configs
+    of a search, and 129 s since."""
+
+    def questions(kernel: helion.Kernel, roots: int) -> Counter[str]:
+        asked: Counter[str] = Counter()
+        bound = cpu_bind(kernel, tuple(torch.empty(8192) for _ in range(roots)))
+        config = bound.config_spec.normalized_config(
+            helion.Config(block_sizes=[512], num_threads=[128], cute_vector_widths=[4])
+        )
+
+        def counted(name: str, answer: Callable[..., object]) -> Callable[..., object]:
+            def ask(*args, **kwargs):
+                asked[name] += 1
+                return answer(*args, **kwargs)
+
+            return ask
+
+        with ExitStack() as patches:
+            for owner, name in (
+                (hoist_lane_invariant_loads, "_names_read_outside"),
+                (fuse_two_pass_loads, "_jumps"),
+                (DeviceFunction, "proven_disjoint_tensor_pairs"),
+            ):
+                ask = counted(name, getattr(owner, name))
+                patches.enter_context(patch.object(owner, name, ask))
+            source = bound.to_code(config)
+        assert source.count("_cute_store_u32_vec(") == roots
+        return asked
+
+    three, six = questions(_three_fills, 3), questions(_six_fills, 6)
+    assert six == three
+    # No loop has a load that a table could hold.
+    assert not six["_names_read_outside"]
+
+
+def test_a_sibling_loop_sits_above_its_reduction() -> None:
+    """The rows and the columns that their amax reads take two thread axes.
+    On one axis a thread would only compare the elements of a diagonal."""
+    args = (
+        torch.empty(513, 8, dtype=torch.float16),
+        torch.empty(8, 15, dtype=torch.float16),
+        torch.empty(32, 31),
+    )
+    with gb300_target(), forbid_cuda_work():
+        code = row_maxima_beside_a_matmul.bind(args).to_code(ROW_MAXIMA_CONFIG)
+    assert "cute.gemm(" in code
+    row, column = re.findall(r"indices_[34] = .*?thread_idx\(\)\[(\d)\]", code)
+    assert (row, column) == ("1", "0")
+
+
+def _product_and_row_maxima(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    x: torch.Tensor,
+    product: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    for tile_m, tile_n in hl.tile(product.shape):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(a.size(1)):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        product[tile_m, tile_n] = acc
+    for tile_i in hl.tile(x.size(0)):
+        out[tile_i] = torch.amax(x[tile_i, :], -1)
+
+
+def _product_and_doubled(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    x: torch.Tensor,
+    product: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    for tile_m, tile_n in hl.tile(product.shape):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(a.size(1)):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        product[tile_m, tile_n] = acc
+    for tile_i, tile_j in hl.tile(x.shape):
+        out[tile_i, tile_j] = x[tile_i, tile_j] * 2
+
+
+def _two_products_and_row_maxima(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    x: torch.Tensor,
+    product: torch.Tensor,
+    out: torch.Tensor,
+    first: torch.Tensor,
+) -> None:
+    """The first product sums over four elements, too few for tcgen05."""
+    for tile_m, tile_n in hl.tile(first.shape):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(4):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        first[tile_m, tile_n] = acc
+    for tile_m, tile_n in hl.tile(product.shape):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(a.size(1)):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        product[tile_m, tile_n] = acc
+    for tile_i in hl.tile(x.size(0)):
+        out[tile_i] = torch.amax(x[tile_i, :], -1)
+
+
+_BESIDE_A_PRODUCT = [
+    _product_and_row_maxima,
+    _product_and_doubled,
+    _two_products_and_row_maxima,
+]
+
+
+def _args_beside_a_product(
+    fn: Callable[..., None], device: str
+) -> tuple[torch.Tensor, ...]:
+    def ints(*size: int) -> torch.Tensor:
+        return torch.randint(-3, 4, size, device=device).float()
+
+    outputs = [torch.empty(136, 200, device=device)]
+    outputs.append(torch.empty((100, 1004)[: 1 + (fn is _product_and_doubled)]))
+    if fn is _two_products_and_row_maxima:
+        outputs.append(torch.empty(136, 200))
+    return (
+        ints(136, 96).bfloat16(),
+        ints(96, 200).bfloat16(),
+        ints(100, 1004),
+        *(output.to(device) for output in outputs),
+    )
+
+
+@pytest.mark.parametrize("fn", _BESIDE_A_PRODUCT)
+def test_a_product_beside_a_loop_of_its_launch_keeps_the_ordinary_search(
+    fn: Callable[..., None],
+) -> None:
+    # The search for the tcgen05 pipeline, which such a kernel cannot run, held
+    # the tile of the product at 64x8 or more. Beside a row reduction the
+    # default did not bind:
+    #     reduction axis 0 has no thread budget left
+    kernel = helion.kernel(
+        fn, backend="cute", static_shapes=True, autotune_effort="none"
+    )
+    args = _args_beside_a_product(fn, "cpu")
+    with gb300_target(), forbid_cuda_work():
+        bound = kernel._bind_isolated(args)
+        assert not bound.config_spec.tcgen05.search_enabled
+        default = bound.config_spec.default_config()
+        assert default.config["block_sizes"][0] < 64
+        assert "pid_shared" in bound.to_code(default)
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize("fn", _BESIDE_A_PRODUCT)
+def test_cuda_a_product_beside_a_loop_of_its_launch_matches_eager(
+    fn: Callable[..., None],
+) -> None:
+    kernel = helion.kernel(
+        fn, backend="cute", static_shapes=True, autotune_effort="none"
+    )
+    args = _args_beside_a_product(fn, str(DEVICE))
+    kernel(*args)
+    a, b, x, product, out, *first = args
+    assert torch.equal(product, a.float() @ b.float())
+    assert torch.equal(out, x * 2 if out.ndim == 2 else x.amax(-1))
+    for small in first:
+        assert torch.equal(small, a[:, :4].float() @ b[:4].float())

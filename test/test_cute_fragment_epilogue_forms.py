@@ -1,6 +1,6 @@
 """Ordinary source forms the thread-local tcgen05 epilogue planner admits.
 
-The kernels are batched BF16 GEMMs followed by an epilogue
+The kernels are batched BF16 or FP16 GEMMs followed by an epilogue
 (``helion._testing.cute_epilogue``); every test binds on CPU for a GB300 and
 inspects the generated source or the reason of a decline.
 """
@@ -10,6 +10,7 @@ from __future__ import annotations
 import functools
 import inspect
 import logging
+import random
 import re
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -32,7 +33,11 @@ from helion._compiler.cute.cute_mma_dag_codegen import ALIAS_KIND
 from helion._compiler.device_ir import IfGraphInfo
 from helion._compiler.device_ir import control_flow_child_graph_ids
 from helion._testing import cute_epilogue
+from helion._testing.cute_dense_tcgen05 import bind_bmm
 from helion._testing.cute_dense_tcgen05 import wrapper_plans
+from helion._testing.cute_population_contracts import checked_initial_population
+from helion.autotuner.effort_profile import get_effort_profile
+from helion.autotuner.surrogate_pattern_search import LFBOTreeSearch
 import helion.language as hl
 from helion.language import _tracing_ops
 from helion.runtime.cute.host_wrappers.mma_dag import mma_dag_alias_guard
@@ -1605,17 +1610,14 @@ def caller_entry_at_the_block_size(
     return out
 
 
-def test_a_declined_leading_block_size_ends_the_bind_it_ended() -> None:
-    # A load of one entry at a scalar of a tile ended this kernel's bind
-    # before the forms.  The planner takes that load now, and declines the
-    # program for its store, which leads with the tile's block size, at
-    # bind: the kernel is no candidate whose every config is refused, and
-    # its bind ends as it did.
+def test_a_leading_block_size_stores_at_the_width_with_a_column_tensor() -> None:
     scale = torch.empty([OPS.out.shape[0]], dtype=torch.bfloat16)
-    with pytest.raises(
-        exc.BackendUnsupported, match="a load of one entry at a scalar of a tile"
-    ):
-        caller_entry_at_the_block_size._bind_isolated((OPS.a, OPS.w, scale, OPS.out))
+    bound = caller_entry_at_the_block_size._bind_isolated(
+        (OPS.a, OPS.w, scale, OPS.out)
+    )
+    code = bound.to_code(bound.config_spec.default_config(), output_origin_lines=False)
+    assert re.search(r"scale\.iterator \+ cutlass\.Int(?:32|64)\(tile_offset_0\)", code)
+    assert re.search(r"out\.iterator \+ cutlass\.Int(?:32|64)\(1\) \*", code)
 
 
 @helion.kernel(backend="cute", static_shapes=True, fast_math=False)
@@ -1809,34 +1811,17 @@ def test_scalar_store_subscript_is_its_tiles_begin() -> None:
     for where in ("begin", "id"):
         bound = stored_at_a_scalar._bind_isolated((OPS.a, OPS.w, out, where))
         _assert_native(bound.to_code(config), 128)
-    # ``batch.block_size`` names batch 1 on every tile and is traced as the
-    # batch tile itself (KNOWN_GAPS.md,
-    # tile-block-size-subscript-read-as-the-tile).  A program that is new
-    # with the forms does not lead its store with it, whatever the ranks of
-    # its value and of its accumulator and whatever its other subscripts.
-    # The planner declines it at bind, and the kernel keeps what it had: the
-    # candidate that no config planned (a rank-2 value at exact tiles), each
-    # config refused for the decline's reason, or no candidate at all (a
-    # store through a column tensor that the planner never took).
-    for where, candidate in (
-        ("block_size", True),
-        ("block_size, unsqueezed", True),
-        ("block_size, mixed", False),
-    ):
+    # The constant batch 1 cannot be addressed by an epilogue that
+    # requires a store at the current batch tile.
+    for where in ("block_size", "block_size, unsqueezed", "block_size, mixed"):
         bound = stored_at_a_scalar._bind_isolated((OPS.a, OPS.w, out, where))
         state = bound.config_spec.tcgen05
-        assert state.search_enabled == candidate, where
-        if candidate:
-            with pytest.raises(exc.BackendUnsupported) as raised:
-                bound.to_code(config)
-            message = str(raised.value)
-            assert "ownership proof rejected this config: E-STORE" in message
-        else:
-            decline = state.epilogue_decline
-            assert decline is not None
-            assert decline.code == "E-STORE"
-            message = f"{decline.message} {decline.location}"
-        assert "leads with its batch tile or the tile's block size" in message
+        assert not state.search_enabled, where
+        decline = state.epilogue_decline
+        assert decline is not None
+        assert decline.code == "E-STORE"
+        message = f"{decline.message} {decline.location}"
+        assert "store subscripts are not derived one each" in message
         assert "[batch.block_size, m, " in message
 
 
@@ -1902,9 +1887,7 @@ def test_inductor_keeps_only_the_plans_it_had_over_a_callers_output() -> None:
     config = cute_epilogue.dense_config()
     # The third such program, rank-3 values stored through the batch and row
     # tiles and a one-dimensional tensor, leads its store with the batch
-    # tile, which the trace does not tell from the tile's block size
-    # (KNOWN_GAPS.md, tile-block-size-subscript-read-as-the-tile): it stays
-    # the candidate that no config plans.
+    # tile. It stays the candidate that no config plans.
     mixed = caller_mixed._bind_isolated(args)
     assert mixed.config_spec.tcgen05.search_enabled
     with pytest.raises(
@@ -2033,3 +2016,75 @@ def test_calls_that_the_bind_does_not_check_carry_the_launch_guard() -> None:
         guard.check(launch(out[0, :, 0], out))
     unguarded = SimpleNamespace(_helion_cute_wrapper_plans=own)
     assert mma_dag_alias_guard(unguarded, launch(scale, out)) is None
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="full")
+def batched_bias(
+    a: torch.Tensor,
+    w: torch.Tensor,
+    bias: torch.Tensor,
+    v: torch.Tensor | None,
+    out: torch.Tensor,
+) -> None:
+    for z, y, x in hl.tile([a.size(0), a.size(1), w.size(2)]):
+        acc = hl.zeros([z, y, x], dtype=torch.float32)
+        for r in hl.tile(a.size(2)):
+            acc = torch.baddbmm(acc, a[z, y, r], w[z, r, x])
+        if v is None:
+            col = (0.25 * bias[y].float()).reshape([y, 1])
+            out[z, y, x] = (col - 1.5 * acc).to(a.dtype)
+        else:
+            col = (0.5 * bias[y].float()).reshape([y, 1])
+            value = -2.0 * (col + v[x].float()) + 0.125 * acc.half().float()
+            out[z, y, x] = torch.relu(value).half()
+
+
+@pytest.mark.parametrize(
+    ("n", "k", "computed"), [(512, 96, False), (512, 96, True), (192, 80, False)]
+)
+def test_fragment_search_offers_only_whole_source_tiles(
+    n: int, k: int, computed: bool
+) -> None:
+    b, m = 4, 2304
+    dtype = torch.float16 if computed else torch.bfloat16
+    args = (
+        torch.empty((b, m, k), dtype=dtype),
+        torch.empty((b, k, n), dtype=dtype),
+        torch.empty(m, dtype=dtype),
+        torch.empty(n, dtype=dtype) if computed else None,
+        torch.empty((b, m, n), dtype=dtype),
+    )
+    bound = batched_bias._bind_isolated(args)
+    spec = bound.config_spec
+    # A 128x256 source has no fragment layout, and a 64-deep K
+    # tile leaves a partial tile at K=96.
+    allowed = {
+        (1, 128, width, depth)
+        for width in (64, 128)
+        for depth in (16, 32, 64)
+        if n % width == 0 and k % depth == 0
+    }
+    assert tuple(spec.default_config()["block_sizes"]) in allowed
+    state = random.getstate()
+    try:
+        random.seed(931904)
+        with bound.env:
+            kwargs = LFBOTreeSearch.get_kwargs_from_profile(
+                get_effort_profile("full"), bound.settings
+            )
+            search = LFBOTreeSearch(bound, args, **kwargs)
+            population = checked_initial_population(search)
+            tiles = {
+                tuple(search.config_gen.unflatten(row)["block_sizes"])
+                for row in population
+            }
+    finally:
+        random.setstate(state)
+    assert tiles <= allowed
+
+
+def test_plain_batched_store_keeps_its_narrow_seed() -> None:
+    # A 64-row seed normalizes to 128 rows. Dropping it leaves a
+    # 128x16 default that emits no cute.gemm.
+    bound = bind_bmm((2, 1536, 1131, 128), torch.bfloat16, b_k_major=True)
+    assert bound.config_spec.default_config()["block_sizes"] == [1, 128, 128, 64]

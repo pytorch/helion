@@ -23,23 +23,32 @@ from ...utils import compute_slice_size
 from .match_common import node_tensor
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from ...compile_environment import CompileEnvironment
     from ...device_ir import DeviceIR
 
 
-def computes_each_element(device_ir: DeviceIR) -> bool:
+def computes_each_element(
+    device_ir: DeviceIR,
+    besides: Callable[[torch.fx.Node], bool] = lambda node: False,
+) -> bool:
     """Whether a kernel is one root loop that does nothing but load, store and compute
-    elementwise: a top-k, a scan or a reshape reads more of a row than the element it
-    computes."""
+    elementwise, the nodes that ``besides`` takes aside: a top-k, a scan or a reshape
+    reads more of a row than the element it computes."""
 
     def plain(node: torch.fx.Node) -> bool:
         if node.target is subscript:
             # A view that adds dims of one element, no part of the value.
             index = cast("list[object]", node.args[1])
             return all(item is None or item == slice(None) for item in index)
-        return node.target in (load, store, _host_tensor, _get_symnode) or (
-            isinstance(node.target, torch._ops.OpOverload)
-            and torch.Tag.pointwise in node.target.tags
+        return (
+            node.target in (load, store, _host_tensor, _get_symnode)
+            or (
+                isinstance(node.target, torch._ops.OpOverload)
+                and torch.Tag.pointwise in node.target.tags
+            )
+            or besides(node)
         )
 
     return len(device_ir.grid_block_ids) == 1 and all(

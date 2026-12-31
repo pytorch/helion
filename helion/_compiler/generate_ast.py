@@ -38,7 +38,9 @@ from .helper_function import CodegenInterface
 from .inductor_lowering import CodegenState
 from .inductor_lowering import codegen_call_with_graph
 from .loop_dependency_checker import mark_intra_loop_raw_barriers
+from .output_header import HOST_SOURCE_CALL_ATTR
 from .output_header import get_needed_import_lines
+from .output_header import protect_kernel_names
 from .program_id import ForEachProgramID
 from .scratch_tensors import drop_unused_scratch_arguments
 from .scratch_tensors import is_allocation_call
@@ -257,6 +259,11 @@ class GenerateAST(NodeVisitor, CodegenInterface):
 
         # Initialize our attributes
         self.host_function = func
+        self._factory_call: str | None = None
+        self._factory_device_source: str | None = None
+        self._host_locals = func.definition.function_locals.get(
+            (func.name, func.location.lineno or 0), frozenset()
+        )
         backend = CompileEnvironment.current().backend
         self.backend = backend
         # The backend's per-pass state (``Backend.new_codegen_state``); the
@@ -295,6 +302,9 @@ class GenerateAST(NodeVisitor, CodegenInterface):
         # For each loop around the statements being generated, innermost last:
         # the names that the values it carries have ahead of it (``carrying``).
         self.carried_initials: list[frozenset[str]] = []
+        # The variables that the loops being generated carry, with their FX
+        # values (``carried_values``).
+        self._carried: list[tuple[str, object]] = []
         self.current_root_graph_info: GraphInfo | None = None
         self.max_thread_block_dims = [1, 1, 1]
         self.root_thread_block_dims = [1, 1, 1]
@@ -344,6 +354,7 @@ class GenerateAST(NodeVisitor, CodegenInterface):
             self.codegen_graphs,
             self.host_function.device_ir.root_ids,
             CompileEnvironment.current().backend,
+            divergent_loops=backend.divergent_loops(self),
         )
 
     def allow_dead_assignments_owned_by_nodes(self, nodes: tuple[Node, ...]) -> None:
@@ -564,6 +575,22 @@ class GenerateAST(NodeVisitor, CodegenInterface):
             # A persistent reduction covers the whole dim at once.
             return None
         return loops[-1].strategy.index_var(block_id)
+
+    def range_reduction_block(self, length: object) -> int | None:
+        """The reduction dim whose positions a range of ``length`` elements holds
+        (``hl.arange(x[:, t].size(0))``), if its loop is active, rolled or not.  The
+        range is that loop's index then, and starts at its offset."""
+        env = CompileEnvironment.current()
+        if not isinstance(length, torch.SymInt):
+            return None
+        block_id = env.resolve_block_id(length)
+        if (
+            block_id is None
+            or not env.block_sizes[block_id].reduction
+            or not self.active_device_loops.get(block_id)
+        ):
+            return None
+        return block_id
 
     def mask_var(self, block_idx: int) -> str | None:
         if loops := self.active_device_loops[block_idx]:
@@ -899,7 +926,7 @@ class GenerateAST(NodeVisitor, CodegenInterface):
 
     @contextlib.contextmanager
     def divergent_control_flow(self) -> Iterator[None]:
-        """Generate statements of a branch or while loop whose condition a
+        """Generate statements of a branch or loop whose condition or length a
         CuTe SIMT thread may evaluate differently from its neighbours; a
         block-wide barrier must not be placed inside
         (``divergent_control_flow_depth``)."""
@@ -908,6 +935,34 @@ class GenerateAST(NodeVisitor, CodegenInterface):
             yield
         finally:
             self.divergent_control_flow_depth -= 1
+
+    @contextlib.contextmanager
+    def carried_values(self, values: Mapping[str, object]) -> Iterator[None]:
+        """Generate the body of a loop that updates the variables ``values``,
+        given with their FX values (``open_loop_names``)."""
+        depth = len(self._carried)
+        self._carried.extend(values.items())
+        try:
+            yield
+        finally:
+            del self._carried[depth:]
+
+    def open_loop_names(self) -> dict[str, object]:
+        """The names that a loop updates whose body is being generated, with the
+        FX value that says their shape and dtype: some of their assignments may
+        still be to come.  Such a variable gets a name per assignment, merged once
+        the loop is complete (``DeviceFunction.merged_values``)::
+
+            v_1 = 8
+            for tile_offset_1 in range(0, 16):
+                load = x[v_1 + r]  # 8, 11, 14, ...
+                v_8 = v_1 + 3  # one variable with v_1 after the loop
+        """
+        return {
+            alias: value
+            for name, value in self._carried
+            for alias in self.device_function.variable_aliases(name)
+        }
 
     def active_thread_axis_sizes(self) -> dict[int, int]:
         """The thread count along each launch axis the body being generated may
@@ -979,7 +1034,8 @@ class GenerateAST(NodeVisitor, CodegenInterface):
         tile_strategy = getattr(self.device_function, "tile_strategy", None)
         if tile_strategy is None:
             return sizes
-        for strategy in getattr(tile_strategy, "strategies", []):
+        # Loops over one registered block size run on one strategy, listed for each.
+        for strategy in dict.fromkeys(getattr(tile_strategy, "strategies", [])):
             if strategy.thread_axes_used() <= 0:
                 continue
             base_axis = tile_strategy.thread_axis_for_strategy(strategy)
@@ -1293,7 +1349,8 @@ class GenerateAST(NodeVisitor, CodegenInterface):
                     # order; none owning the root leaves it to the ordinary
                     # lowering below.
                     root_emitters = CompileEnvironment.current().backend.root_emitters()
-                    if not any(emitter.try_emit(self) for emitter in root_emitters):
+                    owner = next((e for e in root_emitters if e.try_emit(self)), None)
+                    if owner is None:
                         grid_state = self.current_grid_state
                         if isinstance(grid_state, DeviceGridState):
                             # Codegen the body first so synthetic free-``hl.arange``
@@ -1344,6 +1401,7 @@ class GenerateAST(NodeVisitor, CodegenInterface):
                                 )
                         else:
                             codegen_call_with_graph(self, root, [])
+                    self.backend.end_root_loop(self, root_graph_info, owner)
                 finally:
                     self.current_root_graph_info = previous_root_graph_info
 
@@ -1387,17 +1445,6 @@ class GenerateAST(NodeVisitor, CodegenInterface):
                     if persistent_body is not None:
                         # pyrefly: ignore [bad-assignment]
                         self.device_function.body = persistent_body
-                    else:
-                        # The persistent path pulls the backend's post-loop
-                        # cleanup out of the work-tile loop; the flat-grid path
-                        # must order it last the same way (a tcgen05 multi-store
-                        # fan-out's one-shot teardown runs after every store
-                        # reads the accumulator).
-                        self.device_function.body = (
-                            self.backend.reorder_post_loop_statements(
-                                self.device_function, list(self.device_function.body)
-                            )
-                        )
                 # Mark extra params as placeholder args — they appear only in
                 # placeholder strings, not in the AST body, so DCE would
                 # otherwise remove them.
@@ -1410,6 +1457,21 @@ class GenerateAST(NodeVisitor, CodegenInterface):
                 return self.device_function.codegen_function_call()
             return None
         return self.generic_visit(node)
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
+        # A nested function sees both its own locals and captured names.
+        assert isinstance(node, ExtendedAST)
+        previous = self._host_locals
+        self._host_locals = (
+            previous
+            | self.host_function.definition.function_locals.get(
+                (node.name, node._location.lineno or 0), frozenset()
+            )
+        )
+        try:
+            return self.generic_visit(node)
+        finally:
+            self._host_locals = previous
 
     def visit_Name(self, node: ast.Name) -> ast.AST:
         from .type_info import ConfigFragmentType
@@ -1440,7 +1502,11 @@ class GenerateAST(NodeVisitor, CodegenInterface):
                     if type(value) in (torch.dtype, torch.device)
                     else repr(value)
                 )
-            if origin.needs_rename():
+            # A local can inherit the origin of the global selected during
+            # tracing. Its assignment makes that selection again at launch.
+            if origin.needs_rename() and (
+                self.on_device or node.id not in self._host_locals
+            ):
                 # `x` => `_source_module.x`
                 return expr_from_string(origin.host_str())
         return node
@@ -1466,6 +1532,7 @@ class GenerateAST(NodeVisitor, CodegenInterface):
             )
         elif (
             isinstance(type_info, SequenceType)
+            and not type_info.record_choices
             and type_info.element_types
             and all(isinstance(x, TileIndexType) for x in type_info.unpack())
         ):
@@ -1519,30 +1586,108 @@ class GenerateAST(NodeVisitor, CodegenInterface):
                     ast_args=[*ast_params.arguments.values()],
                 )
             )
-        if not self.on_device and self._needs_device_kwarg(node):
-            node = self._inject_device_kwarg(node)
-        return self.generic_visit(node)
+        call = self.generic_visit(node)
+        if not self.on_device and isinstance(func_node, ast.Name):
+            # Keep a user's call distinct from a generated builtin call even
+            # in a branch type propagation skipped.
+            setattr(call, HOST_SOURCE_CALL_ATTR, True)
+        if not self.on_device and not any(kw.arg == "device" for kw in node.keywords):
+            assert isinstance(call, ast.Call)
+            self._supply_factory_device(func_node, call)
+        return call
 
-    def _needs_device_kwarg(self, node: ast.Call) -> bool:
-        """Check if a host-level torch factory call is missing device=."""
+    def _factory_var(self, prefix: str) -> str:
+        # These names are read in nested Python scopes as well as the wrapper.
+        scopes = self.host_function.definition.function_locals.values()
+        name = self.device_function.new_var(prefix)
+        while any(name in scope for scope in scopes):
+            name = self.device_function.new_var(prefix)
+        return name
+
+    def _supply_factory_device(self, original: ast.expr, call: ast.Call) -> None:
+        """Default to the first tensor's device only for actual factories."""
         from .type_info import CallableType
+        from .type_info import NestedFunctionType
+        from .type_info import TensorType
 
-        func_node = node.func
-        if not isinstance(func_node, ExtendedAST):
-            return False
-        fn_type = func_node._type_info
-        if not isinstance(fn_type, CallableType):
-            return False
-        if fn_type.value not in _device_constructors():
-            return False
-        return not any(kw.arg == "device" for kw in node.keywords)
+        assert isinstance(original, ExtendedAST)
+        info = original._type_info
+        if info is None:
+            return
+        if (
+            isinstance(info, NestedFunctionType)
+            and isinstance(original, ast.Name)
+            and info.func_node.name == original.id
+        ):
+            return
+        factory = isinstance(info, CallableType) and any(
+            info.value is constructor for constructor in _device_constructors()
+        )
+        # A local or a computed callee can select a different callable on
+        # reuse, including a non-factory or a tensor method in either arm.
+        receiver = original
+        while isinstance(receiver, ast.Attribute):
+            if isinstance(receiver.value, ExtendedAST) and isinstance(
+                receiver.value._type_info, TensorType
+            ):
+                # A tensor method already has its receiver's device.
+                break
+            receiver = receiver.value
+        dynamic = (
+            isinstance(receiver, ast.Name)
+            and receiver.id in self._host_locals
+            or isinstance(receiver, (ast.IfExp, ast.Subscript, ast.Call))
+        )
+        if not (dynamic or factory):
+            return
+        name = self.host_function.first_tensor_param()
+        if name is None:
+            return
+        wrapped = dynamic or any(kw.arg is None for kw in call.keywords)
+        # Nested scopes can shadow even the first tensor parameter. Capture
+        # it once at wrapper entry, shared by direct and indirect factories.
+        if wrapped or any(
+            isinstance(
+                scope, (ast.FunctionDef, ast.ListComp, ast.DictComp, ast.GeneratorExp)
+            )
+            for scope in ExtendedAST.current()
+        ):
+            if self._factory_device_source is None:
+                self._factory_device_source = self._factory_var("_helion_device_source")
+                self.statements_stack[0].insert(
+                    0, statement_from_string(f"{self._factory_device_source} = {name}")
+                )
+            name = self._factory_device_source
+        if not wrapped:
+            call.keywords.append(
+                create(
+                    ast.keyword, arg="device", value=expr_from_string(f"{name}.device")
+                )
+            )
+            return
 
-    def _inject_device_kwarg(self, node: ast.Call) -> ast.Call:
-        if (name := self.host_function.first_tensor_param()) is not None:
-            device_expr = expr_from_string(f"{name}.device")
-            new_kw = create(ast.keyword, arg="device", value=device_expr)
-            node.keywords = [*node.keywords, new_kw]
-        return node
+        # Evaluate each expression once. Expanded keyword arguments may
+        # already supply a device. Positional-only parameters leave all
+        # user keyword names available to the original callable.
+        if self._factory_call is None:
+            self._factory_call = self._factory_var("_helion_factory_call")
+            self.ensure_module_statements("import torch.utils._device")
+            self.statements_stack[0].insert(
+                0,
+                statement_from_string(
+                    f"""def {self._factory_call}(fn, /, *args, **kwargs):
+    if "device" not in kwargs:
+        for op in torch.utils._device._device_constructors():
+            if fn is op:
+                kwargs["device"] = {name}.device
+                break
+    return fn(*args, **kwargs)
+"""
+                ),
+            )
+        call.args = [call.func, *call.args]
+        call.func = ast.Name(id=self._factory_call, ctx=ast.Load())
+        setattr(call, HOST_SOURCE_CALL_ATTR, True)
 
     def host_dead_code_elimination(
         self, dead_allocations: Collection[str] = ()
@@ -1657,44 +1802,54 @@ def generate_ast(
     pass leaves nothing behind but its host prefix, which is dropped here;
     per-pass state of the memory transforms lives on the pass's
     ``GenerateAST`` (``prologue_first_indexing``), so a retry starts it afresh.
+    The policy may also start all of this over, from the first config
+    (``RetryPolicy.run``).
     """
     from .device_ir import refuse_replaced_power_scalars
 
     prefix_length = len(_host_prefix) if _host_prefix is not None else 0
     backend = CompileEnvironment.current().backend
     policy = backend.retry_policy()
-    with policy.scope():
-        while True:
-            try:
-                module = _generate_ast(
-                    func,
-                    config,
-                    emit_repro_caller,
-                    store_transform=store_transform,
-                    load_transform=load_transform,
-                    extra_params=extra_params,
-                    _codegen_graphs=_codegen_graphs,
-                    _memory_counters=_memory_counters,
-                    _host_prefix=_host_prefix,
-                    _bounded_cache_request=_bounded_cache_request,
-                )
-                # Every replacement that code generation makes has been
-                # made: a power's scalar that one replaced is judged here.
-                with func:
-                    refuse_replaced_power_scalars(func.device_ir)
-                CompileEnvironment.current().report_descriptor_refusals()
-                return module
-            except policy.signals as signal:
-                # ``NO_RETRY`` has no signals: ``except ()`` catches nothing
-                # and every error propagates from the single pass above.
-                if _host_prefix is not None:
-                    del _host_prefix[prefix_length:]
-                repaired = policy.repair(
-                    signal, config, caller_graphs=_codegen_graphs is not None
-                )
-                if repaired is None:
-                    raise
-                config = repaired
+
+    def generate() -> ast.Module:
+        attempt = config
+        with policy.scope():
+            while True:
+                try:
+                    module = _generate_ast(
+                        func,
+                        attempt,
+                        emit_repro_caller,
+                        store_transform=store_transform,
+                        load_transform=load_transform,
+                        extra_params=extra_params,
+                        _codegen_graphs=_codegen_graphs,
+                        _memory_counters=_memory_counters,
+                        _host_prefix=_host_prefix,
+                        _bounded_cache_request=_bounded_cache_request,
+                    )
+                    # Every replacement that code generation makes has been
+                    # made: a power's scalar that one replaced is judged here.
+                    with func:
+                        refuse_replaced_power_scalars(func.device_ir)
+                    CompileEnvironment.current().report_descriptor_refusals()
+                    protect_kernel_names(module, func.name)
+                    return module
+                except policy.signals as signal:
+                    # ``NO_RETRY`` has no signals: ``except ()`` catches nothing
+                    # and every error propagates from the single pass above.
+                    if _host_prefix is not None:
+                        del _host_prefix[prefix_length:]
+                    repaired = policy.repair(
+                        signal, attempt, caller_graphs=_codegen_graphs is not None
+                    )
+                    if repaired is None:
+                        raise
+                    attempt = repaired
+
+    # A stage's graphs, host prefix and memory counters are its caller's, whose own
+    # generation the policy starts over.
+    return generate() if _codegen_graphs is not None else policy.run(generate, func)
 
 
 def _unloaded_host_tensor_record(

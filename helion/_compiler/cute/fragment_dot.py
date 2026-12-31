@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 from typing import cast
 
 import torch
+from torch._inductor.virtualized import V
 from torch.fx import Node
 
 from ... import exc
@@ -32,7 +33,9 @@ from .fragment_context import HostTensor
 from .fragment_domain import CoordinateOrigin
 from .fragment_domain import OwnershipTerm
 from .fragment_domain import project_contracted_ownership
+from .fragment_domain import project_or_search
 from .fragment_domain import rewrite_ownership
+from .fragment_domain import unproved_ownership
 from .fragment_dot_support import fragment_half_dot_supported
 from .fragment_dot_support import fragment_tf32_dot_supported
 from .fragment_memory import FragmentMemoryEmitter
@@ -94,17 +97,20 @@ def _dot_output_domain(
     acc: Fragment | None,
     axes: tuple[str, ...],
     contracted: str,
+    *,
+    physical_views: set[Node] | None = None,
 ) -> Callable[[tuple[str, ...]], tuple[OwnershipTerm, ...]] | None:
     """Lazily project ownership when a consumer needs the output domain."""
     if not any(value is not None and value.logical_domain for value in (lhs, rhs, acc)):
         return None
 
     @functools.cache
-    def project() -> tuple[OwnershipTerm, ...]:
+    def project(physical: bool) -> tuple[OwnershipTerm, ...]:
         # A direct store never consumes ownership. Only consumers that need
-        # it should require proof of a mixed free/contraction predicate.
+        # it should project a mixed free/contraction predicate.
         # The accumulator has no contracted axis, including empty masks.
         projected = list(acc.broadcast_domain(axes)) if acc is not None else []
+        project_axis = project_contracted_ownership if physical else project_or_search
         for operand, coordinates in (
             (lhs, (*axes[:-2], axes[-2], contracted)),
             (rhs, (*axes[:-2], contracted, axes[-1])),
@@ -117,7 +123,7 @@ def _dot_output_domain(
                 )
                 if dim < len(operand.shape) - 2 and size == 1
             }
-            for term in project_contracted_ownership(
+            for term in project_axis(
                 operand.domain(coordinates),
                 dict(zip(coordinates, operand.shape, strict=True)),
                 contracted,
@@ -129,7 +135,10 @@ def _dot_output_domain(
 
     def domain(coordinates: tuple[str, ...]) -> tuple[OwnershipTerm, ...]:
         mapping: dict[CoordinateOrigin, str] = dict(zip(axes, coordinates, strict=True))
-        return tuple(rewrite_ownership(term, mapping) for term in project())
+        # A shared dot may read a reduction whose predicates depend on the
+        # consumer. Cache the two projections separately.
+        physical = physical_views is None or V.current_node in physical_views
+        return tuple(rewrite_ownership(term, mapping) for term in project(physical))
 
     return domain
 
@@ -172,9 +181,40 @@ class FragmentDotEmitter(FragmentMemoryEmitter):
         self.held.pop()
         return view
 
+    def without_padding(self, value: Fragment, source: Node, dim: int) -> Fragment:
+        """Zero the missing elements along K without restaging a resident tile.
+
+        A later reduction can register a block with the same size as K. Only
+        the operand itself tells us whether tracing inserted a zero fill.
+        """
+        if value.logical_domain is None or (
+            source.target is _tracing_ops._mask_to and source.args[1] == 0
+        ):
+            return value
+        axes = tuple(self.df.new_var("fragment_operand_axis") for _ in value.shape)
+        masks = unproved_ownership(
+            (term for term in value.domain(axes) if axes[dim] in term.coordinates),
+            dict(zip(axes, value.shape, strict=True)),
+        )
+        if not masks:
+            return value
+
+        def element(coords: tuple[str, ...]) -> str:
+            mapping: dict[CoordinateOrigin, str] = dict(zip(axes, coords, strict=True))
+            valid = self.predicate([rewrite_ownership(term, mapping) for term in masks])
+            read, zero = value.read(coords), self.cast("0", value.dtype)
+            return f"({read} if {valid} else {zero})"
+
+        return replace(value, element=element)
+
     def dot(self, node: Node, values: dict[Node, object]) -> Fragment:
         lhs, rhs = (values[cast("Node", x)] for x in node.args[:2])
         assert isinstance(lhs, Fragment) and isinstance(rhs, Fragment)
+        # The physical holes in two unproved views need not agree along K.
+        # Do not introduce a new mask on either operand in that case.
+        if node not in self.physical_views:
+            lhs = self.without_padding(lhs, cast("Node", node.args[0]), -1)
+            rhs = self.without_padding(rhs, cast("Node", node.args[1]), -2)
         acc = values[node.args[2]] if isinstance(node.args[2], Node) else None
         assert acc is None or isinstance(acc, Fragment)
         out = cast("torch.Tensor", node.meta["val"])
@@ -185,6 +225,7 @@ class FragmentDotEmitter(FragmentMemoryEmitter):
             acc,
             tuple(self.df.new_var("fragment_dot_axis") for _ in shape),
             self.df.new_var("fragment_dot_contracted"),
+            physical_views=self.physical_views,
         )
         requested = cast("torch.dtype | None", node.args[3])
         acc_dtype = acc.dtype if acc is not None else None

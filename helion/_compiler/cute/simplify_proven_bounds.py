@@ -279,28 +279,31 @@ def _range_interval(
     return _checked_interval(start, last, step)
 
 
-def _supported_body(statements: list[ast.stmt]) -> bool:
-    """Reject control flow whose scalar dataflow this small pass cannot model."""
+def _supported_statements(statements: list[ast.stmt]) -> bool:
     for statement in statements:
         if isinstance(statement, ast.Assign):
             if len(statement.targets) != 1 or not isinstance(
                 statement.targets[0], (ast.Name, ast.Subscript)
             ):
                 return False
-        elif isinstance(statement, ast.If):
-            if not _supported_body(statement.body) or not _supported_body(
-                statement.orelse
+        elif isinstance(statement, (ast.If, ast.For)):
+            if isinstance(statement, ast.For) and not isinstance(
+                statement.target, ast.Name
             ):
                 return False
-        elif isinstance(statement, ast.For):
-            if not isinstance(statement.target, ast.Name):
-                return False
-            if not _supported_body(statement.body) or not _supported_body(
+            if not _supported_statements(statement.body) or not _supported_statements(
                 statement.orelse
             ):
                 return False
         elif not isinstance(statement, (ast.Expr, ast.Pass)):
             return False
+    return True
+
+
+def _supported_body(statements: list[ast.stmt]) -> bool:
+    """Reject control flow whose scalar dataflow this small pass cannot model."""
+    if not _supported_statements(statements):
+        return False
     module = ast.Module(body=statements, type_ignores=[])
     return not any(
         isinstance(

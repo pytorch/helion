@@ -13,6 +13,7 @@ import cutlass
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import arith
 from cutlass._mlir.dialects import llvm
+from cutlass._mlir.dialects import nvvm
 from cutlass._mlir.dialects import vector as _vector_dialect
 import cutlass.cute as cute
 
@@ -141,6 +142,29 @@ def store_u64_vec(
     vecty = ir.VectorType.get([len(vals)], cutlass.Uint64.mlir_type)
     packed = _vector_dialect.from_elements(vecty, [v.ir_value() for v in vals])
     store(ptr, packed)
+
+
+def ldsm_x4_trans_b16(ptr: object) -> object:
+    """Four blocks of 8 by 8 values of 2 bytes, each lane at a row of one of them:
+    lanes ``8 * b`` to ``8 * b + 7`` name the rows of block ``b``.  Lane ``4 * g + c``
+    gets column ``g`` of the rows ``2 * c`` and ``2 * c + 1`` of all four, one packet
+    of eight values (``ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16``).  All lanes of
+    a warp run it together: the intrinsic is convergent, so that no pass of the
+    compiler copies it into two branches, as it might an inline assembly."""
+    u32 = cutlass.Uint32.mlir_type
+    read = nvvm.ldmatrix(
+        ptr.llvm_ptr,
+        4,
+        nvvm.MMALayout.col,
+        results=[llvm.StructType.get_literal([u32] * 4)],
+    )
+    packet = _vector_dialect.from_elements(
+        ir.VectorType.get([4], u32),
+        [llvm.extractvalue(u32, read, [i]) for i in range(4)],
+    )
+    return _vector_dialect.bitcast(
+        ir.VectorType.get([8], cutlass.Uint16.mlir_type), packet
+    )
 
 
 def red_add_f32_vec(ptr: object, vals: list) -> None:

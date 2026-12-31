@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 import torch
 
@@ -98,6 +100,34 @@ def test_rank2_head_splits_match_the_matmul(
     bound(a, b, out)
     torch.testing.assert_close(
         out, head_split_reference(a, b * scale, out.shape), rtol=2e-2, atol=1e-1
+    )
+
+
+@pytest.mark.parametrize("reference", (False, True), ids=("default", "reference"))
+@pytest.mark.parametrize(
+    ("kernel", "shape"),
+    (
+        (head_split_mm, {"batch": 1, "heads": 12, "k": 768}),
+        (seq384_head_split_mm, {"batch": 2, "heads": 12, "k": 48, "seq": 384}),
+        (short_head_split_mm, {"batch": 8, "heads": 4, "k": 768, "seq": 64}),
+    ),
+    ids=("small_grid", "seq384_k48", "short_runs"),
+)
+def test_rank2_head_split_defaults_match_the_matmul(
+    kernel: helion.Kernel, shape: dict[str, Any], reference: bool
+) -> None:
+    """The default config and the tuner's reference both store the split."""
+    torch.manual_seed(0)
+    a, b, out = head_split_args(**shape, device=DEVICE)
+    bound = kernel.bind((a, b, out))
+    spec = bound.config_spec
+    config = spec.autotune_reference_config() if reference else spec.default_config()
+    assert "d_hier_layout" in bound.to_code(config)
+    bound.set_config(config)
+    out.fill_(float("nan"))
+    bound(a, b, out)
+    torch.testing.assert_close(
+        out, head_split_reference(a, b, out.shape), rtol=2e-2, atol=1e-1
     )
 
 

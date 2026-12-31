@@ -132,6 +132,21 @@ def self_masked_store_after_split(
 
 
 @helion.kernel(static_shapes=True)
+def half_changed_in_a_loop(x: torch.Tensor, flags: torch.Tensor) -> torch.Tensor:
+    n, d = x.shape
+    h = d // 2
+    out = x.new_empty([n, h])
+    for tile in hl.tile(n):
+        a, b = hl.split(x[tile, :].reshape([tile, 2, h]).permute(0, 2, 1))
+        if flags[tile][:, None] > 0:
+            b = b + 1
+        for _ in range(2):
+            a = a * 2 + b
+        out[tile, :] = a
+    return out
+
+
+@helion.kernel(static_shapes=True)
 def split_into_loop(x: torch.Tensor) -> torch.Tensor:
     n, d = x.shape
     h = d // 2
@@ -169,6 +184,40 @@ def row_scale_after_split(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     return lo, hi
 
 
+@helion.kernel(static_shapes=True)
+def halves_used_in_a_branch(
+    x: torch.Tensor, bias: torch.Tensor, flags: torch.Tensor
+) -> torch.Tensor:
+    """Both arms assign ``a`` and ``_``, which nothing reads behind the branch."""
+    n, d = x.shape
+    h = d // 2
+    out = x.new_empty([n, h])
+    for tile in hl.tile(n):
+        if flags[tile.begin] > 0:
+            a, _ = hl.split(x[tile, :].reshape([tile, 2, h]).permute(0, 2, 1))
+            out[tile, :] = a
+        else:
+            a = bias[tile, :]
+            _ = a * 2
+            out[tile, :] = a + _
+    return out
+
+
+@helion.kernel(static_shapes=True)
+def products_of_halves_added(x: torch.Tensor) -> torch.Tensor:
+    """``total`` has the coordinate of a half from the start."""
+    n, d = x.shape
+    out = x.new_empty([d // 2])
+    for tile in hl.tile(d):
+        half = tile.block_size // 2
+        total = hl.zeros([half])
+        for row in hl.grid(n):
+            left, right = hl.split(x[row, tile].reshape([half, 2]))
+            total = total + left * right
+        out[tile.begin // 2 + hl.arange(half)] = total
+    return out
+
+
 # One element per thread along the split dim, and two synthetic lanes.
 _WIDTHS = (16, 64)
 
@@ -178,6 +227,37 @@ class TestCuteSplitViewConsumers(TestCase):
     def _refused(self, kernel: object, args: tuple[object, ...], message: str) -> None:
         with self.assertRaisesRegex(exc.BackendUnsupported, message):
             code_and_output(kernel, args, block_sizes=[32])
+
+    def test_halves_in_loops_and_branches(self) -> None:
+        # ``test_cute_split_view_merges.py`` has what they give back.
+        x = torch.arange(64.0 * 16, device=DEVICE).view(64, 16)
+        bias = torch.arange(64.0 * 8, device=DEVICE).view(64, 8) + 2000
+        flags = (torch.arange(64, device=DEVICE) // 32).float()
+        rows = x[:4]
+        for kernel, args, expected in (
+            (
+                halves_used_in_a_branch,
+                (x, bias, flags),
+                torch.cat([bias[:32] * 3, x[32:, :8]]),
+            ),
+            (products_of_halves_added, (rows,), (rows[:, ::2] * rows[:, 1::2]).sum(0)),
+            (split_into_loop, (x,), x[:, :8] * x[:, 8:] * 2),
+        ):
+            with self.subTest(kernel=kernel.fn.__name__):
+                _code, out = code_and_output(kernel, args, block_sizes=[8])
+                torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+    def test_a_half_that_a_loop_and_a_branch_change(self) -> None:
+        flags = torch.arange(32, device=DEVICE) % 2
+        for d in _WIDTHS:
+            with self.subTest(d=d):
+                x = torch.arange(32.0 * d, device=DEVICE).view(32, d)
+                low, high = x.chunk(2, dim=1)
+                _code, out = code_and_output(
+                    half_changed_in_a_loop, (x, flags), block_sizes=[32]
+                )
+                expected = low * 4 + (high + flags[:, None]) * 3
+                torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
     def test_view_beside_another_lane_under_thread_layouts(self) -> None:
         # The view's dim rides the lane of the block of ``x``'s columns.  A
@@ -357,11 +437,6 @@ class TestCuteSplitViewConsumers(TestCase):
         )
         torch.testing.assert_close(planes, x[:, 8:].expand(4, 64, 8), rtol=0, atol=0)
         torch.testing.assert_close(plain, x[:, 8:], rtol=0, atol=0)
-
-    def test_loop_carry_refused(self) -> None:
-        # The device loop's body placeholder carries no view coordinates.
-        x = torch.randn([65, 64], device=DEVICE)
-        self._refused(split_into_loop, (x,), "_for_loop reads")
 
     def test_broadcast_keeps_view_coordinates(self) -> None:
         # The broadcasting product keeps the split dim's coordinates, which

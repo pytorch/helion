@@ -57,6 +57,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Iterator
     from collections.abc import Mapping
+    from collections.abc import Set as AbstractSet
 
 _MARKS = (
     FUSE_CARRY_ATTR,
@@ -145,8 +146,14 @@ class _Twins:
     indices read as their depth.  A name a loop rebinds after its use, or
     that something other than a plain assignment binds, tells nothing."""
 
-    def __init__(self, body: list[ast.stmt], canonical: Callable[[str], str]) -> None:
+    def __init__(
+        self,
+        body: list[ast.stmt],
+        canonical: Callable[[str], str],
+        predicated: AbstractSet[str],
+    ) -> None:
         self._canonical = canonical
+        self._predicated = predicated
         # Each statement outside the redo copies: its block, its index there
         # and the statement holding the block.
         self._positions: dict[int, tuple[list[ast.stmt], int, ast.stmt | None]] = {}
@@ -305,7 +312,9 @@ class _Twins:
             if record is not None:
                 operands.setdefault(record[1], []).append((binding, record[2]))
                 node.id = f"@{record[1]}"
-            elif is_pure_expression(binding.value) or _load_kind(binding.value):
+            elif is_pure_expression(binding.value) or _load_kind(
+                binding.value, self._predicated
+            ):
                 inner = self._spell(
                     binding, attr, plan, depths, inlining | {id(binding)}
                 )
@@ -406,11 +415,13 @@ def _unmark(node: ast.AST) -> None:
 
 
 def cut_carried_values(
-    body: list[ast.stmt], rename_groups: Mapping[str, str] | None = None
+    body: list[ast.stmt],
+    rename_groups: Mapping[str, str] | None = None,
+    predicated_tensors: AbstractSet[str] = frozenset(),
 ) -> list[ast.stmt]:
     """See the module docstring.  ``rename_groups`` maps a name to the one
     the final rename gives it, so a marked statement whose variable another
-    name shares stays."""
+    name shares stays.  ``predicated_tensors`` is the fuser's."""
     if not any(
         hasattr(node, mark)
         for stmt in body
@@ -424,7 +435,7 @@ def cut_carried_values(
 
     # Which values are still the first sweep's: decided before any cut, on the
     # statements as the passes left them.
-    twins = _Twins(body, canonical)
+    twins = _Twins(body, canonical, predicated_tensors)
     carried = {
         id(stmt)
         for block in _outside_blocks(body)

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import random
 import re
+from typing import TYPE_CHECKING
 
 import pytest
 import torch
@@ -23,9 +24,13 @@ from helion._compiler.cute.tcgen05_config import smem
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import gb300_target
+from helion._testing.cute_offline import compile_offline
 from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
 from helion.runtime.cute.launch_descriptor import _compiled_dtypes
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
 
@@ -373,6 +378,36 @@ def members2_into(
             acc1 = torch.addmm(acc1, xa, w1[tile_n, tile_k].T)
         y0[tile_m, tile_n] = acc0.to(x.dtype)
         y1[tile_m, tile_n] = acc1.to(x.dtype)
+
+
+def test_register_stores_fit_each_members_share() -> None:
+    # The 197-column rows preclude TMA stores. A pair divides 32
+    # columns per product into 16 per CTA. The default accumulator
+    # subtile of 32 columns would read two products in one store.
+    with gb300_target(), forbid_cuda_work():
+        for kernel, count in ((members2, 2), (members3, 3)):
+            bound = kernel._bind_isolated(_args(count, m=2048, n=197, k=64))
+            spec = bound.config_spec
+            bound.to_code(spec.default_config())
+            for seed in spec.autotune_seed_configs():
+                bound.to_code(seed)
+            code = bound.to_code(_pair_config(32))
+            assert (
+                "tcgen05_store_epi_tile = (cute.make_layout(128), cute.make_layout(16))"
+                in code
+            )
+
+
+def test_interleaved_stores_use_each_members_tile_width() -> None:
+    # Both outputs share an MMA, but neither has a unit stride. The SIMT
+    # stores must advance one output tile per pid, even for separate views.
+    with gb300_target(), forbid_cuda_work():
+        out = torch.empty(512, 384, 2, dtype=torch.bfloat16)
+        args = (*_args(2, m=384, n=512, k=256), out[..., 0].T, out[..., 1].T)
+        bound = members2_into._bind_isolated(args)
+        code = bound.to_code(_pair_config(32, cluster_m=1))
+        for name in ("y0", "y1"):
+            assert f"cute.local_tile({name}, (128, 32)," in code
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
@@ -1258,6 +1293,10 @@ def test_members_loop_epilogues_colvec_rowvec_residual_and_swap_ab() -> None:
             balias.config_spec.default_config()
         )
 
+
+def test_member_aux_uses_the_storage_guard_on_each_call() -> None:
+    with gb300_target(), forbid_cuda_work():
+
         @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
         def members2_arg_out_aux(
             x: torch.Tensor,
@@ -1280,13 +1319,134 @@ def test_members_loop_epilogues_colvec_rowvec_residual_and_swap_ab() -> None:
                 y1[tm, tn] = (a1 + r1[tm, tn]).to(x.dtype)
             return y0, y1
 
-        y0_arg = torch.empty((512, 512), dtype=torch.bfloat16)
-        y1_arg = torch.empty((512, 512), dtype=torch.bfloat16)
-        barg = members2_arg_out_aux._bind_isolated(
-            (x512, w512, w512, y0_arg, y1_arg, r512)
+        x512 = torch.empty((512, 512), dtype=torch.bfloat16)
+        w512 = torch.empty_like(x512)
+        r512 = torch.empty_like(x512)
+        y0_arg = torch.empty_like(x512)
+        y1_arg = torch.empty_like(x512)
+        args = (x512, w512, w512, y0_arg, y1_arg)
+        barg = members2_arg_out_aux.bind((*args, r512))
+        assert barg.config_spec.tcgen05.member_count == 2
+        assert barg.config_spec.tcgen05.search_enabled
+        assert "tma_atom_b_m1" in barg.to_code(barg.config_spec.default_config())
+
+        # A fresh Tensor and Storage can still overlap y0_arg. Check
+        # dispatch from both the kernel and the previously held bind.
+        for alias in (y0_arg, torch.from_dlpack(y0_arg)):
+            bad = members2_arg_out_aux.bind((*args, alias))
+            assert bad is not barg
+            assert barg._binding_of_call((*args, alias)) is bad
+            assert bad.config_spec.tcgen05.member_count == 1
+            assert not bad.config_spec.tcgen05.search_enabled
+            assert "tma_atom_b_m1" not in bad.to_code(bad.config_spec.default_config())
+        assert members2_arg_out_aux.bind((*args, torch.empty_like(r512))) is barg
+
+        # A second root cannot share the persistent members grid. Without
+        # this restriction binding raises InvalidConfig before codegen.
+        @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+        def with_another_root(
+            x: torch.Tensor,
+            w0: torch.Tensor,
+            w1: torch.Tensor,
+            y0: torch.Tensor,
+            y1: torch.Tensor,
+        ) -> torch.Tensor:
+            m, k = x.size()
+            other = torch.empty(m, dtype=x.dtype, device=x.device)
+            for tm, tn in hl.tile([m, w0.size(0)]):
+                a0 = hl.zeros([tm, tn], dtype=torch.float32)
+                a1 = hl.zeros([tm, tn], dtype=torch.float32)
+                for tk in hl.tile(k):
+                    xa = x[tm, tk]
+                    a0 = torch.addmm(a0, xa, w0[tn, tk].T)
+                    a1 = torch.addmm(a1, xa, w1[tn, tk].T)
+                y0[tm, tn] = a0.to(x.dtype)
+                y1[tm, tn] = a1.to(x.dtype)
+            for tm in hl.tile(m):
+                other[tm] = x[tm, 0]
+            return other
+
+        multi = with_another_root.bind(args)
+        assert not multi.config_spec.tcgen05.search_enabled
+        assert "tma_atom_b_m1" not in multi.to_code(multi.config_spec.default_config())
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def biased_heads(
+    x: torch.Tensor,
+    w0: torch.Tensor,
+    w1: torch.Tensor,
+    b0: torch.Tensor,
+    b1: torch.Tensor,
+    y0: torch.Tensor,
+    y1: torch.Tensor,
+) -> None:
+    m, k = x.size()
+    for tile_m, tile_n in hl.tile([m, w0.size(0)]):
+        acc0 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        acc1 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            xa = x[tile_m, tile_k]
+            acc0 = torch.addmm(acc0, xa, w0[tile_n, tile_k].T)
+            acc1 = torch.addmm(acc1, xa, w1[tile_n, tile_k].T)
+        y0[tile_m, tile_n] = (acc0 + b0[tile_n]).to(x.dtype)
+        y1[tile_m, tile_n] = (acc1 + b1[tile_n]).to(x.dtype)
+
+
+def test_a_warp_copies_only_its_members_columns_of_a_bias() -> None:
+    # Each epilogue warp copies the FP32 bias of its tile to a row of its own
+    # in shared memory. Two members of 64 columns share an MMA of 128 columns,
+    # and the copy had as many:
+    #
+    #     copy = cute.make_tiled_copy_tv(
+    #         <128-bit atom>, cute.make_layout(32), cute.make_layout(4)
+    #     )
+    #     src = cute.local_tile(b0, (64,), (tile_offset_1 // 64,))
+    #     dst = smem[warp, None]  # 64 elements
+    #
+    # Lanes 16 to 31 then copied b0[64:128] over the row of the next warp:
+    # y0[32, 0] was the sum for b0[64].
+    x = torch.empty((1024, 256), dtype=torch.bfloat16)
+    w = torch.empty((512, 256), dtype=x.dtype)
+    b = torch.empty((512,))
+    y = torch.empty((1024, 512), dtype=x.dtype)
+    with gb300_target(), forbid_cuda_work():
+        bound = biased_heads._bind_isolated(
+            (x, w, w.clone(), b, b.clone(), y, torch.empty_like(y))
         )
-        assert barg.config_spec.tcgen05.member_count == 1
-        assert not barg.config_spec.tcgen05.search_enabled
-        assert "tma_atom_b_m1" not in barg.to_code(
-            helion.Config(block_sizes=[128, 64, 64], pid_type="flat")
-        )
+        for cluster_m in (1, 2):
+            copied = {}
+            for bn in (64, 128):
+                config = dict(_pair_config(bn, cluster_m=cluster_m).config)
+                config["tcgen05_aux_load_placement"] = "pre_acc_wait"
+                code = bound.to_code(helion.Config.from_dict(config))
+                copied[bn] = [
+                    int(lanes) * int(width)
+                    for lanes, width in re.findall(
+                        r"rowvec_tiled_copy_\d+ = .*make_layout\((\d+)\), "
+                        r"cute\.make_layout\((\d+)\)\)",
+                        code,
+                    )
+                ]
+            assert copied == {64: [], 128: [128, 128]}
+
+
+def test_two_members_with_a_bias_fit_the_shared_memory(tmp_path: Path) -> None:
+    # The default is a CTA pair of 256 x 128 x 64 tiles. The last rows and
+    # columns gave it four output stages, as for one product:
+    #
+    #     tcgen05_ab_stages=6, tcgen05_c_stages=4
+    #
+    # and ptxas refused its 262,540 bytes ("uses too much shared data").
+    x = torch.empty((1488, 64), dtype=torch.float16)
+    w = torch.empty((1560, 64), dtype=x.dtype)
+    b = torch.empty((1560,), dtype=x.dtype)
+    y = torch.empty((1488, 1560), dtype=x.dtype)
+    args = (x, w, w.clone(), b, b.clone(), y, torch.empty_like(y))
+    with gb300_target(), forbid_cuda_work():
+        bound = biased_heads._bind_isolated(args)
+        default = bound.config_spec.default_config()
+        code = bound.to_code(default)
+    assert default.block_sizes == [256, 128, 64]
+    assert default.config["tcgen05_ab_stages"] == 6
+    compile_offline(bound, args, code, tmp_path)

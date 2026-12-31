@@ -941,7 +941,8 @@ class Settings(_Settings):
             "Set HELION_IGNORE_WARNINGS=WarningA,WarningB (names from helion.exc) to configure via env."
         ),
         "index_dtype": (
-            "The dtype to use for index variables. Default auto-selects torch.int32 or torch.int64 based on input sizes and strides. "
+            "The dtype to use for index variables. Default auto-selects torch.int32 or torch.int64 based on input sizes and strides, "
+            "and under CuTe with static shapes on the tensors that the kernel creates, if the bind fixes their sizes. "
             "Override with HELION_INDEX_DTYPE=<dtype> (or set to 'auto')."
         ),
         "dot_precision": "Precision for dot products. For Triton backend, see `triton.language.dot` (can be 'tf32', 'tf32x3', 'ieee'). For JAX/Pallas backend, accepted values emit Pallas default precision on TPU. Unified mappings exist so that any value can be used on any backend.",
@@ -1211,7 +1212,9 @@ class Settings(_Settings):
             "kernel runs with untuned can still wait when the budget of the "
             "first batch is spent, because others compiled sooner: it gets one "
             "attempt then, however long it compiles and past the share below as "
-            "well, and so does the search's default. A search that "
+            "well, and so does the search's default. A search that starts from "
+            "the results of earlier searches of its kernel times the newest of "
+            "them also when the budget is spent. A search that "
             "hands over another batch while none of them worked has 3 more for "
             "it: LFBOTreeSearch goes on from a from_best_available population "
             "without random padding, the one it starts from at quick effort, to "
@@ -1222,12 +1225,13 @@ class Settings(_Settings):
             "multi-shape search (Kernel.autotune_multi) has 3 for all its "
             "batches, a further batch included, and times each of them. "
             "Without a precompile "
-            "pool the initial population may take at most half of the search "
-            "phase (the budget minus the time kept for the final selection), "
-            "counted from the start of each of its batches: once a few "
-            "configs have been timed and one has succeeded, the measured cost "
-            "per config decides how many more are attempted and the rest are "
-            "skipped, never below a CuTe flash surface's structural coverage "
+            "pool each batch of the initial population may take at most half of "
+            "what its first config leaves of the search phase (the budget minus "
+            "the time kept for the final selection, which is none here where a "
+            "quarter of the budget is too short for one): once a few configs "
+            "have been timed and "
+            "one has succeeded, the measured cost per config decides how many "
+            "more are attempted and the rest are skipped, never below a CuTe flash surface's structural coverage "
             "rows where the population starts with them (LFBOTreeSearch; the "
             "seeds that HeuristicSearch starts from, as the CuTe backend's "
             "default search at quick effort does, hold none of those rows), "
@@ -1560,11 +1564,15 @@ class Settings(_Settings):
             "(fns: list[Callable[[], object]], *, repeat: int, desc: str | None = None) -> list[float]. "
             "Return one time in milliseconds per callable. A nonpositive value "
             "or NaN keeps the previous reading. Positive infinity marks a failure. "
+            "The autotune cache keeps the results apart from those of searches without one, "
+            "but does not tell two such functions apart: tune the kernel again after a change, "
+            "and collect AOT shapes again into an empty data directory. "
             "If None (default), uses the built-in benchmark function."
         ),
         "autotune_best_available_max_configs": (
             "Maximum number of cached configs to use for FROM_BEST_AVAILABLE initial population "
-            "and for helion.from_cache() warm-start in FiniteSearch. "
+            "and for helion.from_cache() warm-start in FiniteSearch, and of the results of "
+            "earlier searches of the same kernel that a search starts from. "
             "Set HELION_BEST_AVAILABLE_MAX_CONFIGS=N to override. Default is 20."
         ),
         "autotune_best_available_max_cache_scan": (
@@ -1590,6 +1598,9 @@ class Settings(_Settings):
             "the config is skipped entirely (no compilation, no benchmarking).  If it returns a Config "
             "(which may be a modified copy of the original), that config is used for benchmarking. "
             "Also filters the explicit ``configs=[...]`` list when one is provided. "
+            "The autotune cache keeps the results apart from those of searches without one, "
+            "but does not tell two filters apart: tune the kernel again after a change, "
+            "and collect AOT shapes again into an empty data directory. "
             "Pass as @helion.kernel(..., autotune_config_filter=my_filter_fn)."
         ),
         "autotune_with_torch_compile_fusion": (

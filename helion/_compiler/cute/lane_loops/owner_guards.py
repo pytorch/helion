@@ -32,6 +32,8 @@ from ...ast_extension import statement_from_string
 from ...ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
 from ...ast_read_writes import ReadWrites
 from .._ast_pass_utils import HELION_ATOMIC_INDEXED_AXES_ATTR
+from .._ast_pass_utils import HELION_ROW_COPY_ATTR
+from .._ast_pass_utils import HELION_STORE_SLICE_LOOP_ATTR
 from .._ast_pass_utils import _is_proven_relocatable_call
 from .._ast_pass_utils import block_uniform_scalar
 from .._ast_pass_utils import call_path_str
@@ -42,6 +44,8 @@ from .._ast_pass_utils import names_stored_or_deleted
 from ..persistent_branch_vec import PACKET_STORE_BYTES
 from ..reduce_call import ReduceCall
 from ..reduce_call import ReduceScope
+from ..reduce_call import int_keyword
+from ..reduce_call import runtime_lane_type
 from ..thread_budget import MAX_THREADS_PER_BLOCK
 from .markers import _CUTE_THREAD_VARYING_INTRINSICS
 from .markers import _int_literal
@@ -305,7 +309,7 @@ def _update_proven_uniform_names(
     )
 
 
-def _thread_axes_read_by(
+def thread_axes_read_by(
     node: ast.AST,
     thread_axis_names: dict[str, frozenset[int]],
 ) -> set[int]:
@@ -394,6 +398,90 @@ def _grouped_shared_reduce(
     return call.args[0], reduced
 
 
+def block_dim_definitions(threads: Mapping[int, int]) -> dict[str, ast.AST]:
+    """The launch's ``threads`` along each axis as scalar definitions, which the thread
+    provenance of a body reads (``_grouped_reduce``)."""
+    return {
+        _BLOCK_DIM.format(axis): ast.Constant(value=threads.get(axis, 1))
+        for axis in range(3)
+    }
+
+
+_BLOCK_DIM = "cute.arch.block_dim()[{}]"
+
+
+def _grouped_reduce(
+    stmt: ast.AST,
+    scalar_definitions: Mapping[str, ast.AST] | None,
+) -> tuple[ast.expr, frozenset[int]] | None:
+    """The input of a reduce over groups of consecutive threads assigned by
+    ``stmt``, and the thread axes it reduces over: those that move a thread
+    within its group (``cute.arch.warp_reduction_*``, the grouped reduces of
+    ``reduce_helpers``) among the threads of one residue modulo ``pre``.
+
+    The threads along each axis are ``block_dim_definitions``; without them,
+    :func:`_grouped_shared_reduce` still reads a reduce of one group.
+    """
+    shared = _grouped_shared_reduce(stmt, scalar_definitions)
+    if shared is not None or not is_name_assign(stmt):
+        return shared
+    definitions = dict(scalar_definitions or {})
+    counts = [definitions.get(_BLOCK_DIM.format(axis)) for axis in range(3)]
+    if not all(
+        isinstance(count, ast.Constant) and type(count.value) is int for count in counts
+    ):
+        return None
+    x, y, z = (cast("int", cast("ast.Constant", count).value) for count in counts)
+    extents = {0: x, 1: y, 2: z}
+    flattened: dict[int, int] | None = {0: 1, 1: x, 2: x * y}
+    call: ast.expr = stmt.value
+    while (
+        isinstance(call, ast.Call)
+        and call_path_str(call.func) in _SCALAR_CASTS
+        and len(call.args) == 1
+        and not call.keywords
+    ):
+        (call,) = call.args
+    if not isinstance(call, ast.Call) or not call.args:
+        return None
+    if (call_path_str(call.func) or "").startswith("cute.arch.warp_reduction"):
+        pre, span, whole = 1, int_keyword(call, "threads_in_group"), True
+    else:
+        reduce = ReduceCall.parse(call)
+        if reduce is None or reduce.scope not in (
+            ReduceScope.WARP,
+            ReduceScope.SHARED_TWO_STAGE,
+        ):
+            return None
+        pre, span, whole = reduce.pre, reduce.group_span, False
+        lane = _resolve_scalar_definition(call.args[3], definitions)
+        if runtime_lane_type(lane) is None:
+            if not isinstance(lane, ast.expr) or isinstance(lane, ast.Name):
+                return None
+            flattened = _linear_thread_axis_strides(lane)
+    if flattened is None or not pre or not span or pre < 0 or span % pre:
+        return None
+    reduced = set()
+    for axis, stride in flattened.items():
+        reach = stride * extents[axis]
+        if extents[axis] == 1 or stride % span == 0:
+            continue
+        # The reduced axis may be longer than the group, where another reduction has
+        # more threads on it: a group of a grouped reduce has all of the data that is
+        # reduced, past its threads the axis holds no result, and the writer that a
+        # guard leaves is the axis's first thread.  (The first stage of a cluster's
+        # online reduction is such a call over a part, whose results the second stage
+        # overwrites ahead of every store.)  ``cute.arch.warp_reduction_*`` may be the
+        # first stage of a longer one, whose groups each hold a part.
+        if stride % pre == 0 and (
+            span % reach == 0 or (not whole and stride == pre and reach % span == 0)
+        ):
+            reduced.add(axis)
+        elif stride < 0 or pre % reach:
+            return None
+    return call.args[0], frozenset(reduced)
+
+
 def _update_thread_axis_names(
     stmt: ast.AST,
     thread_axis_names: dict[str, frozenset[int]],
@@ -404,25 +492,24 @@ def _update_thread_axis_names(
     The lane-reduction post-pass runs after code generation, when logical block
     provenance has otherwise been erased.  Keeping this small dataflow map lets
     the pass distinguish a real sibling output coordinate from a redundant
-    launch coordinate before it emits a memory write. A one-group
-    shared-memory reduce drops the axes it reduces over
-    (_grouped_shared_reduce()), its lane written inline or, through
-    ``scalar_definitions``, as a name.
+    launch coordinate before it emits a memory write. A reduce over groups
+    of threads drops the axes it reduces over (_grouped_reduce()), its lane
+    written inline or, through ``scalar_definitions``, as a name.
     """
     rw = ReadWrites.from_ast(stmt)
     writes = set(rw.writes)
     if not writes:
         return
-    axes = _thread_axes_read_by(stmt, thread_axis_names)
+    axes = thread_axes_read_by(stmt, thread_axis_names)
     marker = _is_lane_reduce_marker_assign(stmt)
     if marker is not None:
         reduce_axis = _lane_reduce_axis(marker)
         if reduce_axis is not None:
             axes.discard(reduce_axis)
-    grouped = _grouped_shared_reduce(stmt, scalar_definitions)
+    grouped = _grouped_reduce(stmt, scalar_definitions)
     if grouped is not None:
         value, reduced = grouped
-        axes = _thread_axes_read_by(value, thread_axis_names) - reduced
+        axes = thread_axes_read_by(value, thread_axis_names) - reduced
     frozen_axes = frozenset(axes)
     for name in writes:
         thread_axis_names[name] = frozen_axes
@@ -756,7 +843,9 @@ def _pointer_first_operands(call: ast.Call) -> tuple[ast.AST, ast.AST] | None:
     return None
 
 
-def _is_isolated_store_statement(stmt: ast.AST, store: ast.Call) -> bool:
+def _is_isolated_store_statement(
+    stmt: ast.AST, store: ast.Call, *, allow_slice_loops: bool = False
+) -> bool:
     """Whether wrapping *stmt* predicates only one otherwise isolated store."""
     if any(isinstance(node, ast.NamedExpr) for node in ast.walk(stmt)):
         return False
@@ -764,6 +853,16 @@ def _is_isolated_store_statement(stmt: ast.AST, store: ast.Call) -> bool:
         if not isinstance(node, ast.stmt):
             continue
         if isinstance(node, (ast.If, ast.Pass)):
+            continue
+        # The store emitter walks a broadcast slice with a fresh local
+        # coordinate and a uniform bound. The same threads own the store
+        # throughout. Passes moving individual stores still require a
+        # single write.
+        if (
+            allow_slice_loops
+            and isinstance(node, ast.For)
+            and getattr(node, HELION_STORE_SLICE_LOOP_ATTR, False)
+        ):
             continue
         if isinstance(node, ast.Expr) and node.value is store:
             continue
@@ -849,7 +948,7 @@ def _thread_axis_linear_coefficient(
     seen: set[str] | None = None,
 ) -> int | None:
     """Return the integer coefficient of one thread axis, when affine."""
-    if axis not in _thread_axes_read_by(node, thread_axis_names):
+    if axis not in thread_axes_read_by(node, thread_axis_names):
         return 0
     if isinstance(node, ast.Name):
         if node.id not in scalar_definitions:
@@ -1057,7 +1156,7 @@ def _loop_body_scalar_definitions(
         and ast.unparse(call.func) in ("range", "cutlass.range_constexpr")
         and not call.keywords
         and 1 <= len(call.args) <= 3
-        and not any(_thread_axes_read_by(arg, thread_axis_names) for arg in call.args)
+        and not any(thread_axes_read_by(arg, thread_axis_names) for arg in call.args)
     ):
         return definitions
     start = ast.Constant(0) if len(call.args) == 1 else call.args[0]
@@ -1092,7 +1191,7 @@ def _predicate_accepts_zero_thread_axis(
     when that coordinate is replaced by zero. Other predicate forms fail
     closed rather than risk adding an owner condition that makes them empty.
     """
-    if axis not in _thread_axes_read_by(predicate, thread_axis_names):
+    if axis not in thread_axes_read_by(predicate, thread_axis_names):
         return True
     resolved = _resolve_scalar_definition(predicate, scalar_definitions)
     if resolved is not predicate:
@@ -1130,7 +1229,7 @@ def _predicate_accepts_zero_thread_axis(
         and _scalar_integer_bounds(lhs, scalar_definitions) is not None
     )
     return (
-        axis not in _thread_axes_read_by(rhs, thread_axis_names)
+        axis not in thread_axes_read_by(rhs, thread_axis_names)
         and (
             _is_generated_block_extent(rhs, scalar_definitions)
             or (require_bounded and bounded_coordinate)
@@ -1222,14 +1321,14 @@ def _store_thread_axes(
         marker_mask = store.args[5]
         if not (isinstance(marker_mask, ast.Constant) and marker_mask.value is None):
             predicates.append(marker_mask)
-    value_axes = _thread_axes_read_by(value, thread_axis_names)
+    value_axes = thread_axes_read_by(value, thread_axis_names)
     predicate_axes = [
-        _thread_axes_read_by(predicate, thread_axis_names) for predicate in predicates
+        thread_axes_read_by(predicate, thread_axis_names) for predicate in predicates
     ]
     all_predicate_axes = set().union(*predicate_axes)
     return _StoreThreadAxes(
         value_axes,
-        _thread_axes_read_by(pointer, thread_axis_names),
+        thread_axes_read_by(pointer, thread_axis_names),
         all_predicate_axes,
         set().union(
             *(_uniquely_predicated_thread_axes(predicate) for predicate in predicates)
@@ -1274,7 +1373,9 @@ def _store_thread_axes(
     )
 
 
-def _validated_owner_store(stmt: ast.AST) -> ast.Call | None:
+def _validated_owner_store(
+    stmt: ast.AST, *, allow_slice_loops: bool = True
+) -> ast.Call | None:
     """Return the only isolated store, rejecting unsafe ownership rewrites."""
     if _contains_sync_threads(stmt):
         raise exc.BackendUnsupported(
@@ -1303,7 +1404,10 @@ def _validated_owner_store(stmt: ast.AST) -> ast.Call | None:
         raise exc.BackendUnsupported(
             "cute", "cannot infer whether a standalone call has side effects"
         )
-    if not _has_observable_memory_write(stmt):
+    if not _has_observable_memory_write(stmt) or getattr(
+        stmt, HELION_ROW_COPY_ATTR, False
+    ):
+        # The copy of a row for a sort fills an array of the thread's own registers.
         return None
     stores = [
         node
@@ -1321,7 +1425,9 @@ def _validated_owner_store(stmt: ast.AST) -> ast.Call | None:
             "cute", "cannot infer unique ownership for this memory write"
         )
     store = stores[0]
-    if not _is_isolated_store_statement(stmt, store):
+    if not _is_isolated_store_statement(
+        stmt, store, allow_slice_loops=allow_slice_loops
+    ):
         raise exc.BackendUnsupported(
             "cute", "cannot predicate a compound statement containing a store"
         )
@@ -1478,7 +1584,7 @@ def _validated_idempotent_store(stmt: ast.AST) -> ast.Call | None:
     unknown purity are deliberately rejected: changing any of those from once
     per synthetic lane to once per chunk is not semantics-preserving.
     """
-    store = _validated_owner_store(stmt)
+    store = _validated_owner_store(stmt, allow_slice_loops=False)
     if store is None:
         return None
     if any(

@@ -24,7 +24,9 @@ from ...ast_extension import statement_from_string
 from ...ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
 from ...ast_read_writes import ReadWrites
 from ...compile_environment import CompileEnvironment
+from ...compile_environment import FixedBlockSizeSource
 from ...device_function import DeviceFunction
+from ...device_function import TensorArg
 from ...host_function import NoCurrentFunction
 from ...reduction_strategy import LoopedReductionStrategy
 from ...tile_strategy import DeviceGridState
@@ -39,8 +41,11 @@ from ...tile_strategy import _lane_loop_is_live
 from ...tile_strategy import _live_lane_setup
 from ...tile_strategy import _merge_carried_names
 from ...tile_strategy import _vec_wrapper_statements
+from .._ast_pass_utils import is_vloop
 from ..access_regions import block_size_symbol
 from ..access_regions import tile_begin_symbol
+from ..loop_lengths import another_barrier_can_hang
+from ..thread_budget import MAX_THREAD_BLOCK_DIMS
 from .barriers import add_thread_barriers
 from .markers import _encloses
 from .markers import _lane_loop_runs_backwards
@@ -54,6 +59,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     import sympy
+    import torch
 
     from ...tile_strategy import DeviceLoopOrGridState
     from .statements import LaneScope
@@ -224,7 +230,12 @@ def check_lane_loop_nest(state: DeviceLoopState) -> None:
         packets_before=with_packets(inner_definitions),
         packets_after=with_packets(inner_tails),
         packet_calls=packet_calls,
+        packet_body=next(
+            (loop.body for loop in inner_loops if any(map(is_vloop, loop.body))), None
+        ),
         carries=carries,
+        waits=waits_for_threads(),
+        tensor_dtypes=_tensor_dtypes(),
         # A looped reduction's iterations are chunks of one tile statement,
         # which the program runs over every chunk before the next statement;
         # its tile begins move by a block per chunk.
@@ -385,7 +396,7 @@ def _reversed_lanes(state: DeviceLoopState) -> frozenset[str]:
 
 def _carries(
     state: DeviceLoopOrGridState,
-    axis_sizes: Mapping[int, int],
+    axis_sizes: Mapping[int, int | None],
     around: Sequence[frozenset[str]],
 ) -> list[ast.AST]:
     """An assignment ``initial = output`` for each value that a loop around ``state``'s body carries.
@@ -409,7 +420,7 @@ def _carries(
 def _thread_barrier_context(
     state: DeviceLoopOrGridState,
 ) -> tuple[
-    dict[int, int],
+    dict[int, int | None],
     list[ast.AST],
     frozenset[str],
     dict[str, int],
@@ -431,7 +442,7 @@ def _thread_barrier_context(
     headers (``AddressMaps`` models the loops around a body).  Last, what the
     loops carry (``_carries``).
     """
-    axis_sizes = dict(state.thread_axis_sizes)
+    axis_sizes: dict[int, int | None] = dict(state.thread_axis_sizes)
     own, masks = state.lane_index_definitions()
     constants: dict[str, int] = {}
     enclosing_loops: list[ast.For] = []
@@ -448,8 +459,7 @@ def _thread_barrier_context(
             if isinstance(value, int):
                 constants[name] = value
     codegen = fn.codegen
-    for axis, size in codegen.launch_thread_axis_sizes().items():
-        axis_sizes[axis] = max(axis_sizes.get(axis, 1), size)
+    axis_sizes = thread_axis_sizes(fn, state.thread_axis_sizes)
     # In program order, for the address maps to resolve each name to the
     # definition reaching the body: whatever the enclosing scopes defined so
     # far (a flattened tile's per-thread base, a coordinate a strategy
@@ -502,10 +512,57 @@ def _thread_barrier_context(
     return axis_sizes, definitions, masks, constants, enclosing_loops, carries
 
 
+def thread_axis_sizes(
+    function: DeviceFunction, sizes: Mapping[int, int] | None = None
+) -> dict[int, int | None]:
+    """The threads of the launch along each axis, at least as many as ``sizes`` says.
+
+    None for an axis whose size only the launch knows, such as ``block_size=SIZE`` with a
+    module constant: ``launch_thread_axis_sizes`` has no size for it.
+    """
+    known = dict(sizes or {})
+    for axis, size in function.codegen.launch_thread_axis_sizes().items():
+        known[axis] = max(known.get(axis, 1), size)
+    result: dict[int, int | None] = dict(known)
+    env = CompileEnvironment.current()
+    for axis, block, _extent in function.tile_strategy.symbolic_thread_blocks():
+        source = env.block_sizes[block].block_size_source
+        # The block of a grid holds its step, and one thread runs the loop.
+        if isinstance(source, FixedBlockSizeSource) and source.grid_step:
+            continue
+        # A size that another loop gives the axis is the one of the launch.
+        if axis < len(MAX_THREAD_BLOCK_DIMS) and known.get(axis, 1) == 1:
+            result[axis] = None
+    return result
+
+
+def _tensor_dtypes() -> dict[str, torch.dtype]:
+    """The dtypes of the kernel's tensor arguments by name.  Two of them can be views of one storage."""
+    try:
+        function = DeviceFunction.current()
+    except NoCurrentFunction:
+        # Unit tests build the loop states outside a device function.
+        return {}
+    return {
+        argument.name: argument.fake_value.dtype
+        for argument in function.arguments
+        if isinstance(argument, TensorArg)
+    }
+
+
+def waits_for_threads() -> bool:
+    """Whether the kernel gets no barrier beyond those of the older rules: it might hang (``another_barrier_can_hang``)."""
+    try:
+        function = DeviceFunction.current()
+    except NoCurrentFunction:
+        return False
+    return another_barrier_can_hang(function.codegen)
+
+
 def _in_divergent_control_flow() -> bool:
-    """Whether the statements being generated sit in a branch or while loop
-    (``GenerateAST.divergent_control_flow``), whose condition a CuTe SIMT
-    thread may evaluate differently from its neighbours."""
+    """Whether the statements being generated sit in a branch or loop
+    (``GenerateAST.divergent_control_flow``), whose condition or length a CuTe
+    SIMT thread may evaluate differently from its neighbours."""
     try:
         return DeviceFunction.current().codegen.divergent_control_flow_depth > 0
     except NoCurrentFunction:
@@ -537,4 +594,6 @@ def add_lane_nest_barriers(
         constants=constants,
         loop_headers=enclosing,
         carries=carries,
+        waits=waits_for_threads(),
+        tensor_dtypes=_tensor_dtypes(),
     )

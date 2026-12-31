@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import builtins
+from collections import Counter
 import contextlib
 import copy
 import dataclasses
@@ -33,6 +34,7 @@ from torch._dynamo.source import TensorPropertySource
 from torch._inductor import inductor_prims
 from torch._inductor.codegen.wrapper import pexpr
 from torch._inductor.decomposition import select_decomp_table
+from torch._inductor.fx_passes import dedupe_symint_uses
 from torch._inductor.lowering import lowerings
 from torch._prims_common import ELEMENTWISE_TYPE_PROMOTION_KIND
 from torch._prims_common import canonicalize_dim
@@ -40,6 +42,7 @@ from torch._prims_common import elementwise_dtypes
 from torch.fx._lazy_graph_module import _LazyGraphModule
 from torch.fx.experimental import proxy_tensor
 from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
+from torch.fx.node import map_arg
 from torch.fx.traceback import preserve_node_meta
 from torch.utils import _pytree as pytree
 
@@ -79,12 +82,14 @@ from .ast_extension import expr_from_string
 from .ast_extension import statement_from_string
 from .ast_read_writes import Liveness
 from .ast_read_writes import ReadWrites
+from .aten_lowering import alias_lowering
 from .aten_lowering import resolve_reduction_sizes
 from .aten_lowering import restate_reduction_extents
 from .backend import DeviceIRStage
 from .clamp_bounds import drop_written_bounds
 from .clamp_bounds import mark_written_bounds
 from .clamp_bounds import written_clamp_bounds
+from .compile_environment import DESCRIPTOR_BASE_ALIGNMENT
 from .compile_environment import CompileEnvironment
 from .compile_environment import FixedBlockSizeSource
 from .compile_environment import _symint_expr
@@ -105,11 +110,13 @@ from .inductor_lowering import ReductionLowering
 from .inductor_lowering import codegen_call_with_graph
 from .inductor_lowering import outer_nodes_of_placeholders
 from .inductor_lowering import prepare_graph_lowerings
+from .inductor_lowering import replays_a_config_scalar
 from .inductor_lowering_extra import HOST_SCALAR_CHECKS
 from .inductor_lowering_extra import INTEGER_POWER_SCALAR
 from .inductor_lowering_extra import HostScalarCheck
 from .inductor_lowering_extra import host_number_read_in
 from .inductor_lowering_extra import in_place_overload
+from .infinity_comparisons import drop_ruled_out_infinities
 from .logical_reduction_dims import install_logical_reduction_decompositions
 from .matmul_utils import tensor_matmul_replacement
 from .matmul_utils import torch_matmul_replacement
@@ -118,6 +125,7 @@ from .merge_reduction_dims import chain_reduction_dims
 from .merge_reduction_dims import merge_reduction_dims
 from .mxfp8 import find_packed_mxfp8
 from .mxfp8 import native_packed_mxfp8_target
+from .node_masking import METADATA_TARGETS
 from .node_masking import defer_pallas_load_masks
 from .node_masking import mask_loop_carries
 from .node_masking import remove_unnecessary_masking
@@ -172,6 +180,7 @@ if TYPE_CHECKING:
 
     from ..autotuner.config_spec import AccumulatorFact
     from ..autotuner.config_spec import MemoryOpFact
+    from .aten_lowering import Lowering
     from .backend import Backend
     from .compile_environment import BlockSizeInfo
     from .cute.execution_plans import CuTeGridExecutionPlan
@@ -574,6 +583,58 @@ def _slot_itself(slot: object) -> object:
     return slot
 
 
+def _dedupe_symints(graph: torch.fx.Graph) -> None:
+    """PyTorch's ``dedupe_symints``, but two numbers that are computed from floats of the
+    config merge only where one operation computes them from the same operands.
+
+    PyTorch keeps one node for each SymPy expression, and SymPy adds the constants of a
+    sum: ``(h + 0.1) + 2.2`` and ``h + (0.1 + 2.2)`` have one expression.  With one node
+    the code has one number for both, for a tunable ``h`` of -0.3::
+
+        low = cutlass.Float64(2.0)
+        high = cutlass.Float64(2.0)  # Python has 2.0000000000000004
+
+    Only a number that ``config_scalar_value`` can compute from its operands stands for
+    itself.  Any other has the number of its expression, or that of the node that it
+    merges with: in a nested loop ``n + 0.5`` reads ``n = math.ceil(h + 0.1 + 2.2)`` as
+    an expression, and is right where the outer loop has the same sum.
+
+    Of several nodes with one expression the first names it in the code
+    (``GraphInterpreter.names``).
+    """
+    first: dict[object, torch.fx.Node] = {}
+    from_inputs: set[torch.fx.Node] = set()
+    from_floats: set[torch.fx.Node] = set()
+    replayed: set[torch.fx.Node] = set()
+    for node in graph.nodes:
+        value = node.meta.get("val")
+        if not isinstance(value, proxy_tensor.py_sym_types):
+            continue
+        inputs = node.all_input_nodes
+        expression = (type(value), value.node.expr)
+        if node.op == "placeholder":
+            first[expression] = node
+            from_inputs.add(node)
+            replayed.add(node)
+        if isinstance(value, torch.SymFloat) or not from_floats.isdisjoint(inputs):
+            from_floats.add(node)
+        if node.op == "placeholder":
+            continue
+        key: tuple[object, ...] = expression
+        if replays_a_config_scalar(node) and replayed.issuperset(inputs):
+            replayed.add(node)
+            if node in from_floats:
+                # The operands are merged already.  Their text tells -0.0 from 0.0.
+                key = (*expression, node.target, repr(node.args))
+        if key in first:
+            node.replace_all_uses_with(first[key])
+            graph.erase_node(node)
+        elif from_inputs.issuperset(inputs):
+            first[key] = node
+            first.setdefault(expression, node)
+            from_inputs.add(node)
+
+
 def _make_fx(fn: Callable[..., object], *args: object) -> torch.fx.Graph:
     """
     We monkey patch get_proxy_slot to support Tensor/SymInt/SymFloat/SymBool in the
@@ -675,6 +736,7 @@ def _make_fx(fn: Callable[..., object], *args: object) -> torch.fx.Graph:
     with (
         preserve_node_meta(),
         patch.object(proxy_tensor, "get_proxy_slot", _get_proxy_slot),
+        patch.object(dedupe_symint_uses, "dedupe_symints", _dedupe_symints),
         patch.object(
             torch.fx.proxy,
             "_COPY_META_FIELDS",
@@ -782,9 +844,16 @@ class NodeArgsGraphInfo(GraphInfo):
     def _carried_initials(self, state: CodegenState) -> dict[int, str]:
         """The initial variable of each loop output, per output index, that
         the phi after the loop merges the output with (the carried values)."""
+        return {index: name for index, name, _ in self._carried(state)}
+
+    def _carried_values(self, state: CodegenState) -> dict[str, object]:
+        """The FX value of each variable of ``_carried_initials``."""
+        return {name: phi.meta.get("val") for _, name, phi in self._carried(state)}
+
+    @staticmethod
+    def _carried(state: CodegenState) -> Iterator[tuple[int, str, torch.fx.Node]]:
         if state.fx_node is None:
-            return {}
-        initials: dict[int, str] = {}
+            return
         for user in state.fx_node.users:
             if user.target is not operator.getitem:
                 continue
@@ -793,8 +862,7 @@ class NodeArgsGraphInfo(GraphInfo):
                     continue
                 initial = state.env.get(cast("torch.fx.Node", phi.args[0]))
                 if isinstance(initial, ast.Name):
-                    initials[cast("int", user.args[1])] = initial.id
-        return initials
+                    yield cast("int", user.args[1]), initial.id, phi
 
 
 @dataclasses.dataclass
@@ -851,6 +919,7 @@ class ForLoopGraphInfo(NodeArgsGraphInfo):
                     device_loop,
                     needs_barrier_before=self.needs_barrier_before,
                 ),
+                state.codegen.carried_values(self._carried_values(state)),
             ):
                 outputs = [
                     *codegen_call_with_graph(
@@ -903,12 +972,109 @@ def statements_that_rebind(
             if any(info.result_source(user, index) is start for index in results):
                 yield user
         elif user.target is _tracing_ops._phi and user.args[0] is start:
-            result = user.args[1]
-            if isinstance(result, torch.fx.Node) and result.target is operator.getitem:
-                statement = result.args[0]
-                assert isinstance(statement, torch.fx.Node)
-                if statement.target is not _tracing_ops._if:
-                    yield statement
+            statement = merged_statement(user)
+            if statement is not None:
+                yield statement
+
+
+def merged_statement(phi: torch.fx.Node) -> torch.fx.Node | None:
+    """The loop whose result the merge ``phi`` joins with the value from ahead of it."""
+    result = phi.args[1]
+    if not isinstance(result, torch.fx.Node) or result.target is not operator.getitem:
+        return None
+    statement = result.args[0]
+    assert isinstance(statement, torch.fx.Node)
+    return None if statement.target is _tracing_ops._if else statement
+
+
+def statements_that_part(
+    first: torch.fx.Node, second: torch.fx.Node, get_graph: Callable[[int], GraphInfo]
+) -> Iterator[torch.fx.Node]:
+    """The loops and branches for which two equal values need two variables: one of the
+    values is assigned there, and the other is read there or later."""
+    for start, kept in ((first, second), (second, first)):
+        for statement in statements_that_rebind(start, get_graph):
+            # A branch reads what it takes ahead of its merge, a loop in every
+            # pass.  Two values that one statement rebinds need two variables.
+            is_loop = statement.target is not _tracing_ops._if
+            if statement in statements_that_rebind(kept, get_graph) or any(
+                user > statement or (is_loop and user is statement)
+                for user in kept.users
+            ):
+                yield statement
+
+
+def copy_ahead_of(node: torch.fx.Node, value: torch.fx.Node) -> torch.fx.Node:
+    """A variable with what ``value`` is ahead of ``node``."""
+    copy: Callable[..., object] = _new_var
+    lowering: Lowering = APIFuncLowering(_new_var)
+    if isinstance(value.meta["val"], torch.Tensor):
+        # The code generator gives a clone a variable where a loop or a branch assigns
+        # that of ``value`` and the clone is read there or later, except for the
+        # variable of a tile's index (``GraphInterpreter._shares_a_rebound_variable``).
+        copy, lowering = torch.ops.aten.clone.default, alias_lowering
+    with node.graph.inserting_before(node):
+        kept = node.graph.call_function(copy, (value,))
+    for key in ("val", "location", "stack_trace"):
+        if key in value.meta:
+            kept.meta[key] = value.meta[key]
+    kept.meta["lowering"] = lowering
+    return kept
+
+
+def copied_tensor(node: torch.fx.Node) -> torch.fx.Node | None:
+    """The tensor that ``node`` holds, where it is a copy of ``copy_ahead_of``: its fake
+    tensor is that of the value, and a ``clone`` of the kernel has one of its own."""
+    if node.target is not torch.ops.aten.clone.default:
+        return None
+    value = cast("torch.fx.Node", node.args[0])
+    return value if node.meta.get("val") is value.meta.get("val") else None
+
+
+def _changes_a_value_with_two_names(
+    node: torch.fx.Node, get_graph: Callable[[int], GraphInfo]
+) -> bool:
+    """Whether ``node`` is a ``while`` loop that takes a value twice and changes it.  The
+    tracer leaves two names of a tensor that the body reads on one node, and both then
+    read what the loop makes of either."""
+    if node.target is not _tracing_ops._while_loop:
+        return False
+    inputs = cast("Sequence[object]", node.args[2])
+    times = Counter(value for value in inputs if isinstance(value, torch.fx.Node))
+    return any(
+        count > 1 and node in statements_that_rebind(value, get_graph)
+        for value, count in times.items()
+    )
+
+
+def merge_equal_values(
+    value: torch.fx.Node, other: torch.fx.Node, get_graph: Callable[[int], GraphInfo]
+) -> torch.fx.Node | None:
+    """Let all that reads ``other`` read the equal ``value``, which is ahead of it, or a
+    copy from where the two need two variables. Returns that copy.
+
+        p = v.sum(-1)              p = v.sum(-1)              p = v.sum(-1)
+        top = v.amax(-1)           top = v.amax(-1)           top = v.amax(-1)
+        q = v.sum(-1)                                         p_copy = p
+        for t in range(2):         for t in range(2):         for t in range(2):
+            p = p * 2                  p = p * 2                  p = p * 2
+        out = p + q                out = p + p   # wrong      out = p + p_copy
+
+    Right behind ``p`` the copy would end the sweep that has both sums.  There is none in
+    a kernel whose names share variables (``CompilerState.names_share_variables``)."""
+    copy = None
+    statement = min(statements_that_part(value, other, get_graph), default=None)
+    if (
+        statement is not None
+        and not HostFunction.current().compiler_state.names_share_variables
+    ):
+        copy = copy_ahead_of(statement, value)
+        for user in [*other.users]:
+            if not user < statement:
+                user.replace_input_with(other, copy)
+    other.replace_all_uses_with(value)
+    other.graph.erase_node(other)
+    return copy
 
 
 def _results_apart(
@@ -1009,6 +1175,56 @@ def _control_flow_graph_entries(
 
 def control_flow_child_graph_ids(node: torch.fx.Node) -> tuple[int, ...]:
     return tuple(graph_id for graph_id, _slot in _control_flow_graph_entries(node))
+
+
+# What reads the shape of a value, and none of its elements.
+_SHAPE_READS = (*METADATA_TARGETS, torch.ops.aten.sym_numel.default)
+
+
+def uses_input(
+    placeholder: torch.fx.Node, get_graph: Callable[[int], GraphInfo]
+) -> bool:
+    """Whether a graph may use the elements of its input ``placeholder``: always, but for
+    reads of its shape, and for loops and branches that only hand it on to a graph that
+    does not use it.  They take every value that their source names, so ``row`` as well
+    for ``step = step + row.ndim``.
+
+    A loop uses its bounds and a branch its test.  And a branch hands on the value of a
+    variable that one of its arms does not assign, as ``a`` here where ``step`` is 0::
+
+        if step > 0:
+            a = x[tile] + 1
+        a, b = b, a
+    """
+    for user in placeholder.users:
+        if user.target in _SHAPE_READS:
+            continue
+        # (a ``while`` loop takes its inputs third)
+        captures = {
+            graph_id: 2 if slot is None else slot
+            for graph_id, slot in _control_flow_graph_entries(user)
+        }
+        if not captures:
+            return True
+        others = [
+            arg for at, arg in enumerate(user.args) if at not in captures.values()
+        ]
+        read: list[torch.fx.Node] = []
+        map_arg(others, read.append)
+        if placeholder in read or any(
+            source is placeholder and uses_input(inner, get_graph)
+            for graph_id, slot in captures.items()
+            for source, inner in zip(
+                cast("Sequence[object]", user.args[slot]),
+                get_graph(graph_id).graph.find_nodes(op="placeholder"),
+                strict=True,
+            )
+        ):
+            return True
+    return any(
+        statement.target is _tracing_ops._if
+        for statement in statements_that_rebind(placeholder, get_graph)
+    )
 
 
 def find_calls(
@@ -1655,6 +1871,49 @@ class WhileLoopGraphInfo(NodeArgsGraphInfo):
             "cond_graph_id": self.cond_graph_id,
         }
 
+    @staticmethod
+    def _move_results(
+        state: CodegenState,
+        results: list[object],
+        copies: Mapping[str, str],
+        initials: Mapping[int, str],
+    ) -> None:
+        """Move each of the ``results`` that the body leaves in its copy of another
+        input to a new variable.
+
+        The body starts with a copy of each input. A branch or a loop in it merges
+        what it assigns with these copies, and with ``a, b = b, a`` behind that, the
+        next ``a`` is in the copy of ``b``. The merge behind the ``while`` would name
+        that copy ``a``, and the copy of ``a`` would be ``b``:
+
+            while while_cond:             while while_cond:
+                b = a                         a_copy = a
+                a = b                         b_copy = b
+                if flag > 0:                  if flag > 0:
+                    b = b + 1                     a_copy = a_copy + 1
+                    a = a + 1                     b_copy = b_copy + 1
+                                              a = b_copy
+                                              b = a_copy
+
+        Not in a kernel that updates a tensor in place, where the swap stays wrong
+        (KNOWN_GAPS.md, second-holder-reads-the-rebound-value): with ``a = b.detach()``
+        in its place, ``b += 1`` behind the loop has to change both.
+
+        A ``for`` loop needs none of this: its graph copies the inputs once more."""
+        if HostFunction.current().compiler_state.updates_in_place:
+            return
+        for index, name in initials.items():
+            if not isinstance(result := results[index], ast.Name):
+                continue
+            aliases = state.device_function.variable_aliases(result.id)
+            inputs = {copies[alias] for alias in aliases if alias in copies}
+            if inputs and name not in inputs:
+                moved = state.device_function.new_var(f"{name}_moved")
+                state.codegen.add_statement(
+                    statement_from_string(f"{moved} = {result.id}")
+                )
+                results[index] = expr_from_string(moved)
+
     def codegen(self, state: CodegenState) -> list[object]:
         cond_info = state.get_graph(self.cond_graph_id)
 
@@ -1710,15 +1969,20 @@ class WhileLoopGraphInfo(NodeArgsGraphInfo):
             state.codegen.divergent_control_flow(),
             state.codegen.set_statements(body_statements),
             state.codegen.carrying(initials.values()),
+            state.codegen.carried_values(self._carried_values(state)),
         ):
             # The body reads copies of its inputs, as a for loop's body does:
             # the merges after the loop give an input's name to its updated
             # value, which the body may compute before its last read of the
             # input.
-            outputs = [*codegen_call_with_graph(state.codegen, self.graph, args)]
+            copies: dict[str, str] = {}
+            outputs = [
+                *codegen_call_with_graph(state.codegen, self.graph, args, copies=copies)
+            ]
             CompileEnvironment.current().backend.finish_while_loop_body(
                 state, outputs, initials
             )
+            self._move_results(state, outputs, copies, initials)
             _results_apart(state, outputs, _output_nodes(self.graph), initials)
             loop_condition_update: list[ast.AST] = []
             cond_expr_loop = emit_condition(loop_condition_update)
@@ -1757,8 +2021,6 @@ _LAYOUT_READS = frozenset({"stride", "is_contiguous"})
 
 # Why a dim older versions rolled, and no loop computes, keeps its saved slot.
 _RETIRED_LOOP_REASON = "no loop over this reduction computes it correctly"
-# Why a dim whose reductions read a range it pads keeps its slot unrolled.
-_PADDED_RANGE_REASON = "its reductions read a range padded past its extent"
 
 
 def _rolled_reduction_info(
@@ -1787,6 +2049,14 @@ class _RdimRollAnalysis(NamedTuple):
     # Why the dim stays persistent in a slot of its own
     # (``ReductionLoopSpec.persistent_reason``), else None.
     persistent_reason: str | None
+
+
+_PLACES_REASON = (
+    "a loop over the reduction dim takes a sort's or a stack's result from outside it"
+)
+_ANOTHER_DIMS_LOOP_REASON = (
+    "a store or an atomic along one reduction dim stands beside a loop over another one"
+)
 
 
 def _reduction_loop_spec(
@@ -1844,7 +2114,19 @@ class DeviceIR:
         self.host_function: HostFunction | None = None
         # Root ``for`` statements in source order (captured in ``lower_to_device_ir``).
         self.root_nodes: list[ast.For] = []
+        # Source unrolling can repeat the same declaration with no
+        # enclosing loop left in the AST.
+        self.traced_tiles: set[ast.Call] = set()
         self._has_atomic_ops: bool | None = None
+
+    @property
+    def has_assertions(self) -> bool:
+        """Whether device code checks a value (``torch._assert_async``)."""
+        target = torch.ops.aten._assert_async.msg
+        return any(
+            info.graph.find_nodes(op="call_function", target=target, sort=False)
+            for info in self.graphs
+        )
 
     @property
     def source_graphs(self) -> list[GraphInfo]:
@@ -2100,6 +2382,8 @@ class DeviceIR:
         for their loads/stores in the indexing config; those of a reduction dim
         the roller refuses are dropped.
         """
+        from .literal_dims import tile_reductions
+
         env = CompileEnvironment.current()
         env.backend.rewrite_device_ir(
             DeviceIRStage.REDUCTION_ROLLING_BEGIN, self.host_function, self
@@ -2120,9 +2404,13 @@ class DeviceIR:
         # record which original graphs use each rdim.
         rdim_results: list[_RdimRollAnalysis] = []
         # The dims older versions rolled that the roller now refuses for a
-        # free range or a tie (``_legacy_loop_graphs``), with the original
-        # graphs of their loops.
+        # free range, a tie or the elements of a tile (``_legacy_loop_graphs``),
+        # with the original graphs of their loops.
         retired: dict[int, set[int]] = {}
+        # No loop over such a dim indexes the elements that it reduces.
+        tile_dims = {
+            node.meta["lowering"].block_index for node in tile_reductions(self.graphs)
+        }
         for rdim in rdims:
             graph_to_info: dict[int, RolledReductionInfo] = {}
             allow_loop = False
@@ -2130,7 +2418,7 @@ class DeviceIR:
             # Check if any graph contains matmul, fixed indexing or dev_prts
             # stacking with rdim, or uses rdim along a non-tile (hl.arange)
             # axis that cannot be sliced inside the reduction loop.
-            can_roll_graphs = not any(
+            can_roll_graphs = rdim.block_id not in tile_dims and not any(
                 ReductionRoller(
                     self, rdim, {}, allow_unbound_alias_facts=True
                 ).cannot_roll_graph(graph_info.graph)
@@ -2160,12 +2448,13 @@ class DeviceIR:
                     retired[rdim.block_id] = graphs
                 continue
 
-            # A dim whose reductions read a range it pads stays persistent;
-            # its slot stays, pinned, for the configs older versions saved.
-            pinned = any(
-                roller.reads_padded_range(graph_info.graph)
+            # Such a dim stays persistent; its slot stays, pinned, for the configs
+            # older versions saved.
+            reasons = [
+                roller.persistent_reason(graph_info.graph)
                 for graph_info in self.graphs[:num_original_graphs]
-            )
+            ]
+            pinned = next((reason for reason in reasons if reason is not None), None)
 
             used_graphs: set[int] = set()
             all_graphs_processed = True
@@ -2233,8 +2522,8 @@ class DeviceIR:
                     # its analysis graphs, and with them its slots.)
                     del self.graphs[num_graphs:]
                     del self.rolled_reductions[num_rolled:]
-            elif pinned and allow_loop:
-                persistent_reason = _PADDED_RANGE_REASON
+            elif pinned is not None and allow_loop:
+                persistent_reason = pinned
             rdim_results.append(
                 _RdimRollAnalysis(
                     rdim, allow_loop, used_graphs, fusible, persistent_reason
@@ -2279,6 +2568,18 @@ class DeviceIR:
                 if allow_loop or reason is not None
             }
             self._record_legacy_reduction_loops(rolled, retired, num_original_graphs)
+            if (
+                env.backend.gives_rolled_stores_loops()
+                or env.backend.runs_rolled_stores_by_lane()
+            ):
+                self._pin_unplaced_followers(rdims)
+                fusible_blocks = {
+                    rdim.block_id for rdim, _, _, fusible, _ in rdim_results if fusible
+                }
+                env.config_spec.reduction_fusion_available = any(
+                    spec.block_id in fusible_blocks and not spec.pinned
+                    for spec in env.config_spec.reduction_loops
+                )
             # The override's entries name the slots by these positions, which
             # the legacy layout above can reorder.
             env.config_spec.mark_override_persistent_reductions(
@@ -2289,14 +2590,108 @@ class DeviceIR:
             DeviceIRStage.REDUCTION_LOOPS_REGISTERED, self.host_function, self
         )
 
+    def _rolled_infos(self, block_id: int) -> dict[int, RolledReductionInfo]:
+        """What the analysis made of each original graph for the dim ``block_id``."""
+        return {
+            info.original_graph_id: info
+            for info in self.rolled_reductions
+            if info.rolled_block_ids == [block_id]
+        }
+
+    def _followers(self, roller: ReductionRoller) -> dict[int, list[torch.fx.Node]]:
+        """The stores and atomics that need a loop over the dim of ``roller`` of their
+        own (``ReductionRoller.is_follower``), by their graph, before any dim rolls.  Not
+        those in the body of a branch or a loop that runs in a loop over the dim: they
+        cover the elements of that loop."""
+        infos = roller.graph_id_to_info
+        swept: set[int] = set()
+        # A graph's id is above those of the graphs that it calls.
+        for graph_id in sorted(infos, reverse=True):
+            for call in control_flow_calls(self.graphs[graph_id].graph):
+                if graph_id in swept or roller.should_go_in_inner_graph(call):
+                    swept.update(control_flow_child_graph_ids(call))
+        found = {
+            graph_id: [*filter(roller.is_follower, self.graphs[graph_id].graph.nodes)]
+            for graph_id in sorted(infos.keys() - swept)
+        }
+        return {graph_id: nodes for graph_id, nodes in found.items() if nodes}
+
+    def _pin_unplaced_followers(self, rdims: list[BlockSizeInfo]) -> None:
+        """Pin the reduction_loops slot of each dim with a store or an atomic that needs
+        a loop over it and that no loop can run (``ReductionRoller.follower_refusal``),
+        and of each dim whose loop takes places of a sort from outside it
+        (``ReductionRoller.takes_places``).
+
+        Where such a store gets a loop in a graph that the loop over another dim
+        changes, pin one of the two: the narrower, which may have no such store."""
+        env = CompileEnvironment.current()
+        rdims_by_block = {rdim.block_id: rdim for rdim in rdims}
+        slots = [spec for spec in env.config_spec.reduction_loops if not spec.pinned]
+        # The graphs that change when the dim rolls.
+        rolled = {
+            spec.block_id: {
+                graph_id
+                for graph_id, info in self._rolled_infos(spec.block_id).items()
+                if info.used_rdim
+            }
+            for spec in slots
+        }
+        for spec in slots:
+            if spec.pinned:
+                continue
+            rdim = rdims_by_block[spec.block_id]
+            infos = self._rolled_infos(spec.block_id)
+            roller = ReductionRoller(self, rdim, infos)
+            followers = self._followers(roller)
+            changed = set(followers)
+            for graph_id in sorted(infos):
+                if any(
+                    not changed.isdisjoint(control_flow_child_graph_ids(call))
+                    for call in control_flow_calls(self.graphs[graph_id].graph)
+                ):
+                    changed.add(graph_id)
+            refusals = [
+                reason
+                for nodes in followers.values()
+                for node in nodes
+                if (reason := roller.follower_refusal(node)) is not None
+            ]
+            in_loop = {
+                node
+                for graph_id in rolled[spec.block_id]
+                for node in self.graphs[graph_id].graph.nodes
+                if roller.should_go_in_inner_graph(node)
+            }
+            if roller.takes_places(in_loop, itertools.chain(*followers.values())):
+                refusals.append(_PLACES_REASON)
+            clashes = [
+                other
+                for other in slots
+                if env.backend.gives_rolled_stores_loops()
+                and other is not spec
+                and not other.pinned
+                and not changed.isdisjoint(rolled[other.block_id])
+            ]
+            if refusals:
+                spec.persistent_reason = refusals[0]
+            elif any(other.size_hint >= spec.size_hint for other in clashes):
+                spec.persistent_reason = _ANOTHER_DIMS_LOOP_REASON
+            else:
+                # The second dim's roller does not know the loops that the first one made
+                # of the graph.  The wider of the two rows rolls.
+                for other in clashes:
+                    other.persistent_reason = _ANOTHER_DIMS_LOOP_REASON
+                rolled[spec.block_id] |= changed
+
     def _legacy_loop_graphs(self, block_id: int, num_original_graphs: int) -> set[int]:
         """The original graphs of the loop an older version offered the
         reduction dim ``block_id``, which the roller now refuses.
 
         Older versions rolled a dim beside a free ``hl.arange`` that only
         pointwise ops, loads and stores read inside the loop (the free-range
-        half of ``has_unrollable_rdim_use``, which they lacked) and a dim a guard
-        ties to another reduction dim (``tied_rdims``), and the configs
+        half of ``has_unrollable_rdim_use``, which they lacked), a dim a guard
+        ties to another reduction dim (``tied_rdims``) and a literal dim that
+        holds a tile's elements (``tile_reductions``), and the configs
         they saved have a reduction_loops entry for its loop.  Empty when they
         refused the dim too, or did not have it: a subscript extent's dim was
         a power of two then (``subscript_extent_block_ids``), and a full
@@ -2321,8 +2716,8 @@ class DeviceIR:
         ):
             return set()
         # The first pass refused the dim, which past these checks, and those
-        # of ``_old_loop_graphs``, only a tie or a free range read inside the
-        # loop does.
+        # of ``_old_loop_graphs``, only a tie, a free range read inside the
+        # loop or a tile's elements do.
         return self._old_loop_graphs(block_id, num_original_graphs)
 
     def _old_loop_graphs(
@@ -2820,7 +3215,7 @@ class DeviceIR:
         temp._coordinate_mask_extents = []
         graphs = self.graphs if roll_reductions else self.source_graphs
         temp.graphs = [g.copy() for g in graphs]
-        temp._rebind_control_flow_captures()
+        temp.rebind_control_flow_captures()
         if self.host_function is not None:
             from .selected_tunable_types import specialize_selected_tunable_types
 
@@ -2831,10 +3226,47 @@ class DeviceIR:
             temp._apply_rolling(config)
         temp._apply_epilogue_subtiling(config)
         temp._hoist_inband_polls(config)
-        temp._rebind_control_flow_captures()
+        temp.rebind_control_flow_captures()
         return temp.graphs
 
-    def _rebind_control_flow_captures(self) -> None:
+    def keep_rebound_values(self) -> None:
+        """Let what reads a value behind a loop or a branch that assigns its variable
+        read a copy from ahead of that.  The tracer lets nothing read it there, but a
+        rewrite may, such as one that multiplies ``a`` in place of ``wide``:
+
+            wide = a.float()           for t in range(2):       a_copy = a
+            for t in range(2):             a = a + 1            for t in range(2):
+                a = a + 1              p = a * b   # wrong          a = a + 1
+            p = (wide * b).half()                               p = a_copy * b
+
+        Not in a kernel whose names share variables
+        (``CompilerState.names_share_variables``)."""
+        assert self.host_function is not None
+        if self.host_function.compiler_state.names_share_variables:
+            return
+        pending = [node for info in self.graphs for node in info.graph.nodes]
+        while pending:
+            value = pending.pop()
+            statements = statements_that_rebind(value, self.graphs.__getitem__)
+            statement = min(statements, default=None)
+            if statement is None:
+                continue
+            late = [
+                user
+                for user in value.users
+                if user > statement
+                and not (
+                    user.target is _tracing_ops._phi and user.args[1] in statement.users
+                )
+            ]
+            if late:
+                copy = copy_ahead_of(statement, value)
+                for user in late:
+                    user.replace_input_with(value, copy)
+                # A later loop may assign the variable of the copy.
+                pending.append(copy)
+
+    def rebind_control_flow_captures(self) -> None:
         # The current call operands are authoritative. Earlier graph rewrites
         # may already have removed the nodes recorded in node_args, and copies
         # retain those old references. Helper graphs without a control-flow
@@ -3013,17 +3445,20 @@ class DeviceIR:
 
         rdims_by_block = {bs.block_id: bs for bs in env.block_sizes if bs.reduction}
         num_original_graphs = len(self.graphs)
+        followers: dict[int, dict[int, list[torch.fx.Node]]] = {}
+        if env.backend.gives_rolled_stores_loops():
+            for block_id in enabled_reduction_blocks & rdims_by_block.keys():
+                roller = ReductionRoller(
+                    self, rdims_by_block[block_id], self._rolled_infos(block_id)
+                )
+                followers[block_id] = self._followers(roller)
 
         for block_id in enabled_reduction_blocks:
             rdim = rdims_by_block.get(block_id)
             if rdim is None:
                 continue
 
-            # Build graph_to_info from rolled_reductions for this block_id
-            graph_to_info: dict[int, RolledReductionInfo] = {}
-            for info in self.rolled_reductions:
-                if info.rolled_block_ids == [block_id]:
-                    graph_to_info[info.original_graph_id] = info
+            graph_to_info = self._rolled_infos(block_id)
 
             # A child that fits entirely in one sweep can run in its caller's
             # sweep. Keep its original body for that context: the standalone
@@ -3036,14 +3471,19 @@ class DeviceIR:
             inner_graph_ids: list[int] = []
             for graph_id in range(num_original_graphs):
                 info = graph_to_info.get(graph_id)
-                if info is None or not info.used_rdim:
+                graph_followers = followers.get(block_id, {}).get(graph_id, [])
+                if info is None or not (info.used_rdim or graph_followers):
                     continue
                 graph_info = self.graphs[graph_id]
                 enable_fusion = bool(
                     config.reduction_fusion
                 ) and env.config_spec.supports_config_key("reduction_fusion")
                 roller = ReductionRoller(
-                    self, rdim, graph_to_info, enable_fusion=enable_fusion
+                    self,
+                    rdim,
+                    graph_to_info,
+                    enable_fusion=enable_fusion,
+                    followers=graph_followers,
                 )
                 new_graph = roller.process(graph_info.graph)
                 inner_graph_ids.extend(roller.graphs_added)
@@ -3159,6 +3599,9 @@ class DeviceIR:
                 descriptor_output_nodes_by_graph.get(graph_info.graph_id, set()),
                 configured_extents,
             )
+        # The pieces of a store run what it stores directly ahead of it, where a loop may
+        # have changed what that reads.
+        self.keep_rebound_values()
 
     def __enter__(self) -> None:
         try:
@@ -3870,8 +4313,27 @@ class WalkDeviceAST(NodeVisitor):
         func_type = func_node._type_info
         assert isinstance(func_type, CallableType)
         assert func_type.value in (hl.jagged_tile, hl.tile, hl.grid, builtins.range)
-        if func_type.value is hl.jagged_tile or any(
-            keyword.arg is None for keyword in call_node.keywords
+        # A normal nested tile's size is resolved during type propagation
+        # and can refer to a sibling that is no longer active. Reevaluate
+        # it only on replay, including after source unrolling has removed
+        # the original loop, or for ** expansion as before.
+        replay = False
+        if func_type.value is hl.tile and (
+            len(call_node.args) > 2
+            or call_node.keywords
+            or any(isinstance(arg, ast.Starred) for arg in call_node.args)
+        ):
+            replay = call_node in self.device_ir.traced_tiles or any(
+                isinstance(parent, ast.For)
+                and isinstance(parent.iter, ExtendedAST)
+                and isinstance(parent.iter._type_info, SequenceType)
+                for parent in ExtendedAST.current()
+            )
+            self.device_ir.traced_tiles.add(call_node)
+        if (
+            replay
+            or func_type.value is hl.jagged_tile
+            or any(keyword.arg is None for keyword in call_node.keywords)
         ):
             args, _ = self._visit_call_args(call_node)
             kwargs, _ = self._visit_call_keywords(call_node)
@@ -3942,6 +4404,8 @@ class WalkDeviceAST(NodeVisitor):
                         )
             if isinstance(step, tuple):
                 step = list(step)
+            if callee is hl.tile and last is None:
+                return None, begin_or_end, step
             return (None, args[0], step) if len(args) == 1 else (args[0], args[1], step)
         args = call_node.args
         assert len(args) >= 1
@@ -4611,7 +5075,35 @@ class WalkDeviceAST(NodeVisitor):
         type_info = node._type_info
         if type_info is None:
             raise _not_typed(f"Reading {node.id!r}")
-        if type_info.origin.is_device():
+        if isinstance(type_info, (TileIndexType, SequenceType)):
+            # A sibling loop's block size belongs to its declaration.
+            # A multidimensional target first selects the tile (ij[0]).
+            # Let visit_Subscript resolve the actual index on each replay.
+            active = ExtendedAST.current()
+            parent = active[-2] if len(active) > 1 else None
+            tile = type_info
+            if (
+                isinstance(type_info, SequenceType)
+                and isinstance(parent, ast.Subscript)
+                and parent.value is node
+                and isinstance(parent._type_info, TileIndexType)
+            ):
+                tile = parent._type_info
+                parent = active[-3] if len(active) > 2 else None
+            if isinstance(tile, TileIndexType) and (
+                isinstance(parent, ast.Attribute)
+                and parent.attr == "block_size"
+                or isinstance(parent, ast.Call)
+                and isinstance(parent.func, ExtendedAST)
+                and isinstance(parent.func._type_info, CallableType)
+                and parent.func._type_info.value is hl.tile_block_size
+            ):
+                return type_info.proxy()
+        # The root target was typed at host depth but its coordinates
+        # are only defined in the program that produced them.
+        if type_info.origin.is_device() or type_info.contains_type(
+            (TileIndexType, GridIndexType)
+        ):
             raise exc.CrossRootDeviceValue(node.id)
         try:
             return type_info.proxy()
@@ -4798,7 +5290,14 @@ class WalkDeviceAST(NodeVisitor):
         if (tile := tile_spanned_by_slice(lower, upper)) is not None:
             # ``tile.begin:tile.end`` indexes what the tile does; as a range
             # its length would be a device value, which no range can take.
-            return tile
+            # Keep it a tile until memory indexing has distinguished it
+            # from a written scalar tile.block_size.
+            block_id = CompileEnvironment.current().get_block_id(tile)
+            assert block_id is not None
+            return cast(
+                "Tile",
+                TileIndexType(DeviceOrigin(current_location()), block_id).proxy(),
+            )
 
         if not (_is_static_slice_bound(lower) and _is_static_slice_bound(upper)):
             # The positions are coordinates, of a tile's index type
@@ -5009,6 +5508,20 @@ class WalkDeviceAST(NodeVisitor):
         if isinstance(type_info, SequenceType):
             index_value = self.visit(node.slice)
             if isinstance(index_value, int):
+                if (
+                    type_info.record_choices
+                    and isinstance(value, ast.Name)
+                    and value.id not in self.scope
+                    and type_info.origin.is_host()
+                ):
+                    # A variable-length host record has no single proxy.
+                    # Lift its actual field, just like its length.
+                    origin = GetItemOrigin(NameOrigin(value.id), index_value)
+                    field = type_info.propagate_getitem(
+                        LiteralType(origin, index_value), origin
+                    )
+                    field.populate_symbol_origins(origin)
+                    return field.proxy()
                 sequence = self.visit(value)
                 # The item first: an index that the sequence does not hold
                 # gets the sequence's own error, not the one for an item
@@ -5931,6 +6444,17 @@ def _register_tensor_descriptor_layout_guards(
         tensor = tensor_arg_value(node.args[0])
         assert isinstance(tensor, torch.Tensor)
         env.register_prefetch_alignment_guard(tensor)
+
+    def base_alignments(node: torch.fx.Node) -> tuple[int, ...]:
+        # A load a Gluon ring may land padded (an E2M1 operand beside a
+        # non-E2M1 one) needs a wider base under a descriptor too.
+        if env.backend_name == "gluon" and node.target is memory_ops.load:
+            from .triton import gluon_ops
+
+            if gluon_ops.padded_fp4_load(node):
+                return (DESCRIPTOR_BASE_ALIGNMENT, gluon_ops.FP4_PADDED_ALIGNMENT)
+        return (DESCRIPTOR_BASE_ALIGNMENT,)
+
     # The slots of the configs that roll no reduction; one that rolls can
     # reorder them (``BoundKernel`` maps them through
     # ``DeviceIR.config_memory_op_fact_pairs``).
@@ -5943,6 +6467,7 @@ def _register_tensor_descriptor_layout_guards(
                 tensor,
                 memory_op_index=slot,
                 has_derived_block_extent=has_derived_block_extent(node),
+                alignments=base_alignments(node),
             )
         else:
             env.register_tensor_descriptor_layout_guard(
@@ -6311,6 +6836,14 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
             for info in device_ir.graphs
             for node in info.graph.nodes
         )
+        func.compiler_state.names_share_variables = (
+            func.compiler_state.updates_in_place
+            or any(
+                _changes_a_value_with_two_names(node, device_ir.graphs.__getitem__)
+                for info in device_ir.graphs
+                for node in info.graph.nodes
+            )
+        )
         source_root_phases = _root_phases(device_ir.phases, len(device_ir.root_ids))
         source_phase_starts = frozenset(
             phase.roots[0] for phase in device_ir.phases[1:]
@@ -6327,6 +6860,7 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
         from ..language.random_ops import rewrite_implicit_random_ops
 
         drop_written_bounds(graph.graph for graph in device_ir.graphs)
+        drop_ruled_out_infinities(device_ir)
         # Resolve source-level sizes before RNG lowering introduces internal
         # size queries that identify physical tile coordinates.
         extents = restate_reduction_extents()

@@ -166,7 +166,7 @@ def main() -> None:
         )
 
         data = builder.build_dashboard_data(
-            cache_dir, runs_meta, existing, active_platforms=None
+            cache_dir, runs_meta, existing, active_platforms=None, local=True
         )
 
     with open(args.output, "w") as f:

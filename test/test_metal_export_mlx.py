@@ -157,6 +157,7 @@ class TestRunUnderMLX(unittest.TestCase):
         )
         self._check(addmm_k_loop, args, mpp_only(addmm_k_loop, args, None))
 
+    @pytest.mark.m5
     @unittest.skipUnless(
         sys.platform == "darwin"
         and torch.backends.mps.is_available()
@@ -181,6 +182,7 @@ class TestRunUnderMLX(unittest.TestCase):
         ref = torch.relu(x @ y + bias)
         torch.testing.assert_close(got.double(), ref, atol=1e-2, rtol=1e-2)
 
+    @pytest.mark.m5
     @unittest.skipUnless(
         sys.platform == "darwin"
         and torch.backends.mps.is_available()

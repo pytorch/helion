@@ -996,10 +996,10 @@ def _outer_trace_slice(
 ) -> tuple[torch.Tensor, ...]:
     """Arguments ``(x, b, out)`` with ``x`` a slice ``whole[1:]`` of a
     FakeTensor of another FakeTensorMode with dynamic sizes, as Dynamo hands
-    one in under ``dynamic=True``: its first size is ``s0 - 1``, whose symbol
-    no host name holds.  ``out`` is a tensor like ``x``, or with
-    ``static_out`` a 5 x 8 tensor of static sizes, one row longer than ``x``
-    and with no size that names ``s0`` (``whole`` itself would)."""
+    one in under ``dynamic=True``: its first size is ``s0 - 1`` there, and
+    one symbol of its own in the bind, which ``x.size(0)`` names.  ``out`` is
+    a tensor like ``x``, or with ``static_out`` a 5 x 8 tensor of static
+    sizes, one row longer than ``x``."""
     mode = FakeTensorMode(shape_env=ShapeEnv(), static_shapes=False)
     whole = mode.from_tensor(
         torch.zeros(5, 8),
@@ -1028,8 +1028,7 @@ def test_number_without_a_host_name_in_the_root_loop_call_is_refused_by_codegen(
     # in a starred tuple, and a step that the config leaves holding an item.
     # The argument named is the one whose number has no name, also where an
     # earlier argument holds the same symbol under a host name: the step
-    # beside a begin that a host variable holds, a slice's end beside its
-    # size.
+    # beside a begin that a host variable holds.
     @helion.kernel(backend=_get_backend(), static_shapes=True)
     def tile_bound(x, b, out):
         for tile in hl.tile(b[0].item()):
@@ -1062,11 +1061,6 @@ def test_number_without_a_host_name_in_the_root_loop_call_is_refused_by_codegen(
         m = b[0].item() + 1
         for i in hl.grid(m, 32, m + 1):
             out[i] = x[i] + 1
-
-    @helion.kernel(backend=_get_backend(), static_shapes=False)
-    def beside_a_sliced_size(x, b, out):
-        for tile in hl.tile(x.size(0), x.size(0) + 1):
-            out[tile, :] = x[tile, :] + 1
 
     @helion.kernel(backend=_get_backend(), static_shapes=True)
     def gated_step(x, b, out):
@@ -1121,11 +1115,6 @@ def test_number_without_a_host_name_in_the_root_loop_call_is_refused_by_codegen(
             ),
         ),
         (beside_a_held_begin, args, expected("grid", "m + 1", "is", "m + 1", "<name>")),
-        (
-            beside_a_sliced_size,
-            _outer_trace_slice(b),
-            expected("tile", "x.size(0) + 1", "is", "x.size(0) + 1", "<name>"),
-        ),
     ):
         with cpu_render_target():
             bound = cpu_bind(kernel, kernel_args)
@@ -1248,13 +1237,12 @@ def test_number_held_by_a_host_variable_generates_code():
 def test_root_loop_numbers_that_code_generation_can_name_are_not_refused():
     # An item in a branch that type propagation drops leaves the bound a
     # literal or a size; a slice's size from an outer trace (Dynamo under
-    # dynamic=True) is ``s0 - 1``, whose symbol no host name holds but whose
-    # whole expression the argument's size does.  A stride that the loop
-    # body reads too has the origin that device IR records for the body's
-    # read; an hl.specialize after the loop makes a step of 1 (the config's
-    # gate=0 that removes an item: the refusal test).  The slice's end that
-    # the refusal names compiles once a host variable holds it, and is
-    # refused written inline, with an `out` whose sizes name no symbol.
+    # dynamic=True, where it is ``s0 - 1``) is one symbol in the bind, which
+    # the argument's size names, so the slice's end ``x.size(0) + 1``
+    # compiles held by a host variable and written inline.  A stride that
+    # the loop body reads too has the origin that device IR records for the
+    # body's read; an hl.specialize after the loop makes a step of 1 (the
+    # config's gate=0 that removes an item: the refusal test).
     @helion.kernel(backend=_get_backend(), static_shapes=False)
     def stride_read_by_the_body(x, out):
         for tile in hl.tile(x.stride(0)):
@@ -1313,15 +1301,12 @@ def test_root_loop_numbers_that_code_generation_can_name_are_not_refused():
             source = bound.to_code(bound.config_spec.default_config())
         assert "_launcher(" in source
 
-    with cpu_render_target():
-        bound = cpu_bind(sliced_end_inline, _outer_trace_slice(b, static_out=True))
-        with pytest.raises(
-            helion.exc.InvalidAPIUsage, match=re.escape("argument `x.size(0) + 1`")
-        ):
-            bound.to_code(bound.config_spec.default_config())
-        bound = cpu_bind(sliced_end_held, _outer_trace_slice(b, static_out=True))
-        source = bound.to_code(bound.config_spec.default_config())
-    assert "_launcher(" in source
+    for kernel in (sliced_end_inline, sliced_end_held):
+        with cpu_render_target():
+            bound = cpu_bind(kernel, _outer_trace_slice(b, static_out=True))
+            source = bound.to_code(bound.config_spec.default_config())
+        assert "_launcher(" in source
+        assert "x.size(0) + 1" in source
 
 
 @skipUnlessBackends(["triton", "cute"])
@@ -1538,6 +1523,103 @@ def test_device_call_uses_each_unrolled_iterations_keyword_mapping():
         ):
             with pytest.raises(helion.exc.TypeInferenceError, match=message):
                 cpu_bind(kernel, (x,))
+
+
+@skipUnlessBackends(["triton", "cute"])
+def test_replayed_explicit_block_size_must_match_the_declaration():
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def write(x, change: hl.constexpr, positional: hl.constexpr):
+        for _ in hl.grid(1):
+            sizes = (2, 4 if change else 2)
+            for i in hl.static_range(2):
+                if positional:
+                    for t in hl.tile(4, None, sizes[i]):
+                        x[i, t] = t.begin
+                else:
+                    for t in hl.tile(4, block_size=sizes[i]):
+                        x[i, t] = t.begin
+
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def literal(x):
+        for _ in hl.grid(1):
+            sizes = (2, 4)
+            for i in (0, 1):
+                for t in hl.tile(4, block_size=sizes[i]):
+                    x[i, t] = t.begin
+
+    with cpu_render_target():
+        x = torch.empty((2, 4), dtype=torch.int32)
+        with pytest.raises(helion.exc.TypeInferenceError, match="block_size changed"):
+            cpu_bind(literal, (x,))
+        for positional in (True, False):
+            bound = cpu_bind(write, (x, False, positional))
+            bound.to_code(bound.config_spec.default_config())
+            with pytest.raises(
+                helion.exc.TypeInferenceError, match="block_size changed"
+            ):
+                cpu_bind(write, (x, True, positional))
+
+
+@skipUnlessBackends(["triton", "cute"])
+def test_replayed_tile_can_share_a_siblings_block_size():
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def write(x):
+        for _ in hl.grid(1):
+            for i in hl.static_range(2):
+                for a in hl.tile(4, block_size=2):
+                    x[i, a] = a.begin
+                for b in hl.tile(4, block_size=a.block_size):  # pyrefly: ignore [unbound-name]
+                    x[i, b] = b.begin
+            for j in (0, 1):
+                for c in hl.tile(4, block_size=2):
+                    x[j, c] = c.begin
+                for d in hl.tile(4, block_size=hl.tile_block_size(c)):  # pyrefly: ignore [unbound-name]
+                    x[j, d] = d.begin
+
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def pair(x):
+        for _ in hl.grid(1):
+            for ij in hl.tile([2, 4], block_size=[1, 2]):
+                x[ij[0], ij[1]] = 1
+            for i in hl.static_range(2):
+                for b in hl.tile(4, block_size=ij[1].block_size):  # pyrefly: ignore [unbound-name]
+                    x[i, b] = b.begin
+            for j in (0, 1):
+                for c in hl.tile(4, block_size=hl.tile_block_size(ij[0])):  # pyrefly: ignore [unbound-name]
+                    x[j, c] = c.begin
+
+    with cpu_render_target():
+        for kernel in (write, pair):
+            bound = cpu_bind(kernel, (torch.zeros(2, 4),))
+            bound.to_code(bound.config_spec.default_config())
+
+
+@skipUnlessBackends(["triton", "cute"])
+def test_grid_index_is_local_to_its_own_root():
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def write(x):
+        a, b = torch.empty_like(x), torch.empty_like(x)
+        for i in hl.grid(x.size(0)):
+            a[i] = x[i] + 1
+        for j in hl.grid(x.size(0)):
+            b[j] = x[j] + i  # pyrefly: ignore [unbound-name]
+        return a, b
+
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def pair(x):
+        a, b = torch.empty_like(x), torch.empty_like(x)
+        for ij in hl.grid([2, 2]):
+            a[ij[0] * 2 + ij[1]] = 1
+        for k in hl.grid(x.size(0)):
+            b[k] = x[k] + ij[0]  # pyrefly: ignore [unbound-name]
+        return a, b
+
+    for kernel in (write, pair):
+        with (
+            cpu_render_target(),
+            pytest.raises(helion.exc.CrossRootDeviceValue, match="i"),
+        ):
+            cpu_bind(kernel, (torch.ones(4),))
 
 
 @skipUnlessBackends(["triton", "cute"])

@@ -220,6 +220,11 @@ class RetryPolicy:
 
     signals: tuple[type[BaseException], ...] = ()
 
+    def run(self, generate: Callable[[], ast.Module], func: HostFunction) -> ast.Module:
+        """The module of ``generate``, which generates ``func`` from its first config
+        on, with the repairs of ``repair``.  A backend may call it more than once."""
+        return generate()
+
     def scope(self) -> contextlib.AbstractContextManager[None]:
         return contextlib.nullcontext()
 

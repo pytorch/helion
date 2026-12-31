@@ -178,6 +178,9 @@ class _ExternalKernelAdapter(_AutotunableKernel):
     ) -> Callable[..., Any]:
         return self.compile_config(config, allow_print=allow_print)
 
+    def run_ref_beside_config(self, args: Sequence[object], config: Config) -> object:
+        raise NotImplementedError("the callable has no reference mode")
+
     def format_kernel_decorator(self, config: Config, settings: Settings) -> str:
         return f"config={config!r}"
 
@@ -222,6 +225,10 @@ class _ExternalKernelAdapter(_AutotunableKernel):
         return True
 
     def is_cacheable(self) -> bool:
+        return False
+
+    @property
+    def takes_launcher(self) -> bool:
         return False
 
 
@@ -304,6 +311,10 @@ def autotune(
 
     Note:
         External kernels are not compatible with autotune cache wrappers.
+
+        After ``torch.distributed.init_process_group`` each rank searches by
+        itself, in its own process. The callables must not wait for another
+        rank there: it may time other configs, or one config fewer times.
 
     Returns:
         The best ``Config`` found.

@@ -43,6 +43,7 @@ import gc
 import importlib
 import inspect
 import operator
+import os
 import struct
 import sys
 import types
@@ -51,6 +52,7 @@ from typing import NamedTuple
 from typing import NoReturn
 from typing import cast
 import unittest
+from unittest.mock import Mock
 from unittest.mock import patch
 import weakref
 
@@ -77,8 +79,11 @@ from helion._compiler.cute.runtime_hooks import _CuteReductionExtentExtractor
 from helion._testing import cpu_render_target
 from helion._testing import onlyBackends
 from helion._testing import skipIfRefEager
+from helion._testing.cute_codegen import cpu_bind
+from helion.autotuner import AOTAutotuneCache
 from helion.autotuner import EnumFragment
 from helion.autotuner import IntegerFragment
+from helion.autotuner import LFBOTreeSearch
 from helion.autotuner import LocalAutotuneCache
 from helion.autotuner.aot_cache import ShapeKey
 from helion.autotuner.aot_cache import _serialize_value
@@ -937,6 +942,82 @@ class TestFastDispatchKey(unittest.TestCase):
             ),
             3,
         )
+
+    def test_default_dtype_is_in_the_keys_of_a_call(self) -> None:
+        kernel = _dynamic_add_scalar
+        args = (torch.empty(64, dtype=torch.float32), 1)
+        guard = _make_prepared_arg_guard(kernel, args)
+        self.assertTrue(guard(args))
+        saved = kernel.specialization_key(args)
+        base = {kernel._base_specialization_key(args)}
+        fast = {kernel._fast_dispatch_key(args)}
+        self.addCleanup(torch.set_default_dtype, torch.get_default_dtype())
+        for count, dtype in enumerate((torch.float16, torch.float64), 2):
+            torch.set_default_dtype(dtype)
+            self.assertFalse(guard(args))
+            base.add(kernel._base_specialization_key(args))
+            fast.add(kernel._fast_dispatch_key(args))
+            self.assertEqual((len(base), len(fast)), (count, count))
+            # A config that was saved under one default dtype is found under any.
+            self.assertEqual(kernel.specialization_key(args), saved)
+
+    def test_calls_that_may_export_have_one_key_for_all_default_dtypes(self) -> None:
+        # A standalone file has one program for all of them.
+        args = (torch.empty(64, dtype=torch.float32), 1)
+        # Not as the environment sets them.
+        plain = {
+            "autotune_cache": "LocalAutotuneCache",
+            "autotune_effort": "quick",
+            "force_autotune": False,
+        }
+        aot = {**plain, "autotune_cache": "AOTAutotuneCache"}
+        built = {**plain, "autotuner_fn": AOTAutotuneCache[LFBOTreeSearch]}
+        given = {**aot, "config": helion.Config(block_sizes=[16])}
+        self.addCleanup(torch.set_default_dtype, torch.get_default_dtype())
+        for mode, options, count in (
+            ("compile", aot, 1),
+            ("compile", built, 1),
+            ("compile", plain, 2),
+            ("compile", given, 2),
+            ("compile", {**aot, "autotune_effort": "none"}, 2),
+            ("evaluate", aot, 2),
+            ("", aot, 2),
+        ):
+            kernel = helion.kernel(
+                _dynamic_add_scalar.fn, static_shapes=False, **options
+            )
+            base, fast = set(), set()
+            with (
+                self.subTest(mode=mode, options=options),
+                patch.dict(os.environ, {"HELION_AOT_MODE": mode}),
+            ):
+                for dtype in (torch.float32, torch.float64):
+                    torch.set_default_dtype(dtype)
+                    base.add(kernel._base_specialization_key(args))
+                    fast.add(kernel._fast_dispatch_key(args))
+                self.assertEqual((len(base), len(fast)), (count, count))
+
+    def test_what_outlives_the_process_leaves_the_default_dtype_out(self) -> None:
+        kernel = helion.kernel(_dynamic_add_scalar.fn, static_shapes=False)
+        args = (torch.empty(64, dtype=torch.float32), 1)
+        with cpu_render_target():
+            bound = cpu_bind(kernel, args)
+        search = Mock(args=args, kernel=bound)
+        self.addCleanup(torch.set_default_dtype, torch.get_default_dtype())
+        in_process, saved, warm = set(), set(), set()
+        for dtype in (torch.float32, torch.float64):
+            torch.set_default_dtype(dtype)
+            base = kernel._base_specialization_key(args)
+            for keys, persistent in ((in_process, False), (saved, True)):
+                keys.add(
+                    kernel._create_bound_kernel_cache_key(
+                        bound, args, base, persistent=persistent
+                    )
+                )
+            # The key under which a search finds its warm starts.
+            _, key = BaseSearch._get_current_hardware_and_specialization(search)
+            warm.add(key)
+        self.assertEqual((len(in_process), len(saved), len(warm)), (2, 1, 1))
 
     def test_constexpr_scalar_values_have_distinct_fast_keys(self) -> None:
         x = torch.empty(64, dtype=torch.float32)

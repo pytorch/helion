@@ -51,9 +51,9 @@ def prologue_runtime(device_function: DeviceFunction) -> str:
 def floordiv_nonneg_expr(
     device_function: DeviceFunction, expr: str, divisor: object
 ) -> str:
-    """``expr // divisor`` for a non-negative ``expr`` (a tile index, tile
-    offset or virtual pid) and a positive ``divisor`` (an int or an
-    expression the DSL resolves to one)."""
+    """The Int32 number of a tile, ``expr // divisor``, for a non-negative ``expr``
+    (a tile index or tile offset) and a positive ``divisor`` (an int or an expression
+    the DSL resolves to one)."""
     return f"{prologue_runtime(device_function)}.floordiv_nonneg({expr}, {divisor})"
 
 

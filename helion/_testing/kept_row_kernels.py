@@ -103,7 +103,7 @@ def kept_row_sums_less_maxima(y: torch.Tensor, out: torch.Tensor) -> torch.Tenso
     return out
 
 
-# ``kept_row_sums_summed`` on ``y`` of [3, 32, 4]: the row that the first
+# ``kept_row_maxima_summed`` on ``y`` of [3, 32, 4]: the row that the first
 # reduction keeps and the second reduces, walked by the looped strategy on
 # two threads in packets of two lanes.
 SUMMED_ROW_LOOPED: dict[str, object] = {
@@ -115,12 +115,35 @@ SUMMED_ROW_LOOPED: dict[str, object] = {
 
 
 @helion.kernel(backend="cute", static_shapes=True)
-def kept_row_sums_summed(y: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
-    """``out[r] = y[r, :, :].sum(-1).sum(-1)``: the first reduction keeps the
-    row and the second reduces it."""
+def kept_row_maxima_summed(y: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """``out[r] = y[r, :, :].amax(-1).sum(-1)``: the first reduction keeps the
+    row and the second reduces it.  (Two sums would be one over both axes.)"""
     for tile in hl.tile(y.size(0)):
-        out[tile] = y[tile, :, :].sum(-1).sum(-1)
+        out[tile] = y[tile, :, :].amax(-1).sum(-1)
     return out
+
+
+# ``rows_times_a_matrix`` on ``x`` of [3, 16] and ``y`` of [16, 32]: a thread to
+# each element of the contracted dim, and the columns on four in packets of four
+# lanes.  ``num_threads`` lists the tile, the contracted dim and the columns.
+PRODUCT_PACKETS: dict[str, object] = {
+    "block_sizes": [1],
+    "num_threads": [0, 16, 4],
+    "cute_vector_widths": [4, 4, 4],
+}
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def rows_times_a_matrix(
+    x: torch.Tensor, y: torch.Tensor, out: torch.Tensor, copy: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``out[r, c] = (x[r, :] * y[:, c]).sum()`` as a matrix product, and the
+    row once more."""
+    for tile in hl.tile(x.size(0)):
+        row = x[tile, :]
+        copy[tile, :] = row + 1
+        out[tile, :] = row @ y[:, :]
+    return out, copy
 
 
 # ``row_sums_then_kept_row_sums`` on ``x`` of [8, 256] and ``y`` of [3, 32, 4]:

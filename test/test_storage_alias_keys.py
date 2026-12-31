@@ -14,9 +14,11 @@ from typing import NamedTuple
 import pytest
 import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch._subclasses.fake_tensor import unset_fake_temporarily
 
 import helion
 from helion._compat import gluon_api_available
+from helion._compiler.compile_environment import CompileEnvironment
 from helion._testing import DEVICE
 from helion._testing import cpu_render_target
 from helion._testing import skipIfFn
@@ -156,6 +158,38 @@ def test_a_view_of_another_argument_binds_apart_and_orders_its_load(
             assert kernel.bind((columns[:, :128], columns[:, 128:])) is kernel.bind(
                 (torch.randn(64, 256)[:, :128], torch.randn(64, 256)[:, :128])
             )
+
+
+@skipUnlessTritonBarriers
+@pytest.mark.parametrize("move", ["storage", "offset"])
+def test_view_moved_during_trace_cannot_lose_a_later_barrier(move: str) -> None:
+    storage = torch.empty(128, 128)
+    scratch = storage[:64]
+    target = torch.empty_like(scratch) if move == "storage" else storage[64:]
+
+    class MoveEarlierView(torch.Tensor):
+        def size(self, *args):
+            # The first input is already fake, but the trace has yet to
+            # merge overlapping inputs. Keep the size and stride intact.
+            if CompileEnvironment.has_current():
+                with unset_fake_temporarily():
+                    scratch.set_(target)
+            return super().size(*args)
+
+    x = scratch.as_subclass(MoveEarlierView)
+    kernel = helion.kernel(_store_then_load_argument, static_shapes=True)
+    config = helion.Config(block_sizes=[1], num_warps=4)
+    with cpu_render_target():
+        moved = kernel.bind((scratch, x))
+        assert scratch.data_ptr() == target.data_ptr()
+        assert x.data_ptr() == storage.data_ptr()
+        assert not moved.env.input_storage_aliases
+        assert "tl.debug_barrier()" not in moved.to_code(config)
+        overlap = kernel.bind((storage[:64], storage[:64]))
+        assert overlap is not moved
+        assert overlap.env.input_storage_aliases
+        assert overlap.to_code(config).count("tl.debug_barrier()") == 1
+        assert kernel.bind((scratch, scratch.view_as(scratch))) is overlap
 
 
 def _store_then_load_with_a_constant(

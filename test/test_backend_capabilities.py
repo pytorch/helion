@@ -118,6 +118,9 @@ class TestCapabilityHooks(unittest.TestCase):
                 )
                 self.assertEqual(backend.takes_stack_tensor_store_calls, name == "cute")
                 self.assertEqual(
+                    backend.lowers_device_assertions, registered in ("triton", "cute")
+                )
+                self.assertEqual(
                     backend.supports_masked_atomics, name in ("triton", "tileir")
                 )
                 for pid_type in ("flat", "xyz", "persistent_interleaved"):
@@ -236,11 +239,14 @@ class TestCapabilityHooks(unittest.TestCase):
         arg = SimpleNamespace()
         # Triton's finalize_kernel_def reads the axes it narrows and whether
         # the config folds a max and its exp-sum (``online_softmax.py``).
+        # Pallas inspects the arguments for bit-preserving FP16
+        # projections. A kernel with no arguments needs no marker.
         ctx = SimpleNamespace(
+            param_args=[],
             device_function=SimpleNamespace(
                 triton_unbounded_uint64_axes=set(),
                 config=SimpleNamespace(reduction_fusion=False),
-            )
+            ),
         )
         # Triton's finalize_host_statements reads the device function's
         # strategies for a split reduction (``reduction_split.py``).
@@ -320,7 +326,6 @@ class TestCapabilityHooks(unittest.TestCase):
                 self.assertIsNone(backend.demote_loop_tile_vec_stores(arg, [0]))
                 self.assertEqual(backend.synthetic_thread_axis_sizes(arg), {})
                 self.assertFalse(backend.consume_root_lane_loop_suppression(arg))
-                self.assertIs(backend.reorder_post_loop_statements(arg, body), body)
                 self.assertFalse(backend.roots_fissioned(arg))
                 self.assertIsNone(backend.new_env_state())
                 self.assertIsNone(backend.new_codegen_state())

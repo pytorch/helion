@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import ast
+from collections import namedtuple
 import functools
 import itertools
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
+from typing import NamedTuple
 
 import pytest
 import sympy
@@ -18,17 +20,32 @@ from torch.utils._ordered_set import OrderedSet
 import helion
 from helion import _compat
 from helion import exc
+from helion._testing import cpu_render_target
 from helion._testing import onlyBackends
 from helion._testing import skipIfRefEager
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import mock_cuda_unavailable
 from helion._testing.triton_codegen import interpret_triton_selection
+from helion._testing.triton_codegen import use_triton_cpu_interpreter
 import helion.language as hl
 
 if TYPE_CHECKING:
     from pathlib import Path
 
 pytestmark = pytest.mark.cpu_only
+
+
+class _Widths(NamedTuple):
+    n: int
+
+
+_RenamedWidths = namedtuple("Widths", ["class"], rename=True)  # noqa: PYI024
+
+
+def _option_width(kind, n):
+    # The kernel language resolves field access. A Python host helper
+    # can also call properties and methods of the original class.
+    return kind(n).width
 
 
 @pytest.fixture(autouse=True)
@@ -63,6 +80,180 @@ def test_template_fusion_version_boundary(monkeypatch, torch_version, producer_a
     monkeypatch.setattr(torch, "__version__", torch_version)
     monkeypatch.setattr(ir, "TemplateBuffer", _ProducerTemplate)
     assert _compat.torch_uses_template_producer_fusion() is producer_api
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("requires Helion kernel capture")
+def test_named_tuple_constant_survives_capture_and_wrapper_loading(monkeypatch) -> None:
+    if not _compat.supports_torch_compile_fusion():
+        pytest.skip("requires Helion kernel capture")
+    from torch._dynamo.backends.registry import lookup_backend
+    from torch._inductor.codecache import PyCodeCache
+
+    from helion._compiler._dynamo.higher_order_ops import plain_constant_args
+    from helion._compiler._inductor.template_buffer import _constant_repr
+
+    class Cols(NamedTuple):
+        n: int
+
+        @property
+        def width(self) -> int:
+            return self.n * 2
+
+    class Options(NamedTuple):
+        cols: Cols
+        offsets: list[int]
+
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def add(x, spec):
+        assert x.numel() == _option_width(type(spec.cols), spec.cols.n)
+        out = torch.empty_like(x)
+        for t in hl.tile(x.numel(), block_size=4):
+            out[t] = x[t] + spec.offsets[0]
+        return out
+
+    def call(x):
+        return add(x, Options(Cols(2), [7]))
+
+    records = []
+
+    def capture(gm, args):
+        for node in gm.graph.nodes:
+            assert node.target not in (Cols, Options)
+            if "constant_args" in node.kwargs:
+                records.append(
+                    plain_constant_args(node.kwargs["constant_args"])["spec"]
+                )
+        return lookup_backend("aot_eager")(gm, args)
+
+    use_triton_cpu_interpreter(monkeypatch)
+    with cpu_render_target():
+        x = torch.arange(4.0)
+        result = torch.compile(call, backend=capture, fullgraph=True)(x)
+        torch.testing.assert_close(result, x + 7)
+    (spec,) = records
+    assert type(spec) is Options
+    assert type(spec.cols) is Cols
+    definitions = []
+    value = _constant_repr(spec, definitions)
+    wrapper = PyCodeCache.load("\n".join([*definitions, f"def make(): return {value}"]))
+    rebuilt = wrapper.make()
+    assert type(rebuilt) is Options
+    assert type(rebuilt.cols) is Cols
+    assert rebuilt.cols.width == 4
+    assert rebuilt.offsets == [7]
+    rebuilt.offsets.append(8)
+    assert wrapper.make().offsets == [7]
+
+    renamed = namedtuple("Renamed", ["class"], rename=True)  # noqa: PYI024
+    definitions = []
+    value = _constant_repr((_RenamedWidths(5), renamed(6)), definitions)
+    wrapper = PyCodeCache.load("\n".join([*definitions, f"def make(): return {value}"]))
+    widths, special = wrapper.make()
+    assert type(widths) is _RenamedWidths
+    assert widths._0 == 5
+    assert type(special) is renamed
+    assert special._0 == 6
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("requires Helion kernel capture")
+def test_wrapper_distinguishes_same_named_local_classes(monkeypatch) -> None:
+    if not _compat.supports_torch_compile_fusion():
+        pytest.skip("requires Helion kernel capture")
+    from torch._inductor.codecache import PyCodeCache
+
+    from helion._compiler._dynamo.higher_order_ops import helion_kernel_side_table
+    from helion._compiler._inductor.template_buffer import _constant_repr
+    from helion._compiler._inductor.template_buffer import render_inductor_ast
+    from helion._compiler._inductor.template_buffer import unparse
+
+    def make_options(factor):
+        class Options(NamedTuple):
+            n: int
+
+            @property
+            def width(self) -> int:
+                return self.n * factor
+
+        return Options(2)
+
+    first, second = make_options(2), make_options(3)
+    assert type(first).__qualname__ == type(second).__qualname__
+
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def add(x, spec=first):
+        width = _option_width(type(spec), spec.n)
+        out = torch.empty_like(x)
+        for t in hl.tile(x.numel(), block_size=4):
+            out[t] = x[t] + width
+        return out
+
+    def call(x):
+        return add(x), add(x, second)
+
+    use_triton_cpu_interpreter(monkeypatch)
+    keys = []
+    with cpu_render_target():
+        x = torch.arange(4.0)
+        got = torch.compile(call, backend="aot_eager", fullgraph=True)(x)
+        torch.testing.assert_close(got, (x + first.width, x + second.width))
+        for spec in (first, second, first):
+            arguments = {"spec": spec}
+            helion_kernel_side_table.pack_constants(arguments)
+            keys.append(arguments["spec.record_spec"])
+            bound = add.bind((x, spec))
+            root = render_inductor_ast(
+                bound, bound.config_spec.default_config(), symbolic_input_layouts=False
+            )
+            source = unparse(root, output_origin_lines=False)
+            definitions = []
+            value = _constant_repr(spec, definitions)
+            module = PyCodeCache.load(
+                "\n".join([source, *definitions, f"def make(): return {value}"])
+            )
+            assert type(module.make()) is type(spec)
+            torch.testing.assert_close(module.add(x, module.make()), x + spec.width)
+    assert keys[0] != keys[1]
+    assert keys[0] == keys[2]
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("requires Helion kernel capture")
+def test_named_tuple_constant_host_type_check(monkeypatch) -> None:
+    if not _compat.supports_torch_compile_fusion():
+        pytest.skip("requires Helion kernel capture")
+
+    from torch._inductor.codecache import PyCodeCache
+
+    from helion._compiler._inductor.template_buffer import _constant_repr
+    from helion._compiler._inductor.template_buffer import render_inductor_ast
+    from helion._compiler._inductor.template_buffer import unparse
+
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def add(x, spec):
+        assert type(spec) is _Widths
+        out = torch.empty_like(x)
+        for t in hl.tile(x.numel(), block_size=4):
+            out[t] = x[t] + spec.n
+        return out
+
+    use_triton_cpu_interpreter(monkeypatch)
+    with cpu_render_target():
+        x = torch.arange(4.0)
+        spec = _Widths(7)
+        bound = add.bind((x, spec))
+        root = render_inductor_ast(
+            bound, bound.config_spec.default_config(), symbolic_input_layouts=False
+        )
+        source = unparse(root, output_origin_lines=False)
+        definitions = []
+        value = _constant_repr(spec, definitions)
+        module = PyCodeCache.load(
+            "\n".join([source, *definitions, f"def call(x): return add(x, {value})"])
+        )
+        result = module.call(x)
+        torch.testing.assert_close(result, x + 7)
 
 
 @pytest.mark.parametrize("unique_names", [False, True])

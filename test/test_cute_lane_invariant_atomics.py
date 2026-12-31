@@ -86,10 +86,16 @@ def _parents(function: ast.FunctionDef) -> dict[ast.AST, ast.AST]:
 
 
 def _the_atomic(function: ast.FunctionDef) -> ast.Call:
+    """The one atomic call, of a lane or of a packet of lanes."""
     (call,) = [
         node
         for node in ast.walk(function)
-        if isinstance(node, ast.Call) and _is_atomic_call(node)
+        if isinstance(node, ast.Call)
+        and (
+            _is_atomic_call(node)
+            or isinstance(node.func, ast.Name)
+            and node.func.id.startswith("_cute_red_add_")
+        )
     ]
     return call
 
@@ -215,8 +221,9 @@ def _begin_count_then_copy(x: torch.Tensor, counts: torch.Tensor) -> torch.Tenso
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
-def _col_count_then_copy(x: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
-    out = torch.empty_like(x)
+def _col_count_then_copy(
+    x: torch.Tensor, counts: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
     for tile0, tile1 in hl.tile(x.shape):
         hl.atomic_add(counts, [tile1], 1)
         out[tile0, tile1] = x[tile0, tile1]
@@ -225,9 +232,8 @@ def _col_count_then_copy(x: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _flag_col_count_copy(
-    x: torch.Tensor, counts: torch.Tensor, flag: torch.Tensor
+    x: torch.Tensor, counts: torch.Tensor, out: torch.Tensor, flag: torch.Tensor
 ) -> torch.Tensor:
-    out = torch.empty_like(x)
     for tile0, tile1 in hl.tile(x.shape):
         flag[0] = 1.0
         hl.atomic_add(counts, [tile1], 1)
@@ -810,7 +816,7 @@ def test_per_element_fence_in_a_divergent_branch_rejects_the_config() -> None:
     # The branch reads the tensor the atomic writes, so threads may disagree
     # on it and some would skip the barrier its release needs.
     args = (torch.empty((8, 256)), torch.zeros((8, 256), dtype=torch.int32))
-    with pytest.raises(exc.BackendUnsupported, match="inside a branch or while loop"):
+    with pytest.raises(exc.BackendUnsupported, match="that some threads may skip"):
         _generate(_copy_then_flagged_release_elements, args, **_NESTED_SCALAR)
 
 
@@ -965,13 +971,14 @@ _PINNED_CASES = [
         id="row_packet",
     ),
     # A literal-valued per-column count nested the same way, on a full tile
-    # (every statement is placed in every loop) ...
+    # (every statement is placed in every loop, and the vector lanes add in one
+    # packet behind theirs) ...
     pytest.param(
         _col_count_then_copy,
         _NESTED,
         (8, 256),
-        ["vec_lane_1", "lane_1", "lane_0"],
-        {"vec_lane_1", "lane_1"},
+        ["lane_1", "lane_0"],
+        {"lane_1"},
         id="column_count",
     ),
     # ... on a partial tile (the column loop would need two instances) ...
@@ -989,8 +996,8 @@ _PINNED_CASES = [
         _flag_col_count_copy,
         _NESTED,
         (8, 256),
-        ["vec_lane_1", "lane_1", "lane_0"],
-        {"vec_lane_1", "lane_1"},
+        ["lane_1", "lane_0"],
+        {"lane_1"},
         id="column_count-placed",
     ),
 ]
@@ -999,9 +1006,9 @@ _PINNED_CASES = [
 def _pinned_args(kernel: object, shape: tuple[int, ...]) -> tuple[torch.Tensor, ...]:
     x = torch.empty(shape)
     if kernel is _flag_col_count_copy:
-        return (x, torch.zeros(shape[1]), torch.zeros(1))
+        return (x, torch.zeros(shape[1]), torch.empty(shape), torch.zeros(1))
     if kernel is _col_count_then_copy:
-        return (x, torch.zeros(shape[1]))
+        return (x, torch.zeros(shape[1]), torch.empty(shape))
     return (x, torch.zeros(1))
 
 
@@ -1596,8 +1603,8 @@ def test_per_element_atomics_match_reference() -> None:
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("packet_flush", [False, True], ids=["values", "packet"])
 def test_byte_conversion_and_count_match_reference(packet_flush: bool) -> None:
-    if packet_flush and torch.cuda.get_device_capability() != (10, 0):
-        pytest.skip("signed-byte BF16 packets are restricted to sm_100a")
+    if packet_flush and torch.cuda.get_device_capability() not in ((10, 0), (10, 7)):
+        pytest.skip("signed-byte BF16 packets are restricted to sm_100a and sm_107a")
     packed = torch.randint(-128, 128, (8, 256), dtype=torch.int8, device=CUDA_DEVICE)
     counter = torch.zeros((1,), dtype=torch.int32, device=CUDA_DEVICE)
     out = _run(
@@ -1700,7 +1707,9 @@ def test_column_count_is_once_per_row_tile(
     x = torch.randn(shape, device=CUDA_DEVICE)
     counts = torch.zeros((shape[1],), device=CUDA_DEVICE)
     flag = torch.zeros((1,), device=CUDA_DEVICE)
-    args = (x, counts, flag) if kernel is _flag_col_count_copy else (x, counts)
+    args = (x, counts, torch.empty_like(x))
+    if kernel is _flag_col_count_copy:
+        args = (*args, flag)
     out = _run(kernel, args, **_NESTED)
     # Two row tiles of four count every column twice.
     torch.testing.assert_close(counts, torch.full_like(counts, 2.0))

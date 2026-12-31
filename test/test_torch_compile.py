@@ -10,12 +10,15 @@ import re
 import tempfile
 from typing import Any
 from typing import Callable
+from typing import NamedTuple
 import unittest
 from unittest.mock import patch
 
 import pytest
 import torch
 from torch import Tensor
+from torch._dynamo.testing import CompileCounterWithBackend
+from torch._dynamo.utils import counters
 from torch._inductor import config as inductor_config
 from torch._inductor.codecache import FxGraphCache
 from torch._inductor.codecache import PyCodeCache
@@ -38,6 +41,7 @@ from helion._compat import supports_tensor_descriptor
 from helion._compat import supports_torch_compile_fusion
 from helion._compat import supports_torch_compile_template_lowering
 from helion._compat import torch_uses_template_producer_fusion
+from helion._compiler._dynamo.variables import _TRUNC_OF_FLOAT_REMAINDER_DROPPED
 from helion._compiler._dynamo.variables import torch_compile_captures_kernel_hop
 from helion._compiler.backend_registry import get_backend_class
 from helion._testing import DEVICE
@@ -50,6 +54,15 @@ from helion._testing import skipIfCute
 from helion._testing import skipIfFn
 from helion._testing import skipIfTileIR
 import helion.language as hl
+
+
+def _scaled(x: torch.Tensor) -> torch.Tensor:
+    # The value shows which config runs.
+    factor = hl.register_tunable("factor", helion.autotuner.EnumFragment((1, 2, 3)))
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] * factor
+    return out
 
 
 def _captured_as_hop() -> bool:
@@ -111,6 +124,96 @@ def requires_fusion_support(test_fn):
     return wrapper
 
 
+def _check_same_rows(a: torch.Tensor, b: torch.Tensor) -> None:
+    if a.size(0) != b.size(0):
+        raise ValueError("row mismatch")
+
+
+def _half_remainder(value: int) -> float:
+    return (value / 2) % 2.0
+
+
+def _halved_half_remainder(value: int) -> float:
+    return (value / 2) % 2.0 / 2
+
+
+def _remainder_of_doubled_bucket(value: int) -> int:
+    return (2 * math.trunc(value / 2 % 2.0)) % 3
+
+
+def _asin_of_tenth(rows: int) -> float:
+    # Undefined at 64 rows.
+    return torch._sym_asin(rows / 10)
+
+
+def _quotient_by_distance_to_64(rows: int) -> int:
+    return 128 // (rows - 64)
+
+
+def _cosh_of_twelve_times_distance_to_3(rows: int) -> float:
+    # math.cosh overflows at 64 rows, where SymPy's returns a number.
+    return torch._sym_cosh((rows - 3) * 12)
+
+
+def _quotient_by_stride_minus_one(stride: int) -> int:
+    return 128 // (stride - 1)
+
+
+def _half_as_float(rows: int) -> float:
+    return float(rows) * 0.5
+
+
+def _more_than_40(rows: int) -> bool:
+    return rows > 40
+
+
+def _one_if_even(rows: int) -> int:
+    return 1 if rows % 2 == 0 else 2
+
+
+def _eleven_if_below(rows: int, cols: int) -> int:
+    return 11 if rows < cols else 12
+
+
+def _eleven_if_ceiled_remainder_below(rows: int, cols: int) -> int:
+    return 11 if math.ceil(rows / 2 % 2.0) + 3 < cols else 12
+
+
+def _trunc_of_half_remainder(rows: int) -> int:
+    return math.trunc(rows / 2 % 2.0)
+
+
+def _eleven_at_three(rows: int) -> int:
+    return 11 if rows == 3 else 12
+
+
+def _eleven_beyond_root_five(rows: int) -> int:
+    # The root of a negative number at 64 rows.
+    return 11 if torch.sym_sqrt(rows - 100) > 5 else 12
+
+
+def _ceil_of_trunc_mod(value: float, period: float) -> int:
+    return math.ceil(math.trunc(value % period))
+
+
+def _floor_mod(value: float, period: float) -> int:
+    return math.floor(value % period)
+
+
+def _floored_half_remainder_plus_one(value: int) -> int:
+    return math.floor(value / 2 % 2.0) + 1
+
+
+def _rows_by_cosine(rows: int) -> int:
+    return math.floor(torch._sym_cos(rows) * 4) + 6
+
+
+def _trunc_mod(value: float, period: float) -> int:
+    # A helper: Helion traces a remainder written in the kernel as a host
+    # value of its own, but this one as an expression of the sizes.
+    return math.trunc(value % period)
+
+
 # -----------------------------------------------------------------------------
 # Basic Operations (no mutation, return new tensor)
 # -----------------------------------------------------------------------------
@@ -126,6 +229,15 @@ def k_add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
 
 def k_add_ref(x, y):  # noqa: FURB118
     return x + y
+
+
+class _RowOptions(NamedTuple):
+    widths: list[int]
+    addend: int
+
+
+def _local_option_width(kind, n):
+    return kind(n).width
 
 
 @helion.kernel(autotune_effort="none")
@@ -276,6 +388,44 @@ def k_add_dynamic(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(x)
     for tile in hl.tile(x.size()):
         out[tile] = x[tile] + y[tile]
+    return out
+
+
+@helion.kernel(autotune_effort="none", static_shapes=False)
+def k_half_rows_count(x: torch.Tensor) -> tuple[torch.Tensor, int]:
+    """A compound output size and stride (Max(1, m // 2)) and a compound scalar."""
+    b, m, n = x.shape
+    out = x.new_empty([b, m // 2, n])
+    for tile_b, tile_m, tile_n in hl.tile([b, m // 2, n]):
+        out[tile_b, tile_m, tile_n] = x[tile_b, tile_m, tile_n] + 1
+    return out, 2 * m + 1
+
+
+def k_half_rows_count_ref(x: torch.Tensor) -> torch.Tensor:
+    m = x.size(1)
+    return (x.detach()[:, : m // 2] + 1) * (2 * m + 1)
+
+
+def half_rows_times_count(x: torch.Tensor) -> torch.Tensor:
+    out, count = k_half_rows_count(x)
+    return out * count
+
+
+class HalfRowsTimesCount(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx: Any, x: torch.Tensor) -> torch.Tensor:
+        return half_rows_times_count(x)
+
+    @staticmethod
+    def backward(ctx: Any, grad: torch.Tensor) -> None:
+        return None
+
+
+@helion.kernel(autotune_effort="none", static_shapes=False)
+def k_scale_by(x: torch.Tensor, k: int) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size()):
+        out[tile] = x[tile] * k
     return out
 
 
@@ -3452,6 +3602,1527 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
                     )
 
     @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_dynamic_shapes_compound_output_exprs(self):
+        """Compound sizes, strides and scalar results must stay symbolic."""
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def resize(
+            x: torch.Tensor,
+        ) -> tuple[torch.Tensor, int, float, int, int, int, int]:
+            b, m, n = x.shape
+            out = x.new_empty((b, m // 2, 2 * n))
+            for k, i, j in hl.tile(out.shape):
+                out[k, i, j] = x[k, i, j.index % n]
+            return (
+                out,
+                (b - n) % 3 + 1,
+                round(b / 3, 1),
+                round(n / 3),
+                math.floor(n / 3),
+                math.ceil(n / 3),
+                math.trunc(-n / 3),
+            )
+
+        torch._dynamo.reset()
+        counter = CompileCounterWithBackend("inductor")
+        with fresh_cache():
+            fn = torch.compile(
+                lambda x: resize(x[:, 1:, :] * 2),
+                backend=counter,
+                fullgraph=True,
+                dynamic=True,
+            )
+            for b, m, n in ((3, 7, 13), (5, 9, 17)):
+                x = torch.randn((b, m + 1, n), device=DEVICE)
+                rows = x[:, 1 : 1 + m // 2, :] * 2
+                expected = torch.cat([rows, rows], dim=-1)
+                torch.testing.assert_close(
+                    fn(x),
+                    (
+                        expected,
+                        (b - n) % 3 + 1,
+                        round(b / 3, 1),
+                        round(n / 3),
+                        n // 3,
+                        (n + 2) // 3,
+                        -(n // 3),
+                    ),
+                    check_stride=True,
+                )
+        self.assertEqual(counter.frame_count, 1)
+
+    def _check_nested_compound_results(
+        self, fn: Callable[[torch.Tensor], torch.Tensor]
+    ) -> CompileCounterWithBackend:
+        """Run ``fn``, in which a nested tracer calls k_half_rows_count as
+        the first use of its operand, at two shapes under Inductor."""
+        torch._dynamo.reset()
+        counter = CompileCounterWithBackend("inductor")
+        with fresh_cache():
+            compiled = torch.compile(fn, backend=counter, fullgraph=True, dynamic=True)
+            for b, m, n in ((2, 6, 4), (3, 9, 5)):
+                x = torch.randn(b, m, n, device=DEVICE, requires_grad=True)
+                torch.testing.assert_close(compiled(x), k_half_rows_count_ref(x))
+        return counter
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_dynamic_shapes_compound_results_in_cond(self):
+        """The operand is lifted into the branch before the result spec is
+        built: the compound size and scalar stay symbolic.  PyTorch before
+        2.14 rejects the stride n * Max(1, m // 2) of any contiguous branch
+        output, so there the size m is specialized instead."""
+        counter = self._check_nested_compound_results(
+            lambda x: torch.cond(
+                x.sum() > 0, half_rows_times_count, half_rows_times_count, (x,)
+            )
+        )
+        self.assertEqual(
+            counter.frame_count, 1 if requires_torch_version("2.14") else 2
+        )
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_dynamic_shapes_compound_results_in_nested_compile_region(self):
+        """The operand is lifted into the region before the result spec is built."""
+        region = torch.compiler.nested_compile_region(half_rows_times_count)
+        counter = self._check_nested_compound_results(region)
+        self.assertEqual(counter.frame_count, 1)
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_dynamic_shapes_compound_results_in_autograd_function(self):
+        """The operand is lifted into the forward before the result spec is built."""
+        counter = self._check_nested_compound_results(HalfRowsTimesCount.apply)
+        self.assertEqual(counter.frame_count, 1)
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_export_compound_results(self):
+        """Strict export binds the inputs' sizes, of the program and of a
+        cond branch, to rebuild a compound size and scalar, also through a
+        slice."""
+
+        class Exported(torch.nn.Module):
+            def __init__(self, fn: Callable[[torch.Tensor], torch.Tensor]) -> None:
+                super().__init__()
+                self.fn = fn
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.fn(x)
+
+        def in_cond(
+            fn: Callable[[torch.Tensor], torch.Tensor],
+        ) -> Callable[[torch.Tensor], torch.Tensor]:
+            return lambda x: torch.cond(x.sum() > 0, fn, fn, (x,))
+
+        def sliced(x: torch.Tensor) -> torch.Tensor:
+            return half_rows_times_count(x[:, 1:])
+
+        cases = (
+            (sliced, True),
+            # Before 2.14, cond rejects the Max(1, m // 2) stride (see above).
+            (in_cond(half_rows_times_count), requires_torch_version("2.14")),
+            (in_cond(sliced), requires_torch_version("2.14")),
+        )
+        for index, (fn, dynamic) in enumerate(cases):
+            with self.subTest(case=index):
+                torch._dynamo.reset()
+                program = torch.export.export(
+                    Exported(fn),
+                    (torch.randn(2, 7, 4, device=DEVICE),),
+                    dynamic_shapes={"x": {1: torch.export.Dim.AUTO}},
+                    strict=True,
+                )
+                self.assertEqual(bool(program.range_constraints), dynamic)
+                for m in (7, 10) if dynamic else (7,):
+                    x = torch.randn(2, m, 4, device=DEVICE)
+                    expected = k_half_rows_count_ref(x[:, 1:] if index != 1 else x)
+                    torch.testing.assert_close(program.module()(x), expected)
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_dynamic_shapes_compound_input_size_arithmetic(self):
+        """Host arithmetic on an input size that is compound in the caller
+        folds alike at capture and at the Inductor lowering: ``(m - 1) + 1``
+        for ``x[1:]``, and ``(m // 2) // 2`` for a kernel fed by another
+        kernel's ``m // 2`` rows."""
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def shrink(x: torch.Tensor) -> tuple[torch.Tensor, int]:
+            m, n = x.shape
+            out = x.new_empty((m // 2, n))
+            for i, j in hl.tile(out.shape):
+                out[i, j] = x[i, j] + 1
+            return out, m + 1
+
+        def sliced(x: torch.Tensor) -> torch.Tensor:
+            out, rows = shrink(x[1:])
+            return out * rows
+
+        def chained(x: torch.Tensor) -> torch.Tensor:
+            out, rows = shrink(shrink(x)[0])
+            return out * rows
+
+        def sliced_ref(x: torch.Tensor) -> torch.Tensor:
+            return (x[1 : 1 + (x.size(0) - 1) // 2] + 1) * x.size(0)
+
+        def chained_ref(x: torch.Tensor) -> torch.Tensor:
+            return (x[: x.size(0) // 4] + 2) * (x.size(0) // 2 + 1)
+
+        # chained at 2 rows binds the single row of the first result as a
+        # literal, as Dynamo binds a size of 1; 16 and 21 share one graph.
+        for fn, ref, sizes, frames in (
+            (sliced, sliced_ref, (8, 11), 1),
+            (chained, chained_ref, (2, 16, 21), 2),
+        ):
+            torch._dynamo.reset()
+            counter = CompileCounterWithBackend("inductor")
+            with fresh_cache():
+                compiled = torch.compile(
+                    fn, backend=counter, fullgraph=True, dynamic=True
+                )
+                for m in sizes:
+                    x = torch.randn(m, 4, device=DEVICE)
+                    torch.testing.assert_close(compiled(x), ref(x))
+            self.assertEqual(counter.frame_count, frames)
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_dynamic_shapes_empty_like_of_compound_size(self):
+        """empty_like proves the layout of an input whose inner size is
+        compound in the caller (another kernel's ``m // 2`` rows, or
+        ``x[:, 1:] * 2``): Dynamo guards that the size is above 1, and one
+        compile serves every such size, with the graph backend that runs the
+        kernel and with Inductor."""
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def half_rows(x: torch.Tensor) -> torch.Tensor:
+            b, m, n = x.shape
+            out = x.new_empty([b, m // 2, n])
+            for tb, tm, tn in hl.tile(out.shape):
+                out[tb, tm, tn] = x[tb, tm, tn] + 1
+            return out
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def double(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size()):
+                out[tile] = x[tile] * 2
+            return out
+
+        for backend in ("eager", "inductor"):
+            for fn, ref in (
+                (
+                    lambda x: double(half_rows(x)),
+                    lambda x: (x[:, : x.size(1) // 2] + 1) * 2,
+                ),
+                (lambda x: double(x[:, 1:] * 2), lambda x: x[:, 1:] * 4),
+            ):
+                torch._dynamo.reset()
+                counter = CompileCounterWithBackend(backend)
+                with fresh_cache():
+                    compiled = torch.compile(
+                        fn, backend=counter, fullgraph=True, dynamic=True
+                    )
+                    for shape in ((2, 8, 6), (3, 11, 5), (2, 14, 6)):
+                        x = torch.randn(shape, device=DEVICE)
+                        torch.testing.assert_close(compiled(x), ref(x))
+                self.assertEqual(counter.frame_count, 1)
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_dynamic_shapes_strides_of_views(self):
+        """Strides that are symbols of their own.  A result of static sizes
+        whose stride reads a sliced input's size keeps that stride in the
+        graph (the lowering's own symbol for it is not Inductor's), and a
+        host read of the stride of a stepped view, a caller symbol that no
+        size names, is one symbol at capture and at lowering."""
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def spaced(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_strided(
+                [3, 2], [x.size(0) + 2, 1], dtype=x.dtype, device=x.device
+            )
+            for ti, tj in hl.tile([3, 2]):
+                out[ti, tj] = (ti.index[:, None] * 10 + tj.index[None, :]).to(x.dtype)
+            return out
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def stride_of(x: torch.Tensor) -> tuple[torch.Tensor, int]:
+            out = x.new_empty([x.size(0), x.size(1)])
+            for tile in hl.tile(out.size()):
+                out[tile] = x[tile] + 1
+            return out, x.stride(0)
+
+        def stride_added(x: torch.Tensor) -> torch.Tensor:
+            out, stride = stride_of(x[:, ::2])
+            return out + stride
+
+        grid = torch.tensor([[0.0, 1.0], [10.0, 11.0], [20.0, 21.0]], device=DEVICE)
+        for fn, ref in (
+            (lambda x: spaced(x[1:]) * 1.0, lambda x: grid),
+            (stride_added, lambda x: x[:, ::2] + 1 + x.size(1)),
+        ):
+            torch._dynamo.reset()
+            counter = CompileCounterWithBackend("inductor")
+            with fresh_cache():
+                compiled = torch.compile(
+                    fn, backend=counter, fullgraph=True, dynamic=True
+                )
+                for m, n in ((6, 9), (10, 13)):
+                    x = torch.randn(m, n, device=DEVICE)
+                    torch.testing.assert_close(compiled(x), ref(x))
+            self.assertEqual(counter.frame_count, 1)
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_dynamic_shapes_host_code_on_another_kernels_rows(self):
+        """A kernel fed by another kernel's ``m // 2`` rows, a size that the
+        caller's ShapeEnv cannot solve for ``m``.  A result that capture
+        cannot rebuild (a float remainder whose trunc SymPy drops, PyTorch
+        2.15 and later) and hl.specialize of the size each fix it: every
+        size compiles and is right, also under Inductor, whose lowering
+        binds a placeholder for a size that capture left a symbol.  A
+        cosine of the rows is rebuilt, and host code that decides as the
+        placeholder does fixes nothing: one compile each."""
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def half_rows(x: torch.Tensor) -> torch.Tensor:
+            m, n = x.shape
+            out = x.new_empty([m // 2, n])
+            for tm, tn in hl.tile(out.shape):
+                out[tm, tn] = x[tm, tn] + 1
+            return out
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def cosine(x: torch.Tensor) -> tuple[torch.Tensor, float]:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size()):
+                out[tile] = x[tile] + 1
+            return out, torch._sym_cos(x.size(0))
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def bucketed(x: torch.Tensor) -> tuple[torch.Tensor, int]:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size()):
+                out[tile] = x[tile] + 1
+            return out, _trunc_mod(x.size(0) / 2, 2.0)
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def bounded(x: torch.Tensor) -> tuple[torch.Tensor, int]:
+            rows = min(x.size(0), 4096)
+            out = torch.empty_like(x)
+            for tile in hl.tile([rows, x.size(1)]):
+                out[tile] = x[tile] + 1
+            return out, x.size(0) + 1
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def specialized(x: torch.Tensor) -> tuple[torch.Tensor, int]:
+            rows = hl.specialize(x.size(0))
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size()):
+                out[tile] = x[tile] + 1
+            return out, rows
+
+        # 6, 7 and 12, 13 have the same rows: one compile each where the
+        # rows are fixed.
+        for kernel, count, sizes, frames in (
+            (cosine, math.cos, (6, 14, 7, 12, 13), 1),
+            (
+                bucketed,
+                lambda rows: math.trunc(rows / 2 % 2.0),
+                (6, 14, 7, 12, 13),
+                3 if _TRUNC_OF_FLOAT_REMAINDER_DROPPED else 1,
+            ),
+            (bounded, lambda rows: rows + 1, (6, 14, 7, 12, 13), 1),
+            (specialized, lambda rows: rows, (6, 14, 7, 12, 13), 3),
+        ):
+
+            def fn(x: torch.Tensor, kernel=kernel) -> torch.Tensor:
+                out, value = kernel(half_rows(x))
+                return out + value
+
+            torch._dynamo.reset()
+            counter = CompileCounterWithBackend("inductor")
+            with fresh_cache():
+                compiled = torch.compile(
+                    fn, backend=counter, fullgraph=True, dynamic=True
+                )
+                for m in sizes:
+                    x = torch.randn(m, 4, device=DEVICE)
+                    torch.testing.assert_close(
+                        compiled(x), x[: m // 2] + 2 + count(m // 2)
+                    )
+            self.assertEqual(counter.frame_count, frames)
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_dynamic_shapes_host_decision_against_the_lowering_placeholder(self):
+        """A kernel fed by another kernel's ``m // 2`` rows whose host code
+        decides on them otherwise than the Inductor lowering's placeholder
+        of 64 rows would (min(rows, 5) below 5 rows, an equality, a quotient
+        or a root that is undefined there).  The lowering would refuse that
+        trace, where the rows were the first call's literal before results
+        were rebuilt, so capture fixes them: each row count compiles and is
+        right."""
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def half_rows(x: torch.Tensor) -> torch.Tensor:
+            m, n = x.shape
+            out = x.new_empty([m // 2, n])
+            for tm, tn in hl.tile(out.shape):
+                out[tm, tn] = x[tm, tn] + 1
+            return out
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def capped(x: torch.Tensor) -> tuple[torch.Tensor, int]:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size()):
+                out[tile] = x[tile] + 1
+            return out, min(x.size(0), 5) + 1
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def eleven_at_three(x: torch.Tensor) -> tuple[torch.Tensor, int]:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size()):
+                out[tile] = x[tile] + 1
+            return out, _eleven_at_three(x.size(0))
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def near_placeholder(x: torch.Tensor) -> tuple[torch.Tensor, int]:
+            # Undefined at the lowering's placeholder of 64 rows.
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size()):
+                out[tile] = x[tile] + 1
+            return out, min(128 // (x.size(0) - 64), 5)
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def far_from_hundred(x: torch.Tensor) -> tuple[torch.Tensor, int]:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size()):
+                out[tile] = x[tile] + 1
+            return out, _eleven_beyond_root_five(x.size(0))
+
+        # The capped count takes its constant arm at 7 rows, under a guard
+        # of the caller: the 2 rows after it are captured again.
+        for kernel, count, sizes, frames in (
+            (capped, lambda rows: min(rows, 5) + 1, (6, 7, 14, 4), 3),
+            (eleven_at_three, lambda rows: 11 if rows == 3 else 12, (6, 7, 8), 2),
+            (near_placeholder, lambda rows: min(128 // (rows - 64), 5), (160, 162), 2),
+            (
+                far_from_hundred,
+                lambda rows: 11 if math.sqrt(rows - 100) > 5 else 12,
+                (272, 250),
+                2,
+            ),
+        ):
+
+            def fn(x: torch.Tensor, kernel=kernel) -> torch.Tensor:
+                out, value = kernel(half_rows(x))
+                return out + value
+
+            torch._dynamo.reset()
+            counter = CompileCounterWithBackend("inductor")
+            with fresh_cache():
+                compiled = torch.compile(
+                    fn, backend=counter, fullgraph=True, dynamic=True
+                )
+                for m in sizes:
+                    x = torch.randn(m, 4, device=DEVICE)
+                    torch.testing.assert_close(
+                        compiled(x), x[: m // 2] + 2 + count(m // 2)
+                    )
+            self.assertEqual(counter.frame_count, frames)
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_dynamic_shapes_host_decision_on_a_view_or_without_a_result(self):
+        """A host decision that the Inductor lowering's placeholder would
+        take the other way fixes a view of another kernel's ``m // 2`` rows
+        as it fixes the rows, also in a kernel without a result."""
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def half_rows(x: torch.Tensor) -> torch.Tensor:
+            m, n = x.shape
+            out = x.new_empty([m // 2, n])
+            for tm, tn in hl.tile(out.shape):
+                out[tm, tn] = x[tm, tn] + 1
+            return out
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def near_placeholder(x: torch.Tensor) -> tuple[torch.Tensor, int]:
+            # Undefined at the lowering's placeholder of 64 rows.
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size()):
+                out[tile] = x[tile] + 1
+            return out, min(128 // (x.size(0) - 64), 5)
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def fill_head(x: torch.Tensor, out: torch.Tensor) -> None:
+            rows = min(x.size(0), 5)
+            for tm, tn in hl.tile([rows, x.size(1)]):
+                out[tm, tn] = x[tm, tn] + 1
+
+        def of_view(x: torch.Tensor) -> torch.Tensor:
+            out, value = near_placeholder(half_rows(x)[1:])
+            return out + value
+
+        torch._dynamo.reset()
+        counter = CompileCounterWithBackend("inductor")
+        with fresh_cache():
+            compiled = torch.compile(
+                of_view, backend=counter, fullgraph=True, dynamic=True
+            )
+            for m in (162, 166):
+                x = torch.randn(m, 4, device=DEVICE)
+                rows = m // 2 - 1
+                torch.testing.assert_close(
+                    compiled(x), x[1 : m // 2] + 2 + min(128 // (rows - 64), 5)
+                )
+        self.assertEqual(counter.frame_count, 2)
+
+        # A kernel without a result.
+        def filled(x: torch.Tensor) -> torch.Tensor:
+            half = half_rows(x)
+            out = torch.zeros_like(half)
+            fill_head(half, out)
+            return out
+
+        torch._dynamo.reset()
+        counter = CompileCounterWithBackend("inductor")
+        with fresh_cache():
+            compiled = torch.compile(
+                filled, backend=counter, fullgraph=True, dynamic=True
+            )
+            for m in (6, 8, 7):
+                x = torch.randn(m, 4, device=DEVICE)
+                torch.testing.assert_close(compiled(x), x[: m // 2] + 2)
+        self.assertEqual(counter.frame_count, 2)
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_dynamic_shapes_number_undefined_at_the_lowering_placeholder(self):
+        """A kernel fed by another kernel's ``m // 2`` rows that returns a
+        number which the Inductor lowering cannot compute at its placeholder
+        of 64 rows, under no comparison of the kernel's: an arcsine of
+        rows / 10, a quotient by rows - 64, a hyperbolic cosine that
+        overflows.  The lowering would fail there, where the rows were the
+        first call's literal before results were rebuilt, so capture fixes
+        them: each row count compiles and is right."""
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def half_rows(x: torch.Tensor) -> torch.Tensor:
+            m, n = x.shape
+            out = x.new_empty([m // 2, n])
+            for tm, tn in hl.tile(out.shape):
+                out[tm, tn] = x[tm, tn] + 1
+            return out
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def arcsine(x: torch.Tensor) -> tuple[torch.Tensor, float]:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size()):
+                out[tile] = x[tile] + 1
+            return out, _asin_of_tenth(x.size(0))
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def quotient(x: torch.Tensor) -> tuple[torch.Tensor, int]:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size()):
+                out[tile] = x[tile] + 1
+            return out, _quotient_by_distance_to_64(x.size(0))
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def overflowing(x: torch.Tensor) -> tuple[torch.Tensor, float]:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size()):
+                out[tile] = x[tile] + 1
+            return out, _cosh_of_twelve_times_distance_to_3(x.size(0))
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def towering(x: torch.Tensor) -> tuple[torch.Tensor, int]:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size()):
+                out[tile] = x[tile] + 1
+            return out, 1 << (1 << (x.size(0) - 30))
+
+        for kernel, count, sizes in (
+            (arcsine, lambda rows: math.asin(rows / 10), (6, 8, 7)),
+            (quotient, lambda rows: 128 // (rows - 64), (160, 162, 161)),
+            (overflowing, lambda rows: math.cosh((rows - 3) * 12), (6, 8, 7)),
+        ):
+
+            def fn(x: torch.Tensor, kernel=kernel) -> torch.Tensor:
+                out, value = kernel(half_rows(x))
+                return out + value
+
+            torch._dynamo.reset()
+            counter = CompileCounterWithBackend("inductor")
+            with fresh_cache():
+                compiled = torch.compile(
+                    fn, backend=counter, fullgraph=True, dynamic=True
+                )
+                for m in sizes:
+                    x = torch.randn(m, 4, device=DEVICE)
+                    torch.testing.assert_close(
+                        compiled(x), x[: m // 2] + 2 + count(m // 2)
+                    )
+            self.assertEqual(counter.frame_count, 2)
+
+        # 1 << 2**34 at the placeholder: the check stops at int64 and builds
+        # no such integer.
+        def shifted_twice(x: torch.Tensor) -> torch.Tensor:
+            out, value = towering(half_rows(x))
+            return out + value
+
+        torch._dynamo.reset()
+        counter = CompileCounterWithBackend("eager")
+        compiled = torch.compile(
+            shifted_twice, backend=counter, fullgraph=True, dynamic=True
+        )
+        for m in (62, 64):
+            x = torch.randn(m, 4, device=DEVICE)
+            torch.testing.assert_close(
+                compiled(x), x[: m // 2] + 2 + (1 << (1 << (m // 2 - 30)))
+            )
+        self.assertEqual(counter.frame_count, 2)
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_dynamic_shapes_size_undefined_at_the_lowering_placeholder(self):
+        """A kernel fed by another kernel's ``m // 2`` rows that allocates a
+        tensor whose size is no size at the Inductor lowering's placeholder
+        of 64 rows: rows - 100 rows, as its result or beside it, which torch
+        refuses as negative, and 1 << (rows - 134) rows, a negative shift.
+        The rows were the first call's literal before results were rebuilt,
+        so capture fixes them: each row count compiles and is right."""
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def half_rows(x: torch.Tensor) -> torch.Tensor:
+            m, n = x.shape
+            out = x.new_empty([m // 2, n])
+            for tm, tn in hl.tile(out.shape):
+                out[tm, tn] = x[tm, tn] + 1
+            return out
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def beyond_hundred(x: torch.Tensor) -> torch.Tensor:
+            out = x.new_zeros([x.size(0) - 100, x.size(1)])
+            for tm, tn in hl.tile(out.shape):
+                out[tm, tn] = x[tm, tn] + 1
+            return out
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def with_scratch(x: torch.Tensor) -> torch.Tensor:
+            scratch = x.new_zeros([x.size(0) - 100, x.size(1)])
+            out = torch.empty_like(x)
+            for tm, tn in hl.tile(scratch.shape):
+                scratch[tm, tn] = x[tm, tn] + 1
+            for tm, tn in hl.tile(x.shape):
+                out[tm, tn] = x[tm, tn] + 1
+            return out
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def shifted(x: torch.Tensor) -> torch.Tensor:
+            out = x.new_zeros([1 << (x.size(0) - 134), x.size(1)])
+            for tm, tn in hl.tile(out.shape):
+                out[tm, tn] = x[tm, tn] + 1
+            return out
+
+        for kernel, rows_of_result in (
+            (beyond_hundred, lambda rows: rows - 100),
+            (with_scratch, lambda rows: rows),
+            (shifted, lambda rows: 1 << (rows - 134)),
+        ):
+
+            def fn(x: torch.Tensor, kernel=kernel) -> torch.Tensor:
+                return kernel(half_rows(x)) + 1
+
+            torch._dynamo.reset()
+            counter = CompileCounterWithBackend("inductor")
+            with fresh_cache():
+                compiled = torch.compile(
+                    fn, backend=counter, fullgraph=True, dynamic=True
+                )
+                for m in (272, 280, 273):
+                    x = torch.randn(m, 4, device=DEVICE)
+                    torch.testing.assert_close(
+                        compiled(x), x[: rows_of_result(m // 2)] + 3
+                    )
+            self.assertEqual(counter.frame_count, 2)
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_dynamic_shapes_rebuilt_rows_reached_another_way(self):
+        """Another kernel's rebuilt size reaches a kernel as a stride, after
+        an equality guard of the graph replaced its symbol, and as the
+        bound of a slice by that kernel's number.  Host code that decides
+        or divides otherwise at the Inductor lowering's placeholder fixes
+        it in each: every size compiles and is right."""
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def half_rows(x: torch.Tensor) -> torch.Tensor:
+            m, n = x.shape
+            out = x.new_empty([m // 2, n])
+            for tm, tn in hl.tile(out.shape):
+                out[tm, tn] = x[tm, tn] + 1
+            return out
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def with_half_count(x: torch.Tensor) -> tuple[torch.Tensor, int]:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size()):
+                out[tile] = x[tile] + 1
+            return out, x.size(0) // 2
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def half_cols(x: torch.Tensor) -> torch.Tensor:
+            m, n = x.shape
+            out = x.new_empty([m, n // 2])
+            for tm, tn in hl.tile(out.shape):
+                out[tm, tn] = x[tm, tn] + 1
+            return out
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def by_stride(x: torch.Tensor) -> tuple[torch.Tensor, int]:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size()):
+                out[tile] = x[tile] + 1
+            return out, _quotient_by_stride_minus_one(x.stride(0))
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def capped(x: torch.Tensor) -> tuple[torch.Tensor, int]:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size()):
+                out[tile] = x[tile] + 1
+            return out, min(x.size(0), 5) + 1
+
+        def stride_of_cols(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            # The stride of the [4, n // 2] result is n // 2, and 1 at the
+            # lowering's placeholder.
+            out, value = by_stride(half_cols(x.T))
+            return (out + value).T
+
+        def after_equality(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            # The addition guards m - 4 == w's rows, which turns m into
+            # those rows + 4: y has w // 2 + 2 rows then, and its view
+            # w // 2 + 1.
+            y = half_rows(x)
+            total = (x[4:] + w).sum()
+            out, value = capped(y[1:])
+            return out + value + total * 0
+
+        def sliced_by_number(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            # No tensor has m // 2 rows before the slice.
+            same_rows, count = with_half_count(x)
+            out, value = capped(same_rows[:count])
+            return out + value
+
+        for fn, expected in (
+            (stride_of_cols, lambda x, m: x[: m // 2] + 2 + 128 // (m // 2 - 1)),
+            (
+                after_equality,
+                lambda x, m: x[1 : m // 2] + 2 + min(m // 2 - 1, 5) + 1,
+            ),
+            (sliced_by_number, lambda x, m: x[: m // 2] + 2 + min(m // 2, 5) + 1),
+        ):
+            torch._dynamo.reset()
+            counter = CompileCounterWithBackend("inductor")
+            with fresh_cache():
+                compiled = torch.compile(
+                    fn, backend=counter, fullgraph=True, dynamic=True
+                )
+                for m in (8, 10):
+                    x = torch.randn(m, 4, device=DEVICE)
+                    w = torch.randn(m - 4, 4, device=DEVICE)
+                    torch.testing.assert_close(compiled(x, w), expected(x, m))
+            self.assertEqual(counter.frame_count, 2)
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_dynamic_shapes_kernel_that_needs_literal_rows(self):
+        """A kernel that cannot be traced for a symbolic size (an ``if`` on
+        it in the kernel's body, ``float()`` of it, a comparison of it as
+        the result, ``torch.empty_like`` of a slice from it) got another
+        kernel's ``m // 2`` rows as the first call's literal before results
+        were rebuilt.  Capture now traces it for the rows' value under a
+        guard: one graph per row count, each right."""
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def half_rows(x: torch.Tensor) -> torch.Tensor:
+            m, n = x.shape
+            out = x.new_empty([m // 2, n])
+            for tm, tn in hl.tile(out.shape):
+                out[tm, tn] = x[tm, tn] + 1
+            return out
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def branches(x: torch.Tensor) -> tuple[torch.Tensor, int]:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size()):
+                out[tile] = x[tile] + 1
+            if x.size(0) > 40:
+                value = 1
+            else:
+                value = 2
+            return out, value
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def converts(x: torch.Tensor) -> tuple[torch.Tensor, float]:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size()):
+                out[tile] = x[tile] + 1
+            return out, _half_as_float(x.size(0))
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def compares(x: torch.Tensor) -> tuple[torch.Tensor, bool]:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size()):
+                out[tile] = x[tile] + 1
+            return out, _more_than_40(x.size(0))
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def tail(x: torch.Tensor) -> torch.Tensor:
+            rows = x.size(0)
+            out = torch.empty_like(x[rows - 2 :])
+            for tm, tn in hl.tile(out.shape):
+                out[tm, tn] = x[tm, tn] + 1
+            return out
+
+        def with_number(kernel: Any) -> Any:
+            def fn(x: torch.Tensor) -> torch.Tensor:
+                out, value = kernel(half_rows(x))
+                return out + value
+
+            return fn
+
+        for fn, expected, backend in (
+            (
+                with_number(branches),
+                lambda x, rows: x[:rows] + 2 + (1 if rows > 40 else 2),
+                "inductor",
+            ),
+            (
+                with_number(converts),
+                lambda x, rows: x[:rows] + 2 + rows * 0.5,
+                "eager",
+            ),
+            (
+                with_number(compares),
+                lambda x, rows: x[:rows] + 2 + (rows > 40),
+                "eager",
+            ),
+            (
+                lambda x: tail(half_rows(x)) * 2,
+                lambda x, rows: (x[:2] + 2) * 2,
+                "eager",
+            ),
+        ):
+            torch._dynamo.reset()
+            counter = CompileCounterWithBackend(backend)
+            with (
+                fresh_cache(),
+                self.assertLogs("helion._compiler._dynamo.variables", "INFO") as logs,
+            ):
+                compiled = torch.compile(
+                    fn, backend=counter, fullgraph=True, dynamic=True
+                )
+                for m in (8, 90, 10):
+                    x = torch.randn(m, 4, device=DEVICE)
+                    torch.testing.assert_close(compiled(x), expected(x, m // 2))
+            self.assertEqual(counter.frame_count, 3)
+            # The error that the symbolic rows raised is logged.
+            self.assertIn("is traced for the values", logs.output[0])
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_dynamic_shapes_host_decision_fixes_no_other_size(self):
+        """Only a size that a capture rebuilt for another kernel's result is
+        fixed for a host decision that the lowering's placeholder would
+        take the other way.  Any other size keeps what it had: one compile
+        with the eager graph backend."""
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def near_placeholder(x: torch.Tensor) -> tuple[torch.Tensor, int]:
+            # Undefined at the lowering's placeholder of 64 rows.
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size()):
+                out[tile] = x[tile] + 1
+            return out, min(128 // (x.size(0) - 64), 5)
+
+        # A result size that cancels to a number is no rebuilt size: a
+        # later size that holds that number is not fixed.
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def tail(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            out = x.new_zeros(x.size(0) - y.size(0))
+            for t in hl.tile(out.size(0)):
+                out[t] = x[t] + 1
+            return out
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def bounded_sum(x: torch.Tensor) -> torch.Tensor:
+            rows = min(x.size(0), 32)
+            out = x.new_zeros([32])
+            for t in hl.tile(rows):
+                out[t] = x[t] + 1
+            return out
+
+        def tail_then_doubled(x: torch.Tensor) -> torch.Tensor:
+            two = tail(x, x[2:])
+            return bounded_sum(torch.cat((x, x)))[:2] + two
+
+        torch._dynamo.reset()
+        counter = CompileCounterWithBackend("eager")
+        compiled = torch.compile(
+            tail_then_doubled, backend=counter, fullgraph=True, dynamic=True
+        )
+        for m in (5, 6, 7):
+            x = torch.randn(m, device=DEVICE)
+            torch.testing.assert_close(compiled(x), x[:2] + 1 + x[:2] + 1)
+        self.assertEqual(counter.frame_count, 1)
+
+        # A plain size keeps what it had: no size is fixed, and a comparison
+        # that is undefined at the placeholder is not evaluated there.
+        torch._dynamo.reset()
+        counter = CompileCounterWithBackend("eager")
+        compiled = torch.compile(
+            lambda x: near_placeholder(x)[1],
+            backend=counter,
+            fullgraph=True,
+            dynamic=True,
+        )
+        for m in (80, 82):
+            self.assertEqual(compiled(torch.randn(m, 4, device=DEVICE)), 5)
+        self.assertEqual(counter.frame_count, 1)
+
+        # Nor is a size that only shares a function with a rebuilt value:
+        # m // 2 rows of a slice beside another kernel's number m // 2 + 1.
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def with_count(x: torch.Tensor) -> tuple[torch.Tensor, int]:
+            out = torch.empty_like(x)
+            for t in hl.tile(x.size(0)):
+                out[t] = x[t] + 1
+            return out, x.size(0) // 2 + 1
+
+        def beside_a_number(x: torch.Tensor) -> torch.Tensor:
+            plus_one, _ = with_count(x)
+            return bounded_sum(x[: x.size(0) // 2])[:4] + plus_one[:4]
+
+        torch._dynamo.reset()
+        counter = CompileCounterWithBackend("eager")
+        compiled = torch.compile(
+            beside_a_number, backend=counter, fullgraph=True, dynamic=True
+        )
+        for m in range(10, 28, 2):
+            x = torch.randn(m, device=DEVICE)
+            torch.testing.assert_close(compiled(x), 2 * x[:4] + 2)
+        self.assertEqual(counter.frame_count, 1)
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_dynamic_shapes_host_decision_on_rebuilt_rows_is_guarded(self):
+        """A host decision on another kernel's ``m // 2`` rows becomes a guard
+        of the caller, and one that comes out otherwise than at the Inductor
+        lowering's placeholder fixes the rows as well: a helper's parity
+        test is right at 7, 6, 9 and 8 rows, with one graph for the even
+        ones.  On data-dependent rows it keeps its outcome, as before."""
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def half_rows(x: torch.Tensor) -> torch.Tensor:
+            m, n = x.shape
+            out = x.new_empty([m // 2, n])
+            for tm, tn in hl.tile(out.shape):
+                out[tm, tn] = x[tm, tn] + 1
+            return out
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def by_parity(x: torch.Tensor) -> tuple[torch.Tensor, int]:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size()):
+                out[tile] = x[tile] + 1
+            return out, _one_if_even(x.size(0))
+
+        def fn(x: torch.Tensor) -> torch.Tensor:
+            out, value = by_parity(half_rows(x))
+            return out + value
+
+        for backend in ("eager", "inductor"):
+            torch._dynamo.reset()
+            counter = CompileCounterWithBackend(backend)
+            with fresh_cache():
+                compiled = torch.compile(
+                    fn, backend=counter, fullgraph=True, dynamic=True
+                )
+                for m in (14, 12, 18, 16):
+                    x = torch.randn(m, 4, device=DEVICE)
+                    rows = m // 2
+                    torch.testing.assert_close(
+                        compiled(x), x[:rows] + 2 + (1 if rows % 2 == 0 else 2)
+                    )
+            self.assertEqual(counter.frame_count, 3)
+
+        # No guard can say a decision on data-dependent rows, and no size is
+        # there to fix: a loop bound of min(rows, 5) runs as before, right
+        # while the rows stay at 5 or more.
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def head_sum(x: torch.Tensor) -> torch.Tensor:
+            rows = min(x.size(0), 5)
+            out = x.new_zeros([5, x.size(1)])
+            for tm, tn in hl.tile([rows, x.size(1)]):
+                out[tm, tn] = x[tm, tn] + 1
+            return out
+
+        torch._dynamo.reset()
+        compiled = torch.compile(
+            lambda x: head_sum(half_rows(x)) + 1,
+            backend="eager",
+            fullgraph=True,
+            dynamic=True,
+        )
+        for m in (20, 24):
+            x = torch.randn(m, 4, device=DEVICE)
+            torch._dynamo.decorators.mark_unbacked(x, 0)
+            torch.testing.assert_close(compiled(x), x[:5] + 3)
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_dynamic_shapes_host_decision_between_rebuilt_and_plain_sizes(self):
+        """A host comparison of another kernel's ``m // 2`` rows with the
+        columns of the same tensor is a guard of the caller, also where the
+        rows are fixed because the Inductor lowering's placeholders (64
+        rows, 64 columns) decide otherwise: the comparison then reads the
+        columns alone.  Shapes (6, 7), (6, 2) and (8, 7) are each right.  A
+        comparison that capture cannot rebuild over the caller's values (a
+        float remainder that may have lost a trunc) fixes the columns as
+        well as the rows."""
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def half_rows(x: torch.Tensor) -> torch.Tensor:
+            m, n = x.shape
+            out = x.new_empty([m // 2, n])
+            for tm, tn in hl.tile(out.shape):
+                out[tm, tn] = x[tm, tn] + 1
+            return out
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def below_cols(x: torch.Tensor) -> tuple[torch.Tensor, int]:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size()):
+                out[tile] = x[tile] + 1
+            return out, _eleven_if_below(x.size(0), x.size(1))
+
+        def fn(x: torch.Tensor) -> torch.Tensor:
+            out, value = below_cols(half_rows(x))
+            return out + value
+
+        for backend in ("eager", "inductor"):
+            torch._dynamo.reset()
+            counter = CompileCounterWithBackend(backend)
+            with fresh_cache():
+                compiled = torch.compile(
+                    fn, backend=counter, fullgraph=True, dynamic=True
+                )
+                for m, n in ((6, 7), (6, 2), (8, 7)):
+                    x = torch.randn(m, n, device=DEVICE)
+                    torch.testing.assert_close(
+                        compiled(x), x[: m // 2] + 2 + (11 if m // 2 < n else 12)
+                    )
+            self.assertEqual(counter.frame_count, 3)
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def remainder_below_cols(x: torch.Tensor) -> tuple[torch.Tensor, int]:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size()):
+                out[tile] = x[tile] + 1
+            return out, _eleven_if_ceiled_remainder_below(x.size(0), x.size(1))
+
+        def unrebuildable(x: torch.Tensor) -> torch.Tensor:
+            out, value = remainder_below_cols(half_rows(x))
+            return out + value
+
+        torch._dynamo.reset()
+        counter = CompileCounterWithBackend("eager")
+        compiled = torch.compile(
+            unrebuildable, backend=counter, fullgraph=True, dynamic=True
+        )
+        # 3 rows: ceil(1.5) + 3 is 5, below 7 columns and not below 4.
+        for n, value in ((7, 11), (4, 12), (7, 11)):
+            x = torch.randn(6, n, device=DEVICE)
+            torch.testing.assert_close(compiled(x), x[:3] + 2 + value)
+        self.assertEqual(counter.frame_count, 2)
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_dynamic_shapes_piecewise_with_int_argument(self):
+        """A choice between a size and an int argument stays symbolic."""
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def head(x: torch.Tensor, cap: int) -> tuple[torch.Tensor, int, float]:
+            n = x.size(0)
+            out = x.new_empty([torch.sym_ite(n < cap, n, cap)])
+            for t in hl.tile(out.size(0)):
+                out[t] = x[t] + 1
+            return (
+                out,
+                x[:cap].size(0) + 1,
+                torch.sym_ite(n < cap, torch.sym_float(n), torch.sym_float(cap)),
+            )
+
+        def call(x: torch.Tensor) -> tuple[torch.Tensor, int, int, float]:
+            out, rows, value = head(x, 5)
+            return out * 2, out.size(0), rows, value
+
+        torch._dynamo.reset()
+        counter = CompileCounterWithBackend("inductor")
+        with fresh_cache():
+            fn = torch.compile(call, backend=counter, fullgraph=True, dynamic=True)
+            for n in (3, 8):
+                x = torch.randn(n, device=DEVICE)
+                rows = min(n, 5)
+                torch.testing.assert_close(
+                    fn(x), ((x[:rows] + 1) * 2, rows, rows + 1, float(rows))
+                )
+        self.assertEqual(counter.frame_count, 1)
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_dynamic_shapes_unrebuildable_results_specialize(self):
+        """Results that capture cannot rebuild from the caller's sizes
+        specialize: one compile per size of x.  Where the trunc stays
+        (PyTorch 2.14 and earlier) everything is rebuilt, in one compile."""
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def bucket(x: torch.Tensor, y: torch.Tensor) -> tuple[torch.Tensor, int, float]:
+            m = x.size(0)
+            # SymPy drops the trunc of a float remainder (PyTorch 2.15 and
+            # later); the cosine is rebuilt.
+            out = x.new_zeros([_trunc_mod(m / 2, 2.0) + 2])
+            for t in hl.tile(out.size(0)):
+                out[t] = out[t] + 1
+            return out, _trunc_mod(m / 2, 2.0), torch._sym_cos(y.size(0))
+
+        def call(
+            x: torch.Tensor, y: torch.Tensor
+        ) -> tuple[torch.Tensor, int, int, float]:
+            out, index, cos = bucket(x, y)
+            return out * 2, out.size(0), index, cos
+
+        torch._dynamo.reset()
+        counter = CompileCounterWithBackend("inductor")
+        with fresh_cache():
+            fn = torch.compile(call, backend=counter, fullgraph=True, dynamic=True)
+            for m, n in ((7, 10), (9, 11)):
+                out, rows, index, cos = fn(
+                    torch.randn(m, device=DEVICE), torch.randn(n, device=DEVICE)
+                )
+                expected = math.trunc(m / 2 % 2.0)
+                self.assertIs(type(index), int)
+                self.assertEqual(index, expected)
+                self.assertEqual(rows, expected + 2)
+                torch.testing.assert_close(
+                    out, torch.full((expected + 2,), 2.0, device=DEVICE)
+                )
+                self.assertEqual(cos, math.cos(n))
+        self.assertEqual(
+            counter.frame_count, 2 if _TRUNC_OF_FLOAT_REMAINDER_DROPPED else 1
+        )
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_dynamic_shapes_truncated_float_remainder_specializes(self):
+        """Where SymPy drops the trunc of a float remainder (PyTorch 2.15
+        and later), what is left agrees with the result where the remainder
+        is whole: at 6 rows, and not at 7 (0.75 for 0.5).  A float remainder
+        fixes the sizes it reads there, whatever the first call's are.
+        Where the trunc stays, one graph is right for every size, and so it
+        is for the floor of the remainder, which is its trunc.  The ceil
+        of the trunc is not the ceil of the remainder (1 and 2 at 7 rows):
+        it fixes its sizes like the trunc."""
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def half_bucket(x: torch.Tensor) -> tuple[torch.Tensor, float]:
+            out = torch.empty_like(x)
+            for t in hl.tile(x.size(0)):
+                out[t] = x[t] + 1
+            return out, _trunc_mod(x.size(0) / 2, 2.0) / 2
+
+        torch._dynamo.reset()
+        counter = CompileCounterWithBackend("eager")
+        fn = torch.compile(
+            lambda x: half_bucket(x)[1], backend=counter, fullgraph=True, dynamic=True
+        )
+        sizes = (6, 7, 8, 10)
+        for m in sizes:
+            self.assertEqual(
+                fn(torch.randn(m, device=DEVICE)), math.trunc(m / 2 % 2.0) / 2
+            )
+        self.assertEqual(
+            counter.frame_count,
+            len(sizes) if _TRUNC_OF_FLOAT_REMAINDER_DROPPED else 1,
+        )
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def floored_bucket(x: torch.Tensor) -> tuple[torch.Tensor, int]:
+            out = torch.empty_like(x)
+            for t in hl.tile(x.size(0)):
+                out[t] = x[t] + 1
+            return out, _floor_mod(x.size(0) / 2, 2.0)
+
+        torch._dynamo.reset()
+        counter = CompileCounterWithBackend("eager")
+        fn = torch.compile(
+            lambda x: floored_bucket(x)[1],
+            backend=counter,
+            fullgraph=True,
+            dynamic=True,
+        )
+        for m in sizes:
+            self.assertEqual(fn(torch.randn(m, device=DEVICE)), math.floor(m / 2 % 2.0))
+        self.assertEqual(counter.frame_count, 1)
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def ceiled_bucket(x: torch.Tensor) -> tuple[torch.Tensor, int]:
+            out = torch.empty_like(x)
+            for t in hl.tile(x.size(0)):
+                out[t] = x[t] + 1
+            return out, _ceil_of_trunc_mod(x.size(0) / 2, 2.0)
+
+        torch._dynamo.reset()
+        counter = CompileCounterWithBackend("eager")
+        fn = torch.compile(
+            lambda x: ceiled_bucket(x)[1],
+            backend=counter,
+            fullgraph=True,
+            dynamic=True,
+        )
+        for m in sizes:
+            self.assertEqual(
+                fn(torch.randn(m, device=DEVICE)),
+                math.ceil(math.trunc(m / 2 % 2.0)),
+            )
+        self.assertEqual(
+            counter.frame_count,
+            len(sizes) if _TRUNC_OF_FLOAT_REMAINDER_DROPPED else 1,
+        )
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_dynamic_shapes_result_without_a_size_to_fix(self):
+        """A result that reads no size a guard could fix.  A trigonometric
+        function, for which torch's analysis has no handler, is rebuilt
+        like any other: of a number argument, of a stride, of a caller's
+        size that holds one, and of data-dependent rows, as a number and in
+        the size of a tensor.  A float remainder that may have lost its
+        trunc (PyTorch 2.15 and later) is not: of number arguments, alone
+        it is the remainder as the result's type, and inside a larger
+        expression it is refused, since nothing tells whether it was
+        truncated (its floor is its trunc: no refusal); as a number of
+        data-dependent rows it is refused.  A compound result of a
+        container call over data-dependent rows is refused as before."""
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def of_number(x: torch.Tensor, k: int) -> tuple[torch.Tensor, float, float]:
+            out = torch.empty_like(x)
+            for t in hl.tile(x.size(0)):
+                out[t] = x[t] + 1
+            return out, torch._sym_cos(k), _half_remainder(k)
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def halved_remainder(x: torch.Tensor, k: int) -> tuple[torch.Tensor, float]:
+            out = torch.empty_like(x)
+            for t in hl.tile(x.size(0)):
+                out[t] = x[t] + 1
+            return out, _halved_half_remainder(k)
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def floored_remainder(x: torch.Tensor, k: int) -> tuple[torch.Tensor, int]:
+            out = torch.empty_like(x)
+            for t in hl.tile(x.size(0)):
+                out[t] = x[t] + 1
+            return out, _floored_half_remainder_plus_one(k)
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def remainder_of_remainder(x: torch.Tensor, k: int) -> tuple[torch.Tensor, int]:
+            out = torch.empty_like(x)
+            for t in hl.tile(x.size(0)):
+                out[t] = x[t] + 1
+            return out, _remainder_of_doubled_bucket(k)
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def cos_of_stride(x: torch.Tensor) -> tuple[torch.Tensor, float]:
+            out = torch.empty_like(x)
+            for t in hl.tile(x.size()):
+                out[t] = x[t] + 1
+            return out, torch._sym_cos(x.stride(0))
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def cos_of_rows(x: torch.Tensor) -> tuple[torch.Tensor, float]:
+            out = torch.empty_like(x)
+            for t in hl.tile(x.size(0)):
+                out[t] = x[t] + 1
+            return out, torch._sym_cos(x.size(0))
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def bucket_of_rows(x: torch.Tensor) -> tuple[torch.Tensor, int]:
+            out = torch.empty_like(x)
+            for t in hl.tile(x.size(0)):
+                out[t] = x[t] + 1
+            return out, _trunc_of_half_remainder(x.size(0))
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def rows_by_cosine(x: torch.Tensor) -> torch.Tensor:
+            out = x.new_zeros([_rows_by_cosine(x.size(0))])
+            for t in hl.tile(out.size(0)):
+                out[t] = out[t] + 1
+            return out
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def rows_plus_one_of(items: list[torch.Tensor]) -> tuple[torch.Tensor, int]:
+            x = items[0]
+            out = torch.empty_like(x)
+            for t in hl.tile(x.size(0)):
+                out[t] = x[t] + 1
+            return out, x.size(0) + 1
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def plus_one(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for t in hl.tile(x.size(0)):
+                out[t] = x[t] + 1
+            return out
+
+        def compile_eager(fn):
+            torch._dynamo.reset()
+            return torch.compile(fn, backend="eager", fullgraph=True, dynamic=True)
+
+        for fn, number in (
+            (lambda x: of_number(x, 7)[1:], lambda n: 7),
+            (lambda x: of_number(x, x.size(0))[1:], lambda n: n),
+        ):
+            compiled = compile_eager(fn)
+            for n in (7, 4):
+                k = number(n)
+                self.assertEqual(
+                    compiled(torch.randn(n, device=DEVICE)),
+                    (math.cos(k), (k / 2) % 2.0),
+                )
+
+        # The floor of a remainder is its trunc: no refusal.
+        compiled = compile_eager(lambda x: floored_remainder(x, x.size(0))[1])
+        self.assertEqual(compiled(torch.randn(7, device=DEVICE)), 2)
+
+        for kernel, value in ((halved_remainder, 0.75), (remainder_of_remainder, 2)):
+            compiled = compile_eager(lambda x, kernel=kernel: kernel(x, x.size(0))[1])
+            if _TRUNC_OF_FLOAT_REMAINDER_DROPPED:
+                with self.assertRaisesRegex(Exception, "cannot recover a result"):
+                    compiled(torch.randn(7, device=DEVICE))
+            else:
+                # PyTorch 2.14 and earlier keep each trunc in the expression.
+                self.assertEqual(compiled(torch.randn(7, device=DEVICE)), value)
+
+        compiled = compile_eager(lambda x: cos_of_stride(x)[1])
+        for rows in (3, 5):
+            self.assertEqual(compiled(torch.randn(rows, 8, device=DEVICE)), math.cos(8))
+
+        # A size of the caller with a cosine in it, passed through.
+        torch._dynamo.reset()
+        counter = CompileCounterWithBackend("eager")
+        passed = torch.compile(
+            lambda x: plus_one(x.new_zeros(8 + math.floor(math.cos(x.size(0))))),
+            backend=counter,
+            fullgraph=True,
+            dynamic=True,
+        )
+        for n in (3, 6):
+            rows = 8 + math.floor(math.cos(n))
+            torch.testing.assert_close(
+                passed(torch.randn(n, device=DEVICE)), torch.ones(rows, device=DEVICE)
+            )
+        self.assertEqual(counter.frame_count, 1)
+
+        def sized(x: torch.Tensor) -> tuple[torch.Tensor, int]:
+            y = rows_by_cosine(x[x >= 0])
+            return y, y.size(0)
+
+        with torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True):
+            # Data-dependent rows: the tensor and the size the caller reads.
+            compiled = compile_eager(sized)
+            for n in (4, 7):
+                rows = math.floor(math.cos(n) * 4) + 6
+                out, size = compiled(torch.arange(float(n), device=DEVICE))
+                torch.testing.assert_close(out, torch.ones(rows, device=DEVICE))
+                self.assertEqual(size, rows)
+
+            compiled = compile_eager(lambda x: cos_of_rows(x[x >= 0])[1])
+            for n in (4, 7):
+                self.assertEqual(
+                    compiled(torch.arange(float(n), device=DEVICE)), math.cos(n)
+                )
+
+            compiled = compile_eager(lambda x: rows_plus_one_of([x[x >= 0]])[1])
+            with self.assertRaisesRegex(Exception, "data-dependent output shape"):
+                compiled(torch.arange(4.0, device=DEVICE))
+
+            compiled = compile_eager(lambda x: bucket_of_rows(x[x >= 0])[1])
+            if _TRUNC_OF_FLOAT_REMAINDER_DROPPED:
+                with self.assertRaisesRegex(Exception, "data-dependent output shape"):
+                    compiled(torch.arange(7.0, device=DEVICE))
+            else:
+                # PyTorch 2.14 and earlier keep the trunc: rebuilt.
+                self.assertEqual(compiled(torch.arange(7.0, device=DEVICE)), 1)
+
+            # A size of the caller that the proxies cannot give the value
+            # of (a float remainder that may have lost a trunc) fixes the
+            # caller's sizes, and is refused over data-dependent rows.
+            torch._dynamo.reset()
+            counter = CompileCounterWithBackend("eager")
+            ceiled = torch.compile(
+                lambda x: plus_one(x.new_zeros(8 + math.ceil(x.size(0) / 2 % 2.0))),
+                backend=counter,
+                fullgraph=True,
+                dynamic=True,
+            )
+            for n in (6, 7, 9):
+                rows = 8 + math.ceil(n / 2 % 2.0)
+                torch.testing.assert_close(
+                    ceiled(torch.randn(n, device=DEVICE)),
+                    torch.ones(rows, device=DEVICE),
+                )
+            self.assertEqual(
+                counter.frame_count, 3 if _TRUNC_OF_FLOAT_REMAINDER_DROPPED else 1
+            )
+            if _TRUNC_OF_FLOAT_REMAINDER_DROPPED:
+                unbacked = torch.arange(6.0, device=DEVICE)
+                torch._dynamo.decorators.mark_unbacked(unbacked, 0)
+                with self.assertRaisesRegex(Exception, "data-dependent output shape"):
+                    ceiled(unbacked)
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_dynamic_shapes_checked_output_size_stays_symbolic(self):
+        """torch's checks of a new size (``m - m // 3 >= 0``) choose no result."""
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def rows(x: torch.Tensor) -> torch.Tensor:
+            m = x.size(0)
+            out = x.new_zeros([math.trunc(-m / 3) + m])
+            for t in hl.tile(out.size(0)):
+                out[t] = out[t] + 1
+            return out
+
+        torch._dynamo.reset()
+        counter = CompileCounterWithBackend("eager")
+        fn = torch.compile(
+            lambda x: rows(x).size(0), backend=counter, fullgraph=True, dynamic=True
+        )
+        for m in (7, 10):
+            self.assertEqual(fn(torch.randn(m, device=DEVICE)), m - m // 3)
+        self.assertEqual(counter.frame_count, 1)
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_dynamic_shapes_host_equality_of_sliced_and_plain_rows(self):
+        """A helper that compares a size that is compound in the caller
+        (``x[1:]``) with a plain one fixes neither: capture and lowering take
+        the same branch, in one compile."""
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def add_rows(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            _check_same_rows(x, y)
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size()):
+                out[tile] = x[tile] + y[tile]
+            return out
+
+        torch._dynamo.reset()
+        counter = CompileCounterWithBackend("inductor")
+        with fresh_cache():
+            compiled = torch.compile(
+                lambda x, y: add_rows(x[1:], y),
+                backend=counter,
+                fullgraph=True,
+                dynamic=True,
+            )
+            for m in (17, 25, 33):
+                x = torch.randn(m, 4, device=DEVICE)
+                y = torch.randn(m - 1, 4, device=DEVICE)
+                torch.testing.assert_close(compiled(x, y), x[1:] + y)
+        self.assertEqual(counter.frame_count, 1)
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_dynamic_shapes_result_that_is_empty_at_lowering_placeholders(self):
+        """The Inductor lowering binds every dynamic size at one placeholder
+        value, where a result of ``m - n`` elements is empty.  Generating
+        the kernel must not guard that: the launch grid was 0 then, and the
+        result stayed as allocated."""
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def tail(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            out = x.new_zeros(x.size(0) - y.size(0))
+            for t in hl.tile(out.size(0)):
+                out[t] = x[t] + 1
+            return out
+
+        for name, fn, ref in (
+            (
+                "independent",
+                lambda x, y: tail(x, y),
+                lambda x, y: x[: x.size(0) - y.size(0)] + 1,
+            ),
+            # x[2:] is a size of its own in the kernel's trace.
+            ("sliced", lambda x, y: tail(x, x[2:]), lambda x, y: x[:2] + 1),
+        ):
+            with self.subTest(name):
+                torch._dynamo.reset()
+                counter = CompileCounterWithBackend("inductor")
+                with fresh_cache():
+                    compiled = torch.compile(
+                        fn, backend=counter, fullgraph=True, dynamic=True
+                    )
+                    for m, n in ((8, 5), (11, 4)):
+                        x = torch.arange(m, device=DEVICE, dtype=torch.float32)
+                        y = torch.arange(n, device=DEVICE, dtype=torch.float32)
+                        torch.testing.assert_close(compiled(x, y), ref(x, y))
+                self.assertEqual(counter.frame_count, 1)
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_dynamic_shapes_symbolic_scalar_argument(self):
+        """A symbolic scalar argument, such as another kernel's compound
+        result or a size, is guarded and passed as a constant: Dynamo
+        recompiles when its value changes, and not for other sizes.  The
+        guard on the count, ``2 * m + 1``, fixes m in the caller after the
+        first kernel was captured with m as a symbol, so the argument ``m``
+        is a constant then; the lowering binds it as captured."""
+
+        def fn(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            out, count = k_half_rows_count(x)
+            return out, k_scale_by(x, k=count) - k_scale_by(x, x.size(1))
+
+        torch._dynamo.reset()
+        counter = CompileCounterWithBackend("inductor")
+        with fresh_cache():
+            compiled = torch.compile(fn, backend=counter, fullgraph=True, dynamic=True)
+            for b, m, n in ((2, 6, 4), (3, 6, 5), (2, 9, 4)):
+                x = torch.randn(b, m, n, device=DEVICE)
+                expected = (x[:, : m // 2] + 1, x * (m + 1))
+                torch.testing.assert_close(compiled(x), expected)
+        self.assertEqual(counter.frame_count, 2)
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_dynamic_shapes_specialize_after_other_kernel(self):
+        """hl.specialize guards a size that an earlier kernel's capture traced
+        as a symbol; lowering binds it as a symbol too, as captured."""
+        if not _captured_as_hop():
+            self.skipTest("fullgraph capture requires the Helion kernel HOP")
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def add_one(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for t in hl.tile(x.size(0)):
+                out[t] = x[t] + 1
+            return out
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def scale_rows(x: torch.Tensor) -> torch.Tensor:
+            m = hl.specialize(x.size(0))
+            out = torch.empty_like(x)
+            for t in hl.tile(m):
+                out[t] = x[t] * 2
+            return out
+
+        torch._dynamo.reset()
+        counter = CompileCounterWithBackend("inductor")
+        with fresh_cache():
+            compiled = torch.compile(
+                lambda x: scale_rows(add_one(x)),
+                backend=counter,
+                fullgraph=True,
+                dynamic=True,
+            )
+            for n in (8, 9):
+                x = torch.randn(n, device=DEVICE)
+                torch.testing.assert_close(compiled(x), (x + 1) * 2)
+        self.assertEqual(counter.frame_count, 2)
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_dynamic_shapes_specialize(self):
         """hl.specialize on dynamic dims installs Dynamo guards and matches lowering."""
 
@@ -3497,6 +5168,19 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
                 backing = torch.randn(m, cols, device=DEVICE)
                 torch.testing.assert_close(
                     compiled_stride(backing), backing[:, :16] + cols
+                )
+
+            # A compound stride, which no size of the view carries.
+            compiled_strided = compile_dynamic(
+                lambda backing: k_add_stride(
+                    backing.as_strided((2, 2), (backing.size(0) // 2, 1))
+                )
+            )
+            for length in (10, 14):
+                backing = torch.randn(length, device=DEVICE)
+                torch.testing.assert_close(
+                    compiled_strided(backing),
+                    backing.as_strided((2, 2), (length // 2, 1)) + length // 2,
                 )
 
             @helion.kernel(autotune_effort="none", static_shapes=False)
@@ -5125,7 +6809,8 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
             rtol=1e-2,
             atol=1e-3,
             allow_torch_compile_fusion=allow_torch_compile_fusion,
-            expected_num_kernels=3 if allow_torch_compile_fusion else None,
+            # Both outputs retain the transposed strides, so the final T is a view.
+            expected_num_kernels=2 if allow_torch_compile_fusion else None,
             kernels_ref=[k_add_ref, k_scale_with_param_ref],
             expected_num_kernels_ref=1,
         )
@@ -5200,6 +6885,58 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
             torch.testing.assert_close(result, x + 1)
 
     @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_local_named_tuple_constant_keeps_property(self):
+        if not _captured_as_hop():
+            self.skipTest("fullgraph capture requires the Helion kernel HOP")
+
+        class Options(NamedTuple):
+            n: int
+
+            @property
+            def width(self) -> int:
+                return 2 * self.n
+
+        default = Options(3)
+
+        @helion.kernel(static_shapes=True, autotune_effort="none")
+        def add(x, spec=default):
+            width = _local_option_width(type(spec), spec.n)
+            out = torch.empty_like(x)
+            for t in hl.tile(x.numel(), block_size=4):
+                out[t] = x[t] + width
+            return out
+
+        def call(x):
+            return add(x, Options(2)), add(x)
+
+        x = torch.arange(4.0, device=DEVICE)
+        got = torch.compile(call, backend="inductor", fullgraph=True)(x)
+        torch.testing.assert_close(got, (x + 4, x + 6))
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_named_tuple_constant_with_dynamic_result(self):
+        if not _captured_as_hop():
+            self.skipTest("fullgraph capture requires the Helion kernel HOP")
+
+        @helion.kernel(static_shapes=False, autotune_effort="none")
+        def rows(x, options):
+            assert type(options) is _RowOptions
+            assert x.size(1) == options.widths[0]
+            out = torch.empty_like(x)
+            for t in hl.tile(x.size(), block_size=[4, 8]):
+                out[t] = x[t] + options.addend
+            return out, x.size(0) + 1
+
+        def call(x):
+            value, count = rows(x, _RowOptions([8], 2))
+            return value + count
+
+        compiled = torch.compile(call, fullgraph=True, dynamic=True)
+        for n in (3, 4):
+            x = torch.randn(n, 8, device=DEVICE)
+            torch.testing.assert_close(compiled(x), x + 2 + (n + 1))
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_container_and_separate_constant_with_compound_result(self):
         if not _captured_as_hop():
             self.skipTest("fullgraph capture requires the Helion kernel HOP")
@@ -5223,6 +6960,121 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
             torch.testing.assert_close(compiled(x), x + 1 + (count + 1))
 
     @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_container_call_fixes_sizes_of_compound_results(self):
+        """A call with a container argument fixes the sizes that its compound
+        results read, as it did before such results were rebuilt.  A count
+        that the builtin min decides at the hint is
+        then right for each row count below the cap; a result of twice the
+        columns compiles once per column count, whatever the rows; a rounded
+        quotient is the exact value; and a kernel whose store offset adds a
+        size beside a loop-local alias, which compiles for literal sizes
+        only, still compiles."""
+        if not _captured_as_hop():
+            self.skipTest("fullgraph capture requires the Helion kernel HOP")
+
+        @helion.kernel(static_shapes=False, autotune_effort="none")
+        def head_rows_of(items):
+            x = items[0]
+            out = torch.empty_like(x)
+            for t in hl.tile(x.size()):
+                out[t] = x[t] + 1
+            return out, min(x.size(0), 5) + 1
+
+        @helion.kernel(static_shapes=False, autotune_effort="none")
+        def bounded_wide(items):
+            x = items[0]
+            m, n = x.shape
+            rows = min(m, 4096)
+            out = x.new_zeros([m, 2 * n])
+            for tm, tn in hl.tile([rows, n]):
+                out[tm, tn] = x[tm, tn] + 1
+            return out
+
+        @helion.kernel(static_shapes=False, autotune_effort="none")
+        def rounded_of(items):
+            x = items[0]
+            out = torch.empty_like(x)
+            for t in hl.tile(x.size()):
+                out[t] = x[t] + 1
+            return out, round(x.size(0) / 3, 1)
+
+        @helion.kernel(static_shapes=False, autotune_effort="none")
+        def doubled_through_alias(items):
+            x = items[0]
+            m, n = x.size()
+            out = x.new_empty([m, 2 * n])
+            for tm, tn in hl.tile([m, n]):
+                src = x
+                v = src[tm, tn]
+                out[tm, tn] = v
+                out[tm, tn + n] = v
+            return out, m + n
+
+        def head(x):
+            value, count = head_rows_of((x,))
+            return value + count
+
+        def wide(x):
+            return bounded_wide((x,)) * 2
+
+        def wide_ref(x):
+            return torch.cat([x + 1, torch.zeros_like(x)], dim=1) * 2
+
+        def rounded(x):
+            return rounded_of((x,))[1]
+
+        def doubled(x):
+            value, count = doubled_through_alias((x,))
+            return value + count
+
+        def doubled_ref(x):
+            return torch.cat([x, x], dim=1) + x.size(0) + x.size(1)
+
+        for fn, ref, shapes, frames, backends in (
+            # 7 rows take the constant arm.
+            (
+                head,
+                lambda x: x + 1 + min(x.size(0), 5) + 1,
+                ((3, 4), (4, 4), (3, 4), (7, 4)),
+                3,
+                ("eager", "inductor"),
+            ),
+            (
+                wide,
+                wide_ref,
+                ((3, 4), (9, 4), (6, 4), (3, 6)),
+                2,
+                ("eager", "inductor"),
+            ),
+            (
+                rounded,
+                lambda x: round(x.size(0) / 3, 1),
+                ((10, 4), (13, 4)),
+                2,
+                ("eager", "inductor"),
+            ),
+            # The eager graph backend runs the kernel's own bind, with
+            # symbolic sizes.
+            (doubled, doubled_ref, ((8, 4), (11, 4)), 2, ("inductor",)),
+        ):
+            for backend in backends:
+                with self.subTest(fn=fn.__name__, backend=backend):
+                    torch._dynamo.reset()
+                    counter = CompileCounterWithBackend(backend)
+                    with fresh_cache():
+                        compiled = torch.compile(
+                            fn, fullgraph=True, dynamic=True, backend=counter
+                        )
+                        for shape in shapes:
+                            x = torch.randn(*shape, device=DEVICE)
+                            got, want = compiled(x), ref(x)
+                            if isinstance(want, torch.Tensor):
+                                torch.testing.assert_close(got, want)
+                            else:
+                                self.assertEqual(got, want)
+                    self.assertEqual(counter.frame_count, frames)
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_nested_container_tracks_sliced_size(self):
         if not _captured_as_hop():
             self.skipTest("fullgraph capture requires the Helion kernel HOP")
@@ -5239,10 +7091,17 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
             result, count = rows(([x[1:]],))
             return result + count
 
-        compiled = torch.compile(call, fullgraph=True, dynamic=True, backend="eager")
-        for n in (8, 9):
-            x = torch.randn(n, device=DEVICE)
-            torch.testing.assert_close(compiled(x), x[1:] + 1 + n)
+        torch._dynamo.reset()
+        counter = CompileCounterWithBackend("inductor")
+        with fresh_cache():
+            compiled = torch.compile(
+                call, fullgraph=True, dynamic=True, backend=counter
+            )
+            for n in (2, 8, 9, 8):
+                x = torch.randn(n, device=DEVICE)
+                torch.testing.assert_close(compiled(x), x[1:] + 1 + n)
+        # A container call fixes the size that the compound count reads.
+        self.assertEqual(counter.frame_count, 3)
 
     @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_nested_container_tracks_explicit_stride(self):
@@ -6183,7 +8042,9 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
     _EPILOGUE_PATTERN = "maximum"  # relu → triton_helpers.maximum
     _PROLOGUE_PATTERN = "tl.full([1], 2.0"  # mul-by-2 scalar constant
 
-    def _make_autotune_kernel(self, autotune_with_torch_compile_fusion=True):
+    def _make_autotune_kernel(
+        self, autotune_with_torch_compile_fusion=True, torch_compile_fusion=True
+    ):
         """Create a simple add kernel with two configs for autotuning."""
 
         @helion.kernel(
@@ -6191,7 +8052,7 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
                 helion.Config(block_sizes=[32]),
                 helion.Config(block_sizes=[64]),
             ],
-            torch_compile_fusion=True,
+            torch_compile_fusion=torch_compile_fusion,
             autotune_with_torch_compile_fusion=autotune_with_torch_compile_fusion,
             # The fused and unfused config stores are under test, not the
             # benchmark worker: a standalone call's two-config search in the
@@ -6284,6 +8145,113 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
         # Direct call still works (extra_params not leaked)
         result_direct = kernel(x.clone(), y.clone())
         torch.testing.assert_close(result_direct, x + y)
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_autotune_with_fusion_needs_fusion(self):
+        """Without torch_compile_fusion the config of an eager call stays."""
+        if not _captured_as_hop():
+            self.skipTest("Dynamo traces into the kernel's call")
+        kernel = self._make_autotune_kernel(torch_compile_fusion=False)
+        captured_codes, patch_ctx = self._make_code_capture()
+        kernel.reset()
+        torch._dynamo.reset()
+        x = torch.randn(128, device=DEVICE, dtype=torch.float32)
+        y = torch.randn(128, device=DEVICE, dtype=torch.float32)
+        kernel.bind((x, y)).set_config(helion.Config(block_sizes=[64]))
+
+        def f(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            return torch.relu(kernel(x, y))
+
+        with patch_ctx:
+            result = torch.compile(f, fullgraph=True, backend="inductor")(x, y)
+        torch.testing.assert_close(result, torch.relu(x + y), rtol=1e-4, atol=1e-4)
+        self.assertEqual(captured_codes, [], "No config is searched again")
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_the_graph_cache_knows_the_config(self):
+        """A process finds no code of an earlier one whose kernel had another config."""
+        if not _captured_as_hop():
+            self.skipTest("Dynamo traces into the kernel's call")
+        # Needs a PyTorch that captures the call.
+        from helion._compiler._dynamo.higher_order_ops import helion_kernel_side_table
+
+        x = torch.ones(128, device=DEVICE)
+        counters.clear()
+        caches = {"fx_graph_cache": True, "force_disable_caches": False}
+        with fresh_cache(), inductor_config.patch(caches):
+            # The declared factor, and the one of set_config(), whose code is for
+            # its process alone.
+            runs = (2, None), (3, None), (3, None), (3, 1), (3, None), (3, 2)
+            for declared, chosen in runs:
+                # As in a new process, which counts its kernels from 0.
+                helion_kernel_side_table.reset_table()
+                torch._dynamo.reset()
+                kernel = helion.kernel(
+                    _scaled, config=helion.Config(block_sizes=[32], factor=declared)
+                )
+                if chosen is not None:
+                    kernel.bind((x,)).set_config(
+                        helion.Config(block_sizes=[32], factor=chosen)
+                    )
+
+                def fn(x: torch.Tensor, kernel=kernel) -> torch.Tensor:
+                    return kernel(x) + 1
+
+                result = torch.compile(fn, backend="inductor", fullgraph=True)(x)
+                torch.testing.assert_close(result, x * (chosen or declared) + 1)
+        self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 2)
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_a_config_that_is_set_behind_the_capture_is_not_cached(self):
+        """PyTorch lowers a backward graph at its first run.  The graph's key does not
+        know a set_config() ahead of that, so the code has the declared config."""
+        if not _captured_as_hop():
+            self.skipTest("Dynamo traces into the kernel's call")
+        kernel = helion.kernel(
+            _scaled, config=helion.Config(block_sizes=[32], factor=2)
+        )
+
+        class ScaledGradient(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx: object, x: torch.Tensor) -> torch.Tensor:
+                return x + 1
+
+            @staticmethod
+            def backward(ctx: object, grad: torch.Tensor) -> torch.Tensor:
+                return kernel(grad)
+
+        x = torch.ones(128, device=DEVICE, requires_grad=True)
+        bound = kernel.bind((x.detach(),))
+        other = helion.Config(block_sizes=[32], factor=3)
+        with fresh_cache():
+            compiled = torch.compile(
+                lambda x: ScaledGradient.apply(x) * 1,
+                backend="inductor",
+                fullgraph=True,
+            )
+            result = compiled(x)
+            bound.set_config(other)
+            result.sum().backward()
+        torch.testing.assert_close(x.grad, torch.full_like(x, 2))
+
+        # Another thread, while PyTorch compiles the function.
+        from helion._compiler._inductor.template_buffer import HelionTemplateBuffer
+
+        kernel.reset()
+        torch._dynamo.reset()
+        bound = kernel.bind((x.detach(),))
+        render = HelionTemplateBuffer._render_with_hooks
+
+        def set_and_render(*args: object) -> object:
+            bound.set_config(other)
+            return render(*args)
+
+        with (
+            fresh_cache(),
+            patch.object(HelionTemplateBuffer, "_render_with_hooks", set_and_render),
+            self.assertRaisesRegex(InductorError, "was given another config"),
+        ):
+            torch.compile(lambda x: kernel(x) + 1, backend="inductor")(x.detach())
 
     @skipUnlessBackendFuses
     @requires_fusion_support

@@ -1,11 +1,12 @@
-"""CPU coverage for the cluster exchange of an int64 reduction.  A count of
+"""CPU coverage for the cluster exchange of an integer reduction.  A count of
 the valid elements beside an fp32 sum takes the cluster split with the sum,
 each through an exchange of its own type, and so do an int64 maximum and
-minimum.  Both emitters of a cluster reduce accept the type: the rolled row
+minimum, and a flag, which is an int32 ``or``.  Both emitters of a cluster
+reduce accept the types: the rolled row
 reduction and the strided lane reduce of a tiled inner loop.  Each render is
-also assembled offline, which shows the device half: an eight-byte remote
-store into an eight-byte-aligned receive buffer, behind an mbarrier that
-expects eight bytes a slot."""
+also assembled offline, which shows the device half: a remote store of four
+or eight bytes into a receive buffer of that alignment, behind an mbarrier that
+expects as many bytes a slot."""
 
 from __future__ import annotations
 
@@ -85,6 +86,27 @@ def _row_extremes(values: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return high, low
 
 
+def _flag_and_product(values: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    rows, columns = values.shape
+    flag = torch.empty([rows], dtype=torch.bool, device=values.device)
+    product = torch.empty([rows], dtype=torch.float32, device=values.device)
+    for row in hl.tile(rows):
+        flag[row] = torch.any(values[row, :] > 1, dim=-1)
+        product[row] = torch.prod(values[row, :], dim=-1)
+    return flag, product
+
+
+def _tiled_flag(values: torch.Tensor) -> torch.Tensor:
+    rows, columns = values.shape
+    out = torch.empty([rows], dtype=torch.bool, device=values.device)
+    for row in hl.tile(rows, block_size=hl.register_block_size(rows)):
+        flag = hl.full([row], False, dtype=torch.bool)
+        for column in hl.tile(columns, block_size=hl.register_block_size(columns)):
+            flag = flag | (values[row, column] > 1).any(dim=1)
+        out[row] = flag
+    return out
+
+
 def _tiled_count(values: torch.Tensor) -> torch.Tensor:
     rows, columns = values.shape
     count = torch.empty([rows], dtype=torch.int64, device=values.device)
@@ -123,6 +145,8 @@ CASES = {
     "sum_and_count": (_masked_sum_and_count, SUM_AND_COUNT_INPUTS, ROLLED, None),
     "extremes": (_row_extremes, (torch.int64,), ROLLED, None),
     "tiled_count": (_tiled_count, (torch.float32,), STRIDED, None),
+    "flag_and_product": (_flag_and_product, (torch.float32,), ROLLED, None),
+    "tiled_flag": (_tiled_flag, (torch.float32,), STRIDED, None),
     "double_sum": (_double_sum, (torch.float32,), ROLLED, None),
     "tiled_double_sum": (_tiled_double_sum, (torch.float32,), STRIDED, None),
     "sum_and_count_index64": (
@@ -204,13 +228,15 @@ def test_fp64_accumulator_is_still_refused(case: str) -> None:
     """Both emitters refuse an accumulator the exchange has no remote store
     for."""
     with pytest.raises(
-        helion.exc.BackendUnsupported, match="fp32 or int64 reduction accumulator"
+        helion.exc.BackendUnsupported,
+        match="fp32, int32 or int64 reduction accumulator",
     ):
         _rendered(case)
 
 
 def test_exchange_slot_bytes_follow_the_partial_type() -> None:
     assert _cluster_exchange_slot_bytes(cutlass.Float32) == 4
+    assert _cluster_exchange_slot_bytes(cutlass.Int32) == 4
     assert _cluster_exchange_slot_bytes(cutlass.Int64) == 8
     with pytest.raises(TypeError):
         _cluster_exchange_slot_bytes(cutlass.Float64)
@@ -219,7 +245,7 @@ def test_exchange_slot_bytes_follow_the_partial_type() -> None:
 # What the assembler is given for one exchange, by the suffix of its remote
 # store: the bytes of a partial, which are a receive slot's size, divide its
 # alignment and are what the store adds to the transaction count.
-PARTIAL_BYTES = {"f32": 4, "s64": 8}
+PARTIAL_BYTES = {"f32": 4, "s32": 4, "s64": 8}
 REMOTE_STORE = re.compile(
     r"st\.async\.shared::cluster\.mbarrier::complete_tx::bytes\.(\w+) "
 )
@@ -259,10 +285,10 @@ def _check_assembled_exchanges(ptx: str, partials: list[str]) -> None:
     assert _expected_tx_bytes(ptx) == [SLOTS * PARTIAL_BYTES[kind] for kind in stores]
     # A receive buffer an exchange, sized and aligned for its partials.
     buffers = [(int(align), int(size)) for align, size in SHARED_BUFFER.findall(ptx)]
-    for kind in set(partials):
-        width = PARTIAL_BYTES[kind]
+    widths = [PARTIAL_BYTES[kind] for kind in partials]
+    for width in set(widths):
         aligns = [align for align, size in buffers if size == SLOTS * width]
-        assert len(aligns) == partials.count(kind)
+        assert len(aligns) == widths.count(width)
         assert all(align % width == 0 for align in aligns)
     # A store maps its buffer and its mbarrier to the peer, whose rank is a
     # 32-bit operand (``%r``; a 64-bit register is ``%rd``).
@@ -277,6 +303,8 @@ def _check_assembled_exchanges(ptx: str, partials: list[str]) -> None:
         ("sum_and_count", ["f32", "s64"]),
         ("extremes", ["s64", "s64"]),
         ("tiled_count", ["s64"]),
+        ("flag_and_product", ["s32", "f32"]),
+        ("tiled_flag", ["s32"]),
     ],
 )
 def test_the_exchange_assembles_in_the_partial_type(

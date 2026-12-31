@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import itertools
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -12,11 +13,14 @@ from torch.fx import Node
 pytest.importorskip("cutlass")
 pytest.importorskip("cutlass.cute")
 
+
 import helion
 from helion._compiler.cute import cute_epilogue as epilogue
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_aux import aux_config as _config
 from helion._testing.cute_aux import cpu_codegen
+from helion._testing.cute_aux import rank_two_inputs
+from helion._testing.cute_aux import rank_two_multi_aux
 import helion.language as hl
 from helion.language import memory_ops
 
@@ -174,7 +178,6 @@ def test_aux_cast_supported_dtypes_and_exact_metadata(
 @pytest.mark.parametrize(
     "kind",
     [
-        "source_int",
         "source_double",
         "target_int",
         "target_bool",
@@ -196,9 +199,7 @@ def test_aux_cast_unsupported_forms_fail_closed(kind: str) -> None:
     load = graph.load(torch.float32)
     node = graph.cast(load, torch.bfloat16)
     if kind.startswith("source_"):
-        load.meta["val"] = torch.empty(
-            (4, 4), dtype=(torch.int32 if kind == "source_int" else torch.float64)
-        )
+        load.meta["val"] = torch.empty((4, 4), dtype=torch.float64)
         node = graph.cast(load, torch.float32)
     elif kind.startswith("target_"):
         dtype = {
@@ -229,6 +230,60 @@ def test_aux_cast_unsupported_forms_fail_closed(kind: str) -> None:
     assert epilogue._auxiliary_cast_operand(node) is None
     assert graph.classify(node) is None
     assert not epilogue._is_auxiliary_tensor_expr_node(node)
+
+
+class _SignedElement:
+    """One element read from a ``Uint8`` tensor: its cast sees a signed byte."""
+
+    def __init__(self, value: int) -> None:
+        self.value = torch.tensor(value, dtype=torch.uint8).view(torch.int8)
+
+    def to(self, dtype: torch.dtype) -> torch.Tensor:
+        return self.value.to(dtype)
+
+
+# 15 cases: the source decides how its bits are read and the target how they are
+# rounded, so each pair is a conversion of its own. None compiles a kernel.
+@pytest.mark.parametrize("target", (torch.float16, torch.bfloat16, torch.float32))
+@pytest.mark.parametrize(
+    "source", (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
+)
+def test_integer_operands_round_through_fp32(
+    source: torch.dtype, target: torch.dtype
+) -> None:
+    """Integers convert to FP32, which a 16-bit target rounds, as torch does.
+    Bytes above 127 stay positive whether they come as a fragment or alone."""
+    graph = _AuxGraph()
+    node = graph.cast(graph.load(source, broadcast=True), target)
+    expr = graph.classify(node)
+    assert isinstance(expr, epilogue._UnaryTensorExpr)
+    # acc * rows[tile_m][:, None] leaves the same conversion to the compiler.
+    load = node.args[0]
+    assert isinstance(load, Node)
+    promoted = epilogue._promote_operand(expr.operand, load, target)
+    assert promoted == expr
+    namespace = {
+        "_cute_bf16_roundtrip_f32x2": lambda v: v.to(torch.bfloat16).to(torch.float32),
+        "cutlass": SimpleNamespace(
+            Float32=torch.float32,
+            Float16=torch.float16,
+            BFloat16=torch.bfloat16,
+            Int32=torch.int32,
+        ),
+    }
+    values = torch.tensor([0, 1, 3, 127, 200, 257, 65519]).to(source)
+    if source is torch.int64:
+        values = torch.cat([values, torch.tensor([2**32 + 1, -(2**40)])])
+    # Int32 stands in for a type here, not for the constructor.
+    expression = expr.step.template.format(inner="aux").replace(
+        "cutlass.Int32(255)", "255"
+    )
+    actual = eval(expression, {**namespace, "aux": values})
+    expected = values.to(torch.float32).to(target).to(torch.float32)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    if source is torch.uint8:
+        lone = eval(expression, {**namespace, "aux": _SignedElement(200)})
+        assert lone.item() == 200
 
 
 def test_aux_cast_preserves_broadcast_leaf_and_depth_guard() -> None:
@@ -378,3 +433,16 @@ def test_aux_cast_does_not_narrow_tma_transport_dtype(dtype: torch.dtype) -> Non
         ) in code
     narrow = "cutlass.BFloat16" if dtype == torch.bfloat16 else "cutlass.Float16"
     assert f".to({narrow})" in code
+
+
+def test_aux_copy_of_a_column_major_input_takes_one_value() -> None:
+    # The columns of ``bias.T`` are a stride apart, and one 128-bit load read
+    # eight of its rows instead.
+    lhs, rhs, bias, scale = rank_two_inputs(2, m=256)
+    bias = bias.new_empty(bias.shape[::-1]).t()
+    with cpu_codegen():
+        code = rank_two_multi_aux._bind_isolated((lhs, rhs, bias, scale)).to_code(
+            _config(block_sizes=[128, 128, 64], tcgen05_aux_load_mode="simt")
+        )
+    copies = re.findall(r"_cute_aux_copy_layout\(.*, (16.*)\)\)", code)
+    assert sorted(copies) == ["16", "16, adjacent=False"]

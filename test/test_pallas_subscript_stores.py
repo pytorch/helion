@@ -2,8 +2,7 @@
 
 A ``None`` makes a unit axis of the stored value and indexes no dim of the
 tensor: the ref takes the value without that axis, and an atomic gives its
-previous value back with it.  A store through an index tensor and a store
-on a carried row tile decline the form.
+previous value back with it.  A store on a carried row tile declines the form.
 """
 
 from __future__ import annotations
@@ -15,9 +14,7 @@ from helion._testing import DEVICE
 from helion._testing import TestCase
 from helion._testing import code_and_output
 from helion._testing import onlyBackends
-from helion._testing import skipIfPallasTpu
 from helion._testing import skipUnlessPallas
-from helion._testing import xfailIfPallasInterpret
 from helion._testing import xfailIfPallasTpu
 import helion.language as hl
 
@@ -88,7 +85,6 @@ def store_none_in_an_inner_loop(x: torch.Tensor) -> torch.Tensor:
 
 @helion.kernel(backend="pallas", static_shapes=True)
 def store_none_ahead_of_a_loop_on_the_tensor(x: torch.Tensor) -> torch.Tensor:
-    # both loops stage ``out``
     m, n = x.size()
     out = torch.empty_like(x)
     for _ in hl.grid(1):
@@ -113,7 +109,6 @@ def store_none_inside_a_loop_on_the_tensor(x: torch.Tensor) -> torch.Tensor:
 
 @helion.kernel(backend="pallas", static_shapes=True)
 def store_none_beside_loops_on_the_tensor(x: torch.Tensor) -> torch.Tensor:
-    # the store's own loop stages ``out`` once; the two loops after it do
     m, n = x.size()
     out = torch.empty_like(x)
     for _ in hl.grid(1):
@@ -346,30 +341,22 @@ class TestPallasSubscriptStores(TestCase):
                 (torch.zeros(3, 8, 8, device=DEVICE), rows, y),
                 block_sizes=[4],
             )
-        # Two nested loops that each stage the stored tensor compute a
-        # wrong result (KNOWN_GAPS.md,
-        # pallas-nested-dma-scratch-binds-outer): a store with a new axis
-        # into such a tensor is declined, in the outer loop, in the inner and
-        # in a loop of its own beside the two.
+        # An outer row and its nested column windows share one reference,
+        # including when a store inserts a new axis in either scope.
         wide = torch.randn(128, 256, device=DEVICE)
         for kernel, loops in (
             (store_none_ahead_of_a_loop_on_the_tensor, 2),
             (store_none_inside_a_loop_on_the_tensor, 2),
             (store_none_beside_loops_on_the_tensor, 3),
         ):
-            with (
-                self.subTest(kernel=kernel.name),
-                self.assertRaisesRegex(
-                    helion.exc.BackendUnsupported,
-                    "new axis .* into a tensor that two nested loops stage",
-                ),
-            ):
-                code_and_output(
+            with self.subTest(kernel=kernel.name):
+                _, result = code_and_output(
                     kernel,
                     (wide,),
                     block_sizes=[128] * loops,
                     pallas_loop_type="fori_loop",
                 )
+                torch.testing.assert_close(result, wide + 3)
 
     @xfailIfPallasTpu(
         "Mosaic E2003: a block of the last dim at the tile's offset 4 is not "
@@ -395,24 +382,24 @@ class TestPallasSubscriptStores(TestCase):
         expected[1, 4:, 4:] = 1.0
         torch.testing.assert_close(out, expected)
 
-    @skipIfPallasTpu(
-        "the blocks that no grid step visits hold what the output buffer held "
-        "(KNOWN_GAPS.md, pallas-output-blocks-that-no-grid-step-visits)"
-    )
-    @xfailIfPallasInterpret(
-        "the blocks that no grid step visits are NaN "
-        "(KNOWN_GAPS.md, pallas-output-blocks-that-no-grid-step-visits)"
-    )
+    def test_unvisited_output_suffix(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def update(x, out):
+            for tile in hl.tile(128):
+                out[tile] = x[tile] + 1
+            return out
+
+        x = torch.randn(256, device=DEVICE)
+        initial = torch.arange(256.0)
+        _, result = code_and_output(
+            update, (x, initial.clone().to(DEVICE)), block_sizes=[128]
+        )
+        initial[:128] = x.cpu()[:128] + 1
+        torch.testing.assert_close(result.cpu(), initial)
+
     def test_new_axis_store_through_a_tile_twice_in_blocks_of_128(self) -> None:
-        """Tiles of 128 make one grid dim the block index of dims 1 and 2,
-        so no program visits the blocks off the diagonal, which compiled
-        Helion's store leaves at zero (and so do reference mode's and
-        PyTorch's, which pair the index tensors beside the 0-d one).  They
-        come back as the launch's output buffer held them,
-        NaN in interpret mode and by reading the device's memory on a TPU,
-        with the new axis as without it on origin/main (KNOWN_GAPS.md,
-        pallas-output-blocks-that-no-grid-step-visits).  This passes once
-        the launch keeps them."""
+        """Each program writes a diagonal block. Off-diagonal blocks retain
+        the initial values even though no program stages them."""
         rows = torch.tensor([1, 0], dtype=torch.int32, device=DEVICE)
         y = torch.arange(256.0, device=DEVICE)
         _, out = code_and_output(
@@ -453,12 +440,7 @@ class TestPallasSubscriptStores(TestCase):
         torch.testing.assert_close(result, x * 2.0 + 1.0)
 
     def test_new_axis_store_in_an_inner_loop_with_a_branch(self) -> None:
-        """An inner loop stages what its own statements load and store, and
-        not what only an ``if`` in its body does (KNOWN_GAPS.md,
-        pallas-inner-loop-staging-misses-branch-accesses): a store with a new
-        axis in such a loop is declined, in the loop's statements and in the
-        branch.  It is lowered in a loop without an ``if`` and under
-        ``unroll``, and a new axis in a load is no store."""
+        """A branch sees the same tensor as statements in the loop body."""
         x = torch.randn(128, 256, device=DEVICE)
         # The written tensors are made anew from host values for each launch,
         # and the expected values from those: on a TPU a launch donates them,
@@ -470,21 +452,20 @@ class TestPallasSubscriptStores(TestCase):
 
         for kernel in (store_none_beside_a_branch, store_none_in_a_branch):
             for loop_type in ("fori_loop", "emit_pipeline"):
-                with (
-                    self.subTest(kernel=kernel.name, loop_type=loop_type),
-                    self.assertRaisesRegex(
-                        helion.exc.BackendUnsupported,
-                        "new axis .* of a store in an inner loop whose body "
-                        "holds an if",
-                    ),
-                ):
+                with self.subTest(kernel=kernel.name, loop_type=loop_type):
                     first, second = written()
-                    code_and_output(
+                    _, (result, saved) = code_and_output(
                         kernel,
                         (first, x, second, 1),
                         block_sizes=[128, 128],
                         pallas_loop_type=loop_type,
                     )
+                    if kernel is store_none_beside_a_branch:
+                        torch.testing.assert_close(result, x)
+                        torch.testing.assert_close(saved.cpu(), out * 2)
+                    else:
+                        torch.testing.assert_close(saved.cpu(), out + x.cpu())
+                        torch.testing.assert_close(result.cpu(), out + x.cpu() + 1)
         first, second = written()
         _, (result, doubled) = code_and_output(
             store_none_without_a_branch,
@@ -556,23 +537,34 @@ class TestPallasSubscriptStores(TestCase):
                     pallas_loop_type="fori_loop",
                 )
 
-    def test_store_through_an_index_tensor_declines_a_new_axis(self) -> None:
-        """The one-hot scatter projects the value of the subscript's shape
-        onto a block without the unit axis: declined by name where the store
-        failed on its shape.  Without a ``None`` the store writes eager's
-        rows, an index element below zero counted from the end."""
+    def test_store_through_an_index_tensor_with_a_new_axis(self) -> None:
+        """The projection takes the value without the inserted axis."""
         values = torch.randn(M, N, device=DEVICE)
+        values[0, 3] = float("nan")
         idx = torch.randperm(M, device=DEVICE).to(torch.int32)
-        with self.assertRaisesRegex(
-            NotImplementedError, "Pallas scatter: a new axis .* is not supported"
-        ):
-            code_and_output(scatter_none, (values, idx), block_sizes=[32, 128])
-        with self.subTest(kernel="scatter_rows"):
-            signed = idx.clone()
-            signed[::2] -= M
-            _, out = code_and_output(
-                scatter_rows, (values, signed), block_sizes=[32, 128]
-            )
-            expected = torch.zeros_like(values)
-            expected[signed.long()] = values
-            torch.testing.assert_close(out, expected)
+        idx[::2] -= M
+        expected = torch.zeros_like(values)
+        expected[idx.long()] = values
+        for kernel in (scatter_none, scatter_rows):
+            with self.subTest(kernel=kernel.name):
+                _, out = code_and_output(kernel, (values, idx), block_sizes=[32, 128])
+                torch.testing.assert_close(
+                    out, expected, equal_nan=True, rtol=0, atol=0
+                )
+
+        half = values.cpu().half()
+        half[1, 3] = -0.0
+        # Compare to the exact words received by the kernel. A transfer
+        # can change a NaN payload independently of the scatter.
+        device_half = half.to(DEVICE)
+        expected_words = device_half.cpu().view(torch.int16).clone()
+        self.assertTrue(torch.isnan(expected_words.view(torch.float16)[0, 3]))
+        self.assertEqual(expected_words[1, 3].item(), -32768)
+        code, out = code_and_output(
+            scatter_none, (device_half, idx), block_sizes=[128, 128]
+        )
+        self.assertIn("values.bitcast(jnp.int16)[:, :]", code)
+        self.assertIn("out.bitcast(jnp.int16)[:, :] =", code)
+        self.assertEqual(out.dtype, torch.float16)
+        actual_words = out.cpu().view(torch.int16)[idx.cpu().long()]
+        torch.testing.assert_close(actual_words, expected_words, rtol=0, atol=0)

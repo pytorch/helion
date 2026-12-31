@@ -622,6 +622,11 @@ class LLMSeededSearch(BaseSearch):
         self.best_perf_so_far = min(candidate_best) if candidate_best else math.inf
 
     @property
+    def _ranks_by_trace(self) -> bool:
+        breakdown = self.hybrid_stage_breakdown
+        return breakdown is not None and breakdown["second_stage_traced"] is True
+
+    @property
     def ranks_by_graph_replays(self) -> bool:
         # (its second stage's timer, which read the seed stage's config again
         # when stage 2 timed it, ``_finalize_stage_metrics``; where stage 2

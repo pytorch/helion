@@ -1,4 +1,5 @@
-"""Config-wide compiler options shared by ordinary and auxiliary launches."""
+"""The compiler options of a launch: those that its config and settings name, which
+auxiliary launches (a fill, a reducer) share, and those of persistent tcgen05 kernels."""
 
 from __future__ import annotations
 
@@ -19,6 +20,34 @@ if TYPE_CHECKING:
 CUTE_COMPILER_PIPELINE_KEY = "cute_compiler_pipeline"
 CUTE_COMPILER_PIPELINE_OPTIONS = {"default": "", "opt2": "--opt-level 2"}
 CUTE_COMPILER_PIPELINE_CHOICES = tuple(CUTE_COMPILER_PIPELINE_OPTIONS)
+
+
+# What ptxas gets for a tcgen05 kernel whose CTAs take tile after tile. The TMA
+# warp of such a kernel issues two loads for each K block. Their addresses hold
+# little that depends on the block, but at ptxas's default level, 5, all of this
+# is in the loop:
+#
+#     S2UR UR8, SR_CgaCtaId                    // the CTA's number in its cluster
+#     ULEA UR4, UR8, UR4, 0x18                 // a's ring
+#     S2UR UR11, SR_SWINHI                     // the upper half of its address
+#     LDCU.64 UR12, c[0x0][0x348]              // the kernel's parameters
+#     UIADD3 UR6, UP0, UPT, UR12, 0x40, URZ    // a's tensor map
+#     ULEA UR24, UR16, UR4, 0xd                // + 8192 bytes * the block's stage
+#     UTMALDG.2D.2CTA [UR24], [UR6], desc[URZ]
+#
+# At level 6 only the ULEA before the load stays there, and 8 loads take 136
+# instructions, not 185. On a GB300, 512 x 512 x 8192 in tiles of 128 x 64 then
+# takes 11.9 us, not 16.4. Levels 7 to 10 give that kernel the code of level 6.
+#
+# At level 5 ptxas moves the same code out of the loop of a kernel with "cutlass"
+# in its name. ``standalone_launcher._standalone_compile`` says why Helion's
+# kernels have another name, and when they can have that one again. Then this
+# option can go as well.
+#
+# The CTA of a flat kernel runs one tile, so it saves these instructions once.
+# Of 187 flat kernels five ran at 0.81 to 0.88 times the speed at level 6, and
+# all of them at 1.005 times (geomean). They keep level 5.
+TCGEN05_PERSISTENT_PTXAS_OPTIONS = "--register-usage-level=6"
 
 
 class _ConfigCompileOption(NamedTuple):
