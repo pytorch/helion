@@ -20,6 +20,7 @@ from helion._testing import onlyBackends
 from helion._testing import skipIfCute
 from helion._testing import skipIfMTIA
 from helion._testing import skipIfRocm
+from helion._testing import skipIfXPU
 from helion._testing.autodiff_shapes import ALIAS_SHAPE_CASES
 from helion._testing.autodiff_shapes import TRITON_ONLY_ALIAS_SHAPE_CASES
 from helion._testing.autodiff_shapes import alias_shape_backward
@@ -30,6 +31,7 @@ from helion.autotuner.effort_profile import DifferentialEvolutionConfig
 from helion.autotuner.effort_profile import PatternSearchConfig
 from helion.autotuner.effort_profile import RandomSearchConfig
 from helion.experimental.autodiff import FXToHelionConverter
+from helion.experimental.autodiff import GraphAnalyzer
 from helion.experimental.autodiff import InputMapping
 from helion.experimental.autodiff import differentiate_graph
 import helion.language as hl
@@ -46,6 +48,14 @@ for _utf8_locale in ("C.UTF-8", "en_US.UTF-8", "C.utf8", "en_US.utf8"):
 
 def _right_projection(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return b + 0.0
+
+
+def _halving_sum(x: torch.Tensor, total: torch.Tensor | None = None) -> torch.Tensor:
+    if total is None:
+        total = torch.zeros_like(x[:, 0])
+    for columns in x.split(4, dim=1):
+        total = 0.5 * total + columns.sum(1)
+    return total
 
 
 @skipIfMTIA("autodiff not tested on MTIA")
@@ -1060,6 +1070,660 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
         )
         self.assertRegex(helion_code, r"cur_carry_\d+ = carry_\d+\[:, :\]")
         self.assertNotRegex(helion_code, r"\bcarry_\d+\[:, :\] = ")
+        self.assertNotIn("for _outer", helion_code)
+
+    def test_a_dot_adds_each_product_to_the_sum(self):
+        # The gradient of the running sum must reach every K tile unchanged.
+        @helion.kernel(autotune_effort="none", config={"block_sizes": [8, 8, 16]})
+        def kernel(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            m, k = a.shape
+            _, n = b.shape
+            out = torch.empty([m, n], dtype=a.dtype, device=a.device)
+            for tile_m, tile_n in hl.tile([m, n]):
+                acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+                for tile_k in hl.tile(k):
+                    acc = hl.dot(a[tile_m, tile_k], b[tile_k, tile_n], acc=acc)
+                out[tile_m, tile_n] = acc
+            return out
+
+        helion_code, _ = self._check_backward(
+            kernel,
+            operator.matmul,
+            2,
+            inputs_fn=lambda: [
+                torch.randn(24, 48, device=DEVICE),
+                torch.randn(48, 40, device=DEVICE),
+            ],
+            grad_shape=(24, 40),
+            rtol=1e-2,
+            atol=2e-2,
+        )
+        self.assertNotRegex(helion_code, r"\bcarry_\d+\[:, :\] = ")
+        self.assertNotIn("for _outer", helion_code)
+
+    def _computed_dot_grads(self, kernel, *inputs):
+        grad_out = torch.ones_like(kernel(*inputs))
+        # CuTe cannot lower the backward matmuls with a computed operand
+        # or a repeated block id (N == K tile). Compile the forward there
+        # and run the generated backward in Helion's interpreter.
+        env = {"HELION_INTERPRET": "1"} if kernel.settings.backend == "cute" else {}
+        with patch.dict(os.environ, env):
+            return helion.experimental.backward(kernel, grad_out, *inputs)
+
+    def test_dot_uses_the_lowered_operand_dtype(self):
+        # Model a reload forwarded from a store. The Helion load has the
+        # buffer's dtype but the value reaching the product is still FP16.
+        original = torch.fx.Graph()
+        load = original.placeholder("load")
+        b = original.placeholder("b")
+        dot = original.call_function(hl.dot, (load, b))
+        for node in (load, b, dot):
+            node.meta["val"] = torch.empty(16, 16, device=DEVICE)
+        graph = torch.fx.Graph()
+        stored = graph.placeholder("stored")
+        rhs = graph.placeholder("rhs")
+        lowered = {load: stored, b: rhs}
+        dtypes = {stored: torch.float16, rhs: torch.float32}
+        GraphAnalyzer._lower_dot(dot, graph, lowered, dtypes.get)
+        graph.output(lowered[dot])
+        a = torch.ones(16, 16, device=DEVICE, dtype=torch.float16)
+        actual = torch.fx.GraphModule({}, graph)(a, a.float())
+        torch.testing.assert_close(actual, torch.full_like(a, 16, dtype=torch.float32))
+
+    def test_dot_preserves_fp16_carry_dtype(self):
+        @helion.kernel(autotune_effort="none", config={"block_sizes": [16, 16, 16]})
+        def kernel(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            out = torch.empty(
+                (a.size(0), b.size(1)), dtype=torch.float16, device=a.device
+            )
+            for i, j in hl.tile(out.shape):
+                acc = hl.zeros([i, j], dtype=torch.float16)
+                for p in hl.tile(a.size(1)):
+                    if a.dtype == torch.float16:
+                        acc = hl.dot(a[i, p], b[p, j], acc=acc, out_dtype=torch.float32)
+                    else:
+                        acc = hl.dot(a[i, p], b[p, j], acc=acc)
+                out[i, j] = acc
+            return out
+
+        for dtype in (torch.float16, torch.bfloat16):
+            a = torch.ones(32, 32, device=DEVICE, dtype=dtype)
+            b = torch.ones(32, 64, device=DEVICE, dtype=dtype)
+            g = torch.ones_like(kernel(a, b))
+            da, db = helion.experimental.backward(kernel, g, a, b)
+            torch.testing.assert_close(da, torch.full_like(a, 64))
+            torch.testing.assert_close(db, torch.full_like(b, 32))
+
+    def test_dot_rounds_before_adding_fp16_acc(self):
+        @helion.kernel(autotune_effort="none", static_shapes=True)
+        def kernel(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(c)
+            for i in hl.tile(a.size(0)):
+                acc = hl.dot(a[i, :], b[:, :], acc=c[i, :], out_dtype=torch.float32)
+                out[i, :] = acc * acc
+            return out
+
+        # The FP32 product 2049 rounds to 2048 before adding -2048.
+        # Rounding after the add would give 1 and a nonzero gradient.
+        a = torch.zeros(64, 32, device=DEVICE, dtype=torch.float16)
+        a[:, 0] = 2048
+        a[:, 1] = 1
+        b = torch.ones(32, 48, device=DEVICE, dtype=a.dtype)
+        c = torch.full((64, 48), -2048, device=DEVICE, dtype=a.dtype)
+        g = torch.ones_like(kernel(a, b, c))
+        grads = helion.experimental.backward(kernel, g, a, b, c)
+        torch.testing.assert_close(grads, tuple(torch.zeros_like(t) for t in (a, b, c)))
+
+    def test_dot_broadcasts_a_single_batch(self):
+        @helion.kernel(
+            static_shapes=True,
+            autotune_effort="none",
+            config={"block_sizes": [1, 16, 16, 16]},
+        )
+        def kernel(
+            a: torch.Tensor, b: torch.Tensor, indexed: hl.constexpr
+        ) -> torch.Tensor:
+            out = torch.empty(
+                (a.size(0), a.size(1), b.size(2)), dtype=a.dtype, device=a.device
+            )
+            for i, m, n in hl.tile(out.shape):
+                acc = hl.zeros([i, m, n], dtype=torch.float32)
+                for k in hl.tile(a.size(2)):
+                    rhs = b[i, k, n] if indexed else b[:, k, n]
+                    acc = hl.dot(a[i, m, k], rhs, acc=acc)
+                out[i, m, n] = acc
+            return out
+
+        a = torch.ones(2, 16, 32, device=DEVICE)
+        b = torch.ones(1, 32, 16, device=DEVICE)
+        # Indexing the singleton with i gives both operands the same
+        # forward tile symbol. The rebuilt product still has to broadcast.
+        for indexed in (False, True):
+            da, db = self._computed_dot_grads(kernel, a, b, indexed)
+            torch.testing.assert_close(da, torch.full_like(a, 16))
+            torch.testing.assert_close(db, torch.full_like(b, 32))
+
+    def test_dot_adds_one_product_to_every_matrix_or_row(self):
+        @helion.kernel(
+            static_shapes=True,
+            autotune_effort="none",
+            config={"block_sizes": [1, 16, 16, 16]},
+        )
+        def batch(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(c)
+            for i, m, n in hl.tile(c.shape):
+                acc = c[i, m, n]
+                for k in hl.tile(a.size(2)):
+                    acc = hl.dot(a[i, m, k], b[i, k, n], acc=acc)
+                out[i, m, n] = acc
+            return out
+
+        @helion.kernel(
+            static_shapes=True, autotune_effort="none", config={"block_sizes": [1]}
+        )
+        def rows(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(c)
+            for i in hl.tile(c.size(0)):
+                out[i, :] = hl.dot(a[i, :], b[:, :], acc=c[i, :])
+            return out
+
+        @helion.kernel(static_shapes=True, autotune_effort="none")
+        def weight_first(
+            a: torch.Tensor, b: torch.Tensor, c: torch.Tensor
+        ) -> torch.Tensor:
+            out = torch.empty_like(c)
+            for i in hl.tile(c.size(0)):
+                w = b[:, :]
+                out[i, :] = hl.dot(a[i, :], w, acc=c[i, :])
+            return out
+
+        @helion.kernel(static_shapes=True, autotune_effort="none")
+        def columns(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(c)
+            for j in hl.tile(c.size(1)):
+                out[:, j] = hl.dot(a[:, :], b[:, j], acc=c[:, j])
+            return out
+
+        # The tile indexes a singleton of the operands and all of the addend.
+        for kernel, a_shape, b_shape, c_shape, grad_a, grad_b in (
+            (batch, (1, 16, 32), (1, 32, 16), (2, 16, 16), 32, 32),
+            (rows, (1, 32), (32, 16), (64, 16), 1024, 64),
+            (weight_first, (1, 32), (32, 16), (64, 16), 1024, 64),
+            (columns, (16, 32), (32, 1), (16, 64), 64, 1024),
+        ):
+            a, b, c = (
+                torch.ones(s, device=DEVICE) for s in (a_shape, b_shape, c_shape)
+            )
+            if kernel is columns:
+                # CuTe's forward can reread the singleton with the output
+                # column index. Keep those reads within allocated storage.
+                b = torch.nn.functional.pad(b, (0, 0, 0, c.size(1)))[: b.size(0)]
+            if kernel is batch:
+                da, db, dc = self._computed_dot_grads(kernel, a, b, c)
+            else:
+                kernel(a, b, c)
+                da, db, dc = helion.experimental.backward(
+                    kernel, torch.ones_like(c), a, b, c
+                )
+            torch.testing.assert_close(da, torch.full_like(a, grad_a))
+            torch.testing.assert_close(db, torch.full_like(b, grad_b))
+            torch.testing.assert_close(dc, torch.ones_like(c))
+
+    def test_dot_loads_the_untiled_operand_first(self):
+        @helion.kernel(static_shapes=True, autotune_effort="none")
+        def columns(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(c)
+            for j in hl.tile(c.size(1)):
+                out[:, j] = hl.dot(a[:, :], b[:, j])
+            return out
+
+        @helion.kernel(static_shapes=True, autotune_effort="none")
+        def rows(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(c)
+            for i in hl.tile(c.size(0)):
+                w = b[:, :]
+                out[i, :] = hl.dot(a[i, :], w)
+            return out
+
+        # Distinct extents expose a loop over K. Equal extents exercise
+        # CuTe's refusal to bind one block id to both axes of a matrix.
+        for kernel, m, k, n in (
+            (columns, 16, 32, 64),
+            (rows, 64, 32, 16),
+            (columns, 16, 16, 16),
+        ):
+            a = torch.randint(-3, 4, (m, k), device=DEVICE).float()
+            b = torch.randint(-3, 4, (k, n), device=DEVICE).float()
+            c = torch.empty(m, n, device=DEVICE)
+            g = torch.randint_like(kernel(a, b, c), -3, 4)
+            try:
+                da, db, dc = helion.experimental.backward(kernel, g, a, b, c)
+            except helion.exc.AutodiffNotSupported as error:
+                if kernel.settings.backend != "cute" or not m == k == n:
+                    raise
+                self.assertRegex(str(error), "single-loop matmul.*block id")
+                self.assertIsInstance(error.__cause__, helion.exc.BackendUnsupported)
+                continue
+            torch.testing.assert_close(da, g @ b.T)
+            torch.testing.assert_close(db, a.T @ g)
+            torch.testing.assert_close(dc, torch.zeros_like(c))
+
+        # Only the store sees all 64 rows. A loop over the one-row input
+        # would silently discard most of the gradient.
+        a = torch.ones(1, 32, device=DEVICE)
+        b = torch.ones(32, 16, device=DEVICE)
+        c = torch.empty(64, 16, device=DEVICE)
+        rows(a, b, c)
+        with self.assertRaisesRegex(helion.exc.AutodiffNotSupported, "broadcasting"):
+            helion.experimental.backward(rows, torch.ones_like(c), a, b, c)
+
+    def test_matmul_iteration_with_missing_tile_axes(self):
+        a, b = torch.empty(16, 32), torch.empty(32, 64)
+        for axes, expected in (((), "a"), ((None, "j"), "b")):
+            converter = FXToHelionConverter(
+                torch.fx.Graph(),
+                [InputMapping("x", "a", a), InputMapping("y", "b", b, tile_axes=axes)],
+                (a, b),
+                ((16, 64),),
+                forward_full_slice_dims=(0,),
+                has_root_matmul=True,
+            )
+            self.assertEqual(converter._iter_tensor_name(), expected)
+
+    def test_dot_tiled_over_both_output_axes(self):
+        @helion.kernel(static_shapes=True, autotune_effort="none")
+        def product(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            m, n = x.size(0), w.size(1)
+            out = torch.empty((m, n), dtype=x.dtype, device=x.device)
+            for i, j in hl.tile([m, n]):
+                out[i, j] = hl.dot(x[i, :], w[:, j])
+            return out
+
+        @helion.kernel(static_shapes=True, autotune_effort="none")
+        def with_acc(x: torch.Tensor, w: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(c)
+            for i, j in hl.tile(c.shape):
+                out[i, j] = hl.dot(x[i, :], w[:, j], acc=c[i, j])
+            return out
+
+        x = torch.randint(-3, 4, (64, 32), device=DEVICE).float()
+        w = torch.randint(-3, 4, (32, 48), device=DEVICE).float()
+        c = torch.randint(-3, 4, (64, 48), device=DEVICE).float()
+        g = torch.randint_like(c, -3, 4)
+
+        # Neither operand spans both tiles. The accumulator does, but
+        # there is still no common full-slice dimension for the backward.
+        torch.testing.assert_close(product(x, w), x @ w)
+        with self.assertRaisesRegex(
+            helion.exc.AutodiffNotSupported, "no input spanning all tiled axes"
+        ):
+            helion.experimental.backward(product, g, x, w)
+        torch.testing.assert_close(with_acc(x, w, c), x @ w + c)
+        with self.assertRaisesRegex(
+            helion.exc.AutodiffNotSupported, "matmul in a single"
+        ):
+            helion.experimental.backward(with_acc, g, x, w, c)
+
+    def test_bf16_backward_uses_fp32_dot_results(self):
+        @helion.kernel(
+            static_shapes=True,
+            autotune_effort="none",
+            config={"block_sizes": [1, 16, 16, 16]},
+        )
+        def kernel(
+            a: torch.Tensor, b: torch.Tensor, use_dot: hl.constexpr
+        ) -> torch.Tensor:
+            out = torch.empty(
+                (a.size(0), a.size(1), b.size(2)), dtype=a.dtype, device=a.device
+            )
+            for i, m, n in hl.tile(out.shape):
+                acc = hl.zeros([i, m, n], dtype=torch.float32)
+                for k in hl.tile(a.size(2)):
+                    if use_dot:
+                        acc = hl.dot(a[i, m, k], b[i, k, n], acc=acc)
+                    else:
+                        acc = torch.baddbmm(acc, a[i, m, k], b[i, k, n])
+                out[i, m, n] = acc.to(torch.bfloat16)
+            return out
+
+        torch.manual_seed(0)
+        a = torch.randn(4, 32, 48, device=DEVICE, dtype=torch.bfloat16)
+        b = torch.randn(4, 48, 64, device=DEVICE, dtype=torch.bfloat16)
+        b[:, 0, :] = 1
+        g = torch.randn(4, 32, 64, device=DEVICE, dtype=torch.bfloat16)
+        expected = (g.double() @ b.double().mT, a.double().mT @ g.double())
+        for use_dot in (False, True):
+            kernel(a, b, use_dot)
+            grads, code, _ = helion.experimental.backward(
+                kernel, g, a, b, use_dot, return_code=True
+            )
+            for grad, ref in zip(grads, expected, strict=True):
+                torch.testing.assert_close(grad.double(), ref, rtol=4e-3, atol=5e-5)
+            self.assertEqual(code.count("hl.dot("), 2)
+            self.assertEqual(code.count("out_dtype=torch.float32"), 2)
+            self.assertNotIn(".to(torch.float32)", code)
+            self.assertNotIn("for _outer", code)
+
+        # Reuse the binding with a real FP32 cotangent. Rounding it to
+        # BF16 would lose the residual in the first column of da.
+        wide = torch.zeros_like(g, dtype=torch.float32)
+        wide[:, :, 0] = 1
+        wide[:, :, 1] = -1 + 1 / 1024
+        da, _ = helion.experimental.backward(kernel, wide, a, b, True)
+        torch.testing.assert_close(da[:, :, 0], torch.full_like(da[:, :, 0], 1 / 1024))
+
+    def test_fp32_cotangent_through_a_transpose_and_scan_slices(self):
+        @helion.kernel(
+            static_shapes=True, autotune_effort="none", config={"block_sizes": [1]}
+        )
+        def transposed(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            out = torch.empty(
+                (a.size(0), b.size(2), a.size(1)), dtype=a.dtype, device=a.device
+            )
+            for i in hl.tile(a.size(0)):
+                value = hl.dot(a[i, :, :], b[i, :, :]).to(torch.bfloat16)
+                out[i, :, :] = value.transpose(1, 2)
+            return out
+
+        @helion.kernel(
+            static_shapes=True, autotune_effort="none", config={"block_sizes": [16, 16]}
+        )
+        def slices(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            out = torch.empty((a.size(0), b.size(1)), dtype=a.dtype, device=a.device)
+            for n in hl.tile(b.size(1)):
+                for m in hl.tile(a.size(0)):
+                    out[m, n] = hl.dot(a[m, :], b[:, n]).to(torch.bfloat16)
+            return out
+
+        # AOT traces a BF16 tangent. The supplied FP32 values must still
+        # reach each matrix product, including the slices of the scan.
+        for fn, left, right in (
+            (transposed, (4, 16, 32), (4, 32, 64)),
+            (slices, (64, 32), (32, 64)),
+        ):
+            a = torch.ones(left, device=DEVICE, dtype=torch.bfloat16)
+            b = torch.ones(right, device=DEVICE, dtype=torch.bfloat16)
+            g = torch.zeros_like(fn(a, b), dtype=torch.float32)
+            upstream = g.mT if fn is transposed else g
+            upstream[..., 0] = 1
+            upstream[..., 1] = -1 + 1 / 1024
+            da, db = helion.experimental.backward(fn, g, a, b)
+            torch.testing.assert_close(da, torch.full_like(a, 1 / 1024))
+            torch.testing.assert_close(db, (a.float().mT @ upstream).to(b.dtype))
+
+    def test_only_the_second_loop_carries_other(self):
+        @helion.kernel(autotune_effort="none", config={"block_sizes": [1, 16, 16, 16]})
+        def kernel(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            out = torch.empty(
+                (a.size(0), a.size(1), b.size(2)), dtype=a.dtype, device=a.device
+            )
+            for i, m, n in hl.tile(out.shape):
+                other = hl.zeros([i, m, n], dtype=torch.float32)
+                acc = hl.zeros([i, m, n], dtype=torch.float32)
+                for k in hl.tile(a.size(2)):
+                    acc = torch.baddbmm(other, a[i, m, k], b[i, k, n])
+                for k2 in hl.tile(a.size(2), block_size=8):
+                    other = torch.baddbmm(other, a[i, m, k2], b[i, k2, n])
+                out[i, m, n] = acc + other
+            return out
+
+        a = torch.ones(4, 16, 48, device=DEVICE)
+        b = torch.ones(4, 48, 64, device=DEVICE)
+        g = torch.ones_like(kernel(a, b))
+        if kernel.settings.backend == "cute":
+            # The two K widths require a fourth thread axis. The scan
+            # itself must already have passed AOT's alias checks.
+            with self.assertRaisesRegex(
+                helion.exc.AutodiffNotSupported, "thread axis 3"
+            ) as error:
+                helion.experimental.backward(kernel, g, a, b)
+            self.assertIsInstance(
+                error.exception.__cause__, helion.exc.BackendUnsupported
+            )
+            return
+        da, db = helion.experimental.backward(kernel, g, a, b)
+        # Only the last tile contributes from the first loop.
+        expected_a, expected_b = torch.full_like(a, 64), torch.full_like(b, 16)
+        expected_a[:, :, -16:] *= 2
+        expected_b[:, -16:, :] *= 2
+        torch.testing.assert_close(da, expected_a)
+        torch.testing.assert_close(db, expected_b)
+
+    def test_dot_masks_a_partial_k_tile(self):
+        @helion.kernel(autotune_effort="none", config={"block_sizes": [8, 8, 16]})
+        def kernel(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            m, k = a.shape
+            n = b.size(1)
+            out = torch.empty([m, n], dtype=a.dtype, device=a.device)
+            for i, j in hl.tile([m, n]):
+                acc = hl.zeros([i, j], dtype=torch.float32)
+                for p in hl.tile(k):
+                    acc = hl.dot(a[i, p] + 1, b[p, j] + 1, acc=acc)
+                out[i, j] = acc
+            return out
+
+        # The +1s make padded lanes nonzero. A trailing mask on b fails
+        # to broadcast for N=40 and silently drops valid columns for N=16.
+        a = torch.ones(24, 33, device=DEVICE)
+        for n in (40, 16):
+            with self.subTest(n=n):
+                b = torch.ones(33, n, device=DEVICE)
+                da, db = self._computed_dot_grads(kernel, a, b)
+                torch.testing.assert_close(da, torch.full_like(a, 2 * n))
+                torch.testing.assert_close(db, torch.full_like(b, 2 * a.size(0)))
+
+    def test_dot_recomputes_the_product_in_fp32(self):
+        @helion.kernel(autotune_effort="none", static_shapes=True)
+        def single(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(c)
+            for i in hl.tile(a.size(0)):
+                acc = hl.dot(a[i, :], b[:, :], acc=c[i, :])
+                out[i, :] = acc * acc
+            return out
+
+        @helion.kernel(autotune_effort="none", config={"block_sizes": [16, 16, 16]})
+        def loop(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            m, k = a.shape
+            n = b.size(1)
+            out = torch.empty([m, n], dtype=torch.float32, device=a.device)
+            for i, j in hl.tile([m, n]):
+                acc = hl.zeros([i, j], dtype=torch.float32)
+                for p in hl.tile(k):
+                    acc = hl.dot(a[i, p], b[p, j], acc=acc)
+                out[i, j] = acc * acc
+            return out
+
+        # 256 * 256 overflows FP16. In FP32 it cancels exactly against
+        # the initial accumulator or the last K tile. Squaring makes the
+        # gradient depend on the recomputed sum.
+        a = torch.full((64, 32), 256, dtype=torch.float16, device=DEVICE)
+        b = torch.zeros(32, 48, dtype=torch.float16, device=DEVICE)
+        b[0] = 256
+        c = torch.full((64, 48), -65536.0, device=DEVICE)
+        grads = self._computed_dot_grads(single, a, b, c)
+        torch.testing.assert_close(grads, tuple(torch.zeros_like(t) for t in (a, b, c)))
+        b[-1] = -256
+        grads = self._computed_dot_grads(loop, a, b)
+        torch.testing.assert_close(grads, (torch.zeros_like(a), torch.zeros_like(b)))
+
+    def test_the_steps_of_a_recurrence_run_in_order(self):
+        # Each backward step halves the gradient for the preceding step.
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([x.size(0)], dtype=x.dtype, device=x.device)
+            for rows in hl.tile(x.size(0)):
+                total = hl.zeros([rows], dtype=x.dtype)
+                for columns in hl.tile(x.size(1), block_size=4):
+                    total = 0.5 * total + x[rows, columns].sum(1)
+                out[rows] = total
+            return out
+
+        self._check_backward(kernel, _halving_sum, 1, shape=(32, 24), grad_shape=(32,))
+
+    def test_operation_on_an_inlined_carry(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor, seed: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(seed)
+            for rows in hl.tile(x.size(0)):
+                total = 2 * seed[rows]
+                for columns in hl.tile(x.size(1), block_size=4):
+                    total = 0.5 * total + x[rows, columns].sum(1)
+                out[rows] = total
+            return out
+
+        x = torch.randn(32, 4, device=DEVICE)
+        seed = torch.randn(32, device=DEVICE)
+        g = torch.randn_like(kernel(x, seed))
+        dx, ds = helion.experimental.backward(kernel, g, x, seed)
+        torch.testing.assert_close(ds, g)
+        torch.testing.assert_close(dx, g[:, None].expand_as(x))
+
+    def test_inlined_carry_shares_a_gradient_with_another_output(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor, y: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
+            tmp = torch.empty_like(x)
+            out = torch.empty([x.size(0)], dtype=x.dtype, device=x.device)
+            for rows in hl.tile(x.size(0)):
+                tmp[rows, :] = x[rows, :] + y[rows, :] + 2 * z[rows, :]
+                total = x[rows, :].sum(1)
+                for cols in hl.tile(x.size(1), block_size=4):
+                    total = 0.5 * total + tmp[rows, cols].sum(1)
+                out[rows] = total
+            return out
+
+        # The gradient of tmp joins the carry gradient for x. It must
+        # remain available for both a direct store (y) and a multiply (z).
+        self._check_backward(
+            kernel,
+            lambda x, y, z: 0.5 * x.sum(1) + (x + y + 2 * z).sum(1),
+            3,
+            shape=(32, 4),
+            grad_shape=(32,),
+        )
+
+    def test_no_scan_mask_after_reducing_the_scanned_dimension(self):
+        @helion.kernel(autotune_effort="none", config={"block_sizes": [4]})
+        def kernel(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([x.size(0)], dtype=x.dtype, device=x.device)
+            for rows in hl.tile(x.size(0)):
+                total = hl.zeros([rows], dtype=x.dtype)
+                for columns in hl.tile(x.size(1), block_size=16):
+                    total += (x[rows, columns, :].sum(1) + 1).sum(1)
+                out[rows] = total
+            return out
+
+        self._check_backward(
+            kernel,
+            lambda x: sum((part.sum(1) + 1).sum(1) for part in x.split(16, dim=1)),
+            1,
+            shape=(32, 33, 16),
+            grad_shape=(32,),
+        )
+
+    def test_recurrence_with_an_independent_inline_carry(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(
+            x: torch.Tensor, y: torch.Tensor, seed: torch.Tensor
+        ) -> torch.Tensor:
+            out = torch.empty_like(seed)
+            for rows in hl.tile(x.size(0)):
+                total = hl.zeros([rows], dtype=x.dtype)
+                for columns in hl.tile(x.size(1), block_size=4):
+                    total = 0.5 * total + x[rows, columns].sum(1)
+                u = seed[rows]
+                for cols in hl.tile(y.size(1), block_size=4):
+                    u = 2 * u + y[rows, cols].sum(1)
+                out[rows] = total + u
+            return out
+
+        # The inlined step produces the seed gradient inside the wrapper.
+        self._check_backward(
+            kernel,
+            lambda x, y, seed: _halving_sum(x) + 2 * seed + y.sum(1),
+            3,
+            inputs_fn=lambda: [
+                torch.randn(32, 24, device=DEVICE),
+                torch.randn(32, 4, device=DEVICE),
+                torch.randn(32, device=DEVICE),
+            ],
+            grad_shape=(32,),
+        )
+
+    @skipIfXPU(
+        "Intel's Triton fails in TritonIntelGPURemoveLayoutConversions on the backward"
+    )
+    def test_cumsum_between_a_recurrence_and_an_inlined_loop(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            m, k, n = x.shape
+            out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+            for rows in hl.tile(m):
+                total = hl.zeros([rows, n], dtype=x.dtype)
+                for columns in hl.tile(k, block_size=4):
+                    total = 0.5 * total + x[rows, columns, :].sum(1)
+                u = torch.cumsum(total, dim=1)
+                for cols in hl.tile(y.size(1), block_size=4):
+                    u = u + y[rows, cols, :].sum(1)
+                out[rows, :] = u
+            return out
+
+        code, _ = self._check_backward(
+            kernel,
+            lambda x, y: _halving_sum(x).cumsum(1) + y.sum(1),
+            2,
+            inputs_fn=lambda: [
+                torch.randn(4, 24, 16, device=DEVICE),
+                torch.randn(4, 4, 16, device=DEVICE),
+            ],
+            grad_shape=(4, 16),
+        )
+        self.assertIn("hl.cumsum(", code)
+
+    def test_inlined_loop_reads_the_recurrence_carry(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([x.size(0)], dtype=x.dtype, device=x.device)
+            for rows in hl.tile(x.size(0)):
+                total = hl.zeros([rows], dtype=x.dtype)
+                for cols in hl.tile(y.size(1), block_size=4):
+                    total = total + y[rows, cols].sum(1)
+                for columns in hl.tile(x.size(1), block_size=4):
+                    total = 0.5 * total + x[rows, columns].sum(1)
+                out[rows] = total
+            return out
+
+        self._check_backward(
+            kernel,
+            lambda x, y: _halving_sum(x, y.sum(1)),
+            2,
+            inputs_fn=lambda: [
+                torch.randn(32, 24, device=DEVICE),
+                torch.randn(32, 4, device=DEVICE),
+            ],
+            grad_shape=(32,),
+        )
+
+    def test_conditional_sum_backward_stays_parallel(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([x.size(0)], dtype=x.dtype, device=x.device)
+            for rows in hl.tile(x.size(0)):
+                total = hl.zeros([rows], dtype=x.dtype)
+                for columns in hl.tile(x.size(1), block_size=4):
+                    v = x[rows, columns].sum(1)
+                    total = torch.where(v > 0, total + v, total)
+                out[rows] = total
+            return out
+
+        code, _ = self._check_backward(
+            kernel,
+            lambda x: x.view(32, 6, 4).sum(2).relu().sum(1),
+            1,
+            shape=(32, 24),
+            grad_shape=(32,),
+        )
+        self.assertNotIn("for _outer", code)
+        self.assertNotRegex(code, r"\bcarry_\d+\[:\] = ")
 
     def test_single_loop_matmul(self):
         # A matmul fused into a *single* tile loop (the weight `w` is loaded
