@@ -996,6 +996,35 @@ def test_a_fused_input_loaded_at_two_sites_through_an_int_argument(
 
 @onlyBackends(["triton"])
 @skipIfRefEager("renders compiled code, which ref mode does not build")
+def test_an_inductor_fusion_takes_a_parameter_named_like_a_helper() -> None:
+    """The module that Inductor renders with a fused prologue gets its
+    imports while it holds the fusion's placeholders, which are names in the
+    tree and no identifiers."""
+    if not _compat.supports_torch_compile_template_lowering():
+        pytest.skip("this PyTorch build lacks Helion's template lowering")
+
+    @helion.kernel(backend="triton", autotune_effort="none")
+    def a_row(
+        x: torch.Tensor, helion_prefetch_code: torch.Tensor, high: torch.Tensor, i: int
+    ) -> torch.Tensor:
+        for tile in hl.tile(x.size(1)):
+            row = x[i, tile, :]
+            helion_prefetch_code[tile] = row.sum(-1)
+            high[tile] = row.amax(-1)
+        return helion_prefetch_code
+
+    code = _code_with_a_prologue_fused_into_x(
+        a_row,
+        _a_row_in_two_reductions_args(1),
+        helion.Config(block_sizes=[8], reduction_loops=[2]),
+    )
+    assert "<LOAD_INPUT_x>" in code
+    assert "helion_prefetch_code" in code
+    assert "import prefetch_code" not in code
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("renders compiled code, which ref mode does not build")
 def test_fused_loads_at_two_int_arguments_keep_failing_the_check() -> None:
     """The select as an expression does not blind the check of a fused
     prologue's load sites: loads at two different int arguments have two

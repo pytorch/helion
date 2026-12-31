@@ -1430,7 +1430,7 @@ class HostFunction:
         return ast_extension.create(
             ast.FunctionDef,
             name="call",
-            args=[],
+            args=ast_extension.create_arguments([]),
             body=statements,
             decorator_list=[],
             type_comment=None,
