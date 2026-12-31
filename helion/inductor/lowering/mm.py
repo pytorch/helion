@@ -23,6 +23,7 @@ from .. import config as helion_config
 from ..choices import HelionChoices
 from ..fx_passes.cat_reductions import STORAGE_OPS
 from ..fx_passes.cat_reductions import UNMARKED_VIEWS
+from .strided_inputs import AS_STRIDED
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -54,8 +55,8 @@ def _returns_alias(
 
 
 def _read_past(node: torch.fx.Node) -> bool:
-    """Whether something can read the storage behind `node`, a slice of the
-    padded product, past it into the pad: the graph's output, an op other
+    """Whether something can read the storage behind the slices of `node`, the
+    padded product, past them into the pad: the graph's output, an op other
     than ATen's or prims' (a custom or higher-order op), or one that addresses
     storage (an as_strided), reached through `node` or views of it."""
     views = [node]
@@ -130,7 +131,8 @@ def _zero_pad_source(
     """(source, pad, read_past) where operand `operand` (0: mat1, 1: mat2) of
     the aten.mm being lowered is a zero pad of only the end of its M (mat1) or
     N (mat2) by `pad` elements, as pad_mm writes it, mm(a, constant_pad_nd(b,
-    [0, 1]))[:, :197951], and every reader of the product slices the pad off;
+    [0, 1]))[:, :197951], and every reader of the product slices the pad off or is
+    an as_strided();
     read_past says whether something can read past the slices (_read_past()).
     The source must be a graph input or a value still live at the mm (not an
     in-graph view, such as a Linear's w.t(), that only the pad reads), not
@@ -161,8 +163,10 @@ def _zero_pad_source(
     if not isinstance(padded, (int, sympy.Integer)):
         return None  # a dynamic M or N, as static_layout() declines
     size = int(padded)
+    # (take_as_strided_of_values() leaves no slice ahead of an as_strided().)
     if not all(
-        _slices_keep(user, operand, size - pads[hi], size) for user in node.users
+        user.target in AS_STRIDED or _slices_keep(user, operand, size - pads[hi], size)
+        for user in node.users
     ):
         return None
     source = arg.args[0]
@@ -177,7 +181,7 @@ def _zero_pad_source(
     # read the source
     if not isinstance(tensor, ir.TensorBox) or _written_in_place(tensor):
         return None
-    return tensor, pads[hi], any(_read_past(user) for user in node.users)
+    return tensor, pads[hi], _read_past(node)
 
 
 def computed_in_kernel(node: ir.IRNode) -> bool:

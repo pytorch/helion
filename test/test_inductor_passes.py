@@ -586,6 +586,106 @@ def _strided_copy_fake(
     return x.new_empty(size)
 
 
+@torch.library.custom_op("helion_test::conjugate", mutates_args=())
+def _conjugate(x: torch.Tensor) -> torch.Tensor:
+    return x.clone().conj()
+
+
+@_conjugate.register_fake
+def _conjugate_fake(x: torch.Tensor) -> torch.Tensor:
+    return x.clone().conj()
+
+
+class TestStridedValues(TestCase):
+    def check(self, fn, *args, values, tracing_mode="fake", others=()):
+        """`values`: what the views are taken of behind the pass."""
+        gm = make_fx(fn, tracing_mode=tracing_mode)(*args)
+        post_grad.take_as_strided_of_values(gm.graph)
+        gm.graph.lint()
+        gm.recompile()
+        copies = gm.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.as_strided_copy.default
+        )
+        # Inductor does not give their input eager's strides.
+        self.assertEqual(copies, [])
+        views = gm.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.as_strided.default
+        )
+        self.assertEqual({str(view.args[0].target) for view in views}, values)
+        for inputs in (args, *others):
+            for got, want in zip(gm(*inputs), fn(*inputs), strict=True):
+                self.assertEqual(got.tolist(), want.tolist())
+                # A later as_strided() of the result counts in its strides.
+                self.assertEqual(got.stride(), want.stride())
+
+    def test_a_view_counts_from_the_start_of_the_value(self):
+        # A buffer with y[20:] alone, as Inductor would store it, has no y[1].
+        def fn(x):
+            y = x * 2
+            return [
+                y[20:].as_strided((4,), (3,), 1),
+                y[20:].as_strided((4,), (3,)),
+                y.split(8)[3][2:].as_strided((4,), (1,), 60),
+                y.view(4, 16).unbind(0)[2].as_strided((2, 3), (5, 2), 7),
+                y[:8].unsqueeze(1).expand(8, 3).as_strided((3,), (9,), 11),
+                torch.as_strided_copy(y[20:], (4,), (3,), 1),
+                torch.as_strided_copy(y, (3, 4), (1, 3), 1),
+            ]
+
+        self.check(fn, torch.arange(64.0), values={"aten.mul.Tensor"})
+
+    def test_views_with_other_elements_than_the_value(self):
+        # Their offsets count elements of 2, 4 or 8 bytes.
+        def fn(x, z):
+            y, w = x * 2, z * 2
+            return [
+                y[4:].view(torch.int32)[2:].as_strided((4,), (1,), 1),
+                y[4:].view(torch.int16).as_strided((4,), (3,), 1),
+                w.t()[1:].as_strided((4,), (1,), 0),
+                w.conj()[1:].as_strided((4,), (1,), 1),
+                w.conj().imag[1:].as_strided((4,), (2,), 1),
+                # The storage holds four pairs and a half.
+                torch.cat([y, y[:1]])[2:6].view(torch.int64).as_strided((4,), (1,), 0),
+            ]
+
+        x = torch.arange(8.0)
+        values = {"aten.mul.Tensor", "aten.view.dtype", "aten.cat.default"}
+        self.check(fn, x, (x + 1j).view(2, 4), values=values)
+
+    def test_a_value_that_is_a_conjugate_itself(self):
+        # Only an op outside of ATen computes one. Views of it as floats clear the bit.
+        def fn(x):
+            y = _conjugate(x)
+            return [
+                y[1:].as_strided((4,), (1,), 0),
+                y.real[1:].as_strided((4,), (2,), 0),
+                y.imag[1:].as_strided((4,), (2,), 1),
+            ]
+
+        x = torch.complex(torch.arange(8.0), torch.arange(1.0, 9.0))
+        values = {"helion_test.conjugate.default", "aten.view.dtype"}
+        self.check(fn, x, values=values)
+
+    def test_a_part_at_a_dynamic_offset(self):
+        def fn(x):
+            return [(x * 2)[x.size(0) // 2 :: 2].as_strided((8,), (1,))]
+
+        self.check(
+            fn,
+            torch.arange(64.0),
+            values={"aten.mul.Tensor"},
+            tracing_mode="symbolic",
+            others=[(torch.arange(80.0),), (torch.arange(20.0),)],
+        )
+
+    def test_a_part_of_an_input_stays(self):
+        # It has no buffer of its own.
+        def fn(x):
+            return [x[4:].as_strided((4,), (1,), 0)]
+
+        self.check(fn, torch.arange(8.0), values={"aten.slice.Tensor"})
+
+
 class TestReductionOrder(TestCase):
     def test_reduced_dims_in_memory_order(self):
         # The permutation that puts the reduced dims of the input in the order
