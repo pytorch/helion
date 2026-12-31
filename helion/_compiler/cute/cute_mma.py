@@ -10747,7 +10747,8 @@ def _tcgen05_swap_ab_skinny_admissible(
     row-reduction/scatter sinks, with logical row-major A (and K-major B for
     FP8), N multiple of 64, and K multiple of 64 (16-bit) or 128 (FP8). Fused
     epilogues, column-major outputs, and multi-output stores are admitted via
-    transposed views in ``store_epilogue.py``."""
+    transposed views in ``store_epilogue.py``. A staged epilogue is not: it
+    would reduce the rows of the swapped tile, which are the product's columns."""
     operands = candidate.operands
     if (
         operands.swapped
@@ -10776,6 +10777,7 @@ def _tcgen05_swap_ab_skinny_admissible(
         or not candidate.accumulates_into_acc
         or candidate.requires_accumulator_seed
         or bool(candidate.member_chains)
+        or candidate.staged_epilogue is not None
     ):
         return False
     is_fp8 = operands.lhs.mma_dtype == torch.float8_e4m3fn
