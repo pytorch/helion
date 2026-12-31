@@ -36,6 +36,7 @@ from helion._testing import DEVICE
 from helion._testing import RefEagerTestDisabled
 from helion._testing import TestCase
 from helion._testing import onlyBackends
+from helion._testing import skipIfLowVRAM
 from helion._testing import skipIfNotCUDA
 from helion._testing.cute_aux import rank_two_aux
 from helion._testing.cute_aux import two_residual_aux
@@ -55,6 +56,7 @@ from helion._testing.cute_dense_tcgen05 import residual_mm_into
 from helion._testing.cute_dense_tcgen05 import scale_bias_mm_into
 from helion._testing.cute_dense_tcgen05 import scaled_bmm_args
 from helion._testing.cute_dense_tcgen05 import scaled_bmm_into
+from helion._testing.cute_operand_prologue_kernels import k_gather_rows_a
 import helion.language as hl
 
 pytestmark = pytest.mark.skipif(
@@ -252,6 +254,74 @@ class TestCuteTcgen05FlatEdgeGpu(RefEagerTestDisabled, TestCase):
             expected = torch.full_like(rows, torch.nan)
             expected[:, start : start + n] = a.float() @ b.float()
             torch.testing.assert_close(rows, expected, rtol=0, atol=0, equal_nan=True)
+
+    @skipIfLowVRAM(required_bytes=8 * 1024**3)
+    def test_an_output_of_more_than_two_billion_elements(self) -> None:
+        # The threads store rows of 32641 elements, which TMA does not take. The
+        # last tile starts at element 2,155,872,768, or -2,139,094,528 in int32.
+        m, n, k = 66304, 32641, 64
+        a, b = (
+            torch.randint(-2, 3, shape, device=DEVICE, dtype=torch.int8).bfloat16()
+            for shape in ((m, k), (k, n))
+        )
+
+        def check(kernel: helion.Kernel, l2_grouping: int, *args: torch.Tensor) -> None:
+            config = helion.Config(
+                block_sizes=[256, 256, 64],
+                l2_groupings=[l2_grouping],
+                pid_type="persistent_interleaved",
+                tcgen05_cluster_m=2,
+            )
+            out = kernel._bind_isolated(args).compile_config(config)(*args)
+            for rows in (slice(0, 512), slice(m - 1024, m)):
+                expected = (a[rows].float() @ b.float()).bfloat16()
+                self.assertTrue(torch.equal(out[rows], expected))
+
+        for l2_grouping in (1, 32):
+            with self.subTest(l2_grouping=l2_grouping):
+                out = torch.zeros((m, n), device=DEVICE, dtype=torch.bfloat16)
+                check(_gemm_into, l2_grouping, a, b, out)
+                del out
+        # (no argument of _gemm shows the size of its output)
+        check(_gemm, 1, a, b)
+
+    def test_int64_indices_beside_what_is_int32(self) -> None:
+        """The number of an axis with one tile folds to cutlass.Int64(0), which CuTe DSL
+        4.9.0 takes for no coordinate of TMA. The last line that a warp prefetches is
+        clamped, and a row past the end of an index loads row 0."""
+
+        def randn(*size: int) -> torch.Tensor:
+            return torch.randn(size, device=DEVICE, dtype=torch.bfloat16)
+
+        index = torch.randint(0, 600, (300,), device=DEVICE, dtype=torch.int32)
+        x, w, z = randn(600, 256), randn(256, 256), randn(128, 768)
+        v = randn(2, 256, 256)
+        for tiles, pair, kernel, args, expected in (
+            ([256, 128, 64], "auto", _gemm, (x[:1], w), x[:1] @ w),
+            ([1, 256, 128, 64], "two", _bmm, (y := randn(2, 1, 256), v), y @ v),
+            ([512, 256, 64], "auto", _gemm, (y := randn(512, 256), w), y @ w),
+            # (one tile along K, whose lines the pair prefetches)
+            ([128, 128, 64], "two", _gemm, (y := randn(128, 1000).T, z), y @ z),
+            ([256, 256, 64], "auto", k_gather_rows_a, (x, index, w), x[index] @ w),
+        ):
+            with self.subTest(tiles=tiles):
+                wide = helion.kernel(
+                    kernel.fn,
+                    backend="cute",
+                    static_shapes=True,
+                    autotune_effort="none",
+                    index_dtype=torch.int64,
+                )
+                config = helion.Config(
+                    block_sizes=tiles,
+                    pid_type="persistent_interleaved",
+                    tcgen05_cluster_m=2,
+                    tcgen05_cta_group=pair,
+                )
+                bound = wide._bind_isolated(args)
+                self.assertIn("cutlass.Int64(tcgen05_", bound.to_code(config))
+                out = bound.compile_config(config)(*args)
+                torch.testing.assert_close(out, expected, rtol=1e-2, atol=1)
 
     def test_transposed_operands_and_fp16(self) -> None:
         a = torch.randn(1000, 1000, device=DEVICE, dtype=torch.bfloat16)

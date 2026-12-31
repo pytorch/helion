@@ -2965,6 +2965,107 @@ def test_a_persistent_auxiliary_store_stages_unaligned_rows() -> None:
     assert "tcgen05_staged_bounds" in code
 
 
+@pytest.mark.parametrize("l2_grouping", [1, 4])
+@pytest.mark.parametrize("cluster_m", [1, 2])
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+def test_a_persistent_tile_has_the_type_of_the_indices(
+    l2_grouping: int, cluster_m: int, index_dtype: torch.dtype
+) -> None:
+    """The scheduler counts in Int32. An output of more than 2**31 elements, whose
+    kernel has Int64 indices, needs the first element of a tile in Int64 too."""
+    kernel = helion.kernel(
+        bias_mm_into.fn,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+        index_dtype=index_dtype,
+    )
+    a, b, out = bf16_mm_args(4096, 515, 512)
+    config = helion.Config(
+        block_sizes=[128 * cluster_m, 128, 64],
+        l2_groupings=[l2_grouping],
+        pid_type="persistent_interleaved",
+        tcgen05_cluster_m=cluster_m,
+        tcgen05_ab_stages=2,
+    )
+    with gb300_target(), forbid_cuda_work():
+        bias = torch.empty(515, dtype=out.dtype)
+        code = kernel._bind_isolated((a, b, bias, out)).to_code(config)
+    tiles = re.findall(r"^ *virtual_pid = (.*)", code, re.MULTILINE)
+    assert tiles
+    wide = index_dtype == torch.int64
+    assert all(("cutlass.Int64(tcgen05_" in tile) == wide for tile in tiles), tiles
+
+
+@pytest.mark.parametrize(
+    ("rows", "settings", "index_dtype"),
+    [
+        (4096, {}, torch.int32),
+        (65536, {}, torch.int64),
+        (65536, {"index_dtype": torch.int32}, torch.int32),
+        # (such a kernel serves other sizes than those it is traced with)
+        (65536, {"static_shapes": False}, torch.int32),
+    ],
+)
+def test_the_indices_reach_an_output_that_the_kernel_creates(
+    rows: int, settings: dict[str, object], index_dtype: torch.dtype
+) -> None:
+    """65,536 x 50,257 elements, of which the small arguments tell nothing."""
+
+    def logits(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        out = torch.empty([x.size(0), w.size(1)], dtype=x.dtype, device=x.device)
+        for tile_m, tile_n in hl.tile(out.size()):
+            acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+            for tile_k in hl.tile(x.size(1)):
+                acc = torch.addmm(acc, x[tile_m, tile_k], w[tile_k, tile_n])
+            out[tile_m, tile_n] = acc.to(out.dtype)
+        return out
+
+    options = {"static_shapes": True, "autotune_effort": "none", **settings}
+    kernel = helion.kernel(logits, backend="cute", **options)
+    x = torch.empty(rows, 64, dtype=torch.bfloat16)
+    w = torch.empty(50257, 64, dtype=torch.bfloat16).T
+    with gb300_target(), forbid_cuda_work():
+        bound = kernel._bind_isolated((x, w))
+        assert bound.env.index_dtype == index_dtype
+        assert bound.to_code()
+
+
+def test_a_size_that_is_an_argument_does_not_choose_the_indices() -> None:
+    """The next call may ask for another number of columns."""
+
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def repeated(x: torch.Tensor, columns: int) -> torch.Tensor:
+        out = torch.empty([x.size(0), columns], dtype=x.dtype, device=x.device)
+        for tile_m, tile_n in hl.tile(out.size()):
+            out[tile_m, tile_n] = x[tile_m][:, None]
+        return out
+
+    x = torch.empty(65536, dtype=torch.bfloat16)
+    with gb300_target(), forbid_cuda_work():
+        bound = repeated._bind_isolated((x, 50257))
+    assert bound.env.index_dtype == torch.int32
+
+
+@pytest.mark.parametrize("columns", (64, 50257))
+def test_a_stride_that_is_an_argument_leaves_the_number_of_elements(
+    columns: int,
+) -> None:
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def outer(x: torch.Tensor, y: torch.Tensor, pitch: int) -> torch.Tensor:
+        shape = x.size(0), y.size(0)
+        out = torch.empty_strided(shape, (pitch, 1), dtype=x.dtype, device=x.device)
+        for tile_m, tile_n in hl.tile(shape):
+            out[tile_m, tile_n] = x[tile_m][:, None] * y[tile_n][None, :]
+        return out
+
+    x, y = (torch.empty(size, dtype=torch.bfloat16) for size in (65536, columns))
+    with gb300_target(), forbid_cuda_work():
+        bound = outer._bind_isolated((x, y, 50264))
+    wide = columns == 50257
+    assert bound.env.index_dtype == (torch.int64 if wide else torch.int32)
+
+
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _two_output_mm_into(
     a: torch.Tensor, b: torch.Tensor, out: torch.Tensor, out2: torch.Tensor

@@ -6139,6 +6139,14 @@ def _codegen_cute_store_tcgen05_tile(
             if tma_store or tcgen05_value.member_count > 1
             else tcgen05_bn
         )
+        tile_m, tile_n = static_tile_coord_m, static_tile_coord_n
+        if tma_store and CompileEnvironment.current().index_dtype == torch.int64:
+            # TMA takes Int32 coordinates. On an axis of one tile the number of the tile
+            # folds to a constant, and CuTe DSL 4.9.0 does not compile
+            #     cute.local_tile(tma_tensor, (256, 128), (cutlass.Int64(0), ...))
+            # (A store by threads keeps the type of the indices, as it multiplies the
+            # number by the length of a row, which can pass 2**31.)
+            tile_m, tile_n = f"cutlass.Int32({tile_m})", f"cutlass.Int32({tile_n})"
         epi_tile_expr = tcgen05_store_epi_tile_expr
         static_setup = [
             (
@@ -6245,7 +6253,7 @@ def _codegen_cute_store_tcgen05_tile(
                         (
                             f"{gmem_tile_3d} = cute.local_tile("
                             f"{gmem_tensor}, ({store_bm}, {store_bn}, 1, 1), "
-                            f"({tile_coord_m}, {tile_coord_n}, "
+                            f"({tile_m}, {tile_n}, "
                             f"cutlass.Int32({leading_indices[1]}), "
                             f"cutlass.Int32({leading_indices[0]})))"
                         ),
@@ -6259,7 +6267,7 @@ def _codegen_cute_store_tcgen05_tile(
                         (
                             f"{gmem_tile_3d} = cute.local_tile("
                             f"{gmem_tensor}, ({store_bm}, {store_bn}, 1), "
-                            f"({tile_coord_m}, {tile_coord_n}, "
+                            f"({tile_m}, {tile_n}, "
                             f"cutlass.Int32({leading_indices[0]})))"
                         ),
                         f"{gmem_tile} = {gmem_tile_3d}[(None, None, 0)]",
@@ -6275,12 +6283,12 @@ def _codegen_cute_store_tcgen05_tile(
             rg_gb = df.new_var("tcgen05_d_rg_gb")
             tile_setup.extend(
                 [
-                    f"{rg_rj} = ({tile_coord_m}) // cutlass.Int32({rg_n_gb})",
-                    f"{rg_gb} = ({tile_coord_m}) - {rg_rj} * cutlass.Int32({rg_n_gb})",
+                    f"{rg_rj} = ({tile_m}) // cutlass.Int32({rg_n_gb})",
+                    f"{rg_gb} = ({tile_m}) - {rg_rj} * cutlass.Int32({rg_n_gb})",
                     (
                         f"{gmem_tile_3d} = cute.local_tile("
                         f"{gmem_tensor}, ({store_bm}, {store_bn}, 1), "
-                        f"({rg_gb}, {tile_coord_n}, {rg_rj}))"
+                        f"({rg_gb}, {tile_n}, {rg_rj}))"
                     ),
                     f"{gmem_tile} = {gmem_tile_3d}[(None, None, 0)]",
                     f"{tcgc_base} = {tcgen05_thr_mma}.partition_C({gmem_tile})",
@@ -6302,7 +6310,7 @@ def _codegen_cute_store_tcgen05_tile(
             )
         if row_union is not None and row_union.schedule is not None and tma_store:
             local_gmem_tensor = f"{gmem_tensor}[None, None, 0]"
-            tile_coord = f"({static_tile_coord_n}, {static_tile_coord_m})"
+            tile_coord = f"({tile_n}, {tile_m})"
         elif (
             grouped_bounded_output_shift
             and gmem_tensor
@@ -6339,9 +6347,7 @@ def _codegen_cute_store_tcgen05_tile(
                 source_coord_n = grouped_tail_cta_tile_idx_n
             else:
                 source_coord_m = (
-                    grouped_tail_cta_tile_idx_m
-                    if dynamic_d_tensormap
-                    else static_tile_coord_m
+                    grouped_tail_cta_tile_idx_m if dynamic_d_tensormap else tile_m
                 )
                 source_coord_n = (
                     (
@@ -6351,7 +6357,7 @@ def _codegen_cute_store_tcgen05_tile(
                         else grouped_tail_cta_tile_idx_n
                     )
                     if dynamic_d_tensormap
-                    else static_tile_coord_n
+                    else tile_n
                 )
             if grouped_mn_immut_full_d and dynamic_d_tensormap:
                 assert grouped_immut_d_predicate is not None
@@ -6384,9 +6390,9 @@ def _codegen_cute_store_tcgen05_tile(
                     coord_n = source_coord_n
                 tile_coord = f"({coord_m}, {coord_n}, 0)"
         elif row_union is not None and row_union.schedule is not None:
-            tile_coord = f"({static_tile_coord_n}, {static_tile_coord_m})"
+            tile_coord = f"({tile_n}, {tile_m})"
         else:
-            tile_coord = f"({static_tile_coord_m}, {static_tile_coord_n})"
+            tile_coord = f"({tile_m}, {tile_n})"
         if segment_store and gmem_tensor == tensor_name:
             index_dtype = CompileEnvironment.current().index_type()
             tile_setup.extend(

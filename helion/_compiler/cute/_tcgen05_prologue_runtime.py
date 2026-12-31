@@ -167,18 +167,28 @@ def floordiv_nonneg(
     A power-of-two Python ``d`` is a right shift, another Python ``d`` the
     truncating ``arith.divsi`` (equal to the floor division when ``x >= 0``);
     anything else keeps the DSL's ``//``.
+
+    The result is the number of a tile. The offset of a tile can be Int64, its number is
+    Int32, as TMA's coordinates are. With an axis of one tile an Int64 number folds to a
+    constant::
+
+        gA_tma = cute.local_tile(tma_tensor_a, (256, 64), (cutlass.Int64(0), None))
+
+    and CuTe DSL 4.9.0 leaves an ``unrealized_conversion_cast`` that NVVM refuses.
     """
     if isinstance(x, int) or not isinstance(d, int):
         return cast("Any", x) // d
     numeric = cast("Any", x)
     if d == 1:
-        return numeric
-    if d & (d - 1) == 0:
-        return numeric >> (d.bit_length() - 1)
-    value = numeric.ir_value(loc=loc, ip=ip)
-    return type(numeric)(
-        arith.divsi(value, _const_like(d, value, loc=loc, ip=ip), loc=loc, ip=ip)
-    )
+        quotient = numeric
+    elif d & (d - 1) == 0:
+        quotient = numeric >> (d.bit_length() - 1)
+    else:
+        value = numeric.ir_value(loc=loc, ip=ip)
+        quotient = type(numeric)(
+            arith.divsi(value, _const_like(d, value, loc=loc, ip=ip), loc=loc, ip=ip)
+        )
+    return cutlass.Int32(quotient) if isinstance(quotient, cutlass.Int64) else quotient
 
 
 @dsl_user_op

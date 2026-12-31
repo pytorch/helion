@@ -1277,6 +1277,9 @@ class Backend(abc.ABC):
     # Automatic index width accounts for the strides seen by device code.
     # A launcher that always materializes contiguous inputs can opt out.
     indexes_strided_inputs: bool = True
+    # Whether a tensor of more than 2**31 elements that the kernel creates makes the
+    # automatic index width Int64. Triton refuses an access that Int32 cannot reach.
+    widens_for_created_tensors: bool = False
 
     def tile_index_dtype(
         self, index_dtype: torch.dtype, *, serial_device_lane: bool = False

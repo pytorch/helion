@@ -18,6 +18,7 @@ from typing import ClassVar
 from typing import cast
 
 import sympy
+import torch
 
 from .... import exc
 from ...ast_extension import create
@@ -86,8 +87,6 @@ from .scheduler_family import select_scheduler_family
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Sequence
-
-    import torch
 
     from ...inductor_lowering import CodegenState
     from ...program_id import PidDivisionExprs
@@ -619,6 +618,20 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         if not isinstance(state.device_function, DeviceFunction):
             return None
         return inline_floordiv_nonneg_expr, inline_mod_nonneg_expr
+
+    def grouped_count_dtype(self, group_size: int) -> str | None:
+        """The scheduler counts tiles in Int32. In a tensor of more than 2**31
+        elements the offset of a tile wraps there, as for row 65280 of 50257 columns:
+
+            tile_offset_0 = pid_0 * _BLOCK_SIZE_0
+            tcgen05_gC = cute.local_tile(out, (256, 256), (tile_offset_0 // 256, ..))
+
+        so the tiles have the type of the kernel's indices, as those of a flat grid.
+        """
+        env = CompileEnvironment.current()
+        if env.index_dtype == torch.int64:
+            return env.index_type()
+        return super().grouped_count_dtype(group_size)
 
     # One-shot TMA-load role setup split out of the body
     # (``_split_tcgen05_invariant_setup``): the role's prelude.  (A class

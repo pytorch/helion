@@ -977,6 +977,7 @@ def _merge_role_block(
             and [ast.unparse(stmt) for stmt in inner[-2:]] == advance
         ):
             raise _Refused("role loop is not a scheduler walk over virtual_pid")
+        virtual_pid = cast("ast.Assign", inner[0]).value
         root_bodies.append(
             [
                 cast("ast.stmt", _renamed(stmt, renames[root]))
@@ -986,7 +987,7 @@ def _merge_role_block(
             ]
         )
     loop: list[ast.stmt] = [
-        _unit_from(merged_tile, f"{work_name}.tile_idx[0]", cluster_m),
+        _unit_from(merged_tile, f"{work_name}.tile_idx[0]", cluster_m, virtual_pid),
         *_unit_decode(merged_tile, order, counts, root_bodies),
     ]
     loop.extend(ast.parse("\n".join(advance)).body)
@@ -1050,10 +1051,15 @@ def _split_unit_decode(
     return out
 
 
-def _unit_from(unit: str, coordinate: str, cluster_m: int) -> ast.stmt:
+def _unit_from(
+    unit: str, coordinate: str, cluster_m: int, virtual_pid: ast.expr
+) -> ast.stmt:
     """``unit = <scheduler M coordinate> >> log2(cluster_m)``: the merged work
     unit a role's tile scheduler (``tile_idx[0]``) or CLC mailbox (word 0)
-    names, over the merged problem ``(units * cluster_m, 1, 1)``."""
+    names, over the merged problem ``(units * cluster_m, 1, 1)``. It is as wide as
+    ``virtual_pid``, which a root's own launch makes of the scheduler's coordinates."""
+    if "cutlass.Int64(" in ast.unparse(virtual_pid):
+        coordinate = f"cutlass.Int64({coordinate})"
     shift = cluster_m.bit_length() - 1
     return ast.parse(
         f"{unit} = {coordinate}" + (f" >> cutlass.Int32({shift})" if shift else "")
@@ -1240,6 +1246,7 @@ def _merge_clc_role_block(
             and mailbox in ast.unparse(inner[0].value)
         ):
             raise _Refused("CLC role loop is not a mailbox walk over virtual_pid")
+        virtual_pid = cast("ast.Assign", inner[0]).value
         inners.append(
             [
                 cast("ast.stmt", _renamed(stmt, renames[root]))
@@ -1250,7 +1257,7 @@ def _merge_clc_role_block(
     if tail < 2 or _assigned_names(inners[0][-1]) != [valid]:
         raise _Refused("CLC role loop does not end with the next mailbox read")
     loop: list[ast.stmt] = [
-        _unit_from(merged_tile, f"{mailbox}[0]", cluster_m),
+        _unit_from(merged_tile, f"{mailbox}[0]", cluster_m, virtual_pid),
         *inners[0][:lead],
         *_unit_decode(
             merged_tile,
