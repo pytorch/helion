@@ -13,6 +13,7 @@ import tempfile
 import threading
 import types
 from typing import TYPE_CHECKING
+from typing import NamedTuple
 from typing import cast
 import unittest
 from unittest.mock import patch
@@ -54,7 +55,8 @@ class _TensorContainer:
 
 
 class _TensorSubclass(torch.Tensor):
-    pass
+    """A tensor the fast dispatch key does not take (it may answer for its
+    own metadata), while the full key does."""
 
 
 _RESET_SPECIALIZATION_USES_X = False
@@ -117,6 +119,43 @@ def _double(t: torch.Tensor) -> torch.Tensor:
 
 def _triple(t: torch.Tensor) -> torch.Tensor:
     return t * 3
+
+
+class _AddRow(NamedTuple):
+    """A callable argument that pickles (a lambda does not): the kernel
+    lifts ``fn``, whose closure the record's field fills."""
+
+    row: torch.Tensor
+
+    @property
+    def fn(self) -> Callable[..., torch.Tensor]:
+        row = self.row
+
+        def add_row(t: torch.Tensor, tile: object) -> torch.Tensor:
+            return t + row[tile]
+
+        return add_row
+
+    def __call__(self, t: torch.Tensor, tile: object) -> torch.Tensor:
+        return self.fn(t, tile)
+
+    @property
+    def __closure__(self) -> tuple[object, ...] | None:
+        return self.fn.__closure__
+
+
+def _make_apply_indexed() -> helion.Kernel:
+    @helion.kernel(
+        static_shapes=True,
+        config=helion.Config(block_sizes=[64]),
+    )
+    def apply_indexed(x: torch.Tensor, fn: Callable[..., torch.Tensor]) -> torch.Tensor:
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            out[tile] = fn(x[tile], tile)
+        return out
+
+    return apply_indexed
 
 
 def _make_apply() -> helion.Kernel:
@@ -192,7 +231,9 @@ def _make_dynamic_axpy() -> helion.Kernel:
 # (``test_nested_tensor_behind_the_front_goes_to_its_dispatch``).
 # From a file: a kernel is bound from its source.
 _NESTED_TENSOR_BEHIND_THE_FRONT = """
+import dataclasses
 import importlib
+from typing import NamedTuple
 
 import torch
 
@@ -261,6 +302,87 @@ for args in (
     (x8, [nested()], 2.0, 4),
 ):
     assert not of_x8._matches_args(args), args
+
+
+# A namedtuple or a dataclass argument has prepared calls as well.  A
+# nested tensor in a field of the record or beside it is a miss of such a
+# call's guard, as of any other (its element count, or the error of its
+# C++ check): tried in the front, in the back (whose walk reads no record)
+# or by a direct call of the binding, the call goes to its dispatch.
+class Row(NamedTuple):
+    y: torch.Tensor
+
+
+@dataclasses.dataclass
+class Box:
+    y: torch.Tensor
+
+
+@helion.kernel(static_shapes=False, config=helion.Config(block_sizes=[64]))
+def axpy_row(
+    x: torch.Tensor, ys: Row, alpha: float, k: hl.constexpr
+) -> torch.Tensor:
+    y = ys.y
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] + y[tile] * alpha * k
+    return out
+
+
+@helion.kernel(static_shapes=False, config=helion.Config(block_sizes=[64]))
+def axpy_box(
+    x: torch.Tensor, ys: Box, alpha: float, k: hl.constexpr
+) -> torch.Tensor:
+    y = ys.y
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] + y[tile] * alpha * k
+    return out
+
+
+for kernel, record in ((axpy_row, Row), (axpy_box, Box)):
+
+    def call_record(n, k):
+        x = torch.randn(n, device=DEVICE)
+        out = kernel(x, record(y[:n]), 2.0, k)
+        torch.testing.assert_close(out, x + y[:n] * 2.0 * k)
+        return x
+
+    def refused():
+        kept = kernel._prepared_calls
+        for args in (
+            (torch.randn(8, device=DEVICE), record(nested()), 2.0, 3),
+            (nested(), record(y[:8]), 2.0, 3),
+        ):
+            # (what a direct call of the binding asks its prepared call)
+            assert not of_x8.matches(kernel, args), args
+            try:
+                kernel(*args)
+            except RuntimeError as error:
+                assert "NestedTensorImpl" in str(error), error
+            else:
+                raise AssertionError("a nested tensor beside a record was accepted")
+        assert kernel._prepared_calls == kept
+
+    for k in (3, 4):
+        call_record(64, k)
+    x8 = call_record(8, 3)
+    # The prepared call of x8 is the first of the front.
+    of_x8 = kernel._prepared_call
+    assert of_x8 is kernel._prepared_front[0], kernel._prepared_calls
+    refused()
+    for n in (16, 24):
+        call_record(n, 4)
+    # And now the one of its hint in the back.
+    hint = kernel._prepared_hint((x8, record(y[:8]), 2.0, 3))
+    assert kernel._prepared_index[hint] == (of_x8,), kernel._prepared_calls
+    assert of_x8 in kernel._prepared_back, kernel._prepared_calls
+    refused()
+    # A call without one that the front refuses takes that prepared call.
+    x = torch.randn(8, device=DEVICE)
+    out = kernel(x, record(y[:8]), 2.0, 3)
+    torch.testing.assert_close(out, x + y[:8] * 2.0 * 3)
+    assert kernel._prepared_call is of_x8, kernel._prepared_calls
 
 
 # The hint None (no tensor at a position where the first prepared call had
@@ -684,6 +806,50 @@ class TestPreparedCall(RefEagerTestDisabled, TestCase):
                 out = bound(x, _triple)
             bind.assert_called()
             torch.testing.assert_close(out, x * 3)
+
+    def test_record_callable_argument_uses_prepared_calls(self) -> None:
+        """A namedtuple argument (here a callable one) repeats through the
+        prepared call of ``Kernel`` and of ``BoundKernel`` without binding,
+        and a field of another dtype binds again."""
+        apply = _make_apply_indexed()
+        x = torch.randn(64, device=DEVICE)
+        row = torch.randn(64, device=DEVICE)
+        args = (x, _AddRow(row))
+        torch.testing.assert_close(apply(*args), x + row)
+        torch.testing.assert_close(apply(*args), x + row)
+        self.assertIsNotNone(apply._prepared_call)  # type: ignore[attr-defined]
+        bound = apply.bind(args)
+        self.assertIs(apply._prepared_call.bound, bound)  # type: ignore[attr-defined]
+        torch.testing.assert_close(bound(*args), x + row)
+        if apply._has_specialization_extras:  # type: ignore[attr-defined]
+            self.assertIsNotNone(bound._direct_prepared_call)
+        other = torch.randn_like(x)
+        other_row = torch.randn_like(row)
+        with (
+            patch.object(
+                apply,
+                "_fast_dispatch_key_and_guards",
+                side_effect=AssertionError("prepared call rebuilt its dispatch key"),
+            ),
+            patch.object(
+                apply,
+                "bind",
+                side_effect=AssertionError("prepared call rebound the kernel"),
+            ),
+        ):
+            torch.testing.assert_close(
+                apply(other, _AddRow(other_row)), other + other_row
+            )
+            torch.testing.assert_close(
+                bound(other, _AddRow(other_row)), other + other_row
+            )
+        wide = torch.randn(64, device=DEVICE, dtype=torch.float64)
+        with patch.object(apply, "bind", wraps=apply.bind) as bind:
+            out = apply(x, _AddRow(wide))
+        bind.assert_called()
+        self.assertIsNot(apply.bind((x, _AddRow(wide))), bound)
+        torch.testing.assert_close(out, (x + wide).to(x.dtype))
+        torch.testing.assert_close(apply(*args), x + row)
 
     def test_bound_direct_call_guards_specialized_value_from_first_call(
         self,
@@ -2201,7 +2367,7 @@ class TestPreparedCall(RefEagerTestDisabled, TestCase):
             return out
 
         x = torch.randn(64, device=DEVICE)
-        y = torch.randn_like(x)
+        y = torch.randn_like(x).as_subclass(_TensorSubclass)
         args = (_TensorContainer(x), y)
         self.assertIsNone(add_container._fast_dispatch_key_and_guards(args))
         run_completed = False
@@ -2244,7 +2410,7 @@ class TestPreparedCall(RefEagerTestDisabled, TestCase):
         # Direct-call preparation catches exceptions after execution, so check
         # the record here rather than asserting inside the patched binder.
         self.assertFalse(any(bind_after_run))
-        torch.testing.assert_close(out, x + y)
+        torch.testing.assert_close(out.as_subclass(torch.Tensor), x + y)
 
     def test_distributed_state_change_rechecks_dispatch(self) -> None:
         add_one = _make_add_one()
@@ -2773,8 +2939,8 @@ class TestPreparedCall(RefEagerTestDisabled, TestCase):
     def test_nested_tensor_behind_the_front_goes_to_its_dispatch(self) -> None:
         """Exercise the prepared front, back and direct calls with nested
         tensors, including vmap wrappers retained after the transform and
-        arguments in a list. A regression can terminate the process, so run
-        these cases in a fresh interpreter."""
+        arguments in a list, a namedtuple or a dataclass. A regression can
+        terminate the process, so run these cases in a fresh interpreter."""
         with tempfile.TemporaryDirectory() as directory:
             script = Path(directory) / "nested_tensor_behind_the_front.py"
             script.write_text(_NESTED_TENSOR_BEHIND_THE_FRONT)

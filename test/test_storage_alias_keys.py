@@ -21,6 +21,7 @@ from helion._compat import gluon_api_available
 from helion._compiler.compile_environment import CompileEnvironment
 from helion._testing import DEVICE
 from helion._testing import cpu_render_target
+from helion._testing import onlyBackends
 from helion._testing import skipIfFn
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfRefEager
@@ -235,6 +236,121 @@ def test_a_view_in_a_named_tuple_binds() -> None:
     with cpu_render_target():
         bound = kernel.bind((scratch, _Source(scratch.view_as(scratch))))
         assert "tl.debug_barrier()" in bound.to_code(config)
+
+
+class _AddRow(NamedTuple):
+    """A callable record: the kernel lifts ``fn``, whose cell the field
+    fills."""
+
+    row: torch.Tensor
+
+    @property
+    def fn(self):
+        row = self.row
+
+        def add_row(t: torch.Tensor, tile: object) -> torch.Tensor:
+            return t + row[tile]
+
+        return add_row
+
+    def __call__(self, t: torch.Tensor, tile: object) -> torch.Tensor:
+        return self.fn(t, tile)
+
+    @property
+    def __closure__(self):
+        return self.fn.__closure__
+
+
+def _add_through_a_record(
+    x: torch.Tensor, y: torch.Tensor, epilogue: _AddRow
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = epilogue(x[tile] + y[tile], tile)
+    return out
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("ref-eager mode binds per call")
+def test_direct_calls_of_a_callable_record_kernel_go_to_the_cache() -> None:
+    # The fast key reads the fields of a record that the kernel calls, so
+    # the call registers no per-call guard for it.  That guard was a
+    # specialization extra, which sent the direct calls of every binding of
+    # the kernel through its cache.  They still go there: a call whose
+    # inputs alias otherwise than the binding's (here one tensor twice) runs
+    # the binding of its own partition, also a binding of the kernel that
+    # takes a plain function, and the binding's prepared call, which checks
+    # the partition, serves the repeats.
+    kernel = helion.kernel(_add_through_a_record, static_shapes=True)
+    x, y = torch.randn(64), torch.randn(64)
+    epilogue = _AddRow(torch.randn(64))
+
+    def plain(t: torch.Tensor, tile: object) -> torch.Tensor:
+        return t
+
+    with cpu_render_target():
+        for name, last in (("record", epilogue), ("function", plain)):
+            distinct = kernel.bind((x, y, last))
+            twice = kernel.bind((x, x, last))
+            assert distinct is not twice, name
+            assert distinct.env.call_input_records_keyed == (last is epilogue)
+            assert kernel._has_keyed_call_records
+            assert not any(
+                key.startswith("fragment_call_input:")
+                for key in distinct.env.runtime_input_specializations
+            )
+            # (in the place of each binding's compiled wrapper)
+            distinct._run = lambda *args: "distinct"
+            twice._run = lambda *args: "twice"
+            for _repeat in range(3):
+                assert distinct(x, y, last) == "distinct", name
+                assert distinct(x, x, last) == "twice", name
+            assert distinct._direct_prepared_call is not None, name
+        fresh = (torch.randn(64), torch.randn(64), _AddRow(torch.randn(64)))
+        distinct = kernel.bind((x, y, epilogue))
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            monkeypatch.setattr(kernel, "bind", None)
+            assert distinct(*fresh) == "distinct"
+        kernel.reset()
+        assert not kernel._has_keyed_call_records
+
+
+def _add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] + y[tile]
+    return out
+
+
+@skipIfRefEager("ref-eager mode binds per call")
+def test_a_direct_call_goes_to_the_binding_of_its_alias_partition() -> None:
+    # A binding is traced for the alias partition of its inputs (which are
+    # one tensor and, under Triton, which share storage: there the code
+    # orders a load behind the store that can overlap it).  Called directly
+    # with inputs of another partition it ran its own code, where the
+    # kernel has no specialization extras (plain tensors under Triton);
+    # docs/deployment_autotuning.md promises the binding of the call's own
+    # partition.  A call of the binding's partition asks no cache.
+    kernel = helion.kernel(_add, static_shapes=True)
+    x, y = torch.randn(64), torch.randn(64)
+    with cpu_render_target():
+        distinct = kernel.bind((x, y))
+        twice = kernel.bind((x, x))
+        assert distinct is not twice
+        distinct._run = lambda *args: "distinct"
+        twice._run = lambda *args: "twice"
+        assert distinct(x, x) == "twice"
+        assert twice(x, y) == "distinct"
+        if kernel._keys_storage_aliases:
+            view = kernel.bind((x, x.view_as(x)))
+            assert view is not distinct
+            view._run = lambda *args: "view"
+            assert distinct(y, y.view_as(y)) == "view"
+        if not kernel._has_specialization_extras:
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                monkeypatch.setattr(kernel, "bind", None)
+                assert distinct(torch.randn(64), torch.randn(64)) == "distinct"
+                assert twice(y, y) == "twice"
 
 
 @skipIfFn(

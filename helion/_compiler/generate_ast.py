@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import collections
 import contextlib
+import contextvars
 import dataclasses
 import logging
 import re
@@ -1780,6 +1781,154 @@ def _maybe_emit_compact_worklist_builder(codegen: GenerateAST) -> None:
     codegen.module_statements.append(statement_from_string(source))
 
 
+# Cleared while one export's source is generated: a module that whoever
+# loads it calls, with inputs of any dtype.  Whole-kernel generators that
+# call ``generate_ast`` again run inside the same scope.  (A binding that an
+# AOT cache holds to its export says so for good:
+# ``CompileEnvironment.input_dtypes_enforced``.)
+_HOST_NAMES_BOUND_DTYPES: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_HOST_NAMES_BOUND_DTYPES", default=True
+)
+
+
+@contextlib.contextmanager
+def host_expressions_as_written() -> Iterator[None]:
+    """Generate host code that computes what a binding fixes instead of
+    naming it (``_name_promoted_dtypes``).
+
+    For source that leaves the binding: a dependency-free export
+    (``OutputCodeOptions(allow_helion_deps=False)``) or a ``jax_fn`` module
+    is called by whoever loads it.  A binding's own module, and the source
+    ``to_code`` returns for it, are reached through its dispatch, which
+    checks the dtype of every tensor argument; the callable
+    ``compile_config`` returns is for the binding's input types only
+    (docs/deployment_autotuning.md).
+    """
+    token = _HOST_NAMES_BOUND_DTYPES.set(False)
+    try:
+        yield
+    finally:
+        _HOST_NAMES_BOUND_DTYPES.reset(token)
+
+
+def _reads_no_call(node: ast.expr) -> bool:
+    """Whether ``node`` is a name or a chain of attributes of one
+    (``x.dtype``, ``torch.promote_types``): an expression that runs
+    nothing."""
+    while isinstance(node, ast.Attribute):
+        node = node.value
+    return isinstance(node, ast.Name)
+
+
+def _bound_dtype(node: ast.expr) -> torch.dtype | None:
+    """The dtype ``node`` reads where it reads one that the binding fixes,
+    and runs nothing: the ``.dtype`` of a tensor the kernel was called with
+    (an argument, or a tensor in an argument's field), which every
+    specialization key holds and the prepared guard checks.  None for
+    anything else: a local name or a global need not hold a value that the
+    binding keys."""
+    from .type_info import TensorType
+
+    if (
+        isinstance(node, ast.Attribute)
+        and node.attr == "dtype"
+        and _reads_no_call(node)
+        and isinstance(value := node.value, ExtendedAST)
+        and isinstance(value_type := value._type_info, TensorType)
+        and value_type.origin.is_argument()
+    ):
+        return value_type.fake_value.dtype
+    return None
+
+
+def _name_promoted_dtypes(node: ast.AST, host: HostFunction) -> ast.AST:
+    """``node`` with every host call of ``torch.promote_types`` on the
+    binding's dtypes replaced by the dtype it returns for them, behind a
+    check that no torch function mode is active:
+    ``torch.float32 if not torch._C._is_torch_function_mode_enabled() else
+    torch.promote_types(x.dtype, y.dtype)``.
+
+    A binding's dtypes are fixed (every specialization key holds them), and
+    host code runs before every launch: the call costs about 0.3 us alone
+    and several times that between the other statements of a launch.  Only
+    a call that is spelled without a call (``torch.promote_types``, not
+    ``pick()(...)``) on dtypes the binding fixes is replaced
+    (``_bound_dtype``: ``x.dtype`` of an argument tensor): any
+    other call stays, with whatever its callee and operands do and
+    whatever they read at the time of the call.
+
+    A torch function mode sees the call and may answer it (PyTorch hands
+    ``torch.promote_types`` to the active modes), and no key of the binding
+    holds the modes of a call.  So the call stays for a launch under one
+    (the check is the one PyTorch itself makes before it asks the modes),
+    and the dtype that is named is the function's own answer for the bound
+    dtypes, taken here with the modes off: where the trace ran under a mode
+    that answered otherwise (or answered for a pair that the function
+    refuses), the two differ and the statement stays as written.
+
+    Nodes without such a call are returned as they are; the others are
+    rebuilt, so a node the generated code shares with the kernel's source is
+    not changed.
+    """
+    from .type_info import CallableType
+    from .type_info import LiteralType
+
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node, ExtendedAST)
+        and isinstance(type_info := node._type_info, LiteralType)
+        and type(type_info.value) is torch.dtype
+        and isinstance(func := node.func, ExtendedAST)
+        and isinstance(func._type_info, CallableType)
+        and func._type_info.value is torch.promote_types
+        and _reads_no_call(node.func)
+        and not node.keywords
+        and len(node.args) == 2
+        and (lhs := _bound_dtype(node.args[0])) is not None
+        and (rhs := _bound_dtype(node.args[1])) is not None
+    ):
+        try:
+            with torch._C.DisableTorchFunction():
+                promoted: torch.dtype | None = torch.promote_types(lhs, rhs)
+        except RuntimeError:
+            # A pair the function itself refuses (FP8 beside another type):
+            # only a mode can have answered the trace.
+            promoted = None
+        if promoted is type_info.value:
+            return expr_from_string(
+                f"({host.literal_expr(promoted)} "
+                "if not torch._C._is_torch_function_mode_enabled() else {call})",
+                call=node,
+            )
+    changed = False
+    fields: dict[str, object] = {}
+    for field, old in ast.iter_fields(node):
+        new: object = old
+        if isinstance(old, list):
+            new = [
+                _name_promoted_dtypes(item, host) if isinstance(item, ast.AST) else item
+                for item in old
+            ]
+            changed |= any(a is not b for a, b in zip(new, old, strict=True))
+        elif isinstance(old, ast.AST):
+            new = _name_promoted_dtypes(old, host)
+            changed |= new is not old
+        fields[field] = new
+    if not changed:
+        return node
+    rebuilt = (
+        cast("ast.AST", node.new(fields))
+        if isinstance(node, ExtendedAST)
+        else ast.copy_location(type(node)(**fields), node)
+    )
+    if getattr(node, HOST_SOURCE_CALL_ATTR, False):
+        # A call of the program's own keeps its mark, else a name of a
+        # builtin that the host function binds would be read as the builtin
+        # (``output_header.protect_kernel_names``).
+        setattr(rebuilt, HOST_SOURCE_CALL_ATTR, True)
+    return rebuilt
+
+
 def generate_ast(
     func: HostFunction,
     config: Config,
@@ -2089,6 +2238,13 @@ def _generate_ast(
                 codegen, func, final_host_statements
             )
             post_kernel_metadata_statements.extend(fill_kernels)
+            if env.input_dtypes_enforced and _HOST_NAMES_BOUND_DTYPES.get():
+                # Last: the backend's host passes find a statement by its
+                # source.
+                final_host_statements = [
+                    _name_promoted_dtypes(statement, func)
+                    for statement in final_host_statements
+                ]
 
             host_def = func.codegen_function_def(
                 final_host_statements,

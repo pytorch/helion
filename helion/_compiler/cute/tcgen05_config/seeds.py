@@ -2258,6 +2258,7 @@ def _paired_pipeline_seed_configs(
                                             }
                                         )
                                     )
+    seeds.extend(_one_wave_pair_half_k_twins(state, seeds))
     exchanges = _cluster_split_k_seed_exchanges(state, m=m, n=n, k=k)
     if exchanges:
         # The 128x128 pair over a 4-CTA cluster whose two pairs take the
@@ -2300,6 +2301,112 @@ def _paired_pipeline_seed_configs(
                 )
             )
     return seeds
+
+
+def _one_wave_pair_half_k_twins(
+    state: CuteTcgen05Config, pair_seeds: Sequence[Config]
+) -> list[Config]:
+    """The half-K twins of the 16-bit 256-row pair seeds whose grid is one
+    tile per CTA pair: the pair's deepest ring at half the K step, where it
+    holds at least twice the seed's stages, so no fewer bytes in flight
+    (``_one_wave_seed_configs`` has the study: a ring shallower than the K
+    loop streams its bytes once per load latency, and smaller stages
+    complete sooner).  The twin of a seed at the AB-only cap holds that
+    seed's bytes: six 64-deep stages become twelve 32-deep ones, 192 KiB
+    either way.  A seed that its pipeline proof holds below that cap (the
+    row-bias pair with the bias staged ahead of the accumulator wait: five
+    stages, 160 KiB) gets the same twelve-stage twin, 32 KiB more.
+
+    Only a pair that runs one K loop from cold operands gains. GB300, bf16,
+    kernel time behind an L2 flush in one process, the 256x256 pair at
+    64 x 6 stages against 32 x 12 / 32 x 10: 2048^3 (64 tiles, cuBLAS 13.10
+    us) 13.24 -> 13.15 / 13.10 us; 1024x4096x1024 with a row bias (64 tiles)
+    9.11 -> 9.00 / 8.93 us. Over more tiles than pairs the persistent walk's
+    64-deep ring already holds the next tile's k-blocks, and the twin loses:
+    4096x4096x512 with a row bias (256 tiles) 13.58 -> 14.00 / 13.80 us.
+
+    The explicit pair (``tcgen05_cta_group="two"``) proves its allocations
+    for 64-, 128- and 256-deep stages only, so the twin asks for the pair
+    the way the search's own samples do (``"auto"``: a 256-row tile on a
+    two-CTA cluster runs the paired instruction), at that surface's ring cap
+    (``smem.max_ab_stages_that_fit``: the depth the config layer clamps any
+    sample of the tile to, not the explicit pair's
+    ``_paired_pipeline_stage_limit``). It is the plain twin: an N pair per
+    cluster (``tcgen05_cluster_n=2``), the epilogue-issued aux ring and the
+    one-stage C ring's deeper AB ring keep their 64-deep seeds (unmeasured).
+    """
+    pipeline_facts = state.pipeline_smem_facts
+    extents = state.matmul_compile_time_static_extents
+    fragments = facts._matmul_block_fragments(state)
+    constraints = state.cluster_m2_search_constraints
+    if (
+        pipeline_facts is None
+        or pipeline_facts.input_dtype_bytes != 2
+        or extents is None
+        or any(value is None for value in extents)
+        or fragments is None
+        or constraints is None
+        or state.device_sm_count <= 0
+    ):
+        return []
+    m, n, k = cast("tuple[int, int, int]", extents)
+    pairs = state.device_sm_count // 2
+    # (the twin writes its K step back: no view where an axis is pinned)
+    views = [
+        (
+            dict(seed.config),
+            facts._matmul_config_view(state, dict(seed.config), writable=True),
+        )
+        for seed in pair_seeds
+    ]
+    # (a 128-deep seed's twin is the tile's 64-deep seed)
+    seeded_tiles = {
+        tuple(view[0][index] for index in view[1:])
+        for _config, view in views
+        if view is not None
+    }
+    twins: list[Config] = []
+    for config, view in views:
+        if (
+            view is None
+            or config.get("tcgen05_cluster_n", 1) != 1
+            or config.get(TCGEN05_SPLIT_K_CONFIG_KEY, 1) != 1
+            or config.get("tcgen05_c_stages", 2) != 2
+            or TCGEN05_AUX_LOAD_MODE_CONFIG_KEY in config
+        ):
+            continue
+        blocks, m_index, n_index, k_index = view
+        bm, bn, bk = (cast("int", blocks[i]) for i in (m_index, n_index, k_index))
+        half = bk // 2
+        stages = cast("int", config["tcgen05_ab_stages"])
+        if (
+            bm != TCGEN05_TWO_CTA_BLOCK_M
+            or (bm, bn, half) in seeded_tiles
+            or bk % 2
+            or k % bk
+            or not fragments[2].low <= half <= fragments[2].high
+            or not repair.cluster_m2_bk_is_valid(half, constraints)
+            or stages >= k // bk
+            or stages != smem._paired_pipeline_stage_limit(state, config)
+            or state.matmul_leading_work_multiplier * -(-m // bm) * -(-n // bn) > pairs
+        ):
+            continue
+        twin_stages = smem.max_ab_stages_that_fit(
+            state, bm=bm, bn=bn, bk=half, cluster_m=2
+        )
+        if twin_stages < 2 * stages:
+            continue
+        twin_blocks = list(blocks)
+        twin_blocks[k_index] = half
+        twin = {
+            **config,
+            "block_sizes": twin_blocks,
+            TCGEN05_CTA_GROUP_CONFIG_KEY: "auto",
+            "tcgen05_ab_stages": min(twin_stages, k // half),
+        }
+        if all(twin != other.config for other in twins):
+            twins.append(Config.from_dict(twin))
+    return twins
 
 
 def _persistent_n_edge_tile(
@@ -3740,6 +3847,22 @@ def _one_wave_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     1024^3 with a bias epilogue: the seeded 2-CTA 256x64x64 ring of 9
     runs 6.24 us vs 7.8 for the one-CTA 128x64x128 winner the unseeded
     search found (cuBLAS 5.6).
+
+    A ring that fits fewer stages than the K loop has k-blocks paces the
+    loop by its loads: over cold operands a stage takes ~0.9 us from issue
+    to data whatever its size, so the loop streams the ring's bytes once
+    per that latency.  Each such seed therefore gets a twin at half the K
+    step, at the deepest ring that fits there, where that is at least
+    twice the seed's stages (no fewer bytes in flight; not where a stage
+    cap cuts it short): the loads complete sooner and the MMAs start on
+    half a stage.  tf32 1024^3 (4-byte operands: the ring
+    of the 64-deep step holds 4 of 16 k-blocks), GB300, kernel time behind
+    an L2 flush in one process, cuBLAS (128x128x32) 8.08-8.14 us: one-CTA
+    128x64x64 x 4 8.38-8.45 us, 128x64x32 x 8 7.94-8.03; the 256x64 pair
+    8.30 -> 7.96.  The search does not get there from the 64-deep seed: it
+    samples the 32-deep tile at that seed's four stages (11.5 us) and
+    grows the ring one stage at a time (five 10.2, six 9.2), each worse
+    than the incumbent until the eighth.
     """
     extents = state.matmul_compile_time_static_extents
     fragments = facts._matmul_block_fragments(state)
@@ -3790,6 +3913,10 @@ def _one_wave_seed_configs(state: CuteTcgen05Config) -> list[Config]:
         state.aux_kernel_detected and not state.exact_shape_aux_kernel_detected
     )
     seeds: list[Config] = []
+    constraints = state.cluster_m2_search_constraints
+
+    def in_range(fragment: BlockSizeFragment, value: int) -> bool:
+        return fragment.low <= value <= fragment.high
 
     def emit(
         bm: int,
@@ -3799,53 +3926,80 @@ def _one_wave_seed_configs(state: CuteTcgen05Config) -> list[Config]:
         cta_group: str = "auto",
         ab_load_warps: int = 1,
     ) -> None:
-        block_sizes = facts._matmul_seed_block_sizes(state, bm=bm, bn=bn, bk=bk)
-        assert block_sizes is not None
-        seed_config: dict[str, Any] = {
-            "block_sizes": block_sizes,
-            "pid_type": "persistent_interleaved",
-            "tcgen05_cta_group": cta_group,
-            "tcgen05_cluster_m": cluster_m,
-            "tcgen05_cluster_n": cluster_n,
-            "tcgen05_ab_stages": 2,  # set below, from the ring that fits
-            "tcgen05_c_stages": 2,
-            "tcgen05_acc_stages": 2,
-            "l2_groupings": [1],
-            "tcgen05_l2_swizzle_size": 1,
-            "tcgen05_persistence_model": "static_persistent",
-            "tcgen05_strategy": "role_local_monolithic",
-            "tcgen05_layout_strategy": "default",
-            **dict.fromkeys(TCGEN05_LAYOUT_OVERRIDES_KEYS),
-        }
-        if ab_load_warps != 1:
-            seed_config[TCGEN05_WARP_SPEC_AB_LOAD_WARPS_KEY] = ab_load_warps
-        fit = (
-            smem.pair_ab_stage_fit(
-                state, seed_config, bm=bm, bn=bn, bk=bk, cluster_m=cluster_m
+        def seed_at(step: int) -> tuple[Config, int]:
+            """The seed at K step ``step`` and its ring's depth."""
+            block_sizes = facts._matmul_seed_block_sizes(state, bm=bm, bn=bn, bk=step)
+            assert block_sizes is not None
+            seed_config: dict[str, Any] = {
+                "block_sizes": block_sizes,
+                "pid_type": "persistent_interleaved",
+                "tcgen05_cta_group": cta_group,
+                "tcgen05_cluster_m": cluster_m,
+                "tcgen05_cluster_n": cluster_n,
+                "tcgen05_ab_stages": 2,  # set below, from the ring that fits
+                "tcgen05_c_stages": 2,
+                "tcgen05_acc_stages": 2,
+                "l2_groupings": [1],
+                "tcgen05_l2_swizzle_size": 1,
+                "tcgen05_persistence_model": "static_persistent",
+                "tcgen05_strategy": "role_local_monolithic",
+                "tcgen05_layout_strategy": "default",
+                **dict.fromkeys(TCGEN05_LAYOUT_OVERRIDES_KEYS),
+            }
+            if ab_load_warps != 1:
+                seed_config[TCGEN05_WARP_SPEC_AB_LOAD_WARPS_KEY] = ab_load_warps
+            fit = (
+                smem.pair_ab_stage_fit(
+                    state, seed_config, bm=bm, bn=bn, bk=step, cluster_m=cluster_m
+                )
+                if cta_group == "two"
+                # (beside the seed's own two-deep C ring: a stage more than
+                # the AB-only fit on the tf32 256x64x32 pair)
+                else smem.config_ab_stage_fit(
+                    state, seed_config, bm=bm, bn=bn, bk=step, cluster_m=cluster_m
+                )
             )
-            if cta_group == "two"
-            else smem.max_ab_stages_that_fit(
-                state, bm=bm, bn=bn, bk=bk, cluster_m=cluster_m
-            )
-        )
-        stages = max(1, min(k_blocks, fit if fit > 0 else 2))
-        seed_config["tcgen05_ab_stages"] = stages
-        if rowvec_aux_only and smem.rowvec_aux_stage_fits(
-            state,
-            bm=bm,
-            bn=bn,
-            bk=bk,
-            cluster_m=cluster_m,
-            ab_stages=stages,
-            c_stages=2,
-        ):
-            seed_config[TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY] = (
-                TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT
-            )
-        seeds.append(Config(**seed_config))
+            stages = max(1, min(-(-k // step), fit if fit > 0 else 2))
+            seed_config["tcgen05_ab_stages"] = stages
+            if rowvec_aux_only and smem.rowvec_aux_stage_fits(
+                state,
+                bm=bm,
+                bn=bn,
+                bk=step,
+                cluster_m=cluster_m,
+                ab_stages=stages,
+                c_stages=2,
+            ):
+                seed_config[TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY] = (
+                    TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT
+                )
+            return Config(**seed_config), stages
 
-    def in_range(fragment: BlockSizeFragment, value: int) -> bool:
-        return fragment.low <= value <= fragment.high
+        seed, stages = seed_at(bk)
+        seeds.append(seed)
+        # The twin at half the K step, for a ring shallower than the K loop
+        # (the docstring's study): whole K steps only, a step the K block and
+        # the pair admit, and a ring of no fewer bytes (the deepest that fits
+        # at the half step, at least twice the seed's stages).
+        half = bk // 2
+        if (
+            stages >= k_blocks
+            or k_tail
+            or bk % 2
+            or k % half
+            or not in_range(bk_fragment, half)
+            or (
+                cluster_m == 2
+                and (
+                    constraints is None
+                    or not repair.cluster_m2_bk_is_valid(half, constraints)
+                )
+            )
+        ):
+            return
+        twin, twin_stages = seed_at(half)
+        if twin_stages >= 2 * stages:
+            seeds.append(twin)
 
     one_cta: tuple[tuple[int, int], int, int] | None = None
     for bm in (128, 64):
@@ -3867,7 +4021,6 @@ def _one_wave_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                 one_cta = (key, bm, bn)
     if one_cta is not None:
         emit(one_cta[1], one_cta[2], 1, 1)
-    constraints = state.cluster_m2_search_constraints
     if (
         constraints is not None
         and (
@@ -4769,13 +4922,51 @@ def _plain_clc_seed_config(
     if state.epilogue_fanout_plans:
         seed_config[FANOUT_CONFIG_KEY] = "shared"
     if state.config_spec.supports_config_key("indexing"):
+        # (the search keeps a CLC sample only with this indexing:
+        # ``repair._is_validated_clc_persistence_search_candidate``)
         seed_config["indexing"] = [
             "tensor_descriptor"
         ] * state.config_spec.indexing.length
+    if state.aux_kernel_detected and facts._has_any_matmul_fact_edge_tile(
+        state, seed_config
+    ):
+        # An edge tile or a K tail under this K step: the search projects
+        # the aux epilogue onto its edge schedule
+        # (``repair._fix_aux_edge_search_config``).
+        return None
     launched = repair._standalone_clc_launched_clusters(state, seed_config)
     if launched is not None and launched > TCGEN05_CLC_MAX_GRID_CLUSTERS:
         return None
     return Config(**seed_config)
+
+
+def _long_n_sweep_clc_seed_config(
+    state: CuteTcgen05Config, seed: Config
+) -> Config | None:
+    """The twin of a plain CLC pair seed on the long N sweep's M-tile
+    grouping (``long_n_sweep_l2_grouping``); ``None`` where N is shorter.
+
+    The hardware scheduler hands tiles out in the grouped raster's order, so
+    the grouping decides a CLC schedule's L2 traffic as it does the static
+    sweep's. bf16 8192^3 + bias + relu on GB300 (32 N tiles), CLC 256x256
+    pairs: the search's short windows read 0.626 ms at grouping 4, 0.621 at
+    8, 0.615 at 32 and 0.610 at 64, and the final selection's sustained
+    windows 0.745 at 4 against 0.704 to 0.728 at 8, 32 and 64. A cold
+    search seeded at grouping 4 alone reached the larger groupings in one
+    run and kept a static schedule in the next (it measured no CLC pair
+    at another grouping); seeded at 32 as well, nine of its ten finalists
+    were CLC pairs.
+    """
+    extents = state.matmul_compile_time_static_extents
+    n = extents[1] if extents is not None else None
+    if not isinstance(n, int):
+        return None
+    grouping = long_n_sweep_l2_grouping(
+        -(-n // TCGEN05_TWO_CTA_BLOCK_N), short=TCGEN05_TWO_CTA_SEED_L2_GROUPING
+    )
+    if seed.config["l2_groupings"] == [grouping]:
+        return None
+    return Config.from_dict({**seed.config, "l2_groupings": [grouping]})
 
 
 def _fallback_cluster_seed_configs(
@@ -8992,6 +9183,9 @@ def _autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     plain_clc_seed = _plain_clc_seed_config(state)
     if plain_clc_seed is not None:
         seeds.append(plain_clc_seed)
+        long_sweep_clc_seed = _long_n_sweep_clc_seed_config(state, plain_clc_seed)
+        if long_sweep_clc_seed is not None:
+            seeds.append(long_sweep_clc_seed)
     plain_edge_seed = _plain_edge_seed_config(state)
     if plain_edge_seed is not None:
         seeds.extend(_plain_edge_pair128_seed_configs(state, plain_edge_seed))
@@ -9050,6 +9244,11 @@ def _autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                 deep_seed_config["tcgen05_c_stages"] = 2
                 deep_clc_seed = Config(**deep_seed_config)
                 seeds.append(deep_clc_seed)
+                long_sweep_deep_seed = _long_n_sweep_clc_seed_config(
+                    state, deep_clc_seed
+                )
+                if long_sweep_deep_seed is not None:
+                    seeds.append(long_sweep_deep_seed)
                 dense = state.dense_gemm_facts
                 if (
                     dense is not None

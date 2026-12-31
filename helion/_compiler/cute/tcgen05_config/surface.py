@@ -1491,8 +1491,8 @@ def _clc_persistence_search_enabled(state: CuteTcgen05Config) -> bool:
     """CLC (hardware tile-scheduler) persistence search gate, sm100+ only.
 
     Two validated families: the aux-TMA edge+K-tail family (its original
-    scope) and the plain full-tile cluster_m=2 family (see
-    ``_plain_clc_persistence_search_enabled``).
+    scope) and the full-tile cluster_m=2 family without a producer warp
+    (see ``_plain_clc_persistence_search_enabled``).
     """
     capability = state.config_spec.target_device_capability
     if capability is None:
@@ -1523,7 +1523,11 @@ def _plain_clc_persistence_search_enabled(state: CuteTcgen05Config) -> bool:
     outside the edge + K-tail family (``not constraints.allow_edge_k_tail_family``)
     also take plain CLC persistence so 2x2 fallback clusters and 512-row
     M-paired tiles can run dynamic CLC; dedicated C-input-warp and edge-K-tail
-    aux regimes keep their own aux-TMA/CLC path.
+    aux regimes keep their own aux-TMA/CLC path. A row bias and a relu
+    behind the accumulator change nothing about the schedule (GB300, bf16
+    8192^3, of Quack's dynamic-persistent GEMM, interleaved: the best static
+    pair schedule 0.985, the CLC pairs two cold searches selected 0.987 and
+    0.997; Quack's own static schedule is 2 to 3% behind its dynamic one).
 
     Batched GEMMs (a leading batch axis that only offsets each tile's TMA
     source) over whole 256x256 pair tiles take it too — both plain and

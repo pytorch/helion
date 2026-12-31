@@ -15752,8 +15752,11 @@ class TestCuteBackend(TestCase):
         bias = torch.empty(2048, device=DEVICE, dtype=torch.float16)
         # The paired-pipeline family (persistent_blocked; the allocation
         # proof covers the bias row) seeds every tile beside these; the
-        # static 2x2 family is the persistent_interleaved one.
-        seeds = [
+        # static 2x2 family is the persistent_interleaved one.  The row
+        # bias needs no producer warp, so the CLC 2x2 twin of the plain
+        # family's seed joins them on the 256-row pair (the M-paired
+        # 512-row tiles have their own seeds).
+        cluster_n2 = [
             seed.config
             for seed in cute_matmul_mma_epilogue.bind(
                 (x, y, bias)
@@ -15761,7 +15764,23 @@ class TestCuteBackend(TestCase):
             if seed.config.get("tcgen05_cluster_n") == 2
             and seed.config["pid_type"] != "persistent_blocked"
             and seed.config["block_sizes"][0] == 256
-            and seed.config.get("tcgen05_persistence_model", "static_persistent")
+        ]
+        clc = [
+            seed
+            for seed in cluster_n2
+            if seed.get("tcgen05_persistence_model") == "clc_persistent"
+        ]
+        self.assertEqual(
+            [
+                (seed["block_sizes"], seed["tcgen05_warp_spec_scheduler_warps"])
+                for seed in clc
+            ],
+            [([256, 256, 128], 1)],
+        )
+        seeds = [
+            seed
+            for seed in cluster_n2
+            if seed.get("tcgen05_persistence_model", "static_persistent")
             == "static_persistent"
         ]
         staged = sorted(
@@ -16259,6 +16278,8 @@ class TestCuteBackend(TestCase):
         y = torch.empty((4096, 2048), device=DEVICE, dtype=torch.float16)
         scale = torch.empty(2048, device=DEVICE, dtype=torch.float32)
         spec = cute_matmul_mma_epilogue_f32_rowvec_scale.bind((x, y, scale)).config_spec
+        # (the static 2x2 seeds: the CLC twin of the plain family's seed
+        # takes no row stage)
         seed_configs = [
             dict(seed.config)
             for seed in spec.autotune_seed_configs()

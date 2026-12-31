@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes as _standalone_ctypes
 import inspect
 import os as _standalone_os
 import shlex
@@ -306,6 +307,38 @@ _STANDALONE_CUDA_SUCCESS = _standalone_cuda_driver.CUresult.CUDA_SUCCESS
 _standalone_cu_ctx_get_current = _standalone_cuda_driver.cuCtxGetCurrent
 
 
+def _standalone_load_context_probe() -> Callable[[int], int] | None:
+    """The driver's ``cuCtxGetCurrent`` as a plain C call that takes the
+    address of a pointer, or None where libcuda does not load that way.  It
+    returns 0 and writes the calling thread's current context there, a null
+    pointer when the thread has none.  The bindings' ``cuCtxGetCurrent``
+    answers the same question through a result enum, a context handle and a
+    tuple built for every call: host time each launch pays, 0.5 to 1.8 us of
+    the 18 us a 1024^3 bf16 tcgen05 matmul call takes on a GB300 host."""
+    try:
+        # (``PyDLL``: the call does not block, so the GIL stays held)
+        probe = _standalone_ctypes.PyDLL("libcuda.so.1").cuCtxGetCurrent
+    except (OSError, AttributeError):
+        return None
+    probe.argtypes = (_standalone_ctypes.c_void_p,)
+    probe.restype = _standalone_ctypes.c_int
+    return probe
+
+
+class _StandaloneContextCell(_standalone_threading.local):
+    """Where the probe writes the calling thread's context.  A launch reads
+    the cell behind the call, and another thread's launch may probe in
+    between: each thread has a cell of its own."""
+
+    def __init__(self) -> None:
+        self.pointer = _standalone_ctypes.c_void_p()
+        self.address = _standalone_ctypes.addressof(self.pointer)
+
+
+_standalone_context_probe = _standalone_load_context_probe()
+_STANDALONE_CONTEXT_PROBE_CELL = _StandaloneContextCell()
+
+
 def _standalone_ensure_cuda_context() -> int:
     """Make the current device's primary CUDA context current on this thread,
     before every launch: the compiled host code of a launch that sets function
@@ -313,6 +346,16 @@ def _standalone_ensure_cuda_context() -> int:
     Returns the context that is current."""
     # Helion's own launcher runs this check too, and its
     # helion.runtime.cute.launcher._ensure_cuda_context says why.
+    probe = _standalone_context_probe
+    if probe is not None:
+        cell = _STANDALONE_CONTEXT_PROBE_CELL
+        if not probe(cell.address):
+            handle = cell.pointer.value
+            if handle:
+                # A context is current.  A null handle (none is current) and
+                # any other status (a driver that is not initialized) leave
+                # the answer to the bindings below.
+                return handle
     success = _STANDALONE_CUDA_SUCCESS
     error, context = _standalone_cu_ctx_get_current()
     # (None comes with an error.)

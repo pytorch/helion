@@ -3,18 +3,22 @@ from __future__ import annotations
 from pathlib import Path
 import re
 import tempfile
+from typing import TYPE_CHECKING
 import unittest
 
 import pytest
 import torch
 from torch._inductor import config as inductor_config
+from torch.overrides import TorchFunctionMode
 
 import helion
 from helion import exc
+from helion._compiler.generate_ast import host_expressions_as_written
 from helion._testing import DEVICE
 from helion._testing import RefEagerTestBase
 from helion._testing import RefEagerTestDisabled
 from helion._testing import TestCase
+from helion._testing import _bound_test_config
 from helion._testing import code_and_output
 from helion._testing import import_path
 from helion._testing import onlyBackends
@@ -26,7 +30,11 @@ from helion._testing.cute_codegen import cpu_target
 from helion._testing.triton_codegen import interpret_triton_selection
 from helion._testing.tunable_fragments import load_host_function
 import helion.language as hl
+from helion.runtime.kernel import OutputCodeOptions
 from helion.runtime.settings import _get_backend
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 datadir = Path(__file__).parent / "data"
 basic_kernels = import_path(datadir / "basic_kernels.py")
@@ -1300,6 +1308,127 @@ class TestGenerateAst(RefEagerTestBase, TestCase):
         )
         self.assertIn("x.device", code)
         torch.testing.assert_close(result, args[0])
+
+    @skipIfRefEager("Codegen inspection not applicable in ref eager mode")
+    def test_promote_types_of_bound_dtypes_is_a_literal(self):
+        """A binding's dtypes are fixed, so its host code names what
+        ``torch.promote_types`` returns for them instead of computing it
+        before every launch under no torch function mode; another pair of
+        dtypes is another binding.  An
+        export, which whoever loads it may call with other dtypes, keeps the
+        call.  So does a call on anything but the dtypes the binding fixes."""
+
+        @helion.kernel
+        def promoted(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            out = torch.empty(
+                x.size(), dtype=torch.promote_types(x.dtype, y.dtype), device=x.device
+            )
+            for tile in hl.tile(out.size()):
+                out[tile] = x[tile] + y[tile]
+            return out
+
+        @helion.kernel
+        def promoted_behind_a_call(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            out = torch.empty(
+                x.size(),
+                dtype=torch.promote_types(x.clone().dtype, y.dtype),
+                device=x.device,
+            )
+            for tile in hl.tile(out.size()):
+                out[tile] = x[tile] + y[tile]
+            return out
+
+        @helion.kernel
+        def promoted_from_a_local(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            wide = y.dtype
+            out = torch.empty(
+                x.size(), dtype=torch.promote_types(x.dtype, wide), device=x.device
+            )
+            for tile in hl.tile(out.size()):
+                out[tile] = x[tile] + y[tile]
+            return out
+
+        @helion.kernel
+        def promoted_with_a_constant(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            out = torch.empty(
+                x.size(),
+                dtype=torch.promote_types(x.dtype, torch.float32),
+                device=x.device,
+            )
+            for tile in hl.tile(out.size()):
+                out[tile] = x[tile] + y[tile]
+            return out
+
+        def host_line(code: str) -> str:
+            host = [
+                line
+                for line in code.splitlines()
+                if "torch.empty(" in line and not line.lstrip().startswith("#")
+            ]
+            self.assertEqual(len(host), 1)
+            return host[0]
+
+        call = "dtype=torch.promote_types(x.dtype, y.dtype)"
+        for x_dtype, y_dtype, expected in (
+            (torch.float16, torch.float32, "torch.float32"),
+            (torch.float32, torch.float64, "torch.float64"),
+        ):
+            with self.subTest(x_dtype=x_dtype, y_dtype=y_dtype):
+                args = (
+                    torch.randn([512], device=DEVICE, dtype=x_dtype),
+                    torch.randn([512], device=DEVICE, dtype=y_dtype),
+                )
+                code, result = code_and_output(promoted, args, block_size=128)
+                # (the call stays for a launch under a torch function mode:
+                # ``TestPromotedDtypeUnderFunctionModes``)
+                self.assertIn(
+                    f"dtype={expected} if not "
+                    "torch._C._is_torch_function_mode_enabled() "
+                    "else torch.promote_types(x.dtype, y.dtype),",
+                    host_line(code),
+                )
+                self.assertEqual(result.dtype, torch.promote_types(x_dtype, y_dtype))
+                torch.testing.assert_close(
+                    result, args[0].to(result.dtype) + args[1].to(result.dtype)
+                )
+                # the source of an export keeps the kernel's expression
+                bound = promoted.bind(args)
+                config = _bound_test_config(bound, block_size=128)
+                with host_expressions_as_written():
+                    self.assertIn(call, host_line(bound.to_code(config)))
+                # so does every source of a binding that an AOT cache holds
+                # to its export, whose dispatcher checks no dtype
+                held = promoted._bind_isolated(args)
+                held.env.input_dtypes_enforced = False
+                self.assertIn(call, host_line(held.to_code(config)))
+                if _get_backend() == "triton":
+                    standalone = bound.to_code(
+                        config, options=OutputCodeOptions(allow_helion_deps=False)
+                    )
+                    self.assertIn(f"out = torch.empty(x.size(), {call}", standalone)
+
+        args = (
+            torch.randn([512], device=DEVICE, dtype=torch.float16),
+            torch.randn([512], device=DEVICE, dtype=torch.float32),
+        )
+        for kernel, expected in (
+            # an operand that calls something, and one that is a local name
+            # (whose value need not be one the binding keys), keep the call
+            (
+                promoted_behind_a_call,
+                "dtype=torch.promote_types(x.clone().dtype, y.dtype)",
+            ),
+            (promoted_from_a_local, "dtype=torch.promote_types(x.dtype, wide)"),
+            # only an argument tensor's dtype is read as fixed
+            (
+                promoted_with_a_constant,
+                "dtype=torch.promote_types(x.dtype, torch.float32)",
+            ),
+        ):
+            with self.subTest(kernel=kernel.name):
+                code, result = code_and_output(kernel, args, block_size=128)
+                self.assertIn(expected, host_line(code))
+                self.assertEqual(result.dtype, torch.float32)
 
     @skipIfRefEager("Codegen inspection not applicable in ref eager mode")
     def test_torch_empty_with_device_no_duplicate(self):
@@ -2611,6 +2740,154 @@ class TestItemThatAStaticIndexSelects(RefEagerTestDisabled, TestCase):
                 ),
             ):
                 cpu_bind(helion.kernel(fn, static_shapes=True), (x, form))
+
+
+def _promoted_sum(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    out = torch.empty(
+        x.size(), dtype=torch.promote_types(x.dtype, y.dtype), device=x.device
+    )
+    for tile in hl.tile(out.size()):
+        out[tile] = x[tile] + y[tile]
+    return out
+
+
+def _promoted_copy(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    out = torch.empty(
+        y.size(), dtype=torch.promote_types(x.dtype, y.dtype), device=y.device
+    )
+    for tile in hl.tile(out.size()):
+        out[tile] = y[tile]
+    return out
+
+
+class _WidePromotion(TorchFunctionMode):
+    """Answers ``torch.promote_types`` with float64 and passes every other
+    call on."""
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        if func is torch.promote_types:
+            return torch.float64
+        return func(*args, **(kwargs or {}))
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["triton", "cute"])
+class TestPromotedDtypeUnderFunctionModes(RefEagerTestDisabled, TestCase):
+    """Host code names the dtype that ``torch.promote_types`` returns for
+    the binding's dtypes (``generate_ast._name_promoted_dtypes``).  PyTorch
+    hands that call to the active torch function modes, and no key of a
+    binding holds them, so the name stands for the function's own answer
+    and for a launch under no mode alone.  Naming the dtype outright took
+    the call from a mode at the launch, and named a mode's answer at the
+    trace for the launches under none."""
+
+    def _host_dtype(
+        self,
+        fn: Callable[..., torch.Tensor] = _promoted_sum,
+        x_dtype: torch.dtype = torch.float16,
+        *,
+        traced_under: TorchFunctionMode | None = None,
+    ) -> str:
+        """The ``dtype=`` expression of the kernel's host statement."""
+        x = torch.empty(8, dtype=x_dtype)
+        y = torch.empty(8, dtype=torch.float32)
+        with cpu_target():
+            if traced_under is None:
+                bound = cpu_bind(helion.kernel(fn), (x, y))
+            else:
+                with traced_under:
+                    bound = cpu_bind(helion.kernel(fn), (x, y))
+            code = bound.to_code(bound.config_spec.default_config())
+        (line,) = [
+            line
+            for line in code.splitlines()
+            if "torch.empty(" in line and not line.lstrip().startswith("#")
+        ]
+        match = re.fullmatch(
+            r"\s*out = torch\.empty\(\w\.size\(\), dtype=(.*), device=\w\.device\)",
+            line,
+        )
+        assert match is not None, line
+        return match.group(1)
+
+    def test_a_mode_at_the_launch_answers_the_call(self):
+        dtype = self._host_dtype()
+        self.assertEqual(
+            dtype,
+            "torch.float32 if not torch._C._is_torch_function_mode_enabled() "
+            "else torch.promote_types(x.dtype, y.dtype)",
+        )
+        names = {
+            "torch": torch,
+            "x": torch.empty(8, dtype=torch.float16),
+            "y": torch.empty(8, dtype=torch.float32),
+        }
+        self.assertIs(eval(dtype, names), torch.float32)
+        with _WidePromotion():
+            self.assertIs(eval(dtype, names), torch.float64)
+        # a stock ``torch.device`` context is a function mode too: the call
+        # runs, and returns what the name says
+        with torch.device("cpu"):
+            self.assertIs(eval(dtype, names), torch.float32)
+
+    def test_a_call_of_the_programs_own_around_the_name_stays_its_own(self):
+        """A host function may bind the name of a builtin (``min = ...``)
+        and call it around a promotion that is named.  The rebuilt call
+        stays the program's: without its mark the name would be read as
+        the builtin (``_host_builtins.min``), and ``min`` of these arguments
+        raises.  The call that names its ``device`` stays under the name;
+        the wrapper hands the other one to ``_helion_factory_call``, which
+        calls the name it is given."""
+
+        def shadowed(x: torch.Tensor, y: torch.Tensor) -> tuple[torch.Tensor, int]:
+            min = abs  # noqa: A001
+            low = min(
+                -4 if torch.promote_types(x.dtype, y.dtype) == torch.float32 else -5
+            )
+            min = torch.empty  # noqa: A001
+            out = min(
+                x.size(),
+                dtype=torch.promote_types(x.dtype, y.dtype),
+                device=x.device,
+            )
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile] + y[tile]
+            return out, low
+
+        x = torch.empty(8, dtype=torch.float16)
+        y = torch.empty(8, dtype=torch.float32)
+        with cpu_target():
+            bound = cpu_bind(helion.kernel(shadowed), (x, y))
+            code = bound.to_code(bound.config_spec.default_config())
+        named = (
+            "torch.float32 if not torch._C._is_torch_function_mode_enabled() "
+            "else torch.promote_types(x.dtype, y.dtype)"
+        )
+        self.assertIn(
+            f"low = _helion_factory_call(min, -4 if ({named}) == torch.float32 else -5)",
+            code,
+        )
+        self.assertIn(f"min(x.size(), dtype={named}, device=x.device)", code)
+        self.assertNotIn("_host_builtins.min(", code)
+
+    def test_a_trace_under_a_mode_that_answers_otherwise_keeps_the_call(self):
+        self.assertEqual(
+            self._host_dtype(traced_under=_WidePromotion()),
+            "torch.promote_types(x.dtype, y.dtype)",
+        )
+
+    def test_a_mode_that_answers_for_a_pair_the_function_refuses_keeps_the_call(self):
+        """``torch.promote_types`` raises for FP8 beside another type, so
+        only a mode can have typed such a call: the kernel renders with the
+        statement as written."""
+        with self.assertRaisesRegex(RuntimeError, "Float8"):
+            torch.promote_types(torch.float8_e4m3fn, torch.float32)
+        self.assertEqual(
+            self._host_dtype(
+                _promoted_copy, torch.float8_e4m3fn, traced_under=_WidePromotion()
+            ),
+            "torch.promote_types(x.dtype, y.dtype)",
+        )
 
 
 if __name__ == "__main__":

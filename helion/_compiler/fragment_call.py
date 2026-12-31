@@ -42,12 +42,18 @@ class _FragmentCallIdentity:
         return "_FragmentCallIdentity()"
 
 
+def _is_record(value: object) -> bool:
+    """Whether ``value`` is a dataclass instance or a namedtuple."""
+    return (dataclasses.is_dataclass(value) and not isinstance(value, type)) or (
+        isinstance(value, tuple) and hasattr(type(value), "__match_args__")
+    )
+
+
 def _has_fragment_call_children(value: object) -> bool:
     return (
         type(value) in (tuple, list, dict, frozenset)
         or isinstance(value, (types.FunctionType, types.MethodType))
-        or (dataclasses.is_dataclass(value) and not isinstance(value, type))
-        or (isinstance(value, tuple) and hasattr(type(value), "__match_args__"))
+        or _is_record(value)
     )
 
 
@@ -226,14 +232,20 @@ def guard_fragment_call_input(origin: Origin) -> None:
     fragments, has_constexpr = _fragment_call_inputs((value,))
     if not fragments and not has_constexpr:
         constexpr = origin.name in HostFunction.current().constexpr_args
-        if not constexpr and type(value) in (types.FunctionType, tuple, list, dict):
+        if not constexpr and (
+            type(value) in (types.FunctionType, tuple, list, dict) or _is_record(value)
+        ):
             # The ordinary recursive key re-reads supported container entries,
-            # callable defaults and cells. A later fragment changes that key;
-            # opaque defaults, custom records and empty cells still need a guard.
+            # the fields of a namedtuple or dataclass, callable defaults and
+            # cells. A later fragment changes that key; opaque defaults, a
+            # record field the key cannot read and empty cells still need a
+            # guard.
             # Import locally: runtime.kernel imports TypeInfo during startup.
             from ..runtime.kernel import _nested_fast_dispatch_key
 
             if _nested_fast_dispatch_key(value) is not None:
+                if _nested_fast_dispatch_key(value, records=False) is None:
+                    env.call_input_records_keyed = True
                 return
         elif type(value) is types.FunctionType:
             if constexpr:

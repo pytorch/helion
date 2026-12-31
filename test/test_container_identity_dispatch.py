@@ -162,9 +162,7 @@ def _holder_identity(x, left, right):
 def test_holder_identity_preserves_aliases_in_fresh_cached_and_direct_calls(holder):
     left, right = holder(4), holder(4)
     x = torch.empty(17)
-    _assert_reused_routes(
-        _holder_identity.fn, (x, left, left), (x, left, right), require_prepared=False
-    )
+    _assert_reused_routes(_holder_identity.fn, (x, left, left), (x, left, right))
 
 
 @onlyBackends(["triton", "cute"])

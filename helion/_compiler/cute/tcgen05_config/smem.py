@@ -34,6 +34,7 @@ from ..pipeline_smem import prologue_mbar_smem_bytes
 from ..pipeline_smem import prologue_stage_and_align_smem_bytes
 from ..pipeline_smem import side_k_extra_smem_bytes
 from ..pipeline_smem import tcgen05_priced_epilogue_tile
+from ..split_k_workspace_config import WORKSPACE_KEY
 from ..strategies import TCGEN05_LAYOUT_OVERRIDES_KEYS
 from ..strategies import TCGEN05_LAYOUT_STRATEGY_CONFIG_KEY
 from ..strategies import TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY
@@ -96,8 +97,10 @@ from ..tcgen05_constants import TCGEN05_SMEM_ALLOWANCE_SCHED_STAGES
 from ..tcgen05_constants import TCGEN05_SMEM_ROW_STAGE_CHUNK_BYTES
 from ..tcgen05_constants import TCGEN05_SMEM_SCHED_MAILBOX_STAGE_BYTES
 from ..tcgen05_constants import TCGEN05_SMEM_SMALL_ALLOCATION_ALLOWANCE_BYTES
+from ..tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_OUTPUT
+from ..tcgen05_constants import TCGEN05_SWAP_AB_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_M
 from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_N
 from ..tcgen05_constants import TCGEN05_TWO_CTA_SEED_PID_TYPE
@@ -3101,6 +3104,169 @@ def pair_ab_stage_fit(
             config.get(TCGEN05_A_SOURCE_CONFIG_KEY) == TCGEN05_A_SOURCE_TMEM
         ),
     )
+
+
+def _arena_prices_plain_config(
+    state: CuteTcgen05Config, config: Mapping[str, object]
+) -> bool:
+    """Whether ``config`` is a kernel whose whole SMEM arena the
+    DEFAULT-layout model prices from the config alone
+    (``default_layout_smem_bytes``, exact for the measured plain kernels):
+    one GEMM without an auxiliary operand, storing one output through the
+    TMA store's C ring on the plan's own epilogue tile. A direct store, an
+    explicit epilogue tile, a K split, the grouped and aligned-N families
+    and a materialized chain allocate otherwise or are priced elsewhere.
+    So do the forms the model was not measured on: a members loop and a
+    dual-B product (stacked tiles, ``stacked_bn``, and their own epilogue
+    buffers), a swapped product, sequential K parts, a widened tile
+    (``tcgen05/tile_factor.py``), reduction sinks and staged epilogues, a
+    one-stage C ring, whose last tile ``cute_mma`` may stage in the
+    drained A ring (``tcgen05_last_tile_staging``), and an operand prologue
+    or a side K-reduction, whose raw stages, barriers and statistics
+    ``max_ab_stages_that_fit`` prices."""
+    constraints = state.ab_stages_three_search_constraints
+    return (
+        constraints is not None
+        and constraints.output_stores == 1
+        and not state.aux_kernel_detected
+        and not state.prologue_active
+        and not state.materialized_matmul_block_ids
+        and state.member_count <= 1
+        and state.dual_b_count <= 1
+        and not state.swap_ab
+        and config.get(TCGEN05_SWAP_AB_CONFIG_KEY) is not True
+        and state.k_parts_count <= 1
+        and state.tile_factor is None
+        and not state.has_col_reduction_sink
+        and not state.staged_epilogue
+        and config.get("tcgen05_c_stages", 2) != 1
+        and config.get(
+            TCGEN05_LAYOUT_STRATEGY_CONFIG_KEY, Tcgen05LayoutStrategy.DEFAULT.value
+        )
+        == Tcgen05LayoutStrategy.DEFAULT.value
+        and all(config.get(key) is None for key in TCGEN05_LAYOUT_OVERRIDES_KEYS)
+        and config.get(TCGEN05_C_STORE_MODE_CONFIG_KEY, TCGEN05_C_STORE_MODE_NORMAL)
+        == TCGEN05_C_STORE_MODE_NORMAL
+        and config.get(TCGEN05_SPLIT_K_CONFIG_KEY, 1) == 1
+        and not config.get(WORKSPACE_KEY)
+        and not config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
+        and not config.get(TILE_N_KEY)
+    )
+
+
+def _renders_requested_cluster(
+    state: CuteTcgen05Config, *, bm: int, cluster_m: int
+) -> bool:
+    """Whether codegen keeps ``cluster_m`` CTAs on a ``bm``-row tile.
+
+    It renders one CTA for a tile under 128 rows and, off the CtaGroup.TWO
+    pair, for a cluster that M holds too few tiles for (``cute_mma``'s
+    cluster demotion); a stage of that CTA holds the whole operand tile,
+    twice the bytes the cluster's price assumes.  The pair's exemption is
+    not read here: a ring priced at half the bytes is not deepened on a tile
+    that can render with all of them.
+    """
+    if cluster_m <= 1:
+        return True
+    return bm >= 128 and all(
+        fact.static_m is not None and fact.static_m // bm >= cluster_m
+        for fact in state.config_spec.matmul_facts
+    )
+
+
+def config_ab_stage_fit(
+    state: CuteTcgen05Config,
+    config: Mapping[str, object],
+    *,
+    bm: int,
+    bn: int,
+    bk: int,
+    cluster_m: int,
+    cluster_n: int = 1,
+    a_source_tmem: bool = False,
+    split_k_cluster_splits: int = 1,
+) -> int:
+    """Deepest AB ring of ``config``'s tile where no pipeline proof applies:
+    the AB-only fit (``max_ab_stages_that_fit``, which reads ``cluster_n``,
+    ``a_source_tmem`` and ``split_k_cluster_splits`` for a kernel with an
+    operand prologue), and for a plain kernel
+    (``_arena_prices_plain_config``) every deeper ring the modelled arena
+    still holds beside the config's own C ring (``_config_arena_fits``),
+    on a tile that renders with the cluster it is priced at
+    (``_renders_requested_cluster``): one CTA or the CTA pair that runs
+    the pair MMA (``facts._config_is_two_cta_mma``; a two-CTA cluster off
+    it, such as a 16-bit 128-row tile under ``tcgen05_cta_group="auto"``,
+    runs CtaGroup.ONE with the whole operand tile in each CTA), on a tile
+    of one
+    MMA (an M- or N-paired 512 tile stages two subtiles a work tile, and
+    the 4-CTA ``tcgen05_cluster_m`` was not measured).
+
+    The AB-only fit keeps a flat 28 KiB of the capacity for everything
+    else (``TCGEN05_AB_STAGES_THREE_RESERVED_SMEM_BYTES``: the C stages,
+    the mailboxes and the TMEM bookkeeping together, whatever the config's
+    C ring). A shallow ring of small subtiles leaves part of that unused,
+    and the difference can be a stage. The tf32
+    256x64x32 pair stages 20 KiB per AB stage and 8 KiB per (128, 16) C
+    stage: ten AB stages beside two C stages are 221 484 B of 232 448,
+    where the AB-only fit stops at nine (ten are 204 800 B, 1 KiB over the
+    203 776 it allows); beside four C stages nine remain the deepest. So
+    does the 16-bit 256x64x64 pair. GB300, tf32 1024^3, one process,
+    kernel time behind an L2 flush: nine AB stages with four or two C
+    stages 7.49 and 7.52 us, ten with two 7.27 us (cuBLAS 7.96); by CUDA
+    events around the call 12.62 -> 11.88 us (cuBLAS 13.02).
+
+    Never shallower than the AB-only fit: a config that fit admits keeps
+    its depth, and the gates that judge the C ring beside it
+    (``repair._fix_c_stages_search_config``, ``c_stages_fits``) keep
+    theirs.
+    """
+    fit = max_ab_stages_that_fit(
+        state,
+        bm=bm,
+        bn=bn,
+        bk=bk,
+        cluster_m=cluster_m,
+        cluster_n=cluster_n,
+        a_source_tmem=a_source_tmem,
+        split_k_cluster_splits=split_k_cluster_splits,
+    )
+    constraints = state.ab_stages_three_search_constraints
+    c_stages = config.get("tcgen05_c_stages", 2)
+    values = cast("dict[str, object]", config)
+    if (
+        fit <= 0
+        or constraints is None
+        or type(c_stages) is not int
+        or c_stages <= 0
+        or not _arena_prices_plain_config(state, config)
+        or cluster_m not in (1, 2)
+        or bm > TCGEN05_TWO_CTA_BLOCK_M
+        or bn > TCGEN05_TWO_CTA_BLOCK_N
+        or not _renders_requested_cluster(state, bm=bm, cluster_m=cluster_m)
+        # A cluster off the pair MMA runs CtaGroup.ONE: each of its CTAs
+        # holds the whole operand tile, which the cluster's price halves.
+        or (
+            cluster_m == 2
+            and not facts._config_is_two_cta_mma(
+                state, values, bm=bm, cluster_m=cluster_m
+            )
+        )
+    ):
+        return fit
+    hard_cap = _get_dtype_ab_stages_hard_cap(constraints.dtype_bytes)
+    while fit < hard_cap and _config_arena_fits(
+        state,
+        values,
+        bm=bm,
+        bn=bn,
+        bk=bk,
+        cluster_m=cluster_m,
+        ab_stages=fit + 1,
+        c_stages=c_stages,
+        epi_subtile_n=epi_subtile_n_knob(values),
+    ):
+        fit += 1
+    return fit
 
 
 def epi_tma_ab_stage_limit(

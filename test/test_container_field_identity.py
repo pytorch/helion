@@ -225,9 +225,10 @@ def test_tensor_field_cached_call_checks_alias_partition():
         (NamedHolder(values), values),
         (NamedHolder(values), other),
     )
-    # Namedtuple roots do not use the existing fast/prepared argument path.
-    assert kernel._fast_dispatch_key((NamedHolder(values), values)) is None
-    assert kernel._prepared_call is None
+    # A namedtuple root takes the fast and prepared argument paths, whose
+    # identity guard sets the two calls apart (``_check_routes``).
+    assert kernel._fast_dispatch_key((NamedHolder(values), values)) is not None
+    assert kernel._prepared_call is not None
     assert first is not second
 
 

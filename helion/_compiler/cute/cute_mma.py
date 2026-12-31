@@ -114,6 +114,7 @@ from .device_state import Tcgen05AbStartupPrefill
 from .device_state import Tcgen05GroupedDMode
 from .device_state import Tcgen05GroupedSchedulerMode
 from .device_state import Tcgen05Orientation
+from .epilogue_fanout import FANOUT_CONFIG_KEY
 from .execution_plans import MatmulExecutionKind
 from .execution_plans import MatmulExecutionPlan
 from .execution_plans import node_matmul_plan
@@ -20666,6 +20667,8 @@ class Tcgen05PipelinePlan:
     lhs_gmem_access: Callable[[str, str], str]
     rhs_gmem_access: Callable[[str, str], str]
     tcgen05_cluster_m: int
+    # The cluster the config names, before the planner demotes it.
+    tcgen05_named_cluster_m: int
     row_profile: RowUnionSchedule | None
     tcgen05_nm_orientation: bool
     tcgen05_mma_a_k_major: bool
@@ -23312,6 +23315,7 @@ def plan_tcgen05_pipeline(
         return _operand_gmem_access(rhs_operand, rhs_arg_name, (k_expr, n_expr))
 
     tcgen05_cluster_m = cluster_m_knob(df.config)
+    tcgen05_named_cluster_m = tcgen05_cluster_m
     row_profile = row_union_plan.schedule if row_union_plan is not None else None
     tcgen05_nm_orientation = (
         requested_schedule is Tcgen05Orientation.NM or row_profile is not None
@@ -28211,6 +28215,7 @@ def plan_tcgen05_pipeline(
         lhs_gmem_access=_lhs_gmem_access,
         rhs_gmem_access=_rhs_gmem_access,
         tcgen05_cluster_m=tcgen05_cluster_m,
+        tcgen05_named_cluster_m=tcgen05_named_cluster_m,
         row_profile=row_profile,
         tcgen05_nm_orientation=tcgen05_nm_orientation,
         tcgen05_mma_a_k_major=tcgen05_mma_a_k_major,
@@ -29521,6 +29526,122 @@ def _ab_tma_wrapper_plan(
     ):
         ab_tma_plan["use_pdl"] = True
     return ab_tma_plan
+
+
+def _decline_demoted_cluster_rings(
+    plan: Tcgen05PipelinePlan,
+    *,
+    explicit_epi_tile: tuple[int, int] | None,
+    shared_c_ring: bool,
+) -> int | None:
+    """Decline a tile whose cluster the plan demoted to one CTA and whose
+    rings that CTA cannot hold; return the shared memory the rings leave
+    (``None`` on every other tile).
+
+    An explicit config may name ``tcgen05_cluster_m=2`` on a tile that
+    renders as one CTA (a tile under 128 rows, or, off the CtaGroup.TWO
+    pair, a cluster that M holds too few tiles for).  The config layer
+    priced the A/B ring for the cluster the config names, half the operand
+    bytes a stage; the one CTA that renders holds the whole operand tile.
+    Rings past a CTA's shared memory cannot be assembled, and the first to
+    say so used to be ptxas ("uses too much shared data").
+
+    Called once the store's subtile is final (``explicit_epi_tile``: the
+    promoted row vector's, a configured or narrow one, the radix store's;
+    ``None`` leaves CuTe's rule with a source tile, which
+    ``tcgen05_default_epilogue_tile_expr`` renders for one CTA).  The sum
+    is the A/B ring and, under the TMA store, one C ring for each output
+    store in that store's element type, or, where the stores share one ring
+    (``shared_c_ring``: a config that names the shared epilogue fanout, a
+    members loop), that ring once in their widest element: a lower bound of
+    what renders, so nothing that assembles is declined.  The barriers alone
+    are why a sum that equals the capacity does not fit either.  The store
+    lowering
+    decides afterwards which row vectors each store stages beside the
+    rings; it holds the bytes of all the accumulator's stores against what
+    this returns (``CuteTcgen05StoreValue.demoted_cta_smem_left``).  Exact-shape
+    operands' rings need no part in either sum: a producer warp's are
+    fitted for the cluster that renders (``repair.aux_producer_ring_smem``
+    in ``_emit_mma_pipeline``), and ``tcgen05_aux_load_mode="epi_tma"``
+    takes a cluster only as the pair, which is not demoted.  A tile under
+    a row schedule or a grouped schedule prices its rings itself.  A tile
+    off the TMA pipeline (a K tail) is judged like the others: its A/B
+    layouts are made, and allocated, at the configured depth all the same
+    (``_make_tcgen05_layout_plan_setup``).  A kernel with an operand
+    prologue or a side K-reduction is not judged: its A ring can hold raw
+    stages narrower than the operand tile, so the sum would be no lower
+    bound.
+    """
+    named_cluster_m = plan.tcgen05_named_cluster_m
+    if not (
+        plan.row_profile is None
+        and plan.requested_schedule is None
+        and plan.tcgen05_prologue is None
+        and plan.tcgen05_side_k_reduction is None
+        # (the plan demotes a cluster to one CTA, whatever the config names:
+        # the pair's two or the 4x1 cluster's four)
+        and plan.tcgen05_cluster_m == 1
+        and named_cluster_m > 1
+    ):
+        return None
+    capacity = target_facts.per_cta_smem_capacity_bytes(
+        plan.lhs_info.source_fake.device
+    )
+    if capacity <= 0:
+        return None
+    ring_bytes = tcgen05_ab_smem_bytes_per_cta(
+        bm=plan.tcgen05_mma_bm,
+        bn=plan.tcgen05_mma_bn,
+        bk=plan.bk,
+        dtype_bytes=plan.input_dtype.itemsize,
+        ab_stages=plan.tcgen05_ab_stage_count_value,
+        cluster_m=1,
+    )
+    c_ring_bytes = 0
+    stores = plan.tcgen05_traced_output_stores
+    if (
+        stores
+        and plan.tcgen05_use_tma_store_epilogue
+        and plan.knobs.c_store_mode == TCGEN05_C_STORE_MODE_NORMAL
+    ):
+        tile_dtype = plan.epi_elem_dtype or plan.input_dtype
+        epi_tile_m, epi_tile_n = explicit_epi_tile or (
+            tcgen05_default_epilogue_tile_size(
+                plan.tcgen05_mma_bm,
+                plan.tcgen05_mma_bn,
+                elem_width_d=tile_dtype.itemsize * 8,
+                elem_width_c=tile_dtype.itemsize * 8,
+            )
+        )
+        store_ring_bytes: list[int] = []
+        for store in stores:
+            target_node = store.args[0] if store.args else None
+            target = (
+                target_node.meta.get("val") if isinstance(target_node, Node) else None
+            )
+            if isinstance(target, torch.Tensor):
+                store_ring_bytes.append(
+                    tcgen05_c_smem_bytes_per_cta(
+                        epi_tile_m=epi_tile_m,
+                        epi_tile_n=epi_tile_n,
+                        dtype_bytes=target.dtype.itemsize,
+                        c_stages=plan.tcgen05_c_stage_count_value,
+                    )
+                )
+        c_ring_bytes = (
+            max(store_ring_bytes, default=0) if shared_c_ring else sum(store_ring_bytes)
+        )
+    if capacity <= ring_bytes + c_ring_bytes:
+        raise exc.InvalidConfig(
+            f"tcgen05_ab_stages={plan.tcgen05_ab_stage_count_value} does not "
+            f"fit: the {plan.tcgen05_mma_bm}x{plan.tcgen05_mma_bn}x{plan.bk} "
+            f"tile renders as one CTA (tcgen05_cluster_m={named_cluster_m} is "
+            "kept only on a tile of at least 128 rows that M holds a cluster "
+            f"of), and its A/B ring of {ring_bytes} bytes"
+            + (f" beside C rings of {c_ring_bytes} bytes" if c_ring_bytes else "")
+            + f" does not fit the {capacity} bytes of shared memory a CTA has"
+        )
+    return capacity - ring_bytes - c_ring_bytes
 
 
 @dataclass(frozen=True)
@@ -33051,6 +33172,7 @@ def _emit_mma_pipeline(
     # The K-split cluster's exchange buffer and mbarrier (allocated below).
     tcgen05_split_k_recv = ""
     tcgen05_split_k_recv_bar = ""
+    tcgen05_demoted_cta_smem_left: int | None = None
     if plan.mma_impl == "tcgen05":
         assert plan.tcgen05_plan is not None
         if plan.requested_schedule is not None:
@@ -33170,6 +33292,19 @@ def _emit_mma_pipeline(
             _prologue_cutlass_dtype_str(plan.tcgen05_prologue.match.raw_dtype)
             if tmem_a_tma_raw_layout and plan.tcgen05_prologue is not None
             else plan.input_dtype_str
+        )
+        tcgen05_demoted_cta_smem_left = _decline_demoted_cluster_rings(
+            plan,
+            explicit_epi_tile=(
+                (tcgen05_explicit_epi_tile_m, tcgen05_explicit_epi_tile_n)
+                if tcgen05_explicit_epi_tile_m is not None
+                and tcgen05_explicit_epi_tile_n is not None
+                else None
+            ),
+            shared_c_ring=(
+                df.config.get(FANOUT_CONFIG_KEY, "off") == "shared"
+                or plan.tcgen05_member_count > 1
+            ),
         )
         tcgen05_layout_setup = _make_tcgen05_layout_plan_setup(
             plan.tcgen05_plan,
@@ -41470,6 +41605,7 @@ def _emit_mma_pipeline(
                 bm=plan.tcgen05_mma_bm,
                 bn=plan.tcgen05_mma_bn,
                 bk=plan.bk,
+                demoted_cta_smem_left=tcgen05_demoted_cta_smem_left,
                 tiled_mma=plan.tiled_mma,
                 member_count=plan.tcgen05_member_count,
                 member_bn=plan.tcgen05_source_bn,
@@ -42047,6 +42183,21 @@ def _tcgen05_candidate_exceeds_smem(
             required += ab_stages * (
                 raw_stage_bytes - cta_m * bk * input_dtype.itemsize
             )
+    if required > budget and CompileEnvironment.has_current():
+        # Config normalization admits a plain kernel's ring past the AB-only
+        # budget where the modelled arena holds it beside the config's own C
+        # ring (``smem.config_ab_stage_fit``); this prefilter must not refuse
+        # the tile it normalized.  (Only a kernel that the arena prices: one
+        # with an operand prologue keeps the bytes counted above.)
+        state = CompileEnvironment.current().config_spec._cute_tcgen05_config
+        values = cast("dict[str, object]", config)
+        view = facts._matmul_config_view(state, values)
+        if view is not None and smem._arena_prices_plain_config(state, values):
+            blocks, m_index, n_index, k_index = view
+            if (blocks[m_index], blocks[n_index], blocks[k_index]) == (bm, bn, bk):
+                return ab_stages > smem.config_ab_stage_fit(
+                    state, values, bm=bm, bn=bn, bk=bk, cluster_m=cluster_m
+                )
     return required > budget
 
 

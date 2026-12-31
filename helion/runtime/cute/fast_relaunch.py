@@ -100,6 +100,7 @@ class CuteFastRelaunch:
         "by_ref_writers",
         "by_val_slots",
         "capi_func",
+        "capture_contract",
         "compile_options",
         "constexpr_flags",
         "context",
@@ -152,6 +153,7 @@ class CuteFastRelaunch:
         device_index: int,
         last_raw: int,
         keepalive: tuple[object, ...],
+        capture_contract: bool = True,
         packed_launch: PackedLaunch | None = None,
         launch_lock: threading.Lock | None = None,
         alias_guard: MmaDagAliasGuard | None = None,
@@ -174,6 +176,11 @@ class CuteFastRelaunch:
         # serves through its own wrapper as it serves its own, which its
         # table keeps it under (``FastRelaunchTable._adopt``).
         self.adopted: frozenset[tuple[int, ...]] = frozenset()
+        # Whether the kernel's launches can enter the capture PDL guard
+        # (``capture_pdl_launch.has_capture_contract``): the launcher's entry
+        # skips that guard's preparation for every other kernel.  A state
+        # built without the answer has the guard prepared.
+        self.capture_contract = capture_contract
         self.alias_guard = alias_guard
         # One C++ check of every tensor's type / dtype / device / shape /
         # stride (``cxx_tensor_guards``); the Python guards decide when it

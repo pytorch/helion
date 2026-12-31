@@ -5,6 +5,7 @@ import builtins
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import copy
+import ctypes
 import dataclasses
 import importlib.util
 import inspect
@@ -48,6 +49,7 @@ from helion.autotuner.precompile_future import _load_compiled_fn
 from helion.autotuner.precompile_future import _serialize_compiled_fn
 from helion.autotuner.precompile_future import _unload_compiled_fn
 import helion.language as hl
+from helion.runtime.cute import launcher
 from helion.runtime.cute import standalone_launcher
 from helion.runtime.cute.arg_signature import ScalarArgFact
 from helion.runtime.cute.arg_signature import normalize_scalar
@@ -562,6 +564,96 @@ def test_drop_parameters_keeps_defaults_aligned() -> None:
     assert ast.unparse(function.args) == "a, /, b, c=1.0, *, d=True"
 
 
+def test_context_check_asks_the_bindings_where_the_probe_does_not_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The per-launch context check returns the context that the probe wrote
+    (a context is current) without the driver bindings; a null handle, an
+    error status, or no probe (a libcuda that ctypes cannot load), leaves
+    the answer to the bindings' ``cuCtxGetCurrent`` as before."""
+    standalone = standalone_launcher
+    success = standalone._STANDALONE_CUDA_SUCCESS
+    asked: list[int] = []
+    probed: list[int] = []
+
+    def current() -> tuple[object, int]:
+        asked.append(1)
+        return success, 7
+
+    def probe(status: int, handle: int | None) -> typing.Callable[[int], int]:
+        def call(address: int) -> int:
+            probed.append(address)
+            ctypes.c_void_p.from_address(address).value = handle
+            return status
+
+        return call
+
+    monkeypatch.setattr(standalone, "_standalone_cu_ctx_get_current", current)
+    address = standalone._STANDALONE_CONTEXT_PROBE_CELL.address
+    monkeypatch.setattr(standalone, "_standalone_context_probe", probe(0, 9))
+    assert standalone._standalone_ensure_cuda_context() == 9
+    assert (probed, asked) == ([address], [])
+    # No context is current on this thread: the driver writes a null handle.
+    monkeypatch.setattr(standalone, "_standalone_context_probe", probe(0, None))
+    assert standalone._standalone_ensure_cuda_context() == 7
+    assert (probed, asked) == ([address] * 2, [1])
+    # CUDA_ERROR_NOT_INITIALIZED: the cell holds what an earlier call wrote.
+    monkeypatch.setattr(standalone, "_standalone_context_probe", probe(3, 9))
+    assert standalone._standalone_ensure_cuda_context() == 7
+    assert (probed, asked) == ([address] * 3, [1, 1])
+    monkeypatch.setattr(standalone, "_standalone_context_probe", None)
+    assert standalone._standalone_ensure_cuda_context() == 7
+    assert (probed, asked) == ([address] * 3, [1, 1, 1])
+
+
+def test_each_thread_has_a_context_cell_of_its_own() -> None:
+    """The probe writes where the calling thread reads: another thread's
+    probe between a launch's call and its read lands in another cell."""
+    cell = standalone_launcher._STANDALONE_CONTEXT_PROBE_CELL
+    with ThreadPoolExecutor(1) as pool:
+        # (.result() raises what the thread raised: a cell that only the
+        # importing thread has would fail here)
+        other = pool.submit(lambda: cell.address).result()
+        assert isinstance(other, int)
+        assert other != cell.address
+
+
+def test_launcher_context_check_returns_on_the_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Helion's launcher asks the probe before the exported launcher's check
+    and returns the context it wrote, and runs that check where the probe
+    wrote a null handle or reports an error status."""
+    checked: list[int] = []
+
+    def check() -> int:
+        checked.append(1)
+        return 7
+
+    monkeypatch.setattr(launcher, "_STANDALONE_ENSURE_CUDA_CONTEXT", check)
+    cell = types.SimpleNamespace(pointer=ctypes.c_void_p(9), address=64)
+    monkeypatch.setattr(launcher, "_STANDALONE_CONTEXT_PROBE_CELL", cell)
+    seen: list[int] = []
+
+    def answering(address: int) -> int:
+        seen.append(address)
+        return 0
+
+    monkeypatch.setattr(launcher, "_STANDALONE_CONTEXT_PROBE", answering)
+    assert launcher._ensure_cuda_context() == 9
+    assert (seen, checked) == ([64], [])
+    cell.pointer.value = None
+    assert launcher._ensure_cuda_context() == 7
+    assert (seen, checked) == ([64, 64], [1])
+    cell.pointer.value = 9
+    monkeypatch.setattr(launcher, "_STANDALONE_CONTEXT_PROBE", lambda address: 3)
+    assert launcher._ensure_cuda_context() == 7
+    assert checked == [1, 1]
+    monkeypatch.setattr(launcher, "_STANDALONE_CONTEXT_PROBE", None)
+    assert launcher._ensure_cuda_context() == 7
+    assert checked == [1, 1, 1]
+
+
 def test_repro_caller_fits_the_entry_point() -> None:
     """The repro caller stops passing dropped callables and passes the
     hard-coded scalars their values instead of placeholders. Its variables
@@ -950,6 +1042,29 @@ def test_standalone_runtime_reads_builtin_zip(
     with pytest.raises(ValueError, match="tensor layout"):
         module.zip(x, x)
     assert module.zip.__globals__["_STANDALONE_LAUNCHES"] is module._STANDALONE_LAUNCHES
+
+
+def test_a_kernel_named_like_a_library_of_the_runtime_exports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The embedded runtime imports the library of its context probe under a
+    private name, so a kernel may still be called ``ctypes``."""
+
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def ctypes(x, y):
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            out[tile] = x[tile] + y[tile]
+        return out
+
+    x = torch.ones(64)
+    path = tmp_path / "add_ctypes.py"
+    path.write_text(_export_on_the_cpu(ctypes, (x, x)))
+    monkeypatch.setitem(sys.modules, "helion", None)
+    module = load_generated_module(path)
+    assert module.ctypes.__name__ == "ctypes"
+    probe_globals = module._standalone_load_context_probe.__globals__
+    assert probe_globals["_standalone_ctypes"].__name__ == "ctypes"
 
 
 def _load_on_the_cpu(

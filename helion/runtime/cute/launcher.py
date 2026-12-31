@@ -90,6 +90,7 @@ from .arg_signature import (
     schema_with_pointer_alignment as _cute_schema_with_pointer_alignment,
 )
 from .arg_signature import validate_launcher_tensor as _validate_cute_launcher_tensor
+from .capture_pdl_launch import has_capture_contract
 from .capture_pdl_launch import prepare_capture_launch
 from .compile_cache import CompiledCuteLauncher as _CompiledCuteLauncher
 from .compile_cache import disk_cache_key as _cute_disk_cache_key
@@ -806,6 +807,12 @@ def _cute_current_stream() -> object:
 # launch after torch initializes CUDA: that module loads cutlass and
 # ``cuda.bindings``, which a CPU-only process may not have.
 _STANDALONE_ENSURE_CUDA_CONTEXT: Callable[[], int] | None = None
+# That module's one-call probe of the current context and the cell it writes
+# the context to (``_standalone_load_context_probe``), taken with the check: a
+# launch on a thread with a current context, nearly every launch, asks the
+# driver here and returns.
+_STANDALONE_CONTEXT_PROBE: Callable[[int], int] | None = None
+_STANDALONE_CONTEXT_PROBE_CELL: Any = None
 
 
 def _ensure_cuda_context() -> int | None:
@@ -821,12 +828,23 @@ def _ensure_cuda_context() -> int | None:
     for the device a thread already defaults to), and other code can clear
     the context, or pop one it pushed on a thread that had none, after one was
     made current.  The check is the exported launcher's
-    (``standalone_launcher._standalone_ensure_cuda_context``, one
-    ``cuCtxGetCurrent`` call when a context is current, which keeps that
-    module Helion-free), imported and run once torch has initialized CUDA.
+    (``standalone_launcher._standalone_ensure_cuda_context``, which keeps
+    that module Helion-free), imported and run once torch has initialized
+    CUDA; its probe, one ``cuCtxGetCurrent`` call through ctypes, answers
+    here when a context is current.
     Returns the context that is current, or None before that.
     """
-    global _STANDALONE_ENSURE_CUDA_CONTEXT
+    global \
+        _STANDALONE_ENSURE_CUDA_CONTEXT, \
+        _STANDALONE_CONTEXT_PROBE, \
+        _STANDALONE_CONTEXT_PROBE_CELL
+    probe = _STANDALONE_CONTEXT_PROBE
+    if probe is not None:
+        cell = _STANDALONE_CONTEXT_PROBE_CELL
+        if not probe(cell.address):
+            handle = cell.pointer.value
+            if handle:
+                return handle
     check = _STANDALONE_ENSURE_CUDA_CONTEXT
     if check is None:
         if not torch.cuda.is_initialized():
@@ -834,8 +852,14 @@ def _ensure_cuda_context() -> int | None:
             # test): nothing to make current, and libcuda may not even be
             # installed.
             return None
-        from .standalone_launcher import _standalone_ensure_cuda_context as check
+        from . import standalone_launcher
 
+        check = standalone_launcher._standalone_ensure_cuda_context
+        # (the cell first: a thread that sees the probe has its argument)
+        _STANDALONE_CONTEXT_PROBE_CELL = (
+            standalone_launcher._STANDALONE_CONTEXT_PROBE_CELL
+        )
+        _STANDALONE_CONTEXT_PROBE = standalone_launcher._standalone_context_probe
         _STANDALONE_ENSURE_CUDA_CONTEXT = check
     return check()
 
@@ -5583,6 +5607,7 @@ def _cute_build_fast_relaunch(
             device_index=device_index,
             last_raw=raw0,
             keepalive=(base, stream_a, adapted1, exe1),
+            capture_contract=has_capture_contract(cute_kernel),
             packed_launch=cast(
                 "_CutePackedLaunch | None", _cute_packed_launch(executor, exe_args)
             ),
@@ -5725,18 +5750,33 @@ def default_cute_launcher(
     **kwargs: object,
 ) -> object:
     context = _ensure_cuda_context()
-    pending = prepare_capture_launch(cute_kernel, args, grid)
     # The relaunch of a kernel launched before, compared as the host code
     # spells the launch (every tensor and scalar argument still guarded).  It
     # is tried here, not in a function of its own: a call that passes the
     # launch's arguments on packs them again, at every launch.
     fastpath = getattr(cute_kernel, _FASTPATH_ATTRIBUTE, None)
+    relaunch: _CuteFastRelaunch | None = None
     tried = None
-    hit = False
-    result = None
     if fastpath.__class__ is _CuteFastRelaunch and fastpath.context == context:
         tried = fastpath
-        hit, result = fastpath.try_launch_raw(args, grid, kwargs)
+        if fastpath.capture_contract:
+            relaunch = fastpath
+        else:
+            # No launch of this kernel can enter the capture PDL guard
+            # (``has_capture_contract``), so its relaunch leaves from here,
+            # without that guard's preparation: host time a short kernel
+            # waits for.  A miss is the relaunch's answer for this launch,
+            # which is not asked a second time below.
+            hit, result = fastpath.try_launch_raw(args, grid, kwargs)
+            if hit:
+                return result
+    # A kernel with the capture PDL contract prepares its guard ahead of
+    # every launch, the relaunch included.
+    pending = prepare_capture_launch(cute_kernel, args, grid)
+    hit = False
+    result = None
+    if relaunch is not None:
+        hit, result = relaunch.try_launch_raw(args, grid, kwargs)
     if not hit:
         try:
             result = _default_cute_launcher_normalized(
