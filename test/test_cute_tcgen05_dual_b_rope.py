@@ -14,6 +14,7 @@ split-K, and misaligned output fallback.
 from __future__ import annotations
 
 import math
+import re
 
 import pytest
 import torch
@@ -318,7 +319,7 @@ def test_the_rope_reads_an_x_stored_by_columns() -> None:
 
 def test_dual_b_rope_partial_m_2cta_predicates_aux_loads() -> None:
     """When M % 256 != 0 (e.g. M=384, where M % 128 == 0), CTA 1 of the final
-    2-CTA pair sits past M, so aux loads must stay predicated (no autovec_copy)."""
+    2-CTA pair sits past M, so its threads must not copy the rows of an aux."""
     with gb300_target(), patch_target_facts(num_sm=152), forbid_cuda_work():
         m, h, j, k = 384, 8, 64, 512
         x = torch.empty(m, k, dtype=torch.bfloat16)
@@ -339,7 +340,9 @@ def test_dual_b_rope_partial_m_2cta_predicates_aux_loads() -> None:
         )
         src = bound.to_triton_code(cfg)
         assert "CtaGroup.TWO" in src
-        assert "cute.autovec_copy" not in src
+        tests = re.findall(r"(if .*)\n *cute\.autovec_copy", src)
+        assert len(tests) == src.count("cute.autovec_copy") == 2
+        assert all(f"< cutlass.Int32({m})" in test for test in tests)
         assert f"_aux_r < cutlass.Int32({m})" in src
 
 

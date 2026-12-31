@@ -154,18 +154,26 @@ def _emit_predicated_1d_aux_rmem_lines(
     *,
     loop_count: str,
     load_expr: str | None = None,
+    packets: tuple[str, str] | None = None,
     indent: str = "",
 ) -> list[str]:
-    """Emit a predicated per-lane load of a 1-D broadcast aux tensor into ``r_aux``."""
-    return [
-        f"{indent}for _aux_k in cutlass.range_constexpr({loop_count}):",
-        f"{indent}    _aux_idx = {idx_expr}",
-        f"{indent}    if _aux_idx < cutlass.Int32({extent}):",
-        f"{indent}        {r_aux}[_aux_k] = {aux_1d}[_aux_idx]",
-        f"{indent}    else:",
-        f"{indent}        {r_aux}[_aux_k] = {aux_dtype}(0)",
-        f"{indent}{loaded_var} = {load_expr if load_expr is not None else f'{r_aux}.load()'}",
+    """Emit a predicated per-lane load of a 1-D broadcast aux tensor into ``r_aux``.
+    ``packets``: a condition, and the copy that loads all lanes where it holds."""
+    lines = [
+        f"for _aux_k in cutlass.range_constexpr({loop_count}):",
+        f"    _aux_idx = {idx_expr}",
+        f"    if _aux_idx < cutlass.Int32({extent}):",
+        f"        {r_aux}[_aux_k] = {aux_1d}[_aux_idx]",
+        "    else:",
+        f"        {r_aux}[_aux_k] = {aux_dtype}(0)",
     ]
+    if packets is not None:
+        whole, copy = packets
+        lines = [f"if {whole}:", f"    {copy}", "else:", *(f"    {q}" for q in lines)]
+    lines.append(
+        f"{loaded_var} = {load_expr if load_expr is not None else f'{r_aux}.load()'}"
+    )
+    return [indent + line for line in lines]
 
 
 def _emit_tcgen05_dual_b_swapped_epilogue(
@@ -1219,6 +1227,26 @@ def emit_tcgen05_dual_b_epilogue(
             return aux_view
         return aux_arg_name
 
+    def _whole_subtile(rows: int, last_row: str, columns: int) -> str:
+        """Whether the subtile ``_dual_s`` ends within a matrix of these rows and
+        columns. What a thread loads for it then goes in packets of up to 16 bytes:
+
+            if row + 63 < 1000 and column + 31 < 1000:
+                cute.autovec_copy(gAux[...], rAux)
+            else:
+                ...  # an element at a time
+
+        Asks only about an edge that cuts a tile, so nothing for 1024 x 1024."""
+        tests = []
+        if rows % tcgen05_value.bm:
+            tests.append(f"{last_row} < cutlass.Int32({rows})")
+        if columns % aux_n_mult:
+            tests.append(
+                f"cutlass.Int32({n_index}) + cutlass.Int32(_dual_s * {epi_n} + "
+                f"{epi_n - 1}) < cutlass.Int32({columns})"
+            )
+        return " and ".join(tests)
+
     aux_subtile_load_src = ""
     aux_loaded_by_key: dict[str, str] = {}
     hoisted_aux_copy_lines: list[str] = []
@@ -1287,45 +1315,17 @@ def emit_tcgen05_dual_b_epilogue(
                 f"{aux_1d} = cute.make_tensor({aux_arg_name}.iterator, "
                 f"cute.make_layout(({aux_n},), stride=(1,)))"
             )
-            if two_cta_m128 and aux_n % aux_n_mult == 0:
+            if two_cta_m128:
                 g_aux_row_epi = df.new_var(f"tcgen05_dual_gAuxRowEpi_{key}")
                 tile_body_lines.append(
                     f"{g_aux_row_epi} = cute.flat_divide("
                     f"cute.local_tile({aux_1d}, ({source_bn},), ({n_tile_expr},)), ({epi_n},))"
                 )
-                if hoist_aux_pre_wait:
-                    for sub_i in range(n_sub):
-                        hoisted_aux_copy_lines.append(
-                            f"cute.autovec_copy({g_aux_row_epi}[None, cutlass.Int32({sub_i})], "
-                            f"{r_aux}[None, cutlass.Int32({sub_i})])"
-                        )
-                    aux_subtile_load_src += (
-                        f"{ci}{loaded_var} = cute.make_tensor("
-                        f"{r_aux}[None, cutlass.Int32(_dual_s)].iterator, {ttr_r0}.layout).load()\n"
-                    )
-                else:
-                    aux_subtile_load_src += (
-                        f"{ci}cute.autovec_copy({g_aux_row_epi}[None, cutlass.Int32(_dual_s)], {r_aux})\n"
-                        f"{ci}{loaded_var} = cute.make_tensor({r_aux}.iterator, {ttr_r0}.layout).load()\n"
-                    )
-            elif two_cta_m128:
-                aux_subtile_load_src += (
-                    "\n".join(
-                        _emit_predicated_1d_aux_rmem_lines(
-                            r_aux,
-                            aux_1d,
-                            aux_dtype,
-                            aux_n,
-                            f"cutlass.Int32({n_index}) + cutlass.Int32(_dual_s * {epi_n}) + cutlass.Int32(_aux_k)",
-                            loaded_var,
-                            loop_count=str(epi_n),
-                            load_expr=f"cute.make_tensor({r_aux}.iterator, {ttr_r0}.layout).load()",
-                            indent=ci,
-                        )
-                    )
-                    + "\n"
-                )
-            elif aux_n % aux_n_mult == 0:
+                source = g_aux_row_epi + "[None, cutlass.Int32({})]"
+                held = r_aux + "[None, cutlass.Int32({})]"
+                loaded = f"cute.make_tensor({r_aux}.iterator, {ttr_r0}.layout).load()"
+                lanes, lane = str(epi_n), "cutlass.Int32(_aux_k)"
+            else:
                 aux_view = df.new_var(f"tcgen05_dual_auxView_{key}")
                 g_aux_tile = df.new_var(f"tcgen05_dual_gAux_{key}")
                 g_aux_epi = df.new_var(f"tcgen05_dual_gAuxEpi_{key}")
@@ -1341,50 +1341,53 @@ def emit_tcgen05_dual_b_epilogue(
                         f"{ttr_gaux} = {thr_t2r}.partition_D({g_aux_epi})",
                     ]
                 )
-                if hoist_aux_pre_wait:
-                    for sub_i in range(n_sub):
-                        hoisted_aux_copy_lines.append(
-                            f"cute.autovec_copy("
-                            f"{ttr_gaux}[(None, None, None, cutlass.Int32(0), cutlass.Int32({sub_i}))], "
-                            f"{r_aux}[(None, None, None, cutlass.Int32(0), cutlass.Int32({sub_i}))])"
-                        )
-                    aux_subtile_load_src += f"{ci}{loaded_var} = {r_aux}[(None, None, None, cutlass.Int32(0), cutlass.Int32(_dual_s))].load()\n"
-                else:
-                    aux_subtile_load_src += (
-                        f"{ci}cute.autovec_copy({ttr_gaux}[(None, None, None, cutlass.Int32(0), cutlass.Int32(_dual_s))], {r_aux})\n"
-                        f"{ci}{loaded_var} = {r_aux}.load()\n"
-                    )
-            else:
-                aux_subtile_load_src += (
-                    "\n".join(
-                        _emit_predicated_1d_aux_rmem_lines(
-                            r_aux,
-                            aux_1d,
-                            aux_dtype,
-                            aux_n,
-                            f"cutlass.Int32({n_index}) + cutlass.Int32(_dual_s * {epi_n}) + cutlass.Int32({ttr_c_id}[_aux_k][1])",
-                            loaded_var,
-                            loop_count=f"cute.size({r_aux})",
-                            indent=ci,
-                        )
-                    )
-                    + "\n"
+                subtile = "[(None, None, None, cutlass.Int32(0), cutlass.Int32({}))]"
+                source, held = ttr_gaux + subtile, r_aux + subtile
+                loaded = f"{r_aux}.load()"
+                lanes = f"cute.size({r_aux})"
+                lane = f"cutlass.Int32({ttr_c_id}[_aux_k][1])"
+            copy = f"cute.autovec_copy({source.format('_dual_s')}, {r_aux})"
+            if aux_n % aux_n_mult != 0:
+                lines = _emit_predicated_1d_aux_rmem_lines(
+                    r_aux,
+                    aux_1d,
+                    aux_dtype,
+                    aux_n,
+                    f"cutlass.Int32({n_index}) + cutlass.Int32(_dual_s * {epi_n}) + {lane}",
+                    loaded_var,
+                    loop_count=lanes,
+                    load_expr=loaded,
+                    packets=(_whole_subtile(0, "", aux_n), copy),
+                    indent=ci,
                 )
+                aux_subtile_load_src += "\n".join(lines) + "\n"
+            elif not hoist_aux_pre_wait:
+                aux_subtile_load_src += f"{ci}{copy}\n{ci}{loaded_var} = {loaded}\n"
+            else:
+                for sub_i in range(n_sub):
+                    hoisted_aux_copy_lines.append(
+                        f"cute.autovec_copy({source.format(sub_i)}, {held.format(sub_i)})"
+                    )
+                held = held.format("_dual_s")
+                view = f"cute.make_tensor({held}.iterator, {ttr_r0}.layout)"
+                loaded = f"{view if two_cta_m128 else held}.load()"
+                aux_subtile_load_src += f"{ci}{loaded_var} = {loaded}\n"
             continue
 
         # Exact 2-D [M, J] auxiliary load.
         r_aux = aux_rmem_vars[key]
         aux_m, aux_n = int(aux_tensor.shape[0]), int(aux_tensor.shape[1])
-        if two_cta_m128 and aux_n % aux_n_mult == 0:
-            g_aux_tile = df.new_var(f"tcgen05_dual_gAux_{key}")
-            g_aux_row_epi = df.new_var(f"tcgen05_dual_gAuxRowEpi_{key}")
-            aux_src = _aux_src_view(key, aux_arg_name, aux_tensor, aux_m, aux_n)
+        g_aux_tile = df.new_var(f"tcgen05_dual_gAux_{key}")
+        aux_src = _aux_src_view(key, aux_arg_name, aux_tensor, aux_m, aux_n)
+        g_aux_row_epi = df.new_var(f"tcgen05_dual_gAuxRowEpi_{key}")
+        if two_cta_m128:
             tile_body_lines.extend(
                 [
                     f"{g_aux_tile} = cute.local_tile({aux_src}, (64, {source_bn}), ({m_tile_expr}, {n_tile_expr}))",
                     f"{g_aux_row_epi} = cute.flat_divide({g_aux_tile}[{epi_tidx}, None], ({epi_n},))",
                 ]
             )
+        if two_cta_m128 and aux_n % aux_n_mult == 0:
             full_m = aux_m % tcgen05_value.bm == 0
             if hoist_aux_pre_wait:
                 if full_m:
@@ -1428,19 +1431,20 @@ def emit_tcgen05_dual_b_epilogue(
         elif two_cta_m128:
             aux_subtile_load_src += (
                 f"{ci}_aux_r = cutlass.Int32({m_row_base_expr}) + {epi_tidx}\n"
-                f"{ci}for _aux_k in cutlass.range_constexpr({epi_n}):\n"
-                f"{ci}    _aux_c = cutlass.Int32({n_index}) + cutlass.Int32(_dual_s * {epi_n}) + cutlass.Int32(_aux_k)\n"
-                f"{ci}    if _aux_r < cutlass.Int32({aux_m}) and _aux_c < cutlass.Int32({aux_n}):\n"
-                f"{ci}        {r_aux}[_aux_k] = {aux_arg_name}[_aux_r, _aux_c]\n"
-                f"{ci}    else:\n"
-                f"{ci}        {r_aux}[_aux_k] = {aux_dtype}(0)\n"
+                f"{ci}if {_whole_subtile(aux_m, '_aux_r', aux_n)}:\n"
+                f"{ci}    cute.autovec_copy({g_aux_row_epi}[None, cutlass.Int32(_dual_s)], {r_aux})\n"
+                f"{ci}else:\n"
+                f"{ci}    for _aux_k in cutlass.range_constexpr({epi_n}):\n"
+                f"{ci}        _aux_c = cutlass.Int32({n_index}) + cutlass.Int32(_dual_s * {epi_n}) + cutlass.Int32(_aux_k)\n"
+                f"{ci}        if _aux_r < cutlass.Int32({aux_m}) and _aux_c < cutlass.Int32({aux_n}):\n"
+                f"{ci}            {r_aux}[_aux_k] = {aux_arg_name}[_aux_r, _aux_c]\n"
+                f"{ci}        else:\n"
+                f"{ci}            {r_aux}[_aux_k] = {aux_dtype}(0)\n"
                 f"{ci}{loaded_var} = cute.make_tensor({r_aux}.iterator, {ttr_r0}.layout).load()\n"
             )
-        elif aux_m % tcgen05_value.bm == 0 and aux_n % aux_n_mult == 0:
-            g_aux_tile = df.new_var(f"tcgen05_dual_gAux_{key}")
+        else:
             g_aux_epi = df.new_var(f"tcgen05_dual_gAuxEpi_{key}")
             ttr_gaux = df.new_var(f"tcgen05_dual_tTR_gAux_{key}")
-            aux_src = _aux_src_view(key, aux_arg_name, aux_tensor, aux_m, aux_n)
             tile_body_lines.extend(
                 [
                     f"{g_aux_tile} = cute.local_tile({aux_src}, ({epi_m}, {source_bn}), ({m_tile_expr}, {n_tile_expr}))",
@@ -1456,23 +1460,30 @@ def emit_tcgen05_dual_b_epilogue(
                         f"{r_aux}[(None, None, None, cutlass.Int32(0), cutlass.Int32({sub_i}))])"
                     )
                 aux_subtile_load_src += f"{ci}{loaded_var} = {r_aux}[(None, None, None, cutlass.Int32(0), cutlass.Int32(_dual_s))].load()\n"
+                continue
+            copy = f"cute.autovec_copy({ttr_gaux}[(None, None, None, cutlass.Int32(0), cutlass.Int32(_dual_s))], {r_aux})"
+            # A thread has one of 128 rows, and of 64 rows some elements of two.
+            row = epi_tidx if epi_m == 128 else f"cutlass.Int32({epi_m - 1})"
+            whole = _whole_subtile(
+                aux_m, f"cutlass.Int32({m_row_base_expr}) + {row}", aux_n
+            )
+            if not whole:
+                aux_subtile_load_src += f"{ci}{copy}\n"
             else:
                 aux_subtile_load_src += (
-                    f"{ci}cute.autovec_copy({ttr_gaux}[(None, None, None, cutlass.Int32(0), cutlass.Int32(_dual_s))], {r_aux})\n"
-                    f"{ci}{loaded_var} = {r_aux}.load()\n"
+                    f"{ci}if {whole}:\n"
+                    f"{ci}    {copy}\n"
+                    f"{ci}else:\n"
+                    f"{ci}    for _aux_k in cutlass.range_constexpr(cute.size({r_aux})):\n"
+                    f"{ci}        _aux_rc = {ttr_c_id}[_aux_k]\n"
+                    f"{ci}        _aux_r = cutlass.Int32({m_row_base_expr}) + cutlass.Int32(_aux_rc[0])\n"
+                    f"{ci}        _aux_c = cutlass.Int32({n_index}) + cutlass.Int32(_dual_s * {epi_n}) + cutlass.Int32(_aux_rc[1])\n"
+                    f"{ci}        if _aux_r < cutlass.Int32({aux_m}) and _aux_c < cutlass.Int32({aux_n}):\n"
+                    f"{ci}            {r_aux}[_aux_k] = {aux_arg_name}[_aux_r, _aux_c]\n"
+                    f"{ci}        else:\n"
+                    f"{ci}            {r_aux}[_aux_k] = {aux_dtype}(0)\n"
                 )
-        else:
-            aux_subtile_load_src += (
-                f"{ci}for _aux_k in cutlass.range_constexpr(cute.size({r_aux})):\n"
-                f"{ci}    _aux_rc = {ttr_c_id}[_aux_k]\n"
-                f"{ci}    _aux_r = cutlass.Int32({m_row_base_expr}) + cutlass.Int32(_aux_rc[0])\n"
-                f"{ci}    _aux_c = cutlass.Int32({n_index}) + cutlass.Int32(_dual_s * {epi_n}) + cutlass.Int32(_aux_rc[1])\n"
-                f"{ci}    if _aux_r < cutlass.Int32({aux_m}) and _aux_c < cutlass.Int32({aux_n}):\n"
-                f"{ci}        {r_aux}[_aux_k] = {aux_arg_name}[_aux_r, _aux_c]\n"
-                f"{ci}    else:\n"
-                f"{ci}        {r_aux}[_aux_k] = {aux_dtype}(0)\n"
-                f"{ci}{loaded_var} = {r_aux}.load()\n"
-            )
+            aux_subtile_load_src += f"{ci}{loaded_var} = {r_aux}.load()\n"
     if hoisted_aux_copy_lines:
         if two_cta_m128:
             # Initialize colvec scalar locals before conditional warp guard so
