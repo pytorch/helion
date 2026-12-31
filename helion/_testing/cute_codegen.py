@@ -23,9 +23,11 @@ import torch
 from torch._inductor.runtime.hints import DeviceProperties
 from torch._subclasses.fake_tensor import FakeTensor
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.overrides import TorchFunctionMode
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._python_dispatch import _get_current_dispatch_mode_stack
 from torch.utils._pytree import tree_leaves
+from torch.utils._pytree import tree_map
 from torch.utils._triton import has_triton
 
 from .._compiler.backend import Backend
@@ -37,6 +39,7 @@ from .._compiler.cute.full_tile_bounds import prove_full_tile_launch
 from .._compiler.cute.lane_loops.barriers import is_barrier as is_barrier
 from .._compiler.cute.target_facts import B200
 from .._compiler.tensor_utils import host_dispatch_mode
+from .._compiler.tensor_utils import host_function_mode
 from .._utils import triton_is_available
 from ..runtime.config import Config
 from ..runtime.cute.compile_cache import IEEE_DIVISION_COMPILE_OPTION
@@ -963,6 +966,65 @@ def full_tile_launch_plan(
     )
 
 
+def _set_fake_device(tensor: FakeTensor, device: torch.device) -> None:
+    if type.__instancecheck__(FakeTensor, tensor):
+        tensor.fake_device = device
+    else:
+        torch._C._set_fake_device(tensor, device)
+
+
+@host_function_mode
+class _FakeCudaDeviceGuardBypassMode(TorchFunctionMode):
+    """Allow fake ``cuda`` tensors to run C++ Python bindings that construct an
+    ``OptionalDeviceGuard`` before ``__torch_dispatch__`` (such as
+    ``Tensor.__getitem__`` and ``__invert__``) on PyTorch builds without CUDA."""
+
+    def __torch_function__(
+        self,
+        func: Callable[..., object],
+        types: Sequence[type],
+        args: tuple[object, ...] = (),
+        kwargs: dict[str, object] | None = None,
+    ) -> object:
+        resolved_kwargs = {} if kwargs is None else kwargs
+        try:
+            return func(*args, **resolved_kwargs)
+        except RuntimeError as exc:
+            if "not linked with support for cuda" not in str(exc):
+                raise
+
+        swapped: list[tuple[FakeTensor, torch.device]] = []
+        target_device: torch.device | None = None
+
+        def swap_to_cpu(value: object) -> object:
+            nonlocal target_device
+            if isinstance(value, FakeTensor) and value.device.type == "cuda":
+                if target_device is None:
+                    target_device = value.device
+                swapped.append((value, value.device))
+                _set_fake_device(value, torch.device("cpu"))
+            return value
+
+        tree_map(swap_to_cpu, args)
+        tree_map(swap_to_cpu, resolved_kwargs)
+        try:
+            out = func(*args, **resolved_kwargs)
+        finally:
+            for tensor, dev in swapped:
+                _set_fake_device(tensor, dev)
+
+        if target_device is not None:
+            restored_device = target_device
+
+            def restore_output(value: object) -> object:
+                if isinstance(value, FakeTensor) and value.device.type == "cpu":
+                    _set_fake_device(value, restored_device)
+                return value
+
+            tree_map(restore_output, out)
+        return out
+
+
 @contextmanager
 def cuda_metadata_trace() -> Generator[None, None, None]:
     """Real static converter, with only the traced device replaced by CUDA."""
@@ -992,6 +1054,14 @@ def cuda_metadata_trace() -> Generator[None, None, None]:
 
     try:
         with ExitStack() as stack:
+            if not torch.backends.cuda.is_built():
+                stack.enter_context(_FakeCudaDeviceGuardBypassMode())
+                stack.enter_context(
+                    patch(
+                        "torch.cuda.memory.get_allocator_backend",
+                        return_value="native",
+                    )
+                )
             stack.enter_context(
                 patch_target_facts(
                     capability=(10, 0),

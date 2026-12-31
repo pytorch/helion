@@ -802,6 +802,10 @@ def patch_target_facts(
         "is_hip": ("helion._compat._is_hip",),
     }
     with contextlib.ExitStack() as stack:
+        if not torch.backends.cuda.is_built():
+            stack.enter_context(
+                patch("torch.cuda.memory.get_allocator_backend", return_value="native")
+            )
         for name, targets in seams.items():
             value = values[name]
             if isinstance(value, _Unset):
@@ -1057,6 +1061,24 @@ def get_test_dot_precision() -> str:
 def skipIfXPU(reason: str) -> Callable[[Callable], Callable]:
     """Skip test if running with Intel XPU"""
     return unittest.skipIf(torch.xpu.is_available(), reason)
+
+
+def xfailIfXPU(reason: str) -> Callable[[Callable], Callable]:
+    """Mark test as expected failure when it fails on Intel XPU (compiled mode)."""
+
+    def decorator(test_item: Callable) -> Callable:
+        @functools.wraps(test_item)
+        def wrapper(*args: object, **kwargs: object) -> object:
+            if not is_xpu() or in_ref_eager_mode():
+                return test_item(*args, **kwargs)
+            try:
+                return test_item(*args, **kwargs)
+            except Exception:
+                pytest.xfail(reason)
+
+        return wrapper
+
+    return decorator
 
 
 def skipUnlessPallas(reason: str) -> Callable[[Callable], Callable]:

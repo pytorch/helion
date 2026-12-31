@@ -30,7 +30,6 @@ from torch.testing._internal.distributed.fake_pg import FakeStore
 
 from helion._compat import gluon_api_available
 from helion._testing import skipIfRefEagerMark
-from helion._testing import skipUnlessCudaBuilt
 from helion._testing import tile_dependency_oracle
 from helion._testing.triton_codegen import SM100_DEVICE_PROPERTIES
 from helion._testing.triton_codegen import gluon_cpu_codegen
@@ -624,7 +623,6 @@ def test_qwen3_5_pinned_slots(name: str) -> None:
     assert [n for n, on in zip(candidates, flags, strict=True) if on] == dsmem
 
 
-@skipUnlessCudaBuilt()
 @_needs_gluon
 def test_qwen3_5_gdn_search_configs_stay_valid() -> None:
     """The search never proposes ``cross_loop_dsmem`` (a hand override): the
@@ -829,7 +827,6 @@ def _glm5_3_args(
     ("name", "tokens"),
     [(name, tokens) for name, windows in _GLM5_3_KERNELS.items() for tokens in windows],
 )
-@skipUnlessCudaBuilt()
 def test_glm5_3_derived_config(name: str, tokens: int, world: int) -> None:
     module = importlib.import_module(f"pretuned_kernels.megakernels.glm5_3_tp4.{name}")
     kernel = getattr(module, name)
@@ -862,7 +859,6 @@ def test_glm5_3_derived_config(name: str, tokens: int, world: int) -> None:
         assert ring == expected, ring ^ expected
 
 
-@skipUnlessCudaBuilt()
 @_needs_gluon
 @pytest.mark.parametrize("world", [4, 8])
 def test_glm5_3_attn_out_dense(world: int) -> None:
@@ -1100,7 +1096,6 @@ def test_glm5_3_flash_mtp_moe_rows_ring_loads(tokens: int) -> None:
     assert ring == set(module.ROWS_RING_LOADS), ring ^ set(module.ROWS_RING_LOADS)
 
 
-@skipUnlessCudaBuilt()
 @_needs_gluon
 @pytest.mark.parametrize("tokens", [6, 1])
 def test_glm5_3_front_replicated_q_a(tokens: int) -> None:

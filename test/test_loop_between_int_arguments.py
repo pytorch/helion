@@ -16,7 +16,7 @@ import torch
 
 import helion
 from helion._testing import DEVICE
-from helion._testing import skipIfNotCUDA
+from helion._testing import onlyOn
 from helion._testing import skipIfRefEagerMark
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
@@ -256,7 +256,7 @@ def test_a_cute_kernel_bound_at_a_begin_of_zero_runs_a_later_begin() -> None:
 
 
 @pytest.mark.cuda
-@skipIfNotCUDA()
+@onlyOn(["cuda", "xpu"])
 @skipUnlessBackends(["triton", "cute"])
 @pytest.mark.parametrize("fn", [_tiles_between, _elements_between])
 def test_later_calls_with_another_begin_on_a_device(fn: object) -> None:

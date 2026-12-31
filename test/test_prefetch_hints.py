@@ -15,7 +15,6 @@ from helion._testing import TestCase
 from helion._testing import onlyBackends
 from helion._testing import prefetch_kernels
 from helion._testing import skipIfRefEager
-from helion._testing import skipIfXPU
 from helion._testing.cute_codegen import cpu_bind
 import helion.language as hl
 
@@ -72,9 +71,6 @@ def written_hint_roots(
 
 
 @onlyBackends(["triton"])
-# Binding for the modelled sm_100 target asks the CUDA allocator whether a
-# prefetch can take the tensor form; XPU builds of torch have no CUDA allocator.
-@skipIfXPU("the modelled CUDA target queries the CUDA allocator")
 class TestPrefetchHints(TestCase):
     @skipIfRefEager("reads compiler state, which ref mode does not build")
     def test_prefetch_only_root_loads_order_no_later_write(self) -> None:

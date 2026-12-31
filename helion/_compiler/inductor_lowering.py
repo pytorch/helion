@@ -2288,18 +2288,12 @@ def rounds_its_quotient(node: torch.fx.Node) -> bool:
     return node.target in _MODE_DIVISION_TARGETS and not _is_plain_true_division(node)
 
 
-def _rounds_before_truncating(
-    node: torch.fx.Node, dtype: torch.dtype, device: torch.device
-) -> bool:
-    """Whether eager on ``device`` rounds the quotient of ``node``, a
-    truncating division computed in ``dtype``, to that dtype before it
-    truncates it.  Its tensor-by-tensor kernel divides in the dtype, so a
-    16-bit quotient of 2.9998 is 3 by then; with a host scalar for a divisor
-    it multiplies by the scalar's fp32 reciprocal and truncates that product.
-    XPU's fp16 kernel truncates the unrounded quotient (2144 / 65 is 32
-    there and 33 on CUDA); its bf16 kernel rounds first."""
-    if dtype == torch.float16 and device.type == "xpu":
-        return False
+def _rounds_before_truncating(node: torch.fx.Node, dtype: torch.dtype) -> bool:
+    """Whether eager rounds the quotient of ``node``, a truncating division
+    computed in ``dtype``, to that dtype before it truncates it.  Its
+    tensor-by-tensor kernel divides in the dtype, so a 16-bit quotient of
+    2.9998 is 3 by then; with a host scalar for a divisor it multiplies by
+    the scalar's fp32 reciprocal and truncates that product."""
     divisor = node.args[1]
     return (
         dtype in (torch.float16, torch.bfloat16)
@@ -2559,7 +2553,7 @@ class GenerateASTFromInductor(DefaultHandler):
             exact = self._div_rn(a, b, dtype)
             if exact is None:
                 return self._default("truediv", (a, b), {})
-            if dtype is not None and _rounds_before_truncating(node, dtype, env.device):
+            if dtype is not None and _rounds_before_truncating(node, dtype):
                 rounded = self._cast_ast(self._to_ast(exact), dtype)
                 return self._lift(self._cast_ast(rounded, torch.float32))
             return exact

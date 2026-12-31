@@ -758,7 +758,7 @@ def test_the_tile_mask_of_a_top_k_covers_its_slots(cpu_codegen):
 
 
 @pytest.mark.cuda
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@onlyOn(["cuda", "rocm", "xpu"])
 @skipIfRefEager("eager's top-k has no slots past k")
 @skipIfTileIR(
     "the kernels name the Triton backend, which gathers the selected values; "
@@ -848,7 +848,7 @@ def test_the_fills_of_integer_and_bool_inputs_have_their_dtype(cpu_codegen):
 
 
 @pytest.mark.cuda
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@onlyOn(["cuda", "rocm", "xpu"])
 @skipIfRefEager("eager has no masked lanes for other to fill")
 @skipIfTileIR(
     "the kernels name the Triton backend, which gathers the selected values; "

@@ -60,6 +60,7 @@ from helion._testing import xfailIfPallas
 from helion._testing import xfailIfPallasInterpret
 from helion._testing import xfailIfPallasTpu
 from helion._testing import xfailIfTileIR
+from helion._testing import xfailIfXPU
 from helion._testing.paged_attention_batch import KV_HEAD_FROM_THE_END
 from helion._testing.paged_attention_batch import PARTIAL_FULL_TILES
 from helion._testing.paged_attention_batch import POOL_SIZE_SPECIALIZED
@@ -1363,6 +1364,7 @@ class TestExamples(RefEagerTestBase, TestCase):
             block_sizes=[1, 64, 32],
         )
 
+    @xfailIfXPU("Triton-XPU LLVM translation fails on unrealized_conversion_cast")
     def test_causal_attention_output(self):
         args = (
             torch.randn(1, 32, 512, 64, dtype=torch.float32, device=DEVICE),
