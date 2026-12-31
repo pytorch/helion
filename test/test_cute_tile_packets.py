@@ -299,7 +299,8 @@ def _ragged_copy(
 
 def _seeds(bound: BoundKernel) -> list[helion.Config]:
     """This heuristic's seeds.  They stand behind the kernel's other seeds, where those
-    are few."""
+    are few.  (No kernel here stores a row several times, which gets one seed more,
+    behind these: ``test_cute_repeated_rows.py``.)"""
     assert bound.host_function is not None
     with bound.env:
         found = CuteTilePacketsHeuristic.get_seed_configs(

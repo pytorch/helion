@@ -241,6 +241,7 @@ from .cute_register_chain import CuteRegisterChainHeuristic
 from .cute_register_runs import CuteRegisterRunsHeuristic
 from .cute_register_runs import register_run_seed_configs
 from .cute_register_subblocks import CuteRegisterSubblocksHeuristic
+from .cute_repeated_rows import CuteRepeatedRowsHeuristic
 from .cute_resident_reductions import CuteResidentReductionHeuristic
 from .cute_resident_sequence import CuteResidentSequenceHeuristic
 from .cute_rolled_cluster_packet import CuteRolledClusterPacketHeuristic
@@ -1026,8 +1027,8 @@ def postprocess_seed_configs(
         configs.extend(indexed_rows)
         env.config_spec.autotuner_heuristics.append(CuteIndexedRowPacketsHeuristic.name)
     # More tiles and register transposes for some layout changes, behind every seed but
-    # those of plain tiles below, the fallback's too.  They lead the search behind the
-    # leads that the kernel had.
+    # those of plain tiles and repeated rows below, the fallback's too.  They lead the
+    # search behind the leads that the kernel had.
     later = env.config_spec.seeds.later_seeds
     layout_changes = [seed for seed in later if seed not in configs]
     if layout_changes:
@@ -1051,6 +1052,16 @@ def postprocess_seed_configs(
         if packets:
             configs.extend(packets)
             env.config_spec.autotuner_heuristics.append(CuteTilePacketsHeuristic.name)
+    # Threads that store several copies of a row: behind every other seed (the rule
+    # above counts those ahead of it), and the compiler's pick for such a kernel.  A
+    # kernel without a seed starts from its default config, and keeps doing so.
+    repeated_rows = (
+        CuteRepeatedRowsHeuristic.get_seed_config(env, device_ir) if configs else None
+    )
+    if repeated_rows is not None:
+        configs.append(repeated_rows)
+        env.config_spec.autotuner_heuristics.append(CuteRepeatedRowsHeuristic.name)
+        env.config_spec.autotuner_lead_seeds.append(repeated_rows)
     CuteTransposedStoreSeedsHeuristic.lower_staged_floors(env, device_ir, configs)
     # On dual-B, gathered-A, pointwise A-prologue, and grouped-epilogue binds
     # where at least one worklist seed survived, ``surface.py`` locks
