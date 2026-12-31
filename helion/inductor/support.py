@@ -208,8 +208,8 @@ def mix_order_split(xnumel: int, device: torch.device) -> int | None:
 
 
 # The splits from which on a second launch pays (splits_partials_sum()). On a GB300
-# 2**14 splits of 32 columns take 11 us in one kernel, and 5 us (CuTe) or 8 us
-# (Triton) in two. With 2**13 splits some numbers of columns got slower.
+# 2**14 splits of 32 columns take CuTe 11.3 us in one kernel and 4.4 us in two, and
+# Triton 12.5 and 10.1 us. With 2**13 splits some numbers of columns got slower.
 MIN_SPLIT_PARTIALS = 2**14
 
 

@@ -5318,6 +5318,29 @@ class TestMixOrderPartialsSum(TestCase):
         self.assertEqual(SOURCE_RE.findall(code)[1:], [first, second])
 
     @unittest.skipUnless(MIX_ORDER_FINISHES, "such a pair is not mixed")
+    def test_partials_may_begin_at_any_byte(self):
+        # The partials of the second sum are behind those of the first one in the
+        # workspace: 16385 splits of 17 float32 end at byte 1114180.
+        def fn(x, w):
+            y = x * w
+            return y.sum(1), y.sum(0), (y * x).sum(0)
+
+        options = {"triton.mix_order_reduction": True, "alignment_asserts_inputs": True}
+        code = helion_output_code(
+            fn,
+            cuda_tensor(2**21 + 128, 17),
+            cuda_tensor(17),
+            autotune_effort="quick",
+            **options,
+        )
+        calls = re.findall(r" = partials_sum_16385_17_cuda0\(", code)
+        self.assertEqual(len(calls), 2)
+        asserted = re.findall(r"assert_alignment\((\w+), 16, 'input'\)", code)
+        # (Those of x and w stay.)
+        self.assertTrue(asserted)
+        self.assertFalse([name for name in asserted if "partials" in name])
+
+    @unittest.skipUnless(MIX_ORDER_FINISHES, "such a pair is not mixed")
     def test_partials_are_split_once(self):
         # 20800 splits are 2600 trees: 20 chunks of 130, each of which Inductor would
         # split into 2 once more, for a third launch.
@@ -5395,7 +5418,10 @@ class TestMixOrderPartialsSum(TestCase):
         exact = table.double().sum(0)
         total = sum_partials(table)
         self.assertEqual(total.dtype, torch.float32)
-        torch.testing.assert_close(total.double(), exact, rtol=0, atol=1e-5)
+        # fp32's eps times the largest sum, one to two ulps of it. The trees' own fp32
+        # adds are off by less than that.
+        atol = torch.finfo(torch.float32).eps * exact.abs().max().item()
+        torch.testing.assert_close(total.double(), exact, rtol=0, atol=atol)
         table = torch.full((4096, 2), 2.0**-30)
         table[0] = 1.0
         self.assertTrue(torch.equal(sum_partials(table), table.double().sum(0).float()))
