@@ -332,6 +332,9 @@ from helion._compiler.cute.tcgen05_constants import (
     TCGEN05_TWO_CTA_EDGE_K_TAIL_CLC_AUX_TMA_L2_GROUPING,
 )
 from helion._compiler.cute.tcgen05_constants import (
+    TCGEN05_TWO_CTA_EDGE_K_TAIL_DEEP_BLOCK_K,
+)
+from helion._compiler.cute.tcgen05_constants import (
     TCGEN05_TWO_CTA_EDGE_K_TAIL_L2_GROUPING,
 )
 from helion._compiler.cute.tcgen05_constants import (
@@ -13810,6 +13813,13 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
     def test_cute_tcgen05_cluster_m2_seed_heuristic_for_edge_k_tail_family(
         self,
     ) -> None:
+        # (the seeds' rings are priced on the device's shared memory: pinned
+        # to a GB300's, as the capability is)
+        smem = patch.object(
+            target_facts, "per_cta_smem_capacity_bytes", return_value=232448
+        )
+        smem.start()
+        self.addCleanup(smem.stop)
         args = (
             torch.empty([5000, 5000], device=DEVICE, dtype=HALF_DTYPE),
             torch.empty([5000, 5000], device=DEVICE, dtype=HALF_DTYPE),
@@ -13856,7 +13866,7 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             for config in spec.compiler_seed_configs
             if config.config.get("tcgen05_cluster_m") == 2
         ]
-        self.assertEqual(len(raw_seeded), 6)
+        self.assertEqual(len(raw_seeded), 9)
         raw_seed = next(
             config
             for config in raw_seeded
@@ -13881,13 +13891,77 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             if config.get(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY)
             == Tcgen05PersistenceModel.CLC_PERSISTENT.value
         ]
-        self.assertEqual(len(raw_clc_seeds), 3)
+        self.assertEqual(len(raw_clc_seeds), 6)
         raw_wide_clc_aux_tma_seed = next(
             config
             for config in raw_clc_seeds
             if config.get(TCGEN05_AUX_LOAD_MODE_CONFIG_KEY) == TCGEN05_AUX_LOAD_MODE_TMA
             and config["block_sizes"][1] == TCGEN05_TWO_CTA_BLOCK_N
+            and config["block_sizes"][2] == TCGEN05_TWO_CTA_EDGE_K_TAIL_BLOCK_K
         )
+        # The half-depth K tile twins of that seed: the ring as deep as fits
+        # beside the producer warp's rings, the plain raster, on the 2x1 pair
+        # and on the 2x2 cluster (5000 columns are an even 20 tiles of 256).
+        # The 2x2 twin again at the (128, 32) subtile, which narrows the
+        # producer's ring and the C ring and so holds one more AB stage.
+        raw_half_depth_clc_seeds = [
+            config
+            for config in raw_clc_seeds
+            if config["block_sizes"][2] == TCGEN05_TWO_CTA_EDGE_K_TAIL_DEEP_BLOCK_K
+        ]
+        raw_deep_clc_aux_tma_seeds = [
+            config
+            for config in raw_half_depth_clc_seeds
+            if config.get("tcgen05_epi_subtile_n") is None
+        ]
+        self.assertEqual(
+            [seed.get("tcgen05_cluster_n", 1) for seed in raw_deep_clc_aux_tma_seeds],
+            [1, 2],
+        )
+        (raw_narrow_subtile_seed,) = (
+            config
+            for config in raw_half_depth_clc_seeds
+            if config.get("tcgen05_epi_subtile_n") is not None
+        )
+        self.assertEqual(raw_narrow_subtile_seed["tcgen05_epi_subtile_n"], 32)
+        self.assertEqual(raw_narrow_subtile_seed["tcgen05_cluster_n"], 2)
+        deep_ab_stages = repair.aux_tma_edge_pair_ab_stages(
+            spec._cute_tcgen05_config, dict(raw_deep_clc_aux_tma_seeds[0])
+        )
+        assert deep_ab_stages is not None
+        self.assertGreater(deep_ab_stages, TCGEN05_TWO_CTA_EDGE_K_TAIL_AB_STAGES)
+        self.assertEqual(
+            raw_narrow_subtile_seed["tcgen05_ab_stages"], deep_ab_stages + 1
+        )
+        self.assertEqual(
+            {
+                key: value
+                for key, value in raw_narrow_subtile_seed.items()
+                if key not in ("tcgen05_epi_subtile_n", "tcgen05_ab_stages")
+            },
+            {
+                key: value
+                for key, value in raw_deep_clc_aux_tma_seeds[1].items()
+                if key != "tcgen05_ab_stages"
+            },
+        )
+        for deep_seed in raw_deep_clc_aux_tma_seeds:
+            self.assertEqual(
+                deep_seed["block_sizes"][:2],
+                [TCGEN05_TWO_CTA_BLOCK_M, TCGEN05_TWO_CTA_BLOCK_N],
+            )
+            self.assertEqual(deep_seed["tcgen05_ab_stages"], deep_ab_stages)
+            self.assertEqual(deep_seed["l2_groupings"], [1])
+            self.assertEqual(
+                deep_seed["tcgen05_acc_stages"],
+                TCGEN05_TWO_CTA_EDGE_K_TAIL_CLC_AUX_TMA_ACC_STAGES,
+            )
+            self.assertEqual(
+                deep_seed[TCGEN05_AUX_LOAD_MODE_CONFIG_KEY], TCGEN05_AUX_LOAD_MODE_TMA
+            )
+            self.assertEqual(
+                deep_seed["range_flattens"], expected_clc_aux_tma_range_flattens
+            )
         raw_narrow_clc_aux_tma_seed = next(
             config
             for config in raw_clc_seeds
@@ -13930,7 +14004,7 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             for config in spec.autotune_seed_configs()
             if config.config.get("tcgen05_warp_spec_c_input_warps") == 1
         ]
-        self.assertEqual(len(c_input_seeds), 5)
+        self.assertEqual(len(c_input_seeds), 8)
         c_input_seed = next(
             seed
             for seed in c_input_seeds
@@ -14031,7 +14105,7 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
 
         config_gen = spec.create_config_generation()
         seed_pairs = config_gen.seed_flat_config_pairs()
-        self.assertEqual(len(seed_pairs), 6)
+        self.assertEqual(len(seed_pairs), 9)
         normalized_seeds = [normalized.config for _flat, normalized in seed_pairs]
         normalized_seed = next(
             config
@@ -14058,15 +14132,84 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             if config.get(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY)
             == Tcgen05PersistenceModel.CLC_PERSISTENT.value
         ]
-        self.assertEqual(len(normalized_clc_seeds), 3)
+        self.assertEqual(len(normalized_clc_seeds), 6)
         normalized_wide_clc_aux_tma_seed = next(
             config
             for config in normalized_clc_seeds
             if config.get(TCGEN05_AUX_LOAD_MODE_CONFIG_KEY) == TCGEN05_AUX_LOAD_MODE_TMA
             and config["block_sizes"][1] == TCGEN05_TWO_CTA_BLOCK_N
+            and config["block_sizes"][2] == TCGEN05_TWO_CTA_EDGE_K_TAIL_BLOCK_K
+        )
+        # The deep twins, the narrow-subtile one among them, survive the
+        # search's projection as seeded.
+        for deep_seed in (*raw_deep_clc_aux_tma_seeds, raw_narrow_subtile_seed):
+            normalized_deep = next(
+                config
+                for config in normalized_clc_seeds
+                if config["block_sizes"][2] == TCGEN05_TWO_CTA_EDGE_K_TAIL_DEEP_BLOCK_K
+                and config.get("tcgen05_cluster_n", 1)
+                == deep_seed.get("tcgen05_cluster_n", 1)
+                and config.get("tcgen05_epi_subtile_n")
+                == deep_seed.get("tcgen05_epi_subtile_n")
+            )
+            for key in (
+                "tcgen05_ab_stages",
+                "tcgen05_acc_stages",
+                "l2_groupings",
+                TCGEN05_AUX_LOAD_MODE_CONFIG_KEY,
+                TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY,
+            ):
+                self.assertEqual(normalized_deep[key], deep_seed[key], key)
+        # A sample of the producer pair keeps its half-depth K tile, its 2x2
+        # cluster and its tile order; its ring takes the deepest fit.
+        projected_deep_config = dict(raw_wide_clc_aux_tma_seed)
+        projected_deep_config["block_sizes"] = [
+            128,
+            64,
+            TCGEN05_TWO_CTA_EDGE_K_TAIL_DEEP_BLOCK_K,
+        ]
+        projected_deep_config["tcgen05_cluster_n"] = 2
+        projected_deep_config["tcgen05_ab_stages"] = 3
+        projected_deep_config["l2_groupings"] = [4]
+        repair.fix_search_config(spec._cute_tcgen05_config, projected_deep_config)
+        self.assertEqual(
+            projected_deep_config["block_sizes"][:3],
+            [
+                TCGEN05_TWO_CTA_BLOCK_M,
+                TCGEN05_TWO_CTA_BLOCK_N,
+                TCGEN05_TWO_CTA_EDGE_K_TAIL_DEEP_BLOCK_K,
+            ],
+        )
+        self.assertEqual(projected_deep_config["tcgen05_cluster_n"], 2)
+        self.assertEqual(projected_deep_config["tcgen05_ab_stages"], deep_ab_stages)
+        self.assertEqual(projected_deep_config["l2_groupings"], [4])
+        self.assertEqual(
+            projected_deep_config[TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY],
+            Tcgen05PersistenceModel.CLC_PERSISTENT.value,
+        )
+        # Register (SIMT) reads keep the family's 128-deep point.
+        projected_simt_config = dict(projected_deep_config)
+        projected_simt_config["block_sizes"] = [
+            128,
+            64,
+            TCGEN05_TWO_CTA_EDGE_K_TAIL_DEEP_BLOCK_K,
+        ]
+        projected_simt_config[TCGEN05_AUX_LOAD_MODE_CONFIG_KEY] = "simt"
+        repair.fix_search_config(spec._cute_tcgen05_config, projected_simt_config)
+        self.assertEqual(
+            projected_simt_config["block_sizes"][2],
+            TCGEN05_TWO_CTA_EDGE_K_TAIL_BLOCK_K,
+        )
+        self.assertEqual(
+            projected_simt_config["tcgen05_ab_stages"],
+            TCGEN05_TWO_CTA_EDGE_K_TAIL_AB_STAGES,
         )
         projected_wide_clc_aux_tma_config = dict(raw_wide_clc_aux_tma_seed)
-        projected_wide_clc_aux_tma_config["block_sizes"] = [128, 64, 64]
+        projected_wide_clc_aux_tma_config["block_sizes"] = [
+            128,
+            64,
+            TCGEN05_TWO_CTA_EDGE_K_TAIL_BLOCK_K,
+        ]
         projected_wide_clc_aux_tma_config["pid_type"] = "flat"
         projected_wide_clc_aux_tma_config["tcgen05_acc_stages"] = (
             TCGEN05_TWO_CTA_EDGE_K_TAIL_ACC_STAGES
@@ -14092,9 +14235,10 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
                 TCGEN05_TWO_CTA_EDGE_K_TAIL_BLOCK_K,
             ],
         )
+        # (the tile order is the sample's)
         self.assertEqual(
             projected_wide_clc_aux_tma_config["l2_groupings"],
-            [TCGEN05_TWO_CTA_EDGE_K_TAIL_CLC_AUX_TMA_L2_GROUPING],
+            [TCGEN05_TWO_CTA_EDGE_K_TAIL_L2_GROUPING],
         )
         self.assertEqual(
             projected_wide_clc_aux_tma_config["tcgen05_acc_stages"],
@@ -14308,10 +14452,44 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             self.assertEqual(seed["tcgen05_warp_spec_scheduler_warps"], 1)
             self.assertEqual(seed["tcgen05_warp_spec_c_input_warps"], 1)
             self.assertEqual(seed["tcgen05_cluster_m"], 2)
-            self.assertEqual(seed["tcgen05_cluster_n"], 1)
             self.assertEqual(
                 seed["indexing"], ["tensor_descriptor"] * spec.indexing.length
             )
+        # (the 2x2 cluster is the deep aux-TMA twins' alone: at the
+        # with-source subtile and at the narrow one)
+        self.assertEqual(
+            [
+                (seed["block_sizes"][2], seed["tcgen05_epi_subtile_n"])
+                for seed in normalized_clc_seeds
+                if seed["tcgen05_cluster_n"] == 2
+            ],
+            [
+                (TCGEN05_TWO_CTA_EDGE_K_TAIL_DEEP_BLOCK_K, None),
+                (TCGEN05_TWO_CTA_EDGE_K_TAIL_DEEP_BLOCK_K, 32),
+            ],
+        )
+        # The deep twins come after the family's other seeds, the
+        # narrow-subtile one last: a population of seven holds the default
+        # and the six seeds the family had before them, the narrow-N seed
+        # among them (asserted below), and one of ten holds every seed.
+        self.assertEqual(
+            [
+                (seed["block_sizes"][2], seed["tcgen05_epi_subtile_n"])
+                for seed in normalized_seeds[-3:]
+            ],
+            [
+                (TCGEN05_TWO_CTA_EDGE_K_TAIL_DEEP_BLOCK_K, None),
+                (TCGEN05_TWO_CTA_EDGE_K_TAIL_DEEP_BLOCK_K, None),
+                (TCGEN05_TWO_CTA_EDGE_K_TAIL_DEEP_BLOCK_K, 32),
+            ],
+        )
+        self.assertEqual(
+            sum(
+                config.config["tcgen05_cluster_m"] == 2
+                for config in config_gen.random_population(10)
+            ),
+            9,
+        )
 
         configs = config_gen.random_population(7)
         self.assertEqual(configs[0].config["tcgen05_cluster_m"], 1)
@@ -14360,6 +14538,13 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
     def test_cute_tcgen05_clc_search_normalizes_valid_and_invalid_cases(
         self,
     ) -> None:
+        # (the seeds' rings are priced on the device's shared memory: pinned
+        # to a GB300's, as the capability is)
+        smem = patch.object(
+            target_facts, "per_cta_smem_capacity_bytes", return_value=232448
+        )
+        smem.start()
+        self.addCleanup(smem.stop)
         kernel = fresh(cute_matmul_bias_residual_gelu)
 
         args = (
@@ -14453,18 +14638,29 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             minimal_preprojection_clc_aux_tma_config,
             _fix_invalid=True,
         )
+        # The producer pair keeps the sample's half-depth K tile, with the
+        # ring as deep as fits beside its aux rings, and the sample's tile
+        # order (here the default raster).
         self.assertEqual(
             minimal_preprojection_clc_aux_tma_config["block_sizes"][:3],
             [
                 TCGEN05_TWO_CTA_BLOCK_M,
                 TCGEN05_TWO_CTA_BLOCK_N,
-                TCGEN05_TWO_CTA_EDGE_K_TAIL_BLOCK_K,
+                TCGEN05_TWO_CTA_EDGE_K_TAIL_DEEP_BLOCK_K,
             ],
         )
         self.assertEqual(
-            minimal_preprojection_clc_aux_tma_config["l2_groupings"],
-            [TCGEN05_TWO_CTA_EDGE_K_TAIL_CLC_AUX_TMA_L2_GROUPING],
+            minimal_preprojection_clc_aux_tma_config["tcgen05_ab_stages"],
+            repair.aux_tma_edge_pair_ab_stages(
+                bound.config_spec._cute_tcgen05_config,
+                dict(minimal_preprojection_clc_aux_tma_config),
+            ),
         )
+        self.assertGreater(
+            minimal_preprojection_clc_aux_tma_config["tcgen05_ab_stages"],
+            TCGEN05_TWO_CTA_EDGE_K_TAIL_AB_STAGES,
+        )
+        self.assertEqual(minimal_preprojection_clc_aux_tma_config["l2_groupings"], [1])
         self.assertEqual(
             minimal_preprojection_clc_aux_tma_config["range_flattens"],
             expected_clc_aux_tma_range_flattens,
@@ -14489,10 +14685,7 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
                 unresolved_range_clc_aux_tma_config,
                 _fix_invalid=True,
             )
-        self.assertEqual(
-            unresolved_range_clc_aux_tma_config["l2_groupings"],
-            [TCGEN05_TWO_CTA_EDGE_K_TAIL_CLC_AUX_TMA_L2_GROUPING],
-        )
+        self.assertEqual(unresolved_range_clc_aux_tma_config["l2_groupings"], [1])
         self.assertNotIn("range_flattens", unresolved_range_clc_aux_tma_config)
         self.assertNotIn("range_multi_buffers", unresolved_range_clc_aux_tma_config)
         self.assertNotIn("range_warp_specializes", unresolved_range_clc_aux_tma_config)
@@ -14515,6 +14708,9 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             TCGEN05_AUX_LOAD_MODE_TMA
         )
         bound.config_spec.normalize(narrow_invalid_cluster_n_config, _fix_invalid=True)
+        # The narrow tile takes no 2x2 cluster: the sample widens to the
+        # 256-wide producer pair, whose CLC schedule runs it (register reads,
+        # ``invalid_cluster_n_config`` above, do not).
         self.assertEqual(
             narrow_invalid_cluster_n_config["block_sizes"][:3],
             [
@@ -14523,9 +14719,10 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
                 TCGEN05_TWO_CTA_EDGE_K_TAIL_BLOCK_K,
             ],
         )
+        self.assertEqual(narrow_invalid_cluster_n_config["tcgen05_cluster_n"], 2)
         self.assertEqual(
             narrow_invalid_cluster_n_config[TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY],
-            Tcgen05PersistenceModel.STATIC_PERSISTENT.value,
+            Tcgen05PersistenceModel.CLC_PERSISTENT.value,
         )
         reset_config = dict(valid_config)
         reset_config["pid_type"] = "flat"
@@ -14977,10 +15174,10 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
     def test_cute_tcgen05_aux_tma_full_tile_search_projection(self) -> None:
         # Cycle 88 (Workstream B): on the residual full-tile cluster_m=2
         # family (T20-shape 6144³ bf16 residual_add), the search projection
-        # ``_fix_aux_tma_full_tile_search_config`` forces cluster_m=2 SIMT
-        # candidates onto the validated aux-TMA producer regime so the
-        # +14 pp aux-TMA gain is banked deterministically. cluster_m=1
-        # candidates stay untouched.
+        # ``_fix_aux_tma_full_tile_search_config`` completes a cluster_m=2
+        # candidate that asks for the producer warp's ring into the validated
+        # aux-TMA producer regime. A candidate on register reads keeps its
+        # schedule, and cluster_m=1 candidates stay untouched.
         @helion.kernel(backend="cute")
         def cute_matmul_residual_add(
             x: torch.Tensor,
@@ -15033,19 +15230,35 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
                 for config in spec.autotune_seed_configs()
             )
         )
-        # A cluster_m=2 SIMT monolithic ab=3 candidate is projected onto the
-        # aux-TMA regime (role_local_with_scheduler + warps + ab=2 + tma).
-        cm2 = helion.Config(
-            block_sizes=[256, 256, 128],
-            indexing=["tensor_descriptor", "tensor_descriptor", "tensor_descriptor"],
-            pid_type="persistent_interleaved",
-            tcgen05_cluster_m=2,
-            tcgen05_cluster_n=1,
-            tcgen05_ab_stages=3,
-            tcgen05_acc_stages=2,
-            tcgen05_c_stages=2,
-            tcgen05_strategy=Tcgen05Strategy.ROLE_LOCAL_MONOLITHIC.value,
-            tcgen05_persistence_model="static_persistent",
+        # A cluster_m=2 monolithic ab=3 candidate that asks for the TMA aux
+        # load is projected onto the aux-TMA regime (role_local_with_scheduler
+        # + warps + ab=2).
+        cm2_fields: dict[str, object] = {
+            "block_sizes": [256, 256, 128],
+            "indexing": ["tensor_descriptor", "tensor_descriptor", "tensor_descriptor"],
+            "pid_type": "persistent_interleaved",
+            "tcgen05_cluster_m": 2,
+            "tcgen05_cluster_n": 1,
+            "tcgen05_ab_stages": 3,
+            "tcgen05_acc_stages": 2,
+            "tcgen05_c_stages": 2,
+            "tcgen05_strategy": Tcgen05Strategy.ROLE_LOCAL_MONOLITHIC.value,
+            "tcgen05_persistence_model": "static_persistent",
+        }
+        # The same candidate on register reads keeps them, and its schedule.
+        cm2_simt = helion.Config.from_dict(cm2_fields)
+        spec.normalize(cm2_simt, _fix_invalid=True)
+        self.assertEqual(
+            cm2_simt.config.get(TCGEN05_AUX_LOAD_MODE_CONFIG_KEY, "simt"), "simt"
+        )
+        self.assertEqual(
+            cm2_simt.config["tcgen05_strategy"],
+            Tcgen05Strategy.ROLE_LOCAL_MONOLITHIC.value,
+        )
+        self.assertEqual(cm2_simt.config["tcgen05_cluster_m"], 2)
+        self.assertEqual(cm2_simt.config.get(TCGEN05_WARP_SPEC_C_INPUT_WARPS_KEY, 0), 0)
+        cm2 = helion.Config.from_dict(
+            {**cm2_fields, TCGEN05_AUX_LOAD_MODE_CONFIG_KEY: TCGEN05_AUX_LOAD_MODE_TMA}
         )
         # The budget was recorded into the constraints at bind time (mocked to
         # B200 above), so ``c_stages_fits`` is deterministic here.

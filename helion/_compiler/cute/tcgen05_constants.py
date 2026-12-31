@@ -1807,9 +1807,17 @@ def tcgen05_role_launch_n_width(epi_warp_groups: int) -> int:
 # auxiliary and 64 output registers and spills) at the cost of twice the
 # TMEM-load / barrier / store iterations; it is what lets the auxiliary
 # prefetch ring and the per-group hoist fit their register budget on the
-# 256-wide CTA-pair tile.
+# 256-wide CTA-pair tile. On the producer warp's pair
+# (``tcgen05_aux_load_mode="tma"`` behind the C-input warp) the ring that
+# stages the exact-shape operands takes the same subtile, so the narrow one
+# halves both rings and frees an AB stage
+# (``tcgen05_config.repair._producer_pair_subtile_refusal``).
 TCGEN05_EPI_SUBTILE_N_CONFIG_KEY = "tcgen05_epi_subtile_n"
 TCGEN05_EPI_SUBTILE_N_CHOICES = (None, 16, 32, 64)
+# The narrow subtile the producer warp's pair is seeded at: half of CuTe's
+# with-source (128, 64) on a 256-wide 16-bit tile, for its ring and the C
+# ring alike (``tcgen05.knobs.producer_ring_epi_subtile_n``).
+TCGEN05_PRODUCER_PAIR_NARROW_SUBTILE_N = 32
 # Subtiles of the role-local TMA-store epilogue staged and stored per round
 # (one async-proxy fence, one named barrier and one bulk commit per round;
 # ``tcgen05_epilogue_rounds``).  1 is the per-subtile loop.  The C ring keeps
@@ -1817,6 +1825,51 @@ TCGEN05_EPI_SUBTILE_N_CHOICES = (None, 16, 32, 64)
 # grouped row-union profiles size their ring from it.
 TCGEN05_EPI_ROUND_SUBTILES_CONFIG_KEY = "tcgen05_epi_round_subtiles"
 TCGEN05_EPI_ROUND_SUBTILES_CHOICES = (1, 2, 4)
+# How the role-local TMA-store epilogue's per-subtile loop is compiled.
+# ``unrolled`` asks LLVM for one copy of the body per subtile
+# (``cutlass.range(n, unroll_full=True)``), which lets the next subtile's
+# TMEM load overlap the current one's barriers and store; ``rolled`` keeps
+# one copy that every subtile runs (``cutlass.range(n, unroll=1)``). A plain
+# body is short and runs fastest unrolled; a math-bound one (an exact erf
+# over a 64-column subtile is about 1800 SASS instructions, four copies of
+# it 115 KB) runs each copy slower than the single one. GB300, the same
+# pinned config either way, us per call (the benchmark's event timer):
+#
+#     bf16 5000^3 bias + residual + GELU (256x256x64 CLC pair)  203.6 -> 197.5
+#     fp32 4096^3 bias + residual + GELU                        183.9 -> 180.3
+#     bf16 4096x11008x4096 SiLU                                 234.8 -> 233.5
+#     bf16 4096x4096x512 bias                                    17.6 ->  18.4
+#     bf16 4096^3 plain                                          84.2 ->  85.5
+#     bf16 1024x16384x4096 residual add                          96.5 ->  97.5
+#
+# ``auto``, the default, leaves the form to the store lowering's own rule
+# (``cute_epilogue.epilogue_chain_prefers_rolled_subtile_loop``): it rolls
+# the loop of a heavy chain (two transcendental ops, eight steps, or an erf
+# or GELU) over more than two subtiles and unrolls every other, so a config
+# without the key renders what it rendered before the knob. The two named
+# forms override the rule in either direction: ``rolled`` reaches the chains
+# of one transcendental op (SiLU above, a sigmoid) and the two-subtile loops
+# it leaves unrolled, ``unrolled`` the heavy chains it rolls.
+#
+# The loops the epilogue warp groups, the auxiliary prefetch ring and the
+# store rounds walk at trace time (their index selects ring buffers) have
+# no rolled form.
+TCGEN05_EPI_SUBTILE_LOOP_CONFIG_KEY = "tcgen05_epi_subtile_loop"
+TCGEN05_EPI_SUBTILE_LOOP_AUTO = "auto"
+TCGEN05_EPI_SUBTILE_LOOP_UNROLLED = "unrolled"
+TCGEN05_EPI_SUBTILE_LOOP_ROLLED = "rolled"
+# (``auto`` first: a fragment's default is its first choice)
+TCGEN05_EPI_SUBTILE_LOOPS = (
+    TCGEN05_EPI_SUBTILE_LOOP_AUTO,
+    TCGEN05_EPI_SUBTILE_LOOP_UNROLLED,
+    TCGEN05_EPI_SUBTILE_LOOP_ROLLED,
+)
+# What a search draws: the named forms (``auto`` renders as one of them on
+# every kernel).
+TCGEN05_EPI_SUBTILE_LOOP_SEARCH_CHOICES = (
+    TCGEN05_EPI_SUBTILE_LOOP_UNROLLED,
+    TCGEN05_EPI_SUBTILE_LOOP_ROLLED,
+)
 
 
 class Tcgen05RowvecAuxRow(NamedTuple):
@@ -1874,6 +1927,24 @@ class Tcgen05RowvecAuxFacts(NamedTuple):
     # Those the producer-warp aux ring carries (``stages_through_smem_ring``:
     # rank-2 only, not a boolean mask), priced by ``aux_producer_ring_smem``.
     producer_ring_aux_itemsizes: tuple[int, ...] = ()
+    # The most transcendental unary ops any analyzed store's chain applies
+    # per element (``Tcgen05UnaryEpilogueChain.transcendental_op_count``):
+    # what the paired pipeline's facts record as
+    # ``epilogue_transcendental_ops``, for the kernels those facts do not
+    # cover (32-bit operands).
+    transcendental_ops: int = 0
+    # Whether an analyzed store's chain is one whose subtile loop the store
+    # lowering rolls by itself
+    # (``cute_epilogue.epilogue_chain_prefers_rolled_subtile_loop``, under
+    # ``tcgen05_epi_subtile_loop="auto"``): its seeds leave the loop to that
+    # rule, which keeps a two-subtile loop unrolled.
+    chain_rolls_subtile_loop: bool = False
+    # How many of ``transcendental_ops`` the row-vector hoist computes once
+    # per column of a tile (``hoisted_rowvec_expr_count``), outside the
+    # store's subtile loop (``cute_epilogue.hoisted_transcendental_op_count``),
+    # on the tiles where the store lowering hoists (``store_epilogue``'s
+    # ``can_hoist_rowvec_subexprs``: 128 rows or more per CTA).
+    hoisted_transcendental_ops: int = 0
 
 
 def tcgen05_rowvec_stage_smem_bytes(

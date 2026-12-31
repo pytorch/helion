@@ -87,6 +87,7 @@ from ..grouped_row_union import schedule_supported as row_union_schedule_support
 from ..pipeline_smem import TCGEN05_CTA_GROUP_CONFIG_KEY
 from ..pipeline_smem import TCGEN05_SMEM_AWARE_MAX_AB_STAGES
 from ..pipeline_smem import one_cta_pipeline_tile_modeled
+from ..pipeline_smem import tcgen05_priced_epilogue_tile
 from ..pipeline_smem import tcgen05_prologue_w2c2_admitted
 from ..split_k_workspace_config import PARTITIONS_KEY
 from ..split_k_workspace_config import STAGES_KEY
@@ -121,6 +122,7 @@ from ..strategies import Tcgen05Strategy
 from ..strategies import layout_overrides_from_config
 from ..strategies import tcgen05_epilogue_subtile_m
 from ..strategies import tcgen05_explicit_epilogue_tile_supported
+from ..strategies import tcgen05_is_two_cta_m128
 from ..strategies import validate_tcgen05_strategy_invariants
 from ..strategies import warp_spec_from_config
 from ..tcgen05.knobs import acc_stages_knob
@@ -184,6 +186,11 @@ from ..tcgen05_constants import TCGEN05_CUBIN_LINEINFO_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_DIAGNOSTIC_INVALID_OUTPUT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_EPI_ROUND_SUBTILES_CHOICES
 from ..tcgen05_constants import TCGEN05_EPI_ROUND_SUBTILES_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_EPI_SUBTILE_LOOP_AUTO
+from ..tcgen05_constants import TCGEN05_EPI_SUBTILE_LOOP_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_EPI_SUBTILE_LOOP_ROLLED
+from ..tcgen05_constants import TCGEN05_EPI_SUBTILE_LOOP_UNROLLED
+from ..tcgen05_constants import TCGEN05_EPI_SUBTILE_LOOPS
 from ..tcgen05_constants import TCGEN05_EPI_SUBTILE_N_CHOICES
 from ..tcgen05_constants import TCGEN05_EPI_SUBTILE_N_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_EPI_WARP_GROUP_CHOICES
@@ -270,6 +277,7 @@ from ..tcgen05_constants import TCGEN05_TMEM_A_TWO_CTA_ACC_COLS
 from ..tcgen05_constants import TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_M
 from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_N
+from ..tcgen05_constants import TCGEN05_TWO_CTA_EDGE_K_TAIL_AB_STAGES
 from ..tcgen05_constants import TCGEN05_TWO_CTA_EDGE_K_TAIL_BLOCK_K
 from ..tcgen05_constants import TCGEN05_TWO_CTA_EDGE_K_TAIL_DEEP_BLOCK_K
 from ..tcgen05_constants import TCGEN05_TWO_CTA_EDGE_K_TAIL_NARROW_ACC_STAGES
@@ -3972,13 +3980,25 @@ def _fix_cluster_m2_search_config(
         return
     edge_k_tail_family = constraints.allow_edge_k_tail_family
     is_narrow_clc_aux_tma = _is_clc_aux_tma_narrow_n_request(state, config)
+    # The aux-TMA producer pair on the family's 256-wide tile
+    # (``_aux_tma_edge_pair_request``).
+    aux_tma_pair = (
+        edge_k_tail_family
+        and not is_narrow_clc_aux_tma
+        and _aux_tma_edge_pair_request(state, config)
+    )
     if edge_k_tail_family:
         # Plain (no-aux) kernels may keep a sampled deep-AB bk (the
-        # bk=64/ab=5 family, see _plain_edge_deep_ab_stages); aux kernels
-        # stay projected onto their validated bk=128/256 regimes.
+        # bk=64/ab=5 family, see _plain_edge_deep_ab_stages), and so may
+        # the aux-TMA producer pair (``_AUX_TMA_EDGE_PAIR_BLOCK_KS``); the
+        # other aux kernels stay projected onto their validated bk=128/256
+        # regimes.
         sampled_bk = block_sizes[k_index]
         if not (
-            not state.aux_kernel_detected
+            (
+                not state.aux_kernel_detected
+                or (aux_tma_pair and sampled_bk in _AUX_TMA_EDGE_PAIR_BLOCK_KS)
+            )
             and isinstance(sampled_bk, int)
             and not isinstance(sampled_bk, bool)
             and cluster_m2_bk_is_valid(sampled_bk, constraints)
@@ -4211,13 +4231,28 @@ def _fix_cluster_m2_search_config(
         # Placement keys remain available for non-edge diagnostic/search
         # paths, but edge+K-tail candidates do not explore partially
         # mutated placement variants.
+        sampled_l2_groupings = config.get("l2_groupings")
         config.update(tcgen05_two_cta_edge_k_tail_seed_overrides())
         if state.aux_kernel_detected and facts._has_any_matmul_fact_edge_tile(
             state, config
         ):
             _set_aux_edge_cluster_m2_prefix(config)
+        if aux_tma_pair and _is_with_scheduler_c_input_config(config):
+            # The producer pair's ring is as deep as fits beside its aux
+            # rings (two 128-deep stages, the family's point, or five
+            # 64-deep ones on a 16-bit GEMM with one residual).
+            ab_stages = aux_tma_edge_pair_ab_stages(state, config)
+            if ab_stages is not None:
+                config["tcgen05_ab_stages"] = ab_stages
         if _is_clc_aux_tma_config(state, config):
             seeds._set_clc_aux_tma_edge_perf_knobs(state, config)
+            if aux_tma_pair and isinstance(sampled_l2_groupings, list):
+                # The tile order is the sample's: the walk that suits the
+                # shallow ring (groups of eight M tiles) is not the deep
+                # ring's (GB300, the GEMM above at four 64-deep stages,
+                # groups of 1 / 2 / 4 / 8 / 16: 216.2 / 224.1 / 224.7 /
+                # 237.2 / 242.6 us).
+                config["l2_groupings"] = list(sampled_l2_groupings)
         if is_narrow_clc_aux_tma:
             config["tcgen05_acc_stages"] = TCGEN05_TWO_CTA_EDGE_K_TAIL_NARROW_ACC_STAGES
             config["l2_groupings"] = [TCGEN05_TWO_CTA_EDGE_K_TAIL_NARROW_L2_GROUPING]
@@ -7723,6 +7758,80 @@ def _chain_launch_arena_refusal(
     return None
 
 
+def _producer_pair_subtile_refusal(
+    state: CuteTcgen05Config, config: dict[str, object]
+) -> str | None:
+    """Why ``config`` is not the producer warp's CTA pair, the second
+    schedule that renders ``tcgen05_epi_subtile_n``; None if it is.
+
+    The C-input warp of the scheduler strategy stages the exact-shape
+    operands through TensorMaps (``tcgen05_aux_load_mode='tma'``) into a
+    ring the plan's epilogue tile cuts, as it cuts the C ring
+    (``producer_ring_epi_subtile_n``): at (128, 32) the two rings of a
+    16-bit GEMM with one residual take 32 KiB instead of 64, which is one
+    more 64-deep AB stage on the 256x256 pair. Static or CLC persistent,
+    whole or partial output tiles (the partial-output TMA store; the store
+    lowering refuses a full/edge split, whose fringe tiles store through
+    SIMT). The register-read (SIMT) producer and the epilogue-issued ring
+    keep CuTe's with-source subtile; a kernel without staged operands
+    takes the plan's own narrow subtile where it pays (``cute_mma``'s
+    ``tcgen05_plain_narrow_subtile``).
+    """
+    # The producer's own knobs must be set; the rest default to the value
+    # the schedule needs.
+    producer: dict[str, object] = {
+        TCGEN05_STRATEGY_CONFIG_KEY: Tcgen05Strategy.ROLE_LOCAL_WITH_SCHEDULER.value,
+        TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY: 1,
+        TCGEN05_WARP_SPEC_C_INPUT_WARPS_KEY: 1,
+        TCGEN05_AUX_LOAD_MODE_CONFIG_KEY: TCGEN05_AUX_LOAD_MODE_TMA,
+        "tcgen05_cluster_m": 2,
+    }
+    defaults: dict[str, object] = {
+        TCGEN05_LAYOUT_STRATEGY_CONFIG_KEY: Tcgen05LayoutStrategy.DEFAULT.value,
+        TCGEN05_EPILOGUE_LAYOUT_CONFIG_KEY: "normal",
+        TCGEN05_C_STORE_MODE_CONFIG_KEY: TCGEN05_C_STORE_MODE_NORMAL,
+        "tcgen05_num_epi_warps": TCGEN05_EPI_WARPS_PER_GROUP,
+        TCGEN05_WARP_SPEC_STORE_WARPS_KEY: 0,
+    }
+    for key, wanted in producer.items():
+        value = config.get(key)
+        if type(value) is not type(wanted) or value != wanted:
+            return f"requires {key}={wanted!r}"
+    for key, wanted in defaults.items():
+        value = config.get(key, wanted)
+        if type(value) is not type(wanted) or value != wanted:
+            return f"requires {key}={wanted!r}"
+    if not (state.exact_shape_aux_kernel_detected and state.exact_aux_tma_provable):
+        return "requires exact-shape operands a TensorMap may address"
+    if config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY) is not None:
+        return "is not available for grouped matmuls"
+    if config.get(TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY):
+        return "requires the launch-axis role coordinates"
+    if config.get(TCGEN05_DIAGNOSTIC_INVALID_OUTPUT_CONFIG_KEY):
+        return "is not available with the diagnostic invalid output"
+    if any(config.get(key) is not None for key in TCGEN05_LAYOUT_OVERRIDES_KEYS):
+        return "requires no explicit layout overrides"
+    if epi_warp_groups_knob(config) != 1:
+        return "requires one epilogue warp group"
+    if state.materialized_matmul_block_ids or state.matmul_has_leading_passthrough:
+        return "requires a rank-2 matmul outside a materialized chain"
+    pipeline_facts = state.pipeline_smem_facts
+    if pipeline_facts is not None and pipeline_facts.output_column_major:
+        return "requires a row-major output"
+    view = facts._matmul_config_view(state, config)
+    if view is None:
+        return "requires the tcgen05 matmul block view"
+    blocks, mi, _ni, _ki = view
+    bm = blocks[mi]
+    if not (
+        type(bm) is int
+        and bm == TCGEN05_TWO_CTA_BLOCK_M
+        and facts._config_is_two_cta_mma(state, config, bm=bm, cluster_m=2)
+    ):
+        return f"requires the {TCGEN05_TWO_CTA_BLOCK_M}-row CtaGroup.TWO pair tile"
+    return None
+
+
 def epi_subtile_refusal(
     state: CuteTcgen05Config, config: dict[str, object], *, region: int | None = None
 ) -> str | None:
@@ -7732,7 +7841,9 @@ def epi_subtile_refusal(
     store box width (``tcgen05_explicit_epilogue_tile_supported``):
 
     - ``n in (32, 64)`` on 16-bit outputs (and 8-bit block-quantized outputs,
-      or 32-bit outputs under ``epi_tma``), with CLC admitted for ``n=32``;
+      or 32-bit outputs under ``epi_tma``), with CLC admitted for ``n=32``,
+      of the standard role-local TMA-store epilogue or of the producer
+      warp's pair (``_producer_pair_subtile_refusal``);
     - ``n=16`` on 32-bit outputs (64B TMA box width), including batched and
       CLC schedules.
 
@@ -7762,7 +7873,13 @@ def epi_subtile_refusal(
         allow_batched=(aux_mode == TCGEN05_AUX_LOAD_MODE_EPI_TMA or value == 16),
         allow_clc=value in (16, 32),
     )
-    if reason is not None:
+    if reason is not None and (
+        region is not None
+        # (the producer warp's ring was run at the 16-bit outputs' subtiles
+        # alone: no 64-byte box of a 32-bit output)
+        or value == 16
+        or _producer_pair_subtile_refusal(state, config) is not None
+    ):
         return f"the configured epilogue subtile {reason}"
     rowvec_facts = state.rowvec_aux_facts
     allowed_itemsizes = (2,)
@@ -7839,6 +7956,232 @@ def epi_round_subtiles_refusal(
     if type(c_stages) is not int or c_stages % value != 0:
         return f"must divide tcgen05_c_stages={c_stages!r}"
     return None
+
+
+def epi_subtile_loop_refusal(config: dict[str, object]) -> str | None:
+    """Why ``tcgen05_epi_subtile_loop`` is refused for ``config``; None if
+    admitted.  The rolled loop is the store lowering's default per-subtile
+    loop of the TMA-store epilogue compiled as one runtime body; the loops
+    that walk their subtiles at trace time (the epilogue warp groups and
+    the auxiliary prefetch ring index ring buffers by the subtile; a store
+    round spans several) and the diagnostic layouts' own loops have no
+    rolled form, and a register-direct or skipped store has no such loop;
+    nor has the loop of a TMEM-A operand ring (``tcgen05_a_source='tmem'``),
+    which the store lowering writes unrolled where the ring overlaps the
+    accumulator's columns (its ``acc_overlap_active`` header picks the
+    subtiles' order by the accumulator's phase), so the knob refuses the
+    ring whole.  The stores the config does not name (the SIMT store of a partial tile,
+    a fragment or exchange epilogue) keep their own loops: the knob is
+    inert there.  ``auto``, the default, and ``unrolled`` are admitted
+    everywhere: the store lowering's own rule
+    (``cute_epilogue.epilogue_chain_prefers_rolled_subtile_loop``) rolls
+    the default per-subtile loop alone."""
+    value = config.get(
+        TCGEN05_EPI_SUBTILE_LOOP_CONFIG_KEY, TCGEN05_EPI_SUBTILE_LOOP_AUTO
+    )
+    if value not in TCGEN05_EPI_SUBTILE_LOOPS:
+        return f"must be one of {TCGEN05_EPI_SUBTILE_LOOPS!r}"
+    if value != TCGEN05_EPI_SUBTILE_LOOP_ROLLED:
+        return None
+    if epi_warp_groups_knob(config) > 1:
+        return (
+            "the rolled loop needs one epilogue warp group "
+            f"({TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY}=1): the groups walk "
+            "their subtiles at trace time"
+        )
+    if config.get(TCGEN05_AUX_PREFETCH_SUBTILES_CONFIG_KEY, 0) != 0:
+        return (
+            "the rolled loop needs no auxiliary prefetch ring "
+            f"({TCGEN05_AUX_PREFETCH_SUBTILES_CONFIG_KEY}=0): the ring "
+            "indexes its register buffers by the subtile at trace time"
+        )
+    if config.get(TCGEN05_EPI_ROUND_SUBTILES_CONFIG_KEY, 1) != 1:
+        return (
+            "the rolled loop needs the per-subtile store "
+            f"({TCGEN05_EPI_ROUND_SUBTILES_CONFIG_KEY}=1)"
+        )
+    if config.get(TCGEN05_EPILOGUE_LAYOUT_CONFIG_KEY, "normal") != "normal":
+        return (
+            "the rolled loop needs the normal epilogue layout "
+            f"({TCGEN05_EPILOGUE_LAYOUT_CONFIG_KEY}='normal')"
+        )
+    if (
+        config.get(TCGEN05_C_STORE_MODE_CONFIG_KEY, TCGEN05_C_STORE_MODE_NORMAL)
+        != TCGEN05_C_STORE_MODE_NORMAL
+    ):
+        return (
+            "the rolled loop needs the TMA store "
+            f"({TCGEN05_C_STORE_MODE_CONFIG_KEY}={TCGEN05_C_STORE_MODE_NORMAL!r})"
+        )
+    if config.get(TCGEN05_A_SOURCE_CONFIG_KEY) == TCGEN05_A_SOURCE_TMEM:
+        return (
+            "the rolled loop needs operand A's ring in shared memory "
+            f"({TCGEN05_A_SOURCE_CONFIG_KEY}={TCGEN05_A_SOURCE_SMEM!r}): a "
+            "TMEM-A ring that overlaps the accumulator walks the subtiles in "
+            "an order it picks at run time"
+        )
+    return None
+
+
+def epi_subtile_loop_math_bound(state: CuteTcgen05Config) -> bool:
+    """Whether the default per-subtile loop of the kernel's store computes a
+    transcendental op of the chain that reads the accumulator, the body a
+    seed rolls (``seeds.autotune_seed_configs``): an op that the row-vector
+    hoist leaves to every element (``hoisted_transcendental_ops``).  A chain
+    whose transcendental ops are all row-vector expressions
+    (``c * sigmoid(gate[n])``) is no such body on any tile, whether the
+    store lowering hoists them there (128 rows or more per CTA) or the loop
+    computes them: fp16 1024x1024x4096 on GB300, the rolled loop against the
+    unrolled one, 10.71 against 10.18 us on the 128x128 pair of
+    ``c * sigmoid(gate[n])`` (the loop computes the sigmoid), 10.84 against
+    10.54 for ``c + exp(bias[n])``, 23.46 against 23.21 on a flat 64-row
+    tile and level on a 256-row pair, where the hoist runs."""
+    pipeline = state.pipeline_smem_facts
+    rowvec = state.rowvec_aux_facts
+    return (pipeline is not None and pipeline.epilogue_loop_transcendental) or (
+        rowvec is not None
+        and rowvec.transcendental_ops > rowvec.hoisted_transcendental_ops
+    )
+
+
+def epi_subtile_loop_trips(
+    state: CuteTcgen05Config, config: dict[str, object]
+) -> int | None:
+    """Subtiles the default per-subtile loop of ``config``'s store walks on
+    one CTA: ``smem.epilogue_subtile_count`` and, on the 128-row
+    CtaGroup.TWO pair, whose N-permuted per-CTA tile that count leaves out,
+    the count the store lowering takes for its own choice of the loop's
+    form (CuTe's tile of the 64-row half,
+    ``pipeline_smem.tcgen05_priced_epilogue_tile``: one (64, 64) subtile on
+    the 64-wide pair, two on the 128-wide, four on the 256-wide).  None
+    where neither counts: no block view, a four-CTA cluster, that pair
+    without the paired pipeline's facts."""
+    count = smem.epilogue_subtile_count(state, config)
+    if count is not None:
+        return count
+    pipeline = state.pipeline_smem_facts
+    view = facts._matmul_config_view(state, config)
+    if pipeline is None or view is None:
+        return None
+    blocks, mi, ni, _ki = view
+    bm, bn = blocks[mi], blocks[ni]
+    cluster_m = config.get("tcgen05_cluster_m", 1)
+    if not (
+        type(bm) is int
+        and type(bn) is int
+        and type(cluster_m) is int
+        and tcgen05_is_two_cta_m128(
+            is_two_cta=facts._config_is_two_cta_mma(
+                state, config, bm=bm, cluster_m=cluster_m
+            ),
+            bm=bm,
+        )
+    ):
+        return None
+    epi_m, epi_n = tcgen05_priced_epilogue_tile(
+        bm=bm,
+        bn=bn,
+        output_dtype_bytes=pipeline.output_dtype_bytes,
+        output_column_major=pipeline.output_column_major,
+    )
+    rows = bm // 2
+    if rows % epi_m or bn % epi_n:
+        return None
+    return (rows // epi_m) * (bn // epi_n)
+
+
+def epi_subtile_loop_rows(
+    state: CuteTcgen05Config, config: dict[str, object]
+) -> int | None:
+    """Rows of ``config``'s M tile that one CTA's epilogue stores: a CTA
+    pair's CTA owns half of the pair's tile.  None without a block view."""
+    view = facts._matmul_config_view(state, config)
+    if view is None:
+        return None
+    blocks, mi, _ni, _ki = view
+    bm = blocks[mi]
+    cluster_m = config.get("tcgen05_cluster_m", 1)
+    if not (type(bm) is int and type(cluster_m) is int):
+        return None
+    two_cta = facts._config_is_two_cta_mma(state, config, bm=bm, cluster_m=cluster_m)
+    return bm // 2 if two_cta else bm
+
+
+def rolled_subtile_loop_seeded(
+    state: CuteTcgen05Config, config: dict[str, object]
+) -> bool:
+    """Whether a seed of a math-bound kernel asks for the rolled subtile
+    loop (``seeds.autotune_seed_configs``): where its schedule has the loop
+    (``epi_subtile_loop_refusal``), one CTA stores 128 rows or more of the
+    tile (``epi_subtile_loop_rows``), and it does not walk just one or two
+    subtiles (``epi_subtile_loop_trips``; a tile whose count is not known,
+    the four-CTA cluster's, asks for it), the bound the store lowering has
+    for the loop it rolls by itself (a heavy chain's: two copies fit the
+    instruction cache, and the second subtile's math overlaps the first
+    one's store).
+
+    One body for one or two subtiles never read faster, and on two it read
+    slower.  GB300, fp16 and bf16, one transcendental op (SiLU, ``sigmoid(acc
+    + bias[n])``), the same config rolled against unrolled, interleaved in
+    one process, us per call at steady state:
+
+        subtiles  tile, shape                            rolled  unrolled
+        1         128x64 pair, 128x4096x4096 (SiLU)       11.10    11.07
+        2         128x128 pair, 1024x1024x4096 (sigmoid)  10.90    10.56
+        2         128x128 pair, 1024x1024x1024 (SiLU)      5.89     5.69
+        2         256x64 pair, 1024x1024x1024 (SiLU)      11.05    10.82
+        4         flat 64x128 tile, 1024x1024x4096 (SiLU) 22.95    22.27
+        8         256x256 pair, 5000x4096x1024 (SiLU)     31.27    32.96
+        8         256x256 pair, 1000x4096x4096 (SiLU)     25.57    25.97
+
+    Seven configs of one subtile read within 0.3% and eight of two subtiles
+    level to 3.5% slower.  The tuned 256x256 pair of SiLU 4096x11008x4096
+    read level at steady state and 3 to 4% faster on the autotuner's
+    cold-L2 timer.
+
+    A tile of 64 rows per CTA (the 128-row CtaGroup.TWO pair, a 64-row
+    tile) keeps the unrolled loop over four subtiles too.  The 128x256
+    pair, fp16 2048x1024x1024, rolled and unrolled:
+
+        sigmoid(acc)                               7.56    7.43
+        sigmoid(acc + residual[m, n])             10.17   10.11
+        sigmoid(acc + bias[n])                     8.59    7.51
+        silu(acc + bias[n])                        9.19    8.63
+        tanh(acc + bias[n])                        8.85    8.72
+        SiLU (examples/matmul.py's epilogue)       8.03    8.26
+        tanh(acc)                                  7.88    8.46
+
+    A row vector's ``pre_acc_wait`` copy lives in registers on these tiles
+    (the store lowering's ``aux_rmem_full``), and the loop reads its slice
+    by the subtile's index: one runtime body gives up what that copy buys
+    (the sigmoid row with ``post_acc_wait``, which loads each slice in the
+    loop: 8.63 against 8.55; 512x4096x4096: 19.58 against 17.48 with the
+    copy, 18.57 against 18.56 without).  Without an operand beside it the
+    op decides: the sigmoid reads 2% slower from one body, the SiLU 1 to 3%
+    faster (eight readings) and the tanh 7% faster, and the stamp does not
+    tell one op from another, so these tiles go without it: a default no
+    slower than the unrolled one for every kernel, at the price of the
+    SiLU's and the tanh's gain there.  The 128-row pairs are the small-grid
+    default, which promotes a seed with what it asks for
+    (``_small_grid_pair_default``), so the default of a 128-row pair is the
+    unrolled loop.
+
+    Four subtiles of 128 rows read either way and keep the stamp (the
+    search flips the knob): the ragged shapes' 256x256 pair with a row
+    vector (four (128, 64) subtiles, the row staged in shared memory) 5 to
+    6% faster for ``tanh`` and ``silu(acc + bias[n])`` and from 4.5% faster
+    to 2.7% slower over eleven shapes of ``sigmoid(acc + bias[n])``."""
+    requested = {
+        **config,
+        TCGEN05_EPI_SUBTILE_LOOP_CONFIG_KEY: TCGEN05_EPI_SUBTILE_LOOP_ROLLED,
+    }
+    if epi_subtile_loop_refusal(requested) is not None:
+        return False
+    rows = epi_subtile_loop_rows(state, config)
+    if rows is not None and rows < 128:
+        return False
+    trips = epi_subtile_loop_trips(state, config)
+    return trips is None or trips > 2
 
 
 def grouped_worklist_epilogue_subtiles(
@@ -8160,7 +8503,9 @@ def _normalize_epilogue_groups(
     the ring's budget read it), the groups (one C stage per group is
     legal only with two or more), the hoist at the final group count
     (its budget is the per-group share), then the ring (superseded by an
-    admitted hoist, clamped to the deepest fitting depth in search).
+    admitted hoist, clamped to the deepest fitting depth in search), and
+    last the subtile loop's form, which has no rolled form beside the
+    groups, the ring or a store round (``epi_subtile_loop_refusal``).
     Explicit configs are refused with the reason.
     """
     if not state.search_enabled:
@@ -8259,6 +8604,17 @@ def _normalize_epilogue_groups(
             and (limit == 0 or aux_prefetch_refusal(state, probe) is None)
             else 0
         )
+    # Last: the loop form reads the final groups, ring and rounds.
+    reason = epi_subtile_loop_refusal(config)
+    if reason is not None:
+        if not fix_invalid:
+            raise InvalidConfig(
+                f"{TCGEN05_EPI_SUBTILE_LOOP_CONFIG_KEY}="
+                f"{config.get(TCGEN05_EPI_SUBTILE_LOOP_CONFIG_KEY)!r}: {reason}"
+            )
+        # (the other named form, which a search draws beside ``rolled``:
+        # the loops without a rolled form render alike under it and ``auto``)
+        config[TCGEN05_EPI_SUBTILE_LOOP_CONFIG_KEY] = TCGEN05_EPI_SUBTILE_LOOP_UNROLLED
 
 
 def _fix_c_ring_search_config(
@@ -8556,11 +8912,11 @@ def _fix_ab_stages_search_config(
     # (128, 64) C ring, so AB(ab=3) + C overflows the cap even at c=2 and MUST
     # demote, while the plain / rowvec-bias family (no source-C ring) keeps the
     # bare-AB calibration so its ab=3 winner stays searchable. The exact-shape
-    # residual cluster_m=2 full-tile candidates already take the producer's
-    # ring (``_fix_aux_tma_full_tile_search_config``, runs first); this
-    # gate's source-C branch is the fail-closed backstop for any
-    # exact-shape residual ab=3 that projection does not claim (e.g.
-    # cluster_m=1). The EXPLICIT_EPI_TILE
+    # residual cluster_m=2 full-tile candidates that ask for the producer
+    # warp's ring are completed into its regime first
+    # (``_fix_aux_tma_full_tile_search_config``); this gate's source-C
+    # branch judges every other exact-shape residual ab=3 (register reads,
+    # the epilogue-issued ring, cluster_m=1). The EXPLICIT_EPI_TILE
     # direct-entry (TVM-FFI) seeds use a separate (128, 32) tile + own admission
     # and are out of the DEFAULT-layout scope, so their seeded ab=3/ab=6 is
     # untouched.
@@ -8711,6 +9067,9 @@ def aux_producer_ring_smem(
         acc_stages=acc_stages_knob(modeled),
         aux_load_mode=TCGEN05_AUX_LOAD_MODE_TMA,
         aux_stages=aux_stages_knob(modeled),
+        # (a configured subtile narrows the producer's rings and the C
+        # ring alike: ``producer_ring_epi_subtile_n``)
+        epi_subtile_n=epi_subtile_n_knob(modeled),
         epi_warp_groups=epi_warp_groups_knob(modeled),
         epilogue_layout=epilogue_layout_knob(modeled),
     )
@@ -8825,18 +9184,18 @@ def _fix_aux_tma_full_tile_search_config(
 ) -> None:
     # Cycle 88 (Workstream B): on the residual full-tile cluster_m=2
     # family (T20/T14/T25/T28 — exact-shape-gated by
-    # ``_aux_tma_full_tile_search_enabled``), project every cluster_m=2
-    # candidate onto the validated aux-TMA producer regime
+    # ``_aux_tma_full_tile_search_enabled``), complete every cluster_m=2
+    # candidate that asks for ``aux_load_mode=tma`` into the validated
+    # aux-TMA producer regime
     # (role_local_with_scheduler + scheduler/c-input warp + the AB ring
-    # the producer's ring leaves + aux_load_mode=tma). Clean force-config
-    # measurements show aux-TMA strictly beats the same-config SIMT
+    # the producer's ring leaves). On B200, clean force-config
+    # measurements showed aux-TMA ahead of the same-config SIMT
     # control on this family (T20
-    # 962.6 vs 844.0 TF = +14%; T25 730.8 vs 324.7 TF = +125%) and also
-    # beats the autotuner's default monolithic-ab=3 SIMT pick (T20 ~915
-    # TF). Without this projection the population search either keeps the
-    # monolithic-ab=3 SIMT region (T20 reliably) or randomly lands on a
-    # catastrophic SIMT cluster_m=2 pick (T25 variance: 756 aux-TMA vs 286
-    # SIMT), so the +2.4-14 pp aux-TMA gain is not banked deterministically.
+    # 962.6 vs 844.0 TF = +14%; T25 730.8 vs 324.7 TF = +125%) and
+    # of the autotuner's default monolithic-ab=3 SIMT pick (T20 ~915
+    # TF); a ``tma`` sample left on its sampled strategy is demoted to
+    # register reads (``_fix_aux_tma_search_config``), so without the
+    # completion the search measures the producer regime at its seeds only.
     # This is the aux-TMA analogue of the FFI direct-entry search
     # projection (``_fix_target1_tvm_ffi_search_config``). Tightly bounded:
     # cluster_m=1 candidates are left untouched (search still explores
@@ -8850,10 +9209,19 @@ def _fix_aux_tma_full_tile_search_config(
         return
     if config.get("tcgen05_cluster_m") != 2:
         return
-    if config.get(TCGEN05_AUX_LOAD_MODE_CONFIG_KEY) == TCGEN05_AUX_LOAD_MODE_EPI_TMA:
-        # The epilogue-issued ring keeps its sampled depth: the SMEM
-        # model (``_normalize_epi_tma``) judges it instead of this
-        # producer-warp projection.
+    if config.get(TCGEN05_AUX_LOAD_MODE_CONFIG_KEY) != TCGEN05_AUX_LOAD_MODE_TMA:
+        # Only a candidate that asks for the producer warp's ring is
+        # completed into its regime.  The epilogue-issued ring keeps its
+        # sampled depth (the SMEM model, ``_normalize_epi_tma``, judges it),
+        # and the register reads keep their schedule: the epilogue subtile
+        # and the epilogue warp groups render on it alone, and on GB300 it
+        # is the family that wins the heavy epilogues (cold full searches
+        # of bias + residual + GELU with every pair projected onto the
+        # producer warp against the register reads: fp32 4096^3 190.8 us
+        # against 185.9, Quack 185.8; fp16 6144^3 334.9 against 331.5,
+        # Quack 329.2).  The seeds carry the producer regime, so the search
+        # measures both, and a default that wants it asks for it
+        # (``CuteTcgen05DefaultTileHeuristic._pair_m_edge_candidate``).
         return
     if not _is_validated_cluster_m2_full_tile_search_candidate(state, config):
         return
@@ -8977,6 +9345,51 @@ def _is_clc_aux_tma_request(
         == Tcgen05PersistenceModel.CLC_PERSISTENT.value
         and surface._clc_persistence_search_enabled(state)
     )
+
+
+# K tiles of the edge family's 256x256 pair whose producer warp stages the
+# exact-shape operands through TensorMaps: the family's 128 and its
+# half-depth tile, which holds the same bytes in twice the stages.
+_AUX_TMA_EDGE_PAIR_BLOCK_KS = (
+    TCGEN05_TWO_CTA_EDGE_K_TAIL_DEEP_BLOCK_K,
+    TCGEN05_TWO_CTA_EDGE_K_TAIL_BLOCK_K,
+)
+
+
+def _aux_tma_edge_pair_request(
+    state: CuteTcgen05Config, config: dict[str, object]
+) -> bool:
+    """Whether a sample asks for the edge + K-tail family's aux-TMA producer
+    pair: an exact-shape operand a TensorMap may address
+    (``_aux_tma_edge_search_enabled``), staged by the C-input warp of the
+    scheduler strategy.  Static or CLC persistent; the tile and the rings
+    are the caller's to judge."""
+    return (
+        surface._aux_tma_edge_search_enabled(state)
+        and config.get(TCGEN05_AUX_LOAD_MODE_CONFIG_KEY) == TCGEN05_AUX_LOAD_MODE_TMA
+        and config.get(TCGEN05_STRATEGY_CONFIG_KEY)
+        == Tcgen05Strategy.ROLE_LOCAL_WITH_SCHEDULER.value
+    )
+
+
+def aux_tma_edge_pair_ab_stages(
+    state: CuteTcgen05Config, config: dict[str, object]
+) -> int | None:
+    """The deepest AB ring that fits beside the producer warp's rings on
+    ``config``'s tile (``aux_producer_ring_fits``), at least the family's
+    two stages; None where not even those fit.
+
+    The ring depth is the family's main lever once the operands are staged
+    (GB300, bf16 5000x5000x5000 bias + residual + GELU, 256x256x64 pairs in
+    2x2 CLC clusters: three stages 246.7 us, four 216.2, five 214.0; the
+    128-deep tile holds two stages, 249.6).
+    """
+    for ab_stages in range(
+        TCGEN05_SMEM_AWARE_MAX_AB_STAGES, TCGEN05_TWO_CTA_EDGE_K_TAIL_AB_STAGES - 1, -1
+    ):
+        if _aux_producer_config_fits(state, config, ab_stages):
+            return ab_stages
+    return None
 
 
 def _is_clc_aux_tma_config(state: CuteTcgen05Config, config: dict[str, object]) -> bool:
@@ -9244,8 +9657,6 @@ def _is_validated_clc_persistence_search_candidate(
         return False
     if config.get("pid_type") != TCGEN05_TWO_CTA_SEED_PID_TYPE:
         return False
-    if config.get("tcgen05_cluster_n", 1) != 1:
-        return False
     if not _is_with_scheduler_c_input_config(config):
         return False
     view = facts._matmul_config_view(state, config)
@@ -9260,6 +9671,15 @@ def _is_validated_clc_persistence_search_candidate(
     ):
         return False
     is_narrow_n = block_sizes[n_index] == TCGEN05_TWO_CTA_EDGE_K_TAIL_NARROW_BLOCK_N
+    # The 256x256 pair whose producer warp stages the operands through
+    # TensorMaps (``_aux_tma_edge_pair_request``) also runs the 2x2 cluster
+    # (A multicast across the two pairs, the CLC leader broadcast of the
+    # plain family) and the half-depth K tile.
+    staged_pair = not is_narrow_n and (
+        config.get(TCGEN05_AUX_LOAD_MODE_CONFIG_KEY) == TCGEN05_AUX_LOAD_MODE_TMA
+    )
+    if config.get("tcgen05_cluster_n", 1) not in ((1, 2) if staged_pair else (1,)):
+        return False
     if is_narrow_n:
         if not facts._has_any_matmul_fact_n_edge_for_block_n(
             state, TCGEN05_TWO_CTA_EDGE_K_TAIL_NARROW_BLOCK_N
@@ -9272,7 +9692,11 @@ def _is_validated_clc_persistence_search_candidate(
             TCGEN05_TWO_CTA_EDGE_K_TAIL_NARROW_BLOCK_K,
         ):
             return False
-    elif block_sizes[k_index] != TCGEN05_TWO_CTA_EDGE_K_TAIL_BLOCK_K:
+    elif block_sizes[k_index] not in (
+        _AUX_TMA_EDGE_PAIR_BLOCK_KS
+        if staged_pair
+        else (TCGEN05_TWO_CTA_EDGE_K_TAIL_BLOCK_K,)
+    ):
         return False
     if state.config_spec.supports_config_key("indexing"):
         indexing = config.get("indexing")
@@ -10435,13 +10859,13 @@ def _normalize_epi_tma(
     warp (the ring replaces the producer warp). An explicit config is
     refused with the reason.
 
-    Runs from ``normalize_pre_pid_type``, ahead of ``fix_search_config``:
-    the warp has to be dropped here, before the aux-TMA full-tile
-    projection (``_fix_aux_tma_full_tile_search_config``) would see a
-    repaired ``simt`` sample and project it onto the producer-warp
-    regime. It runs again at the end of each ``_fix_search_config_body``
-    pass, judging the repaired tile; a late ``simt`` fallback there is
-    what the next pass's producer projection sees.
+    Runs from ``normalize_pre_pid_type``, ahead of ``fix_search_config``,
+    so that its projections judge the sample without the dropped warp. It
+    runs again at the end of each ``_fix_search_config_body`` pass, judging
+    the repaired tile; a late ``simt`` fallback there keeps its register
+    reads in the next pass (the aux-TMA full-tile projection,
+    ``_fix_aux_tma_full_tile_search_config``, completes only a sample that
+    asks for ``tma``).
     """
     if (
         state.materialized_matmul_block_ids
@@ -12520,6 +12944,13 @@ def normalize_pre_pid_type(
     _validate_enum_config(
         state,
         config,
+        TCGEN05_EPI_SUBTILE_LOOP_CONFIG_KEY,
+        TCGEN05_EPI_SUBTILE_LOOPS,
+        fix_invalid=fix_invalid,
+    )
+    _validate_enum_config(
+        state,
+        config,
         TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY,
         TCGEN05_AUX_LOAD_PLACEMENTS,
         fix_invalid=fix_invalid,
@@ -12975,12 +13406,11 @@ def _container_snapshot(value: object) -> object:
 
 def fix_search_config(state: CuteTcgen05Config, config: dict[str, object]) -> None:
     # The projections run until the sample stops moving: a late re-judgment
-    # can move it into a family an earlier projection claims (the
+    # can move it into a family an earlier projection judges (the
     # epilogue-issued ring re-judged on the final tile falls back to SIMT
-    # reads, which the aux-TMA full-tile projection then takes onto the
-    # producer warp), and the repaired config must be a fixed point, or a
-    # search neighbour's flat encoding decodes to another kernel than the
-    # one benchmarked.
+    # reads, which that pass's earlier projections saw as the ring), and
+    # the repaired config must be a fixed point, or a search neighbour's
+    # flat encoding decodes to another kernel than the one benchmarked.
     for _ in range(_FIX_SEARCH_CONFIG_PASSES):
         # The projections assign into ``block_sizes`` in place, so the
         # snapshot copies the list and dict containers; it does not deepcopy

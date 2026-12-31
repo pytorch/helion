@@ -19417,6 +19417,11 @@ class CuteTcgen05ClusterM2FfiHeuristic(CuteTcgen05ClusterM2Heuristic):
             output_staging = host_function_matmul_output_staging(env, host_function)
             # Both producers need the row-major proof. The epilogue can
             # also load a column-major residual into a matching layout.
+            # An operand that the epilogue callable captures (a lambda over a
+            # residual) is no input source: the trace keyed its pointer and
+            # stride residues
+            # (``search_surface.register_captured_tma_operand_specializations``),
+            # so the proof reads them as it reads an argument's.
             aux = host_function_exact_aux_tma_proof_status(env, host_function)
             cp_async_a_layouts = (
                 None

@@ -116,6 +116,9 @@ from ..tcgen05_constants import TCGEN05_CONSUMER_REGS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_CONSUMER_REGS_DEFAULT
 from ..tcgen05_constants import TCGEN05_EPI_ROUND_SUBTILES_CHOICES
 from ..tcgen05_constants import TCGEN05_EPI_ROUND_SUBTILES_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_EPI_SUBTILE_LOOP_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_EPI_SUBTILE_LOOP_SEARCH_CHOICES
+from ..tcgen05_constants import TCGEN05_EPI_SUBTILE_LOOPS
 from ..tcgen05_constants import TCGEN05_EPI_SUBTILE_N_CHOICES
 from ..tcgen05_constants import TCGEN05_EPI_SUBTILE_N_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_EPI_WARP_GROUP_CHOICES
@@ -1487,6 +1490,42 @@ def epilogue_group_search_enabled(state: CuteTcgen05Config) -> bool:
     )
 
 
+def epilogue_subtile_loop_search_enabled(state: CuteTcgen05Config) -> bool:
+    """Whether ``tcgen05_epi_subtile_loop`` is searched: on a kernel whose
+    epilogue chain has a transcendental op, the body the rolled loop keeps
+    one copy of. A plain, row-bias or residual store runs fastest unrolled
+    (``TCGEN05_EPI_SUBTILE_LOOP_CONFIG_KEY``), so its search keeps its
+    surface; an explicit config is validated everywhere. The paired
+    pipeline's facts name the op for 16-bit and FP8 operands, the store
+    chains' facts for every tcgen05 kernel (a tf32 GEMM's GELU).
+
+    The op has to be one the loop's body computes. A staged epilogue has
+    no per-subtile loop of the store lowering (every form of the knob
+    renders one kernel there), so it is not searched; nor is a kernel
+    that stores no tile (``no_output_ring``: the row-scatter sinks walk
+    their rows from registers, ``tcgen05.row_scatter_epilogue``), whose
+    seeds would otherwise carry a stamp that changes nothing. An op that the
+    row-vector hoist computes once per column of a tile
+    (``c * sigmoid(gate[n])``) leaves the body a row-bias store's, but
+    only on the tiles where the hoist runs (128 rows or more per CTA): a
+    64-row tile and a 128-row CTA pair compute it per element. The hoist
+    is a config's, so such a kernel keeps the knob on its surface; none
+    of its seeds asks for the rolled loop
+    (``repair.epi_subtile_loop_math_bound``).
+    """
+    pipeline = state.pipeline_smem_facts
+    rowvec = state.rowvec_aux_facts
+    return (
+        state.search_enabled
+        and not state.staged_epilogue
+        and not (pipeline is not None and pipeline.no_output_ring)
+        and (
+            (pipeline is not None and pipeline.epilogue_transcendental)
+            or (rowvec is not None and rowvec.transcendental_ops > 0)
+        )
+    )
+
+
 def _clc_persistence_search_enabled(state: CuteTcgen05Config) -> bool:
     """CLC (hardware tile-scheduler) persistence search gate, sm100+ only.
 
@@ -1903,13 +1942,13 @@ def optional_fragments(
         or dense_swap_ab_two_cta
     ) and two_cta_regions:
         cluster_m_choices = tuple(dict.fromkeys((*cluster_m_choices, 2)))
-    # cluster_n=2 (the Quack-canonical 4-CTA cluster: B multicast on top
-    # of the 2-CTA A multicast) is searchable on every cluster_m=2
-    # family — it wins big on B-heavy problems (fp16 4096x4096x32768:
-    # 911 vs 824 TFLOP/s; cuBLAS's nvjet picks 2x2 clusters for the same
-    # shape) and, with the generalized 4-CTA CLC broadcast, closes the
-    # edge-family gap too (bf16 5000^3: 907 vs 852 TFLOP/s, matching
-    # quack's dynamic-persistent 2x2 within 1%).
+    # cluster_n=2 (the Quack-canonical 4-CTA cluster: A multicast across
+    # its two CTA pairs, B staying inside each pair) is searchable on every
+    # cluster_m=2 family — it wins big on K-dominated problems (fp16
+    # 4096x4096x32768: 911 vs 824 TFLOP/s; cuBLAS's nvjet picks 2x2
+    # clusters for the same shape) and, with the generalized 4-CTA CLC
+    # broadcast, closes the edge-family gap too (bf16 5000^3: 907 vs 852
+    # TFLOP/s, matching quack's dynamic-persistent 2x2 within 1%).
     region_cn2_searchable = (
         region_chain
         and two_cta_regions
@@ -2477,6 +2516,17 @@ def optional_fragments(
         # flat round trip.
         fragments[TCGEN05_EPI_SUBTILE_N_CONFIG_KEY] = _enum_fragment_with_seed_values(
             (None,), seed_subtiles, search_choices=(None,), search_only_if_widened=True
+        )
+    if not for_search or epilogue_subtile_loop_search_enabled(state):
+        # The per-subtile loop of the same epilogue as one runtime body or
+        # one copy per subtile (``TCGEN05_EPI_SUBTILE_LOOP_CONFIG_KEY``):
+        # the named forms are searched where the body is math-bound (a
+        # transcendental step), every form is validated everywhere, and a
+        # config without the key leaves the form to the store lowering
+        # (``auto``).
+        fragments[TCGEN05_EPI_SUBTILE_LOOP_CONFIG_KEY] = EnumFragment(
+            TCGEN05_EPI_SUBTILE_LOOPS,
+            search_choices=TCGEN05_EPI_SUBTILE_LOOP_SEARCH_CHOICES,
         )
     if not for_search:
         # The form of a worklist program's subtile loop: validated here

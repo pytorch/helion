@@ -285,18 +285,45 @@ class RuntimeInputSpecialization:
         )
 
 
+def _is_closure_cell_source(source: Source) -> bool:
+    """ClosureOrigin's source: ``function.__closure__[index].cell_contents``."""
+    return (
+        isinstance(source, AttrSource)
+        and source.member == "cell_contents"
+        and isinstance(source.base, GetItemSource)
+        and isinstance(source.base.base, AttrSource)
+        and source.base.base.member == "__closure__"
+    )
+
+
+def _is_captured_tensor_input_source(source: Source) -> bool:
+    """A closure cell of a callable that an input source reaches (an epilogue
+    function passed as an argument, say).
+
+    ``lift_closures`` reads the cell on every call, so the generated code
+    takes the tensor as an input, but it is no input source
+    (``_is_supported_tensor_input_source``): the callable's key pins the
+    cell's type, dtype, shape and strides, and nothing replays shape guards
+    or alias facts through it.  A runtime input specialization may name the
+    cell to key a fact those pins leave open (the pointer residue of a
+    TensorMap operand): its extractor reads the cell from the call's
+    arguments, as the generated host code does.
+    """
+    if not _is_closure_cell_source(source):
+        return False
+    assert isinstance(source, AttrSource)
+    cell = source.base
+    assert isinstance(cell, GetItemSource) and isinstance(cell.base, AttrSource)
+    return type(cell.index) is int and _is_supported_tensor_input_source(cell.base.base)
+
+
 def _is_supported_tensor_input_source(source: Source) -> bool:
     if isinstance(source, LocalSource):
         return True
     if isinstance(source, AttrSource):
-        # ClosureOrigin records function.__closure__[index].cell_contents.
-        # Captures retain their external specialization policy.
-        if (
-            source.member == "cell_contents"
-            and isinstance(source.base, GetItemSource)
-            and isinstance(source.base.base, AttrSource)
-            and source.base.base.member == "__closure__"
-        ):
+        # Captures retain their external specialization policy
+        # (``_is_captured_tensor_input_source``).
+        if _is_closure_cell_source(source):
             return False
         return _is_supported_tensor_input_source(source.base)
     if isinstance(source, GetItemSource):
@@ -2528,6 +2555,17 @@ class CompileEnvironment:
         self._tensor_input_source_cache[cache_key] = result
         return result
 
+    def captured_tensor_source(self, fake_tensor: torch.Tensor) -> Source | None:
+        """The closure cell that a captured tensor is read from on every call
+        (``_is_captured_tensor_input_source``), or None: an input, a tensor
+        the kernel made, or a capture that two cells hold."""
+        if id(fake_tensor) in self._ambiguous_tensor_input_source_ids:
+            return None
+        source = self.input_sources.get(fake_tensor)
+        if source is None or not _is_captured_tensor_input_source(source):
+            return None
+        return source
+
     def tensor_stride_input_source(self, fake_tensor: torch.Tensor) -> Source | None:
         """Resolve a runtime stride source, including an aliased input leaf.
 
@@ -3698,6 +3736,7 @@ class CompileEnvironment:
             if specialization.reusable_tensor_properties
             and all(
                 _is_supported_tensor_input_source(source)
+                or _is_captured_tensor_input_source(source)
                 for source in specialization.sources
             )
         }

@@ -1,11 +1,14 @@
-"""Epilogue warp groups, the configured epilogue subtile and the auxiliary
-prefetch ring of the tcgen05 role-local TMA-store epilogue (CPU, fake sm100).
+"""Epilogue warp groups, the configured epilogue subtile, the auxiliary
+prefetch ring and the subtile loop form of the tcgen05 role-local TMA-store
+epilogue (CPU, fake sm100).
 
 ``tcgen05_epi_warp_groups`` splits the subtile walk over G groups of four
 epilogue warps (own named barrier, C stages and bulk-store groups each),
 ``tcgen05_epi_subtile_n`` pins the C subtile through the explicit-tile path
-and ``tcgen05_aux_prefetch_subtiles`` reads the exact-shape auxiliary
-fragment ``d`` subtiles ahead through a register ring. Every variant renders
+``tcgen05_aux_prefetch_subtiles`` reads the exact-shape auxiliary
+fragment ``d`` subtiles ahead through a register ring and
+``tcgen05_epi_subtile_loop`` compiles the per-subtile loop as one runtime
+body instead of a copy per subtile. Every variant renders
 the same per-element chain in the same K order (bitwise-equal outputs on the
 GPU, checked at the end of the module); these tests pin the generated
 structure, the admission rules, the SMEM pricing and the coverage group.
@@ -45,6 +48,7 @@ from helion._compiler.cute.mma_support import get_cute_mma_support
 from helion._compiler.cute.split_k_exchange import Tcgen05SplitKClusterNames
 from helion._compiler.cute.split_k_exchange import render_split_k_cluster_exchange
 from helion._compiler.cute.tcgen05_config import repair
+from helion._compiler.cute.tcgen05_config import seeds
 from helion._compiler.cute.tcgen05_config import smem
 from helion._compiler.cute.tcgen05_config import surface
 from helion._compiler.cute.tcgen05_constants import (
@@ -54,6 +58,7 @@ from helion._compiler.cute.tcgen05_constants import (
     TCGEN05_AUX_PREFETCH_SUBTILES_CONFIG_KEY,
 )
 from helion._compiler.cute.tcgen05_constants import TCGEN05_EPI_GROUP_BARRIER_BASE_ID
+from helion._compiler.cute.tcgen05_constants import TCGEN05_EPI_SUBTILE_LOOP_CONFIG_KEY
 from helion._compiler.cute.tcgen05_constants import TCGEN05_EPI_SUBTILE_N_CONFIG_KEY
 from helion._compiler.cute.tcgen05_constants import TCGEN05_EPI_WARP_GROUP_CHOICES
 from helion._compiler.cute.tcgen05_constants import TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY
@@ -69,7 +74,10 @@ from helion._testing import DEVICE
 from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipUnlessBackends
+from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import epilogue_role as _epilogue_role
+from helion._testing.cute_dense_tcgen05 import gb300_target
+from helion._testing.cute_tmem_a_kernels import tmem_kvec_scale_mm
 from helion.exc import InvalidConfig
 import helion.language as hl
 
@@ -78,6 +86,15 @@ pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
 GROUPS = TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY
 SUBTILE = TCGEN05_EPI_SUBTILE_N_CONFIG_KEY
 PREFETCH = TCGEN05_AUX_PREFETCH_SUBTILES_CONFIG_KEY
+LOOP = TCGEN05_EPI_SUBTILE_LOOP_CONFIG_KEY
+ROLLED = {LOOP: "rolled"}
+UNROLLED = {LOOP: "unrolled"}
+UNROLLED_LOOP_HEADER = (
+    "for _tcgen05_subtile in cutlass.range(tcgen05_subtile_count, unroll_full=True):"
+)
+ROLLED_LOOP_HEADER = (
+    "for _tcgen05_subtile in cutlass.range(tcgen05_subtile_count, unroll=1):"
+)
 N32 = {SUBTILE: 32}
 NARROW_TILE = "(cute.make_layout(128), cute.make_layout(32))"
 
@@ -207,7 +224,10 @@ def test_defaults_render_byte_identical_to_the_knobless_config() -> None:
     bound = bind(gated_pair)
     for config in (_pair(256, 64, 5), base_config(PRE, SHARED, ON)):
         plain = render(bound, config)
-        explicit = render(bound, config | {GROUPS: 1, SUBTILE: None, PREFETCH: 0})
+        explicit = render(
+            bound,
+            config | {GROUPS: 1, SUBTILE: None, PREFETCH: 0, LOOP: "auto"},
+        )
         assert explicit == plain
         # The TMA role may emit ``cutlass.range_constexpr`` for its bulk L2
         # prefetch loop; check that the epilogue role itself stays un-unrolled.
@@ -215,6 +235,479 @@ def test_defaults_render_byte_identical_to_the_knobless_config() -> None:
         assert "tcgen05_epi_group" not in plain
         assert "tcgen05_aux_ring" not in plain
         assert "_helion_cute_min_blocks_per_mp" not in plain
+
+
+def test_rolled_subtile_loop_renders_one_runtime_body() -> None:
+    """``tcgen05_epi_subtile_loop='rolled'`` changes the subtile loop's
+    unroll request and nothing else: one output or the shared fanout's two,
+    the one-CTA tile or the CTA pair, register reads or the staged ring.
+    These chains are light (a residual add, a sigmoid, none): left to itself
+    (``auto``, a config without the key) the store lowering unrolls them."""
+    cases = (
+        (gated_pair, _pair(256, 64, 5)),
+        (gated_pair, base_config(PRE, SHARED)),
+        (residual_single, base_config(tcgen05_c_stages=2)),
+        (
+            residual_single,
+            base_config(tcgen05_c_stages=2, tcgen05_aux_load_mode="epi_tma"),
+        ),
+        (plain_single, base_config(tcgen05_c_stages=2)),
+    )
+    for fn, config in cases:
+        bound = bind(fn)
+        unrolled = render(bound, config | UNROLLED)
+        rolled = render(bound, config | ROLLED)
+        assert render(bound, config) == unrolled
+        assert unrolled.count(UNROLLED_LOOP_HEADER) == 1
+        assert ROLLED_LOOP_HEADER not in unrolled
+        assert rolled.count(ROLLED_LOOP_HEADER) == 1
+        assert rolled.replace(ROLLED_LOOP_HEADER, UNROLLED_LOOP_HEADER) == unrolled
+
+
+def test_rolled_subtile_loop_admission_is_strict_and_repaired() -> None:
+    bound = bind(gated_pair)
+    assert normalized(bound, pair(ROLLED))[LOOP] == "rolled"
+    # The groups and the prefetch ring walk their subtiles at trace time.
+    with pytest.raises(InvalidConfig, match="one epilogue warp group"):
+        normalized(bound, two_groups(ROLLED))
+    repaired = normalized(bound, two_groups(ROLLED), fix_invalid=True)
+    assert repaired[LOOP] == "unrolled" and repaired[GROUPS] == 2
+    ring = pair(ROLLED, {PREFETCH: 2})
+    with pytest.raises(InvalidConfig, match="no auxiliary prefetch ring"):
+        normalized(bound, ring)
+    repaired = normalized(bound, ring, fix_invalid=True)
+    assert repaired[LOOP] == "unrolled" and repaired[PREFETCH] == 2
+    # A store round spans several subtiles; a direct store has no such loop.
+    assert "per-subtile store" in str(
+        repair.epi_subtile_loop_refusal(ROLLED | {"tcgen05_epi_round_subtiles": 2})
+    )
+    assert "TMA store" in str(
+        repair.epi_subtile_loop_refusal(ROLLED | {"tcgen05_c_store_mode": "direct"})
+    )
+    assert "normal epilogue layout" in str(
+        repair.epi_subtile_loop_refusal(
+            ROLLED | {"tcgen05_epilogue_layout": "split_first_t2r"}
+        )
+    )
+    assert repair.epi_subtile_loop_refusal({LOOP: "unrolled", GROUPS: 2}) is None
+    with pytest.raises(InvalidConfig, match="must be one of"):
+        normalized(bound, pair({LOOP: "partial"}))
+
+
+def test_rolled_subtile_loop_is_refused_beside_a_tmem_a_operand_ring() -> None:
+    """A TMEM-A operand ring (``tcgen05_a_source='tmem'``) that overlaps the
+    accumulator's columns walks the subtiles in an order it picks at run
+    time, a loop the store lowering writes unrolled: the rolled loop is
+    refused with the ring, a sample is repaired to the unrolled form, and
+    that form is the kernel a config without the knob renders."""
+    tmem = {"tcgen05_a_source": "tmem"}
+    assert "ring in shared memory" in str(
+        repair.epi_subtile_loop_refusal(ROLLED | tmem)
+    )
+    assert repair.epi_subtile_loop_refusal(UNROLLED | tmem) is None
+    assert (
+        repair.epi_subtile_loop_refusal(ROLLED | {"tcgen05_a_source": "smem"}) is None
+    )
+    bf16 = torch.bfloat16
+    args = (
+        torch.empty(512, 512, dtype=bf16),
+        torch.empty(512, dtype=bf16),
+        torch.empty(512, 512, dtype=bf16).T,
+    )
+    with gb300_target():
+        bound = cpu_bind(tmem_kvec_scale_mm, args)
+        seed = next(
+            dict(seed.config)
+            for seed in bound.config_spec.compiler_seed_configs
+            if seed.config.get("tcgen05_a_source") == "tmem"
+        )
+        with pytest.raises(InvalidConfig, match="ring in shared memory"):
+            bound.config_spec.normalize(seed | ROLLED)
+        repaired = seed | ROLLED
+        bound.config_spec.normalize(repaired, _fix_invalid=True)
+        assert repaired[LOOP] == "unrolled" and repaired["tcgen05_a_source"] == "tmem"
+        code = render(bound, seed | UNROLLED)
+        assert code == render(bound, seed)
+        assert "for _tcgen05_ord in cutlass.range(" in code
+
+
+def gelu_single(x: Tensor, w: Tensor) -> Tensor:
+    """One output behind a transcendental step (the exact erf)."""
+    m, n = x.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(n):
+            acc = torch.addmm(acc, x[tile_m, tile_k], w[tile_k, tile_n])
+        out[tile_m, tile_n] = torch.nn.functional.gelu(acc).to(x.dtype)
+    return out
+
+
+def test_named_subtile_loop_forms_override_the_chains_own_choice() -> None:
+    """A heavy chain (the exact erf) over the 128x128 tile's four subtiles
+    is rolled by the store lowering's own rule, which ``auto`` (the default,
+    a config without the key) keeps: ``unrolled`` takes the copy per subtile
+    back, and ``rolled`` renders what the rule does."""
+    bound = bind(gelu_single)
+    config = base_config(tcgen05_c_stages=2)
+    auto = render(bound, config)
+    assert render(bound, config | {LOOP: "auto"}) == auto
+    assert auto.count(ROLLED_LOOP_HEADER) == 1
+    assert UNROLLED_LOOP_HEADER not in auto
+    assert render(bound, config | ROLLED) == auto
+    unrolled = render(bound, config | UNROLLED)
+    assert unrolled.count(UNROLLED_LOOP_HEADER) == 1
+    assert unrolled.replace(UNROLLED_LOOP_HEADER, ROLLED_LOOP_HEADER) == auto
+    assert normalized(bound, config | {LOOP: "auto"})[LOOP] == "auto"
+
+
+def sigmoid_single(x: Tensor, w: Tensor) -> Tensor:
+    """One output behind one transcendental op (a sigmoid): a chain whose
+    subtile loop the store lowering leaves unrolled."""
+    m, n = x.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(n):
+            acc = torch.addmm(acc, x[tile_m, tile_k], w[tile_k, tile_n])
+        out[tile_m, tile_n] = torch.sigmoid(acc).to(x.dtype)
+    return out
+
+
+def test_rolled_subtile_loop_is_searched_and_seeded_on_a_math_bound_epilogue() -> None:
+    """A transcendental chain puts the loop form on the search surface. The
+    seeds of a chain that the store lowering leaves unrolled (one sigmoid)
+    ask for the rolled loop where their schedule has one over more than two
+    subtiles of a tile of 128 rows or more per CTA; those of a chain it
+    rolls by itself (the erf) leave the loop to it; a plain or residual
+    store keeps its surface and its seeds."""
+    bound = bind(sigmoid_single)
+    state = state_of(bound)
+    assert not state.rowvec_aux_facts.chain_rolls_subtile_loop
+    assert surface.epilogue_subtile_loop_search_enabled(state)
+    # (the search draws the named forms; the default is still the store
+    # lowering's own choice)
+    fragment = surface.optional_fragments(state, for_search=True)[LOOP]
+    assert fragment.default() == "auto"
+    assert fragment.search_values() == ["unrolled", "rolled"]
+    family = seeds.autotune_seed_configs(state)
+    rolled = [seed.config for seed in family if seed.config.get(LOOP) == "rolled"]
+    assert rolled
+    for seed in family:
+        requested = dict(seed.config) | ROLLED
+        rows = repair.epi_subtile_loop_rows(state, dict(seed.config))
+        assert rows is not None
+        assert (seed.config.get(LOOP) == "rolled") == (
+            repair.epi_subtile_loop_refusal(requested) is None
+            and rows >= 128
+            and repair.epi_subtile_loop_trips(state, dict(seed.config)) not in (1, 2)
+        )
+    # (the search repair keeps what the seeds ask for)
+    assert normalized(bound, rolled[0], fix_invalid=True)[LOOP] == "rolled"
+    # The erf: searched, and no seed names a form (``auto`` rolls the loop
+    # over more than two subtiles and keeps a two-subtile one unrolled).
+    heavy = state_of(bind(gelu_single))
+    assert heavy.rowvec_aux_facts.chain_rolls_subtile_loop
+    assert surface.epilogue_subtile_loop_search_enabled(heavy)
+    assert LOOP in surface.optional_fragments(heavy, for_search=True)
+    assert all(LOOP not in seed.config for seed in seeds.autotune_seed_configs(heavy))
+    for fn in (plain_single, residual_single):
+        other = state_of(bind(fn))
+        assert not surface.epilogue_subtile_loop_search_enabled(other)
+        assert LOOP not in surface.optional_fragments(other, for_search=True)
+        assert LOOP in surface.optional_fragments(other)
+        assert all(
+            LOOP not in seed.config for seed in seeds.autotune_seed_configs(other)
+        )
+    # A transcendental chain outside the paired pipeline's facts (two
+    # outputs: the store chains' facts name the sigmoid) is searched, and
+    # its seeds are left as they are.
+    fanout = state_of(bind(gated_pair))
+    assert fanout.pipeline_smem_facts is None
+    assert fanout.rowvec_aux_facts.transcendental_ops == 1
+    assert surface.epilogue_subtile_loop_search_enabled(fanout)
+    assert LOOP in surface.optional_fragments(fanout, for_search=True)
+    assert all(LOOP not in seed.config for seed in seeds.autotune_seed_configs(fanout))
+
+
+def test_a_seed_of_one_or_two_subtiles_keeps_the_unrolled_loop() -> None:
+    """A seed of a math-bound kernel asks for the rolled loop only where one
+    CTA walks more than two subtiles, the bound the store lowering has for
+    the loop it rolls by itself. One runtime body for two subtiles read
+    slower than the two copies (GB300, fp16 1024x1024x4096,
+    ``sigmoid(acc + bias[n])`` on the 128x128 pair: 10.90 us against 10.56;
+    bf16 1024^3 SiLU: 5.89 against 5.69; the 256x64 pair: 11.05 against
+    10.82) and for one subtile the same. The 128-row pairs are what the
+    small-grid default promotes, so that default renders the unrolled
+    loop."""
+    bound = bind(sigmoid_single, rows=1024)
+    state = state_of(bound)
+    admitted: dict[int | None, list[helion.Config]] = {}
+    for seed in seeds.autotune_seed_configs(state):
+        values = dict(seed.config)
+        if repair.epi_subtile_loop_refusal(values | ROLLED) is not None:
+            assert LOOP not in values
+            continue
+        trips = repair.epi_subtile_loop_trips(state, values)
+        admitted.setdefault(trips, []).append(seed)
+        rows = repair.epi_subtile_loop_rows(state, values)
+        assert rows is not None
+        # (and on a tile of 128 rows or more per CTA: the next test)
+        assert (values.get(LOOP) == "rolled") == (rows >= 128 and trips not in (1, 2))
+    assert {1, 2, 4, 8} <= set(admitted)
+
+    def tiles(trips: int) -> set[tuple[int, int, int]]:
+        return {
+            (*seed.config["block_sizes"][:2], seed.config.get("tcgen05_cluster_m", 1))
+            for seed in admitted[trips]
+        }
+
+    # (the CtaGroup.TWO pairs: a 64-row half walks (64, 64) subtiles, a
+    # 128-row half (128, 32) ones)
+    assert (128, 64, 2) in tiles(1)
+    assert {(128, 128, 2), (256, 64, 2)} <= tiles(2)
+    assert (128, 256, 2) in tiles(4)
+    assert (256, 256, 2) in tiles(8)
+    default = bound.config_spec.default_config()
+    assert default.config["block_sizes"] == [128, 128, 64]
+    assert default.config["tcgen05_cluster_m"] == 2
+    assert repair.epi_subtile_loop_trips(state, dict(default.config)) == 2
+    assert default.config.get(LOOP, "auto") == "auto"
+    code = bound.to_code(default)
+    assert UNROLLED_LOOP_HEADER in code and ROLLED_LOOP_HEADER not in code
+    assert code == bound.to_code(helion.Config(**(dict(default.config) | UNROLLED)))
+    # The count is the store lowering's own: under ``auto`` it rolls a heavy
+    # chain's loop (the erf) exactly where it counts more than two subtiles.
+    heavy = bind(gelu_single, rows=1024)
+    heavy_state = state_of(heavy)
+    seen: set[tuple[object, ...]] = set()
+    for seed in seeds.autotune_seed_configs(heavy_state):
+        values = dict(seed.config)
+        trips = repair.epi_subtile_loop_trips(heavy_state, values)
+        key = (
+            *values["block_sizes"][:2],
+            values.get("tcgen05_cluster_m", 1),
+            values.get("tcgen05_cta_group"),
+            trips,
+        )
+        if (
+            key in seen
+            or trips is None
+            or repair.epi_subtile_loop_refusal(values | ROLLED) is not None
+        ):
+            continue
+        code = heavy.to_code(seed)
+        if ROLLED_LOOP_HEADER not in code and UNROLLED_LOOP_HEADER not in code:
+            # (a store without the default per-subtile loop)
+            continue
+        seen.add(key)
+        assert (ROLLED_LOOP_HEADER in code) == (trips > 2), key
+        assert (UNROLLED_LOOP_HEADER in code) == (trips <= 2), key
+    assert {1, 2, 4, 8} <= {key[-1] for key in seen}
+
+
+def bias_sigmoid(a: Tensor, b: Tensor, g: Tensor) -> Tensor:
+    """One output behind the sigmoid of the accumulator plus a row vector:
+    every element computes the op, and the store loads the row vector as an
+    auxiliary operand."""
+    m, k = a.size()
+    n = b.size(1)
+    c = torch.empty([m, n], dtype=a.dtype, device=a.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        c[tile_m, tile_n] = torch.sigmoid(acc + g[tile_n].to(torch.float32)).to(a.dtype)
+    return c
+
+
+# The loop's read of one subtile's slice of a row vector's pre-wait register
+# copy (the store lowering's ``aux_rmem_full``).
+REGISTER_FRAGMENT_SLICE = re.compile(
+    r"tcgen05_aux_rmem_full_\d+\[[^\]]*cutlass\.Int32\(_tcgen05_subtile\)"
+)
+
+
+def test_a_seed_of_64_rows_per_cta_keeps_the_unrolled_loop() -> None:
+    """A seed of a math-bound kernel asks for the rolled loop only on a tile
+    of 128 rows or more per CTA. On the 128-row CtaGroup.TWO pair (64 rows
+    per CTA) one runtime body read slower over four subtiles as over two
+    (GB300, fp16 2048x1024x1024 on the 128x256 pair: ``sigmoid(acc)`` 7.56
+    us against 7.43, ``sigmoid(acc + bias[n])`` 8.59 against 7.51). The row
+    vector's ``pre_acc_wait`` copy lives in registers there and the loop
+    reads its slice by the subtile's index, which one runtime body does at
+    its counter (with ``post_acc_wait``: 8.63 against 8.55). A tanh or a
+    SiLU without an operand beside it read faster rolled there (7.88
+    against 8.46, 8.03 against 8.26), which the stamp, blind to the op,
+    gives up. That pair is the small-grid default of the shape, so the
+    default of either kernel renders the unrolled loop."""
+    args = (
+        torch.empty((2048, 1024), dtype=torch.float16),
+        torch.empty((1024, 1024), dtype=torch.float16),
+        torch.empty((1024,), dtype=torch.float16),
+    )
+    kernel = helion.kernel(
+        bias_sigmoid, backend="cute", static_shapes=True, autotune_effort="full"
+    )
+    bound = kernel._bind_isolated(args)
+    state = state_of(bound)
+    assert repair.epi_subtile_loop_math_bound(state)
+    # (the seeds of four subtiles, by the rows one CTA stores)
+    four: dict[int, list[helion.Config]] = {}
+    for seed in seeds.autotune_seed_configs(state):
+        values = dict(seed.config)
+        if repair.epi_subtile_loop_refusal(values | ROLLED) is not None:
+            assert LOOP not in values
+            continue
+        rows = repair.epi_subtile_loop_rows(state, values)
+        trips = repair.epi_subtile_loop_trips(state, values)
+        assert rows is not None
+        assert (values.get(LOOP) == "rolled") == (rows >= 128 and trips not in (1, 2))
+        if trips == 4:
+            four.setdefault(rows, []).append(seed)
+    assert set(four) == {64, 128}
+    # (the 128x256 pair with the pre-wait copy and without it, and the
+    # one-CTA and paired tiles of 128 rows per CTA)
+    assert {
+        (*seed.config["block_sizes"][:2], seed.config.get(PLACEMENT))
+        for seed in four[64]
+    } >= {(128, 256, "pre_acc_wait"), (128, 256, "post_acc_wait")}
+    assert all(LOOP not in seed.config for seed in four[64])
+    assert {
+        (*seed.config["block_sizes"][:2], seed.config.get("tcgen05_cluster_m", 1))
+        for seed in four[128]
+    } >= {(256, 128, 2), (256, 256, 2), (128, 128, 1)}
+    default = bound.config_spec.default_config()
+    assert default.config["block_sizes"] == [128, 256, 64]
+    assert default.config["tcgen05_cluster_m"] == 2
+    assert default.config[PLACEMENT] == "pre_acc_wait"
+    assert repair.epi_subtile_loop_rows(state, dict(default.config)) == 64
+    assert repair.epi_subtile_loop_trips(state, dict(default.config)) == 4
+    assert default.config.get(LOOP, "auto") == "auto"
+    code = bound.to_code(default)
+    assert UNROLLED_LOOP_HEADER in code and ROLLED_LOOP_HEADER not in code
+    assert code == bound.to_code(helion.Config(**(dict(default.config) | UNROLLED)))
+    assert REGISTER_FRAGMENT_SLICE.search(code.split(UNROLLED_LOOP_HEADER, 1)[1])
+    # The sigmoid alone on the same pair.
+    plain = bind(sigmoid_single, rows=2048)
+    default = plain.config_spec.default_config()
+    assert default.config["block_sizes"] == [128, 256, 64]
+    assert repair.epi_subtile_loop_rows(state_of(plain), dict(default.config)) == 64
+    assert default.config.get(LOOP, "auto") == "auto"
+    code = plain.to_code(default)
+    assert UNROLLED_LOOP_HEADER in code and ROLLED_LOOP_HEADER not in code
+
+
+def test_a_ragged_shapes_pair_default_takes_the_rolled_loop_from_its_seed() -> None:
+    """A default that promotes a seed takes what the seed asks for. A ragged
+    shape of a kernel with one transcendental op that reads the accumulator
+    gets the 256x256 pair as its default (128 rows per CTA, four subtiles
+    beside a bias row): that default names the rolled loop and renders it,
+    where a config without the key renders the unrolled one."""
+    args = (
+        torch.empty((5000, 1024), dtype=torch.float16),
+        torch.empty((1024, 4096), dtype=torch.float16),
+        torch.empty((4096,), dtype=torch.float16),
+    )
+    kernel = helion.kernel(
+        bias_sigmoid, backend="cute", static_shapes=True, autotune_effort="none"
+    )
+    bound = kernel._bind_isolated(args)
+    state = state_of(bound)
+    default = bound.config_spec.default_config()
+    assert default.config["block_sizes"] == [256, 256, 64]
+    assert default.config["tcgen05_cluster_m"] == 2
+    assert repair.epi_subtile_loop_rows(state, dict(default.config)) == 128
+    assert repair.epi_subtile_loop_trips(state, dict(default.config)) == 4
+    assert default.config[LOOP] == "rolled"
+    code = bound.to_code(default)
+    assert code.count(ROLLED_LOOP_HEADER) == 1 and UNROLLED_LOOP_HEADER not in code
+    keyless = {key: value for key, value in default.config.items() if key != LOOP}
+    assert bound.to_code(helion.Config(**keyless)) == code.replace(
+        ROLLED_LOOP_HEADER, UNROLLED_LOOP_HEADER
+    )
+
+
+def gate_sigmoid(a: Tensor, b: Tensor, g: Tensor) -> Tensor:
+    """One output scaled by the sigmoid of a row vector: the op is a pure
+    row-vector subexpression, which the store computes once per column of
+    a tile, ahead of its subtile loop (``hoistable_rowvec_subexprs``)."""
+    m, k = a.size()
+    n = b.size(1)
+    c = torch.empty([m, n], dtype=a.dtype, device=a.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        gate = torch.sigmoid(g[tile_n].to(torch.float32))
+        c[tile_m, tile_n] = (acc * gate).to(a.dtype)
+    return c
+
+
+def test_a_chain_of_row_vector_ops_alone_is_seeded_unrolled() -> None:
+    """The loop form is searched for a kernel with a transcendental op, and
+    seeded rolled where the subtile loop's body computes one that reads the
+    accumulator. The sigmoid of a row vector is no such op: on a tile of
+    128 rows or more per CTA the store lowering computes it once per column,
+    outside the loop, and on a 128-row CTA pair (64 rows per CTA) or a
+    64-row tile, where the loop computes it per element, the unrolled loop
+    measured faster (fp16 1024x1024x4096 on GB300: 10.18 us against 10.71
+    on the pair). No seed asks for the rolled loop, and the kernel keeps the
+    knob on its surface. The sigmoid of the accumulator, which every
+    element computes on every tile, has no hoisted op."""
+    args = (
+        torch.empty((4096, 1024), dtype=torch.float16),
+        torch.empty((1024, 1024), dtype=torch.float16),
+        torch.empty((1024,), dtype=torch.float16),
+    )
+    kernel = helion.kernel(
+        gate_sigmoid, backend="cute", static_shapes=True, autotune_effort="full"
+    )
+    bound = kernel._bind_isolated(args)
+    state = state_of(bound)
+    facts = state.pipeline_smem_facts
+    assert facts.epilogue_transcendental_ops == 1
+    assert facts.hoisted_rowvec_expr_count == 1
+    assert facts.hoisted_transcendental_ops == 1
+    assert not facts.epilogue_loop_transcendental
+    assert state.rowvec_aux_facts.transcendental_ops == 1
+    assert state.rowvec_aux_facts.hoisted_transcendental_ops == 1
+    assert surface.epilogue_subtile_loop_search_enabled(state)
+    assert LOOP in surface.optional_fragments(state, for_search=True)
+    family = seeds.autotune_seed_configs(state)
+
+    def rows_per_cta(seed: helion.Config) -> int:
+        bm = seed.config["block_sizes"][0]
+        return bm // 2 if seed.config.get("tcgen05_cluster_m", 1) == 2 else bm
+
+    # (the store lowering hoists on a tile of 128 rows or more per CTA)
+    hoisting = [seed for seed in family if rows_per_cta(seed) >= 128]
+    in_loop = [seed for seed in family if seed not in hoisting]
+    assert hoisting and in_loop
+    assert {rows_per_cta(seed) for seed in in_loop} == {64}
+    assert all(LOOP not in seed.config for seed in family)
+    assert not repair.epi_subtile_loop_math_bound(state)
+    code = bound.to_code(hoisting[0])
+    assert UNROLLED_LOOP_HEADER in code and ROLLED_LOOP_HEADER not in code
+    # (the sigmoid sits ahead of the loop, not in its body)
+    assert "exp2" not in code.split(UNROLLED_LOOP_HEADER, 1)[1].split("\n\n", 1)[0]
+    # (a 64-row-per-CTA tile computes it in the loop, unrolled by default,
+    # and rolled for a config that asks)
+    rollable = next(
+        seed
+        for seed in in_loop
+        if repair.epi_subtile_loop_refusal({**seed.config, **ROLLED}) is None
+    )
+    code = bound.to_code(rollable)
+    assert UNROLLED_LOOP_HEADER in code and ROLLED_LOOP_HEADER not in code
+    assert "exp2" in code.split(UNROLLED_LOOP_HEADER, 1)[1].split("\n\n", 1)[0]
+    code = bound.to_code(helion.Config(**{**rollable.config, **ROLLED}))
+    assert ROLLED_LOOP_HEADER in code and UNROLLED_LOOP_HEADER not in code
+    control = state_of(bind(sigmoid_single))
+    assert control.pipeline_smem_facts.hoisted_transcendental_ops == 0
+    assert control.pipeline_smem_facts.epilogue_loop_transcendental
+    assert control.rowvec_aux_facts.hoisted_transcendental_ops == 0
+    assert repair.epi_subtile_loop_math_bound(control)
 
 
 def test_prefetch_ring_renders_the_subtile_reads_ahead() -> None:
@@ -555,6 +1048,18 @@ def test_subtile_knob_is_admitted_and_priced() -> None:
     assert repaired[FANOUT_CONFIG_KEY] == "shared"
 
 
+def _clc_pair_seed(bound: Any) -> dict[str, Any]:
+    """The kernel's deep CLC seed on the 256x256x64 pair of the scheduler
+    strategy."""
+    return next(
+        dict(seed.config)
+        for seed in seeds.autotune_seed_configs(state_of(bound))
+        if seed.config.get("tcgen05_persistence_model") == "clc_persistent"
+        and seed.config["block_sizes"] == [256, 256, 64]
+        and seed.config.get("tcgen05_cluster_n") is None
+    )
+
+
 def test_groups_admission_is_strict_and_repaired() -> None:
     bound = bind(gated_pair)
     assert normalized(bound, two_groups())[GROUPS] == 2
@@ -855,7 +1360,9 @@ def test_tma_store_shared_fence_runs_only_in_leader_warp_after_barrier() -> None
 # and the auxiliary prefetch ring (``tcgen05_epi_warp_groups``,
 # ``tcgen05_epi_subtile_n``, ``tcgen05_aux_prefetch_subtiles``).
 #
-# Every variant renders the same per-element chain in the same K order: the
+# Every variant, and the rolled subtile loop of the base
+# (``tcgen05_epi_subtile_loop``), renders the same per-element chain in the
+# same K order: the
 # outputs are bitwise equal to the one-group, per-subtile-read render of the
 # same tile, on the CTA pair and on the one-CTA tile, including a shape with
 # several tiles per CTA (the groups' ring index walks the persistent tile
@@ -966,6 +1473,38 @@ CASES = (
 @skipIfNotCUDA()
 @skipIfCudaCapabilityLessThan((10, 0))
 @pytest.mark.cuda
+def test_clc_pair_rolled_loop_matches_the_unrolled_one_bitwise() -> None:
+    """The deep CLC seed of a GELU GEMM (no auxiliary operand) leaves its
+    subtile loop to the store lowering, which rolls it under the erf; the
+    unrolled loop stores the same bits."""
+    torch.manual_seed(20261205)
+    m, n = 4096, 1024
+    x = (torch.randn((m, n), dtype=torch.float16) * 0.1).to(DEVICE)
+    w = (torch.randn((n, n), dtype=torch.float16) * 0.1).to(DEVICE)
+    kernel = helion.kernel(
+        gelu_single, backend="cute", static_shapes=True, autotune_effort="full"
+    )
+    bound = kernel._bind_isolated((x, w))
+    seed = _clc_pair_seed(bound)
+    assert LOOP not in seed
+    base_config, base = _compile(bound, **seed)
+    assert ROLLED_LOOP_HEADER in bound.to_code(base_config)
+    base_out = base(x, w)
+    torch.cuda.synchronize()
+    reference = torch.nn.functional.gelu(x.float() @ w.float()).to(torch.float16)
+    torch.testing.assert_close(base_out, reference, rtol=1e-2, atol=1e-2)
+    config, fn = _compile(bound, **(seed | UNROLLED))
+    assert config.config[LOOP] == "unrolled"
+    assert UNROLLED_LOOP_HEADER in bound.to_code(config)
+    for _launch in range(2):
+        out = fn(x, w)
+        torch.cuda.synchronize()
+        assert torch.equal(out, base_out)
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0))
+@pytest.mark.cuda
 @pytest.mark.parametrize(
     "shape,block_sizes,ab_stages,cluster_m,variants",
     CASES,
@@ -1003,6 +1542,13 @@ def test_grouped_epilogues_match_torch_and_the_one_group_render_bitwise(
     torch.cuda.synchronize()
     torch.testing.assert_close(base_out, ref_out, rtol=1e-2, atol=1e-2)
     torch.testing.assert_close(base_s, ref_s, rtol=1e-2, atol=1e-2)
+    # The rolled subtile loop runs the same chain from one runtime body.
+    rolled_config, rolled = _compile(bound, **common, **ROLLED)
+    assert rolled_config.config[LOOP] == "rolled"
+    for _launch in range(2):
+        out, s = rolled(x, w)
+        torch.cuda.synchronize()
+        assert torch.equal(out, base_out) and torch.equal(s, base_s)
     for groups, subtile, prefetch, hoist, c_stages in variants:
         values = {
             **common,

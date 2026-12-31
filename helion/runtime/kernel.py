@@ -79,6 +79,7 @@ from .._compiler.compile_environment import STORAGE_BASE_ALIGNMENT
 from .._compiler.compile_environment import CodegenFacts
 from .._compiler.compile_environment import CompileEnvironment
 from .._compiler.compile_environment import _concrete_tensor_satisfies_alignment_guard
+from .._compiler.compile_environment import _is_captured_tensor_input_source
 from .._compiler.compile_environment import _is_supported_tensor_input_source
 from .._compiler.compile_environment import _replay_tensor_input_source
 from .._compiler.compile_environment import _symint_free_symbols
@@ -9367,13 +9368,23 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         ):
             return []
 
-        def make_extractor(v: Source) -> Callable[[Sequence[object]], Hashable]:
+        def make_extractor(
+            v: Source, *, captured: bool = False
+        ) -> Callable[[Sequence[object]], Hashable]:
+            """Read ``v`` from a call's arguments.  ``captured`` also admits
+            a tensor that a callable argument captures, through its closure
+            cell, as the generated host code reads it: for the sources of a
+            runtime input specialization alone.  A specialized size or
+            stride of such a tensor stays refused: the prepared paths skip
+            those extractors where the argument guard pins the tensor's
+            metadata, which it does not behind a callable record
+            (KNOWN_GAPS.md, callable-record-closure-not-keyed)."""
             if isinstance(v, TensorPropertySource):
                 index = v.idx
                 if index is None:
                     # A storage offset: neither a size nor a stride.
                     raise exc.SpecializeArgType(v)
-                inner = make_extractor(v.base)
+                inner = make_extractor(v.base, captured=captured)
                 if v.prop == TensorProperty.SIZE:
 
                     def size_extractor(
@@ -9398,9 +9409,12 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                     return stride_extractor
                 raise exc.SpecializeArgType(v)
             if isinstance(v, AttrSource):
-                if not _is_supported_tensor_input_source(v):
+                if not (
+                    _is_supported_tensor_input_source(v)
+                    or (captured and _is_captured_tensor_input_source(v))
+                ):
                     raise exc.SpecializeArgType(v)
-                inner = make_extractor(v.base)
+                inner = make_extractor(v.base, captured=captured)
 
                 def attribute_extractor(
                     args: Sequence[object],
@@ -9413,7 +9427,7 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             if isinstance(v, GetItemSource):
                 if not isinstance(v.index, (int, str)) or v.index_is_slice:
                     raise exc.SpecializeArgType(v)
-                inner = make_extractor(v.base)
+                inner = make_extractor(v.base, captured=captured)
 
                 def getitem_extractor(
                     args: Sequence[object],
@@ -9670,7 +9684,8 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             self.env.runtime_input_specializations.items(),
         ):
             source_extractors = tuple(
-                make_extractor(source) for source in specialization.sources
+                make_extractor(source, captured=True)
+                for source in specialization.sources
             )
 
             extractors.append(

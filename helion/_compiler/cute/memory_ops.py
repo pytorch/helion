@@ -20,6 +20,7 @@ import logging
 import math
 import operator
 import re
+import types
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Callable
@@ -61,6 +62,7 @@ from ..ast_read_writes import binding_targets
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import RuntimeInputSpecialization
 from ..compile_environment import _is_supported_tensor_input_source
+from ..compile_environment import _replay_tensor_input_source
 from ..compile_environment import _symint_expr
 from ..compile_environment import _to_sympy
 from ..fx_side_effects import is_impure_node
@@ -198,6 +200,8 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from collections.abc import Set as AbstractSet
 
+    from torch._dynamo.source import AttrSource
+    from torch._dynamo.source import GetItemSource
     from torch._guards import Source
 
     from ...autotuner.config_spec import ConfigSpec
@@ -566,6 +570,140 @@ def _vec_alignment_specialization(
     )
 
 
+_CAPTURED_TMA_ALIGNMENT_SPECIALIZATION_KEY = "cute_captured_tma_alignment_v1"
+
+
+def _captured_tma_operand_signature(
+    values: Sequence[object], *, cells_pinned: bool, static_shapes: bool
+) -> Hashable:
+    """Each captured operand's alignment signature
+    (``_persistent_vec_alignment_signature``), followed by what the keys of
+    the callables leave open.  Plain functions' cells key like arguments:
+    nothing, where every operand's owner is one (``cells_pinned``).  A
+    callable record's key does not cover the tensors its ``__closure__``
+    returns: with such an owner among them, every operand's dtype and, as
+    the base key holds for an argument, the exact shape of a static-shape
+    kernel and the rank of any other."""
+    signatures: list[Hashable] = []
+    for value in values:
+        signature = _persistent_vec_alignment_signature((value,))
+        if signature is None:
+            signatures.append(None)
+        elif cells_pinned:
+            signatures.append((signature, None))
+        else:
+            tensor = cast("torch.Tensor", value)
+            signatures.append(
+                (
+                    signature,
+                    (
+                        tensor.dtype,
+                        tuple(tensor.shape) if static_shapes else tensor.ndim,
+                    ),
+                )
+            )
+    return tuple(signatures)
+
+
+def _captured_tma_operand_prepared_guard(
+    source_extractors: Sequence[Callable[[Sequence[object]], Hashable]],
+    expected: Hashable,
+) -> Callable[[Sequence[object]], bool]:
+    """Prepared-call predicate for ``_captured_tma_operand_signature`` of
+    cells the prepared argument guard pins (dtype, shape and strides): the
+    base pointer residue, and whether the storage ahead of it holds the
+    packet's prefix, are all that is left open."""
+    return _persistent_vec_alignment_prepared_guard(
+        source_extractors,
+        tuple(
+            None if entry is None else cast("tuple[object, ...]", entry)[0]
+            for entry in cast("tuple[object, ...]", expected)
+        ),
+    )
+
+
+def register_captured_tma_alignment_specialization(
+    env: CompileEnvironment, tensors: Iterable[torch.Tensor]
+) -> None:
+    """Key the binding on the pointer and stride residues of the captured
+    ``tensors`` that a TensorMap may address.
+
+    A tensor that a callable argument captures (the residual of
+    ``lambda acc, tile: acc + residual[tile[0], tile[1]]``) is read from the
+    callable's closure cell on every call
+    (``CompileEnvironment.captured_tensor_source``).  The callable's key
+    pins its dtype, shape and strides but not its base address, so the
+    persistent-vector specialization above, which reads input sources,
+    leaves it out and no TensorMap over it is provable.  This keys the same
+    signature for the named captures alone, under a key of its own: a
+    kernel that stages no captured operand through a TensorMap pays no
+    extra dispatch guard.  A capture is keyed only where its cell replays
+    to a real tensor of the traced dtype and rank in the binding's
+    arguments (a wrapper object without ``__closure__`` does not).
+
+    A prepared call re-reads the pointer residue, and off a 16-byte boundary
+    whether the storage ahead of it holds the packet's prefix, where the
+    prepared argument guard pins the cell's dtype, shape and strides: the
+    cells of a plain function, which that guard walks.  A callable record that exposes
+    ``__closure__`` as a property is guarded through its fields, which need
+    not determine what the property returns (a numeric field is pinned by
+    type, not by value), so its captures re-evaluate the whole signature,
+    which for them holds the operand's dtype and shape as well
+    (``_captured_tma_operand_signature``).
+    """
+    if _CAPTURED_TMA_ALIGNMENT_SPECIALIZATION_KEY in env.runtime_input_specializations:
+        return
+    sources: list[Source] = []
+    cells_pinned = True
+    for tensor in tensors:
+        source = env.captured_tensor_source(tensor)
+        if source is None or source in sources:
+            continue
+        live = env.live_example_input(source)
+        if live is None or live.dtype != tensor.dtype or live.ndim != tensor.ndim:
+            continue
+        sources.append(source)
+        # ``owner.__closure__[index].cell_contents``
+        closure = cast("GetItemSource", cast("AttrSource", source).base).base
+        owner = _replay_tensor_input_source(
+            cast("AttrSource", closure).base, env.runtime_arg_values_by_name
+        )
+        cells_pinned = cells_pinned and type(owner) is types.FunctionType
+    if not sources:
+        return
+    env.register_runtime_input_specialization(
+        _CAPTURED_TMA_ALIGNMENT_SPECIALIZATION_KEY,
+        RuntimeInputSpecialization(
+            sources=tuple(sources),
+            classifier_identity=(
+                "captured_tma_operand_signature_v1",
+                _CUTE_ALIGNMENT_MAX_BYTES,
+                cells_pinned,
+                env.settings.static_shapes,
+                tuple(map(repr, sources)),
+            ),
+            classifier=functools.partial(
+                _captured_tma_operand_signature,
+                cells_pinned=cells_pinned,
+                static_shapes=env.settings.static_shapes,
+            ),
+            reusable_tensor_properties=frozenset(("data_ptr", "storage_span")),
+            prepared_guard_factory=(
+                _captured_tma_operand_prepared_guard if cells_pinned else None
+            ),
+        ),
+    )
+
+
+def _alignment_source(env: CompileEnvironment, tensor: torch.Tensor) -> Source | None:
+    """The source whose bound alignment signature describes ``tensor``: its
+    input source, or the closure cell of a captured tensor."""
+    source = env.tensor_input_source(tensor)
+    if source is None:
+        source = env.captured_tensor_source(tensor)
+    return source
+
+
 def _is_keyed_input_size(env: CompileEnvironment, symbol: sympy.Symbol) -> bool:
     """Whether a guard fact on ``symbol`` reads the size of an input's dim.
 
@@ -686,7 +824,7 @@ def tensor_has_specialized_tma_alignment(
         and not all(isinstance(stride, int) for stride in tensor.stride())
     ):
         return False
-    signature = _bound_vec_alignment_signature(env, env.tensor_input_source(tensor))
+    signature = _bound_vec_alignment_signature(env, _alignment_source(env, tensor))
     if signature is None:
         return False
     base_residue, _size_residues, stride_facts, _has_prefix = signature
@@ -709,21 +847,29 @@ def _bound_vec_alignment_signature(
     derive one cache-key-backed fact from it without retaining the example
     inputs.
     """
-    key = _vec_alignment_key(env)
-    specialization = env.runtime_input_specializations.get(key)
-    facts = env.bound_runtime_input_specialization_results.get(key)
-    if (
-        source is None
-        or specialization is None
-        or facts is None
-        or source not in specialization.sources
-    ):
+    if source is None:
         return None
-    signatures = cast(
-        "tuple[_VecAlignment | None, ...]",
-        facts,
-    )
-    return signatures[specialization.sources.index(source)]
+    for key in (
+        _vec_alignment_key(env),
+        # (captured TensorMap operands: their sources are closure cells, which
+        # the key above never names)
+        _CAPTURED_TMA_ALIGNMENT_SPECIALIZATION_KEY,
+    ):
+        specialization = env.runtime_input_specializations.get(key)
+        facts = env.bound_runtime_input_specialization_results.get(key)
+        if (
+            specialization is None
+            or facts is None
+            or source not in specialization.sources
+        ):
+            continue
+        entry = cast("tuple[object, ...]", facts)[specialization.sources.index(source)]
+        if entry is not None and key == _CAPTURED_TMA_ALIGNMENT_SPECIALIZATION_KEY:
+            # (``_captured_tma_operand_signature``: the alignment signature
+            # comes first)
+            entry = cast("tuple[object, ...]", entry)[0]
+        return cast("_VecAlignment | None", entry)
+    return None
 
 
 def tensor_has_specialized_base_alignment(

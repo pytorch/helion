@@ -2801,11 +2801,12 @@ def _tcgen05_tma_tensor_is_aligned(
 
     Kernel arguments carry the bound kernel's pointer/stride residue
     specialization (the dispatch cache re-checks it before reusing the code
-    for later tensors), fresh host allocations are allocator-aligned (so any
-    non-negative 16-byte-aligned storage offset preserves 16-byte alignment),
-    and a static alias view or relative slice of exactly one input inherits
-    that input's guarded base when its relative byte offset is 16-byte
-    aligned.  Exactly one unit stride; every other stride a
+    for later tensors), as do the exact-shape auxiliary operands that a
+    callable argument captures, fresh host allocations are allocator-aligned
+    (so any non-negative 16-byte-aligned storage offset preserves 16-byte
+    alignment), and a static alias view or relative slice of exactly one input
+    inherits that input's guarded base when its relative byte offset is
+    16-byte aligned.  Exactly one unit stride; every other stride a
     whole 16-byte multiple (``tensor_map_describes``, which every static
     TensorMap of the dense plans is asked again at each launch:
     ``plan_facts.Tcgen05StaticTensorMap``).  Shared by the TMA-load operands
@@ -2817,7 +2818,12 @@ def _tcgen05_tma_tensor_is_aligned(
 
     if tensor in cute_env_state(env).proven_tma_inputs:
         return True
-    if env.tensor_input_source(tensor) is not None:
+    if (
+        env.tensor_input_source(tensor) is not None
+        # (a tensor a callable argument captures, keyed by
+        # ``register_captured_tma_alignment_specialization``)
+        or env.captured_tensor_source(tensor) is not None
+    ):
         return tensor_has_specialized_tma_alignment(env, tensor)
     # Integer helpers in the host code (``helion.cdiv``, a registered
     # tunable) and zero-argument ``hl.barrier()`` phase separators cannot
@@ -30824,7 +30830,8 @@ def _emit_mma_pipeline(
         # same three values a layout override sets, so the plan, the store
         # body and the wrapper's TMA store box agree). The strict normalizer
         # (``epi_subtile_refusal``) admits the knob on the 16-bit default-layout
-        # static-full tile, and on the partial tiles of an output-edge GEMM's
+        # static-full tile, on the producer warp's pair (whose ring takes
+        # the same tile), and on the partial tiles of an output-edge GEMM's
         # plain identity store on the persistent 256-row pair
         # (``repair._partial_output_pair_tiles``), with no layout override
         # beside it; whether that tile takes the TMA-store epilogue is the
@@ -31396,12 +31403,29 @@ def _emit_mma_pipeline(
         # subtile: the epilogue-issued ring (``epi_tma``) stages the plan's
         # epilogue tile and its TMA box follows the wrapper plan's
         # ``epi_tile``; the producer-warp ring (``tma``, C-input warps) stages
-        # the default subtile.
+        # the default subtile, or a configured one.
         tcgen05_staged_aux_takes_explicit_subtile = (
             not c_input_aux_tensor_descriptors_value
             or (
                 tcgen05_warp_spec.c_input_warps == 0
                 and plan.knobs.aux_load_mode != TCGEN05_AUX_LOAD_MODE_TMA
+            )
+            # The producer warp's ring stages a configured subtile
+            # (``tcgen05_epi_subtile_n``): its SMEM layout, its producer's
+            # walk and its TensorMap are all cut by the plan's epilogue tile
+            # (``_new_tcgen05_aux_pipeline_plan``). Every tile must take the
+            # TMA store (whole output tiles, with or without a K tail, or
+            # the partial-output store): a full/edge split's fringe tiles
+            # read the operands through the predicated SIMT store. The
+            # plan's own narrow subtiles (promoted rows, two or more
+            # operands) stay refused beside the producer warp's operands.
+            or (
+                tcgen05_epi_subtile_n_value is not None
+                and tcgen05_warp_spec.c_input_warps == 1
+                and plan.knobs.aux_load_mode == TCGEN05_AUX_LOAD_MODE_TMA
+                and (
+                    plan.tcgen05_static_output_tiles or tcgen05_partial_output_tma_store
+                )
             )
         )
         # A 16-bit epilogue of the CTA pair that reads two or more auxiliary
@@ -34092,6 +34116,23 @@ def _emit_mma_pipeline(
                                 "stage_count": tcgen05_aux_stage_count,
                                 "input_dtype": aux_dtype_str,
                                 "epi_dtype": plan.epi_elem_dtype_str,
+                                # The ring stages the kernel's
+                                # epilogue subtile: an explicit one
+                                # (``tcgen05_epi_subtile_n``) sizes the
+                                # TensorMap's box as it sizes the stage
+                                # (``emit_aux_tma`` reads ``epi_tile``, as
+                                # for the epilogue-issued ring below).
+                                **(
+                                    {
+                                        "epi_tile": [
+                                            tcgen05_explicit_epi_tile_m,
+                                            tcgen05_explicit_epi_tile_n,
+                                        ]
+                                    }
+                                    if tcgen05_explicit_epi_tile_m is not None
+                                    and tcgen05_explicit_epi_tile_n is not None
+                                    else {}
+                                ),
                                 "kernel_args": [tma_atom, tma_tensor],
                             }
                         )

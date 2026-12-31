@@ -44,8 +44,10 @@ from .cute_epilogue import _AuxiliaryTensorLoadExpr
 from .cute_epilogue import analyze_tcgen05_aux_only_store_chain
 from .cute_epilogue import analyze_tcgen05_unary_epilogue_chain
 from .cute_epilogue import aux_leaf_takes_promoted_f32_stage
+from .cute_epilogue import epilogue_chain_prefers_rolled_subtile_loop
 from .cute_epilogue import hoistable_rowvec_exclusive_leaves
 from .cute_epilogue import hoistable_rowvec_subexprs
+from .cute_epilogue import hoisted_transcendental_op_count
 from .cute_epilogue import store_tile_index_nodes
 from .cute_epilogue import tcgen05_rowvec_aux_row
 from .cute_fx_walk import build_inner_outputs_index_from_graphs
@@ -1073,7 +1075,15 @@ def host_function_tcgen05_exact_shape_aux_tensors(
     proof
     (``cute_mma.host_function_exact_aux_tma_proof_status``) runs over them.
     """
-    graphs = host_function.device_ir.graphs
+    return tcgen05_exact_shape_aux_tensors(host_function.device_ir.graphs)
+
+
+def tcgen05_exact_shape_aux_tensors(
+    graphs: Sequence[GraphInfo],
+) -> tuple[torch.Tensor, ...]:
+    """``host_function_tcgen05_exact_shape_aux_tensors`` over the device
+    graphs, for the trace's own passes (the host function does not hold its
+    device IR yet)."""
     tensors: dict[int, torch.Tensor] = {}
     for mma_node in _tcgen05_aux_detector_mma_nodes(graphs):
         # The stores of epilogue inputs alone the epilogue may adopt included
@@ -1170,11 +1180,16 @@ def host_function_tcgen05_rowvec_aux_facts(
     hoisted_remaining_rows: list[Tcgen05RowvecAuxRow] = []
     output_count = 0
     hoisted_rowvec_expr_count = 0
+    # (the most transcendental ops a store's subtile loop computes: a
+    # chain's count without the ones its hoisted row vectors hold)
+    loop_transcendental_ops = 0
     exact_aux_itemsizes: tuple[int, ...] = ()
     ring_aux_itemsizes: tuple[int, ...] = ()
     min_aux_operand_count: int | None = None
     any_output_col_major = False
     producer_ring_aux_itemsizes: tuple[int, ...] = ()
+    transcendental_ops = 0
+    chain_rolls_subtile_loop = False
     for mma_node in _tcgen05_aux_detector_mma_nodes(graphs):
         # Every store that owns a C ring, the stores of epilogue inputs alone
         # the epilogue may adopt included: the structural facts run without the
@@ -1221,6 +1236,11 @@ def host_function_tcgen05_rowvec_aux_facts(
             if output is None:
                 return None
             matmul_itemsize = max(matmul_itemsize, output.dtype.itemsize)
+            transcendental_ops = max(transcendental_ops, chain.transcendental_op_count)
+            chain_rolls_subtile_loop = (
+                chain_rolls_subtile_loop
+                or epilogue_chain_prefers_rolled_subtile_loop(chain)
+            )
 
             store_chain_leaf_set = frozenset(chain.auxiliary_tensor_loads)
             store_itemsizes = tuple(
@@ -1270,6 +1290,11 @@ def host_function_tcgen05_rowvec_aux_facts(
                 else frozenset()
             )
             hoisted_rowvec_expr_count += len(hoisted_exprs)
+            loop_transcendental_ops = max(
+                loop_transcendental_ops,
+                chain.transcendental_op_count
+                - hoisted_transcendental_op_count(chain, hoisted_exprs),
+            )
             for leaf in store_aux_leaves:
                 if leaf.broadcast_axis != 1:
                     continue
@@ -1313,6 +1338,9 @@ def host_function_tcgen05_rowvec_aux_facts(
         multi_aux_operands=(min_aux_operand_count or 0) >= 2,
         output_column_major=any_output_col_major,
         producer_ring_aux_itemsizes=producer_ring_aux_itemsizes,
+        transcendental_ops=transcendental_ops,
+        hoisted_transcendental_ops=transcendental_ops - loop_transcendental_ops,
+        chain_rolls_subtile_loop=chain_rolls_subtile_loop,
     )
 
 

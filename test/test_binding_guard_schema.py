@@ -3950,6 +3950,53 @@ def test_binding_that_specializes_a_storage_offset_is_refused(first):
         assert rows is None or kernel.bind((x, 0)) is rows
 
 
+def _captured_rows(x, pick):
+    n = hl.specialize(pick().size(0))
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] + n
+    return out
+
+
+class _PickedRows(NamedTuple):
+    """A callable record whose captured tensor is one of two fields, chosen
+    by a third: its key and its prepared guard read the fields (the bool by
+    type), not what its ``__closure__`` property returns."""
+
+    second: bool
+    rows: tuple[torch.Tensor, torch.Tensor]
+
+    @property
+    def fn(self):
+        r = self.rows[self.second]
+        return lambda: r
+
+    def __call__(self):
+        return self.fn()
+
+    @property
+    def __closure__(self):
+        return self.fn.__closure__
+
+
+@onlyBackends(["triton", "cute"])
+@pytest.mark.parametrize("owner", ["function", "record"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_binding_that_specializes_a_captured_tensors_size_is_refused(owner):
+    """``hl.specialize`` takes a size or a stride of an input.  A tensor
+    that a callable argument captures is read through the callable's closure
+    cell, which a backend's runtime input specialization may name; a
+    specialized size of it is still refused.  The prepared paths skip a
+    specialized size where the argument guard pins the tensor's metadata,
+    and the guard of a callable record does not walk what its
+    ``__closure__`` returns."""
+    r = torch.ones(16)
+    pick = (lambda: r) if owner == "function" else _PickedRows(False, (r, r))
+    kernel = helion.kernel(_captured_rows, static_shapes=False, autotune_effort="none")
+    with cpu_render_target(), pytest.raises(helion.exc.SpecializeArgType):
+        kernel.bind((torch.ones(8), pick))
+
+
 @helion.kernel(backend="cute", static_shapes=False, disable_autotuner_heuristics=True)
 def _row_copy(x):
     out = torch.empty((x.size(0), x.size(1)), device=x.device, dtype=x.dtype)

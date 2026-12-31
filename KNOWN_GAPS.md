@@ -11720,6 +11720,68 @@ inputs with two seeds, six element layouts and three loop layouts.
   commit that added this entry does not touch. And a program that updates a saved
   tensor by a kernel on purpose, such as a cache, would raise.
 - Pinned by: none.
+## callable-record-closure-not-keyed
+
+- Area: the dispatch keys of a callable record argument
+  (`helion/runtime/kernel.py`: the namedtuple and dataclass keys, the fast
+  key and the prepared guard), for a record whose `fn` and `__closure__`
+  are properties, as the epilogue objects of
+  `benchmarks/cute/compare_matmul_backends.py` are. Wrong results were
+  measured under the CuTe backend, whose generated code holds a captured
+  tensor's dtype; a pointwise kernel that adds such a capture was right
+  under Triton and CuTe.
+- What is wrong: the key walks the record's fields, a `bool` or `int`
+  field by type, and never the cells that its `__closure__` returns, which
+  the kernel reads on every call (`lift_closures`). A record that picks
+  its captured tensor by such a field keeps its key when the field flips,
+  so the call reuses the binding traced for the other tensor.
+
+  ```python
+  class Pick(NamedTuple):
+      second: bool
+      rows: tuple[torch.Tensor, torch.Tensor]  # fp16 and bf16, shape [n]
+
+      @property
+      def fn(self):
+          r = self.rows[self.second]
+          return lambda acc, tile: acc + r[tile[1]]
+
+      def __call__(self, acc, tile):
+          return self.fn(acc, tile)
+
+      @property
+      def __closure__(self):
+          return self.fn.__closure__
+
+  # examples/matmul.py's kernel: c[tile_m, tile_n] = epilogue(acc, (tile_m, tile_n))
+  gemm(a, b, Pick(False, (r16, rbf)))  # right
+  gemm(a, b, Pick(True, (r16, rbf)))  # the same binding
+  ```
+
+  fp16 `a` [4096, 256] and `b` [256, 1024] on a GB300 under the CuTe
+  backend's default config: the second call reads the bf16 row's bits as
+  fp16, 3589154 of 4194304 elements wrong. The same capture in a plain
+  function binds apart: a function's cells are keyed (`_function_key`).
+  An exact-shape operand (a residual `r[tile[0], tile[1]]`) behind such a
+  record binds apart as well where the kernel is a tcgen05 GEMM with the
+  tcgen05 search enabled and the cell holds a tensor of the traced dtype
+  and rank at the bind: the CuTe backend keys it on its dtype, its
+  alignment and its shape, or its rank where the kernel's shapes are
+  dynamic (`memory_ops.register_captured_tma_alignment_specialization`).
+  A row vector, and a capture of any kernel without that specialization,
+  is not keyed. Measured on `main` at `377b8f28`.
+- Since: on `main` when the entry was added.
+- Why deferred: the fix keys what a record's `__closure__` returns in the
+  base key, the fast key and the prepared guard, as a function's cells
+  are. Reading that property builds a closure, so every dispatch of every
+  kernel that takes such a record pays for it in the call path all
+  backends share. The matmul benchmark's kernels take these records, and
+  its launch-bound targets were brought to parity by taking microseconds
+  out of that path: the change needs their measurements. Whether such a
+  record is keyed by its fields or by its closure is also a statement
+  about kernel arguments, which is the user's to make.
+- Pinned by: none.
+
 ## cute-reduction-in-a-serial-loop-inside-the-lanes
 
 - Area: the CuTe backend, a reduction over a dim of a tile in a device loop
