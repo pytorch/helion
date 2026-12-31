@@ -9400,6 +9400,56 @@ inputs with two seeds, six element layouts and three loop layouts.
   moves finite results and performance.
 - Pinned by: none.
 
+## inductor-value-compared-with-its-own-max
+
+- Area: a program that compares a computed value with that value's own max or min
+  over a dim, on CUDA, in stock Inductor and helion.inductor (CuTe and Triton). In
+  helion.inductor also the argmax or argmin of a sum that reads a product, if it is a
+  float64, an int64 or a uint32 (which eager does not reduce), or over an rdim of more
+  than 2**32 elements.
+- What is wrong: the comparison can hold for no element, where eager has one at
+  least. Such an argmax makes that comparison itself, and then gives
+  9223372036854775807.
+
+  ```python
+  def peaks(x):              # fp32 [4096, 100], torch.randn
+      z = x * 0.7
+      t = z + 1.5
+      return z, t == t.amax(-1, True)
+  ```
+
+  On a GB300, 853 of the 4,096 rdims have no True with CuTe's default config, and
+  514 at an rdim of 4,096, with stock Inductor, too. With `t == t.amax()`, whose max
+  is a kernel of its own, 3 of 12 whole results have none with Triton, and at
+  [4096, 4096] 4 of 12 with Triton and with stock Inductor.
+  The max and the comparison each compute `t`. Where `z` is stored the product is
+  rounded, and elsewhere the compiler fuses it into the sum.
+
+  ```python
+  def bucket(x, b):          # x full of 5.0, b int64: 1 at [:, 7] and 0 elsewhere
+      z = x * 0.7
+      return z, z - z.amax(-1, True), ((z - 2.5).long() * 2**20 + b).argmax(-1)
+  ```
+
+  On a B200 the argmax gives that index for all 4,096 rdims of 100 with CuTe's default
+  config, and with Triton in one of 39 random configs.
+- Since: reproduced on main at `a9fcebf24`, `bucket()` at `db5472c66`. Any other argmax
+  of such a sum had the same defect until it took one pass
+  (`HelionKernel.arg_reduce_keys()`).
+- Why deferred: `fp_contraction=False` in the kernel that compares repairs `peaks()`,
+  but breaks `(t == t.amax(0, True)) & (t == t.amax(1, True))`, which is right: the
+  max over dim 0 comes from another kernel, which still fuses the product. Every
+  kernel that computes `t` would have to drop its fused products, which the
+  scheduler does not know when it emits the first.
+  For the argmax, 64 bits leave no room for the index in the one integer that
+  `arg_reduce_keys()` reduces, nor do 32 for an index of more than 32. Storing the sum
+  first, for both passes to load, costs a launch and a buffer where the two agree, too:
+  `(x * 0.7 + 1.5).argmax(-1)` in float64 at [65536, 512] goes from 55 to 130 us, and
+  the argmax of `(x * 700 + 1.5).long()` from 27 to 108 (B200, CuTe, quick searches).
+  `torch.argmax` of the block has a max and a search for it as well where CuTe unrolls
+  the lanes of a thread (`_lane_loop_reduction_expr()`).
+- Pinned by: none.
+
 ## inductor-div-by-constant-reciprocal
 
 - Area: division by a constant on a GPU, lowered by Inductor's `div_prim`

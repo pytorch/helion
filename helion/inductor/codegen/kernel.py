@@ -56,6 +56,7 @@ from torch.utils._sympy.functions import ModularIndexing
 from torch.utils._sympy.value_ranges import ValueRanges
 from torch.utils._sympy.value_ranges import bound_sympy
 
+from ..._compiler.inductor_lowering_extra import _EXACT_STEPS
 from .. import config as helion_config
 from ..support import DTYPE_SHAPE_PROPAGATION
 from ..support import MIX_ORDER_LAYOUTS
@@ -67,6 +68,7 @@ from ..support import split_k_reduction
 from ..support import splits_partials_sum
 from ..support import stays_in_storage
 from ..support import storage_range
+from ..support import uses_fast_math
 from .bucketize import search_lookahead
 from .overrides import HelionOverrides
 from .overrides import HelionPrinter
@@ -314,6 +316,12 @@ OPERATOR_OPS = OrderedSet(
     ["add", "sub", "mul", "truediv", "eq", "ne", "lt", "le", "gt", "ge", "neg"]
 )
 
+# Ops that round no float (HelionKernel.note_bits()); a random draw ends in a product. For
+# an index, whose expression can hold loaded values, and for a masked body the kernel
+# notes itself what they read (index_value(), masked()).
+EXACT_OPS = _EXACT_STEPS - {"rand", "randn"}
+NOTED_BY_KERNEL = ("index_expr", "value_expr", "masked")
+
 
 class HelionCSEProxy(CSEProxy):
     def reduction(
@@ -421,6 +429,8 @@ class HelionCSEProxy(CSEProxy):
                 result.shape = getattr(ShapePropagationOpsHandler(), name)(
                     *args, **kwargs
                 )
+        if isinstance(result, CSEVariable) and name not in NOTED_BY_KERNEL:
+            kernel.note_bits(name, result, args)
         return result
 
     def indirect_indexing(
@@ -441,13 +451,14 @@ class HelionCSEProxy(CSEProxy):
         # int64, so the cast is unconditional (and free for an int64 var).
         kernel = cast("HelionKernel", self.kernel)
         var = kernel.as_tensor(var)
-        var = kernel.cse.generate(
+        index = kernel.cse.generate(
             kernel.compute,
             f"{var}.to(torch.int64)",
             bounds=var.bounds,
             dtype=torch.int64,
             shape=var.shape,
         )
+        var = kernel.keep_bits(index, var)
         symbol = super().indirect_indexing(var, size, check, wrap_neg)
         # Named after var or its wrap, both CSE variables.
         kernel.indirect[symbol] = kernel.cse.varname_map[symbol.name]
@@ -494,7 +505,8 @@ class HelionCSEProxy(CSEProxy):
         # the load of out0 from memory would be:
         #     tmp3 = tmp2.to(torch.float32)
         line = f"{value}.to({dtype})"
-        return kernel.cse.generate(kernel.compute, line, dtype=dtype, shape=value.shape)
+        wide = kernel.cse.generate(kernel.compute, line, dtype=dtype, shape=value.shape)
+        return kernel.keep_bits(wide, value)
 
     def dot(self, x: CSEVariable, y: CSEVariable) -> CSEVariable:
         kernel = cast("HelionKernel", self.kernel)
@@ -1347,6 +1359,10 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         # loads (note_exact_select(), masked()): a cat's parts, each behind
         # its channel range.
         self.upcast_loads: dict[str, torch.dtype] = {}
+        # The values that every pass over the rdim computes with the same bits, and
+        # those that a sum may take in as a product (note_bits()).
+        self.same_bits: OrderedSet[str] = OrderedSet()
+        self.products: OrderedSet[str] = OrderedSet()
         # Whether every sum the kernel reduces over its rdim adds 16-bit
         # values (exact_binade_sums()), its Welford reductions' means too
         # (reduction(), rdim_reads_sum_exactly()).
@@ -2225,6 +2241,49 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         # layout of a store subscript only through reshape, +, *, // and %.
         return f"{name}.reshape([{self.dims_code(shape)}])"
 
+    def keep_bits(self, result: CSEVariable, *operands: object) -> CSEVariable:
+        """`result`, which rounds no float: among same_bits if all the values among its
+        `operands` are, and a float among products if one of them is. x.gather(1, i) has
+        the bits of one element of x in every pass where i is a load, not where i is
+        (y * 0.7 - 2.5).long()."""
+        values = [
+            operand.name for operand in operands if isinstance(operand, CSEVariable)
+        ]
+        if all(name in self.same_bits for name in values):
+            self.same_bits.add(result.name)
+        if (result.dtype or torch.float32).is_floating_point and any(
+            name in self.products for name in values
+        ):
+            self.products.add(result.name)
+        return result
+
+    def note_bits(
+        self, op: str, result: CSEVariable, operands: Sequence[object]
+    ) -> None:
+        """Note whether every pass over the rdim computes `result`, `op` of `operands`,
+        with the same bits. Not a sum that reads a product: of
+            tmp3 = tmp0 * tmp1
+            tmp5 = tmp3 + tmp4
+        the compiler rounds tmp3 in a pass that also stores it, and in another fuses it
+        into tmp5. A function starts or ends in such steps, and can hold the sum itself:
+        sigmoid's 1 + exp(-x) beside the program's own exp(-x). So of these only exp
+        counts, for softmax. Helion's fast_math moves factors as well."""
+        if op in EXACT_OPS or not (result.dtype or torch.float32).is_floating_point:
+            self.keep_bits(result, *operands)
+        elif not uses_fast_math() and (
+            op in ("mul", "truediv", "reciprocal")
+            or (
+                op in ("add", "sub", "exp")
+                and not any(
+                    isinstance(operand, CSEVariable) and operand.name in self.products
+                    for operand in operands
+                )
+            )
+        ):
+            self.keep_bits(result, *operands)
+            if op not in ("add", "sub"):
+                self.products.add(result.name)
+
     def align(
         self, value: CSEVariable, target: TileShape, *, full_rank: bool = False
     ) -> str:
@@ -2267,7 +2326,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             # only reach torch.where as [tile_y, 1].
             if arg.name in self.predicates:
                 self.predicates.setdefault(aligned.name, self.predicates[arg.name])
-            return aligned
+            return self.keep_bits(aligned, arg)
 
         return tuple(map(align, args))
 
@@ -3693,7 +3752,8 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         result = self.cse.generate(buffer, line, dtype=dtype, shape=canonical)
         if upcast_from is not None:
             self.upcast_loads[result.name] = upcast_from
-        return result
+        # (masked() selects with the mask of a load, so a computed one counts there.)
+        return self.keep_bits(result, *self.indirect_vars(index).values())
 
     def is_number(self, value: object) -> bool:
         """Whether `value` is a CSE variable that holds a Python number."""
@@ -3709,9 +3769,8 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             return value
         assert isinstance(value, CSEVariable) and value.dtype is not None
         line = f"hl.full([], {value}, dtype={value.dtype})"
-        return cast(
-            "_T", self.cse.generate(self.compute, line, dtype=value.dtype, shape=())
-        )
+        tensor = self.cse.generate(self.compute, line, dtype=value.dtype, shape=())
+        return cast("_T", self.keep_bits(tensor))
 
     def device_assert_async(self, cond: CSEVariable, msg: str) -> None:
         """An assertion on the device, as F.one_hot makes of its class ids:
@@ -4050,6 +4109,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                 dtype=dtype,
                 shape=self.value_shape(axes),
             )
+        self.keep_bits(var, *self.indirect_vars(index).values())
         if dtype != torch.bool and not dtype.is_floating_point:
             # Only where the cast keeps every value: int8(tile_x.index) < 100
             # holds at 128..255 too, where the cast wraps negative. And where the
@@ -4793,7 +4853,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         queries = math.prod(int(self.extents[axis]) for axis in tile_axes(shape))
         ahead = search_lookahead(buffer.get_layout().device, queries)
         option = ", lookahead=True" if ahead else ""
-        return self.cse.generate(
+        result = self.cse.generate(
             self.compute,
             f"binary_search({values}, {arg.ref}, {length}, {stride}, "
             f"{boundary_indices}, {right}, {indexing_dtype}{option})",
@@ -4801,6 +4861,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             dtype=indexing_dtype,
             shape=shape,
         )
+        return self.keep_bits(result, values, boundary_indices)
 
     def rand(self, seed: CSEVariable, offset: CSEVariable) -> str:
         """Inductor's ops.rand: Triton's tl.rand(seed, offset.to(tl.uint32)), a
@@ -4862,7 +4923,10 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         )
         if not isinstance(init, (bool, float, int)):
             raise AssertionError(f"expected one initial value, got {init}")
-        return self.accumulator(init, dtype)
+        acc = self.accumulator(init, dtype)
+        if reduction_type == "prod":
+            self.products.add(acc.name)
+        return acc
 
     def accumulator(self, init: bool | float, dtype: torch.dtype) -> CSEVariable:
         tiles = tuple(TILE_NAMES[axis] for axis in self.outer_axes)
@@ -4876,7 +4940,8 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         else:
             value = constant_repr(init)
             self.body.writeline(f"{acc} = hl.full([{shape}], {value}, dtype={dtype})")
-        return acc
+        # Every pass that reads the result reads this one value.
+        return self.keep_bits(acc)
 
     def dot(
         self, lhs: CSEVariable, rhs: CSEVariable, rounded: torch.dtype | None
@@ -4954,9 +5019,10 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             if value.dtype is None or accumulator_dtype(value.dtype) == value.dtype:
                 return value
             line = f"{value}.to(torch.float32)"
-            return self.cse.generate(
+            wide = self.cse.generate(
                 self.compute, line, dtype=torch.float32, shape=value.shape
             )
+            return self.keep_bits(wide, value)
 
         # As in Triton, a reduction of a value already reduced reuses its result:
         # the mean and m2 of torch.var_mean(x, -1) are two buffers, whose nodes
@@ -5115,7 +5181,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         assert value.dtype is not None
         acc = self.accumulator(False, value.dtype)
         self.compute.writeline(f"{acc} = {value}")
-        return acc
+        return self.keep_bits(acc, value)
 
     def reduce_parts(
         self, fn: str, values: Sequence[CSEVariable], dtype: torch.dtype
@@ -5179,7 +5245,8 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         runs = ["q_"] if self.runs is not None else []
         shape = self.value_shape([*axes, *runs, "r0_"])
         line = f"{self.align(value, shape)}.expand({self.dims_code(shape)})"
-        return self.cse.generate(self.compute, line, dtype=value.dtype, shape=shape)
+        wide = self.cse.generate(self.compute, line, dtype=value.dtype, shape=shape)
+        return self.keep_bits(wide, value)
 
     def reduce_block(
         self, fn: str, value: CSEVariable, dtype: torch.dtype
@@ -5217,7 +5284,10 @@ class HelionKernel(SIMDKernel[CSEVariable]):
     ) -> CSEVariable:
         """reduce_block() as a value, for a combine written with V.ops."""
         line, shape = self.reduce_block(fn, value, dtype)
-        return self.cse.generate(self.compute, line, dtype=dtype, shape=shape)
+        result = self.cse.generate(self.compute, line, dtype=dtype, shape=shape)
+        if fn == "prod":
+            self.products.add(result.name)
+        return self.keep_bits(result)  # as accumulator()
 
     def arg_reduce(
         self, reduction_type: str, value: CSEVariable, dtype: torch.dtype
@@ -5226,7 +5296,12 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         as torch.argmax gives it: a NaN is both the max and the min. Each block
         is reduced to its max and the smallest index that holds it, and folded
         into the accumulators acc and acc_index as Triton's
-        max_with_first_index and maximum_with_index do, with V.ops.
+        max_with_first_index and maximum_with_index do, with V.ops. Where these two
+        passes over the rdim may compute x with different bits, one pass takes both
+        (arg_reduce_keys()). Not for an x of 64 bits, a uint32 (which eager does not
+        reduce) or an rdim longer than 2**32: there no element may equal the max, and
+        the index stays int64's max (KNOWN_GAPS.md,
+        inductor-value-compared-with-its-own-max).
         torch.argmax(x, -1), with the locals each line comes from:
             tmp1 = (tile_r.index).to(torch.int64)          # index
             tmp2 = torch.amax(tmp0, -1)                    # block
@@ -5248,6 +5323,15 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         ops = V.ops
         index = ops.index_expr(self.symbols["r0_"], torch.int64)
         largest = reduction_type.startswith("argmax")
+        # (Under emulate_precision_casts no kernel fuses anything: _kernel_header().)
+        if (
+            value.name not in self.same_bits
+            and not inductor_config.emulate_precision_casts
+            and dtype.itemsize <= 4
+            and dtype != torch.uint32
+            and V.graph.sizevars.statically_known_leq(self.numels["r0_"], 2**32)
+        ):
+            return self.arg_reduce_keys(value, index, largest)
         index_max = torch.iinfo(torch.int64).max
         block = self.reduce_block_value("amax" if largest else "amin", value, dtype)
         hit = ops.eq(value, block)
@@ -5277,6 +5361,59 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         new_value = ops.where(take, block, acc)
         self.compute.writeline(f"{acc_index} = {new_index}")
         self.compute.writeline(f"{acc} = {new_value}")
+        return acc_index
+
+    def arg_reduce_keys(
+        self, value: CSEVariable, index: CSEVariable, largest: bool
+    ) -> CSEVariable:
+        """arg_reduce() of a value that the kernel computes, a float32 or an integer of
+        up to 32 bits, in one pass over the rdim. In two, the first element equal to the
+        max is looked for among values computed again:
+            tmp3 = tmp0 * tmp1                 # which the kernel stores, too
+            tmp5 = tmp3 + tmp4
+            tmp6 = torch.amax(tmp5, -1)
+            tmp8 = tmp5 == tmp6.reshape([tile_x, 1])
+        The compiler rounds the product in the pass that stores it, and in the other one
+        fuses it into the sum. Then no element may equal the max, and the index is
+        int64's max. Here each element becomes one int64, its rank above its index, and
+        the smallest is the first index of the max:
+            tmp10 = tmp5.view(torch.int32) & tmp9    # 0x7fffffff: the magnitude
+            tmp12 = torch.minimum(tmp10, tmp11)      # 0x7f800001: any NaN
+            tmp14 = tmp5 < tmp13                     # 0.0
+            tmp16 = torch.where(tmp14, tmp12, tmp15)  # -tmp12
+            tmp20 = tmp17 * tmp18 + tmp19            # rank * 2**32 + tile_r.index
+            tmp21 = torch.amin(tmp20, -1)
+            tmp23 = tmp21 & tmp22                    # 0xffffffff
+        The rank falls by one from each float32 to the next larger one. It is 0 for 0.0
+        and -0.0, and lowest for a NaN."""
+        ops = V.ops
+
+        def number(value: int) -> CSEVariable:
+            return ops.constant(value, torch.int32)
+
+        dtype = value.dtype
+        assert dtype is not None
+        if dtype.is_floating_point:
+            bits = ops.to_dtype_bitcast(value, torch.int32, torch.float32)
+            size = ops.bitwise_and(bits, number(0x7FFFFFFF))
+            size = ops.minimum(size, number(0x7F800001))
+            zero = ops.constant(0.0, dtype)
+            behind = ops.lt(value, zero) if largest else ops.gt(value, zero)
+            rank = ops.where(behind, size, ops.neg(size))
+        else:
+            rank = ops.bitwise_not(value) if largest else value
+        rank = ops.to_dtype(rank, torch.int64)
+        key = ops.add(ops.mul(rank, ops.constant(2**32, torch.int64)), index)
+        low = ops.constant(2**32 - 1, torch.int64)
+        first = self.reduce_block_value("amin", key, torch.int64)
+        if self.persistent_reduction:
+            return ops.bitwise_and(first, low)
+        acc = self.accumulator(torch.iinfo(torch.int64).max, torch.int64)
+        acc_index = self.accumulator(0, torch.int64)
+        first = ops.minimum(acc, first)
+        first_index = ops.bitwise_and(first, low)
+        self.compute.writeline(f"{acc} = {first}")
+        self.compute.writeline(f"{acc_index} = {first_index}")
         return acc_index
 
     def online_softmax_reduce(
