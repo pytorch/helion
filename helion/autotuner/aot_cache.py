@@ -440,6 +440,12 @@ class AOTAutotuneCache(AutotuneCacheBase):
     # not make their collect-mode search results reusable: that read is guarded
     # separately by _search_policy_allows_cache_io.
     _supports_fresh_bindings = True
+    # A hit is tuning data, a heuristic's choice or a default, which a search
+    # does not replace (the collect mode adds its result beside the entry),
+    # and the evaluate and compile modes select without tuning wherever the
+    # cache is read: a kernel reports a selection that its code generation
+    # refuses.
+    _hits_are_search_results = False
 
     # Tracks which AOT modes have been announced to avoid repeated stderr messages.
     # Class-level so announcements happen only once per mode across all instances.

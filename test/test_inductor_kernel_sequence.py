@@ -476,6 +476,92 @@ def test_the_next_process_finds_the_config_of_a_kernel_tuned_alone(
     assert sorted(config["block_sizes"] for config in configs) == [[2], [2], [4]]
 
 
+@skipUnlessBackends(["triton", "cute"])
+@pytest.mark.parametrize("autotuner_fn", [default_autotuner_fn, _search_elsewhere])
+@pytest.mark.parametrize("failure", [PreludeSearchFailed, PreludeRefused])
+def test_a_refused_config_of_a_kernel_tuned_alone_is_tuned_again(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    failure: type[Exception],
+    autotuner_fn: AutotunerFunction,
+) -> None:
+    """The config of a kernel that was tuned alone sits under both keys, and
+    a later version's code generation refuses it. The next process meets it
+    behind the call before, where the search that answers the refusal fails
+    as the first one did: that is no answer, and the search alone, which
+    reads the same refused config, replaces both entries. The process after
+    it finds the new config without a search."""
+    searches: list[str] = []
+    refused: set[int] = set()
+
+    def search(self: BaseSearch, *, skip_cache: bool = False) -> helion.Config:
+        if self._benchmark_prelude is not None:
+            searches.append("behind")
+            raise failure("no reading")
+        searches.append("alone")
+        block = 2 if refused else 4
+        default = self.config_spec.default_config()
+        return helion.Config(**{**default.config, "block_sizes": [block]})
+
+    def tuner_process(
+        self: tuner._TunerProcess,
+        cache: AutotuneCacheBase,
+        bound: BoundKernel[object],
+        args: Sequence[object],
+        kwargs: dict[str, object],
+        device: torch.device,
+        skip_cache: bool,
+    ) -> helion.Config:
+        with alone_in_place_of(None):
+            return cache.autotune(skip_cache=skip_cache)
+
+    def compile_config(
+        self: BoundKernel[object], config: helion.Config, **kwargs: object
+    ) -> object:
+        if config.block_sizes[0] in refused:
+            raise exc.BackendUnsupported(self.env.backend.name, "the block size")
+        return lambda x, out: out.copy_(x + 1)
+
+    monkeypatch.setattr(BaseSearch, "autotune", search)
+    monkeypatch.setattr(tuner._TunerProcess, "run", tuner_process)
+    monkeypatch.setattr(settings, "_default_searches", [_search_elsewhere])
+    monkeypatch.setattr(local_cache, "extract_device", lambda args: torch.device("mps"))
+    monkeypatch.setattr(local_cache, "get_device_name", lambda device: "a GPU")
+    monkeypatch.setattr(BoundKernel, "compile_config", compile_config)
+    monkeypatch.setenv("HELION_CACHE_DIR", str(tmp_path))
+    for name in ("SKIP_CACHE", "FORCE_AUTOTUNE", "ASSERT_CACHE_HIT"):
+        monkeypatch.delenv(f"HELION_{name}", raising=False)
+
+    def first_run() -> tuple[list[str], list[list[int]]]:
+        """The searches of the first run of a graph of two kernels in a
+        process of its own, and the block sizes of the entries after it."""
+        searches.clear()
+        kernel = helion.kernel(
+            _add_one,
+            static_shapes=True,
+            autotune_effort="quick",
+            autotune_cache="LocalAutotuneCache",
+            autotuner_fn=autotuner_fn,
+            ref_mode=RefMode.OFF,
+        )
+        module: dict[str, object] = {}
+        module["first"] = in_sequence(_Kernel(fill), module, "first")  # pyrefly: ignore
+        module["second"] = in_sequence(kernel, module, "second", after="first")
+        buffer, out = torch.zeros(4), torch.zeros(4)
+        module["first"](buffer, 3.0)  # pyrefly: ignore [not-callable]
+        module["second"](buffer, out)  # pyrefly: ignore [not-callable]
+        assert torch.equal(out, torch.full([4], 4.0))
+        entries = [json.loads(p.read_text()) for p in tmp_path.glob("*.best_config")]
+        configs = [json.loads(entry["config"]) for entry in entries]
+        return list(searches), sorted(config["block_sizes"] for config in configs)
+
+    with cpu_render_target():
+        assert first_run() == (["behind", "alone"], [[4], [4]])
+        refused.add(4)
+        assert first_run() == (["behind", "alone"], [[2], [2]])
+        assert first_run() == ([], [[2], [2]])
+
+
 @pytest.mark.parametrize(
     "failure",
     [

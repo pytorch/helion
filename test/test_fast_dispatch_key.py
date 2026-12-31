@@ -378,6 +378,13 @@ def _dynamic_add_scalar(x: torch.Tensor, s: int) -> torch.Tensor:
     return out
 
 
+def _dynamic_add_default(x: torch.Tensor, s: int = 2) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] + s
+    return out
+
+
 @helion.kernel(static_shapes=False)
 def _dynamic_add_constexpr(x: torch.Tensor, s: hl.constexpr) -> torch.Tensor:
     out = torch.empty_like(x)
@@ -2071,10 +2078,16 @@ class TestFastDispatchKey(unittest.TestCase):
         called before: a ``RecursionError`` of its own, a ``TypeError``
         that it chains to one, and the refusal of another kernel that it
         calls.  So after the kernel has run, where a call asks the function
-        again for the fast key and, with specialization extras, for one
-        more bind.  A constexpr whose hash raises another error raises it,
-        and an unhashable constexpr raises that it is unhashable, also one
-        that holds itself: at the first lookup of the key, as before."""
+        once more, for the fast key: the arguments are as they were passed
+        (test_arguments_the_launch_changed_publish_nothing_and_fail_nothing
+        changes one).  Behind the run it is not asked again: a kernel with
+        specialization extras takes the binding that the cache holds and
+        binds none.  (A function stands in the launch's place here; the
+        launch of such a kernel binds once more ahead of its run, which
+        asks the function too.)  A constexpr whose hash raises another error
+        raises it, and an unhashable constexpr raises that it is
+        unhashable, also one that holds itself: at the first lookup of the
+        key, as before."""
         self._defer_collection_at_recursion_limit()
         x = torch.empty(64, dtype=torch.float32)
         items: list[object] = [2]
@@ -2134,16 +2147,22 @@ class TestFastDispatchKey(unittest.TestCase):
                 bound._run = lambda *args: "ran"  # type: ignore[attr-defined]
                 return "ran"
 
-            # After the run: the function's second call (the fast key),
-            # and its third (the bind of a kernel with extras).
+            # After the run: the function's second call (the fast key).
+            # There is no third, also for a kernel with extras, which
+            # takes its binding from the cache.
             with patch.object(kernel_module.BoundKernel, "__call__", bound_call):
-                for extras, nth in ((False, 2), (True, 3)):
+                for extras, nth in ((False, 2), (True, 2), (False, 3), (True, 3)):
                     fails[:] = [(fail, raised, nth)]
                     ran = helion.kernel(
                         _dynamic_add_scalar.fn, static_shapes=False, key=key
                     )
                     ran._has_specialization_extras = extras
-                    raises_once(lambda: ran(x, 2), nth)  # noqa: B023
+                    if nth == 2:
+                        raises_once(lambda: ran(x, 2), nth)  # noqa: B023
+                    else:
+                        calls.clear()
+                        self.assertEqual(ran(x, 2), "ran")
+                        self.assertEqual(len(calls), 2)
 
         class RaisingHash:
             def __hash__(self) -> int:
@@ -2159,6 +2178,205 @@ class TestFastDispatchKey(unittest.TestCase):
             self.assertIsNone(
                 _dynamic_add_scalar._fast_dispatch_key((x, ConstExpr(unhashable)))
             )
+
+    def test_error_behind_the_launch_of_a_call_that_leaves_a_default_out_stays(
+        self,
+    ) -> None:
+        """A call that leaves a default out is bound as the call that passes
+        its defaults, under the ``key=`` function's key for that call, and
+        has a signature of its own under the function's key for the
+        arguments as given.  The function can tell the two apart: here it
+        returns their count.  Where the launch left the arguments as they
+        were passed, an error of the function behind the launch is the
+        call's for such a call too, with and without specialization extras:
+        the binding that ran is looked up as the call with its defaults."""
+        x = torch.empty(64, dtype=torch.float32)
+        launched: list[int] = []
+
+        def key(*args: object) -> int:
+            if launched:
+                raise IndexError("no key behind the launch")
+            return len(args)
+
+        def bound_call(bound: object, *args: object) -> str:
+            # In the place of the compile of a config and the launch.
+            bound._run = lambda *args: "ran"  # type: ignore[attr-defined]
+            launched.append(1)
+            return "ran"
+
+        with patch.object(kernel_module.BoundKernel, "__call__", bound_call):
+            for extras in (False, True):
+                launched.clear()
+                kernel = helion.kernel(
+                    _dynamic_add_default, static_shapes=False, key=key
+                )
+                kernel._has_specialization_extras = extras
+                with self.assertRaisesRegex(IndexError, "no key behind the launch"):
+                    kernel(x)
+                self.assertFalse(kernel._dispatch_cache)
+
+    def test_arguments_the_launch_changed_publish_nothing_and_fail_nothing(
+        self,
+    ) -> None:
+        """After the kernel has run the fast key is read from the arguments
+        as the launch left them, and the ``key=`` function is asked about
+        them.  Its error is the call's while they still select the binding
+        that ran (the test above).  Where host code gave one another layout
+        (in the place of the launch here: a ``set_`` to a tensor of one
+        dimension less), they select another binding or none, and the
+        function need not take what the argument has become: the call
+        returns its result and publishes nothing, with and without a
+        ``key=`` function and specialization extras.  The next call passes
+        the argument as it is and fails in the function, ahead of any
+        launch.  (With a launch: test_prepared_call.py.)"""
+        calls: list[int] = []
+
+        def key(t: torch.Tensor, s: int) -> int:
+            calls.append(s)
+            return t.size(1)
+
+        def bound_call(bound: object, *args: object) -> str:
+            # In the place of the compile of a config and the launch.
+            bound._run = lambda *args: "ran"  # type: ignore[attr-defined]
+            cast("torch.Tensor", args[0]).set_(torch.empty(64))
+            return "ran"
+
+        cases = [
+            (static_shapes, extras, keyed)
+            for static_shapes in (True, False)
+            for extras in (False, True)
+            for keyed in (False, True)
+        ]
+        with patch.object(kernel_module.BoundKernel, "__call__", bound_call):
+            for static_shapes, extras, keyed in cases:
+                x = torch.empty(1, 64, dtype=torch.float32)
+                kernel = helion.kernel(
+                    _dynamic_add_scalar.fn,
+                    static_shapes=static_shapes,
+                    key=key if keyed else None,
+                )
+                kernel._has_specialization_extras = extras
+                calls.clear()
+                self.assertEqual(kernel(x, 2), "ran", (static_shapes, extras, keyed))
+                self.assertEqual(x.dim(), 1)
+                self.assertFalse(kernel._dispatch_cache)
+                self.assertIsNone(kernel._prepared_call)
+                if keyed:
+                    self.assertEqual(len(calls), 2)
+                    with self.assertRaises(IndexError):
+                        kernel(x, 2)
+                    self.assertEqual(len(calls), 3)
+
+    def test_length_the_launch_changed_inside_its_size_class_is_told_by_the_layout(
+        self,
+    ) -> None:
+        """Under dynamic shapes a length that host code changed in place
+        (in the place of the launch here: a ``set_`` to a longer tensor)
+        keeps the base key, and with no ``hl.specialize`` of the length the
+        arguments still select the binding that ran.  The tensor's layout,
+        taken ahead of the launch, tells that the launch changed it: a
+        ``key=`` function that rejects the new length ends the publication
+        and not the call, with and without specialization extras.  The next
+        call passes the argument as it is and fails in the function, ahead
+        of any launch."""
+        calls: list[int] = []
+
+        def key(t: torch.Tensor, s: int) -> int:
+            calls.append(s)
+            if t.size(0) != 64:
+                raise IndexError("no key for this length")
+            return 0
+
+        def bound_call(bound: object, *args: object) -> str:
+            # In the place of the compile of a config and the launch.
+            bound._run = lambda *args: "ran"  # type: ignore[attr-defined]
+            cast("torch.Tensor", args[0]).set_(torch.empty(128))
+            return "ran"
+
+        with patch.object(kernel_module.BoundKernel, "__call__", bound_call):
+            for extras in (False, True):
+                x = torch.empty(64, dtype=torch.float32)
+                kernel = helion.kernel(
+                    _dynamic_add_scalar.fn, static_shapes=False, key=key
+                )
+                kernel._has_specialization_extras = extras
+                calls.clear()
+                self.assertEqual(kernel(x, 2), "ran", extras)
+                self.assertEqual(x.size(0), 128)
+                self.assertEqual(len(calls), 2)
+                self.assertFalse(kernel._dispatch_cache)
+                self.assertIsNone(kernel._prepared_call)
+                with self.assertRaises(IndexError):
+                    kernel(x, 2)
+                self.assertEqual(len(calls), 3)
+
+    @skipIfRefEager("the binding traces the kernel; ref mode does not")
+    def test_length_the_launch_changed_is_told_by_a_specialization_extra(
+        self,
+    ) -> None:
+        """Under dynamic shapes a length that host code changed in place
+        (in the place of the launch here: a ``set_`` to a longer tensor)
+        keeps the base key, and a specialization extra alone, the
+        ``hl.specialize`` of the length, sets the arguments apart from the
+        binding that ran.  That tells them changed too: the call binds
+        nothing for them, publishes nothing and returns its result, also
+        where a ``key=`` function rejects the new length.  Arguments that
+        the launch left alone publish their fast path."""
+        calls: list[int] = []
+        launch = {"changes": False}
+
+        def scaled(
+            x: torch.Tensor, scratch: torch.Tensor, fresh: torch.Tensor, value: int
+        ) -> torch.Tensor:
+            n = hl.specialize(x.size(0))
+            out = torch.empty([n], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(n):
+                out[tile] = x[tile] * value
+            return out
+
+        def key(x: torch.Tensor, *rest: object) -> int:
+            calls.append(1)
+            if x.size(0) != 64:
+                raise IndexError("no key for this length")
+            return 0
+
+        def bound_call(bound: object, *args: object) -> str:
+            # In the place of the compile of a config and the launch.
+            bound._run = lambda *args: "ran"  # type: ignore[attr-defined]
+            if launch["changes"]:
+                cast("torch.Tensor", args[1]).set_(cast("torch.Tensor", args[2]))
+            return "ran"
+
+        cases = [
+            (static_shapes, keyed, changes)
+            for static_shapes in (True, False)
+            for keyed in (False, True)
+            for changes in (False, True)
+        ]
+        with (
+            cpu_render_target(),
+            patch.object(kernel_module.BoundKernel, "__call__", bound_call),
+        ):
+            for static_shapes, keyed, changes in cases:
+                kernel = helion.kernel(
+                    scaled,
+                    static_shapes=static_shapes,
+                    autotune_effort="none",
+                    key=key if keyed else None,
+                )
+                launch["changes"] = changes
+                x = torch.empty(64, dtype=torch.float32)
+                calls.clear()
+                with patch.object(kernel, "_bind", wraps=kernel._bind) as bind:
+                    result = kernel(x, x, torch.empty(128), 3)
+                case = (static_shapes, keyed, changes)
+                self.assertEqual(result, "ran", case)
+                self.assertEqual(x.size(0), 128 if changes else 64, case)
+                self.assertEqual(bind.call_count, 1, case)
+                self.assertEqual(len(calls), 2 * keyed, case)
+                self.assertEqual(bool(kernel._dispatch_cache), not changes, case)
+                if not static_shapes:
+                    self.assertTrue(kernel._has_specialization_extras, case)
 
     def test_call_does_not_fail_after_its_kernel_has_run(self) -> None:
         """Once a call's kernel has run, a read that does not end refuses
@@ -2247,22 +2465,36 @@ class TestFastDispatchKey(unittest.TestCase):
                 self.assertEqual(kernel(x, 2), "ran")
                 self.assertIsNone(kernel._prepared_call)
 
-            # With specialization extras the call binds once more after
-            # the run, for the bound kernel to publish: so for that bind.
+            # With specialization extras the call asks once more after
+            # the run for the bound kernel to publish, the one that the
+            # cache holds for the arguments, and binds none: so for that
+            # read of the cache's key.
             kernel = helion.kernel(_dynamic_add_scalar.fn, static_shapes=False)
             kernel._has_specialization_extras = True
             bind = kernel._bind
             binds: list[int] = []
+            cache_key = kernel._get_bound_kernel_cache_key
 
-            def bind_once(args: tuple[object, ...]) -> object:
-                if binds:
-                    raise kernel._endless_argument(1) from RecursionError("later")
+            def counted_bind(args: tuple[object, ...]) -> object:
                 binds.append(1)
                 return bind(args)
 
-            with patch.object(kernel, "_bind", bind_once):
+            def key_until_the_run(
+                args: tuple[object, ...], signature: tuple[Hashable, ...]
+            ) -> object:
+                if runs:
+                    raise kernel._endless_argument(1) from RecursionError("later")
+                return cache_key(args, signature)
+
+            runs.clear()
+            with (
+                patch.object(kernel, "_bind", counted_bind),
+                patch.object(kernel, "_get_bound_kernel_cache_key", key_until_the_run),
+            ):
                 self.assertEqual(kernel(x, 2), "ran")
                 self.assertIsNone(kernel._prepared_call)
+                self.assertFalse(kernel._dispatch_cache)
+                self.assertEqual(binds, [1])
 
     def test_hashable_tensor_free_defaults_key_by_value(self) -> None:
         """A hashable default with no tensor inside keys by its own equality,

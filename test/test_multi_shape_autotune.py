@@ -762,6 +762,72 @@ def _held_bindings_on_cpu(
 
 @onlyBackends(["triton", "cute"])
 @skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_a_cached_winner_that_a_binding_refuses_is_tuned_again() -> None:
+    # A stored winner that a binding's code generation refuses
+    # (``BackendUnsupported``) is a hit on every unforced call, which failed
+    # each time. It is a miss, as for ``BoundKernel.autotune``: one search
+    # that reads no cache, whose winner every binding installs. The answer
+    # is remembered: a later refused hit raises and starts no other search.
+    stored = Config(block_sizes=[8])
+    searches: list[bool] = []
+
+    def trials(self: LocalAutotuneCache, *, skip_cache: bool = False) -> Config:
+        searches.append(skip_cache)
+        return Config(block_sizes=[64])
+
+    def compile_config(
+        bound: BoundKernel[object], config: Config, *, allow_print: bool = True
+    ) -> Callable[..., object]:
+        if config.block_sizes == [8]:
+            raise exc.BackendUnsupported(bound.env.backend.name, "a block of 8 (test)")
+        return lambda *args: None
+
+    with (
+        _held_bindings_on_cpu() as (kernel, bounds, _compiled, _finalize),
+        patch.object(BoundKernel, "compile_config", compile_config),
+        patch.object(LocalAutotuneCache, "_generate_key", return_value=None),
+        patch.object(LocalAutotuneCache, "_get_cache_info_message", return_value=""),
+        patch.object(LocalAutotuneCache, "get", return_value=stored),
+        patch.object(LocalAutotuneCache, "put") as put,
+        patch.object(LocalAutotuneCache, "_run_autotune_trials", trials),
+    ):
+        # The anchor's own entry, which is another one, is refused and
+        # answered first: that answer is not the workload's.
+        bounds[0].autotune(_HELD_ARG_SETS[0], force=False)
+        assert searches == [True]
+        put.reset_mock()
+        winner = kernel.autotune_multi(_HELD_ARG_SETS, cache_tag="refused", force=False)
+        assert searches == [True, True]
+        assert winner.block_sizes == [64]
+        assert [bound._config.block_sizes for bound in bounds] == [[64], [64]]
+        assert [call.args[0].block_sizes for call in put.call_args_list] == [[64]]
+        # The store did not take the winner (``get`` is stubbed).
+        with pytest.raises(exc.BackendUnsupported, match="a block of 8"):
+            kernel.autotune_multi(_HELD_ARG_SETS, cache_tag="refused", force=False)
+        assert searches == [True, True]
+        assert [bound._config.block_sizes for bound in bounds] == [[64], [64]]
+        # Another workload of the same anchor has its own entry and answer.
+        winner = kernel.autotune_multi(_HELD_ARG_SETS, cache_tag="other", force=False)
+        assert searches == [True, True, True]
+        assert winner.block_sizes == [64]
+    # Where the application asserts cache hits the refusal is raised.
+    searches.clear()
+    with (
+        _held_bindings_on_cpu() as (kernel, bounds, _compiled, _finalize),
+        patch.object(BoundKernel, "compile_config", compile_config),
+        patch.object(LocalAutotuneCache, "_generate_key", return_value=None),
+        patch.object(LocalAutotuneCache, "_get_cache_info_message", return_value=""),
+        patch.object(LocalAutotuneCache, "get", return_value=stored),
+        patch.object(LocalAutotuneCache, "_run_autotune_trials", trials),
+        patch.dict(os.environ, {"HELION_ASSERT_CACHE_HIT": "1"}),
+        pytest.raises(exc.BackendUnsupported, match="a block of 8"),
+    ):
+        kernel.autotune_multi(_HELD_ARG_SETS, cache_tag="refused", force=False)
+    assert searches == []
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_each_binding_compiles_the_winner_as_its_own_spec_holds_it(
     capsys: pytest.CaptureFixture[str],
 ) -> None:

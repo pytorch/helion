@@ -501,6 +501,40 @@ inputs with two seeds, six element layouts and three loop layouts.
   measurements.
 - Pinned by: none.
 
+## refused-cached-winner-outside-bound-autotune
+
+- Area: the autotune caches whose hits are stored winners (local, remote,
+  an application's own), on every backend, read on a path that compiles
+  the hit outside `BoundKernel.autotune`, `Kernel.autotune_multi` and
+  fusion autotuning: a kernel with `autotune_handoff=True`, and an
+  application that calls a cache's `autotune()` and compiles the result
+  itself.
+- What is wrong: a stored winner that the kernel's code generation refuses
+  with `BackendUnsupported` (one that an earlier version stored and this
+  one no longer generates; `Backend.refuses_cached_config` answers from the
+  config and keeps it) is a hit on every call, so the call fails every
+  time and the kernel is not tuned again. The handoff benchmarks the hit
+  as its finalist inside `Backend.autotune` (`find_handoff`), where the
+  refusal ends the call, until the entry is removed or
+  `HELION_FORCE_AUTOTUNE=1` is set. A cache's own `autotune()` reads no
+  force setting: `skip_cache=True` skips its read and still replaces the
+  entry (`HELION_SKIP_CACHE=1` skips the read and the write). Read in the
+  code on `main` at ebd2f0080, not run on these paths. The same entry
+  through `BoundKernel.autotune` was run there (the add example behind a
+  one-entry cache, code generation refusing a block size of 8, CPU,
+  Triton and CuTe: `BackendUnsupported` on each of three calls, no
+  search); that path, `Kernel.autotune_multi(force=False)` and fusion
+  autotuning tune the entry again since the commit that added this entry.
+- Since: on `main` when the entry was added (#5608 made a miss of the
+  entries that a backend's `refuses_cached_config` refuses, no more).
+- Why deferred: the handoff's hit is a finalist of a session that an
+  agent's source continues, so a refusal there has to restart the session,
+  not one compile. One rule for every consumer of a hit, an application's
+  own among them, belongs in the cache, which would have to compile its
+  hit before it answers, the AOT modes among its consumers and inside the
+  ephemeral compile cache: a redesign of what a cache hit is.
+- Pinned by: none.
+
 ## reference-mode-tile-index-narrow-index-dtype
 
 - Area: Reference mode (`HELION_INTERPRET=1`) `RefTile.index`, with

@@ -300,6 +300,10 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
     _best_of_k_trials_traced: bool = False
     _best_of_k_rebench_traced: bool = False
     _trial_faults: _FaultedKernels | None = None
+    # Whether a hit is the winner of a search that the cache stored and that
+    # a new search replaces: ``BoundKernel.autotune`` tunes such a hit again
+    # where the kernel's code generation refuses it.
+    _hits_are_search_results: bool = True
 
     def __init__(
         self,
@@ -483,6 +487,8 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
                         f"Found cached config for {self.kernel.kernel.name}, skipping autotuning.\n{cache_info}"
                     )
                 self._save_for_replaced_search(config)
+                if self._hits_are_search_results:
+                    self.kernel._selected_from_cache = selected
                 return selected
 
         counters["autotune"]["cache_miss"] += 1

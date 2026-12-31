@@ -908,6 +908,97 @@ class TestPreparedCall(RefEagerTestDisabled, TestCase):
                 fast_key.assert_called()
                 torch.testing.assert_close(out, value + 1)
 
+    def test_a_call_that_changes_an_argument_in_place_returns_its_result(
+        self,
+    ) -> None:
+        """Host code that gives an argument another layout through a second
+        name of the tensor: the kernel that ran is the one of the arguments
+        as they were passed. Behind the launch they key another binding (by
+        the base key under static shapes, by the specialized length alone
+        under dynamic ones), and a kernel with specialization extras bound
+        them again there to publish its fast paths: a binding that can fail
+        (here the sum ahead of the ``set_`` does not broadcast at the new
+        length) with the launch done. The call returns its result and
+        publishes nothing."""
+        for static_shapes in (True, False):
+
+            @helion.kernel(
+                static_shapes=static_shapes,
+                config=helion.Config(block_sizes=[64]),
+                ignore_warnings=[helion.exc.TensorOperationInWrapper],
+            )
+            def scale(
+                x: torch.Tensor,
+                scratch: torch.Tensor,
+                fresh: torch.Tensor,
+                y: torch.Tensor,
+                value: int,
+            ) -> torch.Tensor:
+                value = hl.specialize(value)
+                n = hl.specialize(x.size(0))
+                shifted = x + y
+                scratch.set_(fresh)
+                out = torch.empty([n], dtype=x.dtype, device=x.device)
+                for tile in hl.tile(n):
+                    out[tile] = shifted[tile] * value
+                return out
+
+            with self.subTest(static_shapes=static_shapes):
+                x = torch.randn(64, device=DEVICE)
+                y = torch.randn(64, device=DEVICE)
+                expected = (x + y) * 3
+                out = scale(x, x, torch.randn(128, device=DEVICE), y, 3)
+                self.assertEqual(x.size(0), 128)
+                torch.testing.assert_close(out, expected)
+                self.assertTrue(scale._has_specialization_extras)  # type: ignore[attr-defined]
+                self.assertFalse(scale._dispatch_cache)  # type: ignore[attr-defined]
+                self.assertIsNone(scale._prepared_call)  # type: ignore[attr-defined]
+                # the arguments as they are now bind as in a first call
+                with self.assertRaises(helion.exc.TorchOpTracingError):
+                    scale.bind((x, x, torch.randn(128, device=DEVICE), y, 3))
+                # calls that leave their arguments as they were publish
+                # their fast path as before
+                z = torch.randn(64, device=DEVICE)
+                args = (z, torch.randn_like(z), torch.randn_like(z), y, 3)
+                for _ in range(2):
+                    torch.testing.assert_close(scale(*args), (z + y) * 3)
+                self.assertTrue(scale._dispatch_cache)  # type: ignore[attr-defined]
+                self.assertIsNotNone(scale._prepared_call)  # type: ignore[attr-defined]
+                torch.testing.assert_close(scale(*args), (z + y) * 3)
+
+    def test_a_key_function_that_rejects_changed_arguments_is_not_the_calls_error(
+        self,
+    ) -> None:
+        """The same behind a launch for a kernel with a ``key=`` function:
+        the dispatch key is read from the arguments as the launch left
+        them, and the function need not take an argument that host code
+        changed in place (here it asks for a dimension that is gone). The
+        call returns its result; a key function that fails on the arguments
+        as they are passed still fails the call."""
+
+        @helion.kernel(
+            static_shapes=True,
+            config=helion.Config(block_sizes=[64]),
+            key=lambda x, *rest: x.size(1),
+        )
+        def double(
+            x: torch.Tensor, scratch: torch.Tensor, fresh: torch.Tensor
+        ) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(1)):
+                out[0, tile] = x[0, tile] * 2
+            scratch.set_(fresh)
+            return out
+
+        x = torch.randn(1, 64, device=DEVICE)
+        expected = x * 2
+        out = double(x, x, torch.randn(64, device=DEVICE))
+        self.assertEqual(x.dim(), 1)
+        torch.testing.assert_close(out, expected)
+        self.assertFalse(double._dispatch_cache)  # type: ignore[attr-defined]
+        with self.assertRaises(IndexError):
+            double(x, x, torch.randn(64, device=DEVICE))
+
     def test_runtime_scalars_reuse_preparation_but_specialized_values_do_not(
         self,
     ) -> None:

@@ -54,6 +54,13 @@ my_kernel(*example_inputs)
 ```
 Set `HELION_FORCE_AUTOTUNE=1` to re-run tuning even when cached configs
 exist; the new result is saved back to the cache.
+A kernel's call, `Kernel.autotune_multi(force=False)` and fusion autotuning
+do the same, once in a process for a binding's entry, for a cached config
+that code generation refuses with `BackendUnsupported` (one that an
+earlier version stored): where that one search ends without a config the
+later calls raise the refusal, as every call does under
+`HELION_ASSERT_CACHE_HIT=1`, for a distributed kernel and with
+`autotune_handoff`.
 Use `HELION_SKIP_CACHE=1` to skip both reading and writing the cache
 entirely (documented in {doc}`api/settings`).
 

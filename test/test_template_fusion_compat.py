@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 from collections import namedtuple
+import contextlib
 import functools
 import itertools
 from types import SimpleNamespace
@@ -1037,3 +1038,155 @@ def test_fused_loads_at_two_int_arguments_keep_failing_the_check() -> None:
             (torch.zeros(3, 8), torch.zeros(8), torch.zeros(8), 1, 0),
             helion.Config(block_sizes=[8]),
         )
+
+
+def test_a_cached_fusion_winner_that_the_render_refuses_is_tuned_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fusion autotuning takes a stored winner that the fused render refuses
+    (``BackendUnsupported``) as ``BoundKernel.autotune`` does: one forced
+    search, whose winner replaces the config kept for the binding and the
+    fusion key, which answers the later lowerings.  A winner that is refused
+    as well, a selection that is no cache hit and a refusal where the
+    application asserts cache hits raise, with no search behind them.
+    A refused hit that no search answered is not kept: the next lowering
+    asks again.  The template and its binding are stand-ins: the path runs
+    under ``torch.compile`` on a device."""
+    if not _compat.supports_torch_compile_template_lowering():
+        pytest.skip("this PyTorch build lacks Helion's template lowering")
+
+    from helion._compiler._inductor.template_buffer import HelionTemplateBuffer
+
+    class Rendered(Exception):
+        pass
+
+    def lowering(
+        *,
+        searched: int = 16,
+        hit: bool = True,
+        ends: tuple[BaseException, ...] = (),
+    ) -> tuple[HelionTemplateBuffer, list[bool], object]:
+        calls: list[bool] = []
+        stored = helion.Config(block_sizes=[8])
+        raises = list(ends)
+
+        def autotune(adapter: object, args: object, *, force: bool) -> helion.Config:
+            calls.append(force)
+            if force:
+                if raises:
+                    raise raises.pop(0)
+                return helion.Config(block_sizes=[searched])
+            if hit:
+                # What ``AutotuneCacheBase.autotune`` does on a hit.
+                adapter._selected_from_cache = stored  # type: ignore[attr-defined]
+            return stored
+
+        class Bound:
+            settings = SimpleNamespace(
+                torch_compile_fusion=True,
+                autotune_with_torch_compile_fusion=True,
+                force_autotune=False,
+            )
+            # (no device check and no load through a pointer: such a kernel
+            # is not searched from here)
+            host_function = SimpleNamespace(
+                device_ir=SimpleNamespace(has_assertions=False, graphs=())
+            )
+            reads_inductor_call_facts = False
+            env = SimpleNamespace(
+                backend=SimpleNamespace(autotune=autotune), process_group_name=None
+            )
+
+            def _user_provided_config(self) -> None:
+                return None
+
+        bound = Bound()
+        template = HelionTemplateBuffer.__new__(HelionTemplateBuffer)
+        template._helion_kernel = SimpleNamespace(name="k")  # type: ignore[assignment]
+        template._bound_kernel = bound  # type: ignore[assignment]
+        template._autotune_args = (torch.empty(4),)
+        template._shared_views = False
+        return template, calls, bound
+
+    def render(
+        self: HelionTemplateBuffer,
+        config: helion.Config,
+        *,
+        rename_with_placeholders: bool,
+    ) -> None:
+        if config.block_sizes == [8]:
+            raise exc.BackendUnsupported("test", "a block of 8 (test)")
+        raise Rendered(config.block_sizes)
+
+    monkeypatch.setattr(
+        HelionTemplateBuffer, "_tuning_kernel", lambda self: self._bound_kernel
+    )
+    monkeypatch.setattr(
+        HelionTemplateBuffer,
+        "_call_facts",
+        lambda self, tuner: contextlib.nullcontext(),
+    )
+    monkeypatch.setattr(
+        HelionTemplateBuffer,
+        "_make_bench_kernel_factory",
+        lambda self, hook_outputs: lambda config: (lambda *args: None, None),
+    )
+    monkeypatch.setattr(HelionTemplateBuffer, "_build_and_unparse", render)
+    hooks = {"epilogue": "relu"}
+
+    def kept(bound: object) -> list[list[int]]:
+        return [
+            config.block_sizes
+            for config in HelionTemplateBuffer._fusion_config_cache[bound].values()
+        ]
+
+    # The hit is refused: one forced search, and its winner is kept.
+    template, calls, bound = lowering()
+    for _ in range(2):
+        with pytest.raises(Rendered, match="16"):
+            template._finalize_codegen(hooks)
+    assert calls == [False, True]
+    assert kept(bound) == [[16]]
+    # A winner that is refused as well: its refusal, and no second search.
+    template, calls, bound = lowering(searched=8)
+    for _ in range(2):
+        with pytest.raises(exc.BackendUnsupported, match="a block of 8"):
+            template._finalize_codegen(hooks)
+    assert calls == [False, True]
+    # A search that raises: its error, then the refusal with no search.
+    template, calls, bound = lowering(ends=(exc.NoConfigFound(),))
+    with pytest.raises(exc.NoConfigFound):
+        template._finalize_codegen(hooks)
+    with pytest.raises(exc.BackendUnsupported, match="a block of 8"):
+        template._finalize_codegen(hooks)
+    assert calls == [False, True]
+    assert kept(bound) == [[8]]
+    # A search that was interrupted is no answer: the next lowering asks
+    # the cache and tunes again.
+    template, calls, bound = lowering(ends=(KeyboardInterrupt(),))
+    with pytest.raises(KeyboardInterrupt):
+        template._finalize_codegen(hooks)
+    assert kept(bound) == []
+    with pytest.raises(Rendered, match="16"):
+        template._finalize_codegen(hooks)
+    assert calls == [False, True, False, True]
+    assert kept(bound) == [[16]]
+    # A selection that is no cache hit raises, and is kept as before.
+    template, calls, bound = lowering(hit=False)
+    with pytest.raises(exc.BackendUnsupported, match="a block of 8"):
+        template._finalize_codegen(hooks)
+    assert calls == [False]
+    assert kept(bound) == [[8]]
+    # A hit where the application asserts that no search runs raises, and
+    # is tuned again once the application no longer does.
+    template, calls, bound = lowering()
+    monkeypatch.setenv("HELION_ASSERT_CACHE_HIT", "1")
+    with pytest.raises(exc.BackendUnsupported, match="a block of 8"):
+        template._finalize_codegen(hooks)
+    assert calls == [False]
+    assert kept(bound) == []
+    monkeypatch.delenv("HELION_ASSERT_CACHE_HIT")
+    with pytest.raises(Rendered, match="16"):
+        template._finalize_codegen(hooks)
+    assert calls == [False, False, True]
+    assert kept(bound) == [[16]]

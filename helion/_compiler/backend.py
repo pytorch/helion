@@ -1179,7 +1179,12 @@ class Backend(abc.ABC):
         that it refuses.  The AOT evaluate and compile modes do not ask:
         the evaluate mode replaces a config that this binding refuses
         through its own check (``AOTAutotuneCache._binds_here``), and the
-        compile mode holds a slot to its config."""
+        compile mode holds a slot to its config.
+
+        This hook answers from the config.  An entry of a local or remote
+        cache that it keeps and that the kernel's code generation then
+        refuses (``BackendUnsupported``) is tuned again as well
+        (``BoundKernel.autotune``)."""
         return False
 
     def standalone_config(
