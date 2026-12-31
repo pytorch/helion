@@ -31,6 +31,7 @@ from torch.utils._sympy.value_ranges import ValueRanges
 import helion
 from helion._compat import requires_torch_version
 from helion._compiler.cute import fuse_two_pass_loads
+from helion._compiler.metal._constants import MAX_DIRECT_BUFFER_SLOTS
 from helion._compiler.tile_dispatch import TileStrategyDispatch
 from helion._testing import TestCase
 from helion._testing import cpu_render_target
@@ -1067,6 +1068,176 @@ class TestSplitLowPart(TestCase):
         )
         self.assertIn("for tile_y, tile_x in hl.tile([64, 12]):", source)
         self.assertEqual(source.count("for tile_r in hl.tile("), 1)
+
+    def test_two_batches_are_segments_of_their_rows(self):
+        # The rows of cat([a, b]), two [8, 256, 3000] batches, are one axis of 4096.
+        # Its cut is x // 256 < 8: the kernel tiles the 2048 rows of a part, and
+        # reads and writes both as views. One tile over all rows loaded each part
+        # behind a mask, and selected between them for every element.
+        def fn(a, b):
+            z = torch.cat([a.relu(), b.relu()])
+            return z, z.mean(-1)
+
+        parts = [cuda_tensor(8, 256, 3000) for _ in range(2)]
+        (source,) = helion_sources(fn, *parts)
+        self.assertIn("for tile_x in hl.tile(2048):", source)
+        self.assertNotIn("torch.where", source)
+        self.assertEqual(len(re.findall(r" = in\d\[tile_x, :\]\n", source)), 2)
+        self.assertEqual(len(re.findall(r"out\d\[tile_x, :\] = ", source)), 2)
+
+    @skipUnlessBackends(["cute"])
+    @skipUnlessCuteAvailable("the refused configs are the CuTe backend's")
+    def test_parts_beside_an_update_in_place_keep_one_tile(self):
+        # The joined rows, times w, are stored over w, and each is centered. A view
+        # of w for each part would be another tensor to CuTe that may overlap the
+        # rest: no config of a row of 2048 compiled ("synthetic-lane reduction
+        # would reorder a potentially aliasing write").
+        def fn(a, b, w):
+            z = torch.cat([a, b]) * w
+            w.copy_(z)
+            return z - z.mean(-1, keepdim=True)
+
+        parts = [cuda_tensor(16, 2048) for _ in range(2)]
+        (source,) = helion_sources(fn, *parts, cuda_tensor(32, 2048))
+        self.assertIn("for tile_x in hl.tile(32):", source)
+        self.assertEqual(source.count("extra_mask="), 2)
+        kernel = PyCodeCache.load(source).kernel
+        shapes = {
+            name: (16 if f"hl.load({name}," in source else 32, 2048)
+            for name in re.findall(r"(\w+): torch\.Tensor", source)
+        }
+        with cpu_target():
+            bound = cpu_bind(kernel, [torch.empty(shape) for shape in shapes.values()])
+            self.assertIn(
+                "_helion_kernel", bound.to_code(bound.config_spec.default_config())
+            )
+
+    def test_parts_stored_through_one_parameter_keep_one_tile(self):
+        # The cat of two [2, 64, 2, 64] parts is stored as it is and transposed, beside
+        # the maximum of each row. No view over the rows reads the transposed store, so
+        # two segments of 256 rows would store flat through one parameter. CuTe refused
+        # the default config of that ("threads sharing a tile axis race on a tensor in a
+        # body a later pass rewrites").
+        def fn(a, b):
+            z = torch.cat([a + 1, b])
+            return z.amax(-1), z.transpose(0, 1).contiguous(), z
+
+        parts = [cuda_tensor(2, 64, 2, 64) for _ in range(2)]
+        metrics.reset()
+        (source,) = helion_sources(fn, *parts)
+        self.assertIn("for tile_x in hl.tile(512):", source)
+        self.assertEqual(source.count("extra_mask="), 2)
+        # The kernel of the declined segments does not count.
+        self.assertEqual(metrics.generated_kernel_count, 1)
+
+    def test_a_rolled_reduction_of_two_batches_keeps_one_loop(self):
+        # A reduction that loops over tile_r is cut only where the index itself is
+        # compared, as in cat([x[:, :1], y], 1): x // 16 < 4 leaves one loop over
+        # tile_r with both parts behind masks, where a loop for each part would
+        # stand twice in the kernel.
+        def fn(a, b):
+            z = torch.cat([a.relu(), b.relu()])
+            return z, z.mean(-1)
+
+        parts = [cuda_tensor(4, 16, 70000) for _ in range(2)]
+        rolled, final = helion_sources(fn, *parts)
+        self.assertEqual(rolled.count("for tile_r in hl.tile("), 1)
+        self.assertIn("extra_mask=", rolled)
+        self.assertNotIn("tile_r", final)
+
+    @z0_axis
+    def test_segments_of_a_dim_that_a_store_moves(self):
+        # Parts of [16, maps, rows, 60], joined and stored with the maps behind their
+        # rows. Inductor tiles maps and rows as one axis, which the store reads as
+        # y // 32 and y % 32: the kernel tiles both dims again
+        # (HelionKernel.axis_splits()), and in the segments of equal parts, too.
+        def fn(*parts):
+            z = torch.cat([part[..., :60] for part in parts], 1)
+            return z.view(16, -1, 32, 60).permute(0, 2, 1, 3).contiguous()
+
+        for shapes, tiles, stores in (
+            # Cut at 64 of 128.
+            ([(2, 32)] * 2, "[16, 2, 32, 60]", 2),
+            # In a segment of 32, y // 32 is a constant.
+            ([(2, 16)] * 4, "[16, 32, 60]", 4),
+            # Cut at 64 of 160: no equal segments.
+            ([(2, 32), (3, 32)], "[16, 5, 32, 60]", 1),
+        ):
+            with self.subTest(shapes=shapes):
+                parts = [cuda_tensor(16, *shape, 64) for shape in shapes]
+                (source,) = helion_sources(fn, *parts)
+                self.assertIn(f"in hl.tile({tiles}):", source)
+                views = re.findall(r"out\d\[tile_\w+(?:, tile_\w+)+\] = ", source)
+                self.assertEqual(len(views), stores)
+
+    @z0_axis
+    def test_unequal_maps_leave_the_segments_of_another_cat(self):
+        # cat([a, b], 1) cuts 128 rows at 64, into two segments. The cut of
+        # cat([c, d], 1), 2 and 6 maps of 16 rows, at 32, as y // 16 < 2, leaves them
+        # alone, and that cat keeps its masks.
+        def fn(a, b, c, d):
+            return torch.cat([a, b], 1) * torch.cat([c, d], 1).view(16, 128, 300)
+
+        parts = [cuda_tensor(16, 64, 300) for _ in range(2)]
+        maps = [cuda_tensor(16, count, 16, 300) for count in (2, 6)]
+        (source,) = helion_sources(fn, *parts, *maps)
+        self.assertIn("in hl.tile([16, 64, 300]):", source)
+        self.assertEqual(
+            len(re.findall(r"out\d\[tile_\w+(?:, tile_\w+)+\] = ", source)), 2
+        )
+
+    def test_cuts_of_an_index_come_before_those_of_a_quotient(self):
+        # Of 128 rows and 64 columns: x < 64, y < 32 and x // 16 < 2, by their cuts.
+        halves = {"x": [64], "y": [32]}
+        graph = GraphLowering(torch.fx.symbolic_trace(lambda x: x + 1))
+        for plain, quotient, expected in (
+            ({"x": [64]}, {"x": [32]}, ("x", [(0, 64), (64, 128)], False)),
+            ({}, {"x": [64]}, ("x", [(0, 64), (64, 128)], False)),
+            ({"y": [8]}, {"x": [64]}, ("x", [(0, 64), (64, 128)], False)),
+            # Two axes in equal parts have no segments, and a cut of x that leaves its
+            # parts unequal does not decide for y.
+            (halves, {}, None),
+            (halves, {"x": [32]}, None),
+            ({}, halves, None),
+        ):
+            with (
+                self.subTest(plain=plain, quotient=quotient),
+                V.set_graph_handler(graph),
+            ):
+                kernel = HelionKernel(
+                    {"y": sympy.Integer(64), "x": sympy.Integer(128)},
+                    features=features(64 * 128),
+                )
+                for cuts, noted in (
+                    (plain, kernel.axis_cuts),
+                    (quotient, kernel.quotient_cuts),
+                ):
+                    noted.update({a: OrderedSet(at) for a, at in cuts.items()})
+                self.assertEqual(kernel.pointwise_segments(), expected)
+
+    def test_segments_fit_the_buffer_slots_of_metal(self):
+        # Every segment has views of its own: four parts, their output and the six
+        # tensors added to them are 32 buffers of the shader, one more than Metal binds
+        # (and 36 parameters, four of which no segment reads). That kernel keeps one
+        # tile and its 11 tensors. With three tensors added, the parameters are 24.
+        def fn(*tensors):
+            z = torch.cat(tensors[:4])
+            for tensor in tensors[4:]:
+                z = z + tensor
+            return z
+
+        parts = [cuda_tensor(64, 300) for _ in range(4)]
+        for count, rows in ((3, 64), (6, 256)):
+            with self.subTest(count=count):
+                added = [cuda_tensor(256, 300) for _ in range(count)]
+                (source,) = helion_sources(fn, *parts, *added, backend="metal")
+                self.assertIn(f"in hl.tile([{rows}, 300]):", source)
+                signature = source[
+                    source.index("def kernel(") : source.index("-> None")
+                ]
+                self.assertLessEqual(
+                    signature.count("torch.Tensor"), MAX_DIRECT_BUFFER_SLOTS
+                )
 
     def test_a_cat_beside_the_sum_of_one_is_stored_whole(self):
         # The sum reads the first cat back from what the kernel stores of it: the

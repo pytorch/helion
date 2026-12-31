@@ -1495,11 +1495,13 @@ def segments_masked_parts(node: BaseSchedulerNode) -> bool:
     emits as segments of that dim whose loads carry no mask
     (HelionKernel.pointwise_segments()). That kernel cuts an axis at every
     comparison of an index with an integer in any member
-    (HelionKernel.note_predicate()), and gets no segments when another
-    comparison cuts a second axis, when two cats cut theirs where the cuts
-    leave unequal segments, or when the cat is read through a gather. So the
-    cat's own masks, a >= and a < per part as pointwise_cat() builds them,
-    must be all the members compare, and none may index indirectly: z =
+    (HelionKernel.note_predicate()), and another comparison may take the
+    segments away: a second cat whose cuts leave unequal segments of the same
+    axis, or equal ones of another. This predicate does not tell when: the
+    cat's own masks, a >= and a < per part as pointwise_cat() builds them, must
+    be all the members compare, though the segments would stay beside a pad's
+    unequal cuts of a second axis and beside cuts of a quotient, y // 16 < 2.
+    A cat read through a gather has none, so no member may index indirectly: z =
     torch.where(w < 4608, cat, 0) over a W index w fuses as before, in the
     cat's node or beside it. The count is deliberately conservative: a
     comparison of values (a ReLU backward's <=) keeps the veto off as well,

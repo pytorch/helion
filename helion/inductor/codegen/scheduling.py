@@ -1325,10 +1325,11 @@ class HelionScheduling(SIMDScheduling):
             if not (masked or wide):
                 return [kernel]
             self.probe(kernel_features, kernel)
-            final = self.with_pointwise_segments(kernel, kernel_args, kernel_kwargs)
-            if pointwise and (splits := kernel.axis_splits()):
-                final.split_axes(splits)
-            return [final]
+            return [
+                self.with_pointwise_segments(
+                    kernel_features, kernel, kernel_args, kernel_kwargs
+                )
+            ]
         # One block holds one run where the runs are a tile (HelionKernel.runs).
         long_rdim = "override_persistent_reduction" not in kernel_kwargs and (
             V.graph.sizevars.statically_known_gt(
@@ -1356,8 +1357,15 @@ class HelionScheduling(SIMDScheduling):
             # In a segment of x more comparisons lose their r: where a cat cuts x at
             # 64, 128*(x // 3) + x + r < 640 is x // 3 < 5 in the first segment, whose
             # x + r is below 128. The probe has not seen these.
-            kernel_kwargs = {**kernel_kwargs, "keeps_carries": True}
-            return self.choose_kernel(kernel_features, kernel_args, kernel_kwargs)
+            carries = {**kernel_kwargs, "keeps_carries": True}
+            chosen = self.choose_kernel(kernel_features, kernel_args, carries)
+            if any(final.axis_segments or final.segments for final in chosen):
+                return chosen
+            # It has none after all (keeps_pointwise_segments(), or a loop over the
+            # rdim), so the probe has seen every comparison. As in probe(), take back
+            # the count of the kernels that are not returned.
+            metrics.generated_kernel_count -= len(chosen)
+            kernel.keeps_one_tile = True
 
         def loops_over_rdim(probe: HelionKernel) -> bool:
             return (
@@ -1425,20 +1433,31 @@ class HelionScheduling(SIMDScheduling):
             if not masked:
                 return [looped]
             self.probe(kernel_features, looped)
-            return [self.with_pointwise_segments(looped, kernel_args, looped_kwargs)]
+            return [
+                self.with_pointwise_segments(
+                    kernel_features, looped, kernel_args, looped_kwargs
+                )
+            ]
         # An rdim past UNROLLED_RDIM_MAX keeps its tail in one emission over the
         # whole rdim, which Helion can roll: a segment's dim is a literal
-        # (HelionKernel.rdim_code()), which it cannot.
+        # (HelionKernel.rdim_code()), which it cannot. The segments of a
+        # pointwise axis leave the rdim whole, at any length: cat([x,
+        # sigmoid(y)], 1) of two [4, 64, 3000] parts and its sum over the last
+        # dim tile [4, 64] and read both parts as views, where one tile of
+        # [4, 128] loads x and y behind masks for every element.
         segmented = (
             self.rdim_segments(group, earlier, kernel)
             if cuttable and not long_rdim
             else None
         )
-        if segmented is None and not long_rdim:
-            return [self.with_pointwise_segments(kernel, kernel_args, kernel_kwargs)]
+        if segmented is None:
+            return [
+                self.with_pointwise_segments(
+                    kernel_features, kernel, kernel_args, kernel_kwargs
+                )
+            ]
         kernel = HelionKernel(*kernel_args, **kernel_kwargs)
-        if segmented is not None:
-            kernel.segment_nodes, kernel.segments = segmented
+        kernel.segment_nodes, kernel.segments = segmented
         return [kernel]
 
     @staticmethod
@@ -1588,17 +1607,67 @@ class HelionScheduling(SIMDScheduling):
         # which tests compare with the kernels a graph launches.
         metrics.generated_kernel_count -= 1
 
-    @staticmethod
     def with_pointwise_segments(
-        probe: HelionKernel, kernel_args: list[Any], kernel_kwargs: dict[str, Any]
+        self,
+        kernel_features: SIMDKernelFeatures,
+        probe: HelionKernel,
+        kernel_args: list[Any],
+        kernel_kwargs: dict[str, Any],
     ) -> HelionKernel:
         """A fresh kernel, emitted over the segments of the pointwise axis
         whose cuts the `probe` saw (HelionKernel.pointwise_segments()), if it
-        saw such cuts."""
-        kernel = HelionKernel(*kernel_args, **kernel_kwargs)
-        if (segments := probe.pointwise_segments()) is not None:
-            kernel.segment_axis(*segments)
-        return kernel
+        saw such cuts, and a pointwise one over the tiles that the axes it saw
+        divided split into (HelionKernel.axis_splits())."""
+        segments = probe.pointwise_segments()
+        splits = [] if kernel_features.is_reduction() else probe.axis_splits()
+
+        def fresh() -> HelionKernel:
+            kernel = HelionKernel(*kernel_args, **kernel_kwargs)
+            if segments is not None:
+                kernel.segment_axis(*segments)
+            if splits:
+                kernel.split_axes(splits)
+            return kernel
+
+        if segments is not None and (
+            probe.persistent_reduction or helion_config.backend == "metal"
+        ):
+            # What the segments read and store shows only in their emission.
+            trial = fresh()
+            self.probe(kernel_features, trial)
+            if not self.keeps_pointwise_segments(trial):
+                segments = None
+        return fresh()
+
+    @staticmethod
+    def keeps_pointwise_segments(kernel: HelionKernel) -> bool:
+        """Whether `kernel`, emitted over the segments of a pointwise axis
+        (pointwise_segments()), is one that its backend takes as it takes the
+        kernel of one tile:
+        - A persistent reduction has several threads for each element of the axis,
+          and CuTe has to order two stores of theirs to one tensor. The cat of two
+          [2, 64, 2, 64] parts, stored as it is and transposed beside the maximum
+          of each row, has such stores, as no view over the rows reads the
+          transposed one:
+              out3[128*(tile_x.index.reshape([tile_x, 1]) // 128) + ...] = tmp7
+              out3[256 + 128*(tile_x.index.reshape([tile_x, 1]) // 128) + ...] = tmp25
+          CuTe refused the default config ("threads sharing a tile axis race on a
+          tensor in a body a later pass rewrites (_helion_lane_reduce), where the
+          barrier ordering them cannot be placed").
+        - On Metal each segment's views take buffer slots of their own, which
+          _fits_fusion_resources() counted once a tensor: four [64, 300] parts and
+          six [256, 300] tensors added to them are 11 tensors with the output, and
+          32 buffers of the shader. The parameters counted here are 36, four more:
+          a segment also has the other parts' loads, whose masks are false in it,
+          and Helion drops those with their arguments."""
+        if kernel.persistent_reduction and any(
+            len(starts) > 1 for starts in kernel.segment_stores.values()
+        ):
+            return False
+        return (
+            helion_config.backend != "metal"
+            or len(kernel.kernel_params()) <= MAX_DIRECT_BUFFER_SLOTS
+        )
 
     @staticmethod
     def trailing_nodes(

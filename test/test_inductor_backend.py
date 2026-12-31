@@ -1991,6 +1991,38 @@ def check_channel_cat_segments(test: InductorBackendTestCase, backend: str) -> N
     test.assertRegex(source, r"tmp\d+ = in\d\[tile_y, :, tile_x\]\n")
     test.assertEqual(len(re.findall(r"out\d\[tile_y, :, tile_x\] = ", source)), 2)
     test.assertEqual(len(re.findall(r"out\d\[tile_y, tile_x\] = ", source)), 2)
+    # So over an rdim past UNROLLED_RDIM_MAX, which stays whole.
+    x, y = (torch.randn(4, 64, 3000, device=DEVICE) for _ in range(2))
+
+    def cat_and_sum(x, y):
+        out = torch.cat([x, torch.sigmoid(y)], 1)
+        return out, out.sum(-1)
+
+    (source,) = test.compile(cat_and_sum, x, y, tol=1e-4, backend=backend)
+    test.assertIn("for tile_y, tile_x in hl.tile([4, 64]):", source)
+    test.assertNotIn("torch.where", source)
+    test.assertEqual(len(re.findall(r"= in\d\[tile_y, tile_x, :\]\n", source)), 2)
+    # And over two batches, whose first two dims are one axis there.
+    a, b = (torch.randn(2, 32, 3000, device=DEVICE) for _ in range(2))
+
+    def batches_and_mean(a, b):
+        out = torch.cat([torch.relu(a), torch.sigmoid(b)])
+        return out, out.mean(-1)
+
+    (source,) = test.compile(batches_and_mean, a, b, tol=1e-4, backend=backend)
+    test.assertIn("for tile_x in hl.tile(64):", source)
+    test.assertNotIn("torch.where", source)
+    # A pad that cuts the other axis unequally keeps its mask in the segments.
+    a, b = (torch.randn(256, 60, device=DEVICE) for _ in range(2))
+    (source,) = test.compile(
+        lambda a, b: torch.nn.functional.pad(torch.cat([a, b]).t(), (0, 0, 0, 4)),
+        a,
+        b,
+        backend=backend,
+    )
+    test.assertIn("for tile_y, tile_x in hl.tile([256, 64]):", source)
+    test.assertEqual(len(re.findall(r"load\(in\d, \[tile_y, tile_x\]", source)), 2)
+    test.assertEqual(len(re.findall(r"out\d\[tile_y, tile_x\] = ", source)), 2)
     # Parts shorter than RDIM_SEGMENT_MIN stay one tile: torch.stack's four
     # parts of one element would turn the [1024, 4] tile into four stores of
     # every fourth element.

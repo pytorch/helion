@@ -903,6 +903,27 @@ def as_less(relation: sympy.Rel) -> tuple[sympy.Basic, sympy.Basic, bool]:
     return lhs, rhs, isinstance(relation, (sympy.Lt, sympy.Gt))
 
 
+def index_cut(relation: sympy.Rel) -> tuple[sympy.Basic, int, bool] | None:
+    """The index that `relation`, a comparison with an integer, is of, where it
+    cuts that index, and whether it divides it: (r, 128, False) for r < 128, and
+    (x, 8192, True) for x // 1024 < 8, the cut of cat([a, b]) of two
+    [8, 1024, D] parts whose first two dims are one loop. None for any other
+    comparison."""
+    lhs, rhs, strict = as_less(relation)
+    if isinstance(rhs, sympy.Integer):
+        index, cut = lhs, int(rhs) + (0 if strict else 1)
+    elif isinstance(lhs, sympy.Integer):
+        index, cut = rhs, int(lhs) + (1 if strict else 0)
+    else:
+        return None
+    if not isinstance(index, FloorDiv):
+        return index, cut, False
+    index, divisor = index.args
+    if not isinstance(divisor, sympy.Integer) or divisor <= 0:
+        return None
+    return index, cut * int(divisor), True
+
+
 def reduce_call(fn: str, value: CSEVariable, tile: str, dtype: torch.dtype) -> str:
     """torch.<fn> of `value` over its dim `tile`, e.g. torch.sum(tmp0, -1),
     for an accumulator of `dtype`. torch.sum and torch.prod return int64 for
@@ -1391,6 +1412,13 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         # kernel emits its whole body over, and the segment's start while it
         # does; see pointwise_segments() and pointwise_segment().
         self.axis_cuts: dict[str, OrderedSet[int]] = {}
+        # The cuts that comparisons of its quotient make, x // 1024 < 8.
+        self.quotient_cuts: dict[str, OrderedSet[int]] = {}
+        # The segments, by their starts, that store through each argument.
+        self.segment_stores: dict[str, OrderedSet[int]] = {}
+        # Whether pointwise_segments() has none, whatever the cuts
+        # (HelionScheduling.choose_kernel()).
+        self.keeps_one_tile = False
         # The sizes by which an index that no view reads divides each axis or
         # takes it modulo them (note_axis_divisors()), those of stores alone,
         # those of paired contiguous packet-aligned loads alone, the element
@@ -1638,10 +1666,11 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         packet-aligned load split (`load_divisors`), and where an index reads
         the innermost axis with a unit stride, the smallest size must keep its
         runs whole 16-byte packets (PACKET_BYTES). The rdim, the runs and an
-        axis that a comparison of an index with an integer cuts
-        (note_axis_cut()) do not count: segments make such an axis affine where
-        they form (pointwise_segments()), and where they do not, its masked
-        accesses keep it as it was.
+        axis whose index is compared with an integer (`axis_cuts`) do not
+        count: segments make such an axis affine where they form
+        (pointwise_segments()), and where they do not, its masked accesses keep
+        it as it was. An axis whose quotient is compared (`quotient_cuts`)
+        counts, and its segments are tiled by the sizes.
 
         MobileViT's fold after a LayerNorm over 240 channels stores [512,
         240, 16] at 2*(x % 4) + 8*(z // 256) + 16*(x // 4) + 64*y
@@ -1754,8 +1783,13 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         and the kernel takes 43 us where it took 68 (cold, each after a quick
         search, on a GB300)."""
         names = iter(SPLIT_AXES)
-        for axis, sizes in splits:
+        for axis, divisors in splits:
             extent = int(self.extents[axis])
+            # The quotients of a segment (segment_axis()) of 32 elements by 32
+            # and by 64 are constants (equal_segments()).
+            sizes = [size for size in divisors if size < extent]
+            if not sizes:
+                continue
             tiles = []
             for size, upper in zip(sizes, [*sizes[1:], extent], strict=True):
                 name = next(names)
@@ -3718,6 +3752,9 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         arg, coordinates, shape = self.subscript(
             buffer, index, axes, output=True, spans=spans, gather=gather
         )
+        if mode is None and self.axis_segment is not None:
+            starts = self.segment_stores.setdefault(arg.ref, OrderedSet())
+            starts.add(self.axis_segment[1])
         self.scatters_rdim |= (
             self.persistent_reduction
             and "r0_" in axes
@@ -4077,23 +4114,10 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         node = self.current_node
         if node is None or "r0_" not in self.symbols:
             return
-        lhs, rhs, strict = as_less(relation)
-        r = self.symbols["r0_"]
-        if isinstance(rhs, sympy.Integer):
-            index, cut = lhs, int(rhs) + (0 if strict else 1)
-        elif isinstance(lhs, sympy.Integer):
-            index, cut = rhs, int(lhs) + (1 if strict else 0)
-        else:
+        if (where := index_cut(relation)) is None or where[0] != self.symbols["r0_"]:
             return
-        if isinstance(index, FloorDiv):
-            # cat([a, b], -2).flatten(-2): r // 8 < 48 cuts r at 384.
-            if not node.is_reduction():
-                return
-            index, divisor = index.args
-            if not isinstance(divisor, sympy.Integer) or divisor <= 0:
-                return
-            cut *= int(divisor)
-        if index != r:
+        _, cut, divided = where
+        if divided and not node.is_reduction():
             return
         extent = self.extents["r0_"]
         if isinstance(extent, (int, sympy.Integer)) and 0 < cut < int(extent):
@@ -4102,20 +4126,21 @@ class HelionKernel(SIMDKernel[CSEVariable]):
     def note_axis_cut(self, relation: sympy.Rel) -> None:
         """Keep where `relation`, a comparison of a pointwise axis's index with
         an integer, cuts the axis: c < 60 at 60, the cut of a cat of two
-        [N, 60, H, W] parts along channels (pointwise_segments())."""
+        [N, 60, H, W] parts along channels (pointwise_segments()). Apart
+        (quotient_cuts), x // 1024 < 8 at 8192, the cut of a cat of two
+        [8, 1024, D] batches whose first two dims are one axis."""
         if self.axis_segment is not None or self.mix_order_reduction:
             return
-        lhs, rhs, strict = as_less(relation)
-        axis_of = {self.symbols[axis]: axis for axis in self.outer_axes}
-        if lhs in axis_of and isinstance(rhs, sympy.Integer):
-            axis, cut = axis_of[lhs], int(rhs) + (0 if strict else 1)
-        elif rhs in axis_of and isinstance(lhs, sympy.Integer):
-            axis, cut = axis_of[rhs], int(lhs) + (1 if strict else 0)
-        else:
+        if (where := index_cut(relation)) is None:
+            return
+        index, cut, divided = where
+        axis = next((a for a in self.outer_axes if self.symbols[a] == index), None)
+        if axis is None:
             return
         extent = self.extents[axis]
         if isinstance(extent, (int, sympy.Integer)) and 0 < cut < int(extent):
-            self.axis_cuts.setdefault(axis, OrderedSet()).add(cut)
+            noted = self.quotient_cuts if divided else self.axis_cuts
+            noted.setdefault(axis, OrderedSet()).add(cut)
 
     def pointwise_segments(self) -> tuple[str, list[tuple[int, int]], bool] | None:
         """The pointwise axis, the segments of it to emit the whole body over
@@ -4125,7 +4150,15 @@ class HelionKernel(SIMDKernel[CSEVariable]):
           RDIM_SEGMENT_MIN, in a kernel that does not loop over tile_r: one
           loop whose tile spans a segment and whose body is emitted once for
           each, the parts of cat([x, relu(bn(y))], 1) of two [512, 60, 28, 28]
-          channels-last parts, cut at 60 of 120 channels;
+          channels-last parts, cut at 60 of 120 channels. So where an rdim of
+          any length stays whole, the mean over 3000 values of each row of
+          cat([a, b]), two batches of [8, 256, 3000]: their first two dims are
+          one axis of 4096, which x // 256 < 8 cuts at 2048. A segment is tiled
+          by the sizes of axis_splits(), too: two [16, 2, 32, 60] parts joined
+          along dim 1 and stored as [16, 32, 4, 60] tile [16, 2, 32, 60]. Cuts
+          of another axis stay masks: pad(cat([a, b]).t(), (0, 0, 0, 4)) of two
+          [256, 60] parts tiles [256, 64], reads a and b as views where x < 60
+          and stores two views of the output;
         - else 2 to SEGMENT_LOOPS_MAX segments of a reduction that loops over
           tile_r, over rdims that are runs of memory (not
           reads_strided_rdim()) and that no index divides or takes modulo
@@ -4146,35 +4179,90 @@ class HelionKernel(SIMDKernel[CSEVariable]):
           LayerNorm of cat([cls, patches], 1), cut at 1 of 197 along x, took
           14.5 to 14.9 us in one loop (two searches), and 16.0 to 26.0 us in
           two (three searches).
-        None for cuts on several axes, and for the unequal segments of a
+        The cuts that comparisons of an index make come first, and those of
+        quotients count only where these leave no axis in such segments. None
+        where they leave two axes in them, for a loop over tile_r with cuts on
+        several axes, for a persistent reduction that updates a tensor it loads
+        (updated_buffers), and for the unequal segments of a
         pointwise kernel or of an outer reduction (a pad's 355 and 23567 of
         23923 along a dim of unit stride), whose short segments would be
         strided runs of their tensors."""
-        if len(self.axis_cuts) != 1:
+        if self.keeps_one_tile:
             return None
-        ((axis, cuts),) = self.axis_cuts.items()
-        extent = self.extents[axis]
-        if not isinstance(extent, (int, sympy.Integer)):
+        if self.rolled_reduction():
+            if len(self.axis_cuts) != 1:
+                return None
+            ((axis, cuts),) = self.axis_cuts.items()
+            segments = self.cut_axis(axis, cuts)
+            if (
+                not self.mix_order_reduction
+                and self.runs is None
+                and not self.reads_strided_rdim(self.features)
+                and "r0_" not in self.axis_divisors
+                and len(segments) <= SEGMENT_LOOPS_MAX
+            ):
+                return axis, segments, True
             return None
-        points = [0, *sorted(cuts), int(extent)]
-        segments = list(itertools.pairwise(points))
-        lengths = {hi - lo for lo, hi in segments}
+        splits: dict[str, list[int]] = {}
+        if not self.features.is_reduction():
+            splits = dict(self.axis_splits())
+        elif self.updated_buffers & {
+            arg.operand.get_name() for arg in self.arguments.values() if not arg.output
+        }:
+            # w of w.copy_(cat([a, b]) * w), whose rows the kernel also centers,
+            # would be a view for each part, in2 and in5:
+            #     tmp11 = in2[tile_x, :]
+            #     in2[tile_x, :] = tmp12
+            #     tmp25 = in5[tile_x, :]
+            #     in5[tile_x, :] = tmp26
+            # CuTe takes them for views that may overlap and refuses each config
+            # without a thread per element of the rdim, all of them for one of
+            # 2048: "synthetic-lane reduction would reorder a potentially aliasing
+            # write". One tile has one parameter for w:
+            #     tmp16 = in2[tile_x, :]
+            #     in2[tile_x, :] = tmp17
+            # Triton compiles both, and one tile is as fast there (within 2%).
+            return None
+        every = {
+            axis: self.axis_cuts.get(axis, OrderedSet())
+            | self.quotient_cuts.get(axis, OrderedSet())
+            for axis in (*self.axis_cuts, *self.quotient_cuts)
+        }
+        # The cuts of quotients count where the others make no segments:
+        # cat([a, b], 1) of two [16, 64, 300] parts, cut at 64, times cat([c, d], 1)
+        # of 2 and 6 maps of [16, 300], cut at 32, has two segments of 64, with c
+        # and d behind masks.
+        for cuts_of in (self.axis_cuts, every):
+            equal = [
+                (axis, segments)
+                for axis, cuts in cuts_of.items()
+                if (segments := self.equal_segments(axis, cuts, splits.get(axis, ())))
+            ]
+            if equal:
+                return (*equal[0], False) if len(equal) == 1 else None
+        return None
+
+    def cut_axis(self, axis: str, cuts: Iterable[int]) -> list[tuple[int, int]]:
+        """The segments between the `cuts` of pointwise `axis`."""
+        return list(itertools.pairwise([0, *sorted(cuts), int(self.extents[axis])]))
+
+    def equal_segments(
+        self, axis: str, cuts: Iterable[int], sizes: Iterable[int]
+    ) -> list[tuple[int, int]] | None:
+        """The segments between the `cuts` of pointwise `axis`, if they are 2 to
+        RDIM_SEGMENTS_MAX of one length of at least RDIM_SEGMENT_MIN, and if in
+        each of them the axis has an affine quotient by each of the `sizes` it is
+        split at (axis_splits()): a size that divides the length is a tile there,
+        and the quotient by a multiple of the length is constant."""
+        segments = self.cut_axis(axis, cuts)
+        length = segments[0][1]
         if (
-            not self.rolled_reduction()
-            and 2 <= len(segments) <= RDIM_SEGMENTS_MAX
-            and len(lengths) == 1
-            and min(lengths) >= RDIM_SEGMENT_MIN
+            2 <= len(segments) <= RDIM_SEGMENTS_MAX
+            and length >= RDIM_SEGMENT_MIN
+            and all(hi - lo == length for lo, hi in segments)
+            and all(length % size == 0 or size % length == 0 for size in sizes)
         ):
-            return axis, segments, False
-        if (
-            self.rolled_reduction()
-            and not self.mix_order_reduction
-            and self.runs is None
-            and not self.reads_strided_rdim(self.features)
-            and "r0_" not in self.axis_divisors
-            and 2 <= len(segments) <= SEGMENT_LOOPS_MAX
-        ):
-            return axis, segments, True
+            return segments
         return None
 
     def rolled_reduction(self) -> bool:
