@@ -597,9 +597,16 @@ def _var_mean_sum(
         constant = ir.IndexingConstant(
             index=divisor, dtype=x.get_dtype(), device=device
         )
-        return _divided_by_count(
-            total, ir.ExpandView.create(constant, list(total.get_size()))
-        )
+        denom = ir.ExpandView.create(constant, list(total.get_size()))
+        if correction and divisor.free_symbols:
+            # A dimension traced above zero may be empty at runtime.
+            # SymPy can drop Max(n - 1, 0) using the trace's positivity
+            # assumption. Keep the clamp as a device operation.
+            dtype = x.get_dtype()
+            denom = make_pointwise(
+                lambda value: ops.maximum(value, ops.constant(0, dtype))
+            )(denom)
+        return _divided_by_count(total, denom)
 
     # ``mean``'s lowering, as x is in the computation dtype already.
     x_mean = mean(x, axis, keepdim=True)
@@ -612,7 +619,9 @@ def _var_mean_sum(
     deviations.realize()
     sum_result = sum_(deviations, axis, keepdim)
     if correction:
-        count = Max(sympy.Add(count, -correction), sympy.Integer(0))
+        count = sympy.Add(count, -correction)
+        if not count.free_symbols:
+            count = Max(count, sympy.Integer(0))
     x_var = divide(sum_result, count)
     if not return_mean:
         return (x_var,)

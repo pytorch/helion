@@ -58,6 +58,7 @@ from .variable_origin import BlockSizeValueOrigin
 from .variable_origin import GridOrigin
 from .variable_origin import Origin
 from .variable_origin import TensorSizeOrigin
+from .variable_origin import TensorStorageOffsetOrigin
 from .variable_origin import TensorStrideOrigin
 from .variable_origin import TileBeginOrigin
 from .variable_origin import TileExtentOrigin
@@ -1389,17 +1390,44 @@ class DeviceFunction:
                 replacements[sym] = named_symbol(sym, source)
             elif source is not None:
                 replacements[sym] = named_symbol(sym, self._lift_sympy_arg(sym))
+            elif (offset := self._input_offset_origin(sym)) is not None:
+                replacements[sym] = named_symbol(sym, self.expr_arg(sym, offset).name)
             else:
                 host.refuse_unnamed_root_loop_number(constants, sym, self.config)
                 raise AssertionError(f"no origin found for {sym.name}")
         # pyrefly: ignore [bad-argument-type]
         return env.backend.sympy_printer_expr(expr.xreplace(replacements))
 
+    @staticmethod
+    def _input_offset_origin(sym: sympy.Symbol) -> TensorStorageOffsetOrigin | None:
+        # A device computation can take the current input offset as a scalar
+        # argument. Do not publish the fake's symbol as a host constant:
+        # a block size rewritten in terms of it still has no valid source.
+        env = CompileEnvironment.current()
+        sources = env.shape_env.var_to_sources.get(sym)
+        if (
+            sources
+            and isinstance(prop := sources[0], TensorPropertySource)
+            and prop.prop is TensorProperty.STORAGE_OFFSET
+        ):
+            host = HostFunction.current()
+            for tensor, source in env.input_sources.items():
+                if (
+                    source == prop.base
+                    and (origin := host.tensor_to_origin.get(tensor)) is not None
+                    and origin.is_host()
+                    and isinstance(value := tensor.storage_offset(), torch.SymInt)
+                    and value.node.expr == sym
+                ):
+                    return TensorStorageOffsetOrigin(
+                        host.compiler_state.input_layout_origins.get(tensor, origin)
+                    )
+        return None
+
     def unnamed_symbols(self, expr: sympy.Expr) -> list[sympy.Symbol]:
-        """The symbols of ``expr`` that ``sympy_expr`` would find no origin
-        for, by its own two questions (``_resolve_for_config``,
-        ``_symbol_source``).  Unlike ``sympy_expr`` this lifts no argument
-        and names no variable."""
+        """Symbols without a source for a block size. A runtime offset
+        argument that ``sympy_expr`` can lift for a device computation
+        cannot provide a compile-time block size."""
         if expr in self._device_grid_products or expr in self._host_grid_operands:
             # ``sympy_expr`` prints these by the name it recorded for them.
             return []
@@ -1423,6 +1451,10 @@ class DeviceFunction:
         env = CompileEnvironment.current()
         origin = HostFunction.current().expr_to_origin[expr]
         if isinstance(origin.origin, TensorSizeOrigin):
+            if origin.origin.is_argument() and origin.origin.needs_rename():
+                # A lifted cell may supply only a size. Do not pass its
+                # tensor as a device argument just to read that scalar.
+                return self.expr_arg(expr, origin.origin).name
             # A size the config fixes (``out.size(1)`` of ``torch.empty([m,
             # helion.next_power_of_2(foo)])``) is its value under the config:
             # a shape needs a constant, which the size argument is not.

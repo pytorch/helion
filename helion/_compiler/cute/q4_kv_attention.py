@@ -12,8 +12,8 @@ probes for this module and name to know that Helion serves q4_gs32_zpf16 storage
 
 The proof places the source's codes, scales and offsets views in each packed row by their storage offsets relative to
 their storage input's.  A binding traces a tensor argument at a concrete storage offset, which it does not key, when its
-shapes are static, and with dynamic shapes for a tensor whose dims are all static (or that has none) and, on a PyTorch
-that keeps a zero offset static (pytorch/pytorch#208616), for a tensor that starts its storage; a view the source spells
+shapes are static, and with dynamic shapes for a non-scalar tensor whose dimensions are all marked static.
+Other dynamic inputs, including rank-zero tensors, have a symbolic offset. A view the source spells
 at an absolute storage offset then lies where the proof wants it at that offset and elsewhere for a storage that starts
 further into its allocation.  Helion's generated host code checks the views' placement in every call
 (``helion.runtime.cute.q4_kv_views``), but a caller that lowers the call into a graph and replays it with inputs at

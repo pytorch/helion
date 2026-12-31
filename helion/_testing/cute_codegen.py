@@ -204,7 +204,14 @@ def load_generated_module(path: Path) -> ModuleType:
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
+    # Two specializations can have the same size and timestamp.
+    # Read the current bytes directly and let inspect.getsource (used
+    # by Triton) see them as well, even on a coarse filesystem clock.
+    assert spec.origin is not None
+    linecache.cache.pop(spec.origin, None)
+    exec(
+        compile(path.read_bytes(), spec.origin, "exec", dont_inherit=True), vars(module)
+    )
     return module
 
 

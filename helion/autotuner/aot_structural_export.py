@@ -67,6 +67,12 @@ GuardedCallKey = tuple[tuple[RuntimeGuard, ...], tuple[object, ...], tuple[objec
 def _export_projection(source: object, indices: dict[str, int]) -> _GuardProjection:
     if (
         isinstance(source, TensorPropertySource)
+        and source.prop is TensorProperty.STORAGE_OFFSET
+    ):
+        index, path = _export_projection(source.base, indices)
+        return index, (*path, ("storage_offset", 0))
+    if (
+        isinstance(source, TensorPropertySource)
         and source.prop in (TensorProperty.SIZE, TensorProperty.STRIDE)
         and source.idx is not None
     ):
@@ -116,10 +122,22 @@ def export_specialized_input_facts(
 ) -> SpecializedInputFacts:
     """Guard the literals substituted at binding, including tensor metadata."""
     constants = bound.host_function.constexpr_args if bound.host_function else {}
-    if not bound.env.specialized_vars and not constants:
+    if (
+        not bound.env.specialized_vars
+        and not constants
+        and not bound.env.input_zero_checks
+    ):
         return ()
     indices = {name: i for i, name in enumerate(bound.kernel.signature.parameters)}
     facts: dict[_GuardProjection, tuple[object, ...]] = {}
+    # A guard on the sign leaves all positive values interchangeable.
+    # An exact hl.specialize of the same property below subsumes it.
+    for source, zero in sorted(
+        bound.env.input_zero_checks.items(), key=lambda pair: repr(pair[0])
+    ):
+        path = _export_projection(source, indices)
+        for value_path in _specialized_tensor_paths(tuple(bound.fake_args), path):
+            facts[value_path] = ("is_zero", zero)
     for name, value in constants.items():
         index = indices[name]
         try:
@@ -157,6 +175,10 @@ def export_specialized_input_facts(
     return tuple(facts.items())
 
 
+def _zero_predicates(values: tuple[object, ...]) -> tuple[bool, ...]:
+    return tuple(value == 0 for value in values)
+
+
 def export_runtime_guards(
     bound: BoundKernel, args: tuple[object, ...]
 ) -> tuple[tuple[RuntimeGuard, ...], tuple[object, ...]]:
@@ -167,7 +189,7 @@ def export_runtime_guards(
     pointer address is baked into a key. Opaque/content-dependent classifiers
     cannot be relocated by this exporter and retain runtime AOT support.
     """
-    export_specialized_input_facts(bound, args)
+    facts = export_specialized_input_facts(bound, args)
     indices = {
         name: index for index, name in enumerate(bound.kernel.signature.parameters)
     }
@@ -269,6 +291,21 @@ def export_runtime_guards(
         raise StructuralPolicyError(
             "Standalone inputs changed their bound storage class; rebind before exporting"
         )
+    # Even an exact structural group omits storage offsets. Replay just
+    # the predicates used by this binding, alongside the layout classifiers.
+    zero_paths = tuple(path for path, key in facts if key[0] == "is_zero")
+    if zero_paths:
+        zero_guard: _RuntimeGuardBase = (
+            "input_zero_checks",
+            __name__,
+            _zero_predicates.__qualname__,
+            hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+            "input_zero_checks",
+            (),
+            zero_paths,
+        )
+        plans = (*plans, zero_guard)
+        observed += _export_guard_key(args, (zero_guard,), (_zero_predicates,))
     return plans, observed
 
 
@@ -314,6 +351,9 @@ def _project_input(
             if not isinstance(value, torch.Tensor):
                 return missing
             property_name, dimension = step
+            if property_name == "storage_offset":
+                value = value.storage_offset()
+                continue
             if not -value.ndim <= dimension < value.ndim:
                 return missing
             if property_name == "size":
@@ -346,6 +386,8 @@ def _matches_specialized_input(
         return False
     if isinstance(value, torch.SymInt):
         value = int(value)
+    if expected[0] == "is_zero":
+        return (value == 0) == expected[1]
     try:
         return _standalone_value_key(value) == expected
     except TypeError:

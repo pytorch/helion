@@ -28,6 +28,7 @@ from helion import _compat
 from helion._argument_device import _find_argument_device
 from helion._compiler.backend_registry import get_backend_class
 from helion._compiler.compile_environment import RuntimeInputSpecialization
+from helion._compiler.host_function import HostFunction
 from helion._testing import _get_backend
 from helion._testing import cpu_render_target
 from helion._testing import onlyBackends
@@ -37,6 +38,7 @@ from helion._testing.binding_observation import (
 )
 from helion._testing.binding_observation import scalar_additions as _offset
 from helion._testing.binding_observation import tensor_that_dispatches_its_strides
+from helion._testing.cpu_generated_code import run_on_cpu
 from helion.autotuner import BooleanFragment
 from helion.autotuner import LocalAutotuneCache
 from helion.autotuner.base_search import BaseSearch
@@ -462,6 +464,1202 @@ def test_ordinary_direct_call_does_not_add_a_bind():
         bound = kernel(x)
         with patch.object(kernel, "bind", side_effect=AssertionError("extra bind")):
             assert bound(x) is bound
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("checks eager dispatch on a retained binding")
+def test_direct_call_checks_empty_dimensions_in_scalar_arithmetic():
+    @helion.kernel(static_shapes=False, autotune_effort="none")
+    def ordinary(x):
+        for tile in hl.tile(x.size(0)):
+            x[tile] = 1
+        return x
+
+    @helion.kernel(static_shapes=False, autotune_effort="none")
+    def maximum(x, out):
+        for i in hl.grid(out.size(0)):
+            out[i] = max(x.size(0), 1)
+        return out
+
+    out = torch.empty(3)
+    empty, full = torch.empty(0), torch.empty(4)
+    with (
+        cpu_render_target(),
+        patch.object(BoundKernel, "ensure_config_exists", _compile_observer),
+    ):
+        plain = ordinary(full)
+        assert not plain.env.input_zero_checks
+        if _get_backend() == "triton":
+            # A size used only as a loop bound keeps the inexpensive
+            # direct call and one binding for positive and empty inputs.
+            assert not ordinary._has_specialization_extras
+            assert ordinary(empty) is plain
+
+        positive = maximum.bind((full, out))
+        zero = positive(empty, out)
+        assert zero is not positive
+        assert zero is maximum(empty, out)
+        assert zero(full, out) is positive
+        assert positive(full, out) is positive
+        assert zero(empty, out) is zero
+        with patch.object(maximum, "bind", side_effect=AssertionError("extra bind")):
+            assert zero(empty, out) is zero
+            assert positive(full, out) is positive
+
+
+def _zero_stride(x):
+    return 1 if x.stride(0) == 0 else 0
+
+
+def _zero_offset(x):
+    return 1 if x.storage_offset() == 0 else 0
+
+
+def _both_at_start(x, y):
+    return 1 if x.storage_offset() + y.storage_offset() == 0 else 0
+
+
+def _at_least_one(x):
+    return max(x.size(0), 1)
+
+
+def _positive_stride(x):
+    return max(x.stride(0), 1)
+
+
+def _unbound_stride(x):
+    return max(torch.Tensor.stride(x, 0), 1)
+
+
+def _aten_stride(x):
+    step = torch.ops.aten.sym_stride.int(x, -1)
+    return max(step, 1)
+
+
+def _stride_index(x):
+    stride = x.stride(0)
+    return len(range(stride)) + {0: 5, 1: 7, 2: 9}[stride]
+
+
+def _stride_type(x):
+    return 10 if type(x.stride(0)) is int else 0
+
+
+def _stride_text(x):
+    return 1 if f"{x.stride(0)}" == "1" else 0
+
+
+def _repeat_stride(x, sequence="a"):
+    return 1 if sequence * x.stride(0) == sequence else 0
+
+
+def _forward_stride(x):
+    return x.stride(0)
+
+
+def _positive_step(step):
+    if step == 0:
+        return 1
+    return step
+
+
+def _read_type(value):
+    return 1 if type(value) is int else 0
+
+
+def _inspect_container(value):
+    return 1 if type(value[0]) is int else 0
+
+
+def _inspect_slice(value):
+    return value.stop if type(value.stop) is int else -1
+
+
+def _inspect_record(value):
+    # ClassType uses a dict of the declared fields during type propagation.
+    step = value["a"] if isinstance(value, dict) else value.a
+    return step if type(step) is int else -1
+
+
+class _OtherReceiver:
+    def size(self, n):
+        return 1 if type(n) is int else 0
+
+
+_OTHER_RECEIVER = _OtherReceiver()
+
+
+def _other_receiver(x, probe=_OTHER_RECEIVER):
+    return probe.size(x.stride(0))
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("checks a helper's reads in each unrolled iteration")
+@pytest.mark.parametrize("prop", ["size", "stride"])
+def test_unrolled_helper_zero_guard(prop, tmp_path, monkeypatch):
+    def sizes(xs, out):
+        for i in hl.grid(out.size(0)):
+            for j in hl.static_range(2):
+                out[i, j] = _at_least_one(xs[j])
+        return out
+
+    def strides(xs, out):
+        for i in hl.grid(out.size(0)):
+            for j in hl.static_range(2):
+                out[i, j] = _zero_stride(xs[j])
+        return out
+
+    kernel = helion.kernel(
+        sizes if prop == "size" else strides,
+        static_shapes=False,
+        autotune_effort="none",
+    )
+    x, out = torch.empty(8), torch.empty((2, 2), dtype=torch.int32)
+    zero = torch.empty(0) if prop == "size" else torch.empty(1).expand(8)
+    with cpu_render_target():
+        bindings = {}
+        for y in (torch.empty(8), zero, torch.empty(16)):
+            args = ([x, y], out)
+            bound = kernel.bind(args)
+            if bound not in bindings:
+                bindings[bound] = bound.to_code(bound.config_spec.default_config())
+            actual = run_on_cpu(
+                _get_backend(), bindings[bound], args, tmp_path, monkeypatch
+            )
+            read = _at_least_one if prop == "size" else _zero_stride
+            expected = torch.tensor([read(x), read(y)], dtype=out.dtype).expand_as(out)
+            torch.testing.assert_close(actual, expected)
+        assert len(bindings) == 2
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("checks a helper's compound zero predicate")
+@pytest.mark.parametrize("suppress", [False, True])
+def test_compound_offset_zero_guard(suppress, tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=False, autotune_effort="none")
+    def flags(x, y, out):
+        for i in hl.grid(out.size(0)):
+            out[i] = _both_at_start(x, y)
+        return out
+
+    x, y, out = torch.empty(24), torch.empty(24), torch.empty(3, dtype=torch.int32)
+    with (
+        cpu_render_target(),
+        patch.object(
+            HostFunction,
+            "_suppress_guards_if_profiler_enabled",
+            lambda env: env.shape_env.suppress_guards(),
+        )
+        if suppress
+        else nullcontext(),
+    ):
+        bindings = {}
+        for a, b in ((8, 8), (0, 8), (0, 0), (8, 0), (16, 16)):
+            args = (x[a : a + 8], y[b : b + 8], out)
+            bound = flags.bind(args)
+            if bound not in bindings:
+                bindings[bound] = bound.to_code(bound.config_spec.default_config())
+            actual = run_on_cpu(
+                _get_backend(), bindings[bound], args, tmp_path, monkeypatch
+            )
+            torch.testing.assert_close(actual, torch.full_like(out, int(a + b == 0)))
+        assert len(bindings) == 4
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("checks helper stride arithmetic across layouts")
+def test_helper_reads_runtime_stride(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=False, autotune_effort="none")
+    def strides(x, out, read):
+        n = read(x)
+        for i in hl.grid(out.size(0)):
+            w = x
+            out[i, 0] = _positive_stride(x)
+            out[i, 1] = _positive_stride(w)
+            out[i, 2] = n
+            out[i, 3] = _unbound_stride(x)
+            out[i, 4] = _aten_stride(x)
+            out[i, 5] = _positive_step(_forward_stride(x))
+        return out
+
+    out = torch.empty((2, 6), dtype=torch.int32)
+    with cpu_render_target():
+        bindings = {}
+        for stride in (1, 2, 3, 0):
+            x = torch.empty_strided((8,), (stride,))
+            args = (x, out, _positive_stride)
+            bound = strides.bind(args)
+            if bound not in bindings:
+                bindings[bound] = bound.to_code(bound.config_spec.default_config())
+            actual = run_on_cpu(
+                _get_backend(), bindings[bound], args, tmp_path, monkeypatch
+            )
+            torch.testing.assert_close(actual, torch.full_like(out, max(stride, 1)))
+        if _get_backend() == "triton":
+            assert len(bindings) == 2
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("checks concrete helper indices under guard suppression")
+def test_helper_stride_as_python_index(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=False, autotune_effort="none")
+    def index(x, out):
+        for i in hl.grid(out.size(0)):
+            out[i] = _stride_index(x)
+        return out
+
+    out = torch.empty(2, dtype=torch.int32)
+    with (
+        cpu_render_target(),
+        patch.object(
+            HostFunction,
+            "_suppress_guards_if_profiler_enabled",
+            lambda env: env.shape_env.suppress_guards(),
+        ),
+    ):
+        for stride in (1, 2, 0):
+            x = torch.empty_strided((8,), (stride,))
+            bound = index.bind((x, out))
+            code = bound.to_code(bound.config_spec.default_config())
+            actual = run_on_cpu(_get_backend(), code, (x, out), tmp_path, monkeypatch)
+            torch.testing.assert_close(actual, torch.full_like(out, _stride_index(x)))
+            assert index.bind((x, out)) is bound
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("checks Python observations of a stride and its value")
+def test_helper_stride_type(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=False, autotune_effort="none")
+    def read(x, y, z, w, out):
+        for i in hl.grid(out.size(0)):
+            out[i, 0] = _stride_type(x)
+            out[i, 1] = _stride_text(y)
+            out[i, 2] = _repeat_stride(z)
+            out[i, 3] = _read_type(_forward_stride(w))
+        return out
+
+    # A concrete read of one argument must not mask a symbolic read of
+    # another. Only the formatted stride changes between calls.
+    x, z, w = (torch.empty(8) for _ in range(3))
+    out = torch.empty((2, 4), dtype=torch.int32)
+    with cpu_render_target():
+        for stride in (1, 2, 0):
+            y = torch.empty_strided((8,), (stride,))
+            args = (x, y, z, w, out)
+            bound = read.bind(args)
+            code = bound.to_code(bound.config_spec.default_config())
+            actual = run_on_cpu(_get_backend(), code, args, tmp_path, monkeypatch)
+            expected = torch.tensor(
+                [
+                    _stride_type(x),
+                    _stride_text(y),
+                    _repeat_stride(z),
+                    _read_type(_forward_stride(w)),
+                ],
+                dtype=out.dtype,
+            )
+            torch.testing.assert_close(actual, expected.expand_as(out))
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("checks hidden uses of helper strides")
+def test_helper_stride_handoff(tmp_path, monkeypatch):
+    probe = torch.empty(1)
+    probe.size = lambda n: n if type(n) is int else -1
+
+    def inspect_override(x, probe=probe):
+        return probe.size(x.stride(0))
+
+    @helion.kernel(static_shapes=False, autotune_effort="none")
+    def read(x, y, sliced, probed, records, inspect, out):
+        for i in hl.grid(out.size(0)):
+            out[i, 0] = _inspect_container((_forward_stride(x),))
+            out[i, 1] = _other_receiver(y)
+            out[i, 2] = _inspect_slice(slice(_forward_stride(sliced)))
+            out[i, 3] = inspect(probed)
+            for j in hl.static_range(2):
+                step = _forward_stride(records[j])
+                out[i, 4 + j] = _inspect_record(_DataclassPair(step, None))
+        return out
+
+    # Independent inputs keep a concrete read from hiding a symbolic one.
+    # Only the first record is seen in type propagation.
+    x, y = torch.empty(8), torch.empty(8)
+    records = (torch.empty(8), torch.empty_strided((8,), (4,)))
+    out = torch.empty((2, 6), dtype=torch.int32)
+    with cpu_render_target():
+        for a, b in ((1, 1), (2, 2), (3, 2), (3, 3), (0, 0)):
+            sliced = torch.empty_strided((8,), (a,))
+            probed = torch.empty_strided((8,), (b,))
+            args = (x, y, sliced, probed, records, inspect_override, out)
+            bound = read.bind(args)
+            code = bound.to_code(bound.config_spec.default_config())
+            actual = run_on_cpu(_get_backend(), code, args, tmp_path, monkeypatch)
+            expected = torch.tensor([1, 1, a, b, 1, 4], dtype=out.dtype)
+            torch.testing.assert_close(actual, expected.expand_as(out))
+            assert read.bind(args) is bound
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("checks the origin of a stride from a lifted container")
+def test_helper_stride_in_captured_container(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=False, autotune_effort="none")
+    def read(fn, out):
+        for i in hl.grid(out.size(0)):
+            out[i] = fn()
+        return out
+
+    def capture(xs):
+        return lambda: xs[0].stride(0)
+
+    out = torch.empty(2, dtype=torch.int32)
+    with cpu_render_target():
+        bindings = {}
+        for stride in (1, 2, 3):
+            x = torch.empty_strided((8,), (stride,))
+            args = (capture((x,)), out)
+            bound = read.bind(args)
+            if bound not in bindings:
+                bindings[bound] = bound.to_code(bound.config_spec.default_config())
+            actual = run_on_cpu(
+                _get_backend(), bindings[bound], args, tmp_path, monkeypatch
+            )
+            torch.testing.assert_close(actual, torch.full_like(out, stride))
+        if _get_backend() == "triton":
+            assert len(bindings) == 1
+
+
+def _run_capture(read, args, bindings, tmp_path, monkeypatch):
+    bound = read.bind(args)
+    if bound not in bindings:
+        bindings[bound] = bound.to_code(bound.config_spec.default_config())
+    return run_on_cpu(_get_backend(), bindings[bound], args, tmp_path, monkeypatch)
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("checks the addresses passed to the generated kernel")
+@pytest.mark.parametrize(
+    "use",
+    [
+        "argument",
+        "capture",
+        "both",
+        "host_first",
+        "mixed",
+        "returned",
+        "container",
+        "returned_container",
+    ],
+)
+def test_device_data_in_aliased_capture(use, tmp_path, monkeypatch):
+    def argument(x, fn, out):
+        for i in hl.grid(out.size(0)):
+            out[i] = x[i] + fn()
+        return out
+
+    def capture(x, fn, out):
+        for i in hl.grid(out.size(0)):
+            out[i] = fn(i)
+        return out
+
+    def both(x, fn, out):
+        for i in hl.grid(out.size(0)):
+            out[i] = x[i] - fn(i)
+        return out
+
+    def host_first(x, fn, out):
+        rank = fn(None)
+        for i in hl.grid(out.size(0)):
+            out[i] = fn(i) + rank
+        return out
+
+    def mixed(x, fn, out):
+        for i in hl.grid(out.size(0)):
+            out[i] = fn(x, i)
+        return out
+
+    def returned(x, fn, out):
+        y = fn()
+        for i in hl.grid(out.size(0)):
+            out[i] = y[i]
+        return out
+
+    def returned_container(x, fn, out):
+        pair = fn()
+        for i in hl.grid(out.size(0)):
+            out[i] = x[i] - pair[0][i]
+        return out
+
+    def helper(y):
+        if use == "argument":
+            return lambda: y.ndim
+        if use == "mixed":
+            return lambda t, i: hl.load(t, [i]) - hl.load(y, [i])
+        if use == "returned":
+            return lambda: y
+        if use == "container":
+            pair = (y,)
+            return lambda i: hl.load(pair[0], [i])
+        if use == "returned_container":
+            return lambda: (y,)
+        return lambda i: y.ndim if i is None else hl.load(y, [i])
+
+    functions = {
+        "argument": argument,
+        "capture": capture,
+        "both": both,
+        "host_first": host_first,
+        "mixed": mixed,
+        "returned": returned,
+        "container": both,
+        "returned_container": returned_container,
+    }
+    read = helion.kernel(functions[use], static_shapes=False, autotune_effort="none")
+    storage, out = torch.arange(32, dtype=torch.float32), torch.empty(2)
+    a, b = storage[8:16], storage[16:24]
+    with cpu_render_target():
+        bindings = {}
+        # The first call gives the two paths one fake. Only a load that
+        # could have come from either path needs to key their identity.
+        for x, y in ((a, a), (a, b), (b, a), (b, b)):
+            args = (x, helper(y), out)
+            actual = _run_capture(read, args, bindings, tmp_path, monkeypatch)
+            expected = {
+                "argument": x + y.ndim,
+                "capture": y,
+                "both": x - y,
+                "host_first": y + y.ndim,
+                "mixed": x - y,
+                "returned": y,
+                "container": x - y,
+                "returned_container": x - y,
+            }[use]
+            torch.testing.assert_close(actual, expected[:2])
+        ambiguous = use in ("mixed", "returned", "returned_container")
+        assert len(bindings) == (2 if ambiguous else 1)
+        if use == "container":
+            # The capture's separate operand needs its own runtime stride.
+            other = storage[8:24:2]
+            args = (a, helper(other), out)
+            actual = _run_capture(read, args, bindings, tmp_path, monkeypatch)
+            torch.testing.assert_close(actual, (a - other)[:2])
+            if _get_backend() == "triton":
+                assert len(bindings) == 1
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("checks the container operand passed to the generated kernel")
+@pytest.mark.parametrize("cell_first", [True, False])
+def test_container_input_with_aliased_capture(cell_first, tmp_path, monkeypatch):
+    def early(xs, fn, out):
+        rank = fn()
+        for i in hl.grid(out.size(0)):
+            out[i] = xs[0][i] - xs[1]["x"][0][i] + rank
+        return out
+
+    def late(xs, fn, out):
+        for i in hl.grid(out.size(0)):
+            out[i] = xs[0][i] - xs[1]["x"][0][i] + fn()
+        return out
+
+    def capture(y, z):
+        return lambda: y.ndim + z.ndim
+
+    read = helion.kernel(
+        early if cell_first else late, static_shapes=False, autotune_effort="none"
+    )
+    a, b, out = torch.zeros(8), torch.ones(8), torch.empty(2)
+    with cpu_render_target():
+        bindings = {}
+        # Each cell aliases a different leaf. One path has the cell's
+        # depth, the other is deeper than the cell.
+        for x, y, z in ((a, a, b), (a, b, b), (a, a, a), (b, a, b)):
+            other = b if x is a else a
+            args = ((x, {"x": [other]}), capture(y, z), out)
+            actual = _run_capture(read, args, bindings, tmp_path, monkeypatch)
+            torch.testing.assert_close(actual, (x - other)[:2] + y.ndim + z.ndim)
+        assert len(bindings) == 1
+
+
+_GLOBAL_DATA = torch.arange(8, dtype=torch.float32)
+_GLOBAL_PAIR = ({"x": _GLOBAL_DATA},)
+
+
+def _cell_before_global(fn, out):
+    rank = fn(None)
+    for i in hl.grid(out.size(0)):
+        out[i] = fn(i) - _GLOBAL_DATA[i] + rank
+    return out
+
+
+def _global_before_cell(fn, out):
+    rank = _GLOBAL_DATA.ndim
+    for i in hl.grid(out.size(0)):
+        out[i] = fn(i) + rank
+    return out
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("checks separate device operands for a global and a cell")
+@pytest.mark.parametrize(
+    "use",
+    [
+        "global_first",
+        "cell_first",
+        "nested",
+        "nested_global_first",
+        "mixed",
+        "returned",
+        "returned_first",
+    ],
+)
+def test_global_with_aliased_capture(use, tmp_path, monkeypatch):
+    def nested(fn, out):
+        rank = fn(None)
+        for i in hl.grid(out.size(0)):
+            out[i] = fn(i) - _GLOBAL_PAIR[0]["x"][i] + rank
+        return out
+
+    def nested_global_first(fn, out):
+        rank = _GLOBAL_PAIR[0]["x"].ndim
+        for i in hl.grid(out.size(0)):
+            out[i] = fn(i) - _GLOBAL_PAIR[0]["x"][i] + rank
+        return out
+
+    def returned(fn, out):
+        rank = _GLOBAL_DATA.ndim
+        values = fn()
+        for i in hl.grid(out.size(0)):
+            out[i] = values[0][i] + rank
+        return out
+
+    def returned_first(fn, out):
+        values = fn()
+        for i in hl.grid(out.size(0)):
+            out[i] = values[0][i] - _GLOBAL_DATA[i] + _GLOBAL_DATA.ndim
+        return out
+
+    def capture(y):
+        if use == "global_first":
+            return lambda i: hl.load(y, [i])
+        if use in ("nested", "nested_global_first"):
+            pair = ({"x": y},)
+            return lambda i: (
+                pair[0]["x"].ndim if i is None else hl.load(pair[0]["x"], [i])
+            )
+        if use == "mixed":
+            return lambda i: hl.load(y, [i]) - hl.load(_GLOBAL_DATA, [i])
+        if use in ("returned", "returned_first"):
+            return lambda: (y,)
+        return lambda i: y.ndim if i is None else hl.load(y, [i])
+
+    functions = {
+        "global_first": _global_before_cell,
+        "cell_first": _cell_before_global,
+        "nested": nested,
+        "nested_global_first": nested_global_first,
+        "mixed": _global_before_cell,
+        "returned": returned,
+        "returned_first": returned_first,
+    }
+    read = helion.kernel(functions[use], static_shapes=False, autotune_effort="none")
+    out = torch.empty(2)
+    with cpu_render_target():
+        bindings = {}
+        for y in (_GLOBAL_DATA, torch.full((8,), 3.0), _GLOBAL_DATA):
+            args = (capture(y), out)
+            actual = _run_capture(read, args, bindings, tmp_path, monkeypatch)
+            expected = y if use in ("global_first", "returned") else y - _GLOBAL_DATA
+            torch.testing.assert_close(actual, expected[:2] + y.ndim)
+        ambiguous = use in ("mixed", "returned", "returned_first")
+        assert len(bindings) == (2 if ambiguous else 1)
+        if ambiguous:
+            # Keep the cell fixed while the wrapper reads a new module
+            # attribute. The two tensors still have identical metadata.
+            y = _GLOBAL_DATA
+            args = (capture(y), out)
+            for global_data in (torch.full_like(y, 4), y):
+                monkeypatch.setitem(globals(), "_GLOBAL_DATA", global_data)
+                actual = _run_capture(read, args, bindings, tmp_path, monkeypatch)
+                expected = y if use == "returned" else y - global_data
+                torch.testing.assert_close(actual, expected[:2] + y.ndim)
+            assert len(bindings) == 2
+        else:
+            y = torch.arange(24, dtype=torch.float32)[8::2]
+            actual = _run_capture(
+                read, (capture(y), out), bindings, tmp_path, monkeypatch
+            )
+            expected = y if use == "global_first" else y - _GLOBAL_DATA
+            torch.testing.assert_close(actual, expected[:2] + y.ndim)
+            if _get_backend() == "triton":
+                assert len(bindings) == 1
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("checks strides of a captured view after a global registered its base")
+def test_global_and_cell_view_stride_guard(tmp_path, monkeypatch):
+    def capture(y):
+        return lambda i: int(y[:].stride(0) == 0)
+
+    read = helion.kernel(
+        _global_before_cell, static_shapes=False, autotune_effort="none"
+    )
+    out = torch.empty(2, dtype=torch.int32)
+    expanded = torch.empty(1).expand(8)
+    with cpu_render_target():
+        bindings = {}
+        for y in (_GLOBAL_DATA, expanded, _GLOBAL_DATA):
+            actual = _run_capture(
+                read, (capture(y), out), bindings, tmp_path, monkeypatch
+            )
+            torch.testing.assert_close(
+                actual, torch.full_like(out, 1 + int(y is expanded))
+            )
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("checks zero guards when a global and a cell share a fake")
+@pytest.mark.parametrize("global_first", [True, False])
+@pytest.mark.parametrize("empty_first", [True, False])
+def test_global_and_cell_zero_guard(global_first, empty_first, tmp_path, monkeypatch):
+    def cell_before_global(fn, out):
+        rank = fn(None)
+        for i in hl.grid(out.size(0)):
+            out[i] = fn(i) + rank
+        return out
+
+    def capture(y):
+        if global_first:
+            return lambda i: 1 if y.size(0) == 0 else 0
+        return lambda i: y.ndim if i is None else int(_GLOBAL_PAIR[0]["x"].size(0) == 0)
+
+    read = helion.kernel(
+        _global_before_cell if global_first else cell_before_global,
+        static_shapes=False,
+        autotune_effort="none",
+    )
+    out = torch.empty(2, dtype=torch.int32)
+    empty, full = torch.empty(0), _GLOBAL_DATA
+    first, other = (empty, full) if empty_first else (full, empty)
+    with cpu_render_target():
+        bindings = {}
+        # Change just the path being tested, then change both together.
+        for value, fixed in (
+            (first, first),
+            (other, first),
+            (first, first),
+            (other, other),
+        ):
+            if global_first:
+                monkeypatch.setitem(globals(), "_GLOBAL_DATA", fixed)
+                y = value
+            else:
+                monkeypatch.setitem(_GLOBAL_PAIR[0], "x", value)
+                y = fixed
+            actual = _run_capture(
+                read, (capture(y), out), bindings, tmp_path, monkeypatch
+            )
+            torch.testing.assert_close(
+                actual, torch.full_like(out, 1 + int(value is empty))
+            )
+            if global_first and value is full:
+                # The cell's positive sizes still share a binding.
+                assert read.bind((capture(torch.empty(4)), out)) is read.bind(
+                    (capture(y), out)
+                )
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("checks two global paths sharing a cell's layout")
+def test_cell_with_two_globals(tmp_path, monkeypatch):
+    def capture(y):
+        return lambda i: y.size(0) - _GLOBAL_DATA.size(0) + _GLOBAL_PAIR[0]["x"].ndim
+
+    read = helion.kernel(
+        _global_before_cell, static_shapes=False, autotune_effort="none"
+    )
+    y = _GLOBAL_DATA
+    args = (capture(y), torch.empty(2, dtype=torch.int32))
+    with cpu_render_target():
+        bindings = {}
+        for global_data in (y, torch.empty(4)):
+            monkeypatch.setitem(globals(), "_GLOBAL_DATA", global_data)
+            actual = _run_capture(read, args, bindings, tmp_path, monkeypatch)
+            torch.testing.assert_close(
+                actual, torch.full_like(actual, 2 + y.size(0) - global_data.size(0))
+            )
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("checks the replay of shared layout reads with a global")
+@pytest.mark.parametrize("cell_first", [False, True])
+def test_layout_in_global_and_cell(cell_first, tmp_path, monkeypatch):
+    def capture(y):
+        return lambda i: (
+            y.ndim if i is None else hl.load(y, [i]) + y.size(0) + y.storage_offset()
+        )
+
+    read = helion.kernel(
+        _cell_before_global if cell_first else _global_before_cell,
+        static_shapes=False,
+        autotune_effort="none",
+    )
+    out = torch.empty(2)
+    with cpu_render_target():
+        bindings = {}
+        storage = torch.arange(16, dtype=out.dtype)
+        original = _GLOBAL_DATA
+        for y, global_data in (
+            (original, original),
+            (storage[:8], original),
+            (storage[8:], original),
+            (storage, original),
+            (original, original),
+            (original, storage[4:]),
+        ):
+            monkeypatch.setitem(globals(), "_GLOBAL_DATA", global_data)
+            actual = _run_capture(
+                read, (capture(y), out), bindings, tmp_path, monkeypatch
+            )
+            expected = y[:2] + y.size(0) + y.storage_offset() + 1
+            if cell_first:
+                expected -= global_data[:2]
+            torch.testing.assert_close(actual, expected)
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("checks a global sharing a device operand with a container input")
+def test_global_input_and_cell(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=False, autotune_effort="none")
+    def read(xs, fn, out):
+        rank = fn(None)
+        for i in hl.grid(out.size(0)):
+            out[i] = xs[0][i] - _GLOBAL_DATA[i] + fn(i) + rank
+        return out
+
+    def capture(y):
+        return lambda i: y.ndim if i is None else hl.load(y, [i])
+
+    a, b, out = _GLOBAL_DATA, torch.full((8,), 5.0), torch.empty(2)
+    with cpu_render_target():
+        bindings = {}
+        for x, y in ((a, a), (a, b), (b, a), (b, b), (a, a)):
+            args = ((x,), capture(y), out)
+            actual = _run_capture(read, args, bindings, tmp_path, monkeypatch)
+            torch.testing.assert_close(actual, (x - a + y)[:2] + y.ndim)
+            # Changing the cell alone preserves the original binding.
+            if x is a:
+                assert read.bind(args) is next(iter(bindings))
+        # CuTe can also trace a distinct alignment guard when xs[0]
+        # stops sharing a fake with either of the other two tensors.
+        assert 2 <= len(bindings) <= (3 if _get_backend() == "cute" else 2)
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("checks aliases between captures without an explicit input tensor")
+@pytest.mark.parametrize(
+    "use", ["cells", "container", "helpers", "nested", "passed", "metadata"]
+)
+def test_device_data_shared_between_captures(use, tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=False, autotune_effort="none")
+    def read(fn, out):
+        for i in hl.grid(out.size(0)):
+            out[i] = fn(i)
+        return out
+
+    def helper(a, b):
+        if use == "metadata":
+            return lambda i: a.size(0) - b.size(0)
+        if use == "container":
+            pair = _DataclassPair({"x": [a]}, _NamedPair(b, None))
+            return lambda i: hl.load(pair.a["x"][0], [i]) - hl.load(pair.b.a, [i])
+        if use == "helpers":
+
+            def left(i):
+                return hl.load(a, [i])
+
+            def right(i):
+                return hl.load(b, [i])
+
+            return lambda i: left(i) - right(i)
+        if use in ("nested", "passed"):
+
+            def first(i, other=None):
+                if i is None:
+                    return a.ndim
+                value = hl.load(a, [i])
+                return value if other is None else value - hl.load(other.a, [i])
+
+            def second(fn, i):
+                return fn(i) - hl.load(b, [i])
+
+            def pass_record(fn, i):
+                return fn(i, _DataclassPair(b, None))
+
+            # Lift first before the caller, then reach it from inside
+            # that caller with either one or both paths in scope.
+            if use == "passed":
+                return lambda i: first(None) - 1 + pass_record(first, i)
+            return lambda i: first(None) - 1 + second(first, i)
+        return lambda i: hl.load(a, [i]) - hl.load(b, [i])
+
+    x, y, out = torch.zeros(8), torch.ones(8), torch.empty(2)
+    with cpu_render_target():
+        bindings = {}
+        for a, b in ((x, x), (x, y), (y, x), (y, y)):
+            args = (helper(a, b), out)
+            actual = _run_capture(read, args, bindings, tmp_path, monkeypatch)
+            expected = torch.zeros_like(out) if use == "metadata" else (a - b)[:2]
+            torch.testing.assert_close(actual, expected)
+        assert len(bindings) == (2 if use in ("cells", "container", "passed") else 1)
+        if use == "metadata":
+            # Neither the identity, the offset nor the stride is read.
+            other = torch.empty(32)[8:24:2]
+            assert read.bind((helper(x, other), out)) is next(iter(bindings))
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("checks a returned tensor loaded inside another lifted helper")
+def test_aliased_capture_nested_return(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=False, autotune_effort="none")
+    def read(x, fn, out):
+        for i in hl.grid(out.size(0)):
+            out[i] = x[i] + fn(i)
+        return out
+
+    def helper(a, b):
+        def inner():
+            return _DataclassPair([b], None)
+
+        return lambda i: hl.load(a, [i]) - hl.load(inner().a[0], [i])
+
+    x, y, out = torch.zeros(8), torch.ones(8), torch.empty(2)
+    with cpu_render_target():
+        bindings = {}
+        for a, b in ((x, x), (x, y), (y, x), (y, y)):
+            args = (x, helper(a, b), out)
+            actual = _run_capture(read, args, bindings, tmp_path, monkeypatch)
+            torch.testing.assert_close(actual, (x + a - b)[:2])
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("checks the layout shared by an argument and closure")
+@pytest.mark.parametrize("difference", [True, False])
+def test_helper_offset_in_aliased_capture(difference, tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=False, autotune_effort="none")
+    def read(x, fn, out):
+        for i in hl.grid(out.size(0)):
+            out[i] = fn()
+        return out
+
+    def capture(x, y):
+        if difference:
+            return lambda: x.storage_offset() - y.storage_offset()
+        return lambda: x.storage_offset() + y.storage_offset()
+
+    storage = torch.empty(48)
+    x = storage[8:16]
+    other = storage[16:24]
+    out = torch.empty(2, dtype=torch.int32)
+    with cpu_render_target():
+        for y in (x, other, x):
+            args = (x, capture(x, y), out)
+            bound = read.bind(args)
+            code = bound.to_code(bound.config_spec.default_config())
+            actual = run_on_cpu(_get_backend(), code, args, tmp_path, monkeypatch)
+            torch.testing.assert_close(actual, torch.full_like(out, capture(x, y)()))
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("checks a stride read from a lifted cell")
+@pytest.mark.parametrize("concrete", [False, True])
+def test_helper_concrete_stride_in_aliased_capture(concrete, tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=False, autotune_effort="none")
+    def read(x, fn, out):
+        for i in hl.grid(out.size(0)):
+            out[i] = fn()
+        return out
+
+    def capture(x, y):
+        # Keep x captured so CuTe's input alignment guard has the same sources.
+        if concrete:
+            return lambda: int(x.stride(0)) + int(y.stride(0))
+        return lambda: x.stride(0) + y.stride(0)
+
+    x, out = torch.empty(8), torch.empty(2, dtype=torch.int32)
+    other = torch.empty(16)[::2]
+    with cpu_render_target():
+        bindings = {}
+        pairs = [(x, x), (x, other)]
+        if not concrete:
+            pairs.extend([(other, other), (x, torch.empty(24)[::3])])
+        for a, b in pairs:
+            args = (a, capture(a, b), out)
+            bound = read.bind(args)
+            if bound not in bindings:
+                bindings[bound] = bound.to_code(bound.config_spec.default_config())
+            actual = run_on_cpu(
+                _get_backend(), bindings[bound], args, tmp_path, monkeypatch
+            )
+            torch.testing.assert_close(
+                actual, torch.full_like(out, a.stride(0) + b.stride(0))
+            )
+            assert read.bind((a, capture(a, b), out)) is bound
+        if _get_backend() == "triton":
+            assert len(bindings) == 2
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("checks the dynamic sizes of lifted cells")
+@pytest.mark.parametrize("nested", [False, True])
+def test_helper_size_in_aliased_capture(nested, tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=False, autotune_effort="none")
+    def read(x, fn, out):
+        for i in hl.grid(out.size(0)):
+            out[i] = fn()
+        return out
+
+    def capture(x, y):
+        if nested:
+            pair = (x, y)
+
+            def inner():
+                return pair[0].shape[0] - pair[1].size(0)
+
+            return lambda: inner()
+        return lambda: x.size(0) - y.size(0)
+
+    x = torch.empty(32)[8:16]
+    other = torch.empty(32)
+    out = torch.empty(2, dtype=torch.int32)
+    with (
+        cpu_render_target(),
+        patch.object(
+            HostFunction,
+            "_suppress_guards_if_profiler_enabled",
+            lambda env: env.shape_env.suppress_guards(),
+        ),
+    ):
+        bindings = {}
+        for y in (x, other[16:24], other[:8], other[8:15], other[16:21], x):
+            args = (x, capture(x, y), out)
+            bound = read.bind(args)
+            if bound not in bindings:
+                bindings[bound] = bound.to_code(bound.config_spec.default_config())
+            actual = run_on_cpu(
+                _get_backend(), bindings[bound], args, tmp_path, monkeypatch
+            )
+            torch.testing.assert_close(
+                actual, torch.full_like(out, x.size(0) - y.size(0))
+            )
+            if _get_backend() == "triton" and y.size(0) == x.size(0):
+                assert bound is next(iter(bindings))
+        if _get_backend() == "triton":
+            # One variant for equal sizes and another for unequal sizes.
+            assert len(bindings) == 2
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("checks both comparisons of a captured size")
+@pytest.mark.parametrize("suppress", [False, True])
+@pytest.mark.parametrize("aliased_first", [True, False])
+@pytest.mark.parametrize("divide", [False, True])
+def test_captured_size_zero_and_equality(suppress, aliased_first, divide):
+    @helion.kernel(static_shapes=False, autotune_effort="none")
+    def add_flag(x, fn):
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            out[tile] = x[tile] + fn(x.size(0))
+        return out
+
+    def capture(y):
+        if divide:
+            # The operands can cancel before a comparison sees them.
+            # The cache must also respect Python's short-circuit at zero.
+            def quotient(n):
+                m = y.size(0)
+                return 1 if m != 0 and n // m == 1 else 0
+
+            return quotient
+
+        def flag(n):
+            m = y.size(0)
+            return 1 if m != 0 and m == n else 0
+
+        return flag
+
+    x, other = torch.empty(8), torch.empty(12 if divide else 7)
+    with (
+        cpu_render_target(),
+        patch.object(
+            HostFunction,
+            "_suppress_guards_if_profiler_enabled",
+            lambda env: env.shape_env.suppress_guards(),
+        )
+        if suppress
+        else nullcontext(),
+    ):
+        pair = (x, other) if aliased_first else (other, x)
+        for y in (*pair, torch.empty(8), torch.empty(0), other, x):
+            bound = add_flag.bind((x, capture(y)))
+            assert _offset(bound) == [capture(y)(x.size(0))]
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("checks layout reads after a helper returned a captured alias")
+def test_returned_capture_layout(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=False, autotune_effort="none")
+    def read(x, fn, out):
+        y = fn()
+        for i in hl.grid(out.size(0)):
+            out[i, 0] = y.shape[0] - x.size(0)
+            out[i, 1] = y.storage_offset() - x.storage_offset()
+        return out
+
+    def capture(y):
+        return lambda: y
+
+    x = torch.empty(32)[8:16]
+    other = torch.empty(32)
+    out = torch.empty((2, 2), dtype=torch.int32)
+    with cpu_render_target():
+        bindings = {}
+        for y in (x, other[16:24], other[8:15], other[16:21], x):
+            args = (x, capture(y), out)
+            bound = read.bind(args)
+            if bound not in bindings:
+                bindings[bound] = bound.to_code(bound.config_spec.default_config())
+            actual = run_on_cpu(
+                _get_backend(), bindings[bound], args, tmp_path, monkeypatch
+            )
+            expected = torch.tensor(
+                (y.size(0) - x.size(0), y.storage_offset() - x.storage_offset()),
+                dtype=out.dtype,
+            )
+            torch.testing.assert_close(actual, expected.expand_as(out))
+
+
+def _captured_size_flag(x):
+    return lambda: 1 if x.size(0) == 0 else 0
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("checks a compiled helper's zero guard")
+@pytest.mark.parametrize(
+    "prop",
+    ["stride", "offset", "captured_size", "captured_view_stride", "captured_offset"],
+)
+def test_helper_zero_guard(prop, tmp_path, monkeypatch):
+    def stride(x, out):
+        for i in hl.grid(out.size(0)):
+            out[i] = _zero_stride(x)
+        return out
+
+    def offset(x, out):
+        for i in hl.grid(out.size(0)):
+            out[i] = _zero_offset(x)
+        return out
+
+    def captured(flag, out):
+        for i in hl.grid(out.size(0)):
+            out[i] = flag()
+        return out
+
+    storage = torch.empty(24)
+    if prop == "captured_size":
+        inputs = (torch.empty(4), torch.empty(0), torch.empty(1))
+    elif prop.endswith("stride"):
+        # CuTe also keys unit stride for vectorization. Stay in its class.
+        other = storage[8:] if _get_backend() == "cute" else storage[::2]
+        inputs = (torch.empty(8), torch.empty(1).expand(8), other)
+    else:
+        inputs = (storage[8:16], storage[:8], storage[16:])
+
+    def argument(x):
+        if prop == "captured_size":
+            return _captured_size_flag(x)
+        if prop == "captured_view_stride":
+            return lambda: 1 if torch.ops.aten.sym_stride.int(x[:], 0) == 0 else 0
+        if prop == "captured_offset":
+            return lambda: int(x.storage_offset() == 0)
+        return x
+
+    fn = {"stride": stride, "offset": offset}.get(prop, captured)
+    kernel = helion.kernel(fn, static_shapes=False, autotune_effort="none")
+    out = torch.empty(3, dtype=torch.int32)
+    with (
+        cpu_render_target(),
+        patch.object(
+            HostFunction,
+            "_suppress_guards_if_profiler_enabled",
+            lambda env: env.shape_env.suppress_guards(),
+        )
+        if prop.endswith("offset")
+        else nullcontext(),
+    ):
+        # Exercise both directions of a zero transition.
+        order = (
+            (1, 0) if prop in ("captured_view_stride", "captured_offset") else (0, 1)
+        )
+        bindings = {}
+        for expected in order:
+            value = argument(inputs[expected])
+            bindings[expected] = bound = kernel.bind((value, out))
+            code = bound.to_code(bound.config_spec.default_config())
+            actual = run_on_cpu(
+                _get_backend(), code, (value, out), tmp_path, monkeypatch
+            )
+            torch.testing.assert_close(actual, torch.full_like(out, expected))
+        assert bindings[0] is not bindings[1]
+        assert kernel.bind((argument(inputs[2]), out)) is bindings[0]
+        assert kernel.bind((argument(inputs[1]), out)) is bindings[1]
+        if prop == "captured_size":
+            # An offset or stride change alone does not affect this helper.
+            assert kernel.bind((argument(storage[8:9].expand(4)), out)) is bindings[0]
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("checks the compiled binding selected by a retained call")
+@pytest.mark.parametrize("offset", [False, True])
+def test_nested_capture_zero_guard_when_initially_aliased(offset):
+    @helion.kernel(static_shapes=False, autotune_effort="none")
+    def add_flag(x, flag):
+        out = torch.empty_like(x)
+        for i in hl.tile(x.size(0)):
+            out[i] = x[i] + flag()
+        return out
+
+    def nested(x):
+        if offset:
+
+            def at_start():
+                return int(x.storage_offset() == 0)
+
+            return lambda: at_start()
+
+        def inner():
+            return 1 if torch.ops.aten.sym_size.default(x)[0] == 0 else 0
+
+        return lambda: inner()
+
+    x = torch.empty(24)[16:] if offset else torch.empty(8)
+    zero = torch.empty(8 if offset else 0)
+    with (
+        cpu_render_target(),
+        patch.object(BoundKernel, "ensure_config_exists", _compile_observer),
+    ):
+        # The converter first sees the captured tensor as the argument x.
+        full = add_flag(x, nested(x))
+        assert _offset(full) == [0]
+        assert add_flag(x, nested(torch.empty(16)[8:12])) is full
+        empty = full(x, nested(zero))
+        assert empty is not full
+        assert _offset(empty) == [1]
+        assert add_flag(x, nested(torch.empty_like(zero))) is empty
+        # The unaliased trace can also publish a vector alignment guard.
+        again = empty(x, nested(torch.empty(12)[8:] if offset else torch.empty(4)))
+        assert _offset(again) == [0]
+        assert add_flag(x, nested(x)) is again
 
 
 @helion.kernel(autotune_effort="none")
@@ -3977,6 +5175,144 @@ class _PickedRows(NamedTuple):
     @property
     def __closure__(self):
         return self.fn.__closure__
+
+
+def _zero_size(x):
+    return 1 if x.size(0) == 0 else 0
+
+
+def _rank_stride(x):
+    if x.ndim < 2:
+        return 7
+    return int(x.stride(1))
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("checks prepared calls and the fast dispatch key")
+@pytest.mark.parametrize(
+    "read,case",
+    [
+        (_zero_size, "zero"),
+        (_zero_stride, "zero"),
+        (_stride_index, "stride"),
+        (_stride_index, "shared"),
+        (_rank_stride, "drop_axis"),
+        (_rank_stride, "add_axis"),
+        (_rank_stride, "shared_add_axis"),
+        (_zero_size, "drop_axis"),
+    ],
+)
+def test_callable_record_metadata_dispatch(read, case):
+    """The record's fields match even when its selected cell has changed."""
+
+    @helion.kernel(static_shapes=False, autotune_effort="none")
+    def add(explicit, x, pick, helper):
+        y = pick()
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            out[tile] = x[tile] + helper(y)
+        return out
+
+    explicit = torch.empty(17)
+    if case == "shared_add_axis":
+        rows = (explicit, torch.empty(17, 2))
+    elif case in ("drop_axis", "add_axis"):
+        # A helper's recorded axis can disappear or an axis can appear.
+        # Both inputs are legal, even for a read of size(0) that returns
+        # the same number.
+        rows = (torch.empty(17, 2), torch.empty(17))
+        if case == "add_axis":
+            rows = rows[::-1]
+    else:
+        # A shared first argument makes the cell's stride an alias of explicit's.
+        start = explicit if case == "shared" else torch.empty(17)
+        if read is _zero_size:
+            rows = (start, torch.empty(0))
+        elif read is _zero_stride:
+            rows = (start, torch.empty(1).expand(17))
+        else:
+            rows = (start, torch.empty(34)[::2])
+    # The explicit input can supply the cell's fake tensor without
+    # a device load that would separately guard identity.
+    data = torch.empty_like(explicit)
+    first = (explicit, data, _PickedRows(False, rows), read)
+    second = (explicit, data, _PickedRows(True, rows), read)
+    with (
+        cpu_render_target(),
+        patch.object(BoundKernel, "ensure_config_exists", _compile_observer),
+    ):
+        warm = add(*first)
+        assert _offset(warm) == [read(rows[0])]
+        prepared = add._prepared_call
+        direct = warm._direct_prepared_call
+        assert prepared is not None and prepared.matches(add, first)
+        assert direct is not None and direct.matches(add, first)
+        assert not prepared.matches(add, second)
+        assert not direct.matches(add, second)
+        assert add._fast_dispatch_key(first) != add._fast_dispatch_key(second)
+        expected = [read(rows[1])]
+        assert _offset(add(*second)) == expected
+        assert _offset(warm(*second)) == expected
+        add._prepared_call = None
+        assert _offset(add(*first)) == [read(rows[0])]
+
+
+class _CellMetadata(NamedTuple):
+    second: bool
+    rows: tuple[torch.Tensor, torch.Tensor]
+    read: str
+
+    @property
+    def fn(self):
+        r = self.rows[self.second]
+        if self.read == "shape":
+            return lambda: 1 if 0 in r.shape else 0
+        if self.read == "input":
+            return lambda: 1 if torch.numel(input=r) == 0 else 0
+        if self.read == "ndim":
+            return lambda: r.ndim
+        if self.read == "dim":
+            return lambda: r.dim()
+        if self.read == "stride":
+            return lambda: len(r.stride())
+        return lambda: 1 if r.shape[-1] == 0 else 0
+
+    def __call__(self):
+        return self.fn()
+
+    @property
+    def __closure__(self):
+        return self.fn.__closure__
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("checks cached and direct dispatch")
+@pytest.mark.parametrize("read", ["last", "shape", "ndim", "dim", "stride", "input"])
+def test_callable_record_reads_its_cell_metadata(read):
+    @helion.kernel(static_shapes=False, autotune_effort="none")
+    def add(x, pick):
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            out[tile] = x[tile] + pick()
+        return out
+
+    x = torch.empty(17)
+    if read in ("shape", "stride", "input"):
+        rows = (torch.empty(()), torch.empty(0))
+    else:
+        rows = (torch.empty(17), torch.empty(17, 0))
+    first = (x, _CellMetadata(False, rows, read))
+    second = (x, _CellMetadata(True, rows, read))
+    with (
+        cpu_render_target(),
+        patch.object(BoundKernel, "ensure_config_exists", _compile_observer),
+    ):
+        warm = add(*first)
+        assert _offset(warm) == [first[1]()]
+        assert _offset(add(*second)) == [second[1]()]
+        assert _offset(warm(*second)) == [second[1]()]
+        assert add._fast_dispatch_key(first) != add._fast_dispatch_key(second)
+        assert _offset(add(*first)) == [first[1]()]
 
 
 @onlyBackends(["triton", "cute"])

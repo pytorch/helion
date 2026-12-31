@@ -21,6 +21,8 @@ import sympy
 import torch
 from torch._dispatch.python import enable_python_dispatcher
 from torch._dynamo.convert_frame import compile_lock
+from torch._dynamo.source import TensorProperty
+from torch._dynamo.source import TensorPropertySource
 from torch.utils._pytree import tree_leaves
 
 from .. import exc
@@ -37,6 +39,8 @@ from .ast_read_writes import _TENSOR_METADATA_ATTRIBUTES
 from .ast_read_writes import _carries_a_value
 from .compile_environment import CompileEnvironment
 from .compile_environment import FixedBlockSizeSource
+from .compile_environment import _symint_free_symbols
+from .compile_environment import shape_env_var_hints
 from .compile_environment import warning
 from .fragment_comparison import guard_fragment_comparison
 from .fragment_comparison import guard_fragment_sequence_equality
@@ -79,6 +83,7 @@ from .type_info import _is_size_backed_float
 from .type_info import _register_host_operator_allocation
 from .type_info import _reject_untraced_host_protocol
 from .type_info import _track_host_storage_effects
+from .type_info import storage_offset_receiver
 from .variable_origin import ArgumentOrigin
 from .variable_origin import AttributeOrigin
 from .variable_origin import BuiltinOrigin
@@ -95,6 +100,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Iterator
 
+    from ..language._decorators import APIFunc
     from .host_function import HostFunction
 
     class _VisitMethod(Protocol):
@@ -291,6 +297,18 @@ def _device_loop_has_carried_state(node: ast.For) -> bool:
     return _carries_a_value(cast("list[ast.stmt]", body), {})
 
 
+def _device_loop_function(call: ast.expr) -> APIFunc | None:
+    if (
+        isinstance(call, ast.Call)
+        and isinstance(call.func, ExtendedAST)
+        and isinstance(fn_type := call.func._type_info, CallableType)
+        and is_api_func(fn := fn_type.value)
+        and fn._is_device_loop
+    ):
+        return fn
+    return None
+
+
 def _grid_is_literal_one(call_node: object, fn: object) -> bool:
     """True for a literal ``hl.grid(1)``: a single-program grid the author
     asked for on purpose (Pallas-style sequential stages, test fixtures).
@@ -325,6 +343,7 @@ class TypePropagation(ast.NodeVisitor):
         self.device_loop_count = 0
         self.range_sites: dict[ast.AST, str] = {}
         self.observed_range_sites: set[ast.AST] = set()
+        self.layout_bounds: set[ast.expr] = set()
         self.range_results: dict[int, TypeInfo] = {}
         self.range_shapes: dict[int, SequenceType] = {}
         self.range_symbols: set[sympy.Basic] = set()
@@ -387,6 +406,11 @@ class TypePropagation(ast.NodeVisitor):
                     f"expected TypeInfo, got {type_info!r} from {visitor!r}"
                 )
                 result = node.update_type_info(type_info)
+                if not self.device_loop_depth and (
+                    node._reads_storage_offset or isinstance(result, NumericType)
+                ):
+                    result = self._observe_layout_bound(node, result)
+                    node._type_info = result
                 if (
                     self.range_symbols
                     and not self.device_loop_depth
@@ -404,7 +428,14 @@ class TypePropagation(ast.NodeVisitor):
                     # Preserved Python arithmetic can acquire a fresh symbol.
                     # Carry the operand's observation on the result object.
                     self.range_results[id(result)] = result
-                if node in self.observed_range_sites:
+                if node in self.layout_bounds:
+                    assert isinstance(node, ast.expr)
+                    if isinstance(result, SequenceType) and result.contents_exact:
+                        result = self._runtime_range_sequence(node, result)
+                    else:
+                        result = self._runtime_range_dimension(node, result, None)
+                    node._type_info = result
+                elif node in self.observed_range_sites:
                     if isinstance(result, TensorType):
                         self.range_results[id(result)] = result
                     elif (
@@ -1265,10 +1296,30 @@ class TypePropagation(ast.NodeVisitor):
         base = self._capture_host_read(node)
         origin = base if element is None else GetItemOrigin(base, element)
         env = CompileEnvironment.current()
+        if node in self.layout_bounds and isinstance(raw, torch.SymInt):
+            # Arithmetic over the trace-only reads is unbacked, but its
+            # operands have real hints. Keep that extent for autotuning.
+            hinted = raw.node.expr.xreplace(shape_env_var_hints(env.shape_env))
+            if isinstance(hinted, sympy.Integer):
+                raw = int(hinted)
         scalar = SymIntType(origin, env.create_unbacked_symint(env.size_hint(raw)))
         scalar.populate_symbol_origins(origin)
         self.range_symbols.update(scalar.value._sympy_().free_symbols)
         return scalar
+
+    def _runtime_range_sequence(
+        self, node: ast.expr, sample: SequenceType
+    ) -> SequenceType:
+        # A computed record can supply the whole grid. Read its fields
+        # from the same host result, after checking the rank.
+        self._capture_host_read(node, rank=len(sample.element_types))
+        return SequenceType(
+            self.origin(),
+            tuple(
+                self._runtime_range_dimension(node, item, dim)
+                for dim, item in enumerate(sample.element_types)
+            ),
+        )
 
     def visit_Call(self, node: ast.Call) -> TypeInfo:
         func = self.visit(node.func)
@@ -1496,14 +1547,7 @@ class TypePropagation(ast.NodeVisitor):
                         raise exc.TracedArgNotSupported(
                             "a runtime-selected grid without a fixed rank"
                         )
-                    self._capture_host_read(site, rank=len(sample.element_types))
-                    observed = SequenceType(
-                        self.origin(),
-                        tuple(
-                            self._runtime_range_dimension(site, item, dim)
-                            for dim, item in enumerate(sample.element_types)
-                        ),
-                    )
+                    observed = self._runtime_range_sequence(site, sample)
                     # The grid validator and code generator read the AST
                     # argument's metadata independently of this call.
                     assert isinstance(site, ExtendedAST)
@@ -1549,6 +1593,30 @@ class TypePropagation(ast.NodeVisitor):
             result = self._call_nested_function(func, args, kwargs)  # pyrefly: ignore [bad-argument-type]
         else:
             result = func.propagate_call(tuple(args), kwargs, self.origin())  # pyrefly: ignore [bad-argument-type]
+        if isinstance(result, (SymIntType, SequenceType)) and (
+            isinstance(func, TensorAttributeType)
+            and not func.tensor.origin.is_argument()
+            or isinstance(func, CallableType)
+            and any(
+                isinstance(arg, TensorType) and not arg.origin.is_argument()
+                for arg in (*args, *kwargs.values())
+            )
+        ):
+            self._note_layout_result(result)
+        if (
+            not self.device_loop_depth
+            and isinstance(result, SymIntType)
+            and (
+                isinstance(func, TensorAttributeType)
+                and func.attr() == "storage_offset"
+                or isinstance(func, CallableType)
+                and isinstance(
+                    storage_offset_receiver(func.value, args, kwargs), TensorType
+                )
+            )
+        ):
+            assert isinstance(node, ExtendedAST)
+            node._reads_storage_offset = True
         if not self.device_loop_depth and isinstance(result, TensorType):
             kind, native = self._host_callee_kind(node.func)
             owners = self._selected_call_owners(node, kind)
@@ -1659,6 +1727,56 @@ class TypePropagation(ast.NodeVisitor):
                     result = self._runtime_range_dimension(node, result, None)
         return result  # pyrefly: ignore [bad-return]
 
+    @staticmethod
+    def _note_layout_result(result: TypeInfo) -> None:
+        # A helper can return a captured tensor for the caller to
+        # inspect. The read then happens outside the helper's mode.
+        env = CompileEnvironment.current()
+        if env.has_closure_aliases:
+            items = (
+                result.element_types if isinstance(result, SequenceType) else (result,)
+            )
+            for item in items:
+                if isinstance(item, SymIntType):
+                    env.helper_layout_reads.update(
+                        _symint_free_symbols(item.value, original=True)
+                    )
+
+    def _observe_layout_bound(self, node: ExtendedAST, result: TypeInfo) -> TypeInfo:
+        active = ExtendedAST.current()
+        root = active[0]
+        if not isinstance(root, ast.For) or _device_loop_function(root.iter) is None:
+            return result
+        env = CompileEnvironment.current()
+        if not node._reads_storage_offset:
+            # An earlier host statement may have read the offset. Its
+            # symbol still identifies the input up to the Python decision.
+            if not isinstance(result, NumericType) or not any(
+                isinstance(source, TensorPropertySource)
+                and source.prop is TensorProperty.STORAGE_OFFSET
+                for symbol in result.to_sympy().free_symbols
+                if isinstance(symbol, sympy.Symbol)
+                for source in env.shape_env.var_to_sources.get(symbol, ())
+            ):
+                return result
+        # Name the complete coordinate, evaluated once by the host, even
+        # when int() folded a decision or one arm was skipped.
+        for site in active[2:]:  # past the for statement and its loop call
+            if isinstance(site, ast.expr) and not isinstance(
+                site, (ast.Tuple, ast.List)
+            ):
+                self.layout_bounds.add(site)
+                if node is not site and isinstance(result, SymIntType):
+                    # A conversion in the header must not specialize the
+                    # offset of a later device read to the trace's value.
+                    sample = env.create_unbacked_symint(env.size_hint(result.value))
+                    symbol = sample.node.expr
+                    assert isinstance(symbol, sympy.Symbol)
+                    env.layout_read_exprs[symbol] = result.to_sympy()
+                    return SymIntType(result.origin, sample)
+                break
+        return result
+
     def _call_nested_function(
         self,
         func: NestedFunctionType,
@@ -1707,7 +1825,22 @@ class TypePropagation(ast.NodeVisitor):
         try:
             truth = test.truth_value()
         except NotImplementedError:
-            return self.visit(node.body).merge(self.visit(node.orelse))
+            body = self.visit(node.body)
+            other = self.visit(node.orelse)
+            result = body.merge(other)
+            if (
+                not self.device_loop_depth
+                and isinstance(result, SymIntType)
+                and isinstance(test, NumericType)
+                and any(site in self.layout_bounds for site in ExtendedAST.current())
+            ):
+                # The host supplies the actual bound. Use the selected arm
+                # as its sample instead of the merge's placeholder hint.
+                hints = shape_env_var_hints(CompileEnvironment.current().shape_env)
+                hint = test.to_sympy().xreplace(hints)
+                if not hint.free_symbols:
+                    return body if bool(hint) else other
+            return result
         # Registration order determines the positions in saved configs.
         if truth:
             body = self.visit(node.body)
@@ -1720,6 +1853,12 @@ class TypePropagation(ast.NodeVisitor):
         value = self.visit(node.value)
         origin = AttributeOrigin(value.origin, node.attr)
         result = value.propagate_attribute(node.attr, origin)
+        if (
+            node.attr == "shape"
+            and isinstance(value, TensorType)
+            and not value.origin.is_argument()
+        ):
+            self._note_layout_result(result)
         if (
             not self.device_loop_depth
             and node.attr == "shape"
@@ -2834,19 +2973,15 @@ class TypePropagation(ast.NodeVisitor):
         if iter_type.iterates_nothing():
             return self._loop_without_steps(node)
         self._assign(node.target, iter_type.propagate_iter(self.origin()))
-        device_loop = (
-            isinstance(call_node := node.iter, ast.Call)
-            and isinstance(fn_node := call_node.func, ExtendedAST)
-            and isinstance(fn_type := fn_node._type_info, CallableType)
-            and is_api_func(fn := fn_type.value)
-            and fn._is_device_loop
-        )
+        call_node = node.iter
+        fn = _device_loop_function(call_node)
+        device_loop = fn is not None
 
         assert isinstance(node, ExtendedAST)
         node._loop_type = (
             LoopType.HOST if self.device_loop_depth == 0 else LoopType.DEVICE
         )
-        if device_loop:
+        if fn is not None:
             if node.orelse:
                 raise exc.DeviceLoopElseBlock(fn.__qualname__)
 

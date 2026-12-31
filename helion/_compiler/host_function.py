@@ -454,6 +454,17 @@ class CompilerState:
     tensor_to_origin: dict[torch.Tensor, Origin] = dataclasses.field(
         default_factory=dict
     )
+    # The live host names of input tensors, independent of whether a
+    # closure sharing one of the fakes is lifted before or after them.
+    input_layout_origins: dict[torch.Tensor, Origin] = dataclasses.field(
+        default_factory=dict
+    )
+    # Data operands in the active lifted function whose fake is shared
+    # with another input path. Only the FX tracer needs a distinct object.
+    capture_operand: Callable[[torch.Tensor], torch.Tensor] | None = None
+    pending_capture_guards: dict[torch.Tensor, list[Origin]] = dataclasses.field(
+        default_factory=dict
+    )
     global_imports: dict[str, GlobalImport] = dataclasses.field(default_factory=dict)
     rank_check: str | None = None
     selected_results: set[str] = dataclasses.field(default_factory=set)
@@ -874,9 +885,17 @@ class HostFunction:
             index += 1
         return f"_global_source{index}"
 
-    def register_fake(self, obj: object, origin: Origin) -> object:
-        value = CompileEnvironment.current().to_fake(obj, origin)
-        if isinstance(value, torch.Tensor):
+    def register_fake(
+        self,
+        obj: object,
+        origin: Origin,
+        *,
+        captures: dict[torch.Tensor, list[Origin]] | None = None,
+    ) -> object:
+        value = CompileEnvironment.current().to_fake(obj, origin, captures=captures)
+        # to_fake names lifted tensors at the leaf, so a tensor and
+        # the same tensor inside a container follow the same rule.
+        if isinstance(value, torch.Tensor) and not origin.needs_rename():
             self.tensor_to_origin[value] = origin
         elif isinstance(value, (torch.SymInt, torch.SymFloat, torch.SymBool)):
             self.expr_to_origin[value._sympy_()] = SymbolOrigin(origin)

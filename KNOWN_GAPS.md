@@ -151,11 +151,12 @@ inputs with two seeds, six element layouts and three loop layouts.
      tensor, laid out anew, and so is the copy that `b = a` makes of a
      value of device code. A read through a name that the kernel's
      source binds once, to a name that it binds at most once, is asked
-     of the tensor (`w.stride(0)`, `w.is_contiguous()`, `w is y`,
+     of the tensor (`w.stride(0)`, `w.storage_offset()`, `w.is_contiguous()`, `w is y`,
      `id(w)`, `torch.Tensor.stride(w, 0)`, `getattr(w, "stride")`), in
      the body of an inner loop and in the arm of a branch as well, which
-     the tracer hands a copy of each value bound outside. These reads
-     stay on a copy:
+     the tracer hands a copy of each value bound outside. With dynamic
+     shapes this also covers a Python helper's direct read of an input's
+     stride or storage offset through such a name. These cases remain:
      - through a name with a second binding, or assigned from one. With
        `a = x[tile]`, `o = x[tile] + 1`, `w = a` and then
        `for _ in hl.grid(2): if x[0] > 100: w = o` (never taken),
@@ -163,32 +164,32 @@ inputs with two seeds, six element layouts and three loop layouts.
        `for _ in hl.grid(2):` the body `if w is a: ...` followed by
        `w = o` takes the else arm on both trips, where eager takes the
        true arm on the first.
-     - in a Python function of the kernel's module called with the name
-       (`def first_stride(t): return t.stride(0)`, then
-       `out[tile] = x[tile] + first_stride(w)` with `w = y`), and of a
-       view of the name (`w.t().stride(0)`): with every second element
-       of a tensor as `y`, each adds 1 where eager adds 2, 8 of 8
-       elements, and is right with `y` in place of `w`.
-     - `w.storage_offset()` is 0 whatever the tensor's offset: with
-       `y = torch.arange(10.0)[2:]` the kernel adds 0 where eager adds
-       2, and it is right for a tensor that starts its storage. With
-       static shapes that is the tensor's own read: the code computes
-       with the constant 0 whatever view a call passes, in the loop and
-       in a host statement alike. Without static shapes the tensor's
-       own read in the loop does not bind (`InductorLoweringError`, "no
-       origin found") and a host statement is right. Of 590 cells that
-       read the tensor's own offset in 59 ways (5 inputs, both shape
-       modes), 190 are right, 224 wrong and 176 raise at `main`
-       9f249f95a, with Triton's code in its CPU interpreter and CuTe's
-       on a CPU model of its threads.
-     Run in Triton's CPU interpreter, on CuTe's thread simulator and
-     under pallas-interpret, with static shapes and without (the view
-     with static shapes).
+     - With static shapes, a Python function of the kernel's module
+       called with the name (`def first_stride(t): return t.stride(0)`,
+       then `out[tile] = x[tile] + first_stride(w)` with `w = y`), and
+       a view of the name (`w.t().stride(0)`), read the copy's stride.
+       With every second element of a tensor as `y`, each adds 1 where
+       eager adds 2, 8 of 8 elements. With `y` in place of `w` that
+       static binding is right. The offset is 0 even for `y` itself
+       (`tensor-storage-property-taken-at-trace-time`). Checked in
+       Triton's CPU interpreter, on CuTe's thread simulator and under
+       pallas-interpret.
+     - With dynamic shapes, a view **made inside a Python helper** can
+       keep a literal stride even when the helper gets the input itself.
+       With `def step(t): return t[:].stride(0)` or
+       `def step(t): return t.t().stride(0)`, a grid loop storing
+       `step(y)` or `step(w)` after `w = y` emits a store of 1 for
+       `y = torch.arange(32)[4:12]`. The binding serves
+       `torch.arange(32)[:16:2]` too, where Python returns 2. Rendered
+       on CPU with Triton at `origin/main` 5dee2072f and here. Calling
+       `first_stride` directly on either name now reads the runtime stride.
 - Since: on `main` when this entry was added.
 - Why deferred: A general fix needs to merge bindings across control
-  flow and separate runtime metadata from trace-time constants. A
-  per-call offset prototype broke valid kernels that use the offset
-  for specialization, block sizes or control flow.
+  flow and separate runtime metadata from trace-time constants. A helper
+  can make arbitrary views. Their storage identifies possible owners,
+  but recovering the stride expression needs the view operations and
+  their axes. Keying every owner's entire layout would lose reuse even
+  for a helper testing a single stride for zero.
 - Pinned by: `test/test_unloaded_host_tensors.py::test_a_rebound_item_of_a_host_list_still_keeps_its_first_tensor`
   (form 3 with the branch, in Triton's CPU interpreter),
   `test/test_unloaded_host_tensors.py::test_a_copy_that_only_a_dropped_prefetch_takes_has_an_entry`
@@ -1374,9 +1375,13 @@ inputs with two seeds, six element layouts and three loop layouts.
   `picked = a if x.storage_offset() else b` beside a load of `a`.
   See `test_lane_chosen_store_beside_a_host_selection_is_refused`.
 
-  With dynamic shapes, reading a symbolic offset before the loop can
-  use the current offset. In a loop or subscript it can raise
-  `InductorLoweringError`. On `c79d6ed4f` with PyTorch
+  With dynamic shapes, direct input reads now use the current symbolic
+  offset before the loop, in its header and in its body, including for
+  rank-zero views. Reading a derived view in a device helper can still
+  raise `InductorLoweringError` (a helper returning
+  `x[1].storage_offset()` in a grid store, Triton CPU render on
+  `origin/main` 5dee2072f and here, lowering `aten.select.int`).
+  On `c79d6ed4f` with PyTorch
   `2.17.0.dev20261212+cu132` on GB300, tracing at zero also folded a
   later offset of 2 to zero before the loop. This predates `4a2ded57a`.
   `test_dynamic_shapes_compute_with_the_calls_storage_offset` now expects
@@ -1410,36 +1415,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   and the refusal of a dense matrix's contiguity under a dynamic capture,
   by `test_a_dynamic_capture_refuses_a_dense_matrixs_contiguity` of that
   module; none for the data pointer and for the 16 second calls.
-
-## dynamic-storage-offset-symbol-assumed-positive
-
-- Area: dynamic-shape tracing, every backend, the storage offset symbol on
-  PyTorch 2.15 and earlier (without pytorch/pytorch#208616). Measured in
-  PyTorch's fakeification only. The effect on CuTe's
-  `bf16_kv_attention._input_offsets_free` proof is inferred, not run.
-- What is wrong: With `static_shapes=False` the ShapeEnv keeps 0 symbolic
-  (`specialize_zero_one=False`), and fakeification creates the offset
-  symbol with the default `positive=True`. For a tensor at offset 0, a
-  comparison of its offset with 0 folds to False without a guard.
-
-  ```python
-  env = ShapeEnv(specialize_zero_one=False)
-  mode = FakeTensorMode(shape_env=env)
-  t = torch.zeros(4, 3, 2, 80, dtype=torch.uint8)  # at offset 0
-  f = mode.fake_tensor_converter.from_real_tensor(mode, t, shape_env=env, source=LocalSource("k"))
-  bool(f.storage_offset() == 0)  # False, and env.guards stays empty
-  ```
-
-  The result is False with `env.guards` empty, run on CPU with PyTorch
-  2.15. A host branch on `x.storage_offset() == 0` takes the nonzero arm,
-  and readers of the guards see none. With #208616 (nightlies from
-  2026-12-11) the same offset traces as the constant 0.
-- Since: on `main` when this entry was added.
-- Why deferred: The symbol is created inside PyTorch's
-  `_create_symbolic_sizes_strides_storage_offset`, with no positivity
-  argument. Helion would have to recreate every dynamic input's offset
-  symbol, which changes the guards and keys of every dynamic binding.
-- Pinned by: none.
 
 ## python-number-taken-at-a-hint
 
@@ -4449,32 +4424,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   integer wrapping, a nested reader and a padded sum on Triton.
   `test_where_rounds_scalar_before_widening` covers Pallas. None for
   the remaining arithmetic reader.
-
-## dynamic-size-of-zero-declared-positive
-
-- Area: device code reading a tensor's size or stride with
-  `static_shapes=False`, every backend, through sympy assumptions.
-- What is wrong: `ShapeEnv` declares sizes and strides `positive`, yet
-  Helion keeps a size of 0 symbolic, so sympy folds `Max(s, 1)` to `s`.
-
-  ```python
-  for i in hl.grid(out.size(0)):
-      out[i] = max(x.size(0), 1)
-  ```
-
-  Bound with 4 elements and called with an empty `x`, it stores 0 for
-  Python's 1, in Triton's CPU interpreter and in CuTe's code on a CPU
-  thread model (measured at a5e5b3a09). Other extrema, comparisons such
-  as `x.size(0) > 0`, and `(x.size(0) - 1) % 3` are wrong at 0 in the
-  same way. Binding at a first call with 0 elements can fail in the
-  trace (`int(sym)=1 != hint=0`) for `min(x.size(0), 1)`.
-- Since: on `main` when the entry was added.
-- Why deferred: nonnegative symbols or a separate static key for 0 change
-  code or dispatch of every kernel without static shapes, and need a
-  census and timings. Keeping extrema unfolded in
-  `compute_symbolic_min_max` made `3 ** min(x.size(0), 1)` refused and
-  `min(65536 * x.size(0), 1)` wrong at 65536 on Triton.
-- Pinned by: none.
 
 ## triton-function-of-a-constant-fill-is-the-compilers
 
@@ -7644,38 +7593,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   `test_a_shifted_tiles_index_times_a_tile_is_computed_in_int64` the
   index with a tile.
 
-## dynamic-shapes-empty-input-reshape-fails-to-bind
-
-- Area: wrapper tracing with `static_shapes=False`, every backend.
-- What is wrong: a kernel whose wrapper reshapes an input through a product
-  of its sizes fails to bind when the call that is traced has a zero extent
-  in that input:
-
-      @helion.kernel(static_shapes=False)
-      def copy_rows(w3):
-          w = w3.view(w3.size(0) * w3.size(1), w3.size(2))
-          out = torch.empty_like(w)
-          for tile in hl.tile(w.size()):
-              out[tile] = w[tile]
-          return out
-
-  `copy_rows.bind((torch.empty(0, 2, 64),))` raises `TorchOpTracingError:
-  AssertionError: 2 not in VR[1, 1]`, from a range that PyTorch's `ShapeEnv`
-  refines for a guard of the reshape, and `(3, 0, 64)` raises
-  `TorchOpTracingError: ZeroDivisionError: integer modulo by zero`, in
-  `torch._refs._reshape_view_helper_core_alg`. `(3, 2, 64)` and `(0, 1, 64)`
-  bind, and so does every one of them with `static_shapes=True`. Eager
-  PyTorch reshapes all of them. A call with `(0, 2, 64)` after one with
-  `(16, 2, 64)` is traced again and raises the same error. Measured on
-  `main` at `dfd3c9cfa` with PyTorch 2.15.0: the binds on CPU and the two
-  calls on a B200, with the Triton and the CuTe backend.
-- Since: on `main` when the entry was added.
-- Why deferred: dynamic shapes trace a zero size as a symbol, which
-  PyTorch's symbolic reshape takes for positive. Making zero extents static
-  changes what every backend's binding is keyed on and which calls it
-  serves.
-- Pinned by: none.
-
 ## aot-export-serves-other-input-classes
 
 - Area: AOT standalone export in compile mode (`HELION_AOT_MODE=compile`),
@@ -7684,13 +7601,13 @@ inputs with two seeds, six element layouts and three loop layouts.
   process under another default dtype, on every backend.
 - What is wrong: a dynamic export without a structural policy holds the
   code of one binding, the one whose compile-mode call exported last, and
-  sends every call to it. Its dispatcher checks the index width and the
-  values of `hl.specialize` and `hl.constexpr` inputs; among several stored
-  configs the heuristic's key picks one. It checks nothing else that the
-  runtime keys a binding on: no runtime input specialization
-  (`CompileEnvironment.runtime_input_specializations`, CuTe's packet
-  residues `cute_persistent_vec_alignment_matrix_v4` among them), no size
-  guard fact (`BoundKernel._guarded_input_facts`), no dtype and no rank.
+  sends every admitted call to it. Its dispatcher checks the index width,
+  the values of `hl.specialize` and `hl.constexpr` inputs and the zero
+  predicates of scalar expressions (`CompileEnvironment.input_zero_checks`).
+  Among several stored configs the heuristic's key picks one. It misses
+  runtime input specializations (`CompileEnvironment.runtime_input_specializations`,
+  including CuTe's `cute_persistent_vec_alignment_matrix_v4` packet residues),
+  other size guard facts (`BoundKernel._guarded_input_facts`), dtype and rank.
   The code is the binding's own, generated with its dispatch guards taken
   as enforced, so it holds for the class of the exporting call alone.
 
@@ -7777,7 +7694,8 @@ inputs with two seeds, six element layouts and three loop layouts.
   Under a structural policy the export keeps a variant for each class of
   the runtime input specializations and raises `ValueError` ("No standalone
   variant") for the unaligned view and for the `[64, 61]` input. It keeps
-  none for a size guard fact: `add_one` exported at `[1, 64]` with the CuTe
+  the scalar zero predicates but misses other size guard facts.
+  `add_one` exported at `[1, 64]` with the CuTe
   backend launches the kernel of `[1, 64]` for a `[9, 64]` input (recorded
   on CPU). The two inputs are two bindings with one variant key and other
   code, so a compile-mode call of the second into the same file stops with
@@ -7800,7 +7718,8 @@ inputs with two seeds, six element layouts and three loop layouts.
   and `test_dynamic_standalone_still_accepts_pointer_config` in
   `test/test_aot_autotuning.py` hold the design (the binding that exports
   last writes the file, which serves the calls of other shapes), and
-  `test_dynamic_standalone_checks_baked_inputs` its two checks.
+  `test_dynamic_standalone_checks_baked_inputs` and
+  `test_dynamic_standalone_checks_zero_predicates` its input checks.
 
 ## cute-pair-lane-math-in-an-unversioned-aot-export
 
@@ -7900,15 +7819,18 @@ inputs with two seeds, six element layouts and three loop layouts.
   the `!= 1` guards that code generation records, every tensor size of a
   static-shape binding, and a value that the kernel `hl.specialize`s. It
   does not hold a guard that only bounds a size of a dynamic-shape binding.
-  With either setting of `static_shapes` it holds a plain number argument by
-  its type alone, and neither a number that the wrapper reads from a
-  tensor's data (the trace takes that one at its hint) nor the storage
-  offset of an input (a static-shape trace reads 0 for it, whatever the
-  input's). A tensor that the wrapper sizes by `min(driver.size(0), 64)`
+  A dynamic binding checks the zero predicates of scalar expressions on
+  sizes, strides and storage offsets. For a helper that reads a stride
+  of a view it creates, the zero checks on input strides can miss a
+  change of positive stride (form 5 of `host-tensor-under-a-device-name`).
+  A static trace still reads 0 for
+  every input's storage offset. Both key a plain number argument by type
+  alone and omit numbers the wrapper reads from tensor data.
+  A tensor that the wrapper sizes by `min(driver.size(0), 64)`
   is traced, for a driver of 128 elements, with the literal extent 64
-  under the guard `driver.size(0) > 64`. A call that fails the guard gets
-  the same binding and runs code that was generated for 64 elements on a
-  tensor that the wrapper makes shorter, or empty:
+  under the guard `driver.size(0) > 64`. A smaller positive driver can
+  get the same binding and run code generated for 64 elements on a
+  shorter tensor.
 
   ```python
   CONFIG = helion.Config(
@@ -7935,15 +7857,16 @@ inputs with two seeds, six element layouts and three loop layouts.
   ```
 
   `flags` holds eight int32 zeros, so every load is masked off and the
-  program is valid for a table of any length. After a call with an fp32
-  driver of 128 elements, a call with a driver of 0 elements is served by
-  the same binding and stops with `CUDA error: an illegal memory access was
+  program is valid for a table of any length. In the original reproducer,
+  after a call with an fp32 driver of 128 elements, a call with a driver
+  of 0 elements used the same binding and stopped with
+  `CUDA error: an illegal memory access was
   encountered`: the kernel loads the table in packets of four elements, a
   packet whose mask fails reads the table's first elements, and the table
   has none. A driver of 8 elements returns zeros. Measured on `main` at
-  `a3a16f6c4` on a B200 with PyTorch 2.15.0. On CPU the only guard of the
-  trace on an input size is that inequality, and drivers of 0, 8, 16, 64
-  and 256 elements bind to the binding of 128.
+  `a3a16f6c4` on a B200 with PyTorch 2.15.0. On CPU, drivers of 8, 16,
+  64 and 256 elements still share the binding of 128. A driver of 0
+  now gets a separate binding whose code omits the packet load.
 
   With `static_shapes=True` each length of the driver has a binding of its
   own, and the program fails the same way where the number is no tensor
@@ -11586,8 +11509,11 @@ inputs with two seeds, six element layouts and three loop layouts.
   and rank at the bind: the CuTe backend keys it on its dtype, its
   alignment and its shape, or its rank where the kernel's shapes are
   dynamic (`memory_ops.register_captured_tma_alignment_specialization`).
-  A row vector, and a capture of any kernel without that specialization,
-  is not keyed. Measured on `main` at `377b8f28`.
+  A row vector's dtype, and a captured dtype without that specialization,
+  still need a key. Measured on `main` at `377b8f28`. Zero-size,
+  zero-stride and concrete helper-stride guards now replay a callable
+  record's selected cell on prepared and cached calls. They do not
+  establish the dtype of that cell.
 - Since: on `main` when the entry was added.
 - Why deferred: the fix keys what a record's `__closure__` returns in the
   base key, the fast key and the prepared guard, as a function's cells

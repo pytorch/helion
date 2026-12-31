@@ -23,6 +23,9 @@ from typing import TYPE_CHECKING
 from typing import cast
 
 import torch
+from torch._prims_common import compute_required_storage_length
+
+from .._compiler.output_header import SOURCE_MODULE
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -34,8 +37,8 @@ def run_scalar_threads(source: str, inputs: tuple[object, ...]) -> object:
     thread."""
 
     class Pointer:
-        def __init__(self, tensor: torch.Tensor, offset: int = 0) -> None:
-            self.flat, self.offset = tensor.view(-1), offset
+        def __init__(self, flat: torch.Tensor, offset: int = 0) -> None:
+            self.flat, self.offset = flat, offset
 
         def __add__(self, offset: int) -> Pointer:
             return Pointer(self.flat, self.offset + int(offset))
@@ -46,6 +49,16 @@ def run_scalar_threads(source: str, inputs: tuple[object, ...]) -> object:
         def store(self, value: float) -> None:
             self.flat[self.offset] = value
 
+    def tensor_arg(tensor: torch.Tensor) -> SimpleNamespace:
+        # Generated offsets already include the layout strides. Address
+        # storage in unit steps from the view's own first element.
+        strides = tensor.stride()
+        span = compute_required_storage_length(tensor.shape, strides, 0)
+        return SimpleNamespace(
+            iterator=Pointer(tensor.as_strided((span,), (1,))),
+            layout=SimpleNamespace(stride=strides),
+        )
+
     current: dict[str, tuple[int, ...]] = {"block": (0, 0, 0), "thread": (0, 0, 0)}
 
     def launcher(
@@ -55,12 +68,7 @@ def run_scalar_threads(source: str, inputs: tuple[object, ...]) -> object:
         block: tuple[int, int, int],
     ) -> None:
         tensors = [
-            SimpleNamespace(
-                iterator=Pointer(arg), layout=SimpleNamespace(stride=arg.stride())
-            )
-            if isinstance(arg, torch.Tensor)
-            else arg
-            for arg in args
+            tensor_arg(arg) if isinstance(arg, torch.Tensor) else arg for arg in args
         ]
         for cta in itertools.product(*(range(size) for size in grid)):
             current["block"] = (*cta, 0, 0)[:3]
@@ -69,8 +77,14 @@ def run_scalar_threads(source: str, inputs: tuple[object, ...]) -> object:
                 kernel(*tensors)
 
     tree = ast.parse(source)
+    # The stand-ins replace the DSL imports. A global tensor is read
+    # from the kernel's actual source module by the generated wrapper.
     tree.body = [
-        node for node in tree.body if not isinstance(node, (ast.Import, ast.ImportFrom))
+        node
+        for node in tree.body
+        if not isinstance(node, (ast.Import, ast.ImportFrom))
+        or isinstance(node, ast.Import)
+        and any(name.asname == SOURCE_MODULE for name in node.names)
     ]
     scope: dict[str, object] = {
         "torch": torch,
@@ -85,6 +99,7 @@ def run_scalar_threads(source: str, inputs: tuple[object, ...]) -> object:
         ),
         "_default_cute_launcher": launcher,
         "_cute_join_cast": lambda value, like, exact=False: value,
+        "_cute_python_mod": operator.mod,
     }
     exec(compile(tree, "<generated CuTe>", "exec"), scope)
     wrapper = next(

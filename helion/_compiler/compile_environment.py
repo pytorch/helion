@@ -20,11 +20,13 @@ import warnings
 import weakref
 
 import sympy
+from sympy.core.relational import Relational
 import torch
 from torch import SymInt
 from torch._dynamo.source import AttrSource
 from torch._dynamo.source import EphemeralSource
 from torch._dynamo.source import GetItemSource
+from torch._dynamo.source import GlobalSource
 from torch._dynamo.source import LocalSource
 from torch._dynamo.source import TensorProperty
 from torch._dynamo.source import TensorPropertySource
@@ -303,8 +305,8 @@ def _is_captured_tensor_input_source(source: Source) -> bool:
     ``lift_closures`` reads the cell on every call, so the generated code
     takes the tensor as an input, but it is no input source
     (``_is_supported_tensor_input_source``): the callable's key pins the
-    cell's type, dtype, shape and strides, and nothing replays shape guards
-    or alias facts through it.  A runtime input specialization may name the
+    cell's type, dtype, shape and strides for ordinary functions. Guards
+    that depend on a cell can read it explicitly. A specialization may name the
     cell to key a fact those pins leave open (the pointer residue of a
     TensorMap operand): its extractor reads the cell from the call's
     arguments, as the generated host code does.
@@ -317,20 +319,26 @@ def _is_captured_tensor_input_source(source: Source) -> bool:
     return type(cell.index) is int and _is_supported_tensor_input_source(cell.base.base)
 
 
-def _is_supported_tensor_input_source(source: Source) -> bool:
+def _is_supported_tensor_input_source(
+    source: Source, *, allow_closures: bool = False
+) -> bool:
     if isinstance(source, LocalSource):
         return True
     if isinstance(source, AttrSource):
-        # Captures retain their external specialization policy
-        # (``_is_captured_tensor_input_source``).
-        if _is_closure_cell_source(source):
+        # A guard on zero or on a helper's concrete stride can replay
+        # the cell on the original arguments. Other proofs exclude it.
+        if not allow_closures and _is_closure_cell_source(source):
             return False
-        return _is_supported_tensor_input_source(source.base)
+        return _is_supported_tensor_input_source(
+            source.base, allow_closures=allow_closures
+        )
     if isinstance(source, GetItemSource):
         return (
             isinstance(source.index, (int, str))
             and not source.index_is_slice
-            and _is_supported_tensor_input_source(source.base)
+            and _is_supported_tensor_input_source(
+                source.base, allow_closures=allow_closures
+            )
         )
     return False
 
@@ -478,16 +486,17 @@ def _factory_fills_positive_zero(
 def _replay_tensor_input_source(
     source: Source,
     root_values: typing.Mapping[str, object],
+    module: object | None = None,
 ) -> object:
     if isinstance(source, LocalSource):
         return root_values.get(source.local_name)
     if isinstance(source, AttrSource):
-        base = _replay_tensor_input_source(source.base, root_values)
+        base = _replay_tensor_input_source(source.base, root_values, module)
         return getattr(base, source.member, None) if base is not None else None
     if isinstance(source, GetItemSource):
         if not isinstance(source.index, (int, str)) or source.index_is_slice:
             return None
-        base = _replay_tensor_input_source(source.base, root_values)
+        base = _replay_tensor_input_source(source.base, root_values, module)
         if (
             isinstance(source.index, int)
             and isinstance(base, (list, tuple))
@@ -496,6 +505,8 @@ def _replay_tensor_input_source(
             return base[source.index]
         if isinstance(base, dict) and source.index in base:
             return base[source.index]
+    if isinstance(source, GlobalSource):
+        return module
     return None
 
 
@@ -629,6 +640,7 @@ if TYPE_CHECKING:
     from typing_extensions import Self
 
     from torch._guards import Source
+    from torch.fx.experimental.symbolic_shapes import DimConstraint
     from torch.fx.experimental.symbolic_shapes import ShapeGuard
     from torch.fx.experimental.symbolic_shapes import SymbolicContext
 
@@ -1100,58 +1112,50 @@ class _GuardedShapeEnv(ShapeEnv):
             if callable(clear):
                 clear()
 
-    def _create_symbolic_sizes_strides_storage_offset(
+    def create_symbol(
         self,
-        ex_size: Sequence[int | SymInt],
-        ex_stride: Sequence[int | SymInt],
-        ex_storage_offset: int | SymInt,
-        is_dim_dynamic: Sequence[bool],
+        val: SymInt | float | torch.SymFloat,
         source: Source,
-        *,
+        dynamic_dim: DimDynamic = DimDynamic.DUCK,
+        constraint_dim: DimConstraint = None,
+        positive: bool | None = True,
+        do_not_specialize_zero_one: bool = False,
         symbolic_context: SymbolicContext | None = None,
-        hint_overrides: dict[int, int] | None = None,
-    ) -> tuple[tuple[int | SymInt, ...], tuple[int | SymInt, ...], int | SymInt]:
-        """A tensor with a dynamic size gets a storage offset symbol at any
-        offset, 0 too, unless zero and one specialize (static shapes).
-        PyTorch's nightlies since 2.17.0.dev20261212 make a zero offset static
-        whatever ``specialize_zero_one`` says (for Inductor's alignment
-        proof).  The bound kernel keys no storage offset, so a trace that took
-        it as 0 would serve a call at another offset with code built for 0:
-        a view the trace placed a constant distance past the input's storage
-        base would lie elsewhere."""
-        sizes, strides, offset = super()._create_symbolic_sizes_strides_storage_offset(
-            ex_size,
-            ex_stride,
-            ex_storage_offset,
-            is_dim_dynamic,
+    ) -> sympy.Expr:
+        if (
+            not self.specialize_zero_one
+            and symbolic_context is not None
+            and isinstance(source, TensorPropertySource)
+        ):
+            if source.prop is TensorProperty.STORAGE_OFFSET:
+                # The converter compares the offset with zero to decide
+                # whether to reuse a fresh storage. Give it the real offset.
+                # _to_fake_tensor installs the symbol after that decision.
+                dynamic_dim = DimDynamic.STATIC
+            elif isinstance(val, int) and val == 0:
+                # Even with specialize_zero_one=False torch would give
+                # this symbol SymPy's positive=True, so e.g. a reshape
+                # could divide by a product it took for nonzero.
+                positive = None
+        symbol = super().create_symbol(
+            val,
             source,
-            symbolic_context=symbolic_context,
-            hint_overrides=hint_overrides,
-        )
-        dynamic_sizes = (
-            [DimDynamic.DUCK] * len(ex_size)
-            if symbolic_context is None
-            else getattr(symbolic_context, "dynamic_sizes", ())
+            dynamic_dim,
+            constraint_dim,
+            positive,
+            do_not_specialize_zero_one,
+            symbolic_context,
         )
         if (
-            self.specialize_zero_one
-            or isinstance(offset, SymInt)
-            or offset != 0
-            or all(dim == DimDynamic.STATIC for dim in dynamic_sizes)
+            positive is None
+            and isinstance(source, TensorPropertySource)
+            and (
+                symbolic_context is not None
+                or source.prop is TensorProperty.STORAGE_OFFSET
+            )
         ):
-            return sizes, strides, offset
-        offset_source = TensorPropertySource(source, TensorProperty.STORAGE_OFFSET)
-        symbol = self.create_symbol(
-            0,
-            offset_source,
-            dynamic_dim=DimDynamic.DYNAMIC,
-            symbolic_context=symbolic_context,
-        )
-        return (
-            sizes,
-            strides,
-            self.create_symintnode(symbol, hint=0, source=offset_source),
-        )
+            self._constrain_range(symbol, 0, int_oo)
+        return symbol
 
 
 class CompileEnvironment:
@@ -1179,9 +1183,8 @@ class CompileEnvironment:
         self.device = device
         self.settings = settings
         # Trace each tensor argument that would be traced at a concrete storage
-        # offset (every one with static shapes; with dynamic shapes, one whose
-        # dims are all static, and one that starts its storage on a PyTorch
-        # that keeps a zero offset static) at a symbolic storage offset
+        # offset (every one with static shapes, and with dynamic shapes
+        # a non-scalar with every dimension marked static) at a symbolic storage offset
         # instead, its sizes and strides the argument's: a proof then holds at
         # every offset a call's tensor may start at, which the binding does not
         # key (``_at_symbolic_storage_offset``).  A probe binding sets it,
@@ -1224,8 +1227,8 @@ class CompileEnvironment:
 
             warn_once(self._backend.experimental_warning)
         warn_backend_recommendations(self._backend, device)
-        # For dynamic kernels, keep 0/1 tensor dimensions symbolic so a kernel
-        # first seen with size 0 or 1 can be reused for larger sizes.
+        # Keep 0/1 tensor dimensions symbolic. Scalar expressions can
+        # distinguish zero without specializing one (key_scalar_zero).
         self.shape_env = _GuardedShapeEnv(
             specialize_zero_one=settings.static_shapes,
             duck_shape=False,
@@ -1235,6 +1238,7 @@ class CompileEnvironment:
         self.fake_mode = create_fake_tensor_mode(shape_env=self.shape_env)
         self.input_sources: dict[torch.Tensor, Source] = {}
         self._ambiguous_tensor_input_source_ids: set[int] = set()
+        self._unguarded_input_aliases: dict[torch.Tensor, set[Source]] = {}
         # Positive provenance for host allocations whose layout is fixed by the
         # generated wrapper.  Track storage rather than tensor identity so a
         # deterministic view of such an allocation retains the proof, while a
@@ -1596,6 +1600,30 @@ class CompileEnvironment:
         # only at this binding's values; like a guard, each keys the bound
         # kernel.
         self.keyed_size_equalities: set[tuple[sympy.Symbol, sympy.Expr]] = set()
+        # Entry properties whose zero class the trace used for scalar
+        # arithmetic. Standalone dispatch must replay these as well.
+        self.input_zero_checks: dict[TensorPropertySource, bool] = {}
+        # Layout reads in a loop bound have independent trace symbols.
+        # Preserve the source operands for zero checks.
+        self.layout_read_exprs: dict[sympy.Symbol, sympy.Expr] = {}
+        self.helper_stride_symbols: set[sympy.Symbol] = set()
+        self._closure_aliases: dict[Source, set[Source]] = {}
+        # The argument guard and fast key both walk plain functions' cells.
+        # A callable record's __closure__ may select a different tensor on
+        # every call, even with identical field metadata.
+        self.pinned_closure_owners: set[Source] = set()
+        # Inputs whose rank can affect a helper or one of its layout guards.
+        self.rank_checked_sources: set[Source] = set()
+        self._global_tensor_sources: dict[torch.Tensor, tuple[Source, object]] = {}
+        self.lifting_capture = False
+        self.helper_layout_reads: set[sympy.Symbol] = set()
+        self.helper_layout_conditions: dict[
+            tuple[sympy.Expr, sympy.Expr],
+            tuple[tuple[sympy.Symbol, TensorPropertySource], ...],
+        ] = {}
+        self.aliased_input_properties: dict[
+            TensorPropertySource, TensorPropertySource | sympy.Integer
+        ] = {}
         self.specialized_strides: set[TensorPropertySource] = set()
         # Config-backed values created by hl.register_tunable().
         self.tunable_symbols: set[sympy.Symbol] = set()
@@ -4629,6 +4657,355 @@ class CompileEnvironment:
             self._symint_cache[key] = result
         return result
 
+    def _can_key_input_property(self, source: Source) -> bool:
+        if (
+            self.settings.static_shapes
+            or not isinstance(source, TensorPropertySource)
+            or not _is_supported_tensor_input_source(source.base, allow_closures=True)
+        ):
+            return False
+        if self._binds_outer_trace_inputs:
+            # A foreign symbol keys by expression. Only literal layout
+            # properties can be used unconditionally in the outer trace.
+            original = _replay_tensor_input_source(
+                source.base, self.runtime_arg_values_by_name
+            )
+            if isinstance(original, FakeTensor) and not (
+                source.prop is TensorProperty.STRIDE
+                and source.idx is not None
+                and isinstance(original.stride(source.idx), int)
+            ):
+                return False
+        # An explicit stride read after a metadata mutation need not be
+        # the entry stride anymore. Nor is a view's base an input.
+        return any(
+            origin == source.base
+            and (
+                source.prop is not TensorProperty.STRIDE
+                or not self.tensor_has_runtime_layout(tensor)
+            )
+            for tensor, origin in self.input_sources.items()
+        )
+
+    @property
+    def has_closure_aliases(self) -> bool:
+        return bool(self._closure_aliases)
+
+    def data_source(self, tensor: torch.Tensor) -> Source:
+        # Global reads outside a lifted function use the original FX slot.
+        # A helper can select its own cell even when it was lifted first.
+        if tensor in self._global_tensor_sources:
+            return self._global_tensor_sources[tensor][0]
+        return self.input_sources[tensor]
+
+    def is_shared_capture(self, tensor: torch.Tensor) -> bool:
+        return tensor in self._unguarded_input_aliases
+
+    def _guard_global_layout(self, tensor: torch.Tensor) -> None:
+        # A global and a cell can share symbols without sharing a data
+        # operand. Guard the global's layout independently of cell identity.
+        from ..runtime.kernel import _shared_global_layout
+
+        source, module = self._global_tensor_sources[tensor]
+
+        def layout(values: typing.Sequence[object]) -> typing.Hashable:
+            return _shared_global_layout(
+                _replay_tensor_input_source(source, {}, module)
+            )
+
+        if layout(()) is None:
+            self.requires_fresh_binding = True
+            return
+        self.register_runtime_input_specialization(
+            f"global_layout:{source!r}",
+            RuntimeInputSpecialization(
+                sources=(),
+                classifier_identity=("global_layout", source),
+                classifier=layout,
+                binding_anchors=(module,),
+            ),
+        )
+
+    def guard_shared_cell(self, tensor: torch.Tensor, capture: Source) -> None:
+        """Check identity when a device access could use either input path."""
+        source = self.data_source(tensor)
+        if source == capture:
+            return
+
+        # Either path can descend through a closure. Specialization extractors
+        # take ordinary arguments, so replay both paths from their roots.
+        def root(path: Source) -> LocalSource:
+            while isinstance(path, (AttrSource, GetItemSource)):
+                path = path.base
+            assert isinstance(path, LocalSource)
+            return path
+
+        if not _is_supported_tensor_input_source(capture, allow_closures=True):
+            # Two different global paths have no argument to guard.
+            self.requires_fresh_binding = True
+            return
+        right = root(capture)
+        left = None if tensor in self._global_tensor_sources else root(source)
+        # The wrapper reads the module attribute at launch. Replay that
+        # path too, even if the cell still holds the original tensor.
+        module = None
+        if left is None:
+            module = self._global_tensor_sources[tensor][1]
+            example = self.live_example_input(capture)
+            if (
+                example is None
+                or _replay_tensor_input_source(source, {}, module) is not example
+            ):
+                self.requires_fresh_binding = True
+                return
+
+        def same(values: typing.Sequence[object]) -> bool:
+            inputs = {right.local_name: values[-1]}
+            if left is not None:
+                inputs[left.local_name] = values[0]
+            other = _replay_tensor_input_source(source, inputs, module)
+            return other is _replay_tensor_input_source(capture, inputs)
+
+        self.register_runtime_input_specialization(
+            f"shared_cell:{source!r}:{capture!r}",
+            RuntimeInputSpecialization(
+                sources=(right,) if left is None else (left, right),
+                classifier_identity=("shared_cell", source, capture),
+                classifier=same,
+                binding_anchors=(module,) if left is None else (),
+            ),
+        )
+        # Once every other path is guarded to be the very same object,
+        # the input supplies the address on both traces. In particular,
+        # alignment guards can keep the same input list across bindings.
+        first = self.input_sources[tensor]
+        if first != source and first != capture:
+            return
+        others = self._unguarded_input_aliases[tensor]
+        others.discard(capture if first == source else source)
+        if not others:
+            self._ambiguous_tensor_input_source_ids.discard(id(tensor))
+            self._tensor_input_source_cache.pop(id(tensor), None)
+
+    def key_helper_layout_condition(self, expr: sympy.Basic) -> None:
+        """Replay a decision on a captured layout read by this helper."""
+        bindings = []
+        captured = False
+        for symbol in sorted(expr.free_symbols, key=str):
+            if not (
+                isinstance(symbol, sympy.Symbol)
+                and (sources := self.shape_env.var_to_sources.get(symbol))
+                and isinstance(prop := sources[0], TensorPropertySource)
+                and self._can_key_input_property(prop)
+            ):
+                return
+            captured |= (
+                prop.base in self._closure_aliases
+                or not _is_supported_tensor_input_source(prop.base)
+            )
+            bindings.append((symbol, prop))
+        if not captured:
+            return
+        # Replay a comparison of properties directly. An arbitrary
+        # expression may be undefined off its branch (n // m after
+        # m != 0). In that case key its inputs without evaluating it.
+        if (
+            isinstance(expr, Relational)
+            and isinstance(expr.lhs, (sympy.Symbol, sympy.Integer))
+            and isinstance(expr.rhs, (sympy.Symbol, sympy.Integer))
+        ):
+            if isinstance(expr, (sympy.Eq, sympy.Ne)):
+                condition = (expr.lhs, expr.rhs)
+            else:
+                condition = (sympy.Piecewise((1, expr), (0, True)), sympy.Integer(1))
+            self.helper_layout_conditions[condition] = tuple(bindings)
+        else:
+            hints = shape_env_var_hints(self.shape_env)
+            for symbol, prop in bindings:
+                self.helper_layout_conditions[symbol, hints[symbol]] = ((symbol, prop),)
+
+    def _key_zero(self, symbol: sympy.Symbol, *, offsets: bool) -> bool:
+        if offsets and (expr := self.layout_read_exprs.get(symbol)) is not None:
+            # A helper may have returned the sum of several offsets. Key
+            # each operand without treating the whole expression as zero.
+            for operand in expr.free_symbols:
+                if isinstance(operand, sympy.Symbol):
+                    self._key_zero(operand, offsets=True)
+            return False
+        sources = self.shape_env.var_to_sources.get(symbol)
+        if (
+            not sources
+            or not isinstance(source := sources[0], TensorPropertySource)
+            or (not offsets and source.prop is TensorProperty.STORAGE_OFFSET)
+        ):
+            return False
+        if not self._can_key_input_property(source):
+            # A global can own the symbol of a later-lifted cell. Its
+            # zero-only decisions still need a predicate on the cell.
+            aliases = self._closure_aliases.get(source.base)
+            if aliases and not _is_supported_tensor_input_source(
+                source.base, allow_closures=True
+            ):
+                zero = shape_env_var_hints(self.shape_env)[symbol] == 0
+                for alias in aliases:
+                    other = TensorPropertySource(alias, source.prop, source.idx)
+                    self.input_zero_checks[other] = zero
+            return False
+        zero = shape_env_var_hints(self.shape_env)[symbol] == 0
+        self.input_zero_checks[source] = zero
+        self.keyed_size_equalities.add((symbol, sympy.Integer(0)))
+        return zero
+
+    def key_helper_view_strides(self, tensor: torch.Tensor) -> None:
+        # A view can reorder the axes. Cover the strides of each
+        # possible input owner when the helper inspects such a view.
+        storage = tensor.untyped_storage()
+        for candidate, base in self.input_sources.items():
+            if (
+                candidate.layout == torch.strided
+                and candidate.untyped_storage() == storage
+            ):
+                for axis, value in enumerate(candidate.stride()):
+                    source = TensorPropertySource(base, TensorProperty.STRIDE, axis)
+                    if self._can_key_input_property(source):
+                        self.input_zero_checks[source] = self.size_hint(value) == 0
+                    elif not _is_supported_tensor_input_source(
+                        base, allow_closures=True
+                    ):
+                        # As for _key_zero, a global can be the first owner
+                        # of a later cell's tensor, including a view's base.
+                        for alias in self._closure_aliases.get(base, ()):
+                            other = TensorPropertySource(
+                                alias, TensorProperty.STRIDE, axis
+                            )
+                            self.input_zero_checks[other] = self.size_hint(value) == 0
+
+    def specialize_helper_stride(self, symbol: sympy.Symbol) -> None:
+        """A Python index or decision that needs the concrete stride."""
+        source = self.shape_env.var_to_sources[symbol][0]
+        assert isinstance(source, TensorPropertySource)
+        assert source.prop is TensorProperty.STRIDE
+        if not _is_supported_tensor_input_source(source.base, allow_closures=True):
+            # A module global has no argument from which to read a key.
+            self.requires_fresh_binding = True
+            return
+        self.specialized_vars.add(symbol)
+        self.specialized_strides.add(source)
+
+    def key_scalar_zero(
+        self, *values: object, offsets: bool = False
+    ) -> dict[sympy.Symbol, sympy.Integer]:
+        """Guard the sign assumptions used to simplify scalar expressions.
+
+        A size used only as a loop extent can stay dynamic across zero.
+        In scalar arithmetic SymPy can silently use positivity, even before
+        a guard could be recorded (Max(n, 1), or (n - 1) % 3). Preserve
+        those simplifications for every positive value, including one.
+        Offsets have no positivity assumption. A comparison can still
+        decide a branch on zero when a profiler suppresses torch's guards.
+        """
+        if self.settings.static_shapes:
+            return {}
+        zeros = {}
+        for value in values:
+            if (
+                isinstance(value, (torch.SymInt, torch.SymBool))
+                and value.node.shape_env is self.shape_env
+            ):
+                for symbol in value.node.expr.free_symbols:
+                    if isinstance(symbol, sympy.Symbol) and self._key_zero(
+                        symbol, offsets=offsets or isinstance(value, torch.SymBool)
+                    ):
+                        zeros[symbol] = sympy.Integer(0)
+        return zeros
+
+    def key_traced_zeros(self) -> None:
+        """Replay zero replacements and offset guards from inside torch or helpers.
+
+        At zero torch may replace the symbol. At a nonzero storage offset
+        only a guard records the decision, before code generation starts.
+        """
+        if self.settings.static_shapes:
+            return
+        for symbol, expr in self.shape_env.replacements.items():
+            if expr == 0:
+                self._key_zero(symbol, offsets=True)
+        for guard in self.shape_env.guards:
+            expr = guard.expr
+            if (
+                isinstance(expr, (sympy.Eq, sympy.Ne, sympy.Gt, sympy.Le))
+                and isinstance(expr.lhs, sympy.Symbol)
+                and expr.rhs == 0
+                and (
+                    expr.lhs in self.layout_read_exprs
+                    or (sources := self.shape_env.var_to_sources.get(expr.lhs))
+                    and isinstance(sources[0], TensorPropertySource)
+                    and sources[0].prop is TensorProperty.STORAGE_OFFSET
+                )
+            ):
+                self._key_zero(expr.lhs, offsets=True)
+        if self._closure_aliases:
+            # A captured tensor and another input can share a fake in
+            # this trace but be distinct on a later call. The kernel's
+            # alias partition does not include cells.
+            # Two reads can cancel completely in arithmetic. Guard the
+            # shared values the helper used, even if no symbol survives.
+            globals_seen = set()
+            for tensor in self._global_tensor_sources:
+                first = self.input_sources[tensor]
+                if first in self._closure_aliases:
+                    globals_seen.add(first)
+                    self._guard_global_layout(tensor)
+            reads = self.helper_layout_reads
+            if globals_seen:
+                reads = reads | self.helper_stride_symbols
+            for symbol in reads:
+                sources = self.shape_env.var_to_sources.get(symbol)
+                if sources and isinstance(prop := sources[0], TensorPropertySource):
+                    for alias in self._closure_aliases.get(prop.base, ()):
+                        other = TensorPropertySource(alias, prop.prop, prop.idx)
+                        if prop.base in globals_seen:
+                            # The global's layout is guarded separately.
+                            # Check the cell against the shared hint.
+                            self.aliased_input_properties[other] = shape_env_var_hints(
+                                self.shape_env
+                            )[symbol]
+                        elif prop.prop in (
+                            TensorProperty.SIZE,
+                            TensorProperty.STORAGE_OFFSET,
+                        ):
+                            self.aliased_input_properties[other] = prop
+            for prop, zero in list(self.input_zero_checks.items()):
+                for alias in self._closure_aliases.get(prop.base, ()):
+                    other = TensorPropertySource(alias, prop.prop, prop.idx)
+                    self.input_zero_checks[other] = zero
+                    if prop in self.specialized_strides:
+                        self.specialized_strides.add(other)
+                    elif (
+                        prop.prop is TensorProperty.STRIDE
+                        and prop in self._input_symint_cache
+                        and prop.base not in globals_seen
+                    ):
+                        # Both reads used the same runtime argument. Their
+                        # values can change together, but cannot diverge.
+                        self.aliased_input_properties[other] = prop
+
+        # A helper can read its own cell directly, or get a fake tensor
+        # first registered under an explicit parameter. In both cases a
+        # change of rank can also change which axis a negative index reads.
+        sources = self.rank_checked_sources
+        sources.update(prop.base for prop in self.input_zero_checks)
+        sources.update(prop.base for prop in self.specialized_strides)
+        for alias, original in self.aliased_input_properties.items():
+            sources.add(alias.base)
+            if isinstance(original, TensorPropertySource):
+                sources.add(original.base)
+        for bindings in self.helper_layout_conditions.values():
+            sources.update(prop.base for _, prop in bindings)
+        for first, aliases in self._closure_aliases.items():
+            if first in sources:
+                sources.update(aliases)
+
     def input_stride_symbol(
         self, tensor: torch.Tensor, dim: int
     ) -> torch.SymInt | None:
@@ -4653,11 +5030,24 @@ class CompileEnvironment:
         result = self._input_symint_cache.get(source)
         if result is None:
             hint = self.size_hint(value)
+            # Lowering can publish its binding in the eager cache, so
+            # key its examples like any other real input. A capture sees
+            # outer FakeTensors instead. Keep a positive stride there
+            # only if the outer layout proves it.
+            positive = hint > 0 and (
+                self._can_key_input_property(source)
+                or self._binds_outer_trace_inputs
+                and isinstance(value, torch.SymInt)
+                and sympy.Gt(value.node.expr, 0) is sympy.true
+            )
             expr = self.shape_env.create_symbol(
                 hint,
                 source,
                 dynamic_dim=DimDynamic.DYNAMIC,
+                positive=True if positive else None,
             )
+            if not positive:
+                self.shape_env._constrain_range(expr, 0, int_oo)
             result = typing.cast(
                 "torch.SymInt",
                 self.shape_env.create_symintnode(
@@ -5288,7 +5678,13 @@ class CompileEnvironment:
         if block_id in self.subscript_extent_block_ids:
             self.subscript_extent_reductions.setdefault(block_id, len(self.block_sizes))
 
-    def to_fake(self, obj: object, origin: Origin) -> object:
+    def to_fake(
+        self,
+        obj: object,
+        origin: Origin,
+        *,
+        captures: dict[torch.Tensor, list[Origin]] | None = None,
+    ) -> object:
         # Importing autotuner at module scope cycles back to CompileEnvironment.
         from ..autotuner.config_fragment import ConfigSpecFragment
 
@@ -5306,7 +5702,21 @@ class CompileEnvironment:
             # register_tunable snapshots their metadata for the bound kernel.
             return obj
         if isinstance(obj, torch.Tensor):
-            return self._to_fake_tensor(obj, origin.to_source())
+            source = origin.to_source()
+            if not origin.needs_rename():
+                return self._to_fake_tensor(obj, source)
+            # Lifting a cell can happen inside a helper. The converter's
+            # own layout reads say nothing about the helper's arithmetic.
+            previous = self.lifting_capture
+            self.lifting_capture = True
+            try:
+                tensor = self._to_fake_tensor(obj, source)
+                self._name_captured_tensor(tensor, origin, source)
+                if captures is not None:
+                    captures.setdefault(tensor, []).append(origin)
+                return tensor
+            finally:
+                self.lifting_capture = previous
         if isinstance(obj, (bool, int, float)):
             if isinstance(obj, bool):
                 with self.shape_env.ignore_fresh_unbacked_symbols():
@@ -5367,6 +5777,8 @@ class CompileEnvironment:
                 fn = obj.fn
             else:
                 fn = extract_helper_function(obj)
+            if type(obj) is types.FunctionType and obj is fn and origin.is_argument():
+                self.pinned_closure_owners.add(origin.to_source())
             return lift_closures(fn, origin)
         # Handle GraphModule - treat it like a function
         if isinstance(obj, torch.fx.GraphModule):
@@ -5379,7 +5791,8 @@ class CompileEnvironment:
             return obj
         if isinstance(obj, list):
             result = [
-                self.to_fake(e, GetItemOrigin(origin, i)) for i, e in enumerate(obj)
+                self.to_fake(e, GetItemOrigin(origin, i), captures=captures)
+                for i, e in enumerate(obj)
             ]
             if type(obj) is list:
                 self.record_container_identity(result, obj)
@@ -5387,7 +5800,7 @@ class CompileEnvironment:
         if isinstance(obj, tuple) and hasattr(obj, "_fields"):
             result = type(obj)(
                 **{
-                    k: self.to_fake(e, AttributeOrigin(origin, k))
+                    k: self.to_fake(e, AttributeOrigin(origin, k), captures=captures)
                     for k, e in namedtuple_fields(obj).items()
                 }
             )
@@ -5395,14 +5808,16 @@ class CompileEnvironment:
             return result
         if isinstance(obj, tuple):
             result = tuple(
-                self.to_fake(e, GetItemOrigin(origin, i)) for i, e in enumerate(obj)
+                self.to_fake(e, GetItemOrigin(origin, i), captures=captures)
+                for i, e in enumerate(obj)
             )
             if type(obj) is tuple:
                 self.record_container_identity(result, obj)
             return result
         if isinstance(obj, dict):
             result = {
-                k: self.to_fake(e, GetItemOrigin(origin, k)) for k, e in obj.items()
+                k: self.to_fake(e, GetItemOrigin(origin, k), captures=captures)
+                for k, e in obj.items()
             }
             if type(obj) is dict:
                 self.record_container_identity(result, obj)
@@ -5418,13 +5833,63 @@ class CompileEnvironment:
                     result,
                     field.name,
                     self.to_fake(
-                        getattr(obj, field.name), AttributeOrigin(origin, field.name)
+                        getattr(obj, field.name),
+                        AttributeOrigin(origin, field.name),
+                        captures=captures,
                     ),
                 )
             self.record_container_identity(result, obj)
             return result
 
         raise TypeError(f"unsupported argument type {type(obj)} ({origin})")
+
+    def _name_captured_tensor(
+        self, tensor: torch.Tensor, origin: Origin, source: Source
+    ) -> None:
+        # A lifted cell or container leaf has no local whose type would
+        # otherwise name its dimensions. Keep the first source of the
+        # symbols, independently of which paths need data operands.
+        from .host_function import HostFunction
+        from .host_function import SymbolOrigin
+
+        if not HostFunction.has_current():
+            return
+        host = HostFunction.current()
+        if origin.is_global():
+            if tensor in self._global_tensor_sources:
+                previous, module = self._global_tensor_sources[tensor]
+                if previous != source:
+                    # One path cannot guard two distinct globals. A shared
+                    # cell will require a fresh binding in this case.
+                    module = None
+            else:
+                alias = origin.root_rw_name()
+                module = next(
+                    (m.value for m in host.global_imports.values() if m.alias == alias),
+                    None,
+                )
+            self._global_tensor_sources[tensor] = (source, module)
+            host.tensor_to_origin[tensor] = origin
+            first = self.input_sources[tensor]
+            if _is_supported_tensor_input_source(first):
+                # Direct parameter and global reads use the same slot
+                # outside any lifted helper.
+                self.guard_shared_cell(tensor, first)
+            elif _is_supported_tensor_input_source(first, allow_closures=True):
+                # The cell was lifted before the global. Its properties
+                # still need the same checks as in the opposite order.
+                self._closure_aliases.setdefault(first, set()).add(first)
+        else:
+            host.tensor_to_origin.setdefault(tensor, origin)
+        if self.input_sources[tensor] != source:
+            return
+        for axis, size in enumerate(tensor.size()):
+            if isinstance(size, torch.SymInt) and isinstance(
+                symbol := size.node.expr, sympy.Symbol
+            ):
+                host.expr_to_origin.setdefault(
+                    symbol, SymbolOrigin(TensorSizeOrigin(origin, axis), tensor)
+                )
 
     def _maybe_recreate_symint(
         self,
@@ -5469,14 +5934,31 @@ class CompileEnvironment:
                 # stride or a number, which stays a symbol.  The Dynamo
                 # capture pins these before it binds (infer_output_spec).
                 return pin_foreign_size(s)
-            new_expr = self.shape_env.create_symbol(
-                hint, source, dynamic_dim=DimDynamic.DYNAMIC
-            )
-            result = self.shape_env.create_symintnode(
-                new_expr, hint=hint, source=source
-            )
+            result = self._new_foreign_symint(outer_se, expr, hint, source)
         self._foreign_symint_cache[cache_key] = result
         return result
+
+    def _new_foreign_symint(
+        self, outer_se: ShapeEnv, expr: sympy.Expr, hint: int, source: Source
+    ) -> int | torch.SymInt:
+        # A fresh dynamic size or stride must admit zero whenever the
+        # caller's whole expression does, even at a positive hint.
+        try:
+            lower = outer_se.bound_sympy(expr).lower
+        except (KeyError, AttributeError, NotImplementedError):
+            # An expression without a range rule proves no sign.
+            lower = -int_oo
+        symbol = self.shape_env.create_symbol(
+            hint,
+            source,
+            dynamic_dim=DimDynamic.DYNAMIC,
+            positive=True
+            if self.settings.static_shapes or sympy.Gt(lower, 0) is sympy.true
+            else None,
+        )
+        if lower == 0:
+            self.shape_env._constrain_range(symbol, 0, int_oo)
+        return self.shape_env.create_symintnode(symbol, hint=hint, source=source)
 
     def _recreate_foreign_strides(
         self,
@@ -5571,13 +6053,7 @@ class CompileEnvironment:
         # That holds for a plain caller symbol that no size names as well
         # (the step of x[:, ::2]).
         stride_source = EphemeralSource(f"helion_foreign_stride_{source.name}")
-        return self.shape_env.create_symintnode(
-            self.shape_env.create_symbol(
-                hint, stride_source, dynamic_dim=DimDynamic.DYNAMIC
-            ),
-            hint=hint,
-            source=stride_source,
-        )
+        return self._new_foreign_symint(outer_se, expr, hint, stride_source)
 
     def _foreign_symbol_values(
         self, outer_se: ShapeEnv, symbols: typing.Iterable[sympy.Basic]
@@ -5644,27 +6120,76 @@ class CompileEnvironment:
             if self.symbolic_storage_offsets:
                 result = self._at_symbolic_storage_offset(result, source)
         else:
-            result = self.fake_mode.fake_tensor_converter.from_real_tensor(
-                self.fake_mode,
-                tensor,
-                shape_env=self.shape_env,
-                source=source,
-                symbolic_context=_static_dims_symbolic_context(
-                    tensor, source, self.shape_env
-                ),
-            )
-            # a concrete offset: the tensor's dims are all static (or it has
-            # none), or it starts its storage on a PyTorch that keeps a zero
-            # offset static with dynamic sizes (pytorch/pytorch#208616)
-            if self.symbolic_storage_offsets and not isinstance(
-                result.storage_offset(), torch.SymInt
+            context = _static_dims_symbolic_context(tensor, source, self.shape_env)
+            # Storage allocation inspects each extent for zero. That
+            # decision belongs to fakeification alone. Keep the extents
+            # symbolic until the kernel actually uses them.
+            with (
+                self.shape_env.suppress_guards()
+                if tensor.numel() == 0
+                else contextlib.nullcontext()
             ):
-                result = self._at_symbolic_storage_offset(result, source)
+                result = self.fake_mode.fake_tensor_converter.from_real_tensor(
+                    self.fake_mode,
+                    tensor,
+                    shape_env=self.shape_env,
+                    source=source,
+                    symbolic_context=context,
+                )
+            if result not in self.input_sources:
+                # A view passed first can have caused the converter to
+                # memoize this argument as view._base. A later call need
+                # not have the same view relationship. Replay the size
+                # from the argument that actually supplied it.
+                for dim, size in enumerate(result.size()):
+                    if (
+                        isinstance(size, torch.SymInt)
+                        and isinstance(symbol := size.node.expr, sympy.Symbol)
+                        and (sources := self.shape_env.var_to_sources.get(symbol))
+                        and isinstance(prop := sources[0], TensorPropertySource)
+                        and isinstance(prop.base, AttrSource)
+                        and prop.base.member == "_base"
+                        and prop.base != source
+                    ):
+                        sources.insert(
+                            0, TensorPropertySource(source, TensorProperty.SIZE, dim)
+                        )
+            if not isinstance(offset := result.storage_offset(), torch.SymInt):
+                if result.layout == torch.strided and (
+                    context is None
+                    or any(dim != DimDynamic.STATIC for dim in context.dynamic_sizes)
+                ):
+                    # A dynamic binding can serve views at other offsets.
+                    # Preserve the converter's aliases and tensor identity.
+                    # The layout is unchanged so no new bounds guards apply.
+                    prop = TensorPropertySource(source, TensorProperty.STORAGE_OFFSET)
+                    symbolic = self.shape_env.create_symintnode(
+                        self.shape_env.create_unspecified_symbol(
+                            offset, prop, dynamic_dim=DimDynamic.DYNAMIC
+                        ),
+                        hint=offset,
+                        source=prop,
+                    )
+                    # This is a change of representation, invisible to
+                    # autograd. In particular it must not bump the version
+                    # of an inference tensor or a view returned by split.
+                    with (
+                        torch._C._AutoDispatchBelowADInplaceOrView(),
+                        self.shape_env.suppress_guards(),
+                    ):
+                        result.as_strided_(result.size(), result.stride(), symbolic)
+                elif self.symbolic_storage_offsets:
+                    result = self._at_symbolic_storage_offset(result, source)
         result = self.backend.normalize_input_fake_tensor(result)
         previous_source = self.input_sources.get(result)
         if previous_source is not None and previous_source != source:
             self._ambiguous_tensor_input_source_ids.add(id(result))
+            self._unguarded_input_aliases.setdefault(result, set()).add(source)
             self._tensor_input_source_cache.pop(id(result), None)
+            if not _is_supported_tensor_input_source(
+                source
+            ) and _is_supported_tensor_input_source(source, allow_closures=True):
+                self._closure_aliases.setdefault(previous_source, set()).add(source)
         else:
             self.input_sources[result] = source
         if isinstance(source, LocalSource):
@@ -7150,9 +7675,15 @@ def _symint_sympy_symbol(x: torch.SymInt) -> sympy.Symbol:
     return sym
 
 
-def _symint_free_symbols(x: torch.SymInt) -> set[sympy.Symbol]:
-    """Return the free symbols of ``x._sympy_()`` narrowed to ``set[sympy.Symbol]``."""
-    return {s for s in x._sympy_().free_symbols if isinstance(s, sympy.Symbol)}
+def _symint_free_symbols(
+    x: torch.SymInt, *, original: bool = False
+) -> set[sympy.Symbol]:
+    """Layout reads need their original symbols even when an earlier
+    guard has replaced one of them by a literal or another input."""
+    expr = _symint_expr(x) if original else x._sympy_()
+    if expr is None:
+        return set()
+    return {s for s in expr.free_symbols if isinstance(s, sympy.Symbol)}
 
 
 def _storage_offset_is_symbolic(tensor: torch.Tensor) -> bool:
@@ -7185,6 +7716,9 @@ def compute_symbolic_min_max(
             "takes ints, block sizes and scalar tensors"
         )
     env = CompileEnvironment.current()
+    # Fold keyed zeros in this expression only. A power may need the
+    # extremum as a constant, while a loop still needs its symbolic extent.
+    zeros = env.key_scalar_zero(*args)
     # Over config values, the argument every config picks is the value.
     if (position := env.picked_by_every_config(args, op)) is not None:
         return args[position]
@@ -7192,11 +7726,11 @@ def compute_symbolic_min_max(
     sympy_op = sympy.Min if op is builtins.min else sympy.Max
     hint_fn = min if op is builtins.min else max
 
-    expr = _to_sympy(args[0])
+    expr = _to_sympy(args[0]).xreplace(zeros)
     hint = env.size_hint(args[0])
 
     for arg in args[1:]:
-        rhs_expr = _to_sympy(arg)
+        rhs_expr = _to_sympy(arg).xreplace(zeros)
         rhs_hint = env.size_hint(arg)
         expr = sympy_op(expr, rhs_expr)  # type: ignore[call-arg]
         hint = hint_fn(hint, rhs_hint)  # type: ignore[arg-type]

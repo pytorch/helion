@@ -63,6 +63,9 @@ class ExtendedAST:
     # A callable's TypeInfo can be shared by calls with different operands.
     # Keep this observation on the expression, including across AST rewrites.
     _observes_host_tensors: bool = False
+    # A helper can return a literal after testing a symbolic offset.
+    # Type propagation consumes this at the enclosing loop bound.
+    _reads_storage_offset: bool = False
 
     def __init__(
         self,

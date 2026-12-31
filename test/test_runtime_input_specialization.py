@@ -270,6 +270,7 @@ class TestCuteRuntimeInputSpecialization(unittest.TestCase):
             shape_env=shape_env,
             specialized_vars=set(),
             specialized_strides=set(),
+            rank_checked_sources=set(),
             tensor_descriptor_layout_guards={},
             runtime_input_specializations={},
             torch_mode_sensitive=False,
@@ -1678,6 +1679,7 @@ class TestRuntimeInputSpecialization(unittest.TestCase):
         env = SimpleNamespace(
             specialized_vars=set(),
             specialized_strides=set(),
+            rank_checked_sources=set(),
             tensor_descriptor_layout_guards={},
             runtime_input_specializations={"state_ring_alias": specialization},
             torch_mode_sensitive=False,
@@ -2172,6 +2174,7 @@ class TestRuntimeInputSpecialization(unittest.TestCase):
             env = SimpleNamespace(
                 specialized_vars=set(),
                 specialized_strides=set(),
+                rank_checked_sources=set(),
                 tensor_descriptor_layout_guards={},
                 runtime_input_specializations=dict(ordered_entries),
                 torch_mode_sensitive=False,
