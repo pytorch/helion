@@ -334,10 +334,12 @@ def test_a_barrier_among_the_lanes_statements_keeps_the_loop_as_it_is(
     place: str,
 ) -> None:
     """The accesses of one tensor name are ordered by the barriers that the
-    barrier walk and the thread barriers placed before this pass ran.  The
-    pass moves none of them: a ``cute.arch.sync_threads()`` in the V-loop,
-    wherever it stands, is no register work, and the loop keeps its
-    reduction."""
+    barrier walk and the thread barriers placed before this pass ran.  Where
+    a statement of the lane stands behind the reduction, a
+    ``cute.arch.sync_threads()`` in the V-loop, wherever it stands, is no
+    register work, and the loop keeps its reduction.  (With the store ahead of
+    the reduction the lanes that need the barrier keep it: ``test_a_barrier_*``
+    in ``test_cute_hoist_warp_reduce_unit.py``.)"""
     lines = [
         "    v = cutlass.Float32(_v0[vec_lane_1])",
         "    s = cutlass.Float32(cute.arch.warp_reduction_sum(v, threads_in_group=4))",
@@ -361,7 +363,7 @@ def test_a_barrier_among_the_lanes_statements_keeps_the_loop_as_it_is(
 
 
 _PACKET_ROW = """
-_v0 = cute.arch.load(x.iterator + lane_base_1, ir.VectorType.get([4], cutlass.Float32.mlir_type))
+_v0 = {packet}
 kept = []
 for vec_lane_1 in cutlass.range_constexpr(4):
     v = cutlass.Float32({value})
@@ -369,22 +371,37 @@ for vec_lane_1 in cutlass.range_constexpr(4):
     k = cutlass.Float32({scale})
     kept.append(cutlass.Float32(v * k))
 _cute_store_u32_vec(out.iterator + lane_base_1, kept)
-"""  # noqa: B950
+"""
 _LANE_VALUE = "_v0[vec_lane_1]"
+_OF_FOUR = "ir.VectorType.get([4], cutlass.Float32.mlir_type)"
+_PLAIN_PACKET = f"cute.arch.load(x.iterator + lane_base_1, {_OF_FOUR})"
 
 
-def _hoist_packet_row(value: str = _LANE_VALUE, scale: str = "2.0") -> bool:
+def _hoist_packet_row(
+    value: str = _LANE_VALUE, scale: str = "2.0", packet: str = _PLAIN_PACKET
+) -> bool:
     """Whether the pass gives the packet store of ``_PACKET_ROW`` a loop of
     its own, in a kernel whose tensors ``x``, ``out`` and ``res`` are all
     proven apart and that stores through ``out`` and ``res``."""
-    text = _PACKET_ROW.format(value=value, scale=scale)
+    text = _PACKET_ROW.format(value=value, scale=scale, packet=packet)
     body = ast.parse(text).body
     tensors = frozenset({"x", "out", "res"})
     pairs = [frozenset(pair) for pair in itertools.combinations(sorted(tensors), 2)]
     memory = MemoryFacts.of(body, tensors, pairs, frozenset({"out", "res"}))
     hoisted = hoist_warp_reduce_from_vloop(body, memory=memory)
     code = ast.unparse(ast.Module(body=hoisted, type_ignores=[]))
-    return code != ast.unparse(ast.parse(text))
+    if code == ast.unparse(ast.parse(text)):
+        return False
+    # The fold loop, the reduction, and the loop that fills the store's list.
+    kinds = [
+        "lanes" if isinstance(stmt, ast.For) else "reduction"
+        for stmt in hoisted
+        if isinstance(stmt, ast.For) or "warp_reduction" in ast.unparse(stmt)
+    ]
+    assert kinds == ["lanes", "reduction", "lanes"], code
+    assert code.count("kept.append(") == 1, code
+    assert "    kept.append(" in code.split("warp_reduction")[1], code
+    return True
 
 
 @pytest.mark.parametrize(
@@ -414,6 +431,25 @@ def test_a_statement_for_all_lanes_that_reads_memory_keeps_the_loop(scale: str) 
     spelling, keeps the loop as it is."""
     assert _hoist_packet_row()
     assert not _hoist_packet_row(scale=scale)
+
+
+@pytest.mark.parametrize(
+    ("packet", "hoists"),
+    [
+        (f"_cute_load_l1_l2_evict_first(x.iterator + lane_base_1, {_OF_FOUR})", True),
+        (f"_cute_load_v16b_if(x.iterator + lane_base_1, in_range, {_OF_FOUR})", True),
+        ("out.iterator", False),
+        ("cute.arch.load(x.iterator + lane_base_1, cutlass.Float32, cop='cs')", False),
+    ],
+    ids=["hinted", "masked", "pointer", "scalar"],
+)
+def test_the_loop_of_its_own_reads_a_packet_that_a_helper_loads(
+    packet: str, hoists: bool
+) -> None:
+    """A packet loaded with a cache hint of the L2 or under a mask is registers
+    like one of ``cute.arch.load``, and the loop of its own takes its elements
+    again.  An element of a pointer, or of what a scalar load binds, is not."""
+    assert _hoist_packet_row(packet=packet) == hoists
 
 
 _CARRIED_ROW = """
