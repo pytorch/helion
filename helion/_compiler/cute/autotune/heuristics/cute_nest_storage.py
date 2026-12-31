@@ -142,18 +142,16 @@ def host_tensor_accesses(
     return HostTensorAccesses(tensors, frozenset(loaded), tuple(stores))
 
 
-def accesses_traced_tensors(env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+def accesses_traced_tensors(device_ir: DeviceIR) -> bool:
     """Whether every launch has all tensors that the kernel loads, stores or updates with
     the layout and the type of the trace (``traced_tensor_test``), asked with the host
-    function current.  An unversioned AOT bundle launches the code for arguments at any
-    address (``ConfigSpec.seeds_rest_on_addresses``, as below)."""
+    function current.  No tensor passes in an unversioned AOT bundle: seeds that rest on
+    this set ``ConfigSpec.seeds_rest_on_addresses``, as below."""
     from ...promote_output_axis import traced_tensor_test
 
     accesses = host_tensor_accesses(device_ir, include_atomics=True)
-    return (
-        accesses is not None
-        and not env.config_spec.unversioned_aot_code
-        and all(map(traced_tensor_test(), accesses.tensors.values()))
+    return accesses is not None and all(
+        map(traced_tensor_test(), accesses.tensors.values())
     )
 
 

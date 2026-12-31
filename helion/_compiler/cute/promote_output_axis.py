@@ -639,11 +639,13 @@ def traced_tensor_test() -> Callable[[torch.Tensor], bool]:
         out = torch.empty(n, dtype=limits.dtype)
         rows = torch.empty((8, max(limits.n, 64)))
         x = pair[limits.which]
-    """
+
+    No tensor passes in code of an unversioned AOT bundle, which launches it for inputs
+    at any address."""
     from ..host_function import HostFunction
 
     env, host = CompileEnvironment.current(), HostFunction.current()
-    made = _made_tensors(host)
+    made = None if env.config_spec.unversioned_aot_code else _made_tensors(host)
 
     def is_traced(tensor: torch.Tensor) -> bool:
         if made is None:

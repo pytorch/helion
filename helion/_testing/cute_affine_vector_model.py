@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from .._compiler.cute.cache_policy_loads import CachePolicy
+    from .._compiler.cute.state import UnevenTile
 
 
 class Float32(float):
@@ -151,13 +152,15 @@ def rewrite(
     packet_policies: Mapping[str, CachePolicy | None] | None = None,
     fixed_bases: bool = True,
     rounded_products: bool = False,
+    uneven_tiles: Mapping[str, UnevenTile] | None = None,
 ) -> tuple[ast.Module, int]:
     """``integer_parameters``: the kernel's parameters that hold integers
     (the device function's integer arguments); ``renames``: its rename
     groups, each name to the one its group becomes; ``packet_policies``: the
     hint the packets of a tensor take; ``fixed_bases``: every launch has the
     tensors at the residues of the trace; ``rounded_products``: a loop with
-    ``mul.rn`` takes packets."""
+    ``mul.rn`` takes packets; ``uneven_tiles``: the tiles that their lanes do
+    not divide, by lane variable."""
     tree = ast.parse(source) if isinstance(source, str) else source
     function = tree.body[0]
     assert isinstance(function, ast.FunctionDef)
@@ -203,6 +206,7 @@ def rewrite(
         ),
         fixed_bases=fixed_bases,
         rounded_products=rounded_products,
+        uneven_tiles=uneven_tiles,
     )
     function.body = rewriter.body(function.body)
     return ast.fix_missing_locations(tree), rewriter.changed

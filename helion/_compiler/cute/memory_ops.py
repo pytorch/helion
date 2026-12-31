@@ -174,6 +174,7 @@ from .iota_utils import cute_free_arange_lanes
 from .scalar_integer import _integer_expression
 from .scalar_integer import integer_address_parameter_kinds
 from .split_exchange import tile_thread_limits
+from .state import UnevenTile
 from .state import cute_codegen_state
 from .state import cute_env_state
 from .store_only_loads import load_fill_is_dead
@@ -6151,6 +6152,60 @@ def _steps_through_a_rolled_row(
     )
 
 
+def _note_uneven_tile(state: CodegenState, subscript: Sequence[object]) -> None:
+    """Record the lane loop of a flattened tile whose vector lanes do not divide its
+    elements, as 4 lanes in a tile of ``[1021, 1021]``.
+
+    Its last packet is partial, so no access has a packet of its own.
+    ``vectorize_affine_tile_lanes`` makes packets of what steps by one from lane to
+    lane, with a branch for the last one.  It sees no such step in a row and a column::
+
+        indices_1 = offsets_0_1 % 1021
+        indices_0 = offsets_0_1 // 1021
+        load = (x.iterator + indices_0 * x.layout.stride[0] + indices_1 * ...).load()
+
+    so it is told which offset they are made of (``UnevenTile``), if that fits an Int32.
+    With indices of any other type that pass makes no packet."""
+    from ..tile_strategy import PerThreadFlattenedTileStrategy
+
+    env = CompileEnvironment.current()
+    # (``x[tile_y, tile_x, None]`` steps by one as well.)
+    last = next((index for index in reversed(subscript) if index is not None), None)
+    block_id = env.get_block_id(last) if isinstance(last, torch.SymInt) else None
+    if block_id is None:
+        return
+    strategy = _cute_lane_strategy(state, block_id)
+    context = lane_context(state, block_id)
+    if (
+        not isinstance(strategy, PerThreadFlattenedTileStrategy)
+        or context is None
+        or context.vec_lane_var is None
+    ):
+        return
+    blocks = [env.block_sizes[one] for one in strategy.block_ids]
+    # (The packets check each length at the launch, so the one of the trace will do.)
+    if math.prod(block.size_hint() for block in blocks) % context.vec_width == 0:
+        return
+    extents = [env.specialize_expr(block.numel) for block in blocks]
+    numel = sympy.Mul(*extents)
+    tile = UnevenTile()
+    if (
+        context.flat_multi
+        and isinstance(numel, sympy.Integer)
+        and int(numel) < 1 << 31
+        and list(strategy.loop_order) == list(range(len(strategy.block_ids)))
+        # (Inductor traces an input whose stride the graph keeps symbolic with a
+        # stride of 1, and launches the code with others: ``traced_strides_hold``.)
+        and not env.symbolic_stride_sources
+    ):
+        tile = UnevenTile(
+            strategy.offset_var(block_id),
+            tuple(map(strategy.index_var, strategy.block_ids)),
+            tuple(int(cast("sympy.Integer", extent)) for extent in extents),
+        )
+    state.device_function.cute_state.lanes.uneven_tiles[context.vec_lane_var] = tile
+
+
 def _storage_byte_view(node: torch.fx.Node) -> bool:
     from ..aten_lowering import is_full_slice
     from .handler_ops import _SAME_ELEMENTS
@@ -6497,6 +6552,7 @@ def _store_access_site(
                 mask_expr = f"({mask_expr}) and ({own})" if mask_expr else own
     mask_expr = _compressed_split_bounds(state, tensor, index_exprs, mask_expr)
     loops = _store_slice_loops(state, tensor, resolution, index_exprs)
+    _note_uneven_tile(state, subscript)
     site = AccessSite(tensor_name, index_exprs, regions, mask_expr)
     return site, value_readdressed or bool(loops), topk, loops
 

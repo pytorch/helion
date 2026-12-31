@@ -32,6 +32,7 @@ from helion._compiler.cute.fragment_storage import metadata_guarded
 from helion._compiler.cute.memory_ops import tensor_has_specialized_tma_alignment
 from helion._testing import cpu_render_target
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import kernel_body
 import helion.language as hl
 
 if TYPE_CHECKING:
@@ -425,6 +426,52 @@ def test_a_symbolic_stride_proves_no_layout_in_a_dynamic_render(
     assert tensor_has_specialized_tma_alignment(env, traced)
     with env.without_dispatch_guards(symbolic_strides):
         assert tensor_has_specialized_tma_alignment(env, traced) is not symbolic_stride
+
+
+@pytest.mark.skipif(
+    not supports_torch_compile_template_lowering(),
+    reason="this PyTorch build lacks Helion's Inductor template lowering",
+)
+def test_a_symbolic_stride_leaves_an_odd_tile_its_single_elements() -> None:
+    """No packet divides 33 * 31 elements, and a flattened tile of them addresses a
+    dense tensor by its flat offset.  With the placeholder 1 for the inner stride ``x``
+    counts as dense, and a launch at a stride of 2 has its second row at 62."""
+
+    def scale(x: torch.Tensor) -> torch.Tensor:
+        out = torch.empty(x.size(), dtype=x.dtype, device=x.device)
+        for tile_y, tile_x in hl.tile(x.size()):
+            out[tile_y, tile_x] = 2 * x[tile_y, tile_x]
+        return out
+
+    def scale_into(x: torch.Tensor, out: torch.Tensor) -> None:
+        for tile_y, tile_x in hl.tile(x.size()):
+            out[tile_y, tile_x] = 2 * x[tile_y, tile_x]
+
+    config = helion.Config(
+        block_sizes=[1, 1024],
+        num_threads=[0, 256],
+        cute_vector_widths=[1, 4],
+        flatten_loops=[True],
+    )
+    x, out = torch.zeros(33, 31), torch.zeros(33, 31)
+    for tensor in (x, out):
+        setattr(tensor, HELION_STATIC_DIMS_ATTR, frozenset({0, 1}))
+    symbolic = tensor_input_sources({"x": x, "out": out}, [x])
+    for function, args in ((scale, (x,)), (scale_into, (x, out))):
+        kernel = helion.kernel(
+            function, backend="cute", static_shapes=False, index_dtype=torch.int32
+        )
+        bound = cpu_bind(kernel, args)
+        for strides in (frozenset(), symbolic):
+            code = _inductor_render(
+                bound, config, symbolic_input_layouts=True, symbolic_strides=strides
+            )
+            body = kernel_body(code)
+            assert ("(x.iterator + cutlass.Int32(offsets_0_1))" in body) is not bool(
+                strides
+            )
+            assert ("cute.arch.load(x.iterator" in body) is not bool(strides)
+            assert ("_vec(out.iterator" in body) is not bool(strides)
 
 
 @pytest.mark.skipif(

@@ -538,10 +538,14 @@ def _block_fragments(bound: BoundKernel) -> list[BlockSizeFragment]:
     return [item._fragment(spec) for item in spec.block_sizes]
 
 
-def _control(kernel: helion.Kernel, shape: tuple[int, ...]) -> BoundKernel:
+def _control(
+    kernel: helion.Kernel,
+    shape: tuple[int, ...],
+    dtype: torch.dtype = torch.float32,
+) -> BoundKernel:
     """``kernel`` bound as ``_bound`` binds it, without the heuristic."""
     with patch.object(CuteFallbackTileHeuristic, "get_seed_configs", return_value=[]):
-        return _bound.__wrapped__(kernel, shape)
+        return _bound.__wrapped__(kernel, shape, dtype)
 
 
 def _floors(bound: BoundKernel) -> list[int]:
@@ -660,9 +664,9 @@ def test_layout_follows_the_extents_and_the_floors(
     [
         # A prime extent under a warp: the block that divides it is one
         # element on one thread, where the default config has 32.
-        ((_add_1d, (31,)), [1]),
+        ((_add_1d, (31,), torch.int64), [1]),
         # Two odd extents and a floor of two columns: CTAs of two threads.
-        ((_add, (127, 289), torch.int32), [1, 2]),
+        ((_add, (127, 289), torch.int64), [1, 2]),
         # An odd height and width: the four runs of the channels and the
         # four batch elements are 16 threads, none of them on the width.
         ((_scatter, (4, 15, 15, 64)), [1, 1, 1, 4]),
@@ -696,10 +700,11 @@ def _thread_choices(bound: BoundKernel) -> tuple[object, ...] | None:
 def test_no_seed_for_one_axis_whose_layout_is_the_default_config() -> None:
     """A 1-D pointwise nest of more than a warp starts its search at a block
     of 32 and at thread counts of a warp or more
-    (``floor_single_axis_pointwise_warp_search``).  At a prime extent no
-    heuristic seeds it, and the layout is that block with a thread to an
-    element, the code of the default config: no seed."""
-    bound = _bound(_add_1d, (4099,))
+    (``floor_single_axis_pointwise_warp_search``).  At a prime extent of a
+    dtype without packets no heuristic seeds it, and the layout is that
+    block with a thread to an element, the code of the default config: no
+    seed."""
+    bound = _bound(_add_1d, (4099,), torch.int64)
     spec = bound.config_spec
     assert _floors(bound) == [32]
     assert _thread_choices(bound) == (0, 32, 64, 128, 256, 512, 1024)
@@ -721,14 +726,14 @@ def test_a_floored_axis_bounded_above_two_warps_gets_the_seed() -> None:
     of that block, two elements to a thread, where the default config has a
     thread to each element.  The seed's count is one the search takes, and
     the seed is the kernel's one seed; a pinned count still takes none."""
-    bound = _bound(_add_1d_bounded, (4099,))
+    bound = _bound(_add_1d_bounded, (4099,), torch.int64)
     spec = bound.config_spec
     assert _floors(bound) == [128]
     assert _thread_choices(bound) == (0, 32, 64, 128, 256, 512, 1024)
     layout = _layout(bound)
     assert layout == ([128], [64], [1], None)
     assert layout[1][0] in _thread_choices(bound)
-    control = _control(_add_1d_bounded, (4099,)).config_spec
+    control = _control(_add_1d_bounded, (4099,), torch.int64).config_spec
     assert control.compiler_seed_configs == []
     assert spec.default_config() == control.default_config()
     (seed,) = spec.compiler_seed_configs
@@ -751,7 +756,7 @@ def test_a_block_registered_above_the_axis_is_not_the_default_config() -> None:
     128 the kernel registered.  The layout's 64 threads then hold two
     elements each where the default config has a thread to each: not its
     code, so the seed stays."""
-    bound = _bound(_add_1d_bounded, (33,))
+    bound = _bound(_add_1d_bounded, (33,), torch.int64)
     spec = bound.config_spec
     assert _floors(bound) == [64]
     assert spec.autotuner_heuristics == [NAME]
@@ -786,7 +791,7 @@ def test_axes_no_power_of_two_divides_keep_their_floors() -> None:
     them at 32 and two elements, and the layout keeps those blocks with a
     thread to an element: two warps.  (At 127 rows the floors are one and
     two elements, and the kernel has no seed.)"""
-    bound = _bound(_add, (4097, 289), torch.int32)
+    bound = _bound(_add, (4097, 289), torch.int64)
     assert _floors(bound) == [32, 2]
     assert _layout(bound) == ([32, 2], [32, 2], [1, 1], [[0, 1]])
 

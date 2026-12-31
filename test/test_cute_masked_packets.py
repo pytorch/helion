@@ -32,6 +32,7 @@ from helion._compiler.cute.affine_vector_io import _disjunction
 from helion._compiler.cute.affine_vector_io import _plain_address
 from helion._compiler.cute.affine_vector_io import _Vectorizer
 from helion._compiler.cute.cache_policy_loads import CachePolicy
+from helion._compiler.cute.state import UnevenTile
 from helion._compiler.cute.target_facts import TargetFacts
 from helion._testing import DEVICE
 from helion._testing import skipIfNotCUDA
@@ -470,6 +471,27 @@ def test_a_store_of_a_load_that_stays_scalar_keeps_its_mask_on_the_fragment() ->
     )
     (around,) = _arms(both)
     assert ast.unparse(around.test) == "live or extra"
+
+
+def test_a_store_of_a_load_without_a_packet_keeps_its_mask_in_an_uneven_tile() -> None:
+    # A load of every other element has no packet.  In a tile that the lanes do not
+    # divide it stays an element load beside the packets of the stores, and where
+    # ``extra`` is off it may be out of bounds.
+    source = (
+        _PLAIN_HEAD
+        + _plain_store("live", "indices_1", "3")
+        + _plain_store(
+            "extra", "indices_1 + 32", f"({_SRC.format(index='2 * indices_1')}).load()"
+        )
+    )
+    tree = _packets(source, uneven_tiles={"vec_lane_1": UnevenTile()})
+    (arm,) = _arms(tree)
+    assert ast.unparse(arm.test) == "extra"
+    flushes = _loads(arm, "_cute_store_u32_vec")
+    assert sorted(_ifs_around(arm, flush) for flush in flushes) == [
+        ["extra"],
+        ["extra", "live"],
+    ]
 
 
 def test_the_test_around_a_fragment_nests_its_conditions_to_the_right() -> None:

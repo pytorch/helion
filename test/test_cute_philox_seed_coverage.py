@@ -157,17 +157,20 @@ def test_heuristics_disabled_retains_mutable_packet_choice_without_seeds():
 
 
 @pytest.mark.usefixtures("seeds_by_structure")
-def test_vector_ineligible_extent_does_not_invent_packet_geometry():
-    bound = _bind(
-        _uniform_pointwise,
-        (torch.empty(257), 123),
-        cute_rng_stream="philox4",
-    )
-    with bound.env:
-        assert (
-            CutePointwiseVecHeuristic.get_seed_configs(
-                bound.env, bound.host_function.device_ir
-            )
-            == []
+def test_an_odd_extent_has_the_packet_geometry_of_an_even_one():
+    # Its last element stays out of the packets.
+    def seeds(length: int) -> list[dict[str, object]]:
+        bound = _bind(
+            _uniform_pointwise,
+            (torch.empty(length), 123),
+            cute_rng_stream="philox4",
+            index_dtype=torch.int32,
         )
-        assert not bound.config_spec.compiler_seed_configs
+        return [
+            {name: value for name, value in seed.config.items() if value != []}
+            for seed in bound.config_spec.compiler_seed_configs
+        ]
+
+    odd = seeds(4095)
+    assert any(seed.get("cute_rng_packet") for seed in odd)
+    assert odd == seeds(4096)

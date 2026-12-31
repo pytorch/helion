@@ -833,7 +833,8 @@ def test_coverage_is_after_every_flash_best_available_return(
 @skipUnlessBackends(["cute"])
 def test_public_default_full_lfbo_empty_registry_uses_ordinary_source() -> None:
     with tcgen05_target():
-        args = (torch.empty(37),)
+        # (No start config: int64 has no packets.)
+        args = (torch.empty(37, dtype=torch.int64),)
         bound = helion.kernel(_pointwise, backend="cute", autotune_effort="full").bind(
             args
         )

@@ -229,6 +229,7 @@ if TYPE_CHECKING:
 
     from ..device_function import DeviceFunction
     from .bounded_loop_cache import OwnedFragment
+    from .state import UnevenTile
 
 # A flat tile's V-loop is named for every block id it joins (``vec_lane_0_1``).
 _LANE = re.compile(r"(?:vec_lane_|synthetic_lane_)(\d+(?:_\d+)*)(?:_v)?")
@@ -990,6 +991,8 @@ def _conjunction(
 
 # The terms of a flat ``and`` that ``chain_in_parts`` leaves together.
 _GUARD_TERMS = 4
+# The most terms that a mark of ``CuteLaneState.uneven_tiles`` adds packets behind.
+_UNEVEN_GUARD_TERMS = 100
 
 
 def chain_in_parts(
@@ -1579,6 +1582,45 @@ def _accesses(
     return result
 
 
+class _FlatOffsets(ast.NodeTransformer):
+    """``x.iterator + indices_0 * stride[0] + indices_1 * stride[1]`` as ``x.iterator +
+    offsets_0_1`` for a tensor with the strides of a dense one of the tile's extents, so
+    that the address steps by one from lane to lane."""
+
+    def __init__(
+        self, tile: UnevenTile, strides: Mapping[tuple[str, int], int]
+    ) -> None:
+        self.tile = tile
+        self.strides = strides
+
+    def visit_BinOp(self, node: ast.BinOp) -> ast.expr:
+        root = _single_tensor_iterator_root(node)
+        if root is not None and self.is_flat(root, ast.unparse(node)):
+            return ast.parse(
+                f"{root}.iterator + cutlass.Int32({self.tile.offset})", mode="eval"
+            ).body
+        self.generic_visit(node)
+        return node
+
+    def is_flat(self, tensor: str, address: str) -> bool:
+        extents = self.tile.extents
+        flat = [{f"{tensor}.iterator"}]
+        for dim, index in enumerate(self.tile.indices):
+            if extents[dim] == 1:
+                # ``x`` of ``[1, 1021]`` has a 0 for its row, and any stride there.
+                names = (index, "0")
+            elif self.strides.get((tensor, dim)) == math.prod(extents[dim + 1 :]):
+                names = (index,)
+            else:
+                return False
+            stride = f"cutlass.Int32({tensor}.layout.stride[{dim}])"
+            flat.append({f"cutlass.Int32({name}) * {stride}" for name in names})
+        terms = address.split(" + ")
+        return len(terms) == len(flat) and all(
+            term in same for term, same in zip(terms, flat, strict=True)
+        )
+
+
 class _Vectorizer:
     def __init__(
         self,
@@ -1616,12 +1658,14 @@ class _Vectorizer:
         moved: frozenset[str] = frozenset(),
         fixed_bases: bool = False,
         rounded_products: bool = False,
+        uneven_tiles: Mapping[str, UnevenTile] | None = None,
     ) -> None:
         self.store_tiers = store_tiers
         self.copied_rows = copied_rows
         self.whole_chunk_flags = whole_chunk_flags
         self.moved = moved
         self.fixed_bases = fixed_bases
+        self.uneven_tiles = dict(uneven_tiles or {})
         self._allow_partial_loads = False
         # ``integer_element_load_names``: the variables that only ever hold
         # a loaded integer element, integers on evidence (``integer_valued``).
@@ -1838,13 +1882,15 @@ class _Vectorizer:
             return chain_in_parts(guard, "_helion_packet_guard", self.fresh)
         return [], guard
 
-    def accesses(self, body: list[ast.stmt]) -> list[_Access]:
+    def accesses(self, body: list[ast.stmt], lane: str) -> list[_Access]:
+        uneven = lane in self.uneven_tiles
         if not (
             self.private_accesses
             or self.register_accesses
             or self.unshadowed_abs
             or self.inline_asm
             or self.rounded_products
+            or uneven
         ):
             return _accesses(body)
         # ``pure_lane_packets`` builds on this module.
@@ -1857,13 +1903,15 @@ class _Vectorizer:
                 and is_pure_inline_asm_call(call)
                 or self.rounded_products
                 and is_rounded_multiply(call)
+                or uneven
+                and ast.unparse(call.func).startswith("cute.math.")
                 or self.unshadowed_abs
                 and isinstance(call.func, ast.Name)
                 and call.func.id == "abs"
                 and len(call.args) == 1
                 and not isinstance(call.args[0], ast.Starred)
                 and not call.keywords
-                or bool(self.private_accesses)
+                or (uneven or bool(self.private_accesses))
                 and (
                     ast.unparse(call.func) in {"cute.arch.fmax", "cute.arch.fmin"}
                     or ast.unparse(call.func) == "float"
@@ -2310,6 +2358,10 @@ class _Vectorizer:
         width = _range_extent(original)
         assert width is not None and isinstance(original.target, ast.Name)
         lane = original.target.id
+        tile = self.uneven_tiles.get(lane)
+        unmarked = original
+        if tile is not None and tile.indices:
+            original = _FlatOffsets(tile, self.strides).visit(deep_clone(original))
         # Work on a private clone. A failed proof leaves the original intact.
         loop = ast.parse(ast.unparse(original)).body[0]
         assert isinstance(loop, ast.For)
@@ -2318,7 +2370,7 @@ class _Vectorizer:
             _take_whole_chunks(loop, self.whole_chunk_flags) if copied_row else set()
         )
         try:
-            sites = self.accesses(loop.body)
+            sites = self.accesses(loop.body, lane)
             if not sites:
                 return None
             tensors = [_single_tensor_iterator_root(site.pointer) for site in sites]
@@ -2486,8 +2538,9 @@ class _Vectorizer:
             # conditions of all stores are known.
             flushes: list[tuple[int, list[ast.stmt]]] = []
             predicated: list[tuple[int, ast.Assign, str]] = []
-            # The loads of one address for every lane, which stay scalar
-            # loads in the arm.
+            # The loads that stay scalar loads in the arm: here those of one
+            # address for every lane, and below each that finds no packet beside a
+            # store.  The stores are looked at last, when all are known.
             scalar_loads = {
                 id(site.call)
                 for site in sites
@@ -2501,8 +2554,15 @@ class _Vectorizer:
             # fallback after strict vectorization fails (including the divided
             # copy), and only in pure-load loops (no stores, no device
             # pointers, and no lane-packet store list appends, whose tests and
-            # lowering require all operands to pack together).
-            has_store_or_append = any(other.store for other in sites) or any(
+            # lowering require all operands to pack together).  In a tile that
+            # its lanes do not divide it applies beside stores as well: such a
+            # tile has no packet store of its own that the loads could stay
+            # elements for (``CuteLaneState.uneven_tiles``).  The stores
+            # write no element that another lane loads (checked above), so a load
+            # may stay in the lanes, ahead of their flush.
+            all_or_none = (
+                any(other.store for other in sites) and lane not in self.uneven_tiles
+            ) or any(
                 isinstance(n, ast.Call) and _store_list_append(n)
                 for stmt in loop.body
                 for n in ast.walk(stmt)
@@ -2584,7 +2644,10 @@ class _Vectorizer:
                         for phase_val, entries in phases.items():
                             for pos_i, inner_ptr in entries:
                                 stride2_pairs[pos_i] = (inner_ptr, phase_val)
-            for position, (site, root) in enumerate(zip(sites, roots, strict=True)):
+            for position, (site, root) in sorted(
+                enumerate(zip(sites, roots, strict=True)),
+                key=lambda entry: not all_or_none and entry[1][0].store,
+            ):
                 assert root is not None
                 if id(site.call) in scalar_loads:
                     # One address for every lane (a per-channel parameter
@@ -2607,7 +2670,7 @@ class _Vectorizer:
                     self._allow_partial_loads
                     and not site.store
                     and not devices
-                    and not has_store_or_append
+                    and not all_or_none
                 )
                 try:
                     device = devices.get(position)
@@ -2862,11 +2925,14 @@ class _Vectorizer:
                         )
                 except _Decline:
                     if can_stay_scalar:
-                        # The loop has no stores or effectful calls, so a load
-                        # that cannot vectorize stays safely in place as a
-                        # scalar load inside the loop while contiguous loads
-                        # still hoist into packets before the loop.
+                        # The loop has no effectful calls, and of a tensor that
+                        # it stores into it loads no element that another lane
+                        # writes (checked above), so a load that cannot vectorize
+                        # stays safely in place as a scalar load inside the
+                        # loop while contiguous loads still hoist into packets
+                        # before the loop.
                         inactive_proven = False
+                        scalar_loads.add(id(site.call))
                         continue
                     raise
                 if copied_row and root in self.moved:
@@ -3145,7 +3211,7 @@ class _Vectorizer:
                 specialized = self.specialize_mask(
                     original, uniform_masks[0], lane, False
                 )
-                if not self.accesses(specialized.body):
+                if not self.accesses(specialized.body, lane):
                     fallback = specialized
             rewritten = Replace().visit(loop)
             assert isinstance(rewritten, ast.For)
@@ -3237,6 +3303,18 @@ class _Vectorizer:
                 ),
                 *overlap_guards,
             ]
+            terms = {
+                ast.dump(term, include_attributes=False) for term in guards + checks
+            }
+            if tile is not None and len(terms) > _UNEVEN_GUARD_TERMS:
+                # ``_conjunction`` nests one level a term, and the printer runs out of
+                # stack at 163, or at 113 if it is called 300 frames deeper.  The sine
+                # of a sum of nine loads at offsets of their own has 160 lane bounds and
+                # nine tests of an alignment on 16 lanes.  Lowered again without the
+                # mark, it keeps its single elements.  The sum without the sine has
+                # packets then, for up to eight loads.
+                del self.uneven_tiles[lane]
+                return self._emit(unmarked, outer, multiples, int32_names, tier)
             guard_setup: list[ast.stmt] = []
 
             def in_parts(whole_guard: ast.expr) -> tuple[list[ast.stmt], ast.expr]:
@@ -4059,6 +4137,7 @@ def vectorize_affine_tile_lanes(
     moved: frozenset[str] = frozenset(),
     fixed_bases: bool = False,
     rounded_products: bool = False,
+    uneven_tiles: Mapping[str, UnevenTile] | None = None,
 ) -> list[ast.stmt]:
     """``store_tiers`` (``cute_store_packet_tiers``): a fragment that fails
     a store's alignment guard stores narrower packets instead of scalars
@@ -4075,7 +4154,9 @@ def vectorize_affine_tile_lanes(
     that a launch may have at another residue than the trace.  ``fixed_bases``:
     there are none, the code runs for inputs of these residues only, and every tensor
     passes ``traced_tensor_test``.  ``rounded_products``: a loop with
-    ``mul.rn`` takes packets as one with ``*`` does."""
+    ``mul.rn`` takes packets as one with ``*`` does.
+    ``uneven_tiles``: the tiles whose lane loops keep element loads beside packet stores
+    (``CuteLaneState.uneven_tiles``)."""
     from ..device_function import ConstExprArg
     from ..device_function import TensorArg
     from .scalar_integer import integer_address_parameter_kinds
@@ -4152,6 +4233,7 @@ def vectorize_affine_tile_lanes(
             packet_policies=packet_policies,
             renames=renames,
             fixed_bases=fixed_bases,
+            uneven_tiles=uneven_tiles,
         )
         unstaged = {
             id(node)
@@ -4286,6 +4368,7 @@ def vectorize_affine_tile_lanes(
         moved=moved if copied_rows else frozenset(),
         fixed_bases=fixed_bases,
         rounded_products=rounded_products,
+        uneven_tiles=uneven_tiles,
     )
     result = vectorizer.body(body)
     _unsplit_chunked_lanes(result, originals, copied_rows)

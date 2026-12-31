@@ -6261,7 +6261,11 @@ inputs with two seeds, six element layouts and three loop layouts.
 
   With eight inputs (153 terms) or with 8 lanes it compiles (`main`
   93d5a17b6). A search skips a config that does not compile. Called 300
-  frames deeper, the printer stops at 113 terms.
+  frames deeper, the printer stops at 113 terms. In a pointwise tile that its
+  lanes do not divide, a bound is one term, not one a lane, if the index at
+  lane 0 and the limit are both multiples of the lanes: at 16 lanes, six of
+  twelve loads `x[j, t.index + 8 * (j + 1)]` of `x: [12, 1120]`. They have 124
+  terms and compile.
 - Since: on `main` when the entry was added.
 - Why deferred: `cutlass.Boolean(x) and (False and 1 // 0 > 0)` compiles, as
   the Python `False` stops what is nested behind it. Groups of terms, and

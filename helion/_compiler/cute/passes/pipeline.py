@@ -1009,11 +1009,9 @@ def _vectorize_affine_tile_lanes(s: _DeviceBodyState) -> None:
     # (cudaErrorMisalignedAddress).  And in the place of
     #     rows = (x.new_empty((8, 64)), x)[limits.which]
     # a call can have x: a packet that is loaded ahead of the stores of the lanes has the
-    # values from before them.  An unversioned AOT bundle runs the code for inputs at any
-    # offset.
-    fixed_bases = (
-        not s.ctx.env.config_spec.unversioned_aot_code and launches_traced_tensors(s.fn)
-    )
+    # values from before them.
+    fixed_bases = launches_traced_tensors(s.fn)
+    uneven_tiles = s.fn.cute_state.lanes.uneven_tiles if fixed_bases else {}
     store_tiers = bool(s.ctx.config.get("cute_store_packet_tiers", False))
     # ``cute_pointer_packets`` acts in a kernel with static shapes and
     # ``index_dtype=torch.int32`` only (``register_search_surface`` offers
@@ -1060,6 +1058,7 @@ def _vectorize_affine_tile_lanes(s: _DeviceBodyState) -> None:
             # As the packets above: a loop with ``mul.rn`` loaded single elements, at
             # any address.
             rounded_products=fixed_bases,
+            uneven_tiles=uneven_tiles,
         )
     else:
         s.kernel_body = vectorize_affine_tile_lanes(
@@ -1079,6 +1078,7 @@ def _vectorize_affine_tile_lanes(s: _DeviceBodyState) -> None:
             # As the packets above: a loop with ``mul.rn`` loaded single elements, at
             # any address.
             rounded_products=fixed_bases,
+            uneven_tiles=uneven_tiles,
         )
 
 
@@ -1855,6 +1855,7 @@ def _lower_scalar_epilogue(s: _DeviceBodyState) -> None:
 def _lower_philox_packets(s: _DeviceBodyState) -> None:
     from ..affine_vector_io import vectorize_affine_tile_lanes
     from ..philox_packets import lower_philox_packets
+    from ..promote_output_axis import launches_traced_tensors
 
     fn = s.fn
     constexpr_values = s.ctx.constexpr_values
@@ -1862,6 +1863,9 @@ def _lower_philox_packets(s: _DeviceBodyState) -> None:
     # (the ``vectorize_affine_tile_lanes`` pass declines a lane loop with a
     # random call), so it takes ``cute_store_packet_tiers`` as that pass does.
     store_tiers = bool(s.ctx.config.get("cute_store_packet_tiers", False))
+    uneven_tiles = fn.cute_state.lanes.uneven_tiles
+    if uneven_tiles and not launches_traced_tensors(fn):
+        uneven_tiles = {}
     s.kernel_body = lower_philox_packets(
         s.kernel_body,
         seed_exprs=fn.cute_state.explicit_rng_seed_exprs,
@@ -1877,6 +1881,7 @@ def _lower_philox_packets(s: _DeviceBodyState) -> None:
             float_names=s.ctx.float_scalar_names,
             numeric_scope=s.kernel_body,
             store_tiers=store_tiers,
+            uneven_tiles=uneven_tiles,
         ),
     )
 

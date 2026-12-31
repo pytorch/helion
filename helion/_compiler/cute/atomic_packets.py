@@ -818,8 +818,6 @@ def pack_lane_adds(
         not any(map(_lanes_add, iter_statements(body)))
         or capability is None
         or capability < _CUTE_VECTOR_ATOMIC_MIN_CAPABILITY
-        # (such a bundle runs the code for inputs at any address)
-        or env.config_spec.unversioned_aot_code
         or not launches_traced_tensors(device_function)
     ):
         return body
