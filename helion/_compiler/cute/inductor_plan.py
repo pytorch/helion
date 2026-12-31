@@ -2,7 +2,8 @@
 (``Backend.inductor_matmul_plan``): the tcgen05 rules of
 ``tcgen05/search_plan.py`` and the CTA-pair tile model of
 ``dense_aligned_n.py``, for 16-bit products (and TF32 transposes) on
-SM100-family GPUs."""
+SM100-family GPUs.  And which sums take the node that writes what they sum
+(``Backend.loads_slices_fast``)."""
 
 from __future__ import annotations
 
@@ -25,6 +26,7 @@ from . import tcgen05_constants
 from .cute_mma_dag import mma_dag_takes_row
 from .dense_aligned_n import dense_aligned_n_sixteen_bit
 from .dense_aligned_n import transposed_pair_tile_orientation
+from .emitters import lane_packets
 from .stage_aligned_operands import STAGED_ALIGNMENT_BYTES
 from .stage_aligned_operands import STAGING_MIN_ELEMENTS
 from .tcgen05 import search_plan
@@ -56,6 +58,7 @@ RULE_MODULES = (
     cute_mma_dag,
     cute_warp_mma_gemm,
     dense_aligned_n,
+    lane_packets,
     stage_aligned_operands,
     search_plan,
     tcgen05_constants,
@@ -70,6 +73,17 @@ def rules_key() -> str:
         pathlib.Path(str(module.__file__)).read_bytes() for module in RULE_MODULES
     )
     return hashlib.sha256(b"".join(sources)).hexdigest()
+
+
+def loads_slices_in_packets(dtype: torch.dtype, columns: int) -> bool:
+    """Whether the threads of a kernel that sums over a whole rdim load packets of two
+    elements or more along rows of ``columns`` elements. An odd number of them has none,
+    nor have int64 and fp64: for an int64 c of [4096, 16384] the two kernels of c = a + b
+    and its sum take 513 us and the one 986 us (B200, the best start configs of a
+    search). Nor has uint32: for c = a.float() * 2 of [256, 65536] 28.3 us and 45.2 us
+    (GB300, after a search). Nor has uint8 (0.67x for the sum of two tensors). int8, bool
+    and fp8 have packets of their own, but are not in the table: int8 lost, 0.40x."""
+    return columns % 2 == 0 and dtype in lane_packets._CUTE_VECTOR_UNROLL_DTYPES
 
 
 def transposed_product_wins(

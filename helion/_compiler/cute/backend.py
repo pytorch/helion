@@ -6329,6 +6329,11 @@ class CuteBackend(Backend):
     def runs_rolled_stores_by_lane(self) -> bool:
         return True
 
+    def loads_slices_fast(self, dtype: torch.dtype, columns: int) -> bool:
+        from .inductor_plan import loads_slices_in_packets
+
+        return loads_slices_in_packets(dtype, columns)
+
     def prefers_persistent_padded_reduction(
         self, extent: int, *, masked: bool, late_reads: int = 0, run: int = 0
     ) -> bool:

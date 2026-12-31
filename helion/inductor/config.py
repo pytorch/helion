@@ -83,7 +83,7 @@ def _source_files() -> list[pathlib.Path]:
 
 def _hash_sources() -> str:
     """The modules of helion.inductor, the shared division lowerings and
-    every registered backend's matmul rules (Backend.inductor_rules_key())."""
+    every registered backend's rules (Backend.inductor_rules_key())."""
     digest = hashlib.sha256(b"".join(path.read_bytes() for path in _source_files()))
     digest.update(pathlib.Path(inductor_lowering_extra.__file__).read_bytes())
     for name in sorted(list_backends()):

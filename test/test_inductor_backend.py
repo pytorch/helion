@@ -3466,6 +3466,67 @@ class TestInductorCute(InductorBackendTestCase):
     def test_message_of_an_assertion(self):
         check_message_of_an_assertion(self, "cute")
 
+    def test_unsplit_sum_takes_what_it_reads(self):
+        # c is computed in the kernel that sums it over the outermost dim
+        # (whole_sum_takes()), which then does not read it back:
+        #     tmp4 = tmp2.to(torch.bfloat16).to(torch.float32)
+        #     out0[:, tile_x] = tmp4.to(torch.bfloat16)
+        #     tmp5 = torch.sum(tmp4, -2)
+        def add(a, b):
+            c = a + b
+            return c, c.view(128, -1).sum(0, dtype=torch.float32)
+
+        def several(a, b):
+            c = torch.where(a > 0, a * b - a, b)
+            return c, c.view(128, -1).sum(0, dtype=torch.float32)
+
+        a, b = (
+            torch.randint(-8, 8, (1, 128, 64, 128), device=DEVICE).to(torch.bfloat16)
+            for _ in range(2)
+        )
+        for fn in (add, several):
+            (source,) = self.compile(fn, a, b, backend="cute")
+            self.assertRegex(source, r"out0\[:, tile_x\] = ", fn.__name__)
+            self.assertRegex(source, r"= torch\.sum\(tmp\d+, -2\)", fn.__name__)
+
+    def test_unsplit_sum_reads_what_was_rounded(self):
+        # The kernel that computes c sums it as its buffer holds it, rounded.
+        def total(c, dtype):
+            return c, c.view(128, -1).sum(0, dtype=dtype)
+
+        # inf for 300 * 300 in fp16, 90000 in fp32
+        def overflow(x):
+            return total(x * 300, torch.float32)
+
+        # 1 for 1 - 2**-10 in bf16, 0.99902 in fp32, which is 0 as an integer
+        def whole(x):
+            return total(x - 2**-10, torch.int32)
+
+        # 2**24 for an x of 41 * 2**24 in bf16. Inductor computes x * (1 / 41), 16777215
+        # in fp32, three of which do not cancel the fourth.
+        def quotient(x):
+            return total(x / 41.0, torch.float64)
+
+        def filled(value, dtype):
+            shape = (1, 128, 64, 128)
+            return torch.full(shape, value, device=DEVICE, dtype=dtype)
+
+        x = filled(0.0, torch.bfloat16)
+        x[:, :3] = 41 * 2**24
+        x[:, 3] = -3 * 41 * 2**24
+        for fn, arg, value in (
+            (overflow, filled(300.0, torch.float16), math.inf),
+            (whole, filled(1.0, torch.bfloat16), 128),
+            (quotient, x, 0),
+        ):
+            with self.subTest(fn=fn.__name__):
+                expected = fn(arg)
+                self.assertEqual(expected[1], torch.full_like(expected[1], value))
+                sources = self.compile(
+                    fn, arg, expected=expected, tol=0, backend="cute"
+                )
+                self.assertEqual(len(sources), 1)
+
     @needs_native_matmul
     def test_in_place_updates_read_the_old_values(self):
         def momentum(m, p, a, b):
@@ -7615,7 +7676,7 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
         # A sum over y that Inductor does not split (an x of 16384 over a y
         # of 256) reduces all of y in one kernel, which loads tile_x's whole
         # slice (in0[:, tile_x]): the GELU backward that writes the summed output
-        # keeps its kernel (only a split's first kernel takes the producer),
+        # keeps its kernel with Triton (Backend.loads_slices_fast()),
         # as in better-benchmark's sum_139a3020e8bf, also when another
         # reduction reads the sums over y (the sum of their squares, which
         # no split's later stage is), and when that reduction is lowered from

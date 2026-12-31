@@ -1505,6 +1505,23 @@ class Backend(abc.ABC):
         (``ReductionRoller.follower_refusal``)."""
         return False
 
+    def loads_slices_fast(self, dtype: torch.dtype, columns: int) -> bool:
+        """Whether a kernel that sums over a whole rdim, and so loads slices
+        ``x[:, tile_x]`` of rows of ``columns`` elements, is about as fast there as
+        one that loads ``x`` in flat tiles, for an ``x`` whose storage starts at a
+        multiple of 16 bytes.  helion.inductor computes what such a sum reads in
+        the kernel of the sum only where this holds for all tensors
+        (``choices.whole_sum_takes``).
+
+        The default is no.  Triton can load slices as fast.  But its search starts
+        from tiles of a few columns that hold all rows, and after a quick one the
+        kernel that also computed what it sums was more than 5% slower than the two in
+        23 of 204 cases, 0.67x at worst (GB300).
+
+        ``inductor_rules_key`` covers the code of an override.
+        """
+        return False
+
     def prefers_persistent_padded_reduction(
         self, extent: int, *, masked: bool, late_reads: int = 0, run: int = 0
     ) -> bool:
@@ -2704,8 +2721,8 @@ class Backend(abc.ABC):
         return MatmulPlan()
 
     def inductor_rules_key(self) -> str:
-        """A key of the code :meth:`inductor_matmul_plan` runs, part of
-        Inductor's FX graph cache key."""
+        """A key of the code :meth:`inductor_matmul_plan` and
+        :meth:`loads_slices_fast` run, part of Inductor's FX graph cache key."""
         return ""
 
     def parse_op_expression(self, text: str) -> ast.AST:
