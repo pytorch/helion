@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 from typing import cast
 
 import pytest
+import torch
 
 from helion._compiler.cute.tcgen05_config import CuteTcgen05Config
 from helion._compiler.cute.tcgen05_config import facts
@@ -29,10 +30,14 @@ def _metadata(
     metadata = CuteTcgen05Config.__new__(CuteTcgen05Config)
     metadata.config_spec = cast(
         "ConfigSpec",
-        SimpleNamespace(l2_groupings=sequence, indexing=SimpleNamespace(length=6)),
+        SimpleNamespace(
+            l2_groupings=sequence, indexing=SimpleNamespace(length=6), device=None
+        ),
     )
     metadata.matmul_block_ids = (matmul_root, matmul_root + 1, matmul_root + 2)
-    metadata.matmul_compile_time_static_extents = None
+    metadata.matmul_compile_time_static_extents = (8192, 4096, 1024)
+    metadata.matmul_input_dtype = torch.bfloat16
+    metadata.pipeline_smem_facts = None
     metadata.prologue_active = False
     monkeypatch.setattr(
         seeds, "full_tile_direct_entry_seed_eligible", lambda state: True
@@ -49,10 +54,10 @@ def _metadata(
 @pytest.mark.parametrize(
     "roots,matmul_root,values,expected",
     [
-        ((11,), 11, [8], [2]),
-        ((3, 11), 11, [8, 16], [8, 2]),
-        ((3, 11, 29), 11, [8, 16, 32], [8, 2, 32]),
-        ((3, 11, 29), 29, [8, 16, 32], [8, 16, 2]),
+        ((11,), 11, [8], [4]),
+        ((3, 11), 11, [8, 16], [8, 4]),
+        ((3, 11, 29), 11, [8, 16, 32], [8, 4, 32]),
+        ((3, 11, 29), 29, [8, 16, 32], [8, 16, 4]),
     ],
 )
 def test_direct_entry_projection_owns_only_its_mapped_root(
@@ -85,7 +90,7 @@ def test_direct_entry_projection_owns_only_its_mapped_root(
     default = seeds.full_tile_direct_entry_seed_config(metadata)
     assert default is not None
     expected_default = [1] * len(roots)
-    expected_default[roots.index(matmul_root)] = 2
+    expected_default[roots.index(matmul_root)] = 4
     assert default.l2_groupings == expected_default
 
 
@@ -97,7 +102,7 @@ def test_one_root_seed_retains_complete_original_payload(
     assert seed is not None
     assert seed.config == {
         "block_sizes": [256, 256, 128],
-        "l2_groupings": [2],
+        "l2_groupings": [4],
         "num_warps": 8,
         "num_stages": 4,
         "pid_type": "persistent_interleaved",
@@ -126,11 +131,11 @@ def test_one_root_seed_retains_complete_original_payload(
     assert values == [8]
 
 
-def test_direct_entry_groups_32_m_tiles_on_a_long_n_sweep(
+def test_direct_entry_groups_more_m_tiles_on_a_long_n_sweep(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """At least 32 N tiles (here 125 of 256 columns): the direct-entry seed
-    and its projection group 32 M tiles instead of 2."""
+    and its projection group the M tiles whose A stays in L2."""
     metadata = _metadata(monkeypatch, (11,), 11)
     metadata.matmul_compile_time_static_extents = (8192, 32000, 1024)
     seed = seeds.full_tile_direct_entry_seed_config(metadata)

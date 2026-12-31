@@ -10,11 +10,11 @@ import pytest
 import torch
 
 import helion
-from helion._compiler.cute.autotune.heuristics.cute import _FALLBACK_L2_BYTES
 from helion._compiler.cute.autotune.heuristics.cute import (
     _resident_input_eviction_policies,
 )
 from helion._compiler.cute.autotune.heuristics.cute import _reversed_root_loop_orders
+from helion._compiler.cute.target_facts import FALLBACK_L2_BYTES
 from helion._testing import cpu_render_target
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.sink_softmax_kernels import sink_normalize
@@ -112,7 +112,7 @@ def test_inputs_beyond_a_quarter_of_l2_are_not_kept() -> None:
     assert policies is not None
     assert {policies[slot] for slot in _slots(bound, "cos")} == {"l2_last"}
     assert {policies[slot] for slot in _slots(bound, "grad_k_out")} == {""}
-    assert _FALLBACK_L2_BYTES // 4 < (4 * 32 * 2048 * 128 * 2)
+    assert FALLBACK_L2_BYTES // 4 < (4 * 32 * 2048 * 128 * 2)
 
 
 def test_equal_streams_have_no_resident_variant() -> None:

@@ -17,7 +17,6 @@ from __future__ import annotations
 import collections
 import contextlib
 from copy import deepcopy
-import functools
 from functools import partial
 from itertools import combinations
 from itertools import zip_longest
@@ -17543,29 +17542,8 @@ class CuteTcgen05ClusterM2Heuristic(AutotunerHeuristic):
         return Config(**seed)
 
 
-# L2 capacity when the device cannot be queried (CPU code generation,
-# mocked devices): a conservative value below every current data-center part.
-_FALLBACK_L2_BYTES = 64 << 20
-
-
 def _device_l2_bytes(env: CompileEnvironment) -> int:
-    device = env.device
-    if device is not None and device.type == "cuda" and torch.cuda.is_available():
-        return _cuda_l2_bytes(device.index if device.index is not None else -1)
-    return _FALLBACK_L2_BYTES
-
-
-@functools.cache
-def _cuda_l2_bytes(index: int) -> int:
-    # Queried once per device: seed generation runs inside budgeted searches
-    # whose wall clock must not pay a driver round trip per search.
-    with contextlib.suppress(Exception):
-        return int(
-            torch.cuda.get_device_properties(
-                torch.device("cuda", index) if index >= 0 else "cuda"
-            ).L2_cache_size
-        )
-    return _FALLBACK_L2_BYTES
+    return target_facts.l2_bytes(env.device)
 
 
 def _resident_input_eviction_policies(env: CompileEnvironment) -> list[str] | None:

@@ -1148,8 +1148,7 @@ def test_partial_output_rows_load_one_tile_ahead() -> None:
 def test_long_n_sweep_defaults_group_by_32() -> None:
     """A multi-wave pair default walks groups of 32 M tiles on a long N sweep
     whatever grouping its seed carried (a plain output-edge GEMM's seed walks
-    groups of 4; the staged grouping has its own test,
-    ``test_staged_residual_long_sweep_groups_eight_m_tiles``)."""
+    groups of 4)."""
     with patch(
         "helion._compiler.cute.tcgen05.search_plan._cuda_num_sms_or_zero",
         return_value=148,
@@ -2378,25 +2377,33 @@ def test_whole_tile_residual_pair_default_stages_through_the_ring() -> None:
     assert three.config["l2_groupings"] == [TCGEN05_TWO_CTA_SEED_L2_GROUPING]
 
 
-def test_staged_residual_long_sweep_groups_eight_m_tiles() -> None:
-    """A long N sweep of a pair staging its exact-shape operands groups 8 M
-    tiles, not the plain sweep's 32: the staged operands stream through L2
-    beside the group's A panels (eleven residuals, 4096x16384x4096: 0.80 of
-    the ATen GEMM grouped by 32, 0.83 by 8)."""
+def test_residuals_shorten_the_groups_of_a_long_sweep() -> None:
+    """The residuals of a group pass through L2 beside its rows of A. With
+    100 MiB of L2, K = 4096 leaves 16 M tiles to a group of a plain GEMM and
+    8 where the epilogue adds three residuals."""
     m, n, k = 4096, 16384, 4096
-    with patch(
-        "helion._compiler.cute.tcgen05.search_plan._cuda_num_sms_or_zero",
-        return_value=148,
+    groupings = []
+    with (
+        patch(
+            "helion._compiler.cute.tcgen05.search_plan._cuda_num_sms_or_zero",
+            return_value=148,
+        ),
+        patch("helion._compiler.cute.target_facts.l2_bytes", return_value=100 << 20),
     ):
-        config = _three_residual_mm._bind_isolated(
-            (
-                torch.empty((m, k), dtype=torch.bfloat16),
-                torch.empty((k, n), dtype=torch.bfloat16),
-                *(torch.empty((m, n), dtype=torch.bfloat16) for _ in range(3)),
-            )
-        ).config_spec.default_config()
-    assert config.config["tcgen05_aux_load_mode"] == "epi_tma"
-    assert config.config["l2_groupings"] == [8]
+        for kernel, residuals in ((plain_mm_into, 0), (_three_residual_mm, 3)):
+            config = kernel._bind_isolated(
+                (
+                    torch.empty((m, k), dtype=torch.bfloat16),
+                    torch.empty((k, n), dtype=torch.bfloat16),
+                    *(
+                        torch.empty((m, n), dtype=torch.bfloat16)
+                        for _ in range(residuals)
+                    ),
+                    *([torch.empty((m, n), dtype=torch.bfloat16)] * (not residuals)),
+                )
+            ).config_spec.default_config()
+            groupings.append((config.config["block_sizes"][0], config.l2_groupings))
+    assert groupings == [(256, [16]), (256, [8])]
 
 
 @pytest.mark.parametrize(
