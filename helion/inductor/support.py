@@ -16,8 +16,10 @@ from torch._inductor.codegen.simd import SIMDScheduling
 from torch._inductor.ir import ComputedBuffer
 from torch._inductor.loop_body import MemoryUsageType
 from torch._inductor.runtime.hints import DeviceProperties
+from torch._inductor.runtime.runtime_utils import is_power_of_2
 from torch._inductor.runtime.runtime_utils import last_power_of_2
 from torch._inductor.runtime.runtime_utils import next_power_of_2
+from torch._inductor.scheduler import MixOrderReduction
 from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
@@ -175,6 +177,9 @@ MIX_ORDER_FINISHES = hasattr(SIMDKernel, "mix_order_partial_finishes")
 # (https://github.com/pytorch/pytorch/pull/206417), which
 # kernel.in_buffer_order() does for the versions before.
 MIX_ORDER_LAYOUTS = hasattr(SIMDScheduling, "_mix_order_partial_layout")
+# Whether Inductor plans a pair itself, as FusedMixOrderReductions then asks for
+# its number of groups (https://github.com/pytorch/pytorch/pull/208218).
+MIX_ORDER_PLAN = hasattr(MixOrderReduction, "plan")
 # The features with which CSEProxy propagates the dtypes and shapes of op
 # results, and upcast_compute_type() computes fp16 and bf16 in fp32, for a
 # backend not called "triton" (https://github.com/pytorch/pytorch/pull/207499);
@@ -195,16 +200,20 @@ def mix_order_split(xnumel: int, device: torch.device) -> int | None:
     them (HelionScheduling.codegen_mix_order_reduction()), whose kernel tiles
     the splits and loops over the x indices of each: a power of two from 16 to
     128 that divides xnumel, the largest of those that leaves 8 splits per SM
-    if one does, as Inductor's Triton kernel picks; None if no such power
-    divides it. A split that divides xnumel gives the kernel a [splits, split,
-    r] view of each [x, r] tensor, in0[tile_y, tile_x, :]."""
+    if one does, as Inductor's Triton kernel picks. If none divides it, the
+    largest multiple of 4 up to that size that does, else the largest other
+    divisor, else None. CuTe reads 4 rows of a split at once with packets along
+    each row only where 4 divides the split. A split that divides xnumel gives
+    the kernel a [splits, split, r] view of each [x, r] tensor,
+    in0[tile_y, tile_x, :]."""
     splits = DeviceProperties.create(device).multi_processor_count * 8
-    split = min(max(last_power_of_2(xnumel // splits), 16), 128)
-    while split >= 16:
-        if xnumel % split == 0:
-            return split
-        split //= 2
-    return None
+    target = min(max(last_power_of_2(xnumel // splits), 16), 128)
+    # The first size of the best kind
+    return min(
+        (size for size in range(target, 15, -1) if xnumel % size == 0),
+        key=lambda size: (not is_power_of_2(size), size % 4 != 0),
+        default=None,
+    )
 
 
 # The splits from which on a second launch pays (splits_partials_sum()). On a GB300

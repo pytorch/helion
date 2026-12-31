@@ -119,6 +119,7 @@ from helion.inductor.lowering import softmax_division
 from helion.inductor.lowering.mm import register_mm
 from helion.inductor.support import MIX_ORDER_FINISHES
 from helion.inductor.support import MIX_ORDER_REDUCTION
+from helion.inductor.support import mix_order_split
 import helion.language as hl
 from helion.runtime.kernel import BoundKernel
 from helion.runtime.kernel import Kernel
@@ -1063,6 +1064,43 @@ class InductorBackendTestCase(TestCase):
             with self.subTest(fn=fn.__name__):
                 own, chosen = self.compile_as_searched(fn, x, w, backend=backend)
                 self.assertNotEqual(own, chosen)
+
+    def check_sums_in_loop(self, backend, *shapes):
+        """The plan of a searched graph (mix_order), for an x of each of `shapes`: sums
+        over x of what a kernel with a sum over r computes, added up in its loop, and
+        one kernel for the casts of both. Whole numbers, whose sums are exact."""
+
+        def fn(x, w):
+            y = x * (x * w).sum(-1, keepdim=True)
+            return y, y.sum(0).bfloat16(), (y * x).sum(0).bfloat16()
+
+        def apart(a, p, q, x):
+            # Neither sum of x needs the other. The first result fits into the buffer
+            # of a.sum(), which CuTe would update once for each lane of a row.
+            return a.sum(-1, True) + p * q, (x * p * q).sum(-1), x.sum(0)
+
+        def ints(*shape):
+            return torch.randint(-1, 2, shape, device=DEVICE).float()
+
+        # The split of an odd number of rows depends on the GPU.
+        self.enterContext(split_as_on_gb300())
+        for x, r in shapes:
+            split = mix_order_split(x, torch.device(DEVICE))
+            loop_of_rows = f"for tile_x in hl.tile({split}):"
+            with self.subTest(x=x, r=r):
+                args = ints(x, r), ints(r)
+                own, chosen = self.compile_as_searched(fn, *args, backend=backend)
+                self.assertNotIn("ws[1, tile_y, :] = part1", "\n".join(own))
+                (loop,) = (s for s in chosen if "ws[1, tile_y, :] = part1" in s)
+                self.assertIn(loop_of_rows, loop)
+                self.assertIn("out0[tile_y, tile_x, :] = ", loop)
+                (casts,) = (s for s in chosen if ".to(torch.bfloat16)" in s)
+                self.assertIn("out1[tile_x] = ", casts)
+            with self.subTest(x=x, r=r, apart=True):
+                args = ints(x, 48), ints(x, 1), ints(x, 1), ints(x, r)
+                _, chosen = self.compile_as_searched(apart, *args, backend=backend)
+                (loop,) = (s for s in chosen if "ws[0, tile_y, :] = part0" in s)
+                self.assertIn(loop_of_rows, loop)
 
     def compile_as_searched(self, fn, *args, **options):
         """The kernels of `fn` at their default configs in Inductor's plan, and in the
@@ -3823,6 +3861,11 @@ class TestInductorCute(InductorBackendTestCase):
     def test_fusion_orders(self):
         self.check_fusion_orders("cute")
 
+    def test_sums_in_loop(self):
+        # CuTe refuses the default blocks of such a loop.
+        with pin_blocks(1):
+            self.check_sums_in_loop("cute", (24576, 384), (42875, 384))
+
     def test_mix_order_result_order(self):
         self.check_mix_order_result_order("cute")
 
@@ -6566,6 +6609,12 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
     def test_fusion_orders(self):
         with pin_blocks(8):
             self.check_fusion_orders("triton")
+
+    def test_sums_in_loop(self):
+        # No long rows: Triton needs minutes for this loop over blocks of rows of 512
+        # values.
+        with pin_blocks(1):
+            self.check_sums_in_loop("triton", (2**18, 32), (7 * 35**3, 32))
 
     def test_mix_order_result_order(self):
         with pin_blocks(8):

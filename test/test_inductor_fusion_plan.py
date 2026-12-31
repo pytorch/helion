@@ -35,6 +35,8 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.cpu_only
 
 FP32 = torch.float32.itemsize
+# So few rows that Inductor mixes no sum over x with one over r.
+UNMIXED = (2048, 8192)
 
 # PyTorch 2.16.0 does not have it, and some of its nightlies do.
 _needs_avoid_modular_indexing = pytest.mark.skipif(
@@ -79,7 +81,8 @@ def _own_plan(fn: Callable[..., object], *args: torch.Tensor, code=False, **opti
 
 
 def _split_first(x):
-    y = x.relu()
+    # The loop of a mixed pair takes no row with a stride, so y stays outside.
+    y = x * x.flatten()[:768:2]
     return y, y.sum(-1), (y * x).sum(0)
 
 
@@ -89,7 +92,7 @@ def _split_last(x):
 
 
 def _split_between(x):
-    y = x.relu()
+    y = x * x.flatten()[:768:2]
     z = y * x
     return y, z, (y * x).sum(0), z.sum(-1)
 
@@ -152,20 +155,22 @@ def _shared_scale_joined(x, w):
     [
         # The splits of z.sum(0) and (z * x).sum(0) join each other before either can
         # take z, which first waits for y. The two of them then take both.
-        (_chain, 2 * 65536 * 384 * FP32),
-        # y waits for the 384 values of m, not for an array of its own size.
-        (_small_operand, 65536 * 384 * FP32),
+        (_chain, 2),
+        # y waits for one row of m, not for an array of its own size.
+        (_small_operand, 1),
         # The split loads the scale c as y does. That is not what they share.
-        (_shared_scale, 65536 * 384 * FP32),
-        (_shared_scale_joined, 2 * 65536 * 384 * FP32),
+        (_shared_scale, 1),
+        (_shared_scale_joined, 2),
     ],
 )
 def test_a_split_takes_its_producer(fn, saved: int, plans) -> None:
-    _searched(fn, cuda_tensor(65536, 384), cuda_tensor(1, 384))
+    x, r = UNMIXED
+    _searched(fn, cuda_tensor(x, r), cuda_tensor(1, r))
     own, *ordered = plans
     least = min(plan for plan in ordered if plan.launches <= own.launches)
-    # Each array that is not loaded or stored again, up to a few sums.
-    assert own.num_bytes - least.num_bytes == pytest.approx(saved, rel=0.06)
+    # The arrays that are not loaded or stored again, up to a few sums.
+    size = x * r * FP32
+    assert own.num_bytes - least.num_bytes == pytest.approx(saved * size, rel=0.06)
 
 
 def test_a_tie_keeps_inductors_plan(plans) -> None:
@@ -188,7 +193,7 @@ def _save_a_few_bytes(x, w, b):
 
 def _save_a_launch(x, w, b):
     y = x * w + b
-    return y, y - y.sum(1, keepdim=True), y.sum(0).sqrt()
+    return y, y - y.amax(1, keepdim=True), y.sum(0).sqrt()
 
 
 @pytest.mark.parametrize(
@@ -541,8 +546,9 @@ def test_slices_and_gathers_load_what_they_take(fn, arrays: float, plans) -> Non
 
 def _one_lookup_in_both_sums(h, t, i, j):
     # Inductor joins the sums in a kernel that loads t[i] once. If the split takes y
-    # instead, h is loaded once less, and t[i] once more.
-    y = h.relu()
+    # instead, h is loaded once less, and t[i] once more. (The loop of both sums takes
+    # no row with a stride, so y stays outside.)
+    y = h * h.flatten()[:768:2]
     return y, (y * t[i]).sum(-1), (y * h * t[i]).sum(0)
 
 
@@ -661,10 +667,10 @@ def test_a_producer_left_alone_gets_its_own_loops_back() -> None:
     # Inductor's own plan is kept here, and its run left a producer with the loops of
     # a split that did not take it.
     def fn(x, z):
-        y = x + z.view(512, 64, 2048).transpose(0, 1).reshape(32768, 2048)
+        y = x + z.view(32, 64, 8192).transpose(0, 1).reshape(UNMIXED)
         return y.sum(0), y.square().mean(-1)
 
-    args = cuda_tensor(32768, 2048), cuda_tensor(32768, 2048)
+    args = cuda_tensor(*UNMIXED), cuda_tensor(*UNMIXED)
     with inductor_config.patch(avoid_modular_indexing=True):
         assert _searched(fn, *args) == _own_plan(fn, *args)
 

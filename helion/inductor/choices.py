@@ -17,12 +17,14 @@ from torch._inductor.choices import FusionScore
 from torch._inductor.choices import InductorChoices
 from torch._inductor.choices import Sortable
 from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
+from torch._inductor.dependencies import Dep
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.ir import BaseView
 from torch._inductor.ir import ComputedBuffer
 from torch._inductor.ir import FlexibleLayout
 from torch._inductor.ir import InputBuffer
 from torch._inductor.ir import MutableBox
+from torch._inductor.ir import NonOwningLayout
 from torch._inductor.ir import Pointwise
 from torch._inductor.ir import Reduction
 from torch._inductor.ir import ReinterpretView
@@ -30,6 +32,7 @@ from torch._inductor.ir import StorageBox
 from torch._inductor.ir import TensorBox
 from torch._inductor.loop_body import MemoryUsageType
 from torch._inductor.runtime.hints import DeviceProperties
+from torch._inductor.runtime.runtime_utils import is_power_of_2
 from torch._inductor.runtime.runtime_utils import next_power_of_2
 from torch._inductor.scheduler import BaseSchedulerNode
 from torch._inductor.scheduler import FusedMixOrderReductions
@@ -68,6 +71,7 @@ from .codegen.kernel import binade_sums_exact
 from .codegen.kernel import kept_whole
 from .codegen.kernel import matmul_welford_stage
 from .codegen.kernel import partial_is_result
+from .codegen.overrides import upcast_compute_type
 from .codegen.tiling import REDUCTION_RUNS_MAX
 from .codegen.tiling import UNROLLED_RDIM_MAX
 from .codegen.tiling import rereads_rdim
@@ -610,11 +614,42 @@ class SplitReindex:
 class OrderedFusion:
     """One run of the fusion with an order for the splits (fusion_plan)."""
 
-    order: ProducerOrder
+    # None for that of the scores.
+    order: ProducerOrder | None
     # By the pair of a producer and a split, until the two fuse.
     reindexes: dict[tuple[BaseSchedulerNode, BaseSchedulerNode], SplitReindex] = (
         dataclasses.field(default_factory=dict)
     )
+    # The sums over x, by name, that only mix_order.join_sums_over_x() puts into a loop:
+    # that which computes what they add up. For
+    #     y = x * x.sum(-1, True); return y, y.sum(0)
+    # the split of y.sum(0) waits until one kernel computes y, and then adds y up there.
+    sums: frozenset[str] = frozenset()
+    # Whether they still wait, and fuse with nothing.
+    waiting: bool = False
+    # Whether join_sums_over_x() is asking.
+    joining: bool = False
+
+    def only_joins(self, *groups: BaseSchedulerNode) -> bool:
+        return any(
+            not self.sums.isdisjoint(group.get_operation_names()) for group in groups
+        )
+
+
+def fusion_run(
+    scheduler: Scheduler, node1: BaseSchedulerNode, node2: BaseSchedulerNode
+) -> OrderedFusion | None:
+    """The run that decides whether two nodes of Helion's CUDA backend fuse, None in
+    Inductor's own."""
+    device = node1.get_device()
+    if (
+        inductor_config.cuda_backend != "helion"
+        or device is None
+        or device.type != "cuda"
+        or device != node2.get_device()
+    ):
+        return None
+    return cast("HelionScheduling", scheduler.get_backend(device)).ordered_fusion
 
 
 def ordered_fusion(
@@ -622,14 +657,8 @@ def ordered_fusion(
 ) -> OrderedFusion | None:
     """The run that decides whether the reduction `node2` takes the pointwise `node1`,
     None in Inductor's own."""
-    if (
-        inductor_config.cuda_backend == "helion"
-        and not node1.is_reduction()
-        and node2.is_reduction()
-        and (device := node1.get_device()) is not None
-        and device.type == "cuda"
-    ):
-        return cast("HelionScheduling", scheduler.get_backend(device)).ordered_fusion
+    if not node1.is_reduction() and node2.is_reduction():
+        return fusion_run(scheduler, node1, node2)
     return None
 
 
@@ -892,19 +921,19 @@ _UNFUSED_REINDEX: weakref.WeakKeyDictionary[
 ] = weakref.WeakKeyDictionary()
 
 
-def save_unfused_reindexes(nodes: Iterable[object]) -> Callable[[], None]:
-    """What puts back the loops that `nodes` have here to be restored, after another
-    run of the fusion (fusion_plan)."""
+def save_unfused_reindexes(nodes: Iterable[object]) -> Callable[[object], None]:
+    """What puts back the loops that one of `nodes` has here to be restored, after
+    another run of the fusion (fusion_plan)."""
     entries = {
         node: _UNFUSED_REINDEX.get(node)
         for node in nodes
         if isinstance(node, SchedulerNode)
     }
 
-    def put_back() -> None:
-        for node, entry in entries.items():
+    def put_back(node: object) -> None:
+        if isinstance(node, SchedulerNode):
             _UNFUSED_REINDEX.pop(node, None)
-            if entry is not None:
+            if (entry := entries[node]) is not None:
                 _UNFUSED_REINDEX[node] = entry
 
     return put_back
@@ -937,6 +966,17 @@ def restore_unfused_reindex(node: BaseSchedulerNode) -> None:
         refresh_group_node_dependencies(node)
 
 
+def reduced_sizes(*groups: BaseSchedulerNode) -> set[tuple[sympy.Expr, ...]]:
+    """How many elements each reduction of `groups` keeps, and how many it reduces to
+    each. Of a split reduction, the numbers before the split."""
+    return {
+        tuple(MixOrderReduction.get_numel_rnumel(node))
+        for group in groups
+        for node in group.get_nodes()
+        if node.is_reduction()
+    }
+
+
 def holds_reduction_prologue(*groups: BaseSchedulerNode) -> bool:
     """Whether `groups` hold a pointwise node one of their reductions reads, a
     producer fused before it (reindex_onto_reduction()): Inductor's
@@ -947,6 +987,200 @@ def holds_reduction_prologue(*groups: BaseSchedulerNode) -> bool:
     nodes = [sn for group in groups for sn in group.get_nodes()]
     pointwise = OrderedSet(sn.get_name() for sn in nodes if not sn.is_reduction())
     return any(sn.is_reduction() and pointwise & sn.ancestors for sn in nodes)
+
+
+def stores_at_loaded_index(*groups: BaseSchedulerNode, joined: bool) -> bool:
+    """Whether `groups` store at an index that they load, as t[i] = y does:
+        out1[hl.arange(rdim) + 384*tmp9.reshape([tile_y, tile_x, 1])] = tmp3
+    CuTe cannot prove that two rows store to different elements. In a loop that also
+    sums over x it then refuses most configs, the default one among them, and a search can
+    end without one. `joined` asks for a loop of mix_order.join_sums_over_x().
+
+    An add (accumulate=True) is an atomic, which it takes in Inductor's own pairs, but not
+    always in loops of join_sums_over_x():
+        hl.atomic_add(out1, [tmp9], tmp4)
+        part0 = part0 + torch.sum(tmp3 - tmp4.reshape([tile_y, tile_x, 1]), 1)
+    Of these a search can end without a config, too."""
+    return any(
+        isinstance(dep, MemoryDep)
+        and (joined or dep.mode is None)
+        and dep.is_indirect()
+        for group in groups
+        for dep in group.read_writes.writes
+    )
+
+
+def updates_what_it_loads(*groups: BaseSchedulerNode, joined: bool) -> bool:
+    """Whether `groups` update an array in place that they load, in a way that CuTe
+    cannot run in a loop that also sums over x.
+
+    It runs what needs no reduction of a row once for each element of the row. For
+        y = x + s; m.copy_(m + s); return y.sum(-1), y.sum(0)
+    it would add s to m 384 times, without an error:
+        for synthetic_lane_1 in range(384):
+            for tile_offset_1 in range(0, 32, 32):
+                in2[tile_y, tile_x] += tmp5
+    An update of a whole row is right there, and so is one that needs a reduction.
+
+    In a loop of mix_order.join_sums_over_x() (`joined`), every update counts, as m in
+        y = (x - m).exp(); m.copy_(y.sum(1, True)); return y, y.sum(0)
+    CuTe can run that loop over tile_x twice, once for the sum over r and once for what
+    needs it. The second run would load the new m, so CuTe refuses it."""
+    nodes = sorted(
+        (sn for group in groups for sn in group.get_nodes()),
+        key=lambda sn: sn.min_order,
+    )
+    size = max(map(MixOrderReduction.get_numel, nodes))
+    # What an earlier update of an array gave stands for the array.
+    real = nodes[0].scheduler.mutation_real_name
+    # The names of what the loop computes, of what in that needs a reduction, of the
+    # arrays that it loads, and of those that it updates in such a way.
+    computed, reduced, loaded, updated = set(), set(), set(), set()
+    for sn in nodes:
+        reads = {dep.name for dep in sn.read_writes.reads if isinstance(dep, MemoryDep)}
+        loaded.update(real.get(name, name) for name in reads - computed)
+        computed |= sn.get_buffer_names()
+        if sn.is_reduction() or reads & reduced:
+            reduced |= sn.get_buffer_names()
+            repeated = False
+        else:
+            # An atomic runs once.
+            repeated = MixOrderReduction.get_numel(sn) < size and not any(
+                isinstance(dep, MemoryDep) and dep.mode is not None
+                for dep in sn.read_writes.writes
+            )
+        if joined or repeated:
+            updated.update(
+                real.get(name, name)
+                for output in sn.get_outputs()
+                for name in output.get_mutations()
+            )
+    return not loaded.isdisjoint(updated)
+
+
+def shares_what_it_stores(*groups: BaseSchedulerNode) -> bool:
+    """Whether `groups` store an array and access another one in the same buffer, as the
+    parts of a cat that Inductor computes in place:
+        return torch.cat([y, 2 * y]), y.sum(0)
+    CuTe compares whole buffers. For it the loop stores one of them twice, so it refuses
+    most configs, and a search can end without one."""
+
+    real = groups[0].scheduler.mutation_real_name
+
+    def buffer(name: str) -> str:
+        name = real.get(name, name)
+        layout = V.graph.get_buffer(name).maybe_get_layout()
+        if isinstance(layout, NonOwningLayout):
+            return buffer(layout.view.get_name())
+        return name
+
+    stored, loaded = (
+        {dep.name for dep in deps if isinstance(dep, MemoryDep)}
+        for deps in (
+            [dep for group in groups for dep in group.read_writes.writes],
+            [dep for group in groups for dep in group.read_writes.reads],
+        )
+    )
+    arrays = [buffer(name) for name in stored | loaded]
+    return any(arrays.count(buffer(name)) > 1 for name in stored)
+
+
+def has_fast_rows(*groups: BaseSchedulerNode) -> bool:
+    """Whether CuTe has fast layouts for a loop of mix_order.join_sums_over_x() over
+    `groups`. All of them need sums over r in float32, no random numbers, and a load of
+    another row for each x. Else a search can end without a config, as for
+        tmp0 = in0[tile_y, tile_x, :].to(torch.int64)
+        tmp1 = torch.sum(tmp0, -1)
+    and for one row that all x share:
+        tmp0 = in0[:]
+        tmp1 = torch.sum(tmp0, -1)
+
+    A row in several pieces has to have them 4 bytes or a multiple of it apart, the least
+    that a packet of several 16-bit values takes. The loop over
+        w[:, :, :128].reshape(65536, 256)  # w: [65536, 2, 128 + gap], fp16
+    runs at 0.83x of a kernel for each sum with a gap of 5, where it loads one value at a
+    time, 1.00x with one of 6 and 1.28x with one of 16 (GB300). A row in one piece can
+    begin anywhere: 1.55x for w[:, 5:] of a w [75900, 261]."""
+    nodes = [
+        node
+        for group in groups
+        for node in group.get_nodes()
+        if isinstance(node, SchedulerNode)
+    ]
+    rows = [node for node in nodes if node.is_reduction() and not is_split(node)]
+    _, r = MixOrderReduction.get_numel_rnumel(rows[0])
+    computed = {name for node in nodes for name in node.get_buffer_names()}
+    # A PyTorch kernel that wrote an array in place, as b[mask] = v, stands for the array,
+    # but has no layout.
+    real = nodes[0].scheduler.mutation_real_name
+
+    def loads_each_row(dep: Dep) -> bool:
+        if not isinstance(dep, MemoryDep) or dep.name in computed:
+            return False
+        name = real.get(dep.name, dep.name)
+        # The last dims make up a row, as [2, 128] one of 256 values.
+        place: set[sympy.Basic] = set()
+        size: sympy.Expr = sympy.S.One
+        names = cast("tuple[sympy.Symbol, ...]", dep.var_names)
+        for var, extent in reversed([*zip(names, dep.size, strict=True)]):
+            if size == r:
+                break
+            place.add(var)
+            size = sympy.Mul(size, extent)
+        index = cast("sympy.Expr", dep.index)
+        if size != r or index.free_symbols <= place:
+            return False
+        # A row in pieces has a term for the piece and one for the place in it, as in
+        # 266*x + 133*(r // 128) + r % 128.
+        begin = storage_offset(V.graph.get_buffer(name))
+        terms = sympy.expand(sympy.Add(index, begin)).as_coefficients_dict()
+        if sum(not term.free_symbols.isdisjoint(place) for term in terms) < 2:
+            return True
+        itemsize = V.graph.get_dtype(name).itemsize
+        return all(
+            scale == 1
+            and not term.free_symbols.isdisjoint(place)
+            or scale * itemsize % 4 == 0
+            for term, scale in terms.items()
+        )
+
+    # PyTorch 2.17 asks there which device the kernel is for. That is set only while one is
+    # generated, not in the fusion:
+    #     RuntimeError: No current device
+    device = rows[0].get_device()
+    assert device is not None
+    with V.graph.set_current_device(device):
+        in_float32 = all(
+            upcast_compute_type(V.graph.get_dtype(name)) == torch.float32
+            for node in rows
+            for name in node.get_buffer_names()
+        )
+
+    return (
+        any(
+            loads_each_row(dep)
+            for node in nodes
+            if not is_split(node)
+            for dep in node.read_writes.reads
+        )
+        and in_float32
+        and not any(
+            name.startswith("rand")
+            for node in nodes
+            if node._body is not None
+            for name in node._body.op_counts
+        )
+    )
+
+
+def cute_keeps_apart(*groups: BaseSchedulerNode, joined: bool) -> bool:
+    """Whether CuTe needs `groups` in kernels of their own, and not in a loop that also
+    sums over x (takes_mix_order_pair())."""
+    return config.backend == "cute" and (
+        stores_at_loaded_index(*groups, joined=joined)
+        or updates_what_it_loads(*groups, joined=joined)
+        or (joined and (shares_what_it_stores(*groups) or not has_fast_rows(*groups)))
+    )
 
 
 def orders_partials(node: BaseSchedulerNode) -> bool:
@@ -3119,12 +3353,12 @@ class HelionChoices(InductorChoices):
         second read would not come from L2 (5 * 2**20 elements, with an x of
         4096 or more), with config.triton.mix_order_reduction on. Helion's
         conditions (takes_mix_order_pair()): an rdim a factory names
-        (factory_names_rdim()) and a split of x that divides it
+        (factory_names_rdim()) and a power of two that divides x as its split
         (mix_order_split()). Neither node may already be in a mix-order
         kernel, nor may the node that is not contiguous
         (FusedMixOrderReductions' node2) hold a producer of its reductions
-        (holds_reduction_prologue()). can_fuse() checks the latter condition
-        again when extending a pair. helion.inductor takes such a pair in
+        (holds_reduction_prologue()). HelionScheduling.can_fuse() checks the
+        latter condition again when extending a pair. helion.inductor takes such a pair in
         can_fuse(), can_fuse_horizontal(), score_fusion() and HelionScheduling's
         can_fuse_horizontal() and fuse(). From PyTorch 2.17 on, Inductor's
         own fusion hooks take it, as they take Triton's (SIMDScheduling's
@@ -3173,19 +3407,32 @@ class HelionChoices(InductorChoices):
     ) -> bool:
         """Helion's conditions on a pair of candidates
         (mix_order_candidates()) that passes Inductor's check, as
-        mix_order_reductions() lists them."""
+        mix_order_reductions() lists them, and CuTe's (cute_keeps_apart()). In the run
+        for the loops join_sums_over_x() forms those of OrderedFusion.sums. It has more
+        conditions than Inductor's check, and takes a split of x that is no power of
+        two."""
         device = node1.get_device()
         assert device is not None
         contiguous = node1 if MixOrderReduction.is_contiguous_node(node1) else node2
         other = node2 if contiguous is node1 else node1
-        if holds_reduction_prologue(other):
+        run = fusion_run(node1.scheduler, node1, node2)
+        joining = run is not None and run.joining
+        if (
+            holds_reduction_prologue(other)
+            or cute_keeps_apart(node1, node2, joined=joining)
+            or (run is not None and run.only_joins(other) and not joining)
+        ):
             return False
         xnumel, rnumel = MixOrderReduction.get_numel_rnumel(contiguous)
         return (
             isinstance(xnumel, sympy.Integer)
             and isinstance(rnumel, sympy.Integer)
+            # A sum of [512, 32768] can have the loops of a split one of [16, 1048576],
+            # and the two fuse. The pair undoes the split, so it cannot run both.
+            and reduced_sizes(other) == {(rnumel, xnumel)}
             and factory_names_rdim(int(rnumel))
-            and mix_order_split(int(xnumel), device) is not None
+            and (split := mix_order_split(int(xnumel), device)) is not None
+            and (is_power_of_2(split) or joining)
             and orders_partials(other)
         )
 
@@ -3207,14 +3454,16 @@ class HelionChoices(InductorChoices):
         computing a cat of equal parts stays out of a reduction kernel that
         loops over long chunks or runs (masked_into_looped_split()), and a
         reduction stays out of a BatchNorm over a cat kept as one kernel
-        (reduction_beside_parts_kept_whole()). A mix-order pair's
-        non-contiguous side takes no extension that would schedule a
-        pointwise producer after its reduction (holds_reduction_prologue()). A dot
+        (reduction_beside_parts_kept_whole()). A dot
         may take a private operand broadcast over one output axis
         (project_dot_prologue).
         The projected producer may only fuse into its consumer. A terminal
         matrix reduction finishes its group. A full row writes the
-        result directly, a fold uses just its partials."""
+        result directly, a fold uses just its partials. A node that waits
+        (OrderedFusion) fuses with nothing."""
+        run = fusion_run(scheduler, node1, node2)
+        if run is not None and run.waiting and run.only_joins(node1, node2):
+            return False
         if config.backend == "cute" and any(
             isinstance(group, FusedSchedulerNode)
             and HelionChoices.matmul_reduction(group.get_nodes())
@@ -3253,26 +3502,6 @@ class HelionChoices(InductorChoices):
             masked_into_looped_split(node1, node2)
             or reduction_beside_parts_kept_whole(node1, node2)
             or search_apart(scheduler, node1, node2)
-        ):
-            return False
-        # FusedMixOrderReductions also asks can_fuse() about extending
-        # either side of an existing pair. Apply takes_mix_order_pair()'s
-        # checks to the combined non-contiguous side then too.
-        # Otherwise, adding y = x * x and y.sum(0) to x.sum(1), x.sum(0)
-        # makes the wrapper read y before its allocation (UnboundLocalError):
-        #     helion_fused_sum_0(..., reinterpret_tensor(buf3, ...), ...)
-        #     buf3 = empty_strided_cuda(...)
-        #     helion_fused_mul_1(..., reinterpret_tensor(buf3, ...))
-        if (
-            inductor_config.cuda_backend == "helion"
-            and node1.is_reduction()
-            and (device := node1.get_device()) is not None
-            and device.type == "cuda"
-            and isinstance(
-                pair := scheduler.get_fused_node(node1), FusedMixOrderReductions
-            )
-            and node1 is pair.node2
-            and (holds_reduction_prologue(node1, node2) or not orders_partials(node2))
         ):
             return False
         run = ordered_fusion(scheduler, node1, node2)
@@ -3343,7 +3572,7 @@ class HelionChoices(InductorChoices):
             )
         ):
             trial = run.reindexes.get((node1, node2))
-            return run.order.rank(
+            score = (
                 trial.score
                 if trial is not None
                 else cast(
@@ -3351,6 +3580,7 @@ class HelionChoices(InductorChoices):
                     InductorChoices.score_fusion(scheduler, node1, node2),
                 )
             )
+            return score if run.order is None else run.order.rank(score)
         # InductorChoices.score_fusion() returns a FusionScore, typed Sortable.
         score = cast(
             "FusionScore", InductorChoices.score_fusion(scheduler, node1, node2)

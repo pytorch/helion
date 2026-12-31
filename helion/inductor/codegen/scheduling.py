@@ -52,7 +52,11 @@ from .. import config as helion_config
 from ..choices import HelionChoices
 from ..choices import OrderedFusion
 from ..choices import PointwiseLoops
+from ..choices import cute_keeps_apart
 from ..choices import fused_reindex
+from ..choices import holds_reduction_prologue
+from ..choices import orders_partials
+from ..choices import reduced_sizes
 from ..choices import restore_unfused_reindex
 from ..support import DTYPE_SHAPE_PROPAGATION
 from ..support import MIX_ORDER_FINISHES
@@ -799,6 +803,8 @@ class HelionScheduling(SIMDScheduling):
             return False
         if self._overwrites_before_read(node1, node2):
             return False
+        if not self._pair_takes(node1, node2):
+            return False
         layouts = dot_layouts(node2)
         if len(dot_layouts(node1) | layouts) > 1:
             return False
@@ -820,6 +826,50 @@ class HelionScheduling(SIMDScheduling):
             return False
         with config.patch({"triton.tiling_prevents_pointwise_fusion": False}):
             return super().can_fuse(node1, node2)
+
+    def _pair_takes(self, node1: BaseSchedulerNode, node2: BaseSchedulerNode) -> bool:
+        """Whether a mixed pair can take `node2` beside `node1`, one of its two sides.
+        True if `node1` is in no pair. The rules for two nodes that make up a pair
+        (HelionChoices.takes_mix_order_pair()) hold for what joins it, too:
+
+        Neither side takes what CuTe needs apart (cute_keeps_apart()).
+
+        The side over x takes no producer of its reductions
+        (holds_reduction_prologue()). For
+            y = x * x; return x.sum(1), x.sum(0), y, y.sum(0)
+        the wrapper would read y before its allocation (UnboundLocalError):
+            helion_fused_sum_0(..., reinterpret_tensor(buf3, ...), ...)
+            buf3 = empty_strided_cuda(...)
+            helion_fused_mul_1(..., reinterpret_tensor(buf3, ...))
+
+        And it takes only reductions of the same [x, r]. Inductor compares the loops.
+        For an x of [65536, 384]
+            return x.sum(1), x.sum(0), x.view(512, 128, 384).sum(1)
+        the last sum has those of the split x.sum(0). The pair undoes the split, and
+        codegen would fail:
+            unexpected group: (65536, 384) != (128, 196608)
+        A pair of join_sums_over_x() takes no further reduction at all, on either side. The
+        sums over x that can join have done so, and _can_join() has not seen a reduction
+        over r that comes later. It could be a slow one there, as the amax in
+            return x.sum(-1), x.sum(0), x.amax(-1)
+        if Inductor compares one reader of x at a time. Nor does one of Inductor's own
+        pairs take a sum that waits for join_sums_over_x()."""
+        pair = node1.scheduler.get_fused_node(node1)
+        if not isinstance(pair, FusedMixOrderReductions):
+            return True
+        run = self.ordered_fusion
+        joined = run is not None and run.only_joins(pair.node2, node2)
+        if cute_keeps_apart(*pair.get_nodes(), node2, joined=joined):
+            return False
+        if joined and node2.is_reduction():
+            return False
+        if node1 is not pair.node2:
+            return True
+        return (
+            not holds_reduction_prologue(node1, node2)
+            and orders_partials(node2)
+            and len(reduced_sizes(node1, node2)) == 1
+        )
 
     def can_fuse_vertical(
         self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
@@ -1004,7 +1054,12 @@ class HelionScheduling(SIMDScheduling):
                 if isinstance(term, SchedulerNode) and term.is_reduction()
             }
         with config.patch({"triton.mix_order_reduction_split_size": split}):
-            super().codegen_mix_order_reduction(node)
+            if node.node2.ancestors & node.node1.get_operation_names():
+                # A sum over x of what the loop computes (mix_order). Inductor's
+                # public method checks that neither node needs the other.
+                self._codegen_mix_order_reduction(node.node1, node.node2)
+            else:
+                super().codegen_mix_order_reduction(node)
 
     def codegen_template(
         self,
@@ -1116,34 +1171,18 @@ class HelionScheduling(SIMDScheduling):
         load of a buffer the kernel stores reads its own segment's part."""
         helion_kernel = cast("HelionKernel", kernel)
         if kernel.mix_order_reduction and helion_config.backend == "cute":
-            # CuTe may interchange the lane loop and the loop over tile_x,
-            # then replay the body to finish the reduction over r. For
-            # y = x + a.cumsum(-1) and y + y.sum(1, keepdim=True) beside
-            # x.sum(0), decide_inplace_update() would reuse the cumsum:
-            #     tmp1 = in_out0[tile_y, tile_x, :]
-            #     tmp2 = tmp0 + tmp1
-            #     tmp3 = torch.sum(tmp2, -1)
-            #     ...
-            #     in_out0[tile_y, tile_x, :] = tmp5
-            # The replay could read tmp5 in place of tmp1 (BackendUnsupported).
-            # Keep inputs of full-tile pointwise stores apart from their
-            # outputs. Reduced epilogues outside the loop may still reuse.
-            protected = V.graph.never_reuse_buffers
-            added = (
-                OrderedSet(
-                    read.name
-                    for node in EnableReduction.filter(node_schedule)
-                    if not node.is_reduction()
-                    for read in node.read_writes.reads
-                    if node.can_inplace(read)
-                )
-                - protected
-            )
-            protected.update(added)
-            try:
+            # No output takes the buffer of an input. CuTe may run the body of the
+            # loop over tile_x more than once: for each lane of a row, or again to
+            # finish the reduction over r. For c = a.sum(1, True) + p * q beside
+            # (x * p * q).sum(1) and x.sum(0), decide_inplace_update() would give c
+            # the buffer of a.sum(1, True):
+            #     tmp0 = in_out0[tile_y, tile_x]
+            #     tmp3 = tmp1 * tmp2
+            #     tmp4 = tmp0 + tmp3
+            #     in_out0[tile_y, tile_x] = tmp4
+            # and each run would add p * q once more, without an error.
+            with config.patch(inplace_buffers=False):
                 super()._codegen_node_schedule_body(node_schedule, kernel)
-            finally:
-                protected.difference_update(added)
             return
         if helion_kernel.segments:
             self.codegen_rdim_segments(node_schedule, helion_kernel)
