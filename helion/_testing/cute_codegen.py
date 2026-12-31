@@ -337,16 +337,17 @@ def priced_smem_allocations(
             ``tcgen05_grouped_worklist_smem_bytes`` with its geometry bound.
 
     Returns:
-        The ``(bytes, alignment)`` allocations the bound lays out, in order,
-        and its total. Tests compare the allocations with those of a rendered
-        kernel (``smem_allocations``).
+        The ``(bytes, alignment)`` allocations the bound lays out, in the
+        order in which the kernel makes them, and its total. Tests compare the
+        allocations with those of a rendered kernel (``smem_allocations``).
     """
-    append = tcgen05_constants._append_aligned_tcgen05_smem
+    layout = tcgen05_constants.tcgen05_smem_layout_bytes
     with patch.object(
-        tcgen05_constants, "_append_aligned_tcgen05_smem", wraps=append
-    ) as appended:
+        tcgen05_constants, "tcgen05_smem_layout_bytes", wraps=layout
+    ) as laid_out:
         total = footprint()
-    return [call.args[1:] for call in appended.call_args_list], total
+    ((allocations,), _) = laid_out.call_args
+    return allocations, total
 
 
 def cpu_bind(

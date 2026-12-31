@@ -13008,10 +13008,11 @@ def _tcgen05_grouped_mn_device_tile_seeds(
     tile gets a second seed with it: both depths are measured.  One staging
     can take more than the ring: a program that stores into rows of a flat
     buffer keeps the source's first row of every group, eight bytes a group,
-    which is more than a tile's ring of two stages from 1,043 groups on (the
-    128x224 tile; most tiles from 2,067).  A tile's seeds then stop at the
-    ring that fits beside that table, so that no seed is deeper than the
-    footprint its config is held to
+    which is more than a tile's ring of two stages and its TensorMap from
+    1,041 groups on with a 16-bit output (the 128x224 tile; most tiles from
+    2,065) and from 2,065 with a 32-bit one (most tiles from 4,113).  A
+    tile's seeds then stop at the ring that fits beside that table, so that
+    no seed is deeper than the footprint its config is held to
     (``_grouped_worklist_nm_ab_config_mismatch``), and a tile without two
     operand stages beside the table has no seed
     (``tcgen05_grouped_mn_tile_unseeded``, which a proof ahead of the seeds

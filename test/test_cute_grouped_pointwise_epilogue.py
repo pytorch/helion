@@ -22,6 +22,8 @@ from __future__ import annotations
 
 from copy import deepcopy
 import re
+from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -33,12 +35,22 @@ from helion._compiler.cute.autotune.heuristics.cute import (
 )
 from helion._compiler.cute.state import cute_env_state
 from helion._compiler.cute.tcgen05_config import surface as tcgen05_surface
+from helion._compiler.cute.tcgen05_constants import tcgen05_grouped_worklist_smem_bytes
 from helion._testing import DEVICE
+from helion._testing import cute_epilogue
+from helion._testing import cute_offline
+from helion._testing.cute_codegen import HostStorage
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import gb300_target
 from helion._testing.cute_dense_tcgen05 import require_blackwell_tcgen05_runtime
 from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
+from helion.runtime.cute import launcher
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from helion.runtime.kernel import BoundKernel
 
 pytestmark = pytest.mark.cpu_only
 
@@ -435,6 +447,94 @@ def test_grouped_combine_dless_scatter_seeds_and_codegen_cpu(
             assert one_cta_mn
             code_1cta = bk.to_triton_code(one_cta_mn[0])
             assert "_helion_tc_gepi.scatter_add_row_v4" in code_1cta
+
+
+def _footprint(groups: int, stages: int) -> int:
+    """The price of a pair's 256 x 256 tile whose rows add up."""
+    return tcgen05_grouped_worklist_smem_bytes(
+        group_count=groups,
+        device_split_sizes=True,
+        sched_stage_count=1,
+        bm=256,
+        bn=256,
+        bk=64,
+        dtype_bytes=2,
+        ab_stages=stages,
+        acc_stages=2,
+        c_stages=2,
+        cluster_m=2,
+        orientation="mn",
+        output_staging="registers",
+    )
+
+
+def _combine_on_the_host(groups: int, use_bias: bool) -> tuple[object, ...]:
+    S, K, N, T = 8192, 512, 256, 512
+    return (
+        torch.empty(S, K, dtype=torch.bfloat16),
+        torch.empty(groups, K, N, dtype=torch.bfloat16).transpose(1, 2),
+        torch.zeros(groups + 1, dtype=torch.int32),
+        torch.empty(S),
+        torch.zeros(S, dtype=torch.int32),
+        torch.empty(groups, N, dtype=torch.bfloat16),
+        torch.empty(T, N),
+        use_bias,
+    )
+
+
+def _pair_config(bound: BoundKernel, stages: int) -> helion.Config:
+    """The config of a pair's 256 x 256 tile, with the maps of the inputs that a launch
+    rewrites for each group."""
+    mn, _ = _split_mn_nm(list(bound.config_spec.compiler_seed_configs))
+    seed = next(
+        c.config
+        for c in mn
+        if c["tcgen05_grouped_worklist_source_m_tile"] == 256
+        and c["tcgen05_grouped_worklist_mma_n"] == 256
+        and c["tcgen05_ab_stages"] == 6
+    )
+    return helion.Config.from_dict(
+        seed | {"tcgen05_grouped_full_allocation_a": False, "tcgen05_ab_stages": stages}
+    )
+
+
+def _shared_bytes(code: str, args: tuple[object, ...], folder: Path) -> int:
+    """What ptxas allocates for the kernel."""
+    source = folder / "combine.py"
+    source.write_text(code)
+    host = [
+        arg.as_subclass(HostStorage) if isinstance(arg, torch.Tensor) else arg
+        for arg in args
+    ]
+    maps = torch.empty((152, 3, 128), dtype=torch.uint8).as_subclass(HostStorage)
+    with patch.object(
+        launcher, "_tcgen05_grouped_dynamic_tensormap_workspace", return_value=maps
+    ):
+        (cubin,) = cute_offline.offline_cubins(
+            source,
+            _grouped_combine_kernel.name,
+            host,
+            target=cute_epilogue.gb300_render_target,
+            arch="sm_103a",
+            num_sm=152,
+        )
+    # (without the 1024 bytes that it adds, which the capacity does not count)
+    (shared,) = cute_offline.cubin_shared_bytes(cubin).values()
+    return shared - 1024
+
+
+def test_grouped_footprint_is_what_ptxas_lays_out(tmp_path: Path) -> None:
+    """The kernel declares the array of its last allocation first. In the order of the
+    allocations, seven stages beside 129 groups would be 232432 bytes and fit, where
+    ptxas counts 232452 of the 232448 and refuses them."""
+    args = _combine_on_the_host(129, use_bias=False)
+    with cute_epilogue.gb300_render_target():
+        bound = _grouped_combine_kernel._bind_isolated(args)
+        code = bound.to_triton_code(_pair_config(bound, 6))
+        assert _footprint(129, 7) == 232452
+        with pytest.raises(helion.exc.InvalidConfig, match="per-CTA SMEM footprint"):
+            bound.to_triton_code(_pair_config(bound, 7))
+    assert _shared_bytes(code, args, tmp_path) == _footprint(129, 6)
 
 
 def test_grouped_scatter_misaligned_out_falls_back_to_scalar_cpu() -> None:

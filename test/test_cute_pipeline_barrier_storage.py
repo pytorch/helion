@@ -3,7 +3,6 @@ from __future__ import annotations
 import ast
 import math
 from typing import TYPE_CHECKING
-from unittest.mock import patch
 
 import pytest
 import torch
@@ -22,6 +21,7 @@ from helion._testing.cute_aux import aux_config as _config
 from helion._testing.cute_aux import cpu_codegen
 from helion._testing.cute_aux import rank_two_code
 from helion._testing.cute_aux import rank_two_inputs
+from helion._testing.cute_codegen import priced_smem_allocations
 from helion.exc import InvalidConfig
 import helion.language as hl
 from helion.runtime.cute import sass_check
@@ -200,11 +200,8 @@ def test_grouped_full_empty_allocations(block_k: int) -> None:
 
 @pytest.mark.parametrize("stages", [1, 2, 3, 7, 12])
 def test_grouped_accounting_charges_both_barrier_arrays(stages: int) -> None:
-    append = tcgen05_constants._append_aligned_tcgen05_smem
-    with patch.object(
-        tcgen05_constants, "_append_aligned_tcgen05_smem", wraps=append
-    ) as allocations:
-        tcgen05_constants.tcgen05_grouped_worklist_smem_bytes(
+    allocations, _ = priced_smem_allocations(
+        lambda: tcgen05_constants.tcgen05_grouped_worklist_smem_bytes(
             group_count=8,
             device_split_sizes=True,
             sched_stage_count=1,
@@ -217,9 +214,10 @@ def test_grouped_accounting_charges_both_barrier_arrays(stages: int) -> None:
             c_stages=2,
             cluster_m=2,
         )
+    )
     # This precedes the output TensorMap and C ring. Their 128/1024-byte
     # alignment can hide a wrong AB size in the final total at common depths.
-    assert allocations.call_args_list[-3].args[1:] == (2 * stages * 8, 8)
+    assert allocations[-3] == (2 * stages * 8, 8)
 
 
 def test_existing_grouped_cap_boundary_is_preserved() -> None:
@@ -238,8 +236,9 @@ def test_existing_grouped_cap_boundary_is_preserved() -> None:
             cluster_m=2,
         )
 
-    assert footprint(8) == 227 * 1024
-    assert footprint(51) > 227 * 1024
+    assert footprint(8) == 232196
+    assert footprint(20) == 232436
+    assert footprint(21) > 227 * 1024
 
 
 def test_the_grouped_worklist_keeps_its_one_and_two_stage_mailbox() -> None:

@@ -1456,18 +1456,18 @@ def _most_groups(store_bytes: int = 2) -> int:
 
 
 @pytest.mark.parametrize("model", MODELS)
-def test_default_of_a_view_holds_its_rings_through_5857_groups(model: str) -> None:
+def test_default_of_a_view_holds_its_rings_through_5856_groups(model: str) -> None:
     """The bound the gate asks, in numbers: the three stages the default
     falls back to, on two CTAs of 128 columns, 256 rows of the group and 64
-    of K, beside the layout of the groups.  With a 16-bit store 5,857
-    groups take the 232,448 bytes a CTA of either model may request, and
-    the bound of 5,858 ends 1,024 bytes past them; with a 32-bit store
-    5,037 and 5,038.
+    of K, beside the layout of the groups.  With a 16-bit store 5,856
+    groups take 232,420 of the 232,448 bytes a CTA of either model may
+    request, and the bound of 5,857 ends 4 bytes past them; with a 32-bit
+    store 5,037 take 232,436, and 5,038 are 4 bytes too many.
 
     Those are the gate's cutoffs, not the planner's.  The bound is priced
     on the widest tile of a seed family; the default's own takes 224 rows
     of the group, 6,144 bytes less on three stages, and holds them through
-    6,164 groups (5,345 with a 32-bit store).  One group past the cutoff
+    6,164 groups (5,344 with a 32-bit store).  One group past the cutoff
     the default of the stored order's kernel is the pair on three stages
     and compiles: the gate declines a kernel there whose default would
     compile, and it keeps its generic lowering
@@ -1489,23 +1489,24 @@ def test_default_of_a_view_holds_its_rings_through_5857_groups(model: str) -> No
     )
     with _model(model):
         capacity = target_facts.per_cta_smem_capacity_bytes(torch.device("cuda"))
-        assert _most_groups() == 5857
+        assert _most_groups() == 5856
         assert _most_groups(4) == 5037
         stored = wp.plain._bind_isolated(
-            wp.operands(experts=5858, rows=256, n=128, k=64)
+            wp.operands(experts=5857, rows=256, n=128, k=64)
         )
         default = stored.config_spec.default_config()
         assert default["block_sizes"] == list(cute_mma._WORKLIST_SEED_CARRIER_TILE)
         assert default["tcgen05_ab_stages"] == 3
         assert "tcgen05" in stored.to_code(default)
     assert capacity == 232448
-    assert footprint(5857, 2, 2) == footprint(5037, 2, 4) == capacity
-    assert footprint(5858, 2, 2) == footprint(5038, 2, 4) == capacity + 1024
-    assert footprint(5858, 2, 2) - own(group_count=5858, output_dtype_bytes=2) == 6144
-    assert own(group_count=6164, output_dtype_bytes=2) == capacity
-    assert own(group_count=5345, output_dtype_bytes=4) == capacity
-    assert own(group_count=6165, output_dtype_bytes=2) == capacity + 1024
-    assert own(group_count=5346, output_dtype_bytes=4) == capacity + 1024
+    assert footprint(5856, 2, 2) == capacity - 28
+    assert footprint(5037, 2, 4) == capacity - 12
+    assert footprint(5857, 2, 2) == footprint(5038, 2, 4) == capacity + 4
+    assert footprint(5857, 2, 2) - own(group_count=5857, output_dtype_bytes=2) == 6144
+    assert own(group_count=6164, output_dtype_bytes=2) == capacity - 12
+    assert own(group_count=5344, output_dtype_bytes=4) == capacity - 28
+    assert own(group_count=6165, output_dtype_bytes=2) == capacity + 20
+    assert own(group_count=5345, output_dtype_bytes=4) == capacity + 4
 
 
 def _disqualified(fact: str):
