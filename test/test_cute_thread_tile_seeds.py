@@ -490,9 +490,12 @@ def test_thread_tiles_cover_the_innermost_tile_and_thread_the_outermost(
         assert _cannot_be_ordered(bound)
         seeds = _seeds(bound)
         assert seeds[-2:] == tiles == _thread_tiles(bound)
-        # The first of the other seeds is refused, as every one of them is.
-        with pytest.raises(BackendUnsupported, match=REFUSAL):
-            _code(bound, seeds[0])
+        # The first of the other seeds is refused, as every one of them is.  A kernel
+        # with a declared minimum has none: they flatten its loop, which is pinned.
+        assert (len(seeds) == 2) == (kernel is _declared_minimum)
+        for other in seeds[:-2][:1]:
+            with pytest.raises(BackendUnsupported, match=REFUSAL):
+                _code(bound, other)
         code = _code(bound, tiles[0])
     # A tile of one element is no axis of the block's threads.
     assert f"block=({launch}))" in code

@@ -84,6 +84,7 @@ from .._compiler.compile_environment import _is_supported_tensor_input_source
 from .._compiler.compile_environment import _replay_tensor_input_source
 from .._compiler.compile_environment import _symint_free_symbols
 from .._compiler.compile_environment import namedtuple_fields
+from .._compiler.compile_environment import rows_overlap
 from .._compiler.compile_environment import shape_env_var_hints
 from .._compiler.compile_environment import (
     tensor_descriptor_layout_signature_from_strides,
@@ -10947,9 +10948,11 @@ def _dynamic_tensor_key(
 ) -> Hashable:
     dtype = fn.settings.index_dtype
     bucketed = _bucketed_size(obj)
+    # Nothing for the usual tensor, whose key and saved configs stay as they were.
+    overlap = ("rows_overlap",) if _overlaps_itself(obj) else ()
     if dtype is torch.int64:
         # Tensor dimensions and total storage already fit signed Int64.
-        return _with_xpu_model(obj, (obj.dtype, bucketed, static_indices))
+        return _with_xpu_model(obj, (obj.dtype, bucketed, static_indices, *overlap))
     limit = None if dtype is None else torch.iinfo(dtype).max
     width = _dynamic_tensor_width_key(
         obj,
@@ -10962,7 +10965,21 @@ def _dynamic_tensor_key(
             and get_backend_class(fn.settings.backend).indexes_strided_inputs
         ),
     )
-    return _with_xpu_model(obj, (obj.dtype, bucketed, width, static_indices))
+    return _with_xpu_model(obj, (obj.dtype, bucketed, width, static_indices, *overlap))
+
+
+def _overlaps_itself(tensor: torch.Tensor) -> bool:
+    """Whether two indices of ``tensor`` name one element (``rows_overlap``), on which
+    a binding may rest (``CompileEnvironment.rows_lie_apart``).  Not asked of a tensor
+    of another trace, whose symbols a comparison would guard, nor of one in a cell of
+    a callable, whose layout may run the caller's code when it is read."""
+    return (
+        len(_function_walk.full) == _function_walk.base_depth
+        and tensor.layout is torch.strided
+        and not tensor._has_symbolic_sizes_strides
+        and not tensor.is_contiguous()
+        and rows_overlap(tensor.size(), tensor.stride())
+    )
 
 
 def _sequence_key(fn: Kernel, obj: Sequence) -> Hashable:

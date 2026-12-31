@@ -9946,6 +9946,36 @@ inputs with two seeds, six element layouts and three loop layouts.
   `test_unmarked_offset_selected_dtype_matches_eager` in
   `test/test_device_host_tensor_alias.py`.
 
+## torch-compile-copies-an-argument-whose-rows-overlap-densely
+
+- Area: `torch.compile` of a function that calls a kernel, with the graph
+  backends `eager`, `aot_eager` and `inductor`, for an argument that the
+  kernel writes and whose rows overlap.
+- What is wrong: with `x = torch.ones(68).as_strided((8, 12), (8, 1))`, rows
+  of 12 elements that begin 8 apart, this kernel doubles what two rows share
+  twice, as eager PyTorch does. Called under `torch.compile`, it doubles all
+  elements once: 28 of the 68 are wrong.
+
+  ```python
+  for _ in hl.tile(1, block_size=1):
+      for i, j in hl.tile([8, 12], block_size=[1, 16]):
+          x[i, j] = x[i, j] * 2
+  ```
+
+  The graph clones the argument, which gives each row elements of its own,
+  runs the kernel on the clone and copies it back. Measured on a GB300 at
+  `c2b23131b`: `inductor` with Triton and CuTe, `static_shapes` or not,
+  flattened tiles or not; `eager` and `aot_eager` with Triton,
+  `static_shapes` and unflattened tiles alone.
+- Since: on `main` when the entry was added.
+- Why deferred: the functional copy of the kernel (`_clone_tensors`) would
+  have to keep such a layout. That could make `eager` and `aot_eager` right,
+  where `x[i] = x[i] * 2` for each row, without a Helion kernel, is right.
+  With `inductor` those statements are wrong in the same 28 elements, so its
+  buffers would have to keep the layout, too. This changes the copies of
+  every kernel in a graph, and was found by a change to `flatten_loops`.
+- Pinned by: none.
+
 ## augmented-assignment-does-not-reach-a-views-aliases
 
 - Area: device tracing of augmented assignment
@@ -10845,7 +10875,8 @@ inputs with two seeds, six element layouts and three loop layouts.
   share storage (`first` and `first[0, 0]`), a device pointer
   (`hl.stacktensor_like`), or one tensor whose rows overlap
   (`x.as_strided((3, 64), (32, 1))`). A load behind a store inside an `if`
-  or `while`, and a store behind a load or another store anywhere.
+  or `while`, a store behind a load or another store anywhere, and, where
+  rows overlap, the load of the next row in a loop of the device.
 - What is wrong: `mark_intra_loop_raw_barriers` places no barrier in a
   branch and none ahead of a store, and the thread-barrier pass compares
   subscripts alone. It takes `a[i, c]` and `ahead[i, c]` for one element, so
@@ -10887,11 +10918,46 @@ inputs with two seeds, six element layouts and three loop layouts.
   calls, which is no guarantee: its code has no more order. The fp16 call
   takes the tcgen05 pipeline, which loads the scalar ahead of its stores,
   and matched in 20 calls.
+
+  Rows of 12 elements that begin 8 apart, `x = torch.ones(68).as_strided((8,
+  12), (8, 1))`, doubled one after the other: the threads load a row while
+  others still store the one before it. On a GB300, 28 of the 68 elements were
+  wrong in each of 200 launches; Triton had all right.
+
+  ```python
+  for _ in hl.tile(1, block_size=1):
+      for i, j in hl.tile([8, 12], block_size=[1, 16]):
+          x[i, j] = x[i, j] * 2
+  ```
 - Since: on `main` when the entry was added.
 - Why deferred: a barrier hangs where threads take the branch differently,
   and a refusal takes kernels that are right, such as one that uses
   `a[:, :4]` and `a[:, 4:]`. The walk, the thread barriers and the lane
   loops would have to compare where two views lie in the storage.
+- Pinned by: none.
+
+## cute-iterations-that-scatter-to-one-place-left-unordered
+
+- Area: CuTe backend, a loop of the device whose later iterations store to
+  places that the data picks and that earlier ones stored to.
+- What is wrong: with `loop_orders=[[1, 0]]` for the inner loop no barrier
+  stands between two iterations, so a slow thread can store an earlier row
+  over a later one. The last row should win:
+
+  ```python
+  for b in hl.tile(256, block_size=1):  # x and cols: 256 x 16 x 60
+      for i, j in hl.tile([16, 60], block_size=[1, 64]):
+          hl.store(out, [b.index[:, None], cols[b, i, j]], x[b, i, j])
+  ```
+
+  On a GB300, 6 of 200 launches were wrong with a permutation of the columns
+  in each row, in up to 17 of 15,360 elements. In the order `[0, 1]`, which
+  has a barrier behind the loop over the columns, and on Triton, all were
+  right.
+- Since: on `main` when the entry was added.
+- Why deferred: a store at an index that the data picks would wait for every
+  thread in each iteration, also where the places never repeat, as in most
+  scatters. Only timings can judge that.
 - Pinned by: none.
 
 ## cute-serial-scan-copy-depends-on-an-inner-lane
