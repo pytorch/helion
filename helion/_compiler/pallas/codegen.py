@@ -21,9 +21,9 @@ from helion._compiler.pallas.dma import allocate_dma_resources
 from helion._compiler.pallas.dma import async_copy_statements
 from helion._compiler.pallas.plan_tiling import pattern_value_dims
 from helion._compiler.pallas.printer import rounding_stays_a_float
+from helion._compiler.pallas.tensorcore_plan import PROJECTION_DTYPE_META
 from helion._compiler.pallas.vmem_scalar_load import classify_vmem_scalar_load
 from helion._compiler.pallas.vmem_scalar_load import emit_vmem_scalar_load
-from helion._compiler.variable_origin import TileEndOrigin
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -47,6 +47,25 @@ def _host_tensor_arg_name(state: CodegenState, tensor: torch.Tensor) -> str | No
     if tensor not in HostFunction.current().tensor_to_origin:
         return None
     return state.device_function.tensor_arg(tensor).name
+
+
+def _memory_dtype(state: CodegenState, tensor: torch.Tensor) -> torch.dtype:
+    if state.fx_node is None:
+        return tensor.dtype
+    return state.fx_node.meta.get(PROJECTION_DTYPE_META, tensor.dtype)
+
+
+def memory_dtype_str(state: CodegenState, tensor: torch.Tensor) -> str:
+    return CompileEnvironment.current().backend.dtype_str(_memory_dtype(state, tensor))
+
+
+def projection_ref(state: CodegenState, tensor: torch.Tensor, name: str) -> str:
+    # Bitcast before indexing. A bitcast of the loaded value would still
+    # require Mosaic to issue an FP16 vector load.
+    dtype = _memory_dtype(state, tensor)
+    if dtype == tensor.dtype:
+        return name
+    return f"{name}.bitcast({CompileEnvironment.current().backend.dtype_str(dtype)})"
 
 
 def _load_route(
@@ -96,6 +115,7 @@ def load_expr(
         return select_gathered_by_load_mask(
             state, subscript, tensor, expr_from_string(f"{dma_ref}[...]")
         )
+    active_name = projection_ref(state, tensor, active_name)
     if isinstance(plan, OneHotGatherPlan):
         return emit_gather(state, plan.plan, active_name)
 
@@ -167,6 +187,51 @@ def scalar_extent(tensor: torch.Tensor, ref_name: str, dim: int) -> str:
     if tensor in HostFunction.current().tensor_to_origin:
         return DeviceFunction.current().tensor_size(tensor, dim).name
     return f"{ref_name}.shape[{dim}]"
+
+
+def root_grid_index(
+    state: CodegenState,
+    tensor: torch.Tensor,
+    dim: int,
+    entry: object,
+    index: str | None = None,
+) -> str:
+    """Address a scalar root grid panel on a full tensor, as the launcher does.
+
+    Keep the grid coordinate signed for arithmetic in the body. Only the
+    access can resolve a negative index, using this tensor's logical extent
+    before any host padding.
+    """
+    if index is None:
+        index = state.device_function.literal_expr(entry)
+    env = CompileEnvironment.current()
+    grids = env.config_spec.literal_root_grid_steps
+    if not grids or not isinstance(entry, torch.SymInt):
+        return index
+    # A derived coordinate such as i + 1 takes the scalar DMA path. Wrap
+    # the result of the expression once, after all its arithmetic.
+    from ..indexing_strategy import scalar_index_may_be_negative
+
+    expr = entry._sympy_()
+    for symbol in expr.free_symbols:
+        bid = env.get_block_id(symbol)
+        if bid is None or bid not in grids:
+            continue
+        begin, step = env.loop_starts[bid][0]
+        if (
+            isinstance(begin, int)
+            and begin >= 0
+            and isinstance(step, int)
+            and step >= 0
+            # Division and remainder by a positive literal preserve
+            # nonnegativity. An offset like i - 1 need not.
+            and (expr == symbol or not scalar_index_may_be_negative(entry))
+        ):
+            continue
+        extent = state.device_function.tensor_size(tensor, dim).name
+        wrapped = f"jnp.where(({index}) < 0, ({index}) + {extent}, ({index}))"
+        return f"jnp.clip({wrapped}, 0, {extent} - 1)"
+    return index
 
 
 def prepare_scalar_access(
@@ -282,7 +347,7 @@ def _expanded_and_masked(
     result = with_unit_axes(result, none_dims)
     mask_expr = _load_mask_expr(state, subscript, tensor)
     if mask_expr is not None:
-        result = select_by_mask(result, mask_expr, tensor.dtype)
+        result = select_by_mask(result, mask_expr, _memory_dtype(state, tensor))
     return result
 
 
@@ -383,7 +448,7 @@ def select_gathered_by_load_mask(
     )
     if mask_expr is None:
         return block
-    return select_by_mask(block, mask_expr, tensor.dtype)
+    return select_by_mask(block, mask_expr, _memory_dtype(state, tensor))
 
 
 def _hbm_load_expr(
@@ -676,7 +741,6 @@ def _load_mask_expr(
     With ``skip_flattened_tiles`` a tile of a flattened loop in the
     subscript has no term (``_tile_of_a_flattened_loop``).
     """
-    from helion._compiler.compile_environment import CompileEnvironment
     from helion._compiler.pallas.ordered_carry import unowned_rows_never_stored
     from helion._compiler.pallas.plan_tiling import TensorIndexPattern
     from helion._compiler.pallas.plan_tiling import TilePattern
@@ -687,7 +751,6 @@ def _load_mask_expr(
         return None
 
     indexing_patterns = _get_indexing_patterns(state, tensor)
-    env = CompileEnvironment.current()
     output_sizes = [*output_val.size()]
     if not unit_axes:
         value_dim = 0
@@ -703,7 +766,12 @@ def _load_mask_expr(
     # ``defer_pallas_load_masks`` -- masked later in the consumer layout instead.
     deferred = state.fx_node.meta.get("pallas_deferred_mask_block_ids") or frozenset()
     mask_exprs: list[str] = []
-    dtype_str = env.backend.dtype_str(tensor.dtype)
+    # The predicate for a raw copy only selects between 16-bit words.
+    # Keep it at index width through the reshape and broadcast.
+    mask_dtype = (
+        torch.int32 if PROJECTION_DTYPE_META in state.fx_node.meta else tensor.dtype
+    )
+    dtype_str = CompileEnvironment.current().backend.dtype_str(mask_dtype)
     out_dim = 0
     tensor_dim = 0
 
@@ -863,7 +931,8 @@ def _clamped_dims(
     tensor: torch.Tensor,
     subscript: list[object] | tuple[object, ...],
     index_parts: list[str],
-) -> list[tuple[int | torch.SymInt, int] | None]:
+    ref_name: str | None,
+) -> list[tuple[int | str, int] | None]:
     """Per dim of the loaded or stored value, without the unit axes of its
     ``None`` entries: ``(dim_size, block_size)`` where the launcher's
     BlockSpec clamp makes the kernel ref smaller than the tile, else ``None``.
@@ -876,7 +945,8 @@ def _clamped_dims(
     indexed via ``pl.ds()`` are ds-padded instead of clamped.
 
     A symbolic extent may be clamped by the launcher at each call. Loads and
-    stores resolve that extent from the actual indexed ref's shape.
+    stores resolve that extent on the ref's original axis. A gather can
+    replace one table axis with several index axes in the value.
     """
     from helion._compiler.compile_environment import CompileEnvironment
     from helion._compiler.pallas.plan_tiling import TilePattern
@@ -887,25 +957,23 @@ def _clamped_dims(
         return []
 
     env = CompileEnvironment.current()
-    clamps: list[tuple[int | torch.SymInt, int] | None] = []
+    clamps: list[tuple[int | str, int] | None] = []
     tensor_dim = 0
-    index_part_idx = 0
 
     for idx, pattern in zip(subscript, patterns, strict=True):
         if idx is None:
             continue
 
-        index_part = index_parts[index_part_idx]
-        index_part_idx += 1
-
         clamp = None
-        if isinstance(pattern, TilePattern) and index_part == ":":
+        if isinstance(pattern, TilePattern) and index_parts[tensor_dim] == ":":
             block_size = env.block_sizes[pattern.block_id].from_config(state.config)
             dim_size = tensor.shape[tensor_dim]
-            if isinstance(block_size, int) and (
-                isinstance(dim_size, torch.SymInt) or dim_size < block_size
-            ):
-                clamp = (dim_size, block_size)
+            if isinstance(block_size, int):
+                if isinstance(dim_size, torch.SymInt):
+                    if ref_name is not None:
+                        clamp = (f"{ref_name}.shape[{tensor_dim}]", block_size)
+                elif dim_size < block_size:
+                    clamp = (dim_size, block_size)
 
         # One entry per dim of the value this subscript entry makes: none for
         # an entry that selects one element, which leaves the value no such
@@ -1132,18 +1200,8 @@ def sliced_value_for_store(
     if _tensor_routed_to_dma_scratch(state, tensor):
         return value
 
-    clamps = _clamped_dims(state, tensor, subscript, index_parts)
-    slices = []
-    for dim, clamp in enumerate(clamps):
-        if clamp is None:
-            slices.append(":")
-        elif isinstance(clamp[0], int):
-            slices.append(f":{clamp[0]}")
-        elif ref_name is not None:
-            index = ", ".join(index_parts)
-            slices.append(f":{ref_name}.at[{index}].shape[{dim}]")
-        else:
-            slices.append(":")
+    clamps = _clamped_dims(state, tensor, subscript, index_parts, ref_name)
+    slices = [":" if clamp is None else f":{clamp[0]}" for clamp in clamps]
     if all(part == ":" for part in slices):
         return value
     return expr_from_string(
@@ -1155,7 +1213,7 @@ def sliced_value_for_store(
 def _padded_value_for_load(
     state: CodegenState,
     tensor: torch.Tensor,
-    subscript: list[object],
+    subscript: list[object] | tuple[object, ...],
     index_parts: list[str],
     value: ast.AST,
     *,
@@ -1176,9 +1234,9 @@ def _padded_value_for_load(
     if _find_dma_scratch_loop(state, name)[0] is not None:
         return value
 
-    clamps = _clamped_dims(state, tensor, subscript, index_parts)
+    clamps = _clamped_dims(state, tensor, subscript, index_parts, ref_name)
     pads = []
-    for dim, clamp in enumerate(clamps):
+    for clamp in clamps:
         if clamp is None:
             pads.append("(0, 0)")
         elif isinstance(clamp[0], int):
@@ -1188,8 +1246,7 @@ def _padded_value_for_load(
             # Ref metadata is static inside each Pallas trace, even when the
             # authored tensor extent was symbolic. Keep singleton broadcasts
             # intact when one generated program is called with a size-1 ref.
-            index = ", ".join(index_parts)
-            extent = f"{ref_name}.at[{index}].shape[{dim}]"
+            extent = clamp[0]
             pads.append(f"(0, 0 if {extent} <= 1 else {clamp[1]} - {extent})")
     if all(p == "(0, 0)" for p in pads):
         return value
@@ -1355,11 +1412,14 @@ def index_parts(
                 tensor_indices_are_scalars,
                 raw_hbm_ref,
             )
+        value_dims = pattern_value_dims(pattern)
+        if value_dims == 0 and index_code != "0":
+            index_code = root_grid_index(state, tensor, tensor_dim, idx, index_code)
         parts.append(index_code)
 
         # A ``None`` is a dim of the value, not a position of the subscript:
         # an entry that selects one element makes no dim ahead of it.
-        out_pos += pattern_value_dims(pattern)
+        out_pos += value_dims
         tensor_dim += 1
 
     return parts, none_dims
@@ -1451,6 +1511,15 @@ def _generated_index_code(
         )
 
     if isinstance(pattern, TileBeginWithOffsetPattern):
+        # Both inner schedulers stage a single panel for a scalar root
+        # grid, even when a computed origin prevented outer tiling.
+        env = CompileEnvironment.current()
+        if (
+            in_pipeline
+            and pipeline_scalar_indices_local
+            and pattern.block_id in env.config_spec.literal_root_grid_steps
+        ):
+            return "0"
         return _tile_begin_with_offset_pattern_code(
             pattern,
             state,
@@ -1566,24 +1635,7 @@ def _tile_pattern_code(
     ):
         return _ds_expr(state, block_id, tensor=tensor, tensor_dim=tensor_dim)
 
-    # Mosaic's CPU interpreter cannot discharge a ragged emit_pipeline DMA:
-    # its partial transfer size is a JAX tracer, not a concrete shape. Native
-    # TPU windows already handle their own tails; don't copy their operands.
-    if not CompileEnvironment.current().settings.pallas_interpret or not any(
-        isinstance(info.origin, TileEndOrigin) and info.origin.block_id == block_id
-        for info in HostFunction.current().expr_to_origin.values()
-    ):
-        return ":"
-    size = tensor.shape[tensor_dim]
-    width = state.device_function.resolved_block_size(block_id)
-    if (
-        isinstance(width, int)
-        and width > 1
-        and (not isinstance(size, int) or (size > width and size % width != 0))
-    ):
-        from helion.language.memory_ops import _record_pad_info
-
-        _record_pad_info(state, tensor, tensor_dim, block_id)
+    # The launcher handles partial root BlockSpecs in interpret mode.
     return ":"
 
 

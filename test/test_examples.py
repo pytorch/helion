@@ -3184,11 +3184,6 @@ class TestExamples(RefEagerTestBase, TestCase):
             fn_name="grouped_gemm_jagged",
         )
 
-    @xfailIfPallasInterpret(
-        "the partial last M tile makes emit_pipeline's writeback a dynamic-size "
-        "DMA slice (pl.ds with a traced size) that JAX interpret mode cannot "
-        "discharge"
-    )
     def test_grouped_gemm_shared_weight(self):
         # The shared-weight formulation: one tile space over the packed rows,
         # with ragged groups whose packed total (100 rows) ends in a partial

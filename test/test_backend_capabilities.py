@@ -239,11 +239,14 @@ class TestCapabilityHooks(unittest.TestCase):
         arg = SimpleNamespace()
         # Triton's finalize_kernel_def reads the axes it narrows and whether
         # the config folds a max and its exp-sum (``online_softmax.py``).
+        # Pallas inspects the arguments for bit-preserving FP16
+        # projections. A kernel with no arguments needs no marker.
         ctx = SimpleNamespace(
+            param_args=[],
             device_function=SimpleNamespace(
                 triton_unbounded_uint64_axes=set(),
                 config=SimpleNamespace(reduction_fusion=False),
-            )
+            ),
         )
         # Triton's finalize_host_statements reads the device function's
         # strategies for a split reduction (``reduction_split.py``).
