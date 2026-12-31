@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import sys
+from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import pytest
@@ -18,6 +19,7 @@ from helion._compiler.cute.lane_loops.markers import _lane_reduce_marker_expr
 from helion._compiler.cute.lane_loops.markers import _LaneReduceMarker
 from helion._compiler.cute.lane_loops.markers import required_lane_reduce_owners
 from helion._compiler.cute.lane_loops.markers import set_marker_owner
+from helion._compiler.cute.lane_value import names_a_lane
 from helion._compiler.cute.reduction_emitter import CuteReductionEmitter
 from helion._compiler.tile_strategy import _live_lane_setup
 from helion._testing import cpu_render_target
@@ -25,11 +27,24 @@ from helion._testing.cute_batched_mxfp8 import quant_rows
 from helion._testing.cute_broadcast_reduction import BROADCAST_PHYSICAL_CONFIGS
 from helion._testing.cute_broadcast_reduction import broadcast_count
 from helion._testing.cute_broadcast_reduction import broadcast_rdim
+from helion._testing.cute_broadcast_reduction import column_tile_config
 from helion._testing.cute_broadcast_reduction import max_after_masking_first_positive
+from helion._testing.cute_broadcast_reduction import repeated_and_own_row_sums
+from helion._testing.cute_broadcast_reduction import repeated_columns
+from helion._testing.cute_broadcast_reduction import repeated_nested_sums
+from helion._testing.cute_broadcast_reduction import repeated_row_sums
+from helion._testing.cute_broadcast_reduction import repeated_whole_row_means
+from helion._testing.cute_broadcast_reduction import repeated_whole_row_variances
+from helion._testing.cute_broadcast_reduction import repeated_whole_rows
 from helion._testing.cute_broadcast_reduction import row_tile_config
+from helion._testing.cute_broadcast_reduction import sums_of_a_carried_row
+from helion._testing.cute_broadcast_reduction import window_peaks
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_thread_model import execute_thread_program
 import helion.language as hl
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 pytestmark = pytest.mark.cpu_only
 
@@ -355,3 +370,150 @@ def test_implicit_replication_preserves_shuffle_width() -> None:
         source = bound.to_code(bound.config_spec.default_config())
     assert "block=(8, 32, 1)" in source
     assert "threads_in_group=8)" in source
+
+
+@pytest.mark.parametrize(
+    "kernel",
+    [
+        repeated_whole_rows,
+        repeated_whole_row_means,
+        repeated_whole_row_variances,
+        sums_of_a_carried_row,
+    ],
+)
+@pytest.mark.parametrize("threads", [8, 32])
+def test_a_reduction_that_reads_no_index_keeps_its_threads(
+    kernel: Callable[..., None], threads: int
+) -> None:
+    config = helion.Config(
+        block_sizes=[32], reduction_loops=[64], num_threads=[0, threads]
+    )
+    with cpu_render_target():
+        args = (torch.ones(96), torch.ones(96, 128), torch.ones(96))
+        bound = cpu_bind(kernel, args)  # pyrefly: ignore[bad-argument-type]
+        source = bound.to_code(config)
+    assert f"threads_in_group={threads})" in source
+    assert "thread_idx()[0]" not in source
+    assert f"block=({threads}, 32, 1)" in source
+
+
+def test_a_value_from_outside_the_loop_of_its_reduction_keeps_its_threads() -> None:
+    # A literal size names no block, so the expanded value stays outside the
+    # loop over 128 / 64 chunks, which takes it as an input.
+    config = helion.Config(block_sizes=[32], reduction_loops=[64], num_threads=[0, 32])
+    with cpu_render_target():
+        args = (torch.ones(96), 128, torch.ones(96))
+        bound = cpu_bind(repeated_columns, args)  # pyrefly: ignore[bad-argument-type]
+        source = bound.to_code(config)
+    assert "threads_in_group=32)" in source
+    assert "block=(32, 32, 1)" in source
+
+
+@pytest.mark.parametrize("chunk", [None, 32])
+def test_a_sum_of_repeated_sums_keeps_its_threads(chunk: int | None) -> None:
+    # The sums over 128 repeat along the other dim, whose 4 threads add them up.
+    config = helion.Config(
+        block_sizes=[8], reduction_loops=[chunk], num_threads=[0, 1, 0]
+    )
+    with cpu_render_target():
+        args = (torch.ones(24), torch.ones(24, 512), torch.ones(24))
+        bound = cpu_bind(repeated_nested_sums, args)  # pyrefly: ignore[bad-argument-type]
+        source = bound.to_code(config)
+    assert "threads_in_group=4)" in source
+    assert "block=(4, 8, 1)" in source
+
+
+def test_a_reduction_of_the_columns_of_a_tile_uses_their_threads() -> None:
+    # The threads of the 32 columns of a window are those of the tile, on
+    # whichever axis the tile puts them. A second axis for the reduction,
+    # block=(32, 32, 1), would repeat one column 32 times.
+    with cpu_render_target():
+        args = (torch.ones(8, 128), torch.ones(8, 128))
+        bound = cpu_bind(window_peaks, args)  # pyrefly: ignore[bad-argument-type]
+        source = bound.to_code(helion.Config(block_sizes=[1, 32]))
+    assert "warp_reduction_max(" in source
+    assert any(f"block={axes}" in source for axes in ((32, 1, 1), (1, 32, 1)))
+
+
+def _vector_loops(source: str) -> list[str]:
+    return [
+        ast.unparse(node)
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.For) and "range_constexpr" in ast.unparse(node.iter)
+    ]
+
+
+def test_a_repeated_value_is_added_once_per_vector_lane() -> None:
+    x, y, sums = torch.ones(24), torch.ones(24, 512), torch.ones(24)
+    with cpu_render_target():
+        bound = cpu_bind(repeated_row_sums, (x, y, sums))  # pyrefly: ignore[bad-argument-type]
+        source = bound.to_code(column_tile_config(32, 8))
+    (fold,) = _vector_loops(source)
+    assert "_cute_lane_value(" in fold
+    assert "warp_reduction_sum" not in fold
+    assert "warp_reduction_sum" in source
+
+
+def test_a_repeated_value_is_added_once_per_lane_of_both_loops() -> None:
+    # 8 threads for 256 columns: 8 lanes of 4 columns for each. The sum of the
+    # row beside it needs both loops, and the repeated value belongs to both.
+    # With the vector lane alone the sum was an eighth of what it should be.
+    args = (torch.ones(24), torch.ones(24, 512), torch.ones(24))
+    with cpu_render_target():
+        bound = cpu_bind(repeated_and_own_row_sums, args)  # pyrefly: ignore[bad-argument-type]
+        source = bound.to_code(column_tile_config(8, 4))
+    outer = [loop for loop in _vector_loops(source) if "range_constexpr(8)" in loop]
+    assert any("_cute_lane_value(load_1, lane_1, vec_lane_1)" in loop for loop in outer)
+
+
+def test_a_sequence_of_reductions_folds_a_repeated_value_by_itself() -> None:
+    # The marker of a sequence names its lanes. It refuses the call that stands
+    # for a lane's value elsewhere.
+    config = helion.Config(
+        block_sizes=[4, 512], num_threads=[4, 32], cute_reduction_sequence="resident"
+    )
+    args = (torch.ones(24), torch.ones(24, 512), torch.ones(24))
+    with cpu_render_target():
+        bound = cpu_bind(repeated_and_own_row_sums, args)  # pyrefly: ignore[bad-argument-type]
+        source = bound.to_code(config)
+    assert "_cute_lane_value" not in source
+    (fold,) = _vector_loops(source)
+    assert fold.count("sequence_acc") == 4
+
+
+def test_a_mean_of_a_repeated_value_keeps_its_lanes() -> None:
+    # The sum of a mean reads its input from a list. 512 columns run on 32
+    # threads of 16 lanes, whose loop was dropped, and the config refused.
+    config = helion.Config(
+        block_sizes=[8],
+        reduction_loops=[None],
+        num_threads=[2, 32],
+        cute_vector_widths=[1, 4],
+    )
+    with cpu_render_target():
+        args = (torch.ones(8), torch.ones(8, 512), torch.ones(8))
+        bound = cpu_bind(repeated_whole_row_means, args)  # pyrefly: ignore[bad-argument-type]
+        source = bound.to_code(config)
+    assert "for synthetic_lane_1 in cutlass.range_constexpr(16)" in source
+    assert "block=(2, 32, 1)" in source
+
+
+@pytest.mark.parametrize(
+    ("value", "statements", "expected"),
+    [
+        ("v", "v = _vec[vec_lane_1]", True),
+        ("cutlass.Float32(v)", "i = base + vec_lane_1\nu = i * 2\nv = u + a", True),
+        ("v", "v = a * 2", False),
+        ("v", "v = a if mask_1 else 0", False),
+        ("v", "for j in range(4):\n    a = b[j]\n    v = a + vec_lane_1", True),
+        ("v", "if flag:\n    v = a\n    w = vec_lane_1", False),
+        ("v", "v = a\nw = _vec[vec_lane_1]", False),
+    ],
+)
+def test_names_a_lane_follows_the_code_of_a_value(
+    value: str, statements: str, expected: bool
+) -> None:
+    setup = ast.parse("mask_1 = vec_lane_1 < n").body
+    body = ast.parse(statements).body
+    lanes, masks = {"lane_1", "vec_lane_1"}, {"mask_1"}
+    assert names_a_lane(value, [setup, body], lanes, masks) is expected

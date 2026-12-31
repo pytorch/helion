@@ -297,7 +297,7 @@ def _reduce_along(
     for dim in sorted(dims, reverse=True):
         strategy = _dim_reduction_strategy(state, fake_input, dim)
         if (emitter := strategy.emitter) is not None:
-            emitter.mark_cross_block_vec_lanes(state)
+            emitter.record_reduction(state)
         with env.fake_mode:
             fake_output = _fake_reduce_tensor(fake_input, dim, keep_dims=False)
         input_name = state.codegen.lift(value, dce=True, prefix=prefix).id
@@ -670,7 +670,7 @@ def _fold_custom_reduce(
     strategy = _dim_reduction_strategy(state, fake_inputs[0], dim)
     emitter = strategy.emitter
     if emitter is not None:
-        emitter.mark_cross_block_vec_lanes(state)
+        emitter.record_reduction(state)
         emitter.record_axis_branch_path(state)
     fn = strategy.fn
     assert state.fx_node is not None

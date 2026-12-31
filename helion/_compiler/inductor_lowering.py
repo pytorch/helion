@@ -2217,7 +2217,7 @@ class ReductionLowering(InductorLowering):
 
         env.backend.validate_reduction_input(strategy.block_index, repr_input)
         if (emitter := strategy.emitter) is not None:
-            emitter.mark_cross_block_vec_lanes(state)
+            emitter.record_reduction(state)
         from .reduction_strategy import PersistentReductionStrategy
 
         if isinstance(strategy, PersistentReductionStrategy):

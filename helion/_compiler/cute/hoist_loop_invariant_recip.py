@@ -2658,6 +2658,7 @@ _REDO_HELPER_PREFIXES = (
     "_cute_store_",
     "_cute_exact_div_",
     "_cute_join_cast",
+    "_cute_lane_value",
     "_cute_copysign",
     "_cute_gelu_erf_exact_f32x2",
     "_cute_hypot",

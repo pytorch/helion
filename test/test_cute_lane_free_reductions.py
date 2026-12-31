@@ -5,13 +5,14 @@ per tile on a fold of the lanes' values.  A reduce of a value computed from
 a reduce's result and from no value of a lane (``sum(amax(v).expand_as(v))``)
 has no fold loop: hoisted, it would reduce its identity; left in the loop,
 a lane's partial.  A reduce of a value that reads no lane at all
-(``sum(ones_like(v))``, a row operand expanded over the tile) is moved out
-of the lane loop by the lane-loop split and would combine one value a
-thread.  A reduce the pass does not fold (a combine that is none of
+(``sum(ones_like(v))``, a row operand expanded over the tile) takes the value
+of its lane (``lane_value.py``).  Moved out of the lane loop by the lane-loop
+split it would combine one value a thread: a reduce that is found there is
+refused.  A reduce the pass does not fold (a combine that is none of
 ``reduce_call.DIRECT_COMBINES``) stays in a loop and gives a lane's partial,
 which a lane value computed from it in a hoisted reduce's fold loop reads
-for the block's.  All three are refused.  A maximum, a minimum or an
-``any`` outside the loop is the value itself and stays."""
+for the block's: it is refused, too.  A maximum, a minimum or an ``any``
+outside the loop is the value itself and stays."""
 
 from __future__ import annotations
 
@@ -567,11 +568,10 @@ _LANE_LAYOUTS = {
     "v8_two_warps": (8, 64, 512),
     "scalar": (1, 32, 256),
 }
-_OUTSIDE = "left outside the loop"
 _OF_A_RESULT = "another reduction's result"
 # Each kernel at a layout, with the refusal it gets or the reduce it keeps
-# where it compiles.  The kernels: the two sums that the split leaves outside
-# the lanes, a maximum and an ``any`` that it may leave there; reduces of the
+# where it compiles.  The kernels: a sum, a maximum and an ``any`` of a value
+# that no lane reads, and a count; reduces of the
 # tile's extremum that no lane feeds (a sum, a sum of the minimum, a
 # product, a minimum and an ``any``); a sum of a lane value that reads the
 # minimum, and an ``any`` of a lane value that reads the maximum, whose
@@ -580,13 +580,13 @@ _OF_A_RESULT = "another reduction's result"
 # and the scalar lanes of the two forms that a device returned wrong values
 # for.
 _LANE_FREE_REDUCTIONS = [
-    (_count_rows, "v8", _OUTSIDE),
-    (_count_rows, "v8_two_warps", _OUTSIDE),
+    (_count_rows, "v8", "warp_reduction_sum(_helion_vfold_acc_0,"),
+    (_count_rows, "v8_two_warps", "(_helion_vfold_acc_0, 'sum'"),
     (_count_rows, "scalar", ""),
-    (_gain_rows, "v8", _OUTSIDE),
-    (_gain_rows, "v8_two_warps", _OUTSIDE),
-    (_top_gain_rows, "v8", "warp_reduction_max(g,"),
-    (_top_gain_rows, "v8_two_warps", "(g, 'max'"),
+    (_gain_rows, "v8", "warp_reduction_sum(_helion_vfold_acc_0,"),
+    (_gain_rows, "v8_two_warps", "(_helion_vfold_acc_0, 'sum'"),
+    (_top_gain_rows, "v8", "warp_reduction_max(_helion_vfold_acc_0,"),
+    (_top_gain_rows, "v8_two_warps", "(_helion_vfold_acc_0, 'max'"),
     (_any_gain_rows, "v8", "lambda a, b: a | b"),
     (_any_gain_rows, "v8_two_warps", "'any'"),
     (_sum_of_max_rows, "v8", _OF_A_RESULT),
@@ -605,12 +605,16 @@ _LANE_FREE_REDUCTIONS = [
     (_any_below_max_rows, "v8", "(_helion_vfold_acc_1, lambda a, b: a | b"),
     (_any_below_max_rows, "v8_two_warps", "'any'"),
 ]
-_REFUSALS = (_OUTSIDE, _OF_A_RESULT)
 
 
-def _render(function: object, layout: str, dtype: torch.dtype = torch.float32) -> str:
+def _render(
+    function: object,
+    layout: str,
+    dtype: torch.dtype = torch.float32,
+    columns: int = 1024,
+) -> str:
     vector, threads, block = _LANE_LAYOUTS[layout]
-    x = torch.empty(4, 1024, dtype=dtype)
+    x = torch.empty(4, columns, dtype=dtype)
     gain = torch.empty(4, dtype=torch.float32)
     config = helion.Config(
         block_sizes=[1, block],
@@ -633,20 +637,31 @@ def _render(function: object, layout: str, dtype: torch.dtype = torch.float32) -
     _LANE_FREE_REDUCTIONS,
     ids=[f"{f.__name__[1:-5]}-{layout}" for f, layout, _ in _LANE_FREE_REDUCTIONS],
 )
-def test_a_reduction_that_no_lane_feeds_is_refused_at_vector_lanes(
+def test_a_reduction_that_no_lane_feeds_at_vector_lanes(
     function: object, layout: str, outcome: str
 ) -> None:
-    """A reduction over the tile of a value that is the same in every lane
-    (a count of the tile's elements, a row operand expanded over the tile,
-    the tile's extremum expanded over it) is refused at vector lanes, where
-    it would count each thread once or fold nothing; a maximum or an
-    ``any`` of a row operand compiles, as does a reduce of a lane value
-    that reads the tile's extremum, and each kernel at scalar lanes."""
-    if outcome in _REFUSALS:
+    """A reduction over the tile of a value that is the same in every lane:
+    a count of the tile's elements or a row operand expanded over the tile
+    folds one value a lane; the tile's extremum expanded over it is
+    refused, where it would fold nothing.  A reduce of a lane value that
+    reads the tile's extremum compiles, and so does each kernel at scalar
+    lanes."""
+    if outcome == _OF_A_RESULT:
         with pytest.raises(exc.BackendUnsupported, match=outcome):
             _render(function, layout)
     else:
         assert outcome in _render(function, layout)
+
+
+@pytest.mark.parametrize("function", [_gain_rows, _top_gain_rows, _any_gain_rows])
+@pytest.mark.parametrize("layout", ["v8", "v8_two_warps"])
+def test_a_reduction_that_no_lane_feeds_over_a_partial_tile(
+    function: object, layout: str
+) -> None:
+    """The last tile of 1000 columns ends past them, and each lane tells
+    whether its element is one.  Without a value of the lane the maximum of a
+    row operand had no loop to stand in: it was refused here."""
+    assert "_cute_lane_value(" in _render(function, layout, columns=1000)
 
 
 def test_an_integer_sum_of_the_tiles_maximum_is_refused_on_two_warps() -> None:

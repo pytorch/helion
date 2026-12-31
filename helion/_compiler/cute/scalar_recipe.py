@@ -160,9 +160,14 @@ OPERAND_TYPED_HELPERS = frozenset(
 )
 # Every pure helper generated code may call: the decode helpers, Python's
 # modulo, the trace-time numeric conversion at a dynamic if-join
-# (``join_cast.py``) and the bitwise copysign (``copysign.py``).  Shared with
+# (``join_cast.py``), the bitwise copysign (``copysign.py``) and the value of
+# one element of a broadcast tile (``lane_value.py``).  Shared with
 # ``tile_strategy``'s relocation proofs.
-PURE_HELPERS = PURE_DECODE_HELPERS | OPERAND_TYPED_HELPERS | {"_cute_join_cast"}
+PURE_HELPERS = (
+    PURE_DECODE_HELPERS
+    | OPERAND_TYPED_HELPERS
+    | {"_cute_join_cast", "_cute_lane_value"}
+)
 # Those of torch.fmax and torch.fmin of FP32 and of the exact GELU: a generation of a
 # kernel can take them for calls of unknown effects (``CuteRegeneration.run``).
 DOUBTED_HELPERS = frozenset({"_cute_gelu_erf_exact_f32x2", "_cute_numeric_extremum"})
