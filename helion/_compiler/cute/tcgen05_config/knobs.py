@@ -183,8 +183,9 @@ class Tcgen05GroupedWorklistSmemFacts(NamedTuple):
 
 TCGEN05_GROUPED_WORKLIST_NM_SHAPE_MISMATCH = (
     "is outside the grouped N,M worklist envelope (a 256x128 tile with a "
-    "resolvable MMA profile, tcgen05_cluster_n=1, tcgen05_acc_stages=2, "
-    "tcgen05_c_stages=2 and at least 4 tcgen05_ab_stages)"
+    "resolvable MMA profile, tcgen05_cluster_n=1 or the 4-CTA cluster of "
+    "tcgen05_fallback_cluster, tcgen05_acc_stages=2, tcgen05_c_stages=2 and "
+    "at least 4 tcgen05_ab_stages)"
 )
 TCGEN05_GROUPED_WORKLIST_NM_FOOTPRINT_MISMATCH = (
     "exceeds the grouped N,M worklist per-CTA SMEM footprint"

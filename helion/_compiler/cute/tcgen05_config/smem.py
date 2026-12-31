@@ -115,6 +115,7 @@ from ..tcgen05_constants import tcgen05_cluster_split_k_exchange_smem_bytes
 from ..tcgen05_constants import tcgen05_cluster_split_k_one_cta
 from ..tcgen05_constants import tcgen05_col_reduction_exchange_bytes
 from ..tcgen05_constants import tcgen05_default_epilogue_tile_size
+from ..tcgen05_constants import tcgen05_fallback_cluster_shape
 from ..tcgen05_constants import tcgen05_fixed_smem_overhead_bytes
 from ..tcgen05_constants import tcgen05_grouped_worklist_smem_bytes
 from ..tcgen05_constants import tcgen05_m_pair_keeps_wide_epilogue_subtile
@@ -2283,8 +2284,9 @@ def _grouped_worklist_nm_ab_config_mismatch(
     """Why ``config`` at ``ab_stages`` is not an admitted N,M worklist ring.
 
     ``None`` when it is: the worklist shape (a 256x128 logical tile with a
-    resolvable MMA profile, ``tcgen05_cluster_n=1``, two accumulator and
-    C stages, at least four AB stages) whose exact per-CTA footprint
+    resolvable MMA profile, ``tcgen05_cluster_n=1`` or the 4-CTA cluster of
+    ``tcgen05_fallback_cluster``, two accumulator and C stages, at least
+    four AB stages) whose exact per-CTA footprint
     (``tcgen05_grouped_worklist_smem_bytes``) fits the target capacity.
     The footprint bounds the ring's depth in both orientations, except that
     an N,M ring beside a statement of the kernel's own
@@ -2336,6 +2338,9 @@ def _grouped_worklist_nm_ab_config_mismatch(
         in (
             (1, 2)
             if config.get("tcgen05_grouped_worklist_orientation", "nm") == "mn"
+            # (two column tiles per cluster under its pair fallback: the
+            # same ring per CTA, ``repair._fallback_cluster_refusal``)
+            or tcgen05_fallback_cluster_shape(config) is not None
             else (1,)
         )
         and config.get("tcgen05_acc_stages", 2) == 2

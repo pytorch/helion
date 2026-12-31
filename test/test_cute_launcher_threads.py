@@ -30,6 +30,7 @@ import torch
 
 from helion.runtime.cute import companion_launch
 from helion.runtime.cute import compile_cache
+from helion.runtime.cute import exchange_workspace
 from helion.runtime.cute import launch_caches
 from helion.runtime.cute import launcher
 from helion.runtime.cute import occupancy
@@ -265,7 +266,7 @@ def test_a_launch_cache_may_lose_an_entry_to_another_thread() -> None:
         # More launches than a cache keeps, and the last one again.
         for grid in (*range(1, 11), 10):
             launcher._build_cached_cute_schema_and_args(kernel, (), (grid, 1, 1))
-            launch_caches.cached_exchange_workspace(
+            exchange_workspace.cached_exchange_workspace(
                 kernel,
                 "_helion_test_workspaces",
                 (grid, None),
@@ -373,7 +374,7 @@ def test_threads_that_launch_into_one_graph_share_a_workspace(
     monkeypatch.setitem(launch_caches._GRAPHS_UNDERWAY, id(graph), (graph, None))
     capturing = launch_caches.ACTIVE_CUDA_GRAPH.set(graph)
     try:
-        exchange = launch_caches.cached_exchange_workspace(
+        exchange = exchange_workspace.cached_exchange_workspace(
             kernel,
             "_helion_test_workspaces",
             (7, 101),

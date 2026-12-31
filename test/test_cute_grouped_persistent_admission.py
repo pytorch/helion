@@ -152,9 +152,14 @@ def test_persistent_example_reaches_the_grouped_tcgen05_family(
     assert "register_block_size" not in source
     assert "register_tunable" not in source
     assert "arange" not in source
-    # The same tcgen05 grouped program as the per-group tile loop's.
+    # The same tcgen05 grouped program as the per-group tile loop's, whose
+    # output is ``torch.empty``: this one's is ``torch.zeros``, and its
+    # kernel zeroes the rows no group covers in the fill's place.
     assert "cute.gemm(" in persistent
-    assert _plans(persistent) == _plans(reference)
+    plans = _plans(persistent)
+    assert plans[0].pop("zero_uncovered_rows") is True
+    assert plans == _plans(reference)
+    assert "_helion_zero_fill" not in persistent
 
 
 _SOURCE = textwrap.dedent(inspect.getsource(grouped_gemm_jagged_persistent.fn))

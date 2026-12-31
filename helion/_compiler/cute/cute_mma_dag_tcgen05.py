@@ -104,7 +104,9 @@ from .cute_mma_dag import MMA_DAG_LOOKAHEAD_ON
 from .cute_mma_dag import MMA_DAG_PASS_WARPS_KEY
 from .cute_mma_dag import MMA_DAG_PASS_WARPS_MMA
 from .cute_mma_dag import MMA_DAG_PASS_WARPS_OFF
-from .cute_mma_dag import MMA_DAG_SPLIT_FIXUP
+from .cute_mma_dag import MMA_DAG_SPLIT_GRID
+from .cute_mma_dag import MMA_DAG_SPLIT_KEY
+from .cute_mma_dag import MMA_DAG_SPLIT_PAIR
 from .cute_mma_dag import MMA_DAG_STAGE_CHOICES
 from .cute_mma_dag import MMA_DAG_STAGES_KEY
 from .cute_mma_dag import MMA_DAG_STORE_STAGED
@@ -345,12 +347,15 @@ class StreamedLoopFacts:
     a pass (a dtype conversion or pointwise rewrite of the staged tile) and
     its pass-chain operands (written by the derived pass under
     ``cute_mma_dag_derived='pass'``; exchange tiles otherwise, which keep
-    the loop off the streamed schedule)."""
+    the loop off the streamed schedule), and whether its operand tiles lie
+    one tile apart a trip in their tensors
+    (``cute_mma_dag_tcgen05_regions.streamed_loop_contiguous``)."""
 
     loop: int
     slots: tuple[int, ...]
     passes: int
     chains: int
+    contiguous: bool = True
 
 
 @dataclasses.dataclass(frozen=True)
@@ -413,8 +418,12 @@ class Tcgen05Facts:
     # budget counts the columns one thread holds of each fragment.
     derived_frags: tuple[tuple[tuple[int, int], ...], ...] = ()
     # Region programs whose epilogue never needs whole rows (no fragment
-    # reduction, no vector): ``cute_mma_dag_epilogue='split'`` has a subject.
+    # reduction, no vector), or whose rows' halves meet in the split's
+    # exchange round: ``cute_mma_dag_epilogue='split'`` has a subject.
     split_epilogue: bool = False
+    # ... the latter (``region_split_exchange``): the split epilogue runs
+    # only on the fixup grid, whose rounds carry the halves' partials.
+    split_exchange: bool = False
     # Region programs whose one ring loop is a fresh dot and the derived
     # values over it (``region_lookahead``): the loop and the dot's slot
     # ``cute_mma_dag_lookahead='on'`` runs one iteration ahead (-1: none).
@@ -437,6 +446,18 @@ class Tcgen05Facts:
     persistent_reason: str | None = None
     # Proved multi-layer vertical GEMM chain facts (``cute_mma_dag_tcgen05_vertical``).
     vertical_chain: VerticalChainFacts | None = None
+    # Region programs the pair split can lower (``cute_mma_dag_split =
+    # "pair"``, ``cute_mma_dag_tcgen05_regions.region_pair``): the index in
+    # ``items`` of the B ring tile, of which a CTA of the pair stages half
+    # the columns (``pair_items``); -1: no subject.
+    pair_item: int = -1
+    # Whether TMA can stage both tiles of that dot for the bound tensors
+    # (``cute_mma_dag_tcgen05_regions.pair_operands_direct``).  The search
+    # surface does not read it: two binds of one kernel that differ in an
+    # operand's alignment keep one config space
+    # (``ConfigSpec.structural_fingerprint``); the normalization and the
+    # seeds do (``cute_mma_dag.pair_bind_reason``).
+    pair_direct: bool = True
 
 
 @dataclasses.dataclass(frozen=True)
@@ -462,6 +483,9 @@ class Tcgen05SmemItem:
     # An aux item a pass chain's derived pass reads: never left out of the
     # layout under ``pass`` (``region_aux_skip``), the pass needs it staged.
     pass_source: bool = False
+    # The B ring tile under the pair split: a CTA stages half of its
+    # columns (``pair_items``; the pair's other CTA holds the other half).
+    halved: bool = False
 
 
 def derived_items(
@@ -477,6 +501,20 @@ def derived_items(
         if item.pass_ring
         else item
         for item in items
+    )
+
+
+def pair_items(
+    items: Sequence[Tcgen05SmemItem], pair_item: int
+) -> tuple[Tcgen05SmemItem, ...]:
+    """The region items under the pair split (``cute_mma_dag_split =
+    "pair"``): the B ring tile at ``pair_item`` holds half of its columns
+    per CTA (the two CTAs of a pair read each other's half through the
+    ``cta_group::2`` MMA)."""
+    assert 0 <= pair_item < len(items)
+    return tuple(
+        dataclasses.replace(item, halved=True) if index == pair_item else item
+        for index, item in enumerate(items)
     )
 
 
@@ -1026,6 +1064,7 @@ def tcgen05_config_reason(
     persistent: bool = False,
     pass_warps: str = MMA_DAG_PASS_WARPS_OFF,
     chain_groups: int = 1,
+    pair: bool = False,
 ) -> Reason | None:
     """Why the resolved block sizes cannot run the tcgen05 mode (None: they
     can).  The caller checked the warp / stage choices, the power-of-two and
@@ -1038,11 +1077,22 @@ def tcgen05_config_reason(
     launch (a region program's root items then live beside the frames),
     ``pass_warps`` the ``cute_mma_dag_pass_warps`` schedule (``mma``: the
     region programs' streamed loops take ``ready`` barriers and must keep
-    their accumulators in tensor memory)."""
+    their accumulators in tensor memory), ``pair`` the pair split
+    (``cute_mma_dag_split = "pair"``: a region program's B ring tile is half
+    the slice per CTA)."""
     tc = facts.tcgen05
     if tc is None:
         return Reason(
             f"the kernel or the target does not admit {MMA_DAG_TCGEN05}", MMA_DAG_KEY
+        )
+    if pair and (not tc.regions or tc.pair_item < 0):
+        # (A vertical chain is never the subject: ``region_pair`` takes
+        # programs of one dot, so the pair split is refused here ahead of
+        # the chain schedule, which reads no split.)
+        return Reason(
+            f"{MMA_DAG_SPLIT_KEY}={MMA_DAG_SPLIT_PAIR!r} has no subject in this "
+            "program",
+            MMA_DAG_SPLIT_KEY,
         )
     if epilogue == MMA_DAG_EPILOGUE_CHAIN:
         from .cute_mma_dag_tcgen05_vertical import vertical_chain_config_reason
@@ -1150,6 +1200,7 @@ def tcgen05_config_reason(
             lookahead=ahead,
             persistent=persistent,
             mma_warp=pass_warps == MMA_DAG_PASS_WARPS_MMA,
+            pair=pair,
         )
     smem = tcgen05_smem_bytes(facts, resolved, stages, True)
     if facts.smem_capacity and smem > facts.smem_capacity:
@@ -1386,6 +1437,69 @@ def tcgen05_persistent_ctas(
     if not facts.sm_count or grid < 2 * ctas * facts.sm_count:
         return 0
     return ctas
+
+
+def tcgen05_wider_fixup_seed(
+    facts: CuteMmaDagFacts, sizes: Mapping[int, int]
+) -> tuple[dict[int, int], int, int] | None:
+    """The fixup grid at twice the split of the tensor-memory seed ``sizes``
+    (``(sizes, warps, stages)``): half the split axis's slice per CTA, four
+    warps, and the deepest ring with which two CTAs share an SM (None: the
+    program has no fixup split, the grid holds no more tiles, or no depth
+    leaves the room).
+
+    A portable cluster holds eight CTAs and the fixup grid sixteen tiles of
+    a row, so the seeds' ladder ends at the cluster's slices
+    (``_ladder_for``).  The narrower slice halves a thread's epilogue row
+    and its CTA's ring, and two CTAs per SM run the grid in one wave.  That
+    takes the shared memory of both, which bounds the ring, and their
+    registers, which four warps leave and eight do not: matmul_layernorm at
+    2048^3 (fp16, GB300) reads 20.5 us per call at 16 x 128 columns, three
+    stages and four warps, 34.8 at eight warps, 30 at four stages, and 21.4
+    at the seeds' 8 x 256 columns and four stages.  The search reaches it
+    from the seeds only by moving the split, the ring and the warps at once.
+    """
+    from .cute_mma_dag import MMA_DAG_FIXUP_MAX_TILES
+    from .cute_mma_dag import fixup_admitted
+    from .cute_mma_dag import mma_dag_config_reason
+
+    if facts.tcgen05 is None or not fixup_admitted(facts):
+        return None
+    if facts.looped_split_reduces:
+        # (No new seed on a round inside a loop: ``fixup_admitted``.)
+        return None
+    axis = facts.axes[facts.split_axis]
+    size = sizes[axis.block_id]
+    if size % 2 or 2 * (axis.extent // size) > MMA_DAG_FIXUP_MAX_TILES:
+        return None
+    wider = {**sizes, axis.block_id: size // 2}
+    resolved = [cast("int", facts.block_size(i, wider)) for i in range(len(facts.axes))]
+    if 2 * tcgen05_tmem_cols(tcgen05_slot_columns(facts, resolved)) > (
+        TCGEN05_MAX_TMEM_COLS
+    ):
+        return None
+    trip = max(
+        (
+            other.extent // wider[other.block_id]
+            for other in facts.axes
+            if other.kind == AXIS_LOOP
+        ),
+        default=0,
+    )
+    warps = TCGEN05_DEFAULT_WARPS
+    for stages in sorted(MMA_DAG_STAGE_CHOICES, reverse=True):
+        if (trip and stages > trip) or (
+            facts.smem_capacity
+            and mma_dag_ctas_per_sm(
+                tcgen05_smem_bytes(facts, resolved, stages, True),
+                facts.smem_capacity,
+            )
+            < 2
+        ):
+            continue
+        if mma_dag_config_reason(facts, wider, warps, stages, MMA_DAG_TCGEN05) is None:
+            return wider, warps, stages
+    return None
 
 
 def tcgen05_split_seed(
@@ -1941,6 +2055,10 @@ class TmaSpec(_TmaMap):
     # The bytes the boxes of a slab deliver where they fill fewer rows than
     # the slab holds (a padded folded tile, ``mapped_box``); 0: the slab.
     box_bytes: int = 0
+    # The pair split's B tile: the elements along ``slab_dim`` a CTA of the
+    # pair stages; the second CTA's box starts that far into the tile (0:
+    # the whole tile in one CTA).
+    half_elems: int = 0
 
     @property
     def bytes(self) -> int:
@@ -2167,6 +2285,16 @@ class Tcgen05Plan:
     # beyond ``warps`` issues the streamed loops' MMAs and ring refills while
     # the config's warps run the operand passes (``Tcgen05RegionMmaDagEmitter``).
     mma_warp: bool = False
+    # Region programs: the loop-invariant 16-bit side vectors along a
+    # fragment's columns that every CTA widens once into shared memory, as
+    # (load node, columns of the CTA's tile); the epilogue threads read
+    # fp32 packets from there (``side_stage_candidates``).
+    side_stage: tuple[tuple[Node, int], ...] = ()
+    # Region programs under ``cute_mma_dag_split = "pair"``: adjacent row
+    # tiles form two-CTA clusters whose leader (the even rank) issues
+    # ``cta_group::2`` MMAs over both CTAs' ring tiles; ``ring_tx`` counts
+    # one CTA's bytes.
+    pair: bool = False
 
     @property
     def store_warps(self) -> int:
@@ -2194,10 +2322,12 @@ def plan_tcgen05(
     lookahead: str = MMA_DAG_LOOKAHEAD_OFF,
     exchange_mode: str = MMA_DAG_EXCHANGE_AUTO,
     mma_warp: bool = False,
+    pair: bool = False,
 ) -> Tcgen05Plan:
     """The tcgen05 plan for the resolved ``sizes`` (the config passed
     :func:`tcgen05_config_reason`); ``mma_warp`` is
-    ``cute_mma_dag_pass_warps='mma'`` (the region renderer's)."""
+    ``cute_mma_dag_pass_warps='mma'`` and ``pair`` ``cute_mma_dag_split =
+    "pair"`` (the region renderer's)."""
     env = CompileEnvironment.current()
     tc = facts.tcgen05
     assert tc is not None
@@ -2219,6 +2349,12 @@ def plan_tcgen05(
             exchange_mode=exchange_mode,
             persistent=persistent,
             mma_warp=mma_warp,
+            pair=pair,
+        )
+    if pair:
+        raise _decline(
+            f"{MMA_DAG_SPLIT_KEY}={MMA_DAG_SPLIT_PAIR!r}: the single-loop renderer "
+            "has no split grid"
         )
     if mma_warp:
         raise _decline(
@@ -2666,16 +2802,21 @@ def codegen_mma_dag_tcgen05(cg: GenerateAST, plan: MmaDagPlan) -> None:
         alias_plan["use_pdl"] = True
     wrapper_plans.append(alias_plan)
     df.cute_state.lanes.owned_root_block_dims = (plan.launch_threads, 1, 1)
-    if plan.cluster > 1 and plan.split_mode == MMA_DAG_SPLIT_FIXUP:
+    if plan.cluster > 1 and plan.split_mode in MMA_DAG_SPLIT_GRID:
         # The fixup grid: ``cluster`` N tiles per root tile folded into the
         # one launch dim (the N tile fastest, so a row tile's CTAs launch
         # together), and the workspace of their row-sum exchange, allocated
         # by the launcher (``helion_mma_dag_fixup``) and passed as an Int64
-        # pointer after the ordinary arguments.
+        # pointer after the ordinary arguments.  Under the pair split the
+        # launch dim holds the same count in another order (the two row
+        # tiles of a pair fastest, ``Tcgen05RegionMmaDagEmitter.render``),
+        # in clusters of two.
         from .cute_mma_dag_tcgen05_regions import Tcgen05RegionMmaDagEmitter
 
         assert isinstance(emitter, Tcgen05RegionMmaDagEmitter)
         df.cute_state.lanes.launch_grid_multiplier = plan.cluster
+        if plan.split_mode == MMA_DAG_SPLIT_PAIR:
+            df.cute_state.tcgen05.cluster_shape = (2, 1, 1)
         if emitter.split_reduces:
             wrapper_plans.append(
                 {
@@ -2684,7 +2825,9 @@ def codegen_mma_dag_tcgen05(cg: GenerateAST, plan: MmaDagPlan) -> None:
                     "tiles": plan.cluster,
                     "rounds": emitter.split_rounds,
                     "slabs": emitter.fixup_slabs,
-                    "rows": emitter.fixup_rows,
+                    # Partials per tile and slab: its rows, twice under the
+                    # split epilogue (the warp pairs' halves).
+                    "rows": emitter.fixup_rows * emitter.exchange_halves,
                 }
             )
             df.wrapper_only_params.append(FIXUP_WORKSPACE_PARAM)
@@ -2781,7 +2924,12 @@ class _PassEvaluator(_Evaluator):
         packets = em.side_packets
         if packets is None or len(access.tile_dims) != 1 or em.loop_dependent(access):
             return None
-        if access.dtype not in _PACKET_DTYPES or not em.packets_aligned(access):
+        # A vector the CTA staged as fp32 in shared memory is read from
+        # there, whatever the tensor's alignment.
+        staged = em.side_staged.get(node) if em.side_ready else None
+        if access.dtype not in _PACKET_DTYPES:
+            return None
+        if staged is None and not em.packets_aligned(access):
             return None
         position = access.tile_positions[0]
         column = coords[position]
@@ -2804,6 +2952,23 @@ class _PassEvaluator(_Evaluator):
             tuple(c for p, c in enumerate(coords) if p != position),
         )
         values = packets.get(key)
+        if values is None and staged is not None:
+            # The packet's elements as fp32, widened once per CTA: two
+            # 16-byte shared packets instead of a global packet, its
+            # unpacks and a conversion per element in every thread.  Each
+            # register stands for its 16-bit element (``retyped``: the
+            # lowering's widening reads the register).
+            values = []
+            for part in range(0, per_packet, 4):
+                column = f"({base} + {first + part})" if base else str(first + part)
+                registers = [em.df.new_var("md_pf") for _ in range(4)]
+                em.emit(
+                    f"{', '.join(registers)} = {_RUNTIME}.lds_v4_f32({staged} + {column} * 4)"
+                )
+                values.extend(
+                    em.retyped(register, access.dtype) for register in registers
+                )
+            packets[key] = values
         if values is None:
             start = list(coords)
             start[position] = f"({base} + {first})" if base else str(first)
@@ -2978,6 +3143,12 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
         # node, half-row base, first column, other coordinates) -> the fp32
         # element registers; None: every element loads on its own.
         self.side_packets: dict[tuple[object, ...], list[str]] | None = None
+        # Side vectors staged in shared memory as fp32 (``Tcgen05Plan.
+        # side_stage``): load node -> the Int32 name of the buffer's
+        # address, read only once ``side_ready`` (the staging and the CTA
+        # barrier behind it are emitted).
+        self.side_staged: dict[Node, str] = {}
+        self.side_ready = False
         self.es = self.program.elem_bytes
         self.kind = "bf16" if self.program.dtype == torch.bfloat16 else "f16"
         self.sync = "cute.arch.barrier()"
@@ -4992,8 +5163,15 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
                     for q in range(4)
                 ]
                 self.emit(f"{_RUNTIME}.sts_v4_b32({address}, {', '.join(words)})")
+            if evaluate:
+                self.staged_columns(store, parity, slot, col + per_packet)
         if evaluate:
             self.evaluator.leave_frag()
+
+    def staged_columns(self, store: Store, parity: str, slot: int, done: int) -> None:
+        """Every thread has staged its first ``done`` local columns of
+        ``store`` (the region renderer sends the first half of a wide tile
+        out from here)."""
 
     def emit_stage_out(
         self, store: Store, parity: str, loop_value: str, idx: str, threads: int

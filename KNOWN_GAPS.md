@@ -11349,6 +11349,47 @@ inputs with two seeds, six element layouts and three loop layouts.
   signal handlers around the start is untried.
 - Pinned by: none.
 
+## cute-exchange-grid-progress-rests-on-dispatch-order
+
+- Area: the CuTe `cute_mma_dag` tensor-memory region renderer's exchange
+  grids, `cute_mma_dag_split="fixup"` and `"pair"` over more than one N
+  tile (`cute_mma_dag_cluster > 1`): a full-slice GEMM with a row
+  reduction along the split axis (matmul + layernorm).
+- What is wrong: the launch is an ordinary one, and its forward progress
+  rests on an order of dispatch that CUDA does not document. The CTAs of
+  a row tile (its N tiles; under the pair split each with its cluster
+  peer) add an arrival to the row tile's counter in the launcher's
+  workspace and spin until all of them have arrived
+  (`emit_fixup_exchange`, `spin_until_reached_acquire_gpu_u32`). A
+  spinning CTA keeps its SM. Where CUDA starts a launch's CTAs in the
+  order of their block index, at most one row tile is partly resident at
+  any time and its CTAs are fewer than the SMs, so another CTA always
+  runs and the grid ends. Under an order that starts some CTAs of many
+  row tiles and the last CTA of none, every resident CTA waits for one
+  without an SM and the launch does not end. The launcher checks what a
+  host can (`cooperative_residency.require_waiting_grid_residency`: a
+  regular stream of the current context with the device's full SM
+  allocation, and one SM per CTA that waits for another); that is
+  necessary and not sufficient. No launch has been seen to hang: the
+  grids' GPU tests and benchmarks ran on a GB300 at 4, 8 and 16 N
+  tiles. Those runs show no more about the order of dispatch than that,
+  and no reproducer is known.
+- Since: the fixup grid was on `main` when the entry was added, without
+  the launcher's check: there a launch on a green-context stream, or on
+  a device with fewer SMs than the CTAs that wait for each other, could
+  hang as well.
+- Why deferred: a protocol that is safe under any order hands out the
+  work by arrival (a CTA takes a ticket and runs that ticket's tile)
+  instead of by block index: a ticket base per launch in the workspace,
+  adjacent tickets for the two CTAs of a pair, and every coordinate of
+  the grid's emitter read from the ticket. That is a redesign of the
+  grid, it changes the code and the timing of every kernel on it, and it
+  can be judged only by runs on a device. A cooperative launch sized to
+  the grid would refuse the grids of more CTAs than are resident at
+  once, which run today.
+- Pinned by: `test_cute_mma_dag_tcgen05.py::test_an_exchange_grid_is_refused_where_its_ctas_cannot_be_resident`
+  (the launcher's check).
+
 ## triton-fixed-tile-block-not-a-power-of-two
 
 - Area: Triton and backends sharing its range lowering (TileIR, Gluon),

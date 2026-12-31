@@ -11,7 +11,8 @@ guards (the one-call C++ tensor guard, the compiled metadata lambda, the
 packed-argument copy), and :class:`FastRelaunchTable`, the bounded set of
 states a kernel keeps, one per launch metadata; the probe itself stays with
 the launcher because it reads the launcher's test seams.  Leaf module:
-imports ``arg_signature``.
+imports ``arg_signature``, ``exchange_workspace``, ``stream_capture`` and
+the Triton launcher's ``PER_THREAD_STREAM``.
 """
 
 from __future__ import annotations
@@ -29,17 +30,23 @@ from typing import TYPE_CHECKING
 from typing import Any
 from typing import NoReturn
 from typing import cast
+from weakref import WeakValueDictionary
 
 import torch
 
+from ..triton.launcher import PER_THREAD_STREAM
 from .arg_signature import scalar_of_cache_value
+from .exchange_workspace import new_exchange_workspace
+from .stream_capture import stream_capturing
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Sequence
+    from types import ModuleType
 
     from .arg_signature import FastpathTensorGuard
     from .arg_signature import _CuteLastScalarArgGuard
+    from .exchange_workspace import ExchangeWorkspaceArg
     from .host_wrappers.mma_dag import MmaDagAliasGuard
 
 log: logging.Logger = logging.getLogger(__name__)
@@ -51,6 +58,217 @@ FASTPATH_MISS: tuple[bool, None] = (False, None)
 # integers such as tensor extents stay below it. macOS arm64 user space sits
 # entirely below this floor, so the probe never dereferences there.
 HOST_CELL_ADDRESS_FLOOR = 1 << 40
+# Streams a fast relaunch keeps an exchange workspace for; one more forgets
+# them all (the current stream gets a new one on its next launch).
+EXCHANGE_WORKSPACE_STREAM_LIMIT = 8
+# The (context, stream) pairs a relaunch remembers as checked for the CTAs
+# that wait for each other (``ExchangeWorkspaces.vouch``).
+VOUCHED_STREAM_LIMIT = 64
+
+
+class SharedExchangeWorkspaces:
+    """The exchange workspaces that the relaunch states of one kernel object
+    hold, by ``ExchangeWorkspaces._shared_key``, so that the states share
+    them.  It refers to them weakly: a workspace lives as long as a state
+    names it."""
+
+    __slots__ = ("lock", "tensors")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.tensors: WeakValueDictionary[
+            tuple[int, int, int, int, int], torch.Tensor
+        ] = WeakValueDictionary()
+
+    def held(self, key: tuple[int, int, int, int, int]) -> torch.Tensor | None:
+        with self.lock:
+            return self.tensors.get(key)
+
+    def take(
+        self, key: tuple[int, int, int, int, int], tensor: torch.Tensor
+    ) -> torch.Tensor:
+        """The workspace the states hold under ``key``; ``tensor``, which
+        they hold from now on, where there is none."""
+        with self.lock:
+            return self.tensors.setdefault(key, tensor)
+
+
+SHARED_EXCHANGE_WORKSPACES_ATTRIBUTE = "_helion_cute_relaunch_workspaces"
+
+
+def shared_exchange_workspaces(cute_kernel: object) -> SharedExchangeWorkspaces:
+    """The table through which the relaunch states of ``cute_kernel``
+    share their exchange workspaces (``ExchangeWorkspaces``), kept on the
+    kernel object.  It refers to tensors alone, and weakly: nothing of a
+    compiled function, so ``launch_caches.drop_relaunch_state`` leaves it.
+    One table a kernel: of two threads that build its first states at the
+    same time, both get the one that reached the object first."""
+    return vars(cute_kernel).setdefault(
+        SHARED_EXCHANGE_WORKSPACES_ATTRIBUTE, SharedExchangeWorkspaces()
+    )
+
+
+class ExchangeWorkspaces:
+    """The launcher-owned exchange workspaces of a fast relaunch.
+
+    A kernel whose CTAs meet in a global workspace (the ``cute_mma_dag`` fixup
+    split, tcgen05 split-K) takes the workspace's address as a host scalar.
+    A workspace belongs to one (stream, capture): launches on two streams can
+    run at the same time and must not share its arrival counters, and a
+    captured graph owns the workspace whose address it embeds
+    (``launcher._mma_dag_fixup_workspace``).  The relaunch therefore serves
+    eager launches only: on a capturing stream it misses, and the marshalled
+    path gives the graph its workspace.  It keeps one workspace per stream,
+    starting with the one of the launch it was built from (the marshalled
+    path's for that stream; the one the kernel's other states hold for
+    it, where they hold one), takes or makes one the first time it sees a
+    stream, and writes the addresses into the scalars' slots whenever the
+    stream changes.  A workspace it makes is another than the marshalled
+    path's for that stream: each is used by that stream's launches only,
+    one after the other.
+
+    A stream is its raw handle here, and CUDA's per-thread default stream
+    (``PER_THREAD_STREAM``: one handle, a queue of its own in every host
+    thread) is not served: the relaunch misses on it, and the marshalled
+    path keys its workspace by ``stream_queue``.
+
+    A kernel object has a relaunch state per launch metadata
+    (``FastRelaunchTable``), and metadata that differ in a stride, an
+    alignment class or a scalar have workspaces of one geometry.  The
+    states of a kernel therefore share their workspaces (``shared``, from
+    ``shared_exchange_workspaces``): the states that name a stream hold
+    one workspace of a geometry for it between them.  A state that is
+    built from a launch on a stream for which the others already hold one
+    takes theirs and leaves the launch's to the marshalled path
+    (``adopted``: the first relaunch writes the addresses), and of two
+    states that reach a stream at the same time one's allocation is
+    dropped for the other's.  The launches of a stream run one after the
+    other, so two states are no more two users of a workspace than two
+    launches of one state.  The shared table holds no workspace alive, and
+    a state holds no workspace but those of its streams.
+
+    Starting over at
+    ``EXCHANGE_WORKSPACE_STREAM_LIMIT`` drops workspaces whose streams may
+    still have a launch in flight, which is sound for a handle of one
+    queue: Torch's allocator keeps a dropped block for allocations on the
+    same handle, whose work runs behind that launch.  Under the per-thread
+    handle the block could go to another thread's queue
+    (``stream_capture``).
+    """
+
+    __slots__ = (
+        "adopted",
+        "device",
+        "device_index",
+        "geometry",
+        "residency",
+        "resident",
+        "shared",
+        "slots",
+        "streams",
+        "vouched",
+    )
+
+    def __init__(
+        self,
+        *,
+        args: tuple[ExchangeWorkspaceArg, ...],
+        slots: tuple[tuple[int | None, object | None], ...],
+        device_index: int,
+        raw: int,
+        resident: int = 0,
+        shared: SharedExchangeWorkspaces | None = None,
+    ) -> None:
+        # Each workspace's bytes and the byte its one-time zeroing starts
+        # at: what a new one of another stream is made by.  The tensors of
+        # ``args`` are kept by the stream's entry below, or not at all.
+        self.geometry = tuple((arg.tensor.numel(), arg.zero_from) for arg in args)
+        self.device = args[0].tensor.device
+        # The CTAs that wait for each other through the workspaces (0: the
+        # launch has no such round), and the (context, stream) identities
+        # their residency was checked for (``vouch``).
+        self.resident = resident
+        self.vouched: set[tuple[int, int]] = set()
+        self.residency: ModuleType | None = None
+        if resident:
+            from . import cooperative_residency
+
+            self.residency = cooperative_residency
+        # Per workspace: its by-value slot of the argument array, or the
+        # 8-byte cell its by-reference slot points at.
+        self.slots = slots
+        self.device_index = device_index
+        # The workspaces of the kernel's states, this one's among them.
+        self.shared = SharedExchangeWorkspaces() if shared is None else shared
+        tensors = tuple(
+            self.shared.take(self._shared_key(raw, index), arg.tensor)
+            for index, arg in enumerate(args)
+        )
+        # Whether the states held other workspaces for the stream than the
+        # launch this one is built from, whose addresses its slots hold
+        # until a relaunch has written these (``CuteFastRelaunch``).
+        self.adopted = any(
+            tensor is not arg.tensor for tensor, arg in zip(tensors, args, strict=True)
+        )
+        # stream (its raw handle) -> (the stream's workspaces, their
+        # addresses)
+        self.streams: dict[int, tuple[tuple[torch.Tensor, ...], tuple[int, ...]]] = {
+            raw: (tensors, tuple(int(tensor.data_ptr()) for tensor in tensors))
+        }
+
+    def capturing(self, raw: int) -> bool:
+        """Whether the launch's stream, whose raw handle is ``raw``, is
+        capturing a CUDA graph (``stream_capture.stream_capturing``: asked
+        of the launch's device, and not of the default stream)."""
+        return stream_capturing(self.device_index, raw)
+
+    def vouch(self, raw: int) -> None:
+        """See that a launch on stream ``raw``, which is current and not
+        capturing, can hold the CTAs that wait for each other
+        (``cooperative_residency.require_waiting_grid_residency``): checked
+        once per context and stream, by their identities. A handle is not
+        one: the default stream's is the same under a green context, on
+        fewer SMs, and a destroyed stream's can come back as another's."""
+        residency = cast("Any", self.residency)
+        key = (residency.current_context_identity(), residency.stream_identity(raw))
+        if key not in self.vouched:
+            residency.require_waiting_grid_residency(raw, self.resident)
+            if len(self.vouched) >= VOUCHED_STREAM_LIMIT:
+                self.vouched.clear()
+            self.vouched.add(key)
+
+    def _shared_key(self, stream: int, index: int) -> tuple[int, int, int, int, int]:
+        """What two states' workspaces have in common where one serves
+        both: the device and stream, the workspace's place among the
+        kernel's and its geometry."""
+        return (self.device_index, stream, index, *self.geometry[index])
+
+    def pointers(self, stream: int) -> tuple[int, ...]:
+        """The workspace addresses of ``stream`` (its raw handle), which is
+        current and not the per-thread default stream."""
+        entry = self.streams.get(stream)
+        if entry is None:
+            # The new workspaces first: the launch's slots name the last
+            # stream's until the caller has these, so a failed allocation
+            # must leave that stream's workspaces alive.  One that another
+            # state of the kernel holds for the stream is taken, not made;
+            # one is made outside the table's lock, and dropped where
+            # another state's has come first meanwhile.
+            found = []
+            for index, (nbytes, zero_from) in enumerate(self.geometry):
+                key = self._shared_key(stream, index)
+                tensor = self.shared.held(key)
+                if tensor is None:
+                    tensor = self.shared.take(
+                        key, new_exchange_workspace(self.device, nbytes, zero_from)
+                    )
+                found.append(tensor)
+            tensors = tuple(found)
+            entry = (tensors, tuple(int(tensor.data_ptr()) for tensor in tensors))
+            if len(self.streams) >= EXCHANGE_WORKSPACE_STREAM_LIMIT:
+                self.streams.clear()
+            self.streams[stream] = entry
+        return entry[1]
 
 
 class CuteFastRelaunch:
@@ -65,6 +283,9 @@ class CuteFastRelaunch:
     the block are pinned.  Real workloads allocate fresh output tensors on
     every call, so pointer-keyed caches miss constantly; for O(30us)
     memory-bound kernels the marshalling then starves the GPU.
+
+    A launcher-owned exchange workspace is the one argument beyond those
+    that follows the stream (``ExchangeWorkspaces``).
 
     This caches the marshalled ``exe_args`` once and per call only:
 
@@ -132,6 +353,7 @@ class CuteFastRelaunch:
         "tensor_guard",
         "tensor_guards",
         "tensor_slots",
+        "workspaces",
         "wrapper_ready",
     )
 
@@ -160,11 +382,13 @@ class CuteFastRelaunch:
         cxx_guards: object | None = None,
         wrapper_ready: Callable[[tuple[int, ...]], bool] | None = None,
         context: int | None = None,
+        workspaces: ExchangeWorkspaces | None = None,
     ) -> None:
         self.executor = executor
         # The CUDA context of the tensors' GPU, in which alone the launcher tries this
         # state: a launch from another one faults.
         self.context = context
+        self.workspaces = workspaces
         # Whether the marshalled path would launch this metadata with other
         # pointer alignments (an alignment class per pointer, in
         # ``pointer_indices`` order) through a compiled wrapper that the
@@ -261,7 +485,13 @@ class CuteFastRelaunch:
         self.block = block
         self.compile_options = compile_options
         self.device_index = device_index
-        self.last_raw = last_raw
+        # The slots name the workspaces of the launch the state is built
+        # from.  Where the kernel's states already held others for that
+        # stream, which the state takes (``ExchangeWorkspaces.adopted``), no
+        # stream is the last one: the first relaunch writes the addresses.
+        self.last_raw = (
+            None if workspaces is not None and workspaces.adopted else last_raw
+        )
         self.keepalive = keepalive
         self.lock = threading.Lock()
         if packed_launch is None:
@@ -420,6 +650,15 @@ class CuteFastRelaunch:
             else:
                 self.alias_guard.check(args)
         raw = torch._C._cuda_getCurrentRawStream(self.device_index)
+        workspaces = self.workspaces
+        if workspaces is not None:
+            # A workspace belongs to one (stream, capture): a launch on a
+            # capturing stream is the marshalled path's, and so is one on
+            # the per-thread default stream (``ExchangeWorkspaces``).
+            if raw == PER_THREAD_STREAM or workspaces.capturing(raw):
+                return FASTPATH_MISS
+            if workspaces.resident:
+                workspaces.vouch(raw)
         with self.lock:
             # The slots are poked in the pre-packed C array of a CuTe DSL
             # ``JitExecutor``; an executor that is not one (test doubles,
@@ -432,6 +671,14 @@ class CuteFastRelaunch:
             for position, slot in self.pointer_slots:
                 slots[slot] = pointers[position]
             if raw != self.last_raw:
+                if workspaces is not None:
+                    for (slot, writer), pointer in zip(
+                        workspaces.slots, workspaces.pointers(raw), strict=True
+                    ):
+                        if writer is None:
+                            slots[slot] = pointer
+                        else:
+                            writer.value = pointer  # pyrefly: ignore[missing-attribute]
                 for stream_writer in self.by_ref_writers:
                     stream_writer.value = raw  # pyrefly: ignore[missing-attribute]
                 for stream_slot in self.by_val_slots:
@@ -519,9 +766,16 @@ class FastRelaunchTable:
     A new state is kept, not made current: the launch it first serves finds
     it through ``try_launch``, which marks it as having served.  Lookups read
     ``slots`` without the lock; the bookkeeping changes it under the lock.
-    What the table keeps holds no tensor: keys are metadata (dtypes,
-    devices, sizes, strides, alignment classes, scalars, grid, block and
-    options), and only the states hold compiled code.
+    The table's keys hold no tensor: they are metadata (dtypes, devices,
+    sizes, strides, alignment classes, scalars, grid, block and options).
+    The states hold the compiled code, and those of a kernel with
+    launcher-owned exchange workspaces hold these too
+    (``ExchangeWorkspaces``: device memory): for each stream a state
+    names, one workspace of its geometry, which the states of that
+    geometry share.  So such a kernel keeps the workspaces of as many
+    geometries alive as its states have, up to ``limit``, each for at most
+    ``EXCHANGE_WORKSPACE_STREAM_LIMIT`` streams a state, where the
+    marshalled path's caches keep eight workspaces.
     """
 
     __slots__ = (
@@ -915,8 +1169,11 @@ def compile_relaunch(
     launch that ``state`` serves at every call: tensors that the C++ guard
     accepts, scalars equal to the pinned ones, pointers poked into the
     packed arguments of a C-API entry.  None for a state without the C++
-    guard or the packed arguments, or with an alias guard: those take the
-    general method.  The function takes the state as its first argument and
+    guard or the packed arguments, or with an alias guard or exchange
+    workspaces (``ExchangeWorkspaces``: the code below knows the pointers
+    and the stream alone, and would relaunch on a second stream, or under a
+    capture, with the first stream's workspace): those take the general
+    method.  The function takes the state as its first argument and
     holds none of it but what the state itself holds (its lock, cells and
     entry), so the two form no cycle.
 
@@ -937,6 +1194,7 @@ def compile_relaunch(
         state.cxx_check is None
         or state.packed_args is None
         or state.alias_guard is not None
+        or state.workspaces is not None
     ):
         return None
     namespace: dict[str, object] = {

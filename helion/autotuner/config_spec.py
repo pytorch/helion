@@ -2145,6 +2145,10 @@ class ConfigSpec:
         # The tcgen05 mode's persistent launch (CTAs per SM); None where the
         # mode or its one-tile-per-CTA region programs leave it no subject.
         self.cute_mma_dag_persistent: EnumFragment | None = None
+        # The region programs' plain K loop: how many iterations ahead of the
+        # ring's refill its idle warps prefetch the tiles' source lines into
+        # L2 (``cute_mma_dag_ring_prefetch``); None without such a loop.
+        self.cute_mma_dag_ring_prefetch: EnumFragment | None = None
         # The tcgen05 region renderer's thread-block cluster over a
         # full-slice fragment axis; None where the program has no such axis.
         self.cute_mma_dag_cluster: EnumFragment | None = None

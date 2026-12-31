@@ -16,8 +16,13 @@ subtracted, median of five 100-sample runs at boost clocks); ``event_ms`` is
 a warm ``do_bench`` median. Ratios prefer ``steady_ms`` when both records
 have it (``summarize --timer`` picks one explicitly). Compiled torch
 baselines are compiled before timing. Autotunes are cold: fresh random seed,
-private cache directories, ``HELION_FORCE_AUTOTUNE=1``, and the autotuner
-ranks in the cold-L2 ``call`` regime.
+private cache directories, ``HELION_FORCE_AUTOTUNE=1``, and the autotuner's
+own regimes, which the harness does not name: the search times its candidates
+per call behind an L2 flush and the final selection runs in its backend's
+default regime (CuTe reads its finalists from the CUDA activity trace where
+an event step cannot tell them apart, Triton between CUDA events). Naming
+``call`` here would put a launch-bound CuTe selection on the event timer,
+which reads those finalists alike and returns one by chance.
 
   python benchmarks/cute/matmul_sweep.py list [--cells REGEX]
   python benchmarks/cute/matmul_sweep.py run --out artifacts/<run>/quick \\
@@ -933,8 +938,6 @@ def configure_worker_env(args: argparse.Namespace) -> None:
     elif args.provider in ("cute", "triton"):
         os.environ["HELION_AUTOTUNE_EFFORT"] = args.effort
         os.environ["HELION_FORCE_AUTOTUNE"] = "1"
-        os.environ.setdefault("HELION_AUTOTUNE_L2_FLUSH", "call")
-        os.environ.setdefault("HELION_AUTOTUNE_FINAL_L2_FLUSH", "call")
         if args.seed is not None:
             os.environ["HELION_AUTOTUNE_RANDOM_SEED"] = str(args.seed)
     os.environ.setdefault("HELION_AUTOTUNE_PROGRESS_BAR", "0")
@@ -960,6 +963,7 @@ def worker(args: argparse.Namespace) -> None:
         "provider": args.provider,
         "effort": args.effort if args.pin_from is None else "pinned",
         "seed": args.seed,
+        # None: the autotuner's default regimes (the module docstring)
         "autotune_l2_flush": os.environ.get("HELION_AUTOTUNE_L2_FLUSH"),
         "gpu": gpu_info(),
         "commit": _git_commit(),
@@ -1128,8 +1132,6 @@ def worker_environment(
         CUDA_VISIBLE_DEVICES=gpu,
         HELION_BACKEND=provider if provider in ("cute", "triton") else "triton",
         HELION_AUTOTUNE_RANDOM_SEED=str(seed),
-        HELION_AUTOTUNE_L2_FLUSH="call",
-        HELION_AUTOTUNE_FINAL_L2_FLUSH="call",
         HELION_AUTOTUNE_PROGRESS_BAR="0",
         HELION_AUTOTUNE_LOG=str(log),
         HELION_CACHE_DIR=str(cache / "helion"),

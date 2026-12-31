@@ -104,6 +104,7 @@ from ..cute_mma_dag import MMA_DAG_PERSISTENT_KEY
 from ..cute_mma_dag import MMA_DAG_PROBABILITY_SCHEDULE_KEY
 from ..cute_mma_dag import MMA_DAG_QUERY_TMA_KEY
 from ..cute_mma_dag import MMA_DAG_RELEASE_LEAD_KEY
+from ..cute_mma_dag import MMA_DAG_RING_PREFETCH_KEY
 from ..cute_mma_dag import MMA_DAG_SLEEP_WAITS_KEY
 from ..cute_mma_dag import MMA_DAG_SLOT_RELEASE_KEY
 from ..cute_mma_dag import MMA_DAG_SPLIT_KEY
@@ -9035,6 +9036,9 @@ def cute_flat_fields(
         persistent_fragment = config_spec.cute_mma_dag_persistent
         if persistent_fragment is not None:
             fields[MMA_DAG_PERSISTENT_KEY] = persistent_fragment
+        prefetch_fragment = config_spec.cute_mma_dag_ring_prefetch
+        if prefetch_fragment is not None:
+            fields[MMA_DAG_RING_PREFETCH_KEY] = prefetch_fragment
         cluster_fragment = config_spec.cute_mma_dag_cluster
         if cluster_fragment is not None:
             fields[MMA_DAG_CLUSTER_KEY] = cluster_fragment

@@ -55,6 +55,7 @@ from .cute_mma_dag import _tile_index_position
 from .cute_mma_dag import added_dims
 from .cute_mma_dag import loop_bound_terms
 from .cute_mma_dag import loop_trip_range
+from .cute_mma_dag import mma_dag_axis_base
 from .cute_mma_dag import rounded_dot_dtype
 from .cute_warp_mma_gemm import _swizzled_chunk
 from .cute_warp_mma_gemm import warp_mma_warp_layout
@@ -2318,7 +2319,7 @@ class MmaDagEmitterBase:
 
     def axis_base(self, axis: Axis) -> str:
         """The CTA's first index along ``axis`` (loop axes: per iteration)."""
-        return f"md_a{axis.index}"
+        return mma_dag_axis_base(axis)
 
     def is_split_axis(self, axis: Axis) -> bool:
         """Whether a thread-block cluster splits ``axis`` (a full-slice axis

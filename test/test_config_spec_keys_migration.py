@@ -128,6 +128,7 @@ _BASE_VALID_KEYS = """
     cute_mma_dag cute_mma_dag_aux cute_mma_dag_chain_groups cute_mma_dag_cluster cute_mma_dag_derived
     cute_mma_dag_epilogue cute_mma_dag_exchange cute_mma_dag_loads
     cute_mma_dag_lookahead cute_mma_dag_pass_warps cute_mma_dag_persistent
+    cute_mma_dag_ring_prefetch
     cute_mma_dag_partition cute_mma_dag_partition_skew
     cute_mma_dag_boundary_prefetch cute_mma_dag_boundary_prefetch_cold
     cute_mma_dag_boundary_prefetch_ahead
@@ -261,7 +262,7 @@ _BASE_VALID_KEYS = """
     tcgen05_worklist_program_subtiles transposed_dot_loads waves_per_eu
     xcd_remap flatten_dot_stores
     reduction_splits
-    cute_dot_fragment_mma cute_dot_ring_mma cute_dot_ring_split cute_dot_ring_stages cute_flash_gated_row_warps cute_pdl_spread cute_split_k_atomic_epilogue cute_split_k_partials tcgen05_epi_round_subtiles cute_privatize_atomics
+    cute_dot_fragment_mma cute_dot_ring_mma cute_dot_ring_split cute_dot_ring_stages cute_flash_gated_row_warps cute_pdl_spread cute_split_k_atomic_epilogue cute_split_k_evict_first cute_split_k_partials cute_split_k_prefetch cute_split_k_reducer_spread tcgen05_epi_round_subtiles cute_privatize_atomics
     cross_loop_tmem_prefetch
     cross_loop_dsmem
     cross_loop_transport
@@ -361,6 +362,7 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     cute_mma_dag cute_mma_dag_aux cute_mma_dag_chain_groups cute_mma_dag_cluster cute_mma_dag_derived
     cute_mma_dag_epilogue cute_mma_dag_exchange cute_mma_dag_loads
     cute_mma_dag_lookahead cute_mma_dag_pass_warps cute_mma_dag_persistent
+    cute_mma_dag_ring_prefetch
     cute_mma_dag_partition cute_mma_dag_partition_skew
     cute_mma_dag_boundary_prefetch cute_mma_dag_boundary_prefetch_cold
     cute_mma_dag_boundary_prefetch_ahead
@@ -490,7 +492,7 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     tcgen05_worklist_program_subtiles transposed_dot_loads waves_per_eu
     xcd_remap flatten_dot_stores
     reduction_splits
-    cute_dot_fragment_mma cute_dot_ring_mma cute_dot_ring_split cute_dot_ring_stages cute_flash_gated_row_warps cute_pdl_spread cute_split_k_atomic_epilogue cute_split_k_partials tcgen05_epi_round_subtiles cute_privatize_atomics
+    cute_dot_fragment_mma cute_dot_ring_mma cute_dot_ring_split cute_dot_ring_stages cute_flash_gated_row_warps cute_pdl_spread cute_split_k_atomic_epilogue cute_split_k_evict_first cute_split_k_partials cute_split_k_prefetch cute_split_k_reducer_spread tcgen05_epi_round_subtiles cute_privatize_atomics
     cross_loop_tmem_prefetch
     cross_loop_dsmem
     cross_loop_transport
@@ -583,7 +585,7 @@ _BASE_CUTE_IMPLICIT_DEFAULT_KEYS = """
     l2_groupings load_eviction_policies loop_orders maxnreg num_sm_multiplier
     num_stages num_warps pid_type range_flattens range_multi_buffers
     range_num_stages range_unroll_factors range_warp_specializes static_ranges
-    cute_dot_fragment_mma cute_dot_ring_mma cute_dot_ring_split cute_dot_ring_stages cute_pdl_spread cute_split_k_atomic_epilogue cute_split_k_partials cute_privatize_atomics
+    cute_dot_fragment_mma cute_dot_ring_mma cute_dot_ring_split cute_dot_ring_stages cute_pdl_spread cute_split_k_atomic_epilogue cute_split_k_evict_first cute_split_k_partials cute_split_k_prefetch cute_split_k_reducer_spread cute_privatize_atomics
 """
 
 # ``{k in VALID_KEYS: CuteBackend().supports_config_key(k)}``.
@@ -677,6 +679,7 @@ _BASE_CUTE_ACCEPTED = """
     cute_mma_dag cute_mma_dag_aux cute_mma_dag_chain_groups cute_mma_dag_cluster cute_mma_dag_derived
     cute_mma_dag_epilogue cute_mma_dag_exchange cute_mma_dag_loads
     cute_mma_dag_lookahead cute_mma_dag_pass_warps cute_mma_dag_persistent
+    cute_mma_dag_ring_prefetch
     cute_mma_dag_partition cute_mma_dag_partition_skew
     cute_mma_dag_boundary_prefetch cute_mma_dag_boundary_prefetch_cold
     cute_mma_dag_boundary_prefetch_ahead
@@ -795,7 +798,7 @@ _BASE_CUTE_ACCEPTED = """
     tcgen05_warp_spec_register_decrease tcgen05_warp_spec_register_increase
     tcgen05_warp_spec_scheduler_warps tcgen05_warp_spec_store_warps
     tcgen05_worklist_program_subtiles
-    cute_dot_fragment_mma cute_dot_ring_mma cute_dot_ring_split cute_dot_ring_stages cute_flash_gated_row_warps cute_pdl_spread cute_split_k_atomic_epilogue cute_split_k_partials tcgen05_epi_round_subtiles cute_privatize_atomics
+    cute_dot_fragment_mma cute_dot_ring_mma cute_dot_ring_split cute_dot_ring_stages cute_flash_gated_row_warps cute_pdl_spread cute_split_k_atomic_epilogue cute_split_k_evict_first cute_split_k_partials cute_split_k_prefetch cute_split_k_reducer_spread tcgen05_epi_round_subtiles cute_privatize_atomics
     cute_companion_chunk cute_companion_configs cute_companion_rows cute_companion_warps
 """
 

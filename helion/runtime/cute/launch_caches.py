@@ -3,7 +3,8 @@
 The launcher keeps three kinds of per-kernel state between launches: the
 marshalled launch arguments (:class:`LaunchArgCacheEntry`, keyed by the
 argument signature), the grouped-GEMM scheduler metadata copied from the
-layout tensors, and launcher-owned exchange workspaces.  A CUDA graph captured
+layout tensors, and launcher-owned exchange workspaces
+(``exchange_workspace``).  A CUDA graph captured
 through :func:`cute_cuda_graph` embeds the raw pointers of those entries, so
 :class:`CudaGraphResources` ties them to the graph's lifetime; raw
 ``torch.cuda.graph`` captures are retained conservatively.
@@ -44,6 +45,8 @@ if TYPE_CHECKING:
 
     from torch.cuda import _POOL_HANDLE
 
+    from .exchange_workspace import ExchangeWorkspaceArg
+
 
 # Keep the per-kernel launch-argument cache small: production kernels normally
 # relaunch one or two stable tensor signatures, while autotune may probe many.
@@ -56,7 +59,11 @@ LAUNCH_ARG_CACHE_LIMIT = 8
 # about 48 KiB of host memory with its key (37 KiB of Python objects, up to
 # 8 KiB more that the C allocator holds, and a key of about 3 KB), about
 # 3 MiB at the bound, reached only by 64 recurring metadata of one kernel
-# object.
+# object.  A state of a kernel with launcher-owned exchange workspaces (the
+# MMA dataflow fixup split, split-K) also keeps those alive, which is device
+# memory: one workspace of its geometry for each stream it launched on,
+# shared with the kernel's other states of that geometry
+# (``fast_relaunch.ExchangeWorkspaces``).
 FAST_RELAUNCH_STATE_LIMIT = 64
 GROUPED_STATIC_METADATA_CACHE_LIMIT = 8
 DYNAMIC_TENSORMAP_WORKSPACE_CACHE_LIMIT = 8
@@ -175,6 +182,18 @@ ACTIVE_CUDA_GRAPH: contextvars.ContextVar[CuteCUDAGraph | None] = (
 # The graphs that ``cute_cuda_graph`` captures at the moment, by their ids, each with the
 # stream that its capture began on.
 _GRAPHS_UNDERWAY: dict[int, tuple[CuteCUDAGraph, torch.cuda.Stream]] = {}
+# What runs ahead of every :func:`cute_cuda_graph` capture
+# (:func:`before_capture`).
+_BEFORE_CAPTURE: list[Callable[[], None]] = []
+
+
+def before_capture(callback: Callable[[], None]) -> None:
+    """Have ``callback`` run at the start of every :func:`cute_cuda_graph`
+    capture, on the capturing thread, ahead of the capture's count and its
+    begin: the last point at which that thread may make the driver calls a
+    capture cannot record (an allocation, the wait for a fill).
+    ``exchange_workspace`` makes its spares there."""
+    _BEFORE_CAPTURE.append(callback)
 
 
 # Counted captures underway in the process, on any thread, stream or device
@@ -374,6 +393,8 @@ def cute_cuda_graph(
         # finalized inside the capture does. Collected here, ahead of the
         # count, it is unloaded as outside any capture.
         gc.collect()
+    for callback in _BEFORE_CAPTURE:
+        callback()
     # Read ahead of the context variable: a raise from here (an interrupt, a
     # broken device) leaves no graph marked as the one being captured.
     prior_stream = torch.cuda.current_stream()
@@ -483,6 +504,9 @@ class LaunchArgCacheEntry:
     launch_args: tuple[object, ...]
     grouped_static_metadata: tuple[GroupedStaticMetadataCacheEntry, ...]
     owned_tensors: tuple[torch.Tensor, ...]
+    # The entries of ``owned_tensors`` that are exchange workspaces: the fast
+    # relaunch can re-resolve these per stream, and nothing else it owns.
+    exchange_workspaces: tuple[ExchangeWorkspaceArg, ...] = ()
 
 
 def cuda_stream_capture_context(device: torch.device) -> tuple[object, int | None]:
@@ -583,27 +607,3 @@ def kept_for_launch(
 
 MMA_DAG_FIXUP_WORKSPACE_CACHE_LIMIT = 8
 SPLIT_K_WORKSPACE_CACHE_LIMIT = 8
-
-
-def cached_exchange_workspace(
-    cute_kernel: object,
-    attribute: str,
-    cache_key: tuple[object, ...],
-    *,
-    device: torch.device,
-    nbytes: int,
-    zero_from: int,
-    limit: int,
-) -> torch.Tensor:
-    """A launcher-owned exchange workspace cached on ``cute_kernel`` under
-    ``attribute`` per ``cache_key`` (which ends in the capture id): bytes
-    from ``zero_from`` on are zeroed once at allocation; a captured graph's
-    entry is tracked with the graph, eager entries are bounded by ``limit``.
-    """
-
-    def make() -> torch.Tensor:
-        workspace = torch.empty(nbytes, dtype=torch.uint8, device=device)
-        workspace[zero_from:].zero_()
-        return workspace
-
-    return kept_for_launch(cute_kernel, attribute, cache_key, make, limit)

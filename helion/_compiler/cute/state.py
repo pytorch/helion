@@ -98,6 +98,7 @@ if TYPE_CHECKING:
     from .gdn_recurrence import CuteGdnRecurrencePlan
     from .host_partial_sums import PartialSumStatement
     from .host_remainder_fills import RemainderFill
+    from .host_zero_fills import ZeroFill
     from .idle_blocks import IdleTest
     from .iota_utils import FreeArangeLanes
     from .loop_lengths import DivergentCalls
@@ -431,6 +432,12 @@ class CuteCodegenState:
     # (``append_device_remainder_fills``); their host statements are dropped
     # when the host wrapper is finalized.
     remainder_fills: list[RemainderFill] = dataclasses.field(default_factory=list)
+    # The host zero fills whose tensor the kernel writes completely by a
+    # lowering's own statements (``grouped_uncovered_rows``: the worklist
+    # stores the covered rows and zeroes the others), recorded where those
+    # statements are emitted; the fills become ``empty`` when the host
+    # wrapper is finalized.
+    kernel_zero_fills: list[ZeroFill] = dataclasses.field(default_factory=list)
     # The host statements whose ``sum(0)`` calls the kernel computes
     # (``host_partial_sums.reserve_device_partial_sums``) and the device
     # statements that do it, appended once the body is otherwise complete.

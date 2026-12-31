@@ -70,6 +70,7 @@ from .cute_mma_dag import MMA_DAG_PROBABILITY_SCHEDULE_KEY
 from .cute_mma_dag import MMA_DAG_PROBABILITY_SCHEDULE_SERIAL
 from .cute_mma_dag import MMA_DAG_QUERY_TMA_KEY
 from .cute_mma_dag import MMA_DAG_RELEASE_LEAD_KEY
+from .cute_mma_dag import MMA_DAG_RING_PREFETCH_KEY
 from .cute_mma_dag import MMA_DAG_SLEEP_WAITS_KEY
 from .cute_mma_dag import MMA_DAG_SLOT_RELEASE_BARRIER
 from .cute_mma_dag import MMA_DAG_SLOT_RELEASE_KEY
@@ -77,6 +78,8 @@ from .cute_mma_dag import MMA_DAG_SLOT_RELEASE_MBARRIER
 from .cute_mma_dag import MMA_DAG_SPLIT_CLUSTER
 from .cute_mma_dag import MMA_DAG_SPLIT_FIXUP
 from .cute_mma_dag import MMA_DAG_SPLIT_KEY
+from .cute_mma_dag import MMA_DAG_SPLIT_PAIR
+from .cute_mma_dag import MMA_DAG_STAGE_CHOICES
 from .cute_mma_dag import MMA_DAG_STAGES_KEY
 from .cute_mma_dag import MMA_DAG_STORE_KEY
 from .cute_mma_dag import MMA_DAG_STORE_STAGED
@@ -104,12 +107,17 @@ from .cute_mma_dag import paged_attention_pass_warp_choices
 from .cute_mma_dag import paged_attention_probability_choices
 from .cute_mma_dag import paged_attention_register_quota_choices
 from .cute_mma_dag import paged_attention_v_lag_choices
+from .cute_mma_dag import pair_admitted
+from .cute_mma_dag import pair_bind_reason
+from .cute_mma_dag import pair_row_tiles_reason
+from .cute_mma_dag_tcgen05 import TCGEN05_SPLIT_WARPS
 from .cute_mma_dag_tcgen05 import tcgen05_corner_seeds
 from .cute_mma_dag_tcgen05 import tcgen05_lookahead_stages
 from .cute_mma_dag_tcgen05 import tcgen05_persistent_ctas
 from .cute_mma_dag_tcgen05 import tcgen05_seed_configs
 from .cute_mma_dag_tcgen05 import tcgen05_split_seed
 from .cute_mma_dag_tcgen05 import tcgen05_split_twins
+from .cute_mma_dag_tcgen05 import tcgen05_wider_fixup_seed
 from .cutedsl_compat import hinted_cp_async_available
 from .paged_attention_page_order import MMA_DAG_CLIPPED_PAGE_LEAD_KEY
 from .paged_attention_page_order import MMA_DAG_PAGE_ORDER_BUCKETED
@@ -125,6 +133,10 @@ from .paged_attention_shared_memory import PAIRED_DEFAULT_VALUE_RING
 from .pdl_release import CUTE_PDL_CAPTURE_DEFAULT
 from .pdl_release import CUTE_PDL_RELEASE_DEFAULT
 from .pdl_release import capture_policy_available
+
+# The prefetch distance the pair seed's twin carries
+# (``cute_mma_dag_ring_prefetch``).
+RING_PREFETCH_SEED = 4
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -1007,6 +1019,15 @@ class MmaDagSeedPlanner:
             and MMA_DAG_EPILOGUE_STREAMED in spec.cute_mma_dag_epilogue.choices
         )
         seeds: list[Config] = []
+        wider_fixup_seeds: list[Config] = []
+        split_fixup_seeds: list[Config] = []
+        pair_seeds: list[Config] = []
+        split_exchange = (
+            facts.tcgen05 is not None
+            and facts.tcgen05.split_exchange
+            and spec.cute_mma_dag_epilogue is not None
+            and MMA_DAG_EPILOGUE_SPLIT in spec.cute_mma_dag_epilogue.choices
+        )
         paired_head: list[Config] = []
         sleeping: list[Config] = []
         late_retirement: list[Config] = []
@@ -1090,6 +1111,137 @@ class MmaDagSeedPlanner:
                                 {**config, MMA_DAG_SPLIT_KEY: MMA_DAG_SPLIT_FIXUP}
                             )
                         )
+                        wider = (
+                            None
+                            if wider_fixup_seeds
+                            else tcgen05_wider_fixup_seed(facts, seed.sizes)
+                        )
+                        if wider is not None:
+                            # The first seed's fixup grid at twice the split.
+                            wider_sizes, wider_warps, wider_stages = wider
+                            wider_config = {
+                                **config,
+                                MMA_DAG_CLUSTER_KEY: facts.cluster_of(wider_sizes),
+                                MMA_DAG_SPLIT_KEY: MMA_DAG_SPLIT_FIXUP,
+                                MMA_DAG_WARPS_KEY: wider_warps,
+                                MMA_DAG_STAGES_KEY: wider_stages,
+                            }
+                            if seed.epilogue is None:
+                                wider_config.pop(MMA_DAG_EPILOGUE_KEY, None)
+                                if streamed_epilogue and wide_epilogue_rows(
+                                    facts, wider_sizes
+                                ):
+                                    wider_config[MMA_DAG_EPILOGUE_KEY] = (
+                                        MMA_DAG_EPILOGUE_STREAMED
+                                    )
+                            wider_fixup_seeds.append(Config.from_dict(wider_config))
+                        if (
+                            split_exchange
+                            and not split_fixup_seeds
+                            and seed.epilogue is None
+                            and mma_dag_config_reason(
+                                facts,
+                                seed.sizes,
+                                TCGEN05_SPLIT_WARPS,
+                                seed.stages,
+                                MMA_DAG_TCGEN05,
+                                epilogue=MMA_DAG_EPILOGUE_SPLIT,
+                            )
+                            is None
+                        ):
+                            # The first seed's fixup grid under the split
+                            # epilogue: two threads per row, the halves of
+                            # a reduced row meeting in the grid's round.
+                            # A thread's epilogue is serial work over its
+                            # columns, so the four warps of the row layout
+                            # leave a one-CTA-per-SM grid's epilogue at
+                            # half the rate two CTAs per SM give it
+                            # (matmul_layernorm at 2048^3, fp16, GB300, 8
+                            # x 256 columns, four stages: 21.2 us streamed
+                            # on four warps, 19.1 split).
+                            split_fixup_seeds.append(
+                                Config.from_dict(
+                                    {
+                                        **config,
+                                        MMA_DAG_SPLIT_KEY: MMA_DAG_SPLIT_FIXUP,
+                                        MMA_DAG_WARPS_KEY: TCGEN05_SPLIT_WARPS,
+                                        MMA_DAG_EPILOGUE_KEY: MMA_DAG_EPILOGUE_SPLIT,
+                                    }
+                                )
+                            )
+                        if (
+                            not pair_seeds
+                            and seed.epilogue is None
+                            and not seed.persistent
+                            and pair_admitted(facts)
+                            and pair_bind_reason(facts) is None
+                            and pair_row_tiles_reason(facts, seed.sizes) is None
+                        ):
+                            # The first seed's grid as two-CTA pairs: a CTA
+                            # stages half of the B tile, so the ring takes
+                            # the deepest stage count its smaller slots
+                            # admit (matmul_layernorm at (4096, 1024, 4096),
+                            # fp16, GB300, 4 x 256 columns under the split
+                            # epilogue: six 32 KiB slots where the one-CTA
+                            # grid holds four of 48 KiB, 30.3 -> 27.7 us).
+                            # Under the split epilogue where the program
+                            # takes it on the grid (the split seed above).
+                            pair_knobs: dict[str, object] = {}
+                            if split_exchange:
+                                pair_knobs = {
+                                    MMA_DAG_WARPS_KEY: TCGEN05_SPLIT_WARPS,
+                                    MMA_DAG_EPILOGUE_KEY: MMA_DAG_EPILOGUE_SPLIT,
+                                }
+                            pair_warps = cast(
+                                "int", pair_knobs.get(MMA_DAG_WARPS_KEY, seed.warps)
+                            )
+                            pair_epilogue = cast(
+                                "str",
+                                pair_knobs.get(
+                                    MMA_DAG_EPILOGUE_KEY,
+                                    config.get(
+                                        MMA_DAG_EPILOGUE_KEY, MMA_DAG_EPILOGUE_ROW
+                                    ),
+                                ),
+                            )
+                            for pair_stages in sorted(
+                                MMA_DAG_STAGE_CHOICES, reverse=True
+                            ):
+                                if (
+                                    mma_dag_config_reason(
+                                        facts,
+                                        seed.sizes,
+                                        pair_warps,
+                                        pair_stages,
+                                        MMA_DAG_TCGEN05,
+                                        seed.derived,
+                                        epilogue=pair_epilogue,
+                                        pair=True,
+                                    )
+                                    is None
+                                ):
+                                    pair_config = {
+                                        **config,
+                                        **pair_knobs,
+                                        MMA_DAG_SPLIT_KEY: MMA_DAG_SPLIT_PAIR,
+                                        MMA_DAG_STAGES_KEY: pair_stages,
+                                    }
+                                    pair_seeds.append(Config.from_dict(pair_config))
+                                    if spec.cute_mma_dag_ring_prefetch is not None:
+                                        # ... and with the K loop's idle
+                                        # warps warming L2 a few tiles
+                                        # ahead of the ring (inputs that do
+                                        # not sit in L2: 26.5 -> 26.0 us of
+                                        # kernel time at that shape).
+                                        pair_seeds.append(
+                                            Config.from_dict(
+                                                {
+                                                    **pair_config,
+                                                    MMA_DAG_RING_PREFETCH_KEY: RING_PREFETCH_SEED,
+                                                }
+                                            )
+                                        )
+                                    break
                     continue
             seeds.append(Config.from_dict(config))
         if (
@@ -1937,6 +2089,9 @@ class MmaDagSeedPlanner:
         # Keep existing seed order and cache-policy coverage. One sleeping
         # seed per paired V lag explores the scheduling choice without making
         # every topology/cache seed compile twice.
+        seeds.extend(wider_fixup_seeds)
+        seeds.extend(split_fixup_seeds)
+        seeds.extend(pair_seeds)
         seeds.extend(sleeping)
         # Probe query transport once per paired V lag, after the old prefix.
         seeds.extend(query_tma)

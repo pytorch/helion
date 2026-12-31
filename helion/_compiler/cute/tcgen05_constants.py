@@ -1700,6 +1700,12 @@ TCGEN05_SPLIT_K_EXCHANGE_CHOICES: tuple[str, ...] = (
 #         else:
 #             _helion_mm_body(..., tma_atom_a_fb, ..., True)
 #     ...launch(grid=..., cluster=[2, 2, 1], fallback_cluster=[2, 1, 1], smem_merge_branch_allocs=True)
+#
+# A grouped N,M worklist (``tcgen05_grouped_mode="worklist_nm"``) takes the
+# knob with ``tcgen05_cluster_n=2`` as well: its cluster's two pairs run two
+# output column tiles of one source-row tile and multicast the packed rows.
+# Those tiles lie along the physical M axis of that orientation, so the launch
+# is ``cluster=[4, 1, 1], fallback_cluster=[2, 1, 1]``.
 TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY = "tcgen05_fallback_cluster"
 TCGEN05_SWAP_AB_CONFIG_KEY = "tcgen05_swap_ab"
 TCGEN05_SWAP_AB_BLOCK_MS: tuple[int, ...] = (8, 16, 32, 64)

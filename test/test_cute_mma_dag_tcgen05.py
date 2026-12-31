@@ -11,13 +11,19 @@ from __future__ import annotations
 import collections
 import contextlib
 import dataclasses
+import gc
+from pathlib import Path
 import random
 import re
+import threading
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import cast
 from unittest.mock import patch
+import weakref
 
 import pytest
+import sympy
 import torch
 
 from test.cute_population_contracts import tcgen05_mma_support
@@ -89,6 +95,7 @@ from helion._testing.cute_dense_tcgen05 import wrapper_plans
 from helion._testing.cute_mma_dag import DETERMINISM_LAUNCHES
 from helion._testing.cute_mma_dag import LAUNCHES
 from helion._testing.cute_mma_dag import assert_close
+from helion._testing.cute_mma_dag import causal_full_slice_gemm
 from helion._testing.cute_mma_dag import compiled_path_mark
 from helion._testing.cute_mma_dag import run_cute
 from helion._testing.cute_mma_dag import run_triton
@@ -104,6 +111,17 @@ from helion._testing.cute_mma_dag_views import transposed_u_delta
 from helion.exc import BackendUnsupported
 from helion.exc import InvalidConfig
 import helion.language as hl
+from helion.runtime.cute import cooperative_residency
+from helion.runtime.cute import fast_relaunch
+from helion.runtime.cute.fast_relaunch import EXCHANGE_WORKSPACE_STREAM_LIMIT
+from helion.runtime.cute.fast_relaunch import FASTPATH_MISS
+from helion.runtime.cute.fast_relaunch import CuteFastRelaunch
+from helion.runtime.cute.fast_relaunch import ExchangeWorkspaces
+from helion.runtime.cute.fast_relaunch import SharedExchangeWorkspaces
+from helion.runtime.cute.fast_relaunch import shared_exchange_workspaces
+import helion.runtime.cute.launcher as launcher_module
+from helion.runtime.triton.launcher import PER_THREAD_STREAM
+from helion.runtime.triton.launcher import stream_queue
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -3459,14 +3477,15 @@ def _instrumented_renderer() -> Iterator[None]:
 
     def emit_loop_carry_init(
         self: regions.Tcgen05RegionMmaDagEmitter, loop: dag.Loop
-    ) -> None:
+    ) -> bool:
         for carry in loop.carries:
             if carry.init_frag is not None:
                 slot = self.program.frag_slots[self.program.resolve(carry.init_frag)]
                 mark(self, f"use {slot} {value_id(self, carry.init_frag)}")
-        orig["emit_loop_carry_init"](self, loop)
+        stored = orig["emit_loop_carry_init"](self, loop)
         for carry in loop.carries:
             mark(self, f"def {carry.slot} {value_id(self, carry.placeholder)}")
+        return stored
 
     def emit_carry_copies(
         self: regions.Tcgen05RegionMmaDagEmitter, loop: dag.Loop
@@ -3769,7 +3788,7 @@ def _version_checked() -> Iterator[list[str]]:
 
     def emit_loop_carry_init(
         self: regions.Tcgen05RegionMmaDagEmitter, loop: dag.Loop
-    ) -> None:
+    ) -> bool:
         s = state(self)
         for carry in loop.carries:
             if carry.init_frag is not None:
@@ -3781,7 +3800,7 @@ def _version_checked() -> Iterator[list[str]]:
                 )
         s.writers.append(("init", loop.index))
         try:
-            orig["emit_loop_carry_init"](self, loop)
+            stored = orig["emit_loop_carry_init"](self, loop)
         finally:
             s.writers.pop()
         for carry in loop.carries:
@@ -3790,6 +3809,7 @@ def _version_checked() -> Iterator[list[str]]:
                 s.regs[carry.slot] = ("init", loop.index)
                 for frame in s.frames:
                     cast("set[int]", frame["written"]).add(carry.slot)
+        return stored
 
     def emit_carry_copies(
         self: regions.Tcgen05RegionMmaDagEmitter, loop: dag.Loop
@@ -3935,6 +3955,44 @@ def _checked_body(bound: BoundKernel, config: helion.Config) -> tuple[str, list[
     with _instrumented_renderer(), _version_checked() as errors:
         body = _kernel_body(_source(bound, config))
     return body, list(errors)
+
+
+def test_the_checked_renders_are_the_plain_renders_with_marks() -> None:
+    # The checkers wrap the emitter's methods, and ``emit_loop_carry_init``
+    # says whether the seeds went to tensor memory: a wrapper that dropped
+    # its answer rendered the kernel without the barrier between the seeds
+    # and the first batch, so the hardware-order checks read another kernel
+    # than the one that runs.  Without its marks a checked body is the
+    # plain render's, on one CTA and under the pair.
+    causal = _bind_fn(causal_full_slice_gemm, (_cpu(256, 256), _cpu(256, 1024)))
+    fixup = _config(128, 64, warps=4, stages=2, cute_mma_dag_cluster=4)
+    fixup = helion.Config(**{**fixup.config, "cute_mma_dag_split": "fixup"})
+    mln = _bind_mln(512, 512, 1024)
+    pair = _config(128, 64, warps=4, stages=3, cute_mma_dag_cluster=4)
+    pair = helion.Config(**{**pair.config, "cute_mma_dag_split": "pair"})
+    for bound, config, barrier in (
+        (causal, fixup, "cute.arch.barrier()"),
+        (mln, pair, "cute.arch.cluster_arrive()"),
+    ):
+        with bound.env:
+            normalized = bound.config_spec.normalized_config(config)
+        assert (
+            normalized.config["cute_mma_dag_split"]
+            == config.config["cute_mma_dag_split"]
+        )
+        plain = _kernel_body(_source(bound, normalized)).splitlines()
+        checked, errors = _checked_body(bound, normalized)
+        assert errors == []
+        marked = checked.splitlines()
+        assert any(_TMEM_MARK in line for line in marked)
+        assert [line for line in marked if _TMEM_MARK not in line] == plain
+        first_mma = next(
+            i for i, line in enumerate(plain) if f"{P}.tcgen05_mma(" in line
+        )
+        last_seed = max(
+            i for i, line in enumerate(plain[:first_mma]) if f"{P}.tcgen05_st(" in line
+        )
+        assert barrier in [line.strip() for line in plain[last_seed:first_mma]]
 
 
 def _tmem_trace(body: str) -> list[tuple[object, ...]]:
@@ -6829,16 +6887,26 @@ def _matmul_layernorm(
     return out
 
 
-def _bind_mln(
-    m: int, k: int, n: int, dtype: torch.dtype = torch.float16
-) -> BoundKernel:
-    args = (
+def _mln_args(
+    m: int,
+    k: int,
+    n: int,
+    dtype: torch.dtype = torch.float16,
+    y: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, ...]:
+    """The inputs of ``_matmul_layernorm`` (``y``: another B operand)."""
+    return (
         torch.empty((m, k), dtype=dtype, device=CPU_DEVICE),
-        torch.empty((k, n), dtype=dtype, device=CPU_DEVICE),
+        torch.empty((k, n), dtype=dtype, device=CPU_DEVICE) if y is None else y,
         torch.empty((n,), dtype=dtype, device=CPU_DEVICE),
         torch.empty((n,), dtype=dtype, device=CPU_DEVICE),
     )
-    return _bind_fn(_matmul_layernorm, args)
+
+
+def _bind_mln(
+    m: int, k: int, n: int, dtype: torch.dtype = torch.float16
+) -> BoundKernel:
+    return _bind_fn(_matmul_layernorm, _mln_args(m, k, n, dtype))
 
 
 def _mln_config(bm: int, bk: int, stages: int, cluster: int) -> helion.Config:
@@ -6877,7 +6945,7 @@ def test_cluster_split_knob_seeds_and_normalization() -> None:
     assert spec.cute_mma_dag_cluster is not None
     assert spec.cute_mma_dag_cluster.choices == (1, 2, 4, 8, 16)
     assert spec.cute_mma_dag_split is not None
-    assert spec.cute_mma_dag_split.choices == ("cluster", "fixup")
+    assert spec.cute_mma_dag_split.choices == ("cluster", "fixup", "pair")
     # The warp mode is a choice (a fragment chain may read a row vector on
     # either emitter) but no sample: the 2048-column fragment exceeds its
     # register budget at every tiling.
@@ -6926,7 +6994,11 @@ def test_cluster_split_knob_seeds_and_normalization() -> None:
         == tensor_memory[1]["cute_mma_dag_cluster"]
         == 8
     )
-    assert {c["cute_mma_dag_split"] for c in tensor_memory} == {"cluster", "fixup"}
+    assert {c["cute_mma_dag_split"] for c in tensor_memory} == {
+        "cluster",
+        "fixup",
+        "pair",
+    }
     assert all(
         c["cute_mma_dag_cluster"] <= 8 or c["cute_mma_dag_split"] == "fixup"
         for c in tensor_memory
@@ -7156,6 +7228,68 @@ def test_the_fixup_form_is_offered_only_where_it_lowers() -> None:
         assert wide["cute_mma_dag_cluster"] in (1, 8)
 
 
+def test_the_fixup_grid_is_seeded_at_twice_the_cluster_split() -> None:
+    # A portable cluster holds eight CTAs, the fixup grid sixteen tiles of a
+    # row: the first seed's fixup grid is also seeded at half its slice per
+    # CTA, at four warps and the deepest ring that leave two CTAs per SM
+    # (their shared memory and their registers).  The search reaches that
+    # form from the seeds only by changing the split, the ring and the
+    # warps together.
+    bound = _bind_mln(2048, 2048, 2048)
+    spec = bound.config_spec
+    facts = spec.cute_mma_dag_facts
+    assert facts is not None and facts.smem_capacity
+    split_block = facts.axes[facts.split_axis].block_id
+    seeds = [dict(seed.config) for seed in spec.compiler_seed_configs]
+    first = seeds[0]
+    assert first["cute_mma_dag_cluster"] == 8 and first["cute_mma_dag_stages"] == 4
+    wider = [seed for seed in seeds if seed.get("cute_mma_dag_cluster") == 16]
+    assert len(wider) == 1
+    (seed,) = wider
+    assert seed["cute_mma_dag_split"] == "fixup"
+    assert seed["block_sizes"] == first["block_sizes"]
+    assert first["cute_mma_dag_warps"] == 8 and seed["cute_mma_dag_warps"] == 4
+    assert seed["cute_mma_dag_stages"] == 3
+    with bound.env:
+        spec.normalize(dict(seed))
+    sizes = dict(
+        zip(spec.block_sizes.valid_block_ids(), first["block_sizes"], strict=True)
+    )
+    sizes[split_block] = 2048 // 8
+    assert tc.tcgen05_wider_fixup_seed(facts, sizes) == (
+        {**sizes, split_block: 128},
+        4,
+        3,
+    )
+    resolved = [
+        facts.block_size(index, {**sizes, split_block: 128})
+        for index in range(len(facts.axes))
+    ]
+    # Two CTAs per SM at three stages, one at the next depth: by the
+    # occupancy the seeds rank with, which counts the driver's per-CTA
+    # reservation.
+    for stages, ctas in ((3, 2), (4, 1)):
+        smem = tc.tcgen05_smem_bytes(facts, resolved, stages, True)
+        assert dag.mma_dag_ctas_per_sm(smem, facts.smem_capacity) == ctas
+    # A capacity at which two CTAs of the three-stage ring fit by their own
+    # bytes but not with the reservation: the seed takes the ring below.
+    smem = tc.tcgen05_smem_bytes(facts, resolved, 3, True)
+    tight = dataclasses.replace(facts, smem_capacity=2 * smem)
+    assert dag.mma_dag_ctas_per_sm(smem, tight.smem_capacity) == 1
+    assert tc.tcgen05_wider_fixup_seed(tight, sizes) == (
+        {**sizes, split_block: 128},
+        4,
+        2,
+    )
+    # The grid holds no tile beyond sixteen of a row, and a program that
+    # does not admit the fixup form gets no such seed.
+    assert tc.tcgen05_wider_fixup_seed(facts, {**sizes, split_block: 128}) is None
+    batched = dataclasses.replace(
+        facts, axes=(dag.AxisFacts(7, dag.AXIS_LEAD, 4), *facts.axes)
+    )
+    assert tc.tcgen05_wider_fixup_seed(batched, sizes) is None
+
+
 def test_fixup_split_codegen() -> None:
     # ``cute_mma_dag_split = "fixup"``: the N tiles of a row tile folded into
     # the one launch dim (N tile fastest), no cluster, the row sums combined
@@ -7245,6 +7379,904 @@ def test_fixup_split_codegen() -> None:
     assert body.count(f"{RT}.ldcg_f32(") == 32
 
 
+def test_the_split_epilogue_meets_a_reduced_rows_halves_in_the_fixup_round() -> None:
+    # A row reduction along the split axis no longer keeps a program off the
+    # split epilogue: on the fixup grid the warp pair's halves of a row are
+    # two partials of the round (a tile's first half, then its second), so
+    # eight warps run the epilogue of a one-CTA-per-SM grid, two threads per
+    # row.  Everything else keeps the row layout: the cluster split, the
+    # whole axis in one CTA, four warps.
+    bound = _bind_mln(2048, 2048, 2048)
+    spec = bound.config_spec
+    facts = spec.cute_mma_dag_facts
+    assert facts is not None and facts.tcgen05 is not None
+    program = _match(bound)
+    assert regions.region_split_exchange(program)
+    assert regions.region_split_reason(program) is None
+    assert facts.tcgen05.split_epilogue and facts.tcgen05.split_exchange
+    assert dag.mma_dag_epilogue_reason(facts, 8, "tcgen05", fixup=True) is None
+    reason = dag.mma_dag_epilogue_reason(facts, 8, "tcgen05", fixup=False)
+    assert reason is not None and "fixup grid's round" in reason
+    reason = dag.mma_dag_epilogue_reason(facts, 4, "tcgen05", fixup=True)
+    assert reason is not None and "8 warps" in reason
+    # A program without reductions keeps its split on every launch form.
+    head_sum = _bind_head_sum().config_spec.cute_mma_dag_facts
+    assert head_sum is not None and head_sum.tcgen05 is not None
+    assert head_sum.tcgen05.split_epilogue and not head_sum.tcgen05.split_exchange
+    assert dag.mma_dag_epilogue_reason(head_sum, 8, "tcgen05", fixup=False) is None
+
+    def normalized(**knobs: object) -> dict[str, object]:
+        config = _config(128, 64, warps=8, stages=4, cute_mma_dag_cluster=8)
+        values = {
+            **config.config,
+            "cute_mma_dag_split": "fixup",
+            "cute_mma_dag_epilogue": "split",
+            **knobs,
+        }
+        with bound.env:
+            spec.normalize(values, _fix_invalid=True)
+        return values
+
+    assert normalized()["cute_mma_dag_epilogue"] == "split"
+    assert normalized(cute_mma_dag_split="cluster")["cute_mma_dag_epilogue"] == "row"
+    assert normalized(cute_mma_dag_warps=4)["cute_mma_dag_epilogue"] == "row"
+    assert normalized(cute_mma_dag_cluster=1)["cute_mma_dag_epilogue"] == "row"
+    # The render: every warp an epilogue warp over its half of the 256
+    # columns, each thread's pair (its half's sum, and second moment about
+    # the half's own mean) into the round's slabs at [tile][half][row], the
+    # sixteen halves read back and combined in column order.
+    config = helion.Config(**normalized())
+    source = _source(bound, config)
+    body, versions = _checked_body(bound, config)
+    assert versions == [], versions[:3]
+    _assert_tmem_hardware_order(bound, program, body, [128, 64], split=True)
+    body = _kernel_body(source)
+    _assert_in_order(
+        body,
+        [
+            "md_epi = md_warp < 8",
+            "md_crank = cutlass.Int32(cute.arch.block_idx()[0]) % 8",
+            "md_cb0 = md_warp // 4 * 128",
+            "md_a2 = md_crank * 256",
+            "for md_i in cutlass.range(0, 32):",
+            "/ cutlass.Float32(128.0)",
+            "md_fx = md_ws + cutlass.Int64(0 * md_rows + md_mtile) * 8192",
+            f"{WARP_RT}.stg_f32(md_fx + cutlass.Int64((md_crank * 2 + md_warp // 4) * 128 + md_row128) * 4, ",
+            "md_fx_1 = md_ws + cutlass.Int64(1 * md_rows + md_mtile) * 8192",
+            f"{WARP_RT}.stg_f32(md_fx_1 + cutlass.Int64((md_crank * 2 + md_warp // 4) * 128 + md_row128) * 4, ",
+            "cute.arch.barrier()",
+            "md_fc = md_ws + cutlass.Int64(md_rows) * 16384 + cutlass.Int64(md_mtile) * 4",
+            "if md_tidx == 0:",
+            # One arrival per CTA, as in the row layout: eight tiles a round.
+            "md_gen = md_ft & cutlass.Uint32(4294967288)",
+            f"{RT}.spin_until_reached_acquire_gpu_u32(md_fc, md_gen + cutlass.Uint32(8))",
+            "cute.arch.barrier()",
+            f"{RT}.ldcg_f32(md_fx + cutlass.Int64(0 + md_row128) * 4)",
+            f"{RT}.ldcg_f32(md_fx + cutlass.Int64(1920 + md_row128) * 4)",
+            f"{RT}.ldcg_f32(md_fx_1 + cutlass.Int64(1920 + md_row128) * 4)",
+            # Chan's combine over halves of 128 columns.
+            "* cutlass.Float32(64.0)",
+            "/ cutlass.Float32(256.0)",
+            "md_vv0 = ",
+            "md_vv1 = ",
+            f"{P}.tcgen05_dealloc(",
+        ],
+    )
+    assert body.count(f"{RT}.atom_add_release_gpu_u32(") == 1
+    assert body.count(f"{RT}.ldcg_f32(") == 32
+    epilogue = body[body.index("md_cn = md_cn + 1") :]
+    # A thread's half row: two 64-column loads, sixteen staged packets.
+    assert epilogue.count(f"{P}.tcgen05_ld(") == 2
+    assert epilogue.count(f"{WARP_RT}.sts_v4_b32(") == 16
+    host = source[source.index("def _matmul_layernorm(") :]
+    assert "block=(256, 1, 1)" in host, host
+    assert (
+        "{'kind': 'helion_mma_dag_fixup', 'param': 'md_ws', 'tiles': 8, "
+        "'rounds': 1, 'slabs': 2, 'rows': 256}" in source
+    )
+    # The cluster form of the same config is declined, should a caller get
+    # past the normalization.
+    cluster = helion.Config(**{**config.config, "cute_mma_dag_split": "cluster"})
+    with (
+        patch.object(type(spec), "normalize", lambda *args, **kwargs: None),
+        pytest.raises(Exception, match="split epilogue"),
+    ):
+        _source(bound, cluster)
+    # The seeds: the first seed's fixup grid once more, at eight warps under
+    # the split epilogue.
+    seeds = [dict(seed.config) for seed in spec.compiler_seed_configs]
+    split = [
+        seed
+        for seed in seeds
+        if seed.get("cute_mma_dag_epilogue") == "split"
+        and seed["cute_mma_dag_split"] == "fixup"
+    ]
+    assert len(split) == 1
+    (seed,) = split
+    first = seeds[0]
+    assert seed["block_sizes"] == first["block_sizes"]
+    assert seed["cute_mma_dag_cluster"] == first["cute_mma_dag_cluster"] == 8
+    assert seed["cute_mma_dag_split"] == "fixup" and seed["cute_mma_dag_warps"] == 8
+    assert seed["cute_mma_dag_stages"] == first["cute_mma_dag_stages"]
+    with bound.env:
+        assert (
+            spec.normalized_config(helion.Config(**seed)).config[
+                "cute_mma_dag_epilogue"
+            ]
+            == "split"
+        )
+
+
+def test_the_pair_split_is_offered_where_one_plain_k_loop_feeds_the_grid() -> None:
+    # ``cute_mma_dag_split = "pair"``: the fixup grid whose adjacent row
+    # tiles are two-CTA clusters issuing one cta_group::2 MMA.  Its subject
+    # is the program whose one dot accumulates in a plain K loop over two
+    # loaded 16-bit tiles, the B columns along the split axis; its tile has
+    # 128 rows, an even row tile count and whole 128-byte slabs in half of
+    # the B tile; it keeps one tile per CTA in program order.
+    bound = _bind_mln(2048, 2048, 2048)
+    spec = bound.config_spec
+    facts = spec.cute_mma_dag_facts
+    assert facts is not None and facts.tcgen05 is not None
+    program = _match(bound)
+    found = regions.region_pair(program)
+    assert found is not None
+    (dot,) = program.dots
+    assert found == (dot, dot.b)
+    assert dag.pair_admitted(facts)
+    item = facts.tcgen05.items[facts.tcgen05.pair_item]
+    assert item.kind == regions.ITEM_TILE and item.copies == 0 and not item.halved
+    assert item.cols == facts.split_axis
+    # A CTA of the pair stages half of the B tile: 16 KiB of A and 16 KiB of
+    # B per K64 slot where the one-CTA grid stages 16 + 32.
+    sizes: dict[int, object] = {0: 128, 1: 64}
+    assert dag.apply_mma_dag_cluster(facts, sizes, 8, "pair") is None
+    assert sizes[2] == 256
+    resolved = [
+        cast("int", facts.block_size(index, sizes)) for index in range(len(facts.axes))
+    ]
+    plain = regions.region_smem_bytes(facts, resolved, 4)
+    paired = regions.region_smem_bytes(facts, resolved, 4, pair=True)
+    assert plain - paired == 4 * 16384 - regions.PAIR_BARRIER_BYTES
+    # Six K64 slots fit where the one-CTA grid holds four.
+    assert dag.mma_dag_config_reason(facts, sizes, 8, 6, "tcgen05", pair=True) is None
+    reason = dag.mma_dag_config_reason(facts, sizes, 8, 6, "tcgen05")
+    assert reason is not None and reason.knob == dag.MMA_DAG_STAGES_KEY
+    reason = dag.mma_dag_config_reason(facts, sizes, 8, 8, "tcgen05", pair=True)
+    assert reason is not None and reason.knob == dag.MMA_DAG_STAGES_KEY
+    # A K loop whose bound follows the row tile gives the two CTAs of a pair
+    # different trip counts, and the leader issues the MMAs of both: such a
+    # program keeps the one-CTA grid.
+    causal = _bind_fn(causal_full_slice_gemm, (_cpu(256, 256), _cpu(256, 1024)))
+    causal_facts = causal.config_spec.cute_mma_dag_facts
+    assert causal_facts is not None and dag.fixup_admitted(causal_facts)
+    assert regions.region_pair(_match(causal)) is None
+    assert not dag.pair_admitted(causal_facts)
+    # So does a program under a root guard, over a runtime-range loop or a
+    # row-mapped tile (``MmaDagProgram.region_forms``): the leader would
+    # issue for a peer whose guard is false, and the staged side vectors'
+    # first loop may run no trip.
+    assert not program.region_forms
+    assert regions.side_stage_candidates(program, resolved)
+    guarded = dataclasses.replace(program, guard=dot.node)
+    assert guarded.region_forms
+    assert regions.region_pair(guarded) is None
+    assert regions.side_stage_candidates(guarded, resolved) == ()
+    # 64-row tiles, an odd row tile count, a half tile that is no whole
+    # slab, the warp mode and the other schedules are refused.
+    reason = dag.mma_dag_config_reason(
+        facts, {0: 64, 1: 64, 2: 256}, 8, 2, "tcgen05", pair=True
+    )
+    assert reason is not None and "row tiles of 128 rows" in reason
+    odd = dataclasses.replace(
+        facts,
+        axes=tuple(
+            dataclasses.replace(axis, extent=128 * 15)
+            if axis.kind == dag.AXIS_ROOT
+            else axis
+            for axis in facts.axes
+        ),
+    )
+    reason = dag.apply_mma_dag_cluster(odd, {0: 128, 1: 64}, 8, "pair")
+    assert reason is not None and "an odd count" in reason
+    assert dag.apply_mma_dag_cluster(odd, {0: 128, 1: 64}, 8, "fixup") is None
+    reason = dag.mma_dag_config_reason(
+        facts, {0: 128, 1: 64, 2: 64}, 8, 2, "tcgen05", pair=True
+    )
+    assert reason is not None and "whole 128-byte slabs" in reason
+    reason = dag.mma_dag_config_reason(facts, sizes, 4, 2, "warp", pair=True)
+    assert reason is not None and reason.knob == dag.MMA_DAG_SPLIT_KEY
+    for knobs, key in (
+        ({"lookahead": "on"}, dag.MMA_DAG_LOOKAHEAD_KEY),
+        ({"persistent": True}, dag.MMA_DAG_PERSISTENT_KEY),
+    ):
+        reason = regions.region_config_reason(
+            facts,
+            resolved,
+            4,
+            pair=True,
+            lookahead=knobs.get("lookahead") == "on",
+            persistent=bool(knobs.get("persistent")),
+        )
+        assert reason is not None and reason.knob == key, (knobs, reason)
+    # A program with another reader of the ring, or without the split axis
+    # under the dot's columns, has no pair: no choice, no seed.
+    head_sum = _bind_head_sum()
+    head_facts = head_sum.config_spec.cute_mma_dag_facts
+    assert head_facts is not None and head_facts.tcgen05 is not None
+    assert regions.region_pair(_match(head_sum)) is None
+    assert head_facts.tcgen05.pair_item == -1 and not dag.pair_admitted(head_facts)
+    head_split = head_sum.config_spec.cute_mma_dag_split
+    assert head_split is None or "pair" not in head_split.choices
+    batched = dataclasses.replace(
+        facts, axes=(dag.AxisFacts(7, dag.AXIS_LEAD, 4), *facts.axes)
+    )
+    assert not dag.pair_admitted(batched)
+
+    def normalized(**knobs: object) -> dict[str, object]:
+        config = _config(128, 64, warps=8, stages=6, cute_mma_dag_cluster=8)
+        values = {
+            **config.config,
+            "cute_mma_dag_split": "pair",
+            "cute_mma_dag_epilogue": "split",
+            **knobs,
+        }
+        with bound.env:
+            spec.normalize(values, _fix_invalid=True)
+        return values
+
+    kept = normalized()
+    assert (kept["cute_mma_dag_split"], kept["cute_mma_dag_stages"]) == ("pair", 6)
+    assert kept["cute_mma_dag_epilogue"] == "split"
+    with bound.env:
+        spec.normalize(dict(kept))
+    # A ring deeper than the pair's shared memory sheds stages, not the pair.
+    deep = normalized(cute_mma_dag_stages=8)
+    assert (deep["cute_mma_dag_split"], deep["cute_mma_dag_stages"]) == ("pair", 6)
+    with bound.env, pytest.raises(InvalidConfig, match="shared memory"):
+        spec.normalize(
+            {**kept, "cute_mma_dag_stages": 8},
+        )
+    # What the pair cannot run falls back to the one-CTA grid over the same
+    # tile (64-row tiles), which the tile repair then judges (six stages of
+    # the one-CTA slots do not fit: the repair sheds stages there).
+    rows64 = normalized(block_sizes=[64, 64], cute_mma_dag_stages=2)
+    assert rows64["cute_mma_dag_split"] == "fixup" and rows64["block_sizes"] == [64, 64]
+    assert rows64["cute_mma_dag_cluster"] == 8
+    # The whole axis in one CTA has no split to pair.
+    whole = _bind_mln(256, 256, 256)
+    values = {
+        **_config(128, 64, warps=8, stages=4, cute_mma_dag_cluster=1).config,
+        "cute_mma_dag_split": "pair",
+    }
+    with whole.env:
+        whole.config_spec.normalize(values, _fix_invalid=True)
+    assert values["cute_mma_dag_split"] == "cluster"
+    # The lookahead and the persistent launch are the one-CTA grid's: the
+    # knobs are shed, the pair stays.
+    for knob, value, off in (
+        ("cute_mma_dag_lookahead", "on", "off"),
+        ("cute_mma_dag_persistent", 1, 0),
+    ):
+        shed = normalized(**{knob: value})
+        assert shed["cute_mma_dag_split"] == "pair" and shed[knob] == off, (knob, shed)
+    # The seeds: the first seed's grid once more as pairs, under the split
+    # epilogue, at the deepest ring its slots admit.
+    # (And its twin with the K loop's L2 prefetch.)
+    seeds = [dict(seed.config) for seed in spec.compiler_seed_configs]
+    pairs = [seed for seed in seeds if seed.get("cute_mma_dag_split") == "pair"]
+    assert len(pairs) == 2
+    seed, twin = pairs
+    assert "cute_mma_dag_ring_prefetch" not in seed
+    assert twin == {**seed, "cute_mma_dag_ring_prefetch": 4}
+    assert seed["block_sizes"] == seeds[0]["block_sizes"] == [128, 64]
+    assert seed["cute_mma_dag_cluster"] == seeds[0]["cute_mma_dag_cluster"] == 8
+    assert seed["cute_mma_dag_warps"] == 8 and seed["cute_mma_dag_epilogue"] == "split"
+    assert seed["cute_mma_dag_stages"] == 6 > seeds[0]["cute_mma_dag_stages"]
+    with bound.env:
+        again = spec.normalized_config(helion.Config(**seed)).config
+    assert again["cute_mma_dag_split"] == "pair" and again["cute_mma_dag_stages"] == 6
+
+
+def _matmul_layernorm_fixed_root(
+    x: torch.Tensor, y: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor
+) -> torch.Tensor:
+    """``_matmul_layernorm`` with its row tile fixed in the kernel."""
+    m, k = x.size()
+    n = hl.specialize(y.size(1))
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m in hl.tile(m, block_size=128):
+        acc = hl.zeros([tile_m, n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, :])
+        mean = acc.sum(dim=-1, keepdim=True) / n
+        centered = acc - mean
+        var = (centered * centered).sum(dim=-1, keepdim=True) / n
+        normalized = centered * torch.rsqrt(var + 1e-5)
+        out[tile_m, :] = (
+            normalized * weight[:].to(torch.float32) + bias[:].to(torch.float32)
+        ).to(out.dtype)
+    return out
+
+
+def _pair_seeds(bound: BoundKernel) -> list[dict[str, object]]:
+    return [
+        seed.config
+        for seed in bound.config_spec.compiler_seed_configs
+        if seed.config.get("cute_mma_dag_split") == "pair"
+    ]
+
+
+def _matmul_layernorm_offset_rows(
+    x: torch.Tensor, y: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor
+) -> torch.Tensor:
+    """``_matmul_layernorm`` over the rows of ``x`` three below the tile's."""
+    m, k = x.size()
+    n = hl.specialize(y.size(1))
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m in hl.tile(m):
+        acc = hl.zeros([tile_m, n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m.index + 3, tile_k], y[tile_k, :])
+        mean = acc.sum(dim=-1, keepdim=True) / n
+        centered = acc - mean
+        var = (centered * centered).sum(dim=-1, keepdim=True) / n
+        normalized = centered * torch.rsqrt(var + 1e-5)
+        out[tile_m, :] = (
+            normalized * weight[:].to(torch.float32) + bias[:].to(torch.float32)
+        ).to(out.dtype)
+    return out
+
+
+def test_the_pair_split_has_no_subject_where_an_index_picks_the_rows() -> None:
+    # Rows at an offset from the tile's are staged by a pass (the sync
+    # route), which a pair's CTAs do not run: no pair item and no choice,
+    # and the other splits stay.
+    bound = _bind_fn(_matmul_layernorm_offset_rows, _mln_args(512, 512, 1024))
+    facts = bound.config_spec.cute_mma_dag_facts
+    assert facts is not None and facts.tcgen05 is not None
+    program = _match(bound)
+    (dot,) = program.dots
+    assert dot.a.load is not None and dot.a.load.gather is not None
+    assert regions.region_pair(program) is None
+    assert facts.tcgen05.pair_item == -1 and not dag.pair_admitted(facts)
+    assert dag.fixup_admitted(facts)
+    split = bound.config_spec.cute_mma_dag_split
+    assert split is not None and "pair" not in split.choices
+
+
+def test_the_pair_split_falls_back_where_tma_cannot_stage_a_tile() -> None:
+    # The pair's tiles reach the ring by TMA alone: a source whose rows are
+    # no whole 16-byte packets apart takes the synchronous pass, which the
+    # planner refuses under the pair.  Such a bind keeps the kernel's config
+    # space (its alignment is no part of it: ``autotune_multi`` compares the
+    # fingerprints of its cases), is seeded no pair, and its normalization
+    # falls back to the one-CTA grid (the pair was seeded and kept, and
+    # every one of those configs failed to compile).
+    pair = _config(128, 64, warps=4, stages=3, cute_mma_dag_cluster=8)
+    pair = helion.Config(**{**pair.config, "cute_mma_dag_split": "pair"})
+    aligned = _bind_fn(_matmul_layernorm, _mln_args(512, 512, 2048))
+    assert dag.pair_bind_reason(aligned.config_spec.cute_mma_dag_facts) is None
+    assert _pair_seeds(aligned)
+    # An fp16 B of 2049 columns read through its first 2048: 4098-byte rows.
+    y = torch.empty((512, 2049), dtype=torch.float16, device=CPU_DEVICE)[:, :2048]
+    bound = _bind_fn(_matmul_layernorm, _mln_args(512, 512, 2048, y=y))
+    spec = bound.config_spec
+    facts = spec.cute_mma_dag_facts
+    assert facts is not None and facts.tcgen05 is not None
+    assert dag.pair_admitted(facts) and not facts.tcgen05.pair_direct
+    assert spec.cute_mma_dag_split is not None
+    assert spec.cute_mma_dag_split.choices == ("cluster", "fixup", "pair")
+    assert spec.structural_fingerprint() == (
+        aligned.config_spec.structural_fingerprint()
+    )
+    assert not _pair_seeds(bound)
+    with bound.env, pytest.raises(InvalidConfig, match="staged by TMA"):
+        spec.normalized_config(pair)
+    repaired = dict(pair.config)
+    with bound.env:
+        spec.normalize(repaired, _fix_invalid=True)
+    assert repaired["cute_mma_dag_split"] == "fixup"
+    assert repaired["cute_mma_dag_cluster"] == 8
+    _source(bound, helion.Config(**repaired))
+    # One row expanded to 512: a stride of 0, which no tensor map describes.
+    y = torch.empty((1, 2048), dtype=torch.float16, device=CPU_DEVICE).expand(512, -1)
+    bound = _bind_fn(_matmul_layernorm, _mln_args(512, 512, 2048, y=y))
+    spec = bound.config_spec
+    facts = spec.cute_mma_dag_facts
+    assert facts is not None and facts.tcgen05 is not None
+    assert not facts.tcgen05.pair_direct
+    assert not _pair_seeds(bound)
+    repaired = dict(pair.config)
+    with bound.env:
+        spec.normalize(repaired, _fix_invalid=True)
+    assert repaired["cute_mma_dag_split"] == "fixup"
+    _source(bound, helion.Config(**repaired))
+
+
+def test_the_pair_split_counts_the_row_tiles_of_a_tile_the_kernel_fixes() -> None:
+    # A row tile whose size the kernel fixes is in no config's block sizes:
+    # one 128-row tile over 128 rows is an odd count all the same (the
+    # normalization kept the pair, which the planner then refused, and the
+    # seeds held such pairs).
+    bound = _bind_fn(_matmul_layernorm_fixed_root, _mln_args(128, 512, 2048))
+    spec = bound.config_spec
+    assert dag.pair_admitted(spec.cute_mma_dag_facts)
+    assert not _pair_seeds(bound)
+    config = helion.Config(
+        block_sizes=[64],
+        cute_mma_dag="tcgen05",
+        cute_mma_dag_warps=4,
+        cute_mma_dag_cluster=8,
+        cute_mma_dag_split="pair",
+    )
+    with bound.env, pytest.raises(InvalidConfig, match="1 tiles of 128 rows"):
+        spec.normalized_config(config)
+
+
+def _causal_row_sum_in_the_k_loop(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """``causal_full_slice_gemm`` with a row sum of the accumulator in every
+    trip of its K loop."""
+    m, k = a.size()
+    n = hl.specialize(b.size(1))
+    block_m = hl.register_block_size(m)
+    block_k = hl.register_block_size(64, 64)
+    out = torch.empty([m, n], dtype=a.dtype, device=a.device)
+    for tile_m in hl.tile(m, block_size=block_m):
+        acc = hl.zeros([tile_m, n], dtype=torch.float32)
+        s = hl.zeros([tile_m], dtype=torch.float32)
+        for tile_k in hl.tile((tile_m.id + 1) * block_m, block_size=block_k):
+            acc = hl.dot(a[tile_m, tile_k], b[tile_k, :], acc=acc)
+            s = s + acc.sum(-1)
+        out[tile_m, :] = (acc * s[:, None]).to(out.dtype)
+    return out
+
+
+def test_a_looped_round_under_a_row_tiles_bound_keeps_to_the_cluster_split() -> None:
+    # The fixup grid numbers an exchange round where it is emitted, so a
+    # round inside a loop would pass its wait on the second trip.  A program
+    # whose loop bound follows the row tile did not compile on the grid
+    # until the grid defined its trip counts; with a row reduction along the
+    # split axis inside a loop it is not admitted there: no split to choose,
+    # the portable cluster's counts, no grid seed, and a grid config
+    # normalizes to the cluster split.
+    args = (_cpu(256, 256), _cpu(256, 1024))
+    bound = _bind_fn(_causal_row_sum_in_the_k_loop, args)
+    spec = bound.config_spec
+    facts = spec.cute_mma_dag_facts
+    assert facts is not None and facts.looped_split_reduces
+    assert any(loop.end is not None for loop in facts.loops)
+    assert not dag.fixup_admitted(facts) and not dag.pair_admitted(facts)
+    assert spec.cute_mma_dag_split is None
+    assert spec.cute_mma_dag_cluster is not None
+    assert spec.cute_mma_dag_cluster.choices == (1, 2, 4, 8)
+    assert not any(
+        seed.config.get("cute_mma_dag_split") in ("fixup", "pair")
+        for seed in spec.compiler_seed_configs
+    )
+    grid = _config(128, 64, warps=4, stages=2, cute_mma_dag_cluster=4)
+    grid = helion.Config(**{**grid.config, "cute_mma_dag_split": "fixup"})
+    with bound.env, pytest.raises(InvalidConfig, match="cute_mma_dag_split"):
+        spec.normalized_config(grid)
+    repaired = dict(grid.config)
+    with bound.env:
+        spec.normalize(repaired, _fix_invalid=True)
+    assert repaired.get("cute_mma_dag_split", "cluster") == "cluster"
+    assert repaired["cute_mma_dag_cluster"] == 4
+    body = _kernel_body(_source(bound, helion.Config(**repaired)))
+    assert "for md_i in cutlass.range(0, md_trips0):" in body
+    assert "spin_until_reached_acquire_gpu_u32" not in body
+    # The same loop without the reduction keeps the grid, and so does the
+    # reduction at the root of a program whose loops are static.
+    causal = _bind_fn(causal_full_slice_gemm, args)
+    assert dag.fixup_admitted(causal.config_spec.cute_mma_dag_facts)
+    static = _bind_mln(512, 512, 1024).config_spec.cute_mma_dag_facts
+    assert not static.looped_split_reduces and dag.fixup_admitted(static)
+
+
+def _row_sum_in_a_second_k_loop(
+    x: torch.Tensor, y: torch.Tensor, z: torch.Tensor
+) -> torch.Tensor:
+    """A plain K loop, then one whose every trip sums the accumulator's
+    rows along the full-slice axis."""
+    m, k = x.size()
+    n = hl.specialize(y.size(1))
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m in hl.tile(m):
+        acc = hl.zeros([tile_m, n], dtype=torch.float32)
+        s = hl.zeros([tile_m], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, :])
+        for tile_j in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_j], z[tile_j, :])
+            s = s + acc.sum(-1)
+        out[tile_m, :] = (acc + (s + acc.sum(-1))[:, None]).to(out.dtype)
+    return out
+
+
+def test_the_new_split_configs_keep_off_a_round_inside_a_loop() -> None:
+    # A split's exchange round is numbered where it is emitted, on the
+    # cluster split and on the fixup grid, so one inside a loop is wrong
+    # from its second trip on.  What is new on the splits puts no config on
+    # a program with such a round: its first loop is a plain streamed K
+    # loop, the ring prefetch's subject, and it has no prefetch to choose;
+    # it is no pair's program and is seeded no wider fixup grid.
+    f16 = torch.float16
+    x = torch.empty((512, 512), dtype=f16, device=CPU_DEVICE)
+    y = torch.empty((512, 1024), dtype=f16, device=CPU_DEVICE)
+    bound = _bind_fn(_row_sum_in_a_second_k_loop, (x, y, y.clone()))
+    spec = bound.config_spec
+    facts = spec.cute_mma_dag_facts
+    assert facts is not None and facts.tcgen05 is not None
+    assert facts.looped_split_reduces
+    assert any(
+        loop.passes == 0 and loop.chains == 0 and loop.contiguous
+        for loop in facts.tcgen05.streamed
+    )
+    assert dag.mma_dag_ring_prefetch_reason(facts, "tcgen05") == (
+        "a row reduction along the split axis runs inside a loop"
+    )
+    assert spec.cute_mma_dag_ring_prefetch is None
+    assert not dag.pair_admitted(facts)
+    assert not dag.pair_admitted(
+        dataclasses.replace(
+            _bind_mln(512, 512, 1024).config_spec.cute_mma_dag_facts,
+            looped_split_reduces=True,
+        )
+    )
+    split_block = facts.axes[facts.split_axis].block_id
+    sizes = dict(zip(spec.block_sizes.valid_block_ids(), [128, 64, 64], strict=True))
+    sizes[split_block] = 1024 // 8
+    assert tc.tcgen05_wider_fixup_seed(facts, sizes) is None
+    wider = dataclasses.replace(facts, looped_split_reduces=False)
+    assert tc.tcgen05_wider_fixup_seed(wider, sizes) is not None
+    seeds = [seed.config for seed in spec.compiler_seed_configs]
+    assert not any(seed.get("cute_mma_dag_ring_prefetch") for seed in seeds)
+    assert not any(seed.get("cute_mma_dag_split") == "pair" for seed in seeds)
+    config = _config(128, 64, 64, warps=4, stages=3, cute_mma_dag_cluster=4)
+    config = helion.Config(**{**config.config, "cute_mma_dag_ring_prefetch": 2})
+    with bound.env, pytest.raises(InvalidConfig, match="cute_mma_dag_ring_prefetch"):
+        spec.normalized_config(config)
+    repaired = dict(config.config)
+    with bound.env:
+        spec.normalize(repaired, _fix_invalid=True)
+    assert repaired.get("cute_mma_dag_ring_prefetch", 0) == 0
+
+
+def _matmul_layernorm_row_tile_id(
+    x: torch.Tensor, y: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor
+) -> torch.Tensor:
+    """``_matmul_layernorm`` plus the row tile's id in every element."""
+    m, k = x.size()
+    n = hl.specialize(y.size(1))
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m in hl.tile(m):
+        acc = hl.zeros([tile_m, n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, :])
+        mean = acc.sum(dim=-1, keepdim=True) / n
+        centered = acc - mean
+        var = (centered * centered).sum(dim=-1, keepdim=True) / n
+        normalized = centered * torch.rsqrt(var + 1e-5)
+        out[tile_m, :] = (
+            normalized * weight[:].to(torch.float32)
+            + bias[:].to(torch.float32)
+            + tile_m.id
+        ).to(out.dtype)
+    return out
+
+
+@pytest.mark.parametrize("split", ["cluster", "fixup", "pair"])
+def test_a_row_tiles_id_is_the_row_tiles_on_every_grid(split: str) -> None:
+    # The fixup and pair grids fold a row tile's N tiles (and a pair's two
+    # row tiles) into the launch dim, so the launch index times the block
+    # size, which the device function calls the tile's begin, is no row of
+    # the CTA there: a recipe that reads ``tile.id`` got another id in every
+    # N tile of one row tile.  It reads the base the grid decodes.
+    bound = _bind_fn(_matmul_layernorm_row_tile_id, _mln_args(512, 512, 2048))
+    config = _config(128, 64, warps=4, stages=3, cute_mma_dag_cluster=8)
+    config = helion.Config(**{**config.config, "cute_mma_dag_split": split})
+    with bound.env:
+        config = bound.config_spec.normalized_config(config)
+    assert config.config["cute_mma_dag_split"] == split
+    body = _kernel_body(_source(bound, config))
+    if split == "cluster":
+        # The launch's first dim is the row tile.
+        assert "md_a1 = cutlass.Int32(tile_offset_0)" in body
+        assert " = tile_offset_0 // _BLOCK_SIZE_0" in body
+        return
+    assert "md_a1 = md_mtile * 128" in body
+    assert " = md_a1 // _BLOCK_SIZE_0" in body
+    assert "tile_offset_0" not in body
+
+
+def test_pair_split_codegen() -> None:
+    # The pair's kernel: the launch dim holds (row tile pair, N tile, half),
+    # clusters of two; tensor memory allocated for the pair behind a cluster
+    # barrier and freed once the peer arrived; the leader alone arms the slot
+    # barriers (both CTAs' bytes), issues the M = 256 MMAs and commits to
+    # both CTAs' barriers; every CTA loads its rows of A and its half of the
+    # B columns with cta_group::2 boxes that complete on the leader's
+    # barrier.  The epilogue and the fixup round are the one-CTA grid's.
+    bound = _bind_mln(2048, 2048, 2048)
+    spec = bound.config_spec
+    config = _config(128, 64, warps=8, stages=6, cute_mma_dag_cluster=8)
+    config = helion.Config(
+        **{
+            **config.config,
+            "cute_mma_dag_split": "pair",
+            "cute_mma_dag_epilogue": "split",
+        }
+    )
+    with bound.env:
+        config = spec.normalized_config(config)
+    assert config.config["cute_mma_dag_split"] == "pair"
+    source = _source(bound, config)
+    body = _kernel_body(source)
+    cta2 = f"{P}.CTAGroup.CTA_2"
+    assert "CTA_1" not in body
+    full = "md_full0 + (md_rk0 + 5) % 6"
+    box0 = (
+        f"{P}.cp_async_bulk_tensor_shared_cluster_global("
+        "md_smem + (0 + md_rk0 % 6 * 32768 + "
+    )
+    bar0 = f"{RT}.cta2_mbar(md_full0 + md_rk0 % 6), [], group={cta2})"
+    _assert_in_order(
+        body,
+        [
+            "md_half = cutlass.Int32(cute.arch.block_idx()[0]) % 2",
+            "md_crank = cutlass.Int32(cute.arch.block_idx()[0]) // 2 % 8",
+            "md_mtile = cutlass.Int32(cute.arch.block_idx()[0]) // 16 * 2 + md_half",
+            "md_rows = cutlass.Int32(cute.arch.grid_dim()[0]) // 8",
+            "md_a1 = md_mtile * 128",
+            "md_a2 = md_crank * 256",
+            "md_full0 = cute.arch.alloc_smem(cutlass.Int64, 6, alignment=8)",
+            "md_dlb = cute.arch.alloc_smem(cutlass.Int64, 1, alignment=8)",
+            f"{P}.mbarrier_init(md_dlb, 32)",
+            f"{P}.fence_mbarrier_init()",
+            "if md_warp == 0:",
+            f"{P}.tcgen05_alloc(md_tslot, 256, group={cta2})",
+            "cute.arch.cluster_arrive_relaxed()",
+            "cute.arch.cluster_wait()",
+            "cute.arch.barrier()",
+            "if md_warp == 0:",
+            f"{P}.tcgen05_relinquish_alloc_permit(group={cta2})",
+            "n_dim=256, m_dim=256,",
+            # The accumulator's seeds and a barrier of the cluster behind
+            # both CTAs': the leader's batches accumulate into the peer's
+            # tensor memory as well.
+            f"{P}.tcgen05_st(",
+            f"{P}.tcgen05_fence({P}.Tcgen05Fence.BEFORE_THREAD_SYNC)",
+            "cute.arch.cluster_arrive()",
+            "cute.arch.cluster_wait()",
+            # The ring prologue: five of the six slots.
+            f"{RT}.mbar_wait(md_empty0 + md_rk0 % 6, md_rk0 // 6 & 1)",
+            "if md_half == 0:",
+            f"{P}.mbarrier_arrive_expect_tx(md_full0 + md_rk0 % 6, 65536)",
+            box0
+            + "0), md_tma0.get_ptr(), [cutlass.Int32(0 * 64), cutlass.Int32(md_a1)], "
+            + bar0,
+            box0
+            + "16384), md_tma1.get_ptr(), "
+            + "[cutlass.Int32(md_a2 + md_half * 128), cutlass.Int32(0 * 64)], "
+            + bar0,
+            box0
+            + "24576), md_tma1.get_ptr(), "
+            + "[cutlass.Int32(md_a2 + md_half * 128 + 64), cutlass.Int32(0 * 64)], "
+            + bar0,
+            "for md_i in cutlass.range(0, 32):",
+            "if md_warp == 0 and md_half == 0:",
+            f"{RT}.mbar_wait(md_full0 + md_st0, md_rd0)",
+            f"{P}.tcgen05_mma({P}.Tcgen05MMAKind.F16, {cta2}, md_acc0, ",
+            f"{P}.tcgen05_commit(md_empty0 + md_st0, multicast_mask=3, group={cta2})",
+            # The refill: every CTA's producer warp, behind its own copy of
+            # the slot's barrier (the leader's commit arrives on both).
+            "if md_warp == 1:",
+            f"{RT}.mbar_wait(md_empty0 + (md_rk0 + 5) % 6, (md_rk0 + 5) // 6 & 1)",
+            "if md_half == 0:",
+            f"{P}.mbarrier_arrive_expect_tx({full}, 65536)",
+            f"{RT}.cta2_mbar({full}), [], group={cta2})",
+            f"{RT}.mbar_wait(md_empty0 + (md_rk0 - 1) % 6, (md_rk0 - 1) // 6 + 1 & 1)",
+            "if md_warp == 0 and md_half == 0:",
+            f"{P}.tcgen05_commit(md_cb, multicast_mask=3, group={cta2})",
+            # The epilogue and the round, unchanged.
+            "md_fx = md_ws + cutlass.Int64(0 * md_rows + md_mtile) * 8192",
+            f"md_ft = {RT}.atom_add_release_gpu_u32(md_fc, 1)",
+            f"{P}.cp_async_bulk_tensor_global_shared_cta(md_tma2.get_ptr(), ",
+            # The exit: the pair's tensor memory goes once both are done.
+            "cute.arch.mbarrier_arrive(md_dlb, md_half ^ 1)",
+            f"{RT}.mbar_wait(md_dlb, 0)",
+            f"{P}.tcgen05_dealloc(md_acc0, 256, group={cta2})",
+        ],
+    )
+    # Three boxes per slot and CTA: one of A, two 64-column slabs of B.
+    assert body.count(f"{P}.cp_async_bulk_tensor_shared_cluster_global(") == 6 * 3
+    assert f"{P}.cp_async_bulk_tensor_shared_cta_global(" not in body
+    assert body.count(f"{P}.tcgen05_mma(") == 4
+    assert "'tma1_box': [64, 64]" in source
+    # The launch: sixteen row tiles times eight N tiles in one dim, in
+    # clusters of two; the workspace as on the one-CTA grid.
+    host = source[source.index("def _matmul_layernorm(") :]
+    assert "_helion__matmul_layernorm._helion_cute_cluster_shape = (2, 1, 1)" in source
+    assert "_launcher(_helion__matmul_layernorm, ((16,)[0] * 8,), " in host, host
+    assert (
+        "{'kind': 'helion_mma_dag_fixup', 'param': 'md_ws', 'tiles': 8, "
+        "'rounds': 1, 'slabs': 2, 'rows': 256}" in source
+    )
+    # The one-CTA grid's render of the same tile is unchanged by the mode's
+    # existence: one-CTA MMAs, its own barrier for every box.
+    fixup = helion.Config(
+        **{**config.config, "cute_mma_dag_split": "fixup", "cute_mma_dag_stages": 4}
+    )
+    plain = _kernel_body(_source(bound, fixup))
+    assert "CTA_2" not in plain and "md_half" not in plain and "md_dlb" not in plain
+    assert "cluster" not in plain.replace("_helion_cute_cluster", "")
+    # The planner fails closed for a caller past the normalization.
+    persistent = helion.Config(**{**config.config, "cute_mma_dag_persistent": 1})
+    with (
+        patch.object(type(spec), "normalize", lambda *args, **kwargs: None),
+        pytest.raises(Exception, match="cute_mma_dag_persistent|pair"),
+    ):
+        _source(bound, persistent)
+
+
+def test_the_plain_k_loops_idle_warps_prefetch_the_ring_into_l2() -> None:
+    # ``cute_mma_dag_ring_prefetch``: in a plain streamed K loop warp 0
+    # issues the MMAs and warp 1 refills the ring; the other warps touch the
+    # source lines of the tiles d iterations past the refill's with
+    # prefetch.global.L2, one warp per tile, behind the refill's own wait.
+    bound = _bind_mln(2048, 2048, 2048)
+    spec = bound.config_spec
+    facts = spec.cute_mma_dag_facts
+    assert facts is not None
+    assert spec.cute_mma_dag_ring_prefetch is not None
+    assert spec.cute_mma_dag_ring_prefetch.choices == (0, 2, 4, 6)
+    assert dag.mma_dag_ring_prefetch_reason(facts, "tcgen05") is None
+    reason = dag.mma_dag_ring_prefetch_reason(facts, "warp")
+    assert reason is not None and "warp mode" in reason
+    with bound.env:
+        default = spec.default_config().config
+        assert default.get("cute_mma_dag_ring_prefetch", 0) == 0
+        base = {
+            **_config(128, 64, warps=8, stages=4, cute_mma_dag_cluster=8).config,
+            "cute_mma_dag_split": "fixup",
+            "cute_mma_dag_epilogue": "split",
+        }
+        kept = {**base, "cute_mma_dag_ring_prefetch": 2}
+        spec.normalize(kept)
+        assert kept["cute_mma_dag_ring_prefetch"] == 2
+        with pytest.raises(InvalidConfig, match="cute_mma_dag_ring_prefetch must be"):
+            spec.normalize({**base, "cute_mma_dag_ring_prefetch": 3})
+        repaired = {**base, "cute_mma_dag_ring_prefetch": 3}
+        spec.normalize(repaired, _fix_invalid=True)
+        assert repaired["cute_mma_dag_ring_prefetch"] == 0
+        off = {
+            "block_sizes": [64, 64],
+            "cute_mma_dag": "off",
+            "cute_mma_dag_ring_prefetch": 4,
+        }
+        spec.normalize(off, _fix_invalid=True)
+        assert off["cute_mma_dag_ring_prefetch"] == 0
+    # A program whose K loop's tiles take a pass has no idle warps: no knob.
+    tc = facts.tcgen05
+    assert tc is not None
+    passed = dataclasses.replace(
+        facts,
+        tcgen05=dataclasses.replace(
+            tc,
+            streamed=tuple(dataclasses.replace(loop, passes=1) for loop in tc.streamed),
+        ),
+    )
+    reason = dag.mma_dag_ring_prefetch_reason(passed, "tcgen05")
+    assert reason is not None and "plain loaded tiles" in reason
+    # Nor has one whose K loop walks a runtime range in steps or reads a
+    # row-mapped tile: the prefetch computes a later trip's lines from tiles
+    # that lie one tile apart a trip.
+    assert all(loop.contiguous for loop in tc.streamed)
+    program = _match(bound)
+    (k_loop,) = program.loops
+    assert regions.streamed_loop_contiguous(program, k_loop)
+    stepped = dataclasses.replace(k_loop, step=sympy.Integer(4))
+    assert not regions.streamed_loop_contiguous(program, stepped)
+    scattered = dataclasses.replace(
+        facts,
+        tcgen05=dataclasses.replace(
+            tc,
+            streamed=tuple(
+                dataclasses.replace(loop, contiguous=False) for loop in tc.streamed
+            ),
+        ),
+    )
+    reason = dag.mma_dag_ring_prefetch_reason(scattered, "tcgen05")
+    assert reason is not None and "plain loaded tiles" in reason
+    # The render on the one-CTA grid (four stages: the refill is three
+    # iterations ahead, the prefetch two more): warp 2 the A tile's 128 rows
+    # (one line a row, four rows a thread), warp 3 the 64 K rows of the B
+    # tile (512 bytes: four lines a row, two rows a thread).
+    config = helion.Config(**kept)
+    body = _kernel_body(_source(bound, config))
+    plain = _kernel_body(_source(bound, helion.Config(**base)))
+    assert f"{P}.prefetch_l2(" not in plain
+    # The pace is the producer's progress word (the running count of the
+    # iteration whose refill it is at, published ahead of its wait for the
+    # slot's previous reader), which only grows: a prefetch warp that falls
+    # behind runs on -- and skips a tile the refill has requested -- where
+    # a wait on the slot's barrier would be for a phase that has come and
+    # gone.  The poll is a volatile load: ptxas drops a polling loop over a
+    # plain ld.shared.
+    wait = f"{RT}.mbar_wait(md_empty0 + (md_rk0 + 3) % 4, (md_rk0 + 3) // 4 & 1)"
+    pace = f"md_rpl = {RT}.spin_until_progress(md_rpa, md_rk0)"
+    a_line = (
+        f"{P}.prefetch_l2(cutlass.inttoptr(md_base + cutlass.Int64(md_i + 5) * 128 + "
+    )
+    b_line = f"{P}.prefetch_l2(cutlass.inttoptr(md_base_1 + cutlass.Int64(md_i + 5) * 262144 + "
+    _assert_in_order(
+        body,
+        [
+            "md_rpw = cute.arch.alloc_smem(cutlass.Int32, 1, alignment=4)",
+            "md_rpa = cutlass.Int32(md_rpw.toint())",
+            f"{WARP_RT}.sts_b32(md_rpa, cutlass.Uint32(4294967295))",
+            f"{P}.fence_mbarrier_init()",
+            "for md_i in cutlass.range(0, 32):",
+            "if md_warp == 1:",
+            "if md_i + 3 < 32 - 0:",
+            f"{WARP_RT}.sts_b32(md_rpa, cutlass.Uint32(md_rk0))",
+            wait,
+            f"{P}.mbarrier_arrive_expect_tx(md_full0 + (md_rk0 + 3) % 4, ",
+            "if md_warp == 2:",
+            "if md_i + 5 < 32 - 0:",
+            pace,
+            "if md_rpl - md_rk0 < 2:",
+            a_line + "cutlass.Int64(md_lane) * 4096, 1, cutlass.Uint8))",
+            a_line + "cutlass.Int64(md_lane + 96) * 4096, 1, cutlass.Uint8))",
+            "if md_warp == 3:",
+            "if md_i + 5 < 32 - 0:",
+            pace,
+            "if md_rpl - md_rk0 < 2:",
+            b_line + "cutlass.Int64(md_lane) * 4096, 1, cutlass.Uint8))",
+            b_line + "cutlass.Int64(md_lane) * 4096 + 384, 1, cutlass.Uint8))",
+            b_line + "cutlass.Int64(md_lane + 32) * 4096 + 384, 1, cutlass.Uint8))",
+            "md_rk0 = md_rk0 + 1",
+        ],
+    )
+    assert body.count(f"{P}.prefetch_l2(") == 4 + 8
+    assert body.count(wait) == 1 and body.count(pace) == 2
+    # Everything else is the kernel without the knob.
+    start = body.index("        if md_warp == 2:\n")
+    end = body.index("        md_rk0 = md_rk0 + 1\n", start)
+    stripped = body[:start] + body[end:]
+    for line in (
+        "    md_rpw = cute.arch.alloc_smem(cutlass.Int32, 1, alignment=4)\n",
+        "    md_rpa = cutlass.Int32(md_rpw.toint())\n",
+        f"        {WARP_RT}.sts_b32(md_rpa, cutlass.Uint32(4294967295))\n",
+        f"                    {WARP_RT}.sts_b32(md_rpa, cutlass.Uint32(md_rk0))\n",
+    ):
+        assert stripped.count(line) == 1, line
+        stripped = stripped.replace(line, "")
+    assert stripped == plain
+    runtime = Path(regions.__file__).with_name("_mma_dag_tcgen05_runtime.py")
+    assert "progress = lds_volatile_s32(smem_address)" in runtime.read_text()
+    ptx = Path(regions.__file__).parent / "device" / "ptx.py"
+    assert '"ld.volatile.shared.s32 $0, [$1];"' in ptx.read_text()
+    # Under the pair split a CTA prefetches its own half of the B tile.
+    pair = {
+        **base,
+        "cute_mma_dag_split": "pair",
+        "cute_mma_dag_stages": 6,
+        "cute_mma_dag_ring_prefetch": 4,
+    }
+    with bound.env:
+        spec.normalize(pair)
+    body = _kernel_body(_source(bound, helion.Config(**pair)))
+    half = (
+        f"{P}.prefetch_l2(cutlass.inttoptr(md_base_1 + cutlass.Int64(md_i + 9) * 262144 + "
+        "cutlass.Int64(md_half) * 256 + cutlass.Int64(md_lane) * 4096"
+    )
+    assert half + ", 1, cutlass.Uint8))" in body
+    assert half + " + 128, 1, cutlass.Uint8))" in body
+    assert body.count(f"{P}.prefetch_l2(") == 4 + 4
+
+
 def test_whole_axis_keeps_the_plain_launch() -> None:
     bound = _bind_mln(128, 256, 256)
     spec = bound.config_spec
@@ -7274,10 +8306,14 @@ def test_whole_axis_keeps_the_plain_launch() -> None:
     assert f"{P}.mbarrier_init(md_clb, 1)" in split
 
 
-def test_epilogue_side_vectors_load_in_packets() -> None:
-    # weight[:] / bias[:] along the fragment's columns: eight fp16 elements
-    # per 16-byte load at the thread's static columns, the elements read
-    # from registers; nothing else of the epilogue changes.
+def test_epilogue_side_vectors_load_in_packets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # weight[:] / bias[:] along the fragment's columns, where the CTA does
+    # not stage them in shared memory (no room: the next test): eight fp16
+    # elements per 16-byte load at the thread's static columns, the
+    # elements read from registers; nothing else of the epilogue changes.
+    monkeypatch.setattr(regions, "side_stage_candidates", lambda program, sizes: ())
     bound = _bind_mln(2048, 2048, 2048)
     body = _kernel_body(_source(bound, _mln_config(64, 32, 4, 8)))
     epilogue = body[body.index("md_cn = md_cn + 1") :]
@@ -7292,6 +8328,176 @@ def test_epilogue_side_vectors_load_in_packets() -> None:
     epilogue = body[body.index("md_cn = md_cn + 1") :]
     assert epilogue.count(f"{WARP_RT}.ldg_v4_b32(") == 64
     assert f"{WARP_RT}.ldg_f16_as_f32(" not in epilogue
+
+
+def _fixup_config(
+    warps: int, stages: int, cluster: int, epilogue: str = "row"
+) -> helion.Config:
+    config = _config(128, 64, warps=warps, stages=stages, cute_mma_dag_cluster=cluster)
+    return helion.Config(
+        **{
+            **config.config,
+            "cute_mma_dag_split": "fixup",
+            "cute_mma_dag_epilogue": epilogue,
+        }
+    )
+
+
+def test_side_vectors_are_staged_as_fp32_in_shared_memory() -> None:
+    # weight[:] / bias[:] of the row epilogue, widened once per CTA: thread
+    # t converts column t of the tile behind the K loop's ring prologue (the
+    # first tiles' latency hides the two global loads), a CTA barrier
+    # publishes the buffers, and the epilogue threads read fp32 packets from
+    # shared memory -- no global packet, unpack or conversion per element
+    # and thread (256 of the split thread's 1320 instructions at 128
+    # columns), and no global load under the output's TMA store.
+    bound = _bind_mln(2048, 2048, 2048)
+    body = _kernel_body(_source(bound, _fixup_config(8, 4, 8, "split")))
+    for index in range(2):
+        assert (
+            f"md_sd{index} = cute.arch.alloc_smem(cutlass.Float32, 256, alignment=16)"
+            in body
+        )
+    prologue, loop = body.split("for md_i in cutlass.range(0, 32):", 1)
+    epilogue = loop[loop.index("md_cn = md_cn + 1") :]
+    # The staging follows the ring prologue's last issue and precedes the
+    # loop, with its own barrier.
+    issue = prologue.rindex(f"{P}.cp_async_bulk_tensor_shared_cta_global(")
+    staging = prologue[issue:]
+    assert staging.count(f"{WARP_RT}.sts_f32(md_sp") == 2
+    for index in range(2):
+        assert (
+            f"{WARP_RT}.sts_f32(md_sp{index} + md_tidx * 4, {WARP_RT}.ldg_f16_as_f32("
+            in staging
+        )
+    assert "cutlass.Int64(md_tidx) * 2, nc=True))" in staging
+    assert staging.rstrip().endswith("cute.arch.barrier()")
+    assert f"{WARP_RT}.sts_f32(md_sp" not in prologue[:issue]
+    # Behind a dependent launch's wait the staging takes the ordinary load:
+    # ptxas may issue a read-only one ahead of the wait
+    # (``pdl_ops.pdl_allows_noncoherent_loads``).
+    waiting = _fixup_config(8, 4, 8, "split")
+    waiting = helion.Config(**{**waiting.config, "cute_pdl": True})
+    waiting_body = _kernel_body(_source(bound, waiting))
+    staged = [
+        line for line in waiting_body.splitlines() if f"{WARP_RT}.sts_f32(md_sp" in line
+    ]
+    assert len(staged) == 2
+    for line in staged:
+        assert f"{WARP_RT}.ldg_f16_as_f32(" in line
+        assert line.endswith("cutlass.Int64(md_tidx) * 2))")
+    assert waiting_body.index("cute.arch.griddepcontrol_wait()") < waiting_body.index(
+        staged[0]
+    )
+    # 128 columns per thread: sixteen four-wide packets per vector, at the
+    # thread's first column plus the packet's.
+    assert f"{WARP_RT}.ldg_v4_b32(" not in epilogue
+    assert f"{WARP_RT}.unpack_f16x2(" not in epilogue
+    assert epilogue.count(f"{WARP_RT}.lds_v4_f32(md_sp") == 64
+    assert f"{WARP_RT}.lds_v4_f32(md_sp0 + (md_cb0 + 124) * 4)" in epilogue
+    # The widening reads the staged register (no fp16 round trip).
+    packet = re.search(
+        rf"(md_pf\w*), md_pf\w*, md_pf\w*, md_pf\w* = {re.escape(WARP_RT)}"
+        r"\.lds_v4_f32\(md_sp\d \+ \(md_cb0 \+ 0\) \* 4\)",
+        epilogue,
+    )
+    assert packet is not None
+    assert re.search(rf"md_v\w* = {packet.group(1)}\n", epilogue)
+    # A tile wider than the CTA's threads: every thread stages two columns.
+    wide = _kernel_body(_source(bound, _mln_config(64, 32, 4, 8)))
+    assert wide.count(f"{WARP_RT}.sts_f32(md_sp0 + md_tidx * 4, ") == 1
+    assert wide.count(f"{WARP_RT}.sts_f32(md_sp0 + (md_tidx + 128) * 4, ") == 1
+    assert "cutlass.Int64(md_tidx + 128) * 2" in wide
+
+
+def test_side_vectors_stay_global_where_staging_costs_a_resident_cta(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Sixteen tiles of 128 columns at two stages: three CTAs fit an SM's
+    # shared memory, and the two buffers (1 KiB) would make that two.  The
+    # layout and the occupancy the config was admitted with stand: the
+    # vectors keep their global packets.  With three stages (two CTAs per
+    # SM either way) they are staged.
+    bound = _bind_mln(2048, 2048, 2048)
+    facts = bound.config_spec.cute_mma_dag_facts
+    assert facts is not None and facts.tcgen05 is not None
+    body = _kernel_body(_source(bound, _fixup_config(4, 2, 16)))
+    tile = re.search(r"md_smem = cute\.arch\.alloc_smem\(cutlass\.Uint8, (\d+),", body)
+    assert tile is not None
+    smem = int(tile.group(1)) + regions.region_barrier_bytes(facts.tcgen05, 2)
+    assert dag.mma_dag_ctas_per_sm(smem, facts.smem_capacity, 128) == 3
+    assert dag.mma_dag_ctas_per_sm(smem + 1024, facts.smem_capacity, 128) == 2
+    assert "md_sd0" not in body and f"{WARP_RT}.lds_v4_f32(md_sp" not in body
+    assert body.count(f"{WARP_RT}.ldg_v4_b32(") == 32
+    body = _kernel_body(_source(bound, _fixup_config(4, 3, 16)))
+    for index in range(2):
+        assert (
+            f"md_sd{index} = cute.arch.alloc_smem(cutlass.Float32, 128, alignment=16)"
+            in body
+        )
+    assert f"{WARP_RT}.ldg_v4_b32(" not in body
+    assert body.count(f"{WARP_RT}.lds_v4_f32(md_sp") == 64
+    # The decision keeps ``SIDE_STAGE_SLACK_BYTES`` clear of the boundary
+    # for what the kernel allocates beside the bytes counted here (other
+    # barriers, the buffers' alignment): the vectors are staged up to that
+    # distance from the two-CTA boundary and not a byte closer.
+    tile = re.search(r"md_smem = cute\.arch\.alloc_smem\(cutlass\.Uint8, (\d+),", body)
+    assert tile is not None
+    smem = int(tile.group(1)) + regions.region_barrier_bytes(facts.tcgen05, 3)
+    reserved = dag.MMA_DAG_SMEM_CTA_RESERVED
+    headroom = (facts.smem_capacity + reserved) // 2 - reserved - (smem + 1024)
+    assert headroom > regions.SIDE_STAGE_SLACK_BYTES
+    monkeypatch.setattr(regions, "SIDE_STAGE_SLACK_BYTES", headroom)
+    assert "md_sd0" in _kernel_body(_source(bound, _fixup_config(4, 3, 16)))
+    monkeypatch.setattr(regions, "SIDE_STAGE_SLACK_BYTES", headroom + 1)
+    assert "md_sd0" not in _kernel_body(_source(bound, _fixup_config(4, 3, 16)))
+
+
+def test_a_wide_root_store_sends_its_first_half_under_the_second() -> None:
+    # The output tile's TMA store is the kernel's last phase and runs at
+    # the memory's rate.  Once every thread has staged the first half of
+    # its columns, a CTA barrier lets the store thread issue those slabs'
+    # boxes; they drain under the second half's math and the end issues
+    # the rest.  Under the split epilogue a thread's 128 columns are two
+    # slabs of the 256-column tile: slabs 0 and 2 (the warp pair's halves)
+    # go out after the eighth packet, slabs 1 and 3 at the end.
+    bound = _bind_mln(2048, 2048, 2048)
+    body = _kernel_body(_source(bound, _fixup_config(8, 4, 8, "split")))
+    epilogue = body[body.index("md_cn = md_cn + 1") :]
+    store = f"{P}.cp_async_bulk_tensor_global_shared_cta("
+    assert epilogue.count(store) == 4
+    assert epilogue.count(f"{P}.cp_async_bulk_commit_group()") == 2
+    assert epilogue.count(f"{P}.cp_async_bulk_wait_group(0)") == 1
+    first, second = epilogue.split(f"{P}.cp_async_bulk_commit_group()")[:2]
+    assert first.count(f"{WARP_RT}.sts_v4_b32(") == 8
+    assert second.count(f"{WARP_RT}.sts_v4_b32(") == 8
+    _assert_in_order(
+        first[first.rindex(f"{WARP_RT}.sts_v4_b32(") :],
+        [
+            "cute.arch.fence_proxy(kind='async.shared', space='cta')",
+            "cute.arch.barrier()",
+            "if md_tidx == 0:",
+            "[cutlass.Int32(md_a2), cutlass.Int32(md_a1)]",
+            "[cutlass.Int32(md_a2 + 128), cutlass.Int32(md_a1)]",
+        ],
+    )
+    assert first.count(store) == 2 and second.count(store) == 2
+    assert "[cutlass.Int32(md_a2 + 64), cutlass.Int32(md_a1)]" in second
+    assert "[cutlass.Int32(md_a2 + 192), cutlass.Int32(md_a1)]" in second
+    # The row layout on four warps: four slabs per thread, two of them early.
+    body = _kernel_body(_source(bound, _fixup_config(4, 4, 8)))
+    epilogue = body[body.index("md_cn = md_cn + 1") :]
+    first, second = epilogue.split(f"{P}.cp_async_bulk_commit_group()")[:2]
+    assert first.count(store) == 2 and second.count(store) == 2
+    assert first.count(f"{WARP_RT}.sts_v4_b32(") == 16
+    # One group where the barrier would not be the CTA's (eight warps, four
+    # of them in the epilogue) or a lane-divergent row guard is open (the
+    # 64-row tile's half rows).
+    for config in (_fixup_config(8, 4, 8), _mln_config(64, 32, 4, 8)):
+        body = _kernel_body(_source(bound, config))
+        epilogue = body[body.index("md_cn = md_cn + 1") :]
+        assert epilogue.count(store) == 4
+        assert epilogue.count(f"{P}.cp_async_bulk_commit_group()") == 1
 
 
 def test_a_plain_streamed_k_loop_refills_from_a_producer_warp() -> None:
@@ -7416,15 +8622,17 @@ def test_wide_rows_stream_the_epilogue_chunk_by_chunk() -> None:
     assert fourth.count(f"{WARP_RT}.stg_f32(md_fx") == 2
     assert f"{RT}.spin_until_reached_acquire_gpu_u32(" in fourth
     assert "md_vv1 = " in fourth
-    # Normalize / store: the chunk's eight weight and eight bias packets
-    # are issued before its first staged packet; four chunks stage 32
-    # packets in all and the four TMA boxes follow the last chunk.
+    # Normalize / store: the chunk's weight and bias packets (staged as
+    # fp32 in shared memory: sixteen four-wide packets each) are issued
+    # before its first staged packet; four chunks stage 32 packets in all
+    # and the four TMA boxes follow the last chunk.
     for chunk in range(4):
         end = loads[5 + chunk] if chunk < 3 else len(lines)
         part = "\n".join(lines[loads[4 + chunk] : end])
         packets = part.index(f"{WARP_RT}.sts_v4_b32(")
-        assert part[:packets].count(f"{WARP_RT}.ldg_v4_b32(") == 16
-        assert part.count(f"{WARP_RT}.ldg_v4_b32(") == 16
+        assert part[:packets].count(f"{WARP_RT}.lds_v4_f32(md_sp") == 32
+        assert part.count(f"{WARP_RT}.lds_v4_f32(md_sp") == 32
+        assert f"{WARP_RT}.ldg_v4_b32(" not in part
         assert part.count(f"{WARP_RT}.sts_v4_b32(") == 8
     assert epilogue.count(f"{P}.cp_async_bulk_tensor_global_shared_cta(") == 4
     _assert_in_order(
@@ -7458,12 +8666,15 @@ def test_wide_rows_stream_the_epilogue_chunk_by_chunk() -> None:
     assert _bind_fwd().config_spec.cute_mma_dag_epilogue is not None
     assert "streamed" not in _bind_fwd().config_spec.cute_mma_dag_epilogue.choices
     seeds = [c.config for c in spec.compiler_seed_configs]
+    # (The first seed's tile is seeded once more under the split epilogue:
+    # ``test_the_split_epilogue_meets_a_reduced_rows_halves_in_the_fixup_round``.)
     forms = {
         (tuple(seed["block_sizes"]), seed["cute_mma_dag_cluster"]): (
             seed.get("cute_mma_dag_epilogue", "row")
         )
         for seed in seeds
         if seed["cute_mma_dag"] == "tcgen05"
+        and seed.get("cute_mma_dag_epilogue") != "split"
     }
     assert forms
     for ((bm, _bk), cluster), form in forms.items():
@@ -7779,6 +8990,38 @@ def _sizes_of(bound: BoundKernel, block_sizes: list[int]) -> dict[int, int]:
         spec.block_id: size
         for spec, size in zip(bound.config_spec.block_sizes, block_sizes, strict=True)
     }
+
+
+def test_the_fixup_rounds_barriers_span_the_epilogue_warps() -> None:
+    # The round's two barriers (the partials' stores ahead of thread 0's
+    # arrival, its wait ahead of the reads) sit in the epilogue warps'
+    # branch.  Under the row layout on eight warps the other four are not
+    # in it, and a CTA-wide barrier there would pair with whichever barrier
+    # those warps reach next: the round's are the epilogue's own, as wide as
+    # its warps.  Where every warp runs the epilogue they are the CTA's.
+    bound = _bind_mln(2048, 2048, 2048)
+    wide = "cute.arch.barrier()"
+    narrow = "cute.arch.barrier(barrier_id=1, number_of_threads=128)"
+    for warps, epilogue, expected in (
+        (8, "row", narrow),
+        (4, "row", wide),
+        (8, "split", wide),
+    ):
+        config = _config(128, 64, warps=warps, stages=2, cute_mma_dag_cluster=8)
+        config = helion.Config(
+            **{
+                **config.config,
+                "cute_mma_dag_split": "fixup",
+                "cute_mma_dag_epilogue": epilogue,
+            }
+        )
+        body = _kernel_body(_source(bound, config))
+        assert f"md_epi = md_warp < {8 if epilogue == 'split' else 4}" in body
+        round_trip = body[
+            body.index("md_fx = md_ws") : body.index(f"{RT}.ldcg_f32(md_fx")
+        ]
+        assert round_trip.count("cute.arch.barrier(") == 2, (warps, epilogue)
+        assert round_trip.count(expected + "\n") == 2, (warps, epilogue)
 
 
 def test_the_split_epilogue_counts_the_threads_half_rows() -> None:
@@ -8838,6 +10081,114 @@ def test_a_region_program_runs_as_a_persistent_launch_with_a_cross_tile_prefetch
                 assert launch["cute_mma_dag_persistent"] == 2
                 assert launch["pid_type"] == "persistent_interleaved"
                 assert launch["num_sm_multiplier"] == 2
+
+
+def _gemm_onto_a_loaded_tile(
+    x: torch.Tensor, y: torch.Tensor, b: torch.Tensor
+) -> torch.Tensor:
+    m, k = x.size()
+    n = hl.specialize(y.size(1))
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m in hl.tile(m):
+        acc = b[tile_m, :].to(torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, :])
+        total = acc.sum(dim=-1, keepdim=True)
+        out[tile_m, :] = (acc - total / n).to(out.dtype)
+    return out
+
+
+def test_a_loaded_seed_is_ordered_before_a_plain_streamed_loops_first_batch() -> None:
+    # An accumulator seeded from an input tile: every epilogue thread loads
+    # its row from global memory and stores it to tensor memory, and warp 0
+    # issues the first batch when its tile has landed -- one load each, and
+    # the plain K loop takes no barrier ahead of its batches. A CTA barrier
+    # stands between the seeds and the loop, as it does behind every seed
+    # that is stored to tensor memory, a zero seed's too.
+    #
+    # Under the pair split the leader's MMAs write the peer's tensor memory
+    # as well, which no barrier of the leader's CTA knows of, and its wait
+    # for the tiles is CTA-scoped: a barrier of the cluster stands behind
+    # both CTAs' seeds and their fences, ahead of the tile requests, and the
+    # leader's batch fences behind it, ahead of its first MMA.
+    def between_seeds_and_first_mma(lines: list[str]) -> list[str]:
+        first_mma = next(
+            index for index, line in enumerate(lines) if f"{P}.tcgen05_mma(" in line
+        )
+        last_seed = max(
+            index
+            for index, line in enumerate(lines[:first_mma])
+            if f"{P}.tcgen05_st(" in line
+        )
+        return [line.strip() for line in lines[last_seed:first_mma]]
+
+    for n, tile_m, extra in (
+        (256, 64, {}),
+        (2048, 64, {"cute_mma_dag_cluster": 8, "cute_mma_dag_split": "fixup"}),
+        (2048, 64, {"cute_mma_dag_cluster": 8, "cute_mma_dag_split": "cluster"}),
+        (2048, 128, {"cute_mma_dag_cluster": 8, "cute_mma_dag_split": "pair"}),
+    ):
+        args = (
+            torch.empty((512, 512), dtype=torch.float16, device=CPU_DEVICE),
+            torch.empty((512, n), dtype=torch.float16, device=CPU_DEVICE),
+            torch.empty((512, n), dtype=torch.float16, device=CPU_DEVICE),
+        )
+        bound = _bind_fn(_gemm_onto_a_loaded_tile, args)
+        for stages in (1, 3):
+            config = _config(tile_m, 64, warps=4, stages=stages, **extra)
+            with bound.env:
+                normalized = bound.config_spec.normalized_config(config)
+            assert normalized.config["cute_mma_dag_split"] == extra.get(
+                "cute_mma_dag_split", "cluster"
+            )
+            between = between_seeds_and_first_mma(
+                _kernel_body(bound.to_code(normalized)).splitlines()
+            )
+            loop = next(
+                index
+                for index, line in enumerate(between)
+                if line.startswith("for md_i in cutlass.range(")
+            )
+            if extra.get("cute_mma_dag_split") != "pair":
+                assert between.count("cute.arch.barrier()") == 1, (n, extra, stages)
+                assert between.index("cute.arch.barrier()") < loop
+                assert "cute.arch.cluster_wait()" not in between
+                continue
+            assert "cute.arch.barrier()" not in between
+            seeds_fence = between.index(
+                f"{P}.tcgen05_fence({P}.Tcgen05Fence.BEFORE_THREAD_SYNC)"
+            )
+            arrive = between.index("cute.arch.cluster_arrive()")
+            assert between[arrive + 1] == "cute.arch.cluster_wait()"
+            request = next(
+                index
+                for index, line in enumerate(between)
+                if line.startswith(f"{RT}.mbar_wait(md_empty0 + ")
+            )
+            batch_fence = between.index(
+                f"{P}.tcgen05_fence({P}.Tcgen05Fence.AFTER_THREAD_SYNC)"
+            )
+            assert seeds_fence < arrive < request < loop < batch_fence
+    # A zero seed with no side vector to stage (the causal GEMM, whose
+    # loop's bound follows the row tile): the same barrier.
+    causal = _bind_fn(
+        causal_full_slice_gemm,
+        (
+            torch.empty((256, 256), dtype=torch.bfloat16, device=CPU_DEVICE),
+            torch.empty((256, 1024), dtype=torch.bfloat16, device=CPU_DEVICE),
+        ),
+    )
+    for split in ("cluster", "fixup"):
+        config = _config(
+            128, 64, warps=4, stages=2, cute_mma_dag_cluster=4, cute_mma_dag_split=split
+        )
+        with causal.env:
+            normalized = causal.config_spec.normalized_config(config)
+        assert normalized.config["cute_mma_dag_split"] == split
+        body = _kernel_body(causal.to_code(normalized))
+        assert "for md_i in cutlass.range(0, md_trips0):" in body
+        between = between_seeds_and_first_mma(body.splitlines())
+        assert between.count("cute.arch.barrier()") == 1, split
 
 
 def test_the_region_persistent_launch_fails_closed() -> None:
@@ -11096,7 +12447,15 @@ _MLN_CASES = (
     # More CTAs than one wave holds (1024): the row tiles' CTAs launch in
     # order, so the waits inside a row tile never deadlock.
     ((8192, 256, 1024), 64, 64, 2, 8, "fixup"),
+    # The grid of two-CTA pairs (cta_group::2 MMAs over two row tiles): a
+    # CTA stages half of the B tile, K tiles 64 / 128, 2 to 16 N tiles, and
+    # more pairs than one wave holds.
+    ((256, 512, 2048), 128, 64, 6, 8, "pair"),
+    ((512, 1024, 1024), 128, 128, 3, 4, "pair"),
+    ((256, 256, 2048), 128, 64, 3, 16, "pair"),
+    ((8192, 256, 512), 128, 64, 4, 2, "pair"),
 )
+_MLN_SPLIT_TAGS = {"cluster": "", "fixup": "f", "pair": "p"}
 
 
 @_COMPILED_PATH
@@ -11106,7 +12465,7 @@ _MLN_CASES = (
     ("shape", "bm", "bk", "stages", "cluster", "split"),
     _MLN_CASES,
     ids=[
-        f"m{s[0]}k{s[1]}n{s[2]}-{bm}x{bk}s{st}c{c}{'f' if sp == 'fixup' else ''}"
+        f"m{s[0]}k{s[1]}n{s[2]}-{bm}x{bk}s{st}c{c}{_MLN_SPLIT_TAGS[sp]}"
         for s, bm, bk, st, c, sp in _MLN_CASES
     ],
 )
@@ -11131,7 +12490,12 @@ def test_full_slice_gemm_row_epilogue_matches_the_reference(
         [bm, bk], 4, stages, cute_mma_dag_cluster=cluster, cute_mma_dag_split=split
     )
     source, (out,) = _run_cute(_matmul_layernorm, (x, y, weight, bias), config)
-    if cluster > 1 and split == "fixup":
+    if cluster > 1 and split == "pair":
+        assert "_helion_cute_cluster_shape = (2, 1, 1)" in source
+        assert f"{P}.CTAGroup.CTA_2" in source and "CTA_1" not in source
+        assert f"{RT}.atom_add_release_gpu_u32(" in source
+        assert f"(({m // bm},)[0] * {cluster},)" in source
+    elif cluster > 1 and split == "fixup":
         assert "_helion_cute_cluster_shape" not in source
         assert f"{RT}.atom_add_release_gpu_u32(" in source
         assert f"(({m // bm},)[0] * {cluster},)" in source
@@ -11144,6 +12508,366 @@ def test_full_slice_gemm_row_epilogue_matches_the_reference(
         (x @ y).float(), [n], weight.float(), bias.float()
     )
     torch.testing.assert_close(out.float(), ref, atol=2e-2, rtol=2e-2)
+
+
+@_COMPILED_PATH
+@_SM100_GPU
+@pytest.mark.cuda
+def test_the_fixup_split_relaunches_fast_on_eager_streams() -> None:
+    # A fixup launch owns an exchange workspace, one per (stream, capture).
+    # Its relaunch goes through the fast path all the same (a marshalled
+    # launch costs the host several times a small kernel's run time): eager
+    # launches hit, each stream with a workspace of its own, and a launch
+    # on a capturing stream misses, so the graph gets its own workspace from
+    # the marshalled path, also on a stream that launched eagerly before.
+    torch.manual_seed(0)
+    m, k, n = 256, 256, 1024
+    x = torch.randn((m, k), device=DEVICE, dtype=torch.float16)
+    y = torch.randn((k, n), device=DEVICE, dtype=torch.float16)
+    weight = torch.randn((n,), device=DEVICE, dtype=torch.float16)
+    bias = torch.randn((n,), device=DEVICE, dtype=torch.float16)
+    args = (x, y, weight, bias)
+    config = _device_config(
+        [64, 64], 4, 2, cute_mma_dag_cluster=4, cute_mma_dag_split="fixup"
+    )
+    bound = helion.kernel(_matmul_layernorm, backend="cute", static_shapes=True).bind(
+        args
+    )
+    fn = bound.compile_config(bound.config_spec.normalized_config(config))
+    expected = fn(*args).clone()
+    torch.cuda.synchronize()
+    kernel = fn.__globals__["_helion__matmul_layernorm"]
+    fastpath = kernel._helion_cute_fastpath
+    assert isinstance(fastpath, launcher_module._CuteFastRelaunch)
+    workspaces = fastpath.workspaces
+    assert workspaces is not None
+    marshalled: list[bool] = []
+    original = launcher_module._launch_cute_marshalled
+
+    def counting(*launch: object) -> object:
+        marshalled.append(torch.cuda.is_current_stream_capturing())
+        return original(*launch)
+
+    def addresses() -> set[int]:
+        return {
+            pointer
+            for _tensors, pointers in workspaces.streams.values()
+            for pointer in pointers
+        }
+
+    with patch.object(launcher_module, "_launch_cute_marshalled", counting):
+        for _ in range(3):
+            assert torch.equal(fn(*args), expected)
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            for _ in range(2):
+                out = fn(*args)
+            side.synchronize()
+            assert torch.equal(out, expected)
+        assert marshalled == []
+        (here,) = workspaces.streams[torch.cuda.current_stream().cuda_stream][1]
+        (there,) = workspaces.streams[side.cuda_stream][1]
+        assert here != there
+        # Back on the first stream: its own workspace again.
+        assert torch.equal(fn(*args), expected)
+        assert marshalled == []
+        # A capture on the stream that just launched eagerly.
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=side):
+            captured = fn(*args)
+        assert marshalled == [True]
+        captures = [
+            (key, workspace)
+            for key, workspace in kernel._helion_mma_dag_fixup_workspace_cache.items()
+            if key[-1] is not None
+        ]
+        assert len(captures) == 1 and captures[0][0][-2] == side.cuda_stream
+        assert captures[0][1].data_ptr() not in addresses()
+        for _ in range(2):
+            captured.zero_()
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.equal(captured, expected)
+        assert torch.equal(fn(*args), expected)
+        assert marshalled == [True]
+
+
+def _matmul_layernorm_into(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    m, k = x.size()
+    n = hl.specialize(y.size(1))
+    for tile_m in hl.tile(m):
+        acc = hl.zeros([tile_m, n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, :])
+        mean = acc.sum(dim=-1, keepdim=True) / n
+        centered = acc - mean
+        var = (centered * centered).sum(dim=-1, keepdim=True) / n
+        normalized = centered * torch.rsqrt(var + 1e-5)
+        out[tile_m, :] = (
+            normalized * weight[:].to(torch.float32) + bias[:].to(torch.float32)
+        ).to(out.dtype)
+    return out
+
+
+@_COMPILED_PATH
+@_SM100_GPU
+@pytest.mark.cuda
+def test_a_captured_fixup_launch_takes_its_own_workspace() -> None:
+    # The same pointers launched eagerly and then under capture on one
+    # stream: the capture misses the eager launch's cached arguments and
+    # embeds a workspace of its own (per (stream, capture), as split-K's).
+    torch.manual_seed(0)
+    m, k, n = 256, 256, 1024
+    x = torch.randn((m, k), device=DEVICE, dtype=torch.float16)
+    y = torch.randn((k, n), device=DEVICE, dtype=torch.float16)
+    weight = torch.randn((n,), device=DEVICE, dtype=torch.float16)
+    bias = torch.randn((n,), device=DEVICE, dtype=torch.float16)
+    out = torch.empty((m, n), device=DEVICE, dtype=torch.float16)
+    args = (x, y, weight, bias, out)
+    config = _device_config(
+        [64, 64], 4, 2, cute_mma_dag_cluster=4, cute_mma_dag_split="fixup"
+    )
+    bound = helion.kernel(
+        _matmul_layernorm_into, backend="cute", static_shapes=True
+    ).bind(args)
+    fn = bound.compile_config(bound.config_spec.normalized_config(config))
+    side = torch.cuda.Stream()
+    # (the inputs were written on the current stream)
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        fn(*args)
+        side.synchronize()
+    expected = out.clone()
+    kernel = fn.__globals__["_helion__matmul_layernorm_into"]
+    cache = kernel._helion_mma_dag_fixup_workspace_cache
+    assert [key[-2:] for key in cache] == [(side.cuda_stream, None)]
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=side):
+        fn(*args)
+    assert [key[-2] for key in cache] == [side.cuda_stream] * 2
+    assert [key[-1] is None for key in cache] == [True, False]
+    assert len({workspace.data_ptr() for workspace in cache.values()}) == 2
+    for _ in range(2):
+        out.zero_()
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(out, expected)
+
+
+class _WorkspaceArg:
+    """A stand-in for ``ExchangeWorkspaceArg``: the workspace of the launch
+    a relaunch state is built from."""
+
+    def __init__(self, nbytes: int = 16) -> None:
+        self.tensor = torch.empty(nbytes, dtype=torch.uint8)
+        self.zero_from = 0
+
+
+@pytest.fixture
+def made_workspaces(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """Host tensors for the workspaces a relaunch state makes
+    (``new_exchange_workspace``): ``made`` lists their sizes, ``fail`` makes
+    the next allocation fail, ``enter`` is called first."""
+    made = SimpleNamespace(sizes=[], fail=False, enter=lambda: None)
+
+    def new_exchange_workspace(
+        device: torch.device, nbytes: int, zero_from: int
+    ) -> torch.Tensor:
+        made.enter()
+        if made.fail:
+            raise torch.OutOfMemoryError("no memory for the workspace")
+        made.sizes.append(nbytes)
+        return torch.empty(nbytes, dtype=torch.uint8, device=device)
+
+    monkeypatch.setattr(fast_relaunch, "new_exchange_workspace", new_exchange_workspace)
+    return made
+
+
+def _relaunch_workspaces(
+    arg: _WorkspaceArg,
+    raw: int = 1,
+    device_index: int = 0,
+    shared: SharedExchangeWorkspaces | None = None,
+) -> ExchangeWorkspaces:
+    return ExchangeWorkspaces(
+        args=(arg,),  # type: ignore[arg-type]
+        slots=((0, None),),
+        device_index=device_index,
+        raw=raw,
+        shared=shared,
+    )
+
+
+def test_a_failed_stream_switch_keeps_the_relaunchs_workspaces(
+    made_workspaces: SimpleNamespace,
+) -> None:
+    # The relaunch keeps a workspace per eager stream and starts over at the
+    # ninth.  Until the caller has the new stream's addresses, the launch's
+    # slots name the last stream's workspace: were the old entries dropped
+    # ahead of an allocation that fails, the next launch on that stream
+    # would pass the kernel a freed address.
+    workspaces = _relaunch_workspaces(_WorkspaceArg())
+    for raw in range(2, EXCHANGE_WORKSPACE_STREAM_LIMIT + 1):
+        workspaces.pointers(raw)
+    held = dict(workspaces.streams)
+    assert len(held) == EXCHANGE_WORKSPACE_STREAM_LIMIT
+    made_workspaces.fail = True
+    with pytest.raises(torch.OutOfMemoryError):
+        workspaces.pointers(99)
+    assert list(workspaces.streams) == list(held)
+    assert all(workspaces.streams[raw] is entry for raw, entry in held.items())
+    last = EXCHANGE_WORKSPACE_STREAM_LIMIT
+    assert workspaces.pointers(last) == (held[last][0][0].data_ptr(),)
+    made_workspaces.fail = False
+    pointers = workspaces.pointers(99)
+    assert list(workspaces.streams) == [99]
+    assert pointers == (workspaces.streams[99][0][0].data_ptr(),)
+
+
+def test_the_states_of_a_kernel_share_a_streams_workspace_of_one_geometry(
+    made_workspaces: SimpleNamespace,
+) -> None:
+    # A kernel object has a relaunch state per launch metadata, and metadata
+    # that differ in a stride or an alignment class have workspaces of one
+    # geometry.  Sixty-four such states warmed on one stream and launched on
+    # a second held sixty-four workspaces there; they share one, as the
+    # marshalled path's cache keeps one per geometry and stream.  A state
+    # of another geometry gets its own, and so does another device's stream
+    # of the same handle.
+    shared = shared_exchange_workspaces(SimpleNamespace())
+    first = _WorkspaceArg()
+    again = _WorkspaceArg()
+    # (the marshalled path gave the two states of one geometry one workspace)
+    again.tensor = first.tensor
+    states = [
+        _relaunch_workspaces(arg, shared=shared)
+        for arg in (first, again, _WorkspaceArg(32))
+    ]
+    assert not any(state.adopted for state in states)
+    one, same, other = (state.pointers(2) for state in states)
+    assert one == same != other
+    assert made_workspaces.sizes == [16, 32]
+    elsewhere = _relaunch_workspaces(_WorkspaceArg(), device_index=1, shared=shared)
+    assert elsewhere.pointers(2) != one and made_workspaces.sizes == [16, 32, 16]
+
+
+def test_a_state_built_on_a_stream_takes_the_workspace_the_others_hold_there(
+    made_workspaces: SimpleNamespace,
+) -> None:
+    # A state relaunches on a second stream and makes a workspace there; a
+    # launch of another metadata on that stream goes through the marshalled
+    # path, which gives it a workspace of its own, and a state is built
+    # from that launch.  It takes the workspace the other state holds for
+    # the stream and keeps the launch's alive no longer: its slots hold
+    # that one's address until the first relaunch writes the addresses
+    # (``adopted``, which leaves the relaunch no last stream).  The table
+    # holds nothing alive: a workspace goes with the states that name it.
+    shared = shared_exchange_workspaces(SimpleNamespace())
+    early = _relaunch_workspaces(_WorkspaceArg(), shared=shared)
+    (address,) = early.pointers(2)
+    marshalled = _WorkspaceArg()
+    theirs = weakref.ref(marshalled.tensor)
+    late = _relaunch_workspaces(marshalled, raw=2, shared=shared)
+    assert late.adopted and late.pointers(2) == (address,)
+    assert late.pointers(1) == early.pointers(1) and made_workspaces.sizes == [16]
+    del marshalled
+    gc.collect()
+    assert theirs() is None
+    assert sorted(key[1] for key in shared.tensors) == [1, 2]
+    del early, late
+    gc.collect()
+    assert len(shared.tensors) == 0
+
+
+def test_two_first_states_of_a_kernel_get_one_shared_table(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Two threads that build a kernel's first relaunch states at the same
+    # time both find no table on the kernel object.  Each makes one; both
+    # get the one that reached the object first, or the first state and
+    # every later one would keep workspaces apart.
+    kernel = SimpleNamespace()
+    both_make_one = threading.Barrier(2, timeout=30)
+
+    def table() -> SharedExchangeWorkspaces:
+        both_make_one.wait()
+        return SharedExchangeWorkspaces()
+
+    monkeypatch.setattr(fast_relaunch, "SharedExchangeWorkspaces", table)
+    got: list[SharedExchangeWorkspaces] = []
+    threads = [
+        threading.Thread(target=lambda: got.append(shared_exchange_workspaces(kernel)))
+        for _ in range(2)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert len(got) == 2 and got[0] is got[1]
+    monkeypatch.undo()
+    assert shared_exchange_workspaces(kernel) is got[0]
+
+
+def test_two_states_that_reach_a_stream_together_keep_one_workspace(
+    made_workspaces: SimpleNamespace,
+) -> None:
+    # Each state switches streams under its own lock, so two threads can
+    # both find no workspace for the stream and make one: the second to
+    # reach the table drops its own for the first's.
+    shared = shared_exchange_workspaces(SimpleNamespace())
+    states = [_relaunch_workspaces(_WorkspaceArg(), shared=shared) for _ in range(2)]
+    both_missed = threading.Barrier(2, timeout=30)
+    made_workspaces.enter = both_missed.wait
+    threads = [threading.Thread(target=state.pointers, args=(2,)) for state in states]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert made_workspaces.sizes == [16, 16]
+    assert states[0].streams[2][0][0] is states[1].streams[2][0][0]
+
+
+def test_the_relaunch_leaves_the_per_thread_default_stream_alone() -> None:
+    # CUDA's per-thread default stream is one handle and a queue of its own
+    # in every host thread.  The relaunch starts over at the ninth stream,
+    # dropping workspaces whose launches may be in flight; Torch's allocator
+    # keeps a dropped block for its handle, so under this handle the block
+    # could go to another thread's queue.  A launch on it is the marshalled
+    # path's, whose workspaces are keyed by ``stream_queue``.
+    class _Workspaces:
+        resident = 0
+
+        def __init__(self) -> None:
+            self.asked: list[int] = []
+
+        def capturing(self, raw: int) -> bool:
+            self.asked.append(raw)
+            return True
+
+    state = SimpleNamespace(
+        cxx_check=None,
+        tensor_guard=lambda args: True,
+        scalar_fast=(),
+        pointer_indices=(),
+        pointer_masks=(),
+        pointer_wants=(),
+        alias_guard=None,
+        device_index=0,
+        workspaces=_Workspaces(),
+    )
+    for raw, asked in ((PER_THREAD_STREAM, []), (7, [7])):
+        with patch.object(
+            torch._C, "_cuda_getCurrentRawStream", lambda index, raw=raw: raw
+        ):
+            assert CuteFastRelaunch.launch_general(state, ()) is FASTPATH_MISS  # type: ignore[arg-type]
+        assert state.workspaces.asked == asked
 
 
 @_COMPILED_PATH
@@ -11195,6 +12919,84 @@ def test_the_fixup_counters_survive_the_wrap() -> None:
                 counters.tolist()
                 == [value - 2**32 if value >= 2**31 else value] * row_tiles
             )
+
+
+def _fixup_workspace_pointers(kernel: object) -> set[int]:
+    """The addresses of the fixup workspaces the launcher holds for
+    ``kernel``, whichever launch path made them."""
+    cache = kernel._helion_mma_dag_fixup_workspace_cache  # type: ignore[attr-defined]
+    pointers = {int(workspace.data_ptr()) for workspace in cache.values()}
+    relaunch = getattr(kernel, "_helion_cute_fastpath", None)
+    workspaces = getattr(relaunch, "workspaces", None)
+    if workspaces is not None:
+        for _tensors, addresses in workspaces.streams.values():
+            pointers.update(addresses)
+    return pointers
+
+
+@_COMPILED_PATH
+@_SM100_GPU
+@pytest.mark.cuda
+def test_per_thread_default_streams_get_their_own_fixup_workspaces() -> None:
+    # CUDA's per-thread default stream has one handle (2) and is another
+    # stream in every host thread.  A workspace is kept per stream so that
+    # the launches that use it run one after the other: named by the handle
+    # alone, two threads' launches shared one workspace and could overlap
+    # on its counters and partials.  The launcher's ``stream_queue`` names
+    # the stream: the handle, with an object of the thread for this one.
+    assert stream_queue(0) == 0 and stream_queue(7) == 7
+    torch.manual_seed(0)
+    m, k, n = 256, 256, 1024
+    x = torch.randn((m, k), device=DEVICE, dtype=torch.float16)
+    y = torch.randn((k, n), device=DEVICE, dtype=torch.float16)
+    weight = torch.randn((n,), device=DEVICE, dtype=torch.float16)
+    bias = torch.randn((n,), device=DEVICE, dtype=torch.float16)
+    args = (x, y, weight, bias)
+    config = _device_config(
+        [64, 64], 4, 2, cute_mma_dag_cluster=4, cute_mma_dag_split="fixup"
+    )
+    bound = helion.kernel(_matmul_layernorm, backend="cute", static_shapes=True).bind(
+        args
+    )
+    fn = bound.compile_config(bound.config_spec.normalized_config(config))
+    expected = fn(*args).clone()
+    torch.cuda.synchronize()
+    kernel = fn.__globals__["_helion__matmul_layernorm"]
+    seen = [_fixup_workspace_pointers(kernel)]
+    keys: list[object] = []
+    right: list[bool] = []
+    owned: list[tuple[torch.Tensor, ...]] = []
+
+    def launch_on_the_per_thread_stream() -> None:
+        # (Tensors of the thread's own, kept so that no two threads get the
+        # same addresses: a launch with other pointers is marshalled anew,
+        # and takes its stream's workspace.)
+        own = tuple(arg.clone() for arg in args)
+        owned.append(own)
+        # (the clones were written on the thread's current stream, which
+        # the per-thread default stream does not follow)
+        torch.cuda.current_stream().synchronize()
+        with torch.cuda.stream(torch.cuda.ExternalStream(2)):
+            keys.append(stream_queue(2))
+            for _ in range(LAUNCHES):
+                out = fn(*own)
+            # The tensors every thread launches with: the relaunch leaves
+            # this stream to the marshalled path, whose caches follow the
+            # stream's queue.
+            shared = fn(*args)
+            torch.cuda.current_stream().synchronize()
+            right.append(torch.equal(out, expected) and torch.equal(shared, expected))
+            assert stream_queue(2) == keys[-1]
+
+    for _ in range(2):
+        thread = threading.Thread(target=launch_on_the_per_thread_stream)
+        thread.start()
+        thread.join()
+        seen.append(_fixup_workspace_pointers(kernel))
+    assert right == [True, True]
+    assert keys[0] != keys[1] and 2 not in keys
+    # Each thread's stream got a workspace of its own.
+    assert len(seen[1] - seen[0]) == 1 and len(seen[2] - seen[1]) == 1
 
 
 @_COMPILED_PATH
@@ -11292,6 +13094,527 @@ def test_the_fixup_split_is_deterministic_and_matches_the_cluster_form() -> None
         assert torch.equal(first, second)
         outs[split] = first
     assert torch.equal(outs["cluster"], outs["fixup"])
+
+
+@_COMPILED_PATH
+@_SM100_GPU
+@pytest.mark.cuda
+@pytest.mark.parametrize("rows", (128, 64))
+def test_the_split_epilogue_keeps_the_fixup_grids_bits(rows: int) -> None:
+    # The split epilogue's halves of a 256-column tile are the partials of
+    # the row layout's 128-column tiles: the same sums and second moments in
+    # the same column order through the round, so sixteen tiles on four
+    # warps and eight tiles on eight warps agree bitwise, a launch repeats
+    # bitwise, and both match the reference.  (64-row tiles: the lane halves
+    # of a warp meet by a shuffle under either layout.)
+    torch.manual_seed(0)
+    m, k, n = 512, 512, 2048
+    x = torch.randn((m, k), device=DEVICE, dtype=torch.float16)
+    y = torch.randn((k, n), device=DEVICE, dtype=torch.float16)
+    weight = torch.randn((n,), device=DEVICE, dtype=torch.float16)
+    bias = torch.randn((n,), device=DEVICE, dtype=torch.float16)
+    outs = {}
+    # (The row layout on eight warps: four of them stay out of the epilogue
+    # and of its round, whose barriers span the other four.)
+    for name, warps, cluster, epilogue in (
+        ("row", 4, 16, "row"),
+        ("split", 8, 8, "split"),
+        ("row8", 8, 16, "row"),
+    ):
+        config = _device_config(
+            [rows, 64],
+            warps,
+            2,
+            cute_mma_dag_cluster=cluster,
+            cute_mma_dag_split="fixup",
+            cute_mma_dag_epilogue=epilogue,
+        )
+        bound = helion.kernel(
+            _matmul_layernorm, backend="cute", static_shapes=True
+        ).bind((x, y, weight, bias))
+        config = bound.config_spec.normalized_config(config)
+        assert config.config["cute_mma_dag_epilogue"] == epilogue
+        assert config.config["cute_mma_dag_warps"] == warps
+        fn = bound.compile_config(config)
+        first = fn(x, y, weight, bias)
+        for _ in range(DETERMINISM_LAUNCHES):
+            assert torch.equal(fn(x, y, weight, bias), first)
+        outs[name] = first
+    assert torch.equal(outs["row"], outs["split"])
+    assert torch.equal(outs["row"], outs["row8"])
+    ref = torch.nn.functional.layer_norm(
+        (x @ y).float(), [n], weight.float(), bias.float()
+    )
+    torch.testing.assert_close(outs["split"].float(), ref, atol=2e-2, rtol=2e-2)
+
+
+@_COMPILED_PATH
+@_SM100_GPU
+@pytest.mark.cuda
+@pytest.mark.parametrize(
+    ("warps", "epilogue", "dtype"),
+    (
+        (8, "split", torch.float16),
+        (4, "row", torch.bfloat16),
+        # Four of the eight warps stay out of the epilogue and its round.
+        (8, "row", torch.float16),
+    ),
+)
+def test_the_pair_split_keeps_the_fixup_grids_bits(
+    warps: int, epilogue: str, dtype: torch.dtype
+) -> None:
+    # The pair's cta_group::2 MMA over two row tiles accumulates what the
+    # two one-CTA MMAs accumulate (the same K steps in the same order into
+    # each CTA's own tensor memory), and everything behind the K loop is
+    # the one-CTA grid's: the two grids agree bitwise under either epilogue,
+    # a launch repeats bitwise (the relaunch path of a clustered launch with
+    # a workspace), and both match the reference.
+    torch.manual_seed(0)
+    m, k, n = 512, 512, 2048
+    x = torch.randn((m, k), device=DEVICE, dtype=dtype)
+    y = torch.randn((k, n), device=DEVICE, dtype=dtype)
+    weight = torch.randn((n,), device=DEVICE, dtype=dtype)
+    bias = torch.randn((n,), device=DEVICE, dtype=dtype)
+    outs = {}
+    for split, stages in (("fixup", 4), ("pair", 6)):
+        config = _device_config(
+            [128, 64],
+            warps,
+            stages,
+            cute_mma_dag_cluster=8,
+            cute_mma_dag_split=split,
+            cute_mma_dag_epilogue=epilogue,
+        )
+        bound = helion.kernel(
+            _matmul_layernorm, backend="cute", static_shapes=True
+        ).bind((x, y, weight, bias))
+        config = bound.config_spec.normalized_config(config)
+        assert config.config["cute_mma_dag_split"] == split
+        assert config.config["cute_mma_dag_stages"] == stages
+        assert config.config["cute_mma_dag_epilogue"] == epilogue
+        fn = bound.compile_config(config)
+        first = fn(x, y, weight, bias)
+        for _ in range(DETERMINISM_LAUNCHES):
+            assert torch.equal(fn(x, y, weight, bias), first)
+        outs[split] = first
+        # The CTAs that wait for each other in the round: a row tile's eight
+        # N tiles, each with its cluster's other CTA under the pair.
+        kernel = fn.__globals__["_helion__matmul_layernorm"]
+        workspaces = kernel._helion_cute_fastpath.workspaces
+        assert workspaces.resident == (16 if split == "pair" else 8)
+    assert torch.equal(outs["fixup"], outs["pair"])
+    ref = torch.nn.functional.layer_norm(
+        (x @ y).float(), [n], weight.float(), bias.float()
+    )
+    torch.testing.assert_close(outs["pair"].float(), ref, atol=4e-2, rtol=4e-2)
+
+
+@_COMPILED_PATH
+@_SM100_GPU
+@pytest.mark.cuda
+def test_an_exchange_grid_is_refused_where_its_ctas_cannot_be_resident() -> None:
+    # The CTAs of a row tile spin until their peers have arrived, so they
+    # have to be on SMs together, and the launch is not cooperative: only
+    # the stream's SM count vouches for it.  The launcher asks for a regular
+    # stream with the device's full SM allocation and one SM per waiting CTA
+    # (sixteen N tiles of a pair grid are 32): on every marshalled launch,
+    # ahead of its caches, and on the relaunch once per context and stream.
+    stream = torch.cuda.current_stream().cuda_stream
+    _context, sms = cooperative_residency.stream_resources(stream)
+    cooperative_residency.require_waiting_grid_residency(stream, sms)
+    with pytest.raises(InvalidConfig, match=f"{sms + 1} CTAs.*device has {sms}"):
+        cooperative_residency.require_waiting_grid_residency(stream, sms + 1)
+    if sms < 32:
+        pytest.skip("the launches below are a 16-way pair's: 32 CTAs")
+    torch.manual_seed(0)
+    m, k, n = 256, 256, 2048
+    x = torch.randn((m, k), device=DEVICE, dtype=torch.float16)
+    y = torch.randn((k, n), device=DEVICE, dtype=torch.float16)
+    weight = torch.randn((n,), device=DEVICE, dtype=torch.float16)
+    bias = torch.randn((n,), device=DEVICE, dtype=torch.float16)
+    out = torch.empty((m, n), device=DEVICE, dtype=torch.float16)
+    # (The output is an argument: every launch below has the same pointers.)
+    args = (x, y, weight, bias, out)
+    config = _device_config(
+        [128, 64],
+        8,
+        3,
+        cute_mma_dag_cluster=16,
+        cute_mma_dag_split="pair",
+        cute_mma_dag_epilogue="split",
+    )
+    bound = helion.kernel(
+        _matmul_layernorm_into, backend="cute", static_shapes=True
+    ).bind(args)
+    config = bound.config_spec.normalized_config(config)
+    assert config.config["cute_mma_dag_split"] == "pair"
+    fn = bound.compile_config(config)
+    small = patch.object(
+        cooperative_residency, "stream_resources", lambda stream, subject: (1, 24)
+    )
+    refused = pytest.raises(InvalidConfig, match="32 CTAs.*device has 24")
+    # The first launch, marshalled: 32 CTAs on a device of 24 SMs.
+    with small, refused:
+        fn(*args)
+    fn(*args)
+    expected = out.clone()
+    kernel = fn.__globals__["_helion__matmul_layernorm_into"]
+    relaunch = kernel._helion_cute_fastpath
+    workspaces = relaunch.workspaces
+    assert workspaces.resident == 32
+
+    def launches() -> bool:
+        out.zero_()
+        fn(*args)
+        return torch.equal(out, expected)
+
+    # A stream the relaunch has not checked is asked; the ones it has keep
+    # launching.
+    assert launches()
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with small:
+        with torch.cuda.stream(side), refused:
+            fn(*args)
+        assert launches()
+    assert side.cuda_stream not in workspaces.streams
+    with torch.cuda.stream(side):
+        assert launches()
+    side.synchronize()
+    assert side.cuda_stream in workspaces.streams
+    # What the relaunch has vouched for is a context and a stream, by their
+    # identities, not a handle: the default stream's handle is the same
+    # under a green context, and a destroyed stream's can come back as
+    # another's.  Each launch below follows one on the same handle (the
+    # relaunch's stream has not changed), under another identity.
+    assert launches()
+    context = cooperative_residency.current_context_identity()
+    identity = cooperative_residency.stream_identity(stream)
+    assert (context, identity) in workspaces.vouched
+    # (An id no stream has: above every one vouched for, the side stream's
+    # among them.)
+    unseen = max(vouched for _context, vouched in workspaces.vouched) + 1
+    for name, moved, key in (
+        ("current_context_identity", lambda: context + 1, (context + 1, identity)),
+        ("stream_identity", lambda handle: unseen, (context, unseen)),
+    ):
+        elsewhere = patch.object(cooperative_residency, name, moved)
+        with elsewhere, small, refused:
+            fn(*args)
+        assert key not in workspaces.vouched
+        with elsewhere:
+            assert launches()
+        assert key in workspaces.vouched
+        assert launches()
+    # A marshalled launch is asked every time, also when its caches serve it
+    # (the relaunch taken out of play; the same stream and pointers as the
+    # launches before, so nothing is built).
+    builds = []
+    build = launcher_module._build_cute_schema_and_args
+
+    def counting(*build_args: object, **build_kwargs: object) -> object:
+        builds.append(build_args)
+        return build(*build_args, **build_kwargs)  # type: ignore[arg-type]
+
+    # (The launcher's entry leaves through the state's ``relaunch``.)
+    marshalled = patch.object(
+        relaunch, "relaunch", lambda self, launch_args: FASTPATH_MISS
+    )
+    with (
+        marshalled,
+        patch.object(launcher_module, "_build_cute_schema_and_args", counting),
+    ):
+        assert launches() and not builds
+        with small, refused:
+            fn(*args)
+        assert launches() and not builds
+
+
+@_COMPILED_PATH
+@_SM100_GPU
+@pytest.mark.cuda
+def test_an_exchange_relaunch_leaves_captures_elsewhere_alone() -> None:
+    # The relaunch of a kernel with an exchange round asks CUDA for the ids
+    # of the current context and stream.  Asked of a capturing stream, the
+    # stream's id invalidates the capture; the relaunch never is on one (it
+    # leaves such a launch to the marshalled path).  A capture that is open
+    # elsewhere is not disturbed: another thread's, in the default capture
+    # mode, while this thread relaunches on the default stream and on a side
+    # stream, and this thread's own on another stream.
+    torch.manual_seed(0)
+    m, k, n = 256, 256, 1024
+    x = torch.randn((m, k), device=DEVICE, dtype=torch.float16)
+    y = torch.randn((k, n), device=DEVICE, dtype=torch.float16)
+    weight = torch.randn((n,), device=DEVICE, dtype=torch.float16)
+    bias = torch.randn((n,), device=DEVICE, dtype=torch.float16)
+    args = (x, y, weight, bias)
+    config = _device_config(
+        [64, 64], 4, 2, cute_mma_dag_cluster=4, cute_mma_dag_split="fixup"
+    )
+    bound = helion.kernel(_matmul_layernorm, backend="cute", static_shapes=True).bind(
+        args
+    )
+    fn = bound.compile_config(bound.config_spec.normalized_config(config))
+    expected = fn(*args).clone()
+    side = torch.cuda.Stream()
+    capturing = torch.cuda.Stream()
+    # (the inputs were written on the current stream)
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        fn(*args)
+    side.synchronize()
+    torch.cuda.synchronize()
+    relaunch = fn.__globals__["_helion__matmul_layernorm"]._helion_cute_fastpath
+    assert relaunch.workspaces.resident == 4
+    hits: list[bool] = []
+    # (The launcher's entry leaves through the state's ``relaunch``.)
+    launch = relaunch.relaunch
+
+    def counting(self: object, launch_args: tuple[object, ...]) -> tuple[bool, object]:
+        result = launch(self, launch_args)
+        hits.append(result[0])
+        return result
+
+    def relaunches() -> list[torch.Tensor]:
+        # (No synchronizing call: those are refused beside a capture.)
+        outs = [fn(*args)]
+        with torch.cuda.stream(side):
+            outs.append(fn(*args))
+        return outs
+
+    ones = torch.ones(8, device=DEVICE)
+    with patch.object(relaunch, "relaunch", counting):
+        # Another thread's capture.
+        outs: list[torch.Tensor] = []
+        errors: list[BaseException] = []
+        begun, done = threading.Event(), threading.Event()
+
+        def other_thread() -> None:
+            try:
+                if begun.wait(60):
+                    outs.extend(relaunches())
+            except BaseException as error:
+                errors.append(error)
+            done.set()
+
+        thread = threading.Thread(target=other_thread, daemon=True)
+        thread.start()
+        graph = torch.cuda.CUDAGraph()
+        try:
+            with torch.cuda.graph(graph, stream=capturing):
+                captured = ones * 2 + 1
+                begun.set()
+                assert done.wait(60)
+                captured = captured * 3
+        finally:
+            begun.set()
+            thread.join(60)
+        assert not errors and hits == [True, True]
+        graph.replay()
+        # This thread's own capture, the relaunch on another stream.
+        own = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(own, stream=capturing):
+            again = ones * 2 + 1
+            with torch.cuda.stream(side):
+                outs.append(fn(*args))
+            again = again * 3
+        own.replay()
+    assert hits == [True, True, True]
+    side.synchronize()
+    torch.cuda.synchronize()
+    assert all(torch.equal(out, expected) for out in outs)
+    assert torch.equal(captured, ones * 9) and torch.equal(again, ones * 9)
+
+
+@_COMPILED_PATH
+@_SM100_GPU
+@pytest.mark.cuda
+@pytest.mark.parametrize(
+    ("split", "warps", "stages", "epilogue", "distance"),
+    (("pair", 8, 6, "split", 6), ("fixup", 4, 3, "row", 2)),
+)
+def test_the_ring_prefetch_changes_no_bits(
+    split: str, warps: int, stages: int, epilogue: str, distance: int
+) -> None:
+    # The K loop's L2 prefetch touches lines and nothing else: the kernel
+    # with it agrees bitwise with the kernel without, on both grids (the
+    # pair at the farthest distance, the one-CTA grid at the nearest), with
+    # two and with six idle warps, and a launch repeats bitwise.  (K = 1024
+    # in K64 tiles: the prefetch runs for the iterations that have a tile
+    # ``refill lead + distance`` ahead, none past the tensor's end.)
+    torch.manual_seed(0)
+    m, k, n = 512, 1024, 2048
+    x = torch.randn((m, k), device=DEVICE, dtype=torch.float16)
+    y = torch.randn((k, n), device=DEVICE, dtype=torch.float16)
+    weight = torch.randn((n,), device=DEVICE, dtype=torch.float16)
+    bias = torch.randn((n,), device=DEVICE, dtype=torch.float16)
+    outs = {}
+    for ahead in (0, distance):
+        config = _device_config(
+            [128, 64],
+            warps,
+            stages,
+            cute_mma_dag_cluster=8,
+            cute_mma_dag_split=split,
+            cute_mma_dag_epilogue=epilogue,
+            cute_mma_dag_ring_prefetch=ahead,
+        )
+        bound = helion.kernel(
+            _matmul_layernorm, backend="cute", static_shapes=True
+        ).bind((x, y, weight, bias))
+        config = bound.config_spec.normalized_config(config)
+        assert config.config["cute_mma_dag_ring_prefetch"] == ahead
+        assert config.config["cute_mma_dag_split"] == split
+        code = bound.to_code(config)
+        assert (f"{P}.prefetch_l2(" in code) == (ahead > 0)
+        fn = bound.compile_config(config)
+        first = fn(x, y, weight, bias)
+        for _ in range(DETERMINISM_LAUNCHES):
+            assert torch.equal(fn(x, y, weight, bias), first)
+        outs[ahead] = first
+    assert torch.equal(outs[0], outs[distance])
+    ref = torch.nn.functional.layer_norm(
+        (x @ y).float(), [n], weight.float(), bias.float()
+    )
+    torch.testing.assert_close(outs[distance].float(), ref, atol=4e-2, rtol=4e-2)
+
+
+@_COMPILED_PATH
+@_SM100_GPU
+@pytest.mark.cuda
+def test_the_ring_prefetch_survives_a_k_loop_that_outruns_it() -> None:
+    # K16 tiles on 1024 CTAs: an iteration of the K loop is shorter than a
+    # prefetch warp's (a wait and its lines), so the prefetch falls more
+    # than a ring behind.  Paced by the refill's wait on the slot's barrier
+    # it then waited for a phase that had come and gone, and forever once
+    # the loop was over (this config hung in a search); paced by the
+    # producer's progress word it runs on, skips the tiles the refill has
+    # requested, and the kernel ends.
+    torch.manual_seed(0)
+    m, k, n = 4096, 4096, 1024
+    x = torch.randn((m, k), device=DEVICE, dtype=torch.float16)
+    y = torch.randn((k, n), device=DEVICE, dtype=torch.float16)
+    weight = torch.randn((n,), device=DEVICE, dtype=torch.float16)
+    bias = torch.randn((n,), device=DEVICE, dtype=torch.float16)
+    config = _device_config(
+        [64, 16],
+        4,
+        8,
+        cute_mma_dag_cluster=16,
+        cute_mma_dag_split="fixup",
+        cute_mma_dag_ring_prefetch=4,
+        cute_pdl=True,
+    )
+    bound = helion.kernel(_matmul_layernorm, backend="cute", static_shapes=True).bind(
+        (x, y, weight, bias)
+    )
+    config = bound.config_spec.normalized_config(config)
+    assert config.config["block_sizes"] == [64, 16]
+    assert config.config["cute_mma_dag_ring_prefetch"] == 4
+    fn = bound.compile_config(config)
+    first = fn(x, y, weight, bias)
+    for _ in range(DETERMINISM_LAUNCHES):
+        assert torch.equal(fn(x, y, weight, bias), first)
+    ref = torch.nn.functional.layer_norm(
+        (x @ y).float(), [n], weight.float(), bias.float()
+    )
+    torch.testing.assert_close(first.float(), ref, atol=4e-2, rtol=4e-2)
+
+
+@_COMPILED_PATH
+@_SM100_GPU
+@pytest.mark.cuda
+@pytest.mark.parametrize("dtype", (torch.float16, torch.bfloat16))
+def test_staged_side_vectors_and_the_early_store_group_keep_the_bits(
+    dtype: torch.dtype, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The side vectors widened once per CTA into shared memory are the
+    # values every thread converted itself (the widening is exact), and the
+    # output's first TMA store group carries the bytes the one group did:
+    # the kernel with both agrees bitwise with the kernel without either,
+    # a launch repeats bitwise, and both match the reference.
+    torch.manual_seed(0)
+    m, k, n = 512, 512, 2048
+    x = torch.randn((m, k), device=DEVICE, dtype=dtype)
+    y = torch.randn((k, n), device=DEVICE, dtype=dtype)
+    weight = torch.randn((n,), device=DEVICE, dtype=dtype)
+    bias = torch.randn((n,), device=DEVICE, dtype=dtype)
+    config = _device_config(
+        [128, 64],
+        8,
+        2,
+        cute_mma_dag_cluster=8,
+        cute_mma_dag_split="fixup",
+        cute_mma_dag_epilogue="split",
+    )
+    outs = {}
+    for name in ("staged", "plain"):
+        if name == "plain":
+            monkeypatch.setattr(
+                regions, "side_stage_candidates", lambda program, sizes: ()
+            )
+            monkeypatch.setattr(
+                regions.Tcgen05RegionMmaDagEmitter,
+                "staged_columns",
+                lambda self, store, parity, slot, done: None,
+            )
+        bound = helion.kernel(
+            _matmul_layernorm, backend="cute", static_shapes=True
+        ).bind((x, y, weight, bias))
+        normalized = bound.config_spec.normalized_config(config)
+        code = bound.to_code(normalized)
+        staged = f"{WARP_RT}.lds_v4_f32(md_sp" in code
+        groups = code.count(f"{P}.cp_async_bulk_commit_group()")
+        assert (staged, groups) == ((True, 2) if name == "staged" else (False, 1))
+        fn = bound.compile_config(normalized)
+        first = fn(x, y, weight, bias)
+        for _ in range(DETERMINISM_LAUNCHES):
+            assert torch.equal(fn(x, y, weight, bias), first)
+        outs[name] = first
+    assert torch.equal(outs["staged"], outs["plain"])
+    ref = torch.nn.functional.layer_norm(
+        (x @ y).float(), [n], weight.float(), bias.float()
+    )
+    torch.testing.assert_close(outs["staged"].float(), ref, atol=3e-2, rtol=3e-2)
+
+
+@_COMPILED_PATH
+@_SM100_GPU
+@pytest.mark.cuda
+@pytest.mark.parametrize("split", (None, "fixup", "cluster", "pair"))
+def test_a_gemm_onto_a_loaded_tile_matches_the_reference(split: str | None) -> None:
+    # The accumulator's seed is a row of ``b`` per thread: the first batch
+    # adds onto it, so a batch that overtook a warp's seeds loses that
+    # warp's rows of ``b`` (values up to 64 on sums near 16). Under the pair
+    # split the batch is the leader's and the rows are the peer's as well.
+    torch.manual_seed(0)
+    m, k, n = (2048, 64, 256) if split is None else (1024, 64, 2048)
+    y = torch.rand((k, n), device=DEVICE, dtype=torch.float16)
+    x = torch.rand((m, k), device=DEVICE, dtype=torch.float16)
+    b = torch.rand((m, n), device=DEVICE, dtype=torch.float16) * 64
+    extra: dict[str, object] = (
+        {}
+        if split is None
+        else {"cute_mma_dag_cluster": 8, "cute_mma_dag_split": split}
+    )
+    bound = helion.kernel(
+        _gemm_onto_a_loaded_tile, backend="cute", static_shapes=True
+    ).bind((x, y, b))
+    normalized = bound.config_spec.normalized_config(
+        _device_config([128 if split == "pair" else 64, 64], 4, 1, **extra)
+    )
+    assert normalized.config["cute_mma_dag"] == "tcgen05"
+    if split is not None:
+        assert normalized.config["cute_mma_dag_split"] == split
+    compiled = bound.compile_config(normalized)
+    for _launch in range(40):
+        x = torch.rand((m, k), device=DEVICE, dtype=torch.float16)
+        b = torch.rand((m, n), device=DEVICE, dtype=torch.float16) * 64
+        out = compiled(x, y, b)
+        torch.cuda.synchronize()
+        acc = b.float() + x.float() @ y.float()
+        ref = acc - acc.sum(dim=-1, keepdim=True) / n
+        torch.testing.assert_close(out.float(), ref, atol=0.5, rtol=0)
 
 
 @_COMPILED_PATH

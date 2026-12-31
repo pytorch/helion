@@ -184,6 +184,7 @@ from ..tcgen05_constants import TCGEN05_TWO_CTA_SEED_PID_TYPE
 from ..tcgen05_constants import TCGEN05_WARP_REGISTER_REALLOCATION_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_WORKLIST_PROGRAM_SUBTILES_CHOICES
 from ..tcgen05_constants import TCGEN05_WORKLIST_PROGRAM_SUBTILES_CONFIG_KEY
+from ..tcgen05_constants import tcgen05_fallback_cluster_shape
 from ..tcgen05_schedule_facts import Tcgen05FullTileScheduleFacts
 from ..tcgen05_schedule_facts import native_tma_schedule_supported
 from . import facts
@@ -973,6 +974,16 @@ def fallback_cluster_search_enabled(state: CuteTcgen05Config) -> bool:
     )
 
 
+def fallback_cluster_searched(state: CuteTcgen05Config) -> bool:
+    """Whether a search carries ``tcgen05_fallback_cluster``: the plain
+    GEMM's gate (``fallback_cluster_search_enabled``), or a grouped worklist
+    whose pairs can run two to a cluster
+    (``grouped_column_lanes_supported``)."""
+    return (
+        fallback_cluster_search_enabled(state) or state.grouped_column_lanes_supported
+    )
+
+
 def split_k_admissible_choices(state: CuteTcgen05Config) -> tuple[int, ...]:
     """The ``tcgen05_split_k`` values the GEMM can take: splits no deeper than
     the K loop of the smallest K tile the search admits, for a static-shape
@@ -1145,6 +1156,15 @@ def prepare_normalization(
         == TCGEN05_GROUPED_MODE_WORKLIST_NM
         and config.get("tcgen05_grouped_worklist_orientation", "nm") == "nm"
         and config.get("tcgen05_cluster_n", 1) == 2
+        # (two column tiles per cluster of an N,M worklist launched with its
+        # pair as the fallback, ``grouped_column_lanes_supported``: the
+        # cluster multicasts the packed rows across the physical M axis and
+        # keeps the worklist's logical tile; judged by
+        # ``repair._normalize_fallback_cluster`` once the tile is final)
+        and not (
+            state.grouped_column_lanes_supported
+            and tcgen05_fallback_cluster_shape(config) is not None
+        )
     ):
         config["tcgen05_cluster_n"] = 1
     if not state.materialized_matmul_block_ids:
@@ -1968,8 +1988,14 @@ def optional_fragments(
         or state.n_edge_cluster_schedule_facts is not None
         or region_cn2_searchable
     )
+    # (a grouped worklist's two column tiles per cluster:
+    # ``grouped_column_lanes_supported``)
     cluster_n_choices: tuple[int, ...] = (
-        (1, 2) if not for_search or cluster_n_searchable else (1,)
+        (1, 2)
+        if not for_search
+        or cluster_n_searchable
+        or state.grouped_column_lanes_supported
+        else (1,)
     )
     if for_search and state.has_col_reduction_sink:
         # Column-reduction sinks run 128-row-per-CTA tiles (cluster_m=1 with
@@ -2216,7 +2242,13 @@ def optional_fragments(
         )
     if not state.matmul_has_leading_passthrough and (
         not for_search
-        or (2 in cluster_n_choices and not state.materialized_matmul_block_ids)
+        or (
+            2 in cluster_n_choices
+            # (a grouped worklist carries ``tcgen05_cluster_n`` for its pair
+            # fallback's sake alone: ``grouped_column_lanes_supported``)
+            and cluster_n_searchable
+            and not state.materialized_matmul_block_ids
+        )
     ):
         # How a plain static-persistent ``cluster_n=2`` grid caps its
         # launch (see ``TCGEN05_PERSISTENT_GRID_CAP_CONFIG_KEY``); batched
@@ -2225,9 +2257,7 @@ def optional_fragments(
         fragments[TCGEN05_PERSISTENT_GRID_CAP_CONFIG_KEY] = EnumFragment(
             TCGEN05_PERSISTENT_GRID_CAP_CHOICES
         )
-    if not for_search or (
-        2 in cluster_n_choices and fallback_cluster_search_enabled(state)
-    ):
+    if not for_search or (2 in cluster_n_choices and fallback_cluster_searched(state)):
         # The 4-CTA pair cluster launched with its pair as the fallback,
         # filling the SMs its clusters leave over (see
         # ``TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY``).

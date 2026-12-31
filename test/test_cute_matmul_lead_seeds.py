@@ -19,6 +19,7 @@ from helion._compiler.cute.autotune.heuristics.cute_matmul_lead_seeds import (
 )
 from helion._compiler.cute.autotune.heuristics.cute_simt_mma import CuteSimtMmaHeuristic
 from helion._compiler.cute.split_k_workspace_config import ATOMIC_EPILOGUE_KEY
+from helion._compiler.cute.split_k_workspace_config import REDUCER_SPREAD_KEY
 from helion._compiler.cute.split_k_workspace_config import WORKSPACE_KEY
 from helion._compiler.cute.state import cute_env_state
 from helion._testing import default_cute_mma_support
@@ -470,7 +471,12 @@ def test_split_k_workspace_leads_are_its_first_schedule_without_and_with_reducer
     assert first == seeds[0] and twin == seeds[1]
     assert first.config[WORKSPACE_KEY] is True
     assert ATOMIC_EPILOGUE_KEY not in first.config
-    assert twin.config == {**first.config, ATOMIC_EPILOGUE_KEY: True}
+    # The first seed pads its reducer's CTAs; the twin has no reducer launch
+    # and so none of its knobs.
+    assert first.config[REDUCER_SPREAD_KEY] is True
+    assert twin.config == {
+        key: value for key, value in first.config.items() if key != REDUCER_SPREAD_KEY
+    } | {ATOMIC_EPILOGUE_KEY: True}
     # Nothing is promoted, so the search starts at the twin.
     assert spec.compiler_default_config is None
     assert _search_positions(bound) == [1, 0]

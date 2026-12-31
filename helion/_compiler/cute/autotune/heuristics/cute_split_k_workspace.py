@@ -12,13 +12,18 @@ from ....autotuner_heuristics.registry import AutotunerHeuristic
 from ... import target_facts
 from ...pipeline_smem import Tcgen05PipelineSmemFacts
 from ...pipeline_smem import max_pipeline_ab_stages
-from ...split_k_workspace_config import ATOMIC_EPILOGUE_KEY
+from ...split_k_workspace_config import EVICT_FIRST_BOTH
+from ...split_k_workspace_config import EVICT_FIRST_KEY
 from ...split_k_workspace_config import PARTIALS_KEY
 from ...split_k_workspace_config import PARTIALS_OUTPUT
 from ...split_k_workspace_config import PARTITIONS_KEY
+from ...split_k_workspace_config import PREFETCH_CHOICES
+from ...split_k_workspace_config import PREFETCH_KEY
+from ...split_k_workspace_config import REDUCER_SPREAD_KEY
 from ...split_k_workspace_config import STAGES_KEY
 from ...split_k_workspace_config import TILE_N_KEY
 from ...split_k_workspace_config import WORKSPACE_KEY
+from ...split_k_workspace_config import reducer_free_twin
 from ...strategies import TCGEN05_LAYOUT_OVERRIDES_D_STORE_BOX_N_KEY
 from ...strategies import TCGEN05_LAYOUT_OVERRIDES_EPI_TILE_M_KEY
 from ...strategies import TCGEN05_LAYOUT_OVERRIDES_EPI_TILE_N_KEY
@@ -33,6 +38,31 @@ if TYPE_CHECKING:
     from ....compile_environment import ConfigValueExpression
     from ....device_ir import DeviceIR
     from ...split_k_workspace import WorkspaceGeometry
+
+
+# The K elements past the tile its MMA reads that a seed's producer has
+# requested: the ring's stages, completed by ``cute_split_k_prefetch`` where
+# the deepest ring a tile fits is shorter. bf16 512 x 512 x 131072 on GB300,
+# 16 partitions (device time of both kernels, us; "stages + distance"):
+# 256x256x64 6+0 65.9-66.2, 6+2 64.7-65.3, 5+3 62.9-64.1, 5+2 63.6, 5+0
+# 66.0-67.5, 4+4 63.7-64.9, 5+8 67.4; 256x256x128 3+0 67.1, 3+1 65.1-65.9,
+# 2+2 66.5-67.3; 128x256x64 in 8 partitions 8+0 67.0-67.2, 8+2 67.4, 6+3
+# 68.6-68.8, 6+0 73.6 (times of the 2x1 producer: see ``PREFETCH_KEY`` in
+# ``split_k_workspace_config``).
+PREFETCH_SEED_LOOKAHEAD = 512
+
+
+def _prefetch_seed_distance(maximum: int, bk: int) -> int:
+    """The prefetch distance that completes a ring of ``maximum`` stages of
+    ``bk``-deep tiles to ``PREFETCH_SEED_LOOKAHEAD``: the smallest searched
+    distance that reaches it, 0 for a ring that does."""
+    short = PREFETCH_SEED_LOOKAHEAD // bk - maximum
+    if short <= 0:
+        return 0
+    return next(
+        (choice for choice in PREFETCH_CHOICES if choice >= short),
+        PREFETCH_CHOICES[-1],
+    )
 
 
 def _config_keys(expression: ConfigValueExpression | int) -> set[str]:
@@ -264,6 +294,18 @@ class CuteSplitKWorkspaceHeuristic(AutotunerHeuristic):
                 )
             if maximum <= 0:
                 continue
+            # The reducer's one-wave pad is on in every seed (its launch is
+            # packed onto the SMs the producer leaves idle without it). The
+            # producer reads both operands evict-first on its deepest ring,
+            # without a prefetch (prefetched lines keep their priority and
+            # take the gain back: ``EVICT_FIRST_KEY``); where that ring is
+            # short of the seeds' lookahead a plain twin below prefetches
+            # instead. Every knob's other values are one mutation away.
+            prefetch = _prefetch_seed_distance(maximum, bk)
+            schedule_knobs: dict[str, object] = {
+                REDUCER_SPREAD_KEY: True,
+                EVICT_FIRST_KEY: EVICT_FIRST_BOTH,
+            }
             candidates: list[tuple[float, int, Config]] = []
             for variation in variations:
                 candidate = Config.from_dict(
@@ -271,6 +313,7 @@ class CuteSplitKWorkspaceHeuristic(AutotunerHeuristic):
                     | inert
                     | variation
                     | partials
+                    | schedule_knobs
                     | {
                         "block_sizes": block_sizes,
                         WORKSPACE_KEY: True,
@@ -330,12 +373,31 @@ class CuteSplitKWorkspaceHeuristic(AutotunerHeuristic):
                 result.append(candidate)
                 if spec.cute_split_k_atomic_epilogue_available:
                     # The reducer-free twin: the producer reduces into the
-                    # zero-filled output itself (one kernel per call).
-                    result.append(
-                        Config.from_dict(candidate.config | {ATOMIC_EPILOGUE_KEY: True})
-                    )
+                    # zero-filled output itself (one kernel per call; no
+                    # reducer to pad).
+                    result.append(Config.from_dict(reducer_free_twin(candidate.config)))
                 if maximum > 2:
                     result.append(Config.from_dict(candidate.config | {STAGES_KEY: 2}))
+                further = next(
+                    (choice for choice in PREFETCH_CHOICES if choice > prefetch), 0
+                )
+                if prefetch and maximum > 2 and further:
+                    # The plain twin of a ring short of the seeds' lookahead:
+                    # loads without a cache policy, the lookahead completed
+                    # by prefetch on a ring one stage shorter with the
+                    # prefetch a tile further, the best plain form measured
+                    # at 256x256x64 (``PREFETCH_SEED_LOOKAHEAD``), whose CTA
+                    # allocates 196780 bytes at five stages and 229548 at six.
+                    result.append(
+                        Config.from_dict(
+                            {
+                                key: value
+                                for key, value in candidate.config.items()
+                                if key != EVICT_FIRST_KEY
+                            }
+                            | {STAGES_KEY: maximum - 1, PREFETCH_KEY: further}
+                        )
+                    )
                 if len(chosen) == 2:
                     break
         return result

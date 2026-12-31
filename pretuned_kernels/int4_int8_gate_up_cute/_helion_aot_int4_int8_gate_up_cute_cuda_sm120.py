@@ -205,6 +205,7 @@ _CONFIGS_int4_int8_gate_up_cute = [
      'cute_mma_dag_lookahead': 'off',
      'cute_mma_dag_aux': 'register',
      'cute_mma_dag_persistent': 0,
+     'cute_mma_dag_ring_prefetch': 0,
      'cute_mma_dag_cluster': 1,
      'cute_mma_dag_split': 'cluster'},
     # (M, F, K, gs) = (4096, 19968, 6656, 256)
@@ -246,6 +247,7 @@ _CONFIGS_int4_int8_gate_up_cute = [
      'cute_mma_dag_lookahead': 'off',
      'cute_mma_dag_aux': 'register',
      'cute_mma_dag_persistent': 0,
+     'cute_mma_dag_ring_prefetch': 0,
      'cute_mma_dag_cluster': 1,
      'cute_mma_dag_split': 'cluster'},
     # (M, F, K, gs) = (1024, 19968, 6656, 256)
@@ -287,6 +289,7 @@ _CONFIGS_int4_int8_gate_up_cute = [
      'cute_mma_dag_lookahead': 'off',
      'cute_mma_dag_aux': 'register',
      'cute_mma_dag_persistent': 0,
+     'cute_mma_dag_ring_prefetch': 0,
      'cute_mma_dag_cluster': 1,
      'cute_mma_dag_split': 'cluster'},
 ]

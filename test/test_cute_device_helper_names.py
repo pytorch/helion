@@ -745,6 +745,7 @@ PTX_ROW_EXPORTS: dict[str, tuple[str, ...]] = {
         "ld_acquire_gpu_u32",
         "ldcg_f32",
         "lds_v4_f32",
+        "lds_volatile_s32",
         "sts_v4_f32",
     ),
     "_paged_attention_partition": (
@@ -1288,6 +1289,14 @@ PTX_ROW_FINGERPRINTS: dict[str, _Fingerprint] = {
     ),
     "lds_s32": (
         "ld.shared.s32 $0, [$1];",
+        "=r,r,~{memory}",
+        True,
+        ("i32",),
+        "i32",
+        "Int32",
+    ),
+    "lds_volatile_s32": (
+        "ld.volatile.shared.s32 $0, [$1];",
         "=r,r,~{memory}",
         True,
         ("i32",),

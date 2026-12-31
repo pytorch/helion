@@ -10,6 +10,7 @@ from ...exc import InvalidConfig
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Mapping
 
     from ...autotuner.config_spec import ConfigSpec
     from .split_k_workspace import WorkspaceGeometry
@@ -67,6 +68,60 @@ TILE_N_KEY = "cute_split_k_tile_n"
 # on 72 tiles of 256x192, sustained SM MHz 1405 / 1446.
 CLUSTER_N_KEY = "cute_split_k_cluster_n"
 CLUSTER_N_CHOICES: tuple[int, ...] = (1, 2)
+# K tiles past the one its refill requests whose source lines the producer's
+# load warp touches with ``prefetch.global.L2`` behind every refill of its K
+# loop (0: none). The ring bounds what a CTA has in flight to its stages, and
+# a 256x256 pair fits six 64-deep ones: the prefetch issues the DRAM reads of
+# the tiles past the ring, so their refills copy from L2. bf16 512 x 512 x
+# 131072 on GB300 (268 MB of operands, 16 partitions of 256x256x64, device
+# time of the call's two kernels, six processes each): five stages 66.0-67.5
+# us, with distance 3 62.9-64.1; distance 8 67.4, 16 73.2 (lines requested
+# that early are gone again); six stages 65.9-66.2, with distance 2 64.7-65.3.
+# The ring that already reaches as far gains nothing: 8 partitions of
+# 128x256x64, eight stages 67.0-67.2, with distance 2 67.4.
+# These times, and those of ``cute_split_k_reducer_spread`` and
+# ``cute_split_k_evict_first`` below, are of the 2x1 producer
+# (``cute_split_k_cluster_n=1``). A plain store's one-wave producer on
+# 256-row pairs runs 2x2 clusters where its N tiles pair (that shape's 64
+# units on GB300): there the pair of a cluster's first N tile prefetches the
+# A half the two pairs share by multicast, every CTA its own B half
+# (``split_k_workspace_codegen._prefetch_partition_tiles``).
+PREFETCH_KEY = "cute_split_k_prefetch"
+PREFETCH_CHOICES: tuple[int, ...] = (0, 1, 2, 3, 4, 6)
+# The reducer's CTAs carry a shared-memory pad that holds them to one wave's
+# density (``pdl_release.spread_pad_bytes``). The reducer launches as a
+# programmatic dependent while the producer runs, and without the pad the
+# hardware packs its CTAs (no shared memory of their own) onto the SMs the
+# producer leaves idle, where they then read every partial: 256 CTAs on the
+# 24 SMs that 64 CTA pairs leave of GB300's 152 (the same shape: 66.0-67.5
+# us, padded 63.5-63.9). Padded, the CTAs beyond the idle SMs' share start as
+# the producer's CTAs retire. A reducer grid dense enough to cover every SM
+# by its thread count alone is resident early either way and only starts
+# later under the pad, which is why this is a knob.
+REDUCER_SPREAD_KEY = "cute_split_k_reducer_spread"
+# The operands ("a", "b", "ab") whose tiles the producer's TMA loads read
+# under an L2 evict-first cache policy (``cp.async.bulk.tensor ...
+# .L2::cache_hint`` with a ``createpolicy.fractional.L2::evict_first`` word);
+# "none": plain loads. The operands of a K-heavy GEMM stream through L2 (268
+# MB for bf16 512 x 512 x 131072), every line read by the one or two tiles
+# that share it and never again. A plain load's lines displace whatever was
+# resident; under the policy the stream's own lines are the first to leave.
+# GB300, device time of the call's two kernels, that shape in 16 partitions
+# of 256x256x64. Behind the timers' L2 flush (the cache full of dirty lines):
+# six stages plain 63.0 us (five stages with prefetch 3, the best plain form:
+# 61.7), "ab" 54.7, "a" 60.8, "b" 61.9; "ab" on five stages 56.1, on four
+# 60.1. Replayed back to back without a flush: plain 53.5-56.8, "ab"
+# 50.6-51.0 (cuBLAS: 61.5-62.1 flushed, 54.4-55.2 not). bf16 1024 x 1024 x
+# 32768 flushed 49.9 -> 44.2; 256 x 256 x 65536 19.7 -> 17.5. Lines that
+# ``cute_split_k_prefetch`` brings in are not the loads' and keep their
+# priority, so a prefetch takes the gain back ("ab" on six stages with
+# distance 1: 60.7, 2: 62.9; on five with 3: 70.3). A choice by operand
+# because a tile that many units read at different times (a short M or N)
+# has to stay in L2 between them.
+EVICT_FIRST_KEY = "cute_split_k_evict_first"
+EVICT_FIRST_NONE = "none"
+EVICT_FIRST_BOTH = "ab"
+EVICT_FIRST_CHOICES: tuple[str, ...] = (EVICT_FIRST_NONE, "a", "b", EVICT_FIRST_BOTH)
 WORKSPACE_CONFIG_KEYS = frozenset(
     (
         WORKSPACE_KEY,
@@ -76,8 +131,21 @@ WORKSPACE_CONFIG_KEYS = frozenset(
         PARTIALS_KEY,
         TILE_N_KEY,
         CLUSTER_N_KEY,
+        PREFETCH_KEY,
+        REDUCER_SPREAD_KEY,
+        EVICT_FIRST_KEY,
     )
 )
+
+
+def reducer_free_twin(config: Mapping[str, object]) -> dict[str, object]:
+    """A workspace config's twin whose producer reduces into the zero-filled
+    output itself (``ATOMIC_EPILOGUE_KEY``): one kernel per call and no
+    reducer launch, so none of that launch's knobs (``REDUCER_SPREAD_KEY``).
+    The seeds and the lead seeds that name them spell the twin here."""
+    return {
+        key: value for key, value in config.items() if key != REDUCER_SPREAD_KEY
+    } | {ATOMIC_EPILOGUE_KEY: True}
 
 
 def normalize_workspace_config(
@@ -125,6 +193,9 @@ def _normalize_schedule_knobs(
             or config.get(ATOMIC_EPILOGUE_KEY, False) is not False
             or config.get(PARTIALS_KEY, PARTIALS_ACCUMULATOR) != PARTIALS_ACCUMULATOR
             or producer_knobs_requested
+            or config.get(PREFETCH_KEY, 0) != 0
+            or config.get(REDUCER_SPREAD_KEY, False) is not False
+            or config.get(EVICT_FIRST_KEY, EVICT_FIRST_NONE) != EVICT_FIRST_NONE
         ) and not fix_invalid:
             raise InvalidConfig(
                 "native split-K workspace requires a proved split-K reduction "
@@ -185,6 +256,9 @@ def _normalize_schedule_knobs(
         config.pop(PARTIALS_KEY, None)
     else:
         config[PARTIALS_KEY] = partials
+    _normalize_producer_prefetch(config, fix_invalid=fix_invalid)
+    _normalize_producer_evict_first(config, fix_invalid=fix_invalid)
+    _normalize_reducer_spread(config, fix_invalid=fix_invalid)
     if not partition_choices:
         # The atomic split-K pattern partitions through its own tunable.
         if config.get(PARTITIONS_KEY, 1) != 1 and not fix_invalid:
@@ -211,8 +285,80 @@ def _normalize_schedule_knobs(
         # "output"}, would otherwise come out as {workspace: False, partials:
         # "output"}, which strict normalization (``to_code``) rejects with
         # "cute_split_k_partials requires cute_split_k_workspace" instead of
-        # compiling the plain kernel.
+        # compiling the plain kernel. The same holds for the producer's
+        # prefetch and load policy and the reducer's pad.
         config.pop(PARTIALS_KEY, None)
+        config.pop(PREFETCH_KEY, None)
+        config.pop(REDUCER_SPREAD_KEY, None)
+        config.pop(EVICT_FIRST_KEY, None)
+
+
+def _normalize_producer_prefetch(
+    config: dict[str, object], *, fix_invalid: bool
+) -> None:
+    """``cute_split_k_prefetch`` belongs to the workspace schedule's producer
+    and is absent at its default, so a config without the knob is the config
+    it always was."""
+    prefetch = config.get(PREFETCH_KEY, 0)
+    if type(prefetch) is not int or prefetch not in PREFETCH_CHOICES:
+        if not fix_invalid:
+            raise InvalidConfig(
+                f"{PREFETCH_KEY} must be one of {PREFETCH_CHOICES}, got {prefetch!r}"
+            )
+        prefetch = 0
+    if prefetch and not config[WORKSPACE_KEY]:
+        # (inert on the plain kernel, as the other schedule knobs are)
+        if not fix_invalid:
+            raise InvalidConfig(f"{PREFETCH_KEY} requires {WORKSPACE_KEY}")
+        prefetch = 0
+    if prefetch:
+        config[PREFETCH_KEY] = prefetch
+    else:
+        config.pop(PREFETCH_KEY, None)
+
+
+def _normalize_producer_evict_first(
+    config: dict[str, object], *, fix_invalid: bool
+) -> None:
+    """``cute_split_k_evict_first`` belongs to the workspace schedule's
+    producer and is absent at its default, as its prefetch is."""
+    evict = config.get(EVICT_FIRST_KEY, EVICT_FIRST_NONE)
+    if evict not in EVICT_FIRST_CHOICES:
+        if not fix_invalid:
+            raise InvalidConfig(
+                f"{EVICT_FIRST_KEY} must be one of {EVICT_FIRST_CHOICES}, got {evict!r}"
+            )
+        evict = EVICT_FIRST_NONE
+    if evict != EVICT_FIRST_NONE and not config[WORKSPACE_KEY]:
+        if not fix_invalid:
+            raise InvalidConfig(f"{EVICT_FIRST_KEY} requires {WORKSPACE_KEY}")
+        evict = EVICT_FIRST_NONE
+    if evict != EVICT_FIRST_NONE:
+        config[EVICT_FIRST_KEY] = evict
+    else:
+        config.pop(EVICT_FIRST_KEY, None)
+
+
+def _normalize_reducer_spread(config: dict[str, object], *, fix_invalid: bool) -> None:
+    """``cute_split_k_reducer_spread`` belongs to the schedule's reducer
+    launch: there is none on the plain kernel or under the atomic epilogue.
+    Absent at its default."""
+    spread = config.get(REDUCER_SPREAD_KEY, False)
+    if type(spread) is not bool:
+        if not fix_invalid:
+            raise InvalidConfig(f"{REDUCER_SPREAD_KEY} must be a boolean")
+        spread = False
+    if spread and (not config[WORKSPACE_KEY] or config.get(ATOMIC_EPILOGUE_KEY)):
+        if not fix_invalid:
+            raise InvalidConfig(
+                f"{REDUCER_SPREAD_KEY} requires {WORKSPACE_KEY} and its reducer "
+                f"launch ({ATOMIC_EPILOGUE_KEY}=False)"
+            )
+        spread = False
+    if spread:
+        config[REDUCER_SPREAD_KEY] = True
+    else:
+        config.pop(REDUCER_SPREAD_KEY, None)
 
 
 def _normalize_tile_n(
@@ -320,6 +466,9 @@ def repair_workspace_geometry(
         if config.get(ATOMIC_EPILOGUE_KEY):
             config[ATOMIC_EPILOGUE_KEY] = False
         config.pop(PARTIALS_KEY, None)
+        config.pop(PREFETCH_KEY, None)
+        config.pop(REDUCER_SPREAD_KEY, None)
+        config.pop(EVICT_FIRST_KEY, None)
         return
     stages = config.get(STAGES_KEY, 2)
     if type(stages) is int and stages > maximum:
@@ -355,7 +504,10 @@ def workspace_search_fields(config_spec: ConfigSpec) -> dict[str, ConfigSpecFrag
     (16-bit partials) when a plain store's 16-bit output may take them
     (``split_k_workspace.partials_admissible``); ``cute_split_k_tile_n``
     when a plain store's producer may run an aligned width
-    (``split_k_workspace.workspace_tile_n_choices``). The producer's cluster
+    (``split_k_workspace.workspace_tile_n_choices``); ``cute_split_k_prefetch``
+    (the producer's L2 prefetch distance), ``cute_split_k_evict_first`` (the
+    operands its loads read evict-first) and ``cute_split_k_reducer_spread``
+    (the reducer's one-wave pad) with every schedule. The producer's cluster
     (``cute_split_k_cluster_n``) is the schedule's choice, not searched."""
     if not config_spec.cute_split_k_workspace_available:
         return {}
@@ -373,4 +525,7 @@ def workspace_search_fields(config_spec: ConfigSpec) -> dict[str, ConfigSpecFrag
         fields[PARTIALS_KEY] = EnumFragment(PARTIALS_CHOICES)
     if widths := workspace_tile_n_choices_of(config_spec):
         fields[TILE_N_KEY] = EnumFragment((0, *widths))
+    fields[PREFETCH_KEY] = EnumFragment(PREFETCH_CHOICES)
+    fields[REDUCER_SPREAD_KEY] = EnumFragment((False, True))
+    fields[EVICT_FIRST_KEY] = EnumFragment(EVICT_FIRST_CHOICES)
     return fields

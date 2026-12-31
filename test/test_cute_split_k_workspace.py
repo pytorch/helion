@@ -30,6 +30,7 @@ from helion._compiler.cute.autotune.heuristics.cute_split_k_workspace import (
 )
 from helion._compiler.cute.compile_options import TCGEN05_PERSISTENT_PTXAS_OPTIONS
 from helion._compiler.cute.pdl_release import generic_release_rendered
+from helion._compiler.cute.pdl_release import spread_pad_bytes
 from helion._compiler.cute.split_k_workspace import analyze_split_k_workspace
 from helion._compiler.cute.split_k_workspace import atomic_epilogue_geometry
 from helion._compiler.cute.split_k_workspace import plain_store_chunk
@@ -37,11 +38,15 @@ from helion._compiler.cute.split_k_workspace import workspace_modeled_cost
 from helion._compiler.cute.split_k_workspace import workspace_schedule
 from helion._compiler.cute.split_k_workspace_codegen import REDUCER_GROUP
 from helion._compiler.cute.split_k_workspace_codegen import REDUCER_THREADS
+from helion._compiler.cute.split_k_workspace_codegen import _prefetch_operand_lines
+from helion._compiler.cute.split_k_workspace_codegen import _reducer_grid
 from helion._compiler.cute.split_k_workspace_codegen import _reducer_source
 from helion._compiler.cute.split_k_workspace_codegen import (
     _rewrite_producer_for_atomic_epilogue,
 )
 from helion._compiler.cute.split_k_workspace_config import CLUSTER_N_KEY
+from helion._compiler.cute.split_k_workspace_config import EVICT_FIRST_CHOICES
+from helion._compiler.cute.split_k_workspace_config import PREFETCH_CHOICES
 from helion._compiler.cute.split_k_workspace_config import TILE_N_KEY
 from helion._compiler.cute.split_k_workspace_config import repair_workspace_geometry
 from helion._compiler.cute.state import cute_env_state
@@ -1955,6 +1960,468 @@ def test_reducer_launches_as_a_programmatic_dependent() -> None:
     assert reducer.index("griddepcontrol_wait()") < reducer.index("cute.copy(load_atom")
 
 
+def _prefetch_calls(producer: str, operand: str) -> list[str]:
+    return [
+        line.strip()
+        for line in producer.splitlines()
+        if f"prefetch_global_l2({operand}.iterator" in line
+    ]
+
+
+def test_producer_prefetch_touches_the_tile_past_the_refill() -> None:
+    # fp16 128 x 2048 x 128 in four partitions of 512 (eight K tiles of 64 on
+    # a two-stage ring): behind each refill the load warp prefetches the K
+    # tile three past it, the half of each operand tile its CTA loads.
+    bound = _bind(_partitioned_matmul, _args())
+    plain, _reducer = _embedded_sources(bound.to_code(_config()))
+    assert "prefetch_global_l2" not in plain
+    source = bound.to_code(_config(cute_split_k_prefetch=3))
+    assert "'prefetch': 3" in source
+    producer, reducer = _embedded_sources(source)
+    assert "prefetch_global_l2" not in reducer
+    assert "import helion._compiler.cute.device.ptx as _helion_split_k_ptx" in producer
+    lines = producer.splitlines()
+    (start,) = [i for i, line in enumerate(lines) if "_helion_split_k_pf_k = " in line]
+    # The tile three past the refill's (the ring's two stages ahead of the
+    # K loop's tile), inside the partition.
+    assert lines[start].strip() == (
+        "_helion_split_k_pf_k = (tcgen05_tma_k_tile + cutlass.Int32(2) + "
+        "cutlass.Int32(3)) * cutlass.Int32(64)"
+    )
+    assert lines[start + 1].strip() == "if _helion_split_k_pf_k < cutlass.Int32(512):"
+    # It follows the refill it belongs to, in the refill's branch.
+    refill = lines[start - 1]
+    assert refill.strip() == "tcgen05_ab_producer_state.advance()"
+    assert len(refill) - len(refill.lstrip()) == len(lines[start]) - len(
+        lines[start].lstrip()
+    )
+    # A CTA of the pair loads 64 rows of the 128-row A tile, 128 bytes each:
+    # lane l the rows l and l + 32; a row is 2048 elements from the next and
+    # a partition 512.
+    a_calls = _prefetch_calls(producer, "a")
+    assert len(a_calls) == 2
+    assert all(
+        "cutlass.Int64(cutlass.Int32(indices_0)) * 512 + " in call
+        and "+ cutlass.Int64(_helion_split_k_pf_half) * 64) * 2048 + "
+        "cutlass.Int64(_helion_split_k_pf_k) * 1 + "
+        in call
+        for call in a_calls
+    )
+    assert a_calls[0].endswith("cutlass.Int64(_helion_split_k_pf_lane) * 2048))")
+    assert a_calls[1].endswith("cutlass.Int64(_helion_split_k_pf_lane + 32) * 2048))")
+    # ... and 64 of the B tile's 128 columns over its 64 K rows.
+    b_calls = _prefetch_calls(producer, "b")
+    assert len(b_calls) == 2
+    assert all(
+        "cutlass.Int64(cutlass.Int32(indices_0)) * 65536 + "
+        "cutlass.Int64(_helion_split_k_pf_k) * 128 + "
+        in call
+        and "+ cutlass.Int64(_helion_split_k_pf_half) * 64) * 1 + " in call
+        for call in b_calls
+    )
+    assert b_calls[1].endswith("cutlass.Int64(_helion_split_k_pf_lane + 32) * 128))")
+    # The generated module compiles as Python.
+    ast.parse(producer)
+
+
+@pytest.mark.parametrize(
+    "a_major,b_major,a_run,b_run",
+    [
+        # A [M, K] row-major: one run per row; M-major: one per K index.
+        ("k", "n", "cutlass.Int64(_helion_split_k_pf_lane + 32) * 4096))", None),
+        ("m", "k", "cutlass.Int64(_helion_split_k_pf_lane + 32) * 256))", None),
+    ],
+)
+def test_producer_prefetch_follows_each_operand_contiguous_axis(
+    a_major: str, b_major: str, a_run: str, b_run: None
+) -> None:
+    a, b, out = _major_args(256, 4096, 256, a_major, b_major)
+    bound = _bind(_plain_store_into_out0, (a, b, out))
+    producer, _reducer = _embedded_sources(
+        bound.to_code(
+            helion.Config(
+                block_sizes=[128, 128, 64],
+                cute_split_k_workspace=True,
+                cute_split_k_partitions=2,
+                cute_split_k_stages=4,
+                cute_split_k_prefetch=2,
+            )
+        )
+    )
+    a_calls = _prefetch_calls(producer, "a")
+    b_calls = _prefetch_calls(producer, "b")
+    # 64 runs of 128 bytes of either operand's half tile, on either major:
+    # two a thread.
+    assert len(a_calls) == len(b_calls) == 2
+    assert a_calls[1].endswith(a_run)
+    partition = 2048 * a.stride(1)
+    assert all(
+        f"cutlass.Int64(cutlass.Int32(indices_0)) * {partition} + " in call
+        for call in a_calls
+    )
+    assert all(
+        f"* {b.stride(0)} + " in call and f") * {b.stride(1)} + " in call
+        for call in b_calls
+    )
+    assert b_calls[1].endswith(
+        f"cutlass.Int64(_helion_split_k_pf_lane + 32) * {max(b.stride())}))"
+    )
+
+
+def test_producer_prefetch_stays_inside_k_past_a_tail() -> None:
+    # K = 8008 in four partitions of 2048: the last one runs 184 columns past
+    # K, and no prefetch may name a tile that leaves the operand.
+    a, b, out = _major_args(256, 8008, 256, "k", "n")
+    bound = _bind(_plain_store_into_out0, (a, b, out))
+    producer, _reducer = _embedded_sources(
+        bound.to_code(
+            helion.Config(
+                block_sizes=[128, 128, 64],
+                cute_split_k_workspace=True,
+                cute_split_k_partitions=4,
+                cute_split_k_stages=4,
+                cute_split_k_prefetch=4,
+            )
+        )
+    )
+    assert (
+        "if _helion_split_k_pf_k < cutlass.Int32(2048) and cutlass.Int32("
+        "cutlass.Int32(indices_0)) * cutlass.Int32(2048) + _helion_split_k_pf_k + "
+        "cutlass.Int32(64) <= cutlass.Int32(8008):"
+    ) in producer
+    # The K-offset rewrite of the loads is unchanged beside it.
+    for tensor in ("tma_tensor_a", "tma_tensor_b"):
+        assert (
+            f"cute.domain_offset((0, cutlass.Int32(indices_0) * 2048, 0), {tensor})"
+            in producer
+        )
+    assert len(_prefetch_calls(producer, "a")) == 2
+
+
+def test_prefetch_operand_lines() -> None:
+    # 128 rows of 64 bf16 elements, rows 131072 elements apart: four rows a
+    # thread, one 128-byte line each.
+    lines = _prefetch_operand_lines("a", "base", ((128, 131072), (64, 1)), 2)
+    assert lines is not None and len(lines) == 4
+    assert lines[3] == (
+        "_helion_split_k_ptx.prefetch_global_l2(a.iterator + (base + "
+        "cutlass.Int64(_helion_split_k_pf_lane + 96) * 131072))"
+    )
+    # 64 K rows of 128 columns (256 bytes): two rows a thread, two lines each,
+    # the second 64 elements on.
+    lines = _prefetch_operand_lines("b", "base", ((64, 512), (128, 1)), 2)
+    assert lines is not None and len(lines) == 4
+    assert lines[1].endswith("cutlass.Int64(_helion_split_k_pf_lane) * 512 + 64))")
+    # 48 runs: lanes 16 to 31 have no second run.
+    lines = _prefetch_operand_lines("b", "base", ((48, 512), (64, 1)), 2)
+    assert lines is not None
+    assert lines[1] == "if _helion_split_k_pf_lane + 32 < 48:"
+    assert lines[2].startswith("    _helion_split_k_ptx.prefetch_global_l2(")
+    # No contiguous axis, or more lines a thread than a refill should issue:
+    # the tile keeps to its TMA.
+    assert _prefetch_operand_lines("a", "base", ((128, 262144), (64, 2)), 2) is None
+    assert _prefetch_operand_lines("a", "base", ((128, 8192), (2048, 1)), 2) is None
+
+
+def test_reducer_spread_pads_the_reducer_to_one_wave() -> None:
+    # bf16 512 x 512 x 8192: 65536 output vectors on 256 reducer CTAs, two a
+    # SM on 152 SMs. The pad is the footprint at which a third no longer fits.
+    with patch_target_facts(num_sm=152):
+        bound = _bind(
+            _partitioned_matmul, _args((512, 8192, 512), dtype=torch.bfloat16)
+        )
+        config = _config(block_sizes=[256, 256, 64], cute_split_k_stages=5)
+        _producer, plain = _embedded_sources(bound.to_code(config))
+        source = bound.to_code(
+            helion.Config.from_dict(
+                config.config | {"cute_split_k_reducer_spread": True}
+            )
+        )
+    assert "pdl_spread" not in plain
+    producer, reducer = _embedded_sources(source)
+    assert "pdl_spread" not in producer
+    assert _reducer_grid(512 * 512) == 256
+    pad = spread_pad_bytes(256, 152, 0, 0)
+    assert pad is not None and 3 * (pad + 1024) > 233472 >= 2 * (pad + 1024)
+    assert f"'reducer_spread_pad': {pad}" in source
+    lines = [line.strip() for line in reducer.splitlines()]
+    assert (
+        "from helion._compiler.cute._pdl_spread_runtime import "
+        "keep_smem_live as _helion_pdl_spread_keep"
+    ) in lines
+    wait = lines.index("cute.arch.griddepcontrol_wait()")
+    assert lines[wait + 1 : wait + 3] == [
+        f"pdl_spread_pad = cute.arch.alloc_smem(cutlass.Uint8, {pad}, alignment=128)",
+        "_helion_pdl_spread_keep(pdl_spread_pad.toint())",
+    ]
+    # The reducer is otherwise the same kernel.
+    assert [line for line in lines if "pdl_spread" not in line] == [
+        line.strip() for line in plain.splitlines()
+    ]
+
+
+def _policy_loads(producer: str, atom: str) -> tuple[int, int]:
+    """(TMA loads of ``atom``, how many of them carry the evict-first word)."""
+    loads = [
+        line for line in producer.splitlines() if f"cute.copy({atom}, " in line.strip()
+    ]
+    hinted = [
+        line for line in loads if "cache_policy=_helion_split_k_l2_first)" in line
+    ]
+    return len(loads), len(hinted)
+
+
+@pytest.mark.parametrize("operands", ["a", "b", "ab"])
+def test_producer_reads_the_named_operands_evict_first(operands: str) -> None:
+    # fp16 128 x 2048 x 128 in four partitions on a two-stage ring: the two
+    # fills of the ring and the K loop's refill, of each operand.
+    bound = _bind(_partitioned_matmul, _args())
+    plain_source = bound.to_code(_config())
+    plain, _reducer = _embedded_sources(plain_source)
+    assert "cache_policy" not in plain and "'evict_first'" not in plain_source
+    assert _policy_loads(plain, "tma_atom_a") == (3, 0)
+    source = bound.to_code(_config(cute_split_k_evict_first=operands))
+    assert f"'evict_first': '{operands}'" in source
+    producer, reducer = _embedded_sources(source)
+    assert "cache_policy" not in reducer
+    for operand in "ab":
+        hinted = 3 if operand in operands else 0
+        assert _policy_loads(producer, f"tma_atom_{operand}") == (3, hinted)
+    # One policy word, made at the kernel's entry.
+    lines = [line.strip() for line in producer.splitlines()]
+    word = "_helion_split_k_l2_first = _helion_split_k_ptx.l2_policy_evict_first()"
+    assert lines.count(word) == 1
+    assert lines[lines.index(word) - 1].startswith(
+        "def _helion__native_partition_gemm("
+    )
+    assert (
+        lines.count("import helion._compiler.cute.device.ptx as _helion_split_k_ptx")
+        == 1
+    )
+    # Nothing else changes: without the hint the producer is the plain one.
+    stripped = producer.replace(", cache_policy=_helion_split_k_l2_first", "")
+    assert [
+        line
+        for line in stripped.splitlines()
+        if line.strip() != word and "_helion_split_k_ptx" not in line
+    ] == plain.splitlines()
+    ast.parse(producer)
+
+
+def test_producer_evict_first_shares_the_prefetch_helpers() -> None:
+    # With a prefetch the producer binds the PTX helpers once, and the
+    # atomic epilogue's producer takes the policy as the reducer form's does.
+    bound = _bind(_partitioned_matmul, _args(dtype=torch.bfloat16))
+    for knobs in (
+        {"cute_split_k_prefetch": 2},
+        {"cute_split_k_atomic_epilogue": True},
+    ):
+        producer = _embedded_sources(
+            bound.to_code(_config(cute_split_k_evict_first="ab", **knobs))
+        )[0]
+        assert (
+            producer.count(
+                "import helion._compiler.cute.device.ptx as _helion_split_k_ptx"
+            )
+            == 1
+        )
+        assert _policy_loads(producer, "tma_atom_a") == (3, 3)
+        assert _policy_loads(producer, "tma_atom_b") == (3, 3)
+    assert len(_prefetch_calls(producer, "a")) == 0
+
+
+def test_producer_hints_follow_the_aligned_width_and_the_2x2_cluster() -> None:
+    # bf16 2304 x 768 x 25344 with MN-major operands on 256x192 pairs in two
+    # partitions (``cute_split_k_tile_n=192``): the one-wave producer pairs
+    # its N tiles in 2x2 clusters, ``cute_split_k_cluster_n=1`` keeps the 2x1
+    # pair. The prefetch reads the producer's physical tile, 96 of the 192
+    # columns of B a CTA. In the cluster the two pairs share each A stage by
+    # multicast, so the pair of its first N tile (ranks 0 and 1) asks for the
+    # A half once for both; every CTA asks for its own B half. The policy
+    # rides every load of either producer.
+    knobs = {
+        TILE_N_KEY: 192,
+        "cute_split_k_stages": 5,
+        "cute_split_k_prefetch": 3,
+        "cute_split_k_evict_first": "ab",
+    }
+    with patch_target_facts(GB300):
+        bound = _few_tile_bound()
+        clustered, paired = (
+            _embedded_sources(
+                bound.to_code(
+                    helion.Config.from_dict(_FEW_TILE_WORKSPACE | knobs | cluster)
+                )
+            )[0]
+            for cluster in ({}, {CLUSTER_N_KEY: 1})
+        )
+    assert "_helion_cute_cluster_shape = (2, 2, 1)" in clustered
+    assert "_helion_cute_cluster_shape = (2, 1, 1)" in paired
+    first_pair = (
+        "if cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())"
+        " < cutlass.Int32(2):"
+    )
+    for producer, guards in ((clustered, 1), (paired, 0)):
+        lines = producer.splitlines()
+        assert [line.strip() for line in lines].count(first_pair) == guards
+        a_calls, b_calls = (
+            [
+                index
+                for index, line in enumerate(lines)
+                if f"prefetch_global_l2({operand}.iterator" in line
+            ]
+            for operand in "ab"
+        )
+        # Either operand's half tile is 64 K runs of two 128-byte lines (128
+        # rows of the M-major A, 96 columns of the N-major B): two runs a
+        # thread.
+        assert len(a_calls) == len(b_calls) == 4
+        assert all(
+            ") * 192 + cutlass.Int64(_helion_split_k_pf_half) * 96) * 1 + "
+            in lines[index]
+            for index in b_calls
+        )
+        assert all(
+            ") * 256 + cutlass.Int64(_helion_split_k_pf_half) * 128) * 1 + "
+            in lines[index]
+            for index in a_calls
+        )
+        indents = [len(line) - len(line.lstrip()) for line in lines]
+        b_indent = indents[b_calls[0]]
+        assert {indents[index] for index in b_calls} == {b_indent}
+        assert {indents[index] for index in a_calls} == {b_indent + 4 * guards}
+        if guards:
+            assert lines[a_calls[0] - 1].strip() == first_pair
+            assert indents[a_calls[0] - 1] == b_indent
+        # The ring's five fills and the K loop's refill, of each operand.
+        assert _policy_loads(producer, "tma_atom_a") == (6, 6)
+        assert _policy_loads(producer, "tma_atom_b") == (6, 6)
+        ast.parse(producer)
+
+
+def test_schedule_knobs_belong_to_the_schedule_and_its_launches() -> None:
+    # (a bfloat16 output is kept in its dtype, so the atomic epilogue is
+    # offered beside the reducer)
+    bound = _bind(_partitioned_matmul, _args(dtype=torch.bfloat16))
+    spec = bound.config_spec
+    assert spec.cute_split_k_atomic_epilogue_available
+    # The knobs are absent at their defaults.
+    plain = _config(
+        cute_split_k_prefetch=0,
+        cute_split_k_reducer_spread=False,
+        cute_split_k_evict_first="none",
+    ).config
+    spec.normalize(plain, _fix_invalid=False)
+    assert "cute_split_k_prefetch" not in plain
+    assert "cute_split_k_reducer_spread" not in plain
+    assert "cute_split_k_evict_first" not in plain
+    kept = _config(
+        cute_split_k_prefetch=3,
+        cute_split_k_reducer_spread=True,
+        cute_split_k_evict_first="ab",
+    ).config
+    spec.normalize(kept, _fix_invalid=False)
+    assert kept["cute_split_k_prefetch"] == 3
+    assert kept["cute_split_k_reducer_spread"] is True
+    assert kept["cute_split_k_evict_first"] == "ab"
+    # Inert without the workspace schedule: strict validation says so, the
+    # search's repair drops them.
+    for knob, value in (
+        ("cute_split_k_prefetch", 2),
+        ("cute_split_k_reducer_spread", True),
+        ("cute_split_k_evict_first", "a"),
+    ):
+        off = _config(cute_split_k_workspace=False, **{knob: value}).config
+        with pytest.raises(InvalidConfig, match=knob):
+            spec.normalize(dict(off), _fix_invalid=False)
+        spec.normalize(off, _fix_invalid=True)
+        assert knob not in off
+    # A distance outside the searched ones, an operand set that is none of
+    # the producer's, and a pad without a reducer.
+    assert 5 not in PREFETCH_CHOICES
+    with pytest.raises(InvalidConfig, match="cute_split_k_prefetch must be one of"):
+        spec.normalize(_config(cute_split_k_prefetch=5).config, _fix_invalid=False)
+    assert EVICT_FIRST_CHOICES == ("none", "a", "b", "ab")
+    unknown = _config(cute_split_k_evict_first="first").config
+    with pytest.raises(InvalidConfig, match="cute_split_k_evict_first must be one of"):
+        spec.normalize(dict(unknown), _fix_invalid=False)
+    spec.normalize(unknown, _fix_invalid=True)
+    assert "cute_split_k_evict_first" not in unknown
+    with bound.env:
+        field = spec._flat_fields()["cute_split_k_evict_first"]
+    assert field.choices == EVICT_FIRST_CHOICES
+    padded_atomic = _config(
+        cute_split_k_atomic_epilogue=True, cute_split_k_reducer_spread=True
+    ).config
+    with pytest.raises(InvalidConfig, match="cute_split_k_reducer_spread requires"):
+        spec.normalize(dict(padded_atomic), _fix_invalid=False)
+    spec.normalize(padded_atomic, _fix_invalid=True)
+    assert "cute_split_k_reducer_spread" not in padded_atomic
+    assert padded_atomic["cute_split_k_atomic_epilogue"] is True
+    # The atomic epilogue's producer prefetches like the reducer form's.
+    producer = _embedded_sources(
+        bound.to_code(
+            _config(cute_split_k_atomic_epilogue=True, cute_split_k_prefetch=2)
+        )
+    )[0]
+    assert len(_prefetch_calls(producer, "a")) == 2
+
+
+def test_workspace_seeds_pad_the_reducer_and_stream_or_prefetch() -> None:
+    # bf16 512 x 512 x 131072 on GB300's 152 SMs: every seed with a reducer
+    # carries its one-wave pad. A geometry's seeds read both operands
+    # evict-first on its deepest ring and on two stages, without a prefetch;
+    # where that ring is short of the seeds' 512-element lookahead (the
+    # 256x256 pair: six 64-deep stages, three 128-deep ones) a plain twin
+    # prefetches instead, on a ring one stage shorter with the prefetch a
+    # tile further; deeper rings (128x256x64: eight stages) have none.
+    with patch_target_facts(num_sm=152):
+        bound = _bind(
+            helion.kernel(
+                matmul_split_k.fn,
+                backend="cute",
+                static_shapes=True,
+                autotune_effort="none",
+            ),
+            _args((512, 131072, 512), dtype=torch.bfloat16),
+        )
+        with bound.env:
+            seeds = [
+                config.config
+                for _flat, config in ConfigGeneration(
+                    bound.config_spec
+                ).seed_flat_config_pairs()
+                if config.config.get("cute_split_k_workspace")
+            ]
+    assert seeds
+    for seed in seeds:
+        atomic = seed.get("cute_split_k_atomic_epilogue", False)
+        assert seed.get("cute_split_k_reducer_spread", False) is (not atomic)
+
+    def forms(tile: list[int], split: int) -> set[tuple[int, int, str]]:
+        return {
+            (
+                seed["cute_split_k_stages"],
+                seed.get("cute_split_k_prefetch", 0),
+                seed.get("cute_split_k_evict_first", "none"),
+            )
+            for seed in seeds
+            if seed["block_sizes"] == tile
+            and seed["split_k"] == split
+            and not seed.get("cute_split_k_atomic_epilogue", False)
+        }
+
+    assert forms([256, 256, 64], 16) == {(6, 0, "ab"), (2, 0, "ab"), (5, 3, "none")}
+    assert forms([256, 256, 128], 16) == {(3, 0, "ab"), (2, 0, "ab"), (2, 2, "none")}
+    assert forms([128, 256, 64], 8) == {(8, 0, "ab"), (2, 0, "ab")}
+    # The atomic twins take the first seed's loads.
+    assert {
+        seed.get("cute_split_k_evict_first", "none")
+        for seed in seeds
+        if seed.get("cute_split_k_atomic_epilogue", False)
+    } == {"ab"}
+
+
 @pytest.mark.parametrize(
     "arguments,expected",
     (
@@ -2392,6 +2859,8 @@ class WorkspaceCase:
     # ``cute_split_k_cluster_n``; 0 leaves either to the schedule).
     tile_n: int = 0
     cluster_n: int = 0
+    # Further config knobs of the schedule.
+    knobs: tuple[tuple[str, object], ...] = ()
 
 
 WORKSPACE_CASES = (
@@ -2557,6 +3026,117 @@ WORKSPACE_CASES = (
             ("multi-wave", (2048, 4096, 768), 4, 2),
         )
     ),
+    # The producer's L2 prefetch and the reducer's one-wave pad change no
+    # value: a CTA pair's 256x256 tiles, operands of the other major behind
+    # an unaligned base, and partitions that run past K.
+    WorkspaceCase(
+        "pair-prefetch-spread-bf16",
+        (512, 8192, 512),
+        (256, 256, 64),
+        "split_k",
+        4,
+        5,
+        dtype=torch.bfloat16,
+        knobs=(("cute_split_k_prefetch", 3), ("cute_split_k_reducer_spread", True)),
+    ),
+    WorkspaceCase(
+        "argument-mk-prefetch-spread-bf16",
+        (256, 8192, 256),
+        (128, 128, 64),
+        "cute_split_k_partitions",
+        4,
+        4,
+        kind="argument",
+        dtype=torch.bfloat16,
+        padding=8,
+        a_major="m",
+        b_major="k",
+        knobs=(("cute_split_k_prefetch", 2), ("cute_split_k_reducer_spread", True)),
+    ),
+    WorkspaceCase(
+        "argument-k-tail-prefetch-bf16",
+        (256, 8008, 256),
+        (128, 128, 64),
+        "cute_split_k_partitions",
+        4,
+        4,
+        kind="argument",
+        dtype=torch.bfloat16,
+        padding=8,
+        knobs=(("cute_split_k_prefetch", 6), ("cute_split_k_reducer_spread", True)),
+    ),
+    # The loads' evict-first policy changes no value either: both operands
+    # of a CTA pair's 256x256 tiles, one operand of column-major ones behind
+    # an unaligned base, and partitions that run past K (the loads zero-fill).
+    WorkspaceCase(
+        "pair-evict-first-bf16",
+        (512, 8192, 512),
+        (256, 256, 64),
+        "split_k",
+        4,
+        6,
+        dtype=torch.bfloat16,
+        knobs=(
+            ("cute_split_k_evict_first", "ab"),
+            ("cute_split_k_reducer_spread", True),
+        ),
+    ),
+    WorkspaceCase(
+        "argument-mk-evict-first-a-bf16",
+        (256, 8192, 256),
+        (128, 128, 64),
+        "cute_split_k_partitions",
+        4,
+        4,
+        kind="argument",
+        dtype=torch.bfloat16,
+        padding=8,
+        a_major="m",
+        b_major="k",
+        knobs=(("cute_split_k_evict_first", "a"),),
+    ),
+    WorkspaceCase(
+        "argument-k-tail-evict-first-bf16",
+        (256, 8008, 256),
+        (128, 128, 64),
+        "cute_split_k_partitions",
+        4,
+        4,
+        kind="argument",
+        dtype=torch.bfloat16,
+        padding=8,
+        knobs=(("cute_split_k_evict_first", "ab"), ("cute_split_k_prefetch", 2)),
+    ),
+    # Both hints on the producers that pair their N tiles in 2x2 clusters,
+    # where the pair of a cluster's first N tile prefetches the A half the two
+    # pairs share: the 256x256 pairs over a K tail, and the aligned-N
+    # producer's 256x192 pairs (96 columns of the N-major B a CTA).
+    WorkspaceCase(
+        "argument-k-tail-2x2-prefetch-evict-first-bf16",
+        (512, 8008, 512),
+        (256, 256, 64),
+        "cute_split_k_partitions",
+        4,
+        4,
+        kind="argument",
+        dtype=torch.bfloat16,
+        padding=8,
+        knobs=(("cute_split_k_prefetch", 2), ("cute_split_k_evict_first", "ab")),
+    ),
+    WorkspaceCase(
+        "argument-aligned-n-one-wave-prefetch-evict-first-bf16",
+        (512, 4096, 384),
+        (256, 256, 64),
+        "cute_split_k_partitions",
+        2,
+        6,
+        kind="argument",
+        dtype=torch.bfloat16,
+        a_major="m",
+        b_major="n",
+        tile_n=192,
+        knobs=(("cute_split_k_prefetch", 2), ("cute_split_k_evict_first", "b")),
+    ),
     WorkspaceCase(
         "direct-three-partitions",
         (128, 192, 128),
@@ -2634,6 +3214,7 @@ def workspace_case(case: WorkspaceCase, device: str):
             **({TILE_N_KEY: case.tile_n} if case.tile_n else {}),
             **({CLUSTER_N_KEY: case.cluster_n} if case.cluster_n else {}),
         }
+        | dict(case.knobs)
     )
     return kernel._bind_isolated(arguments), config, arguments, (a, b, bias)
 

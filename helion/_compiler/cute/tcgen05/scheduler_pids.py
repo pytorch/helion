@@ -3961,14 +3961,19 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         sizes (the grouped consumers' and the group-search scheduler warp's)."""
         grouped = plan.grouped
         assert grouped is not None
-        cluster_bn = (
-            plan.bn * plan.cluster_n if plan.accumulator_view == "mn" else plan.bn
+        # The cluster's tile: its pairs side by side along N, or, for an
+        # N,M worklist, along the physical M axis its output columns lie on
+        # (``cute_mma._tcgen05_physical_cluster_shape``).
+        cluster_bm, cluster_bn = (
+            (plan.bm, plan.bn * plan.cluster_n)
+            if plan.accumulator_view == "mn"
+            else (plan.bm * plan.cluster_n, plan.bn)
         )
         return (
             "cutlass.utils.StaticPersistentGroupTileScheduler.create("
             f"{grouped.sched_params}, cute.arch.block_idx(), "
             f"{self._tcgen05_grouped_scheduler_grid_expr()}, "
-            f"({plan.bm}, {cluster_bn}, {plan.bk}), "
+            f"({cluster_bm}, {cluster_bn}, {plan.bk}), "
             "cutlass.utils.create_initial_search_state(), "
             f"{grouped.count}, {grouped.problem_sizes})"
         )
@@ -5121,10 +5126,23 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                     f"cutlass.Int32({source_tile_m})"
                 )
             )
+            # The scheduler's unit along the output columns: one column tile,
+            # or the two that a 4-CTA cluster's pairs take.  The pairs share
+            # their source-row tile, whose packed rows they multicast, so the
+            # raster moves whole units and each pair keeps its column lane.
+            lanes = plan.cluster_n
+            if lanes > 1:
+                source_n_tiles_expr = f"{source_n_tiles_expr} // cutlass.Int32({lanes})"
             tile_count_stmts = [
                 statement_from_string(f"{source_n_tiles_var} = {source_n_tiles_expr}"),
                 statement_from_string(f"{source_m_tiles_var} = {source_m_tiles_expr}"),
             ]
+            unit_n = (
+                cta_tile_idx_n_var
+                if lanes == 1
+                else f"({cta_tile_idx_n_var} // cutlass.Int32({lanes}))"
+            )
+            unit_n_slow = f"{source_m_fast_linear_var} // {source_m_tiles_var}"
             return [
                 *tile_count_stmts,
                 create(
@@ -5142,7 +5160,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                         statement_from_string(
                             f"{source_m_fast_linear_var} = "
                             f"{cta_tile_idx_m_var} * {source_n_tiles_var} + "
-                            f"{cta_tile_idx_n_var}"
+                            f"{unit_n}"
                         ),
                         statement_from_string(
                             f"{cta_tile_idx_m_var} = "
@@ -5150,7 +5168,12 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                         ),
                         statement_from_string(
                             f"{cta_tile_idx_n_var} = "
-                            f"{source_m_fast_linear_var} // {source_m_tiles_var}"
+                            + (
+                                unit_n_slow
+                                if lanes == 1
+                                else f"({unit_n_slow}) * cutlass.Int32({lanes}) + "
+                                f"{cta_tile_idx_n_var} % cutlass.Int32({lanes})"
+                            )
                         ),
                     ],
                     orelse=[],

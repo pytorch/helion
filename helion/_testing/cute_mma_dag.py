@@ -232,6 +232,23 @@ def _ordinary_gemm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def causal_full_slice_gemm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """A GEMM whose K loop's bound follows the row tile (a trip count per
+    CTA) and whose output columns are one full slice, the axis a
+    thread-block cluster or the fixup grid splits."""
+    m, k = a.size()
+    n = hl.specialize(b.size(1))
+    block_m = hl.register_block_size(m)
+    block_k = hl.register_block_size(64, 64)
+    out = torch.empty([m, n], dtype=a.dtype, device=a.device)
+    for tile_m in hl.tile(m, block_size=block_m):
+        acc = hl.zeros([tile_m, n], dtype=torch.float32)
+        for tile_k in hl.tile((tile_m.id + 1) * block_m, block_size=block_k):
+            acc = hl.dot(a[tile_m, tile_k], b[tile_k, :], acc=acc)
+        out[tile_m, :] = acc.to(out.dtype)
+    return out
+
+
 def bind_cpu_gemm(shape: tuple[int, int, int], dtype: torch.dtype) -> BoundKernel:
     m, n, k = shape
     args = (

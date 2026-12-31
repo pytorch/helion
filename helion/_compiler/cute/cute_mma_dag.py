@@ -1129,6 +1129,18 @@ MMA_DAG_PERSISTENT_KEY = "cute_mma_dag_persistent"
 # us).  ``k`` should match the occupancy the shared and tensor memory allow:
 # a CTA that is not resident waits for a whole resident CTA's tile loop.
 MMA_DAG_PERSISTENT_CHOICES: tuple[int, ...] = (0, 1, 2, 3, 4)
+MMA_DAG_RING_PREFETCH_KEY = "cute_mma_dag_ring_prefetch"
+# A tensor-memory region program's plain K loop (two warps run it: one
+# issues the MMAs, one refills the ring by TMA): ``d > 0`` has the loop's
+# idle warps touch the source lines of the ring tiles ``d`` iterations past
+# the one the refill requests with ``prefetch.global.L2``, paced by the
+# refill's progress (a word the producer publishes: ``emit_ring_prefetch``),
+# so the tile's TMA finds its lines in L2 instead of waiting on DRAM under
+# the tiles in flight (matmul_layernorm at (4096, 1024, 4096), fp16, GB300,
+# pairs of 128 x 256 tiles, six K64 slots, inputs out of L2: kernel 26.6 to
+# 26.9 us without, 25.9 to 26.1 at d = 4, 26.3 at d = 2).  0: no prefetch
+# (inputs that sit in L2 gain nothing from it).
+MMA_DAG_RING_PREFETCH_CHOICES: tuple[int, ...] = (0, 2, 4, 6)
 MMA_DAG_DERIVED_KEY = "cute_mma_dag_derived"
 MMA_DAG_DERIVED_EXCHANGE = "exchange"
 MMA_DAG_DERIVED_PASS = "pass"
@@ -1163,7 +1175,13 @@ MMA_DAG_CHAIN_GROUPS_CHOICES: tuple[int, ...] = (1, 2, 4, 8)
 # sparse-attention indexer's logits at (512, 4096): 64 x 64 at four warps 38.5
 # us against Triton's 128-column tiles at 30 us).  The split has no subject
 # outside the region programs, with fewer than eight warps, or where a
-# fragment reduction / vector needs whole rows (fail closed: ``row``).
+# fragment reduction / vector needs whole rows (fail closed: ``row``) --
+# except row reductions along the split axis on the fixup grid
+# (``cute_mma_dag_split='fixup'``), where the warp pair's halves of a row
+# are two partials of the grid's round: a one-CTA-per-SM grid then runs its
+# epilogue on eight warps, as two CTAs per SM would (matmul_layernorm at
+# 2048^3, fp16, GB300, 8 x 256 columns: 21.2 us streamed on four epilogue
+# warps, 19.1 split).
 # ``streamed`` keeps the one-row-per-thread layout but re-reads the row from
 # tensor memory a 64-column chunk at a time per phase (a row reduction ends a
 # phase), so a wide row (256 fp32 columns per thread spill under the
@@ -1221,11 +1239,24 @@ MMA_DAG_FIXUP_MAX_TILES = 16
 # How the CTAs sharing a row tile of a split full-slice axis combine their
 # row reductions: through distributed shared memory inside one cluster, or
 # through a global workspace with per-row-tile arrival counters (the
-# region renderer's ``emit_fixup_allreduce``).
+# region renderer's ``emit_fixup_allreduce``).  ``pair`` is the fixup grid
+# whose adjacent row tiles form two-CTA clusters: the two CTAs issue one
+# ``cta_group::2`` MMA over both row tiles, so each stages its own rows of A
+# and half of the N tile's columns of B (two thirds of the one-CTA tile's
+# bytes per ring slot: a deeper ring in the same shared memory, and the
+# dense pair kernel's bytes per MMA).  ``pair_admitted`` names its programs.
 MMA_DAG_SPLIT_KEY = "cute_mma_dag_split"
 MMA_DAG_SPLIT_CLUSTER = "cluster"
 MMA_DAG_SPLIT_FIXUP = "fixup"
-MMA_DAG_SPLIT_CHOICES: tuple[str, ...] = (MMA_DAG_SPLIT_CLUSTER, MMA_DAG_SPLIT_FIXUP)
+MMA_DAG_SPLIT_PAIR = "pair"
+MMA_DAG_SPLIT_CHOICES: tuple[str, ...] = (
+    MMA_DAG_SPLIT_CLUSTER,
+    MMA_DAG_SPLIT_FIXUP,
+    MMA_DAG_SPLIT_PAIR,
+)
+# The splits that fold the N tiles of a row tile into the launch dim and
+# combine their row reductions through the global workspace.
+MMA_DAG_SPLIT_GRID: tuple[str, ...] = (MMA_DAG_SPLIT_FIXUP, MMA_DAG_SPLIT_PAIR)
 MMA_DAG_KEYS: tuple[str, ...] = (
     MMA_DAG_KEY,
     MMA_DAG_WARPS_KEY,
@@ -1258,6 +1289,7 @@ MMA_DAG_KEYS: tuple[str, ...] = (
     MMA_DAG_UNROLL_KEY,
     MMA_DAG_AUX_KEY,
     MMA_DAG_PERSISTENT_KEY,
+    MMA_DAG_RING_PREFETCH_KEY,
     MMA_DAG_CLUSTER_KEY,
     MMA_DAG_SPLIT_KEY,
     MMA_DAG_DERIVED_KEY,
@@ -2977,6 +3009,10 @@ class CuteMmaDagFacts:
     # (``cluster_split_axis``; -1: none).  ``sizes`` then carries its
     # per-CTA extent under its block id (``apply_mma_dag_cluster``).
     split_axis: int = -1
+    # Some row reduction along the split axis sits inside a loop: the
+    # split's CTAs meet in its exchange round on every trip
+    # (``fixup_admitted``).
+    looped_split_reduces: bool = False
     # Some innermost ring loop of the bound inputs (``mma_dag_ring_loops``)
     # has per-thread side loads varying with it (``aux_loads``):
     # ``MMA_DAG_AUX_KEY`` has a subject.
@@ -3218,6 +3254,9 @@ class MmaDagPlan:
     epilogue: str = MMA_DAG_EPILOGUE_ROW
     vertical_chain: Tcgen05VerticalChainPlan | None = None
     chain_groups: int = 1
+    # ``MMA_DAG_RING_PREFETCH_KEY``: iterations past the refill's tile whose
+    # source lines a plain K loop's idle warps prefetch into L2 (0: none).
+    ring_prefetch: int = 0
     # Dots contracting over a varying-bound loop axis whose bound leaves
     # some CTA a partial last trip: dot node -> the role of the load operand
     # whose pass zeroes the elements past the bound (``mma_dag_bound_masks``).
@@ -4670,11 +4709,103 @@ def fixup_admitted(facts: CuteMmaDagFacts) -> bool:
     the program: a split axis, and the fixup grid folds the row tile and
     the N tile into one launch dim (``pid // tiles``, ``pid % tiles``), so
     exactly one root tile axis and no leading (batch) axes.  The knob's
-    fragment, the seeds and the repairs offer the fixup form only here."""
+    fragment, the seeds and the repairs offer the fixup form only here.
+
+    Not a program that has both a loop whose bound follows the row tile
+    and a row reduction along the split axis inside a loop.  The grid
+    numbers an exchange round where it is emitted
+    (``emit_fixup_exchange``: the round's place among the program's rounds
+    is its arrival target), so a round in a loop body runs one number on
+    every trip: the second trip passes its wait before the peers have
+    stored.  A program with a static loop compiles on the grid that way
+    as it did before (and on the cluster split, whose barrier phase is
+    numbered the same way); one with a bound that follows the row tile did
+    not compile there until the grid defined its trip counts
+    (``define_axis_bases``), and is kept to the cluster split.  What is
+    new on the grid keeps off every program with such a round: the pair
+    (``pair_admitted``), the ring prefetch
+    (``mma_dag_ring_prefetch_reason``) and the wider fixup seed
+    (``cute_mma_dag_tcgen05.tcgen05_wider_fixup_seed``)."""
     if facts.split_axis < 0:
         return False
     kinds = [axis.kind for axis in facts.axes]
-    return kinds.count(AXIS_ROOT) == 1 and AXIS_LEAD not in kinds
+    if kinds.count(AXIS_ROOT) != 1 or AXIS_LEAD in kinds:
+        return False
+    return not (
+        facts.looped_split_reduces and any(loop.end is not None for loop in facts.loops)
+    )
+
+
+def mma_dag_axis_base(axis: Axis) -> str:
+    """The emitters' name for the CTA's first index along ``axis`` (loop
+    axes: per iteration)."""
+    return f"md_a{axis.index}"
+
+
+def grid_root_axis(plan: MmaDagPlan) -> Axis | None:
+    """The root tile axis of a plan on the fixup or pair grid
+    (``MMA_DAG_SPLIT_GRID`` over more than one N tile), None for every
+    other plan.  Those grids fold the N tiles of a row tile, and a pair's
+    two row tiles, into the launch dim, so the launch index is no row tile:
+    the tile's first row is the base their emitter decodes
+    (``define_axis_bases``), which is what ``tile.begin`` / ``tile.id`` and
+    their symbols have to read (``CuteBackend.tile_begin_expr``)."""
+    if plan.cluster <= 1 or plan.split_mode not in MMA_DAG_SPLIT_GRID:
+        return None
+    return next(axis for axis in plan.program.axes if axis.kind == AXIS_ROOT)
+
+
+def pair_admitted(facts: CuteMmaDagFacts) -> bool:
+    """Whether the pair split (``cute_mma_dag_split = "pair"``) can lower
+    the program: the fixup grid's programs whose one dot is a plain K loop
+    over two loaded tiles, its B columns along the split axis
+    (``cute_mma_dag_tcgen05_regions.region_pair``), and no exchange round
+    inside a loop (``fixup_admitted`` says what such a round computes).  A
+    fact of the program: what a bind's tensors add is ``pair_bind_reason``."""
+    tc = facts.tcgen05
+    return (
+        fixup_admitted(facts)
+        and tc is not None
+        and tc.pair_item >= 0
+        and not facts.looped_split_reduces
+    )
+
+
+def pair_bind_reason(facts: CuteMmaDagFacts) -> str | None:
+    """Why the pair split cannot run an admitted program (``pair_admitted``)
+    on the bound tensors (None: it can): TMA has to stage both tiles of the
+    dot, and a base that is not proven 16-byte aligned or a stride off the
+    16-byte grid takes the synchronous pass instead, which the planner
+    refuses under the pair (``Tcgen05Facts.pair_direct``).  The
+    normalization falls back to the one-CTA grid on it and the seeds leave
+    the pair out; the split's choices do not read it."""
+    tc = facts.tcgen05
+    if tc is not None and tc.pair_item >= 0 and not tc.pair_direct:
+        return (
+            f"{MMA_DAG_SPLIT_KEY}={MMA_DAG_SPLIT_PAIR!r} needs both operand "
+            "tiles staged by TMA (a 16-byte aligned base and strides)"
+        )
+    return None
+
+
+def pair_row_tiles_reason(
+    facts: CuteMmaDagFacts, sizes: Mapping[int, object]
+) -> str | None:
+    """Why the root tile of ``sizes`` cannot pair up (None: it can, or
+    neither ``sizes`` nor the kernel names its size): the launch's row
+    tiles form two-CTA clusters, so their count is even.  A tile whose
+    size the kernel fixes is in no config's ``sizes``
+    (``CuteMmaDagFacts.block_size``)."""
+    for index, axis in enumerate(facts.axes):
+        if axis.kind != AXIS_ROOT:
+            continue
+        size = facts.block_size(index, sizes)
+        if size is not None and size > 0 and (axis.extent // size) % 2:
+            return (
+                f"{MMA_DAG_SPLIT_KEY}={MMA_DAG_SPLIT_PAIR!r} pairs adjacent row "
+                f"tiles: {axis.extent // size} tiles of {size} rows are an odd count"
+            )
+    return None
 
 
 def head_group(axis: AxisFacts) -> bool:
@@ -4716,7 +4847,7 @@ def apply_mma_dag_cluster(
             f"holds at most {MMA_DAG_CLUSTER_MAX} CTAs ({MMA_DAG_SPLIT_KEY}="
             f"{MMA_DAG_SPLIT_FIXUP!r} splits the axis over a grid)"
         )
-    if split == MMA_DAG_SPLIT_FIXUP:
+    if split in MMA_DAG_SPLIT_GRID:
         if cluster > MMA_DAG_FIXUP_MAX_TILES:
             return (
                 f"{MMA_DAG_CLUSTER_KEY}={cluster}: the fixup grid holds at most "
@@ -4725,9 +4856,19 @@ def apply_mma_dag_cluster(
             )
         if not fixup_admitted(facts):
             return (
-                f"{MMA_DAG_SPLIT_KEY}={MMA_DAG_SPLIT_FIXUP!r} needs one root tile "
+                f"{MMA_DAG_SPLIT_KEY}={split!r} needs one root tile "
                 "axis and no leading axes"
             )
+    if split == MMA_DAG_SPLIT_PAIR:
+        if not pair_admitted(facts):
+            return (
+                f"{MMA_DAG_SPLIT_KEY}={MMA_DAG_SPLIT_PAIR!r} needs one dot in a "
+                "plain K loop over two loaded 16-bit tiles, its B columns along "
+                "the split axis"
+            )
+        reason = pair_bind_reason(facts) or pair_row_tiles_reason(facts, sizes)
+        if reason is not None:
+            return reason
     if facts.split_axis < 0:
         return (
             f"{MMA_DAG_CLUSTER_KEY}={cluster}: the program has no full-slice "
@@ -4759,6 +4900,7 @@ def mma_dag_config_reason(
     exchange: str = MMA_DAG_EXCHANGE_AUTO,
     store: str = MMA_DAG_STORE_STAGED,
     loads: str = MMA_DAG_LOADS_TMA,
+    pair: bool = False,
 ) -> Reason | None:
     """Why the block sizes / warps / stages cannot run the program in
     ``mode`` (None: they can).
@@ -4777,10 +4919,12 @@ def mma_dag_config_reason(
     ``ready`` barriers and needs their accumulators in tensor memory);
     ``exchange`` the ``cute_mma_dag_exchange`` route (``smem`` adds the
     warp mode's register-routed operands' exchange tiles; the tensor-memory
-    mode's shared memory counts every exchange tile in either route), and
+    mode's shared memory counts every exchange tile in either route),
     ``store`` / ``loads`` the ``cute_mma_dag_store`` / ``cute_mma_dag_loads``
     routes, which decide which of the warp mode's tiles its planner
-    allocates under ``smem`` (``mma_dag_warp_smem``).
+    allocates under ``smem`` (``mma_dag_warp_smem``);
+    ``pair`` the ``cute_mma_dag_split = "pair"`` grid (its B ring tile is
+    half the slice per CTA, and it keeps one tile per CTA in program order).
     """
     if any(axis.dynamic for axis in facts.axes) and (
         persistent
@@ -5033,6 +5177,12 @@ def mma_dag_config_reason(
             persistent=persistent,
             pass_warps=pass_warps,
             chain_groups=chain_groups,
+            pair=pair,
+        )
+    if pair:
+        return Reason(
+            f"{MMA_DAG_SPLIT_KEY}={MMA_DAG_SPLIT_PAIR!r} needs the tcgen05 mode",
+            MMA_DAG_SPLIT_KEY,
         )
     if epilogue != MMA_DAG_EPILOGUE_ROW:
         return Reason(
@@ -5406,12 +5556,18 @@ def mma_dag_pass_warps_reason(
 
 
 def mma_dag_epilogue_reason(
-    facts: CuteMmaDagFacts, warps: object, mode: str
+    facts: CuteMmaDagFacts, warps: object, mode: str, fixup: bool | None = None
 ) -> str | None:
     """Why ``cute_mma_dag_epilogue='split'`` has no subject for this config
     (None: it has): a tensor-memory region program whose epilogue holds
-    whole rows nowhere (no fragment reduction, no vector), at eight warps
-    (warps 4-7 take the other half of every row's columns)."""
+    whole rows nowhere (no fragment reduction, no vector) or whose rows'
+    halves meet in the fixup grid's round (row reductions along the split
+    axis, ``Tcgen05Facts.split_exchange``), at eight warps (warps 4-7 take
+    the other half of every row's columns).  ``fixup``: whether the config
+    runs the fixup grid (``cute_mma_dag_split`` in ``MMA_DAG_SPLIT_GRID``,
+    ``'fixup'`` or ``'pair'``, over more than one tile); None where the
+    caller has the tile alone (the planner declines the other splits of
+    such a program)."""
     if mode != MMA_DAG_TCGEN05:
         return "the warp mode has no tensor-memory epilogue"
     tc = facts.tcgen05
@@ -5421,6 +5577,11 @@ def mma_dag_epilogue_reason(
         return "a fragment reduction or a vector of the program needs whole rows"
     if warps != max(MMA_DAG_WARP_CHOICES):
         return f"the split epilogue pairs warps 4-7 with 0-3 ({max(MMA_DAG_WARP_CHOICES)} warps)"
+    if tc.split_exchange and fixup is False:
+        return (
+            "the halves of a reduced row meet in the fixup grid's round "
+            f"({MMA_DAG_SPLIT_KEY} in {MMA_DAG_SPLIT_GRID!r})"
+        )
     return None
 
 
@@ -5462,6 +5623,31 @@ def mma_dag_persistent_reason(
     if lookahead == MMA_DAG_LOOKAHEAD_ON:
         return "the lookahead schedule keeps one tile per CTA"
     return tc.persistent_reason
+
+
+def mma_dag_ring_prefetch_reason(facts: CuteMmaDagFacts, mode: str) -> str | None:
+    """Why ``cute_mma_dag_ring_prefetch`` has no subject for this program
+    (None: it has): a tensor-memory region program with a streamed K loop
+    whose operand tiles take no pass (the plain K loop: two warps run it,
+    the others are idle until its exit) and lie one tile apart a trip in
+    their tensors (no runtime-range loop, no row-mapped tile).  Not a
+    program with a row reduction along the split axis inside a loop: its
+    split configs run an exchange round that is numbered where it is
+    emitted (``fixup_admitted``), and the knob would put new configs on
+    them."""
+    if mode != MMA_DAG_TCGEN05:
+        return "the warp mode's ring is filled by every warp"
+    tc = facts.tcgen05
+    if tc is None or not tc.regions:
+        return "the single-loop renderer has no idle warps in its loop"
+    if facts.looped_split_reduces:
+        return "a row reduction along the split axis runs inside a loop"
+    if not any(
+        loop.passes == 0 and loop.chains == 0 and loop.contiguous
+        for loop in tc.streamed
+    ):
+        return "no streamed K loop over plain loaded tiles"
+    return None
 
 
 def mma_dag_seed_warps(bm: int, bn: int) -> int:
@@ -12910,6 +13096,13 @@ def mma_dag_facts(program: MmaDagProgram) -> CuteMmaDagFacts:
             for index, slot in enumerate(program.vec_slots)
         ),
         split_axis=split.index if split is not None else -1,
+        looped_split_reduces=any(
+            step.frag is not None
+            and step.orient == "rows"
+            and step.loop >= 0
+            and program.slots[program.frag_slots[step.frag]][1] is split
+            for step in program.reduces
+        ),
         scans=tuple((scan.slot, scan.orient) for scan in program.scans),
         tma_slots=mma_dag_tma_slots(program),
         staged_slots=tuple(
@@ -13701,11 +13894,24 @@ def plan_mma_dag(graphs: Sequence[GraphInfo], config: object) -> MmaDagPlan | No
         raise _decline(
             f"{MMA_DAG_PERSISTENT_KEY} {persistent!r} must be one of {MMA_DAG_PERSISTENT_CHOICES}"
         )
+    ring_prefetch = get(MMA_DAG_RING_PREFETCH_KEY, 0)
+    if (
+        ring_prefetch not in MMA_DAG_RING_PREFETCH_CHOICES
+        or type(ring_prefetch) is not int
+    ):
+        raise _decline(
+            f"{MMA_DAG_RING_PREFETCH_KEY} {ring_prefetch!r} must be one of {MMA_DAG_RING_PREFETCH_CHOICES}"
+        )
     facts = mma_dag_facts(program)
+    if ring_prefetch:
+        reason = mma_dag_ring_prefetch_reason(facts, cast("str", mode))
+        if reason is not None:
+            raise _decline(f"{MMA_DAG_RING_PREFETCH_KEY}: {reason}")
     reason = apply_mma_dag_cluster(facts, sizes_by_block, cluster, split_mode)
     if reason is not None:
         raise _decline(reason)
     assert type(cluster) is int and isinstance(split_mode, str)
+    pair = cluster > 1 and split_mode == MMA_DAG_SPLIT_PAIR
     if pass_warps in MMA_DAG_ATTENTION_PASS_WARPS:
         from .paged_attention_config import paged_attention_config_reason
 
@@ -13731,6 +13937,7 @@ def plan_mma_dag(graphs: Sequence[GraphInfo], config: object) -> MmaDagPlan | No
         persistent=persistent > 0,
         pass_warps=cast("str", pass_warps),
         chain_groups=chain_groups,
+        pair=pair,
     )
     if reason is not None:
         raise _decline(reason)
@@ -13842,6 +14049,17 @@ def plan_mma_dag(graphs: Sequence[GraphInfo], config: object) -> MmaDagPlan | No
             raise _decline(
                 f"{MMA_DAG_EPILOGUE_KEY}={MMA_DAG_EPILOGUE_CHAIN!r} manages its "
                 f"own persistent loop (set {MMA_DAG_PERSISTENT_KEY}=0)"
+            )
+        if ring_prefetch:
+            # (``mma_dag_ring_prefetch_reason`` answers for the region
+            # renderer, which lowers the same program under the other
+            # epilogues.  The chain kernel is another emitter's: its six
+            # warps are its roles, and its producer publishes no progress
+            # word for a prefetch to follow.)
+            raise _decline(
+                f"{MMA_DAG_RING_PREFETCH_KEY}: the region renderer's prefetch "
+                f"has no subject under {MMA_DAG_EPILOGUE_KEY}="
+                f"{MMA_DAG_EPILOGUE_CHAIN!r}"
             )
         vc_plan = plan_tcgen05_vertical_chain(
             program, facts, sizes, stages, n_groups=chain_groups
@@ -13972,6 +14190,7 @@ def plan_mma_dag(graphs: Sequence[GraphInfo], config: object) -> MmaDagPlan | No
             lookahead=cast("str", lookahead),
             exchange_mode=cast("str", exchange_mode),
             mma_warp=pass_warps == MMA_DAG_PASS_WARPS_MMA,
+            pair=pair,
         )
         for loop in program.loops:
             if not loop.varying_end:
@@ -14005,6 +14224,7 @@ def plan_mma_dag(graphs: Sequence[GraphInfo], config: object) -> MmaDagPlan | No
             split_mode=split_mode if cluster > 1 else MMA_DAG_SPLIT_CLUSTER,
             derived_mode=cast("str", derived_mode),
             epilogue=cast("str", epilogue),
+            ring_prefetch=ring_prefetch,
             mma_warp=tc.mma_warp,
         )
     # (The warp mode's: the tensor-memory mode stores through its own tiles.)
@@ -14407,7 +14627,9 @@ __all__ = [
     "MMA_DAG_SPLIT_CHOICES",
     "MMA_DAG_SPLIT_CLUSTER",
     "MMA_DAG_SPLIT_FIXUP",
+    "MMA_DAG_SPLIT_GRID",
     "MMA_DAG_SPLIT_KEY",
+    "MMA_DAG_SPLIT_PAIR",
     "MMA_DAG_STAGES_KEY",
     "MMA_DAG_STAGE_CHOICES",
     "MMA_DAG_STORE_ACCEPTED",
@@ -14456,6 +14678,7 @@ __all__ = [
     "epilogue_knob_admitted",
     "fixup_admitted",
     "frag_register_route",
+    "grid_root_axis",
     "ldmatrix_lane_address",
     "match_mma_dag",
     "mma_dag_aux_candidates",
@@ -14466,6 +14689,7 @@ __all__ = [
     "mma_dag_aux_ring",
     "mma_dag_aux_rings",
     "mma_dag_aux_stage",
+    "mma_dag_axis_base",
     "mma_dag_config_reason",
     "mma_dag_ctas_per_sm",
     "mma_dag_derived_routes",
@@ -14489,6 +14713,8 @@ __all__ = [
     "mma_dag_transient_regs",
     "mma_dag_warp_layout",
     "mma_dag_warp_smem",
+    "pair_admitted",
+    "pair_bind_reason",
     "plan_mma_dag",
     "solve_mma_dag_layouts",
     "staged_store_reason",

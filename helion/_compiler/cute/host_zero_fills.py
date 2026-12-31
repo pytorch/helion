@@ -725,26 +725,17 @@ class HostFillElision:
         return range(self.last_device_loop + 1, len(self.body))
 
 
-def prove_host_zero_fills(
-    host: HostFunction, env: CompileEnvironment, config: Config
-) -> list[ZeroFill]:
-    analysis = HostFillElision.analyze(host, env, config)
-    if analysis is None:
-        return []
-    graphs = analysis.graphs
-    # Keyed by graph object: a config that rolls a reduction replaces a root's
-    # graph payload and appends a second info for it without the phase.
-    root_phases: dict[torch.fx.Graph, int] = {}
-    for root_id in host.device_ir.root_ids:
-        root = graphs[root_id]
-        if isinstance(root, RootGraphInfo):
-            root_phases[root.graph] = root.phase_index
+def _host_owned_fills(
+    analysis: HostFillElision,
+) -> list[tuple[ast.Assign, str, str, torch.Tensor]]:
+    """``(statement, name, factory, fake)`` of every host zero fill ahead of
+    the last device loop whose name is bound once and whose values no host
+    statement reads before the device loops have run: the fills whose
+    elision is the device accesses' proof alone."""
     last_device_loop = analysis.last_device_loop
     body = analysis.body
-    result: list[ZeroFill] = []
-    for index, statement in enumerate(body):
-        if index >= last_device_loop:
-            break
+    result: list[tuple[ast.Assign, str, str, torch.Tensor]] = []
+    for index, statement in enumerate(body[:last_device_loop]):
         found = _zero_factory(statement)
         if found is None:
             continue
@@ -763,7 +754,85 @@ def prove_host_zero_fills(
         assert isinstance(statement.value, ExtendedAST)
         target_type = statement.value._type_info
         assert isinstance(target_type, TensorType)
-        fake = target_type.fake_value
+        result.append((statement, name, factory, target_type.fake_value))
+    return result
+
+
+def kernel_written_zero_fill(
+    host: HostFunction,
+    env: CompileEnvironment,
+    config: Config,
+    output: torch.Tensor,
+    graphs: Sequence[GraphInfo],
+    store: Node,
+) -> ZeroFill | None:
+    """The host zero fill that allocates ``output``, when the host leaves
+    the tensor alone until the device loops have run (``_host_owned_fills``)
+    and ``store`` is the device's only access to its storage in ``graphs``
+    (the graphs being generated).
+
+    For a lowering whose kernel writes every element of ``output`` by its
+    own statements (the stores of ``store`` and zeros over the rest): the
+    fill is then dead, which no coverage of ``store`` alone proves.  The
+    caller records the result where it emits those statements
+    (``CuteCodegenState.kernel_zero_fills``).
+    """
+    analysis = HostFillElision.analyze(host, env, config)
+    if analysis is None:
+        return None
+    found = next(
+        (fill for fill in _host_owned_fills(analysis) if fill[3] is output), None
+    )
+    tensor = store.args[0]
+    if (
+        found is None
+        or not isinstance(tensor, Node)
+        or tensor.target is not _tracing_ops._host_tensor
+        or tensor.meta.get("val") is not output
+        or any(argument is tensor for argument in store.args[1:])
+    ):
+        return None
+    storage = output.untyped_storage()
+    seen = False
+    for info in graphs:
+        for node in info.graph.nodes:
+            if node.target is not _tracing_ops._host_tensor:
+                continue
+            value = node.meta.get("val")
+            if not (
+                isinstance(value, torch.Tensor) and value.untyped_storage() is storage
+            ):
+                continue
+            # Another name for the storage (a view, a second node) is an
+            # access path this proof does not follow.
+            if node is not tensor or any(user is not store for user in node.users):
+                return None
+            seen = True
+    if not seen:
+        return None
+    statement, name, factory, _fake = found
+    assert isinstance(statement, ExtendedAST)
+    return ZeroFill(statement._location, ast.unparse(statement), name, factory)
+
+
+def prove_host_zero_fills(
+    host: HostFunction, env: CompileEnvironment, config: Config
+) -> list[ZeroFill]:
+    analysis = HostFillElision.analyze(host, env, config)
+    if analysis is None:
+        return []
+    graphs = analysis.graphs
+    # Keyed by graph object: a config that rolls a reduction replaces a root's
+    # graph payload and appends a second info for it without the phase.
+    root_phases: dict[torch.fx.Graph, int] = {}
+    for root_id in host.device_ir.root_ids:
+        root = graphs[root_id]
+        if isinstance(root, RootGraphInfo):
+            root_phases[root.graph] = root.phase_index
+    last_device_loop = analysis.last_device_loop
+    body = analysis.body
+    result: list[ZeroFill] = []
+    for statement, name, factory, fake in _host_owned_fills(analysis):
         nodes = analysis.host_tensors.get(fake, [])
         if not nodes:
             continue
@@ -817,6 +886,7 @@ def prove_host_zero_fills(
                 _reads(other, name) for other in body[last_device_loop + 1 : fill]
             ):
                 continue
+        assert isinstance(statement, ExtendedAST)
         result.append(
             ZeroFill(
                 statement._location,
@@ -829,10 +899,20 @@ def prove_host_zero_fills(
 
 
 def lower_host_zero_fills(
-    host: HostFunction, body: list[ast.AST], env: CompileEnvironment, config: Config
+    host: HostFunction,
+    body: list[ast.AST],
+    env: CompileEnvironment,
+    config: Config,
+    kernel_written: Sequence[ZeroFill] = (),
 ) -> list[ast.AST]:
-    """Rewrite the proven fills whose statements survived generation unchanged."""
-    proven = {fill.location: fill for fill in prove_host_zero_fills(host, env, config)}
+    """Rewrite the proven fills whose statements survived generation
+    unchanged: the ones the device stores cover (``prove_host_zero_fills``)
+    and ``kernel_written``, the ones a lowering's own statements complete
+    (``kernel_written_zero_fill``)."""
+    proven = {
+        fill.location: fill
+        for fill in (*prove_host_zero_fills(host, env, config), *kernel_written)
+    }
     if not proven:
         return body
     return _rewrite_fills(body, proven)

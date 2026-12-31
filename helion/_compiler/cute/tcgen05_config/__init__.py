@@ -429,6 +429,13 @@ class CuteTcgen05Config:
         self.grouped_worklist_smem_facts: Tcgen05GroupedWorklistSmemFacts | None = None
         self.grouped_device_worklist_supported: bool = False
         self.grouped_tma_policy_sites: tuple[GroupedTmaPolicySlot | None, ...] = ()
+        # A device-table N,M worklist with one weight matrix for every group,
+        # over an even count of output column tiles: its CTA pairs can run
+        # two to a 4-CTA cluster that launches
+        # with the pair as its fallback (``tcgen05_cluster_n=2`` with
+        # ``tcgen05_fallback_cluster``;
+        # ``repair.grouped_worklist_fallback_cluster_admitted``).
+        self.grouped_column_lanes_supported: bool = False
         # False when this bind's worklist (the device's or the host's)
         # cannot have its TensorMaps: an operand fails the TensorMap proof
         # (``matmul_inputs_tma_provable``), or the worklist's store

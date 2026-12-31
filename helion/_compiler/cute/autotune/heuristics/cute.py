@@ -167,6 +167,7 @@ from ...tcgen05_constants import TCGEN05_CLC_SEARCH_SCHED_STAGE_COUNT
 from ...tcgen05_constants import TCGEN05_CONSUMER_REGS_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_CONSUMER_REGS_DEFAULT
 from ...tcgen05_constants import TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY
+from ...tcgen05_constants import TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_GROUPED_A_PRODUCER_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_GROUPED_A_PRODUCER_CPASYNC
 from ...tcgen05_constants import TCGEN05_GROUPED_A_PRODUCER_GATHER4
@@ -198,6 +199,7 @@ from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_BLOCK_K_CHOICES
 from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_LARGE_SOURCE_M_TILE
 from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MAX_AB_STAGES
 from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MEDIUM_SOURCE_M_TILE
+from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MMA_M_TILE
 from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES
 from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_ONE_CTA_SOURCE_M_TILE_CHOICES
@@ -13578,6 +13580,28 @@ def _tcgen05_grouped_program_seeds(
     return dedupe_configs([*programs[:cut], *twins, *programs[cut:]])
 
 
+def _tcgen05_grouped_column_lane_seeds(
+    spec: ConfigSpec, seeds: list[Config]
+) -> list[Config]:
+    """Every CTA-pair worklist seed again with two pairs per cluster: the
+    4-CTA cluster over two output column tiles, launched with the pair as
+    its fallback (``tcgen05_cluster_n=2`` with ``tcgen05_fallback_cluster``).
+    The pairs share their source-row tile's packed rows by multicast, a
+    quarter of the operand traffic; whether that beats the pairs alone is
+    measured (it does where the packed rows stream from DRAM)."""
+    model = spec._cute_tcgen05_config
+    if not model.grouped_column_lanes_supported:
+        return []
+    result = []
+    for seed in seeds:
+        candidate = deepcopy(seed)
+        candidate.config["tcgen05_cluster_n"] = 2
+        candidate.config[TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY] = True
+        if repair.grouped_worklist_fallback_cluster_admitted(model, candidate.config):
+            result.append(candidate)
+    return result
+
+
 def _tcgen05_grouped_prefix_adaptive_n_m128_seeds(spec: ConfigSpec) -> list[Config]:
     """Append both worker policies for one resource-derived paired recipe."""
     model = spec._cute_tcgen05_config
@@ -14161,6 +14185,45 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
             spec._cute_tcgen05_config.grouped_carrier_bm = carrier_bm
         if carrier_bn is not None and narrow_carrier_held:
             spec._cute_tcgen05_config.grouped_carrier_bn = carrier_bn
+        # Two CTA pairs per cluster (``tcgen05_cluster_n=2`` with
+        # ``tcgen05_fallback_cluster``) are offered to the worklist they have
+        # been run on (``cute_mma._grouped_worklist_runs_column_lanes``): the
+        # device table's, over one weight matrix that every group shares and
+        # an even count of its 256-column tiles, on the 256x128 carrier,
+        # with a root loop that holds the contraction and its store alone.
+        # The other worklists have not run them: two weight matrices,
+        # weights read through a view of their rows, a gathered or prologued
+        # A, placed rows, a program, a grouped epilogue (a scatter-add sink
+        # is one), offsets without their leading zero. A bind of proven
+        # reach is offered them where its worklist
+        # is seeded. A bind that keeps its plan is offered them too, unlike
+        # the seeds and fields above: the kernels they were built and timed
+        # on have no static shapes (``examples/grouped_gemm.py``), and a
+        # twin stands behind the seeds the bind had, whose order and
+        # default it leaves alone.
+        spec._cute_tcgen05_config.grouped_column_lanes_supported = (
+            seed_facts.device_split_sizes
+            and analysis.shared_rhs
+            and seed_facts.n_hint > 0
+            and -(-seed_facts.n_hint // TCGEN05_GROUPED_WORKLIST_MMA_M_TILE) % 2 == 0
+            # (the carrier the state holds: the two helpers give None, and
+            # no narrow tile, where 256 rows are outside the sampler's
+            # domain, and an explicit config's support is apart from that)
+            and spec._cute_tcgen05_config.grouped_carrier_bm == TCGEN05_TWO_CTA_BLOCK_M
+            and spec._cute_tcgen05_config.grouped_carrier_bn == 128
+            and analysis.owns_every_write
+            and not (
+                analysis.dual_b
+                or analysis.operand_row_view
+                or analysis.a_gather_required
+                or analysis.a_prologue_required
+                or analysis.row_placement
+                or analysis.program
+                or analysis.grouped_epilogue
+                or analysis.offsets_implicit_zero
+            )
+            and (keeps_plan or seeded)
+        )
         spec._cute_tcgen05_config.grouped_operand_row_view = analysis.operand_row_view
         spec._cute_tcgen05_config.grouped_d_shift_search_enabled = (
             analysis.d_shift_supported
@@ -15089,6 +15152,14 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
                     if seeds
                     else dedupe_configs(mn_clc_extra)
                 )
+        # Behind the whole palette, every CTA-pair seed of it that admits two
+        # pairs per cluster once more as that cluster (none where
+        # ``grouped_column_lanes_supported`` is False, which holds the
+        # carrier to 256x128): the seeds above keep their places and none
+        # of them is built from a twin.
+        column_lanes = _tcgen05_grouped_column_lane_seeds(spec, seeds)
+        if column_lanes:
+            seeds = dedupe_configs([*seeds, *column_lanes])
         return _with_grouped_worklist_carrier_bm(seeds, carrier_bm, carrier_bn)
 
     @classmethod
