@@ -413,6 +413,7 @@ def test_simt_domain_and_default_are_independent_of_matmul_coverage() -> None:
         7,
         8,
         10,
+        32,
     )
     assert (
         spec.structural_fingerprint() == previous.config_spec.structural_fingerprint()
@@ -425,15 +426,17 @@ def test_simt_domain_and_default_are_independent_of_matmul_coverage() -> None:
 
 
 @pytest.mark.parametrize(
-    ("threads", "min_blocks", "resident"), ((128, 10, 10), (256, 10, 8), (1024, 8, 2))
+    ("threads", "min_blocks", "resident"),
+    ((128, 10, 10), (256, 10, 8), (1024, 8, 2), (32, 32, 32), (128, 32, 16)),
 )
 def test_counts_past_six_are_bounded_by_the_thread_limit(
     threads: int, min_blocks: int, resident: int
 ) -> None:
-    """The PDL release's residency estimate takes 8 or 10 resident CTAs as
-    asked where an SM holds that many blocks (ten 128-thread CTAs fit in its
-    2048 threads) and the thread limit where it does not (8 CTAs of 256
-    threads, 2 of 1024), where ptxas ignores the count."""
+    """The PDL release's residency estimate takes 8, 10 or 32 resident CTAs
+    as asked where an SM holds that many blocks (ten 128-thread CTAs fit in
+    its 2048 threads, and the 32 one-warp CTAs that are the most it holds)
+    and the thread limit where it does not (8 CTAs of 256 threads, 2 of
+    1024, 16 of 128 under 32), where ptxas ignores the count."""
     assert resident_ctas_per_sm(threads, min_blocks) == resident
 
 

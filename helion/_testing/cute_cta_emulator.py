@@ -15,8 +15,8 @@ trace-time loops and lists, loads and stores, ``shuffle_sync_bfly`` and
 ``sync_threads``, the fp32 extremum of a ``torch.fmax`` or ``torch.fmin``
 statement (``_cute_numeric_extremum``, as PTX defines ``max.f32`` and
 ``min.f32``: the operand that is no NaN, and ``+0.0`` above ``-0.0``), and
-packet loads whose lanes are read as elements (a lane of a packet is the
-element's value here, not its bits).  It is no
+packet loads, plain or predicated, whose lanes are read as elements (a
+lane of a packet is the element's value here, not its bits).  It is no
 model of the device: ``cute.math.div`` is IEEE division, nothing is timed,
 and a kernel that uses anything else (vector arithmetic, warp reduction
 helpers, TMA, MMA, atomics, dependent launches) is refused with the name
@@ -37,6 +37,8 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
+
+from .._compiler.cute.cache_policy_loads import MASKED_PACKET_LOAD_HELPER_NAMES
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -99,6 +101,16 @@ def _load(pointer: _Pointer, dtype: object, **_: object) -> object:
     if not isinstance(dtype, _Packet):
         return pointer.load()
     return [(pointer + lane).load() for lane in range(dtype.lanes)]
+
+
+def _load_if(
+    pointer: _Pointer, predicate: object, dtype: _Packet, priority: str = ""
+) -> object:
+    """A predicated packet (``masked_packet_load``): its elements where the
+    predicate holds; zeros, and no access to the tensor, where it does not."""
+    if predicate:
+        return _load(pointer, dtype)
+    return [pointer.tensor.scalar(0)] * dtype.lanes
 
 
 class _Tensor:
@@ -233,6 +245,7 @@ def _namespace(context: threading.local) -> dict[str, object]:
             np.float32(value) if type(value) is float else value
         ),
         "_cute_fold_all_hold": operator.and_,
+        **dict.fromkeys(MASKED_PACKET_LOAD_HELPER_NAMES, _load_if),
     }
 
 

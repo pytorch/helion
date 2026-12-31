@@ -9,9 +9,12 @@ import dataclasses
 import functools
 import importlib
 import importlib.util
+import inspect
+import linecache
 import operator
 import re
 import sys
+import textwrap
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import cast
@@ -410,6 +413,31 @@ def codes_not_held_to_the_storage_facts(
         "an Inductor graph's calls": lambda: graph(()),
         "an Inductor graph's calls on its copies": lambda: graph(handed),
     }
+
+
+def kernel_named(kernel: Kernel[object], name: str) -> Kernel[object]:
+    """``kernel`` with ``name`` for its function: the same source under
+    another ``def``, with the globals of its module, its configs and its
+    settings.  For a rule that asks what the generated module's names are,
+    which defines the host function by the user's name for it."""
+    fn = kernel.fn
+    tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+    (definition,) = tree.body
+    assert isinstance(definition, ast.FunctionDef)
+    definition.name = name
+    definition.decorator_list = []
+    source = ast.unparse(tree) + "\n"
+    filename = f"<{fn.__module__}.{fn.__name__} as {name}>"
+    # ``inspect.getsource`` reads the renamed function's source from here.
+    linecache.cache[filename] = (len(source), None, source.splitlines(True), filename)
+    scope = dict(fn.__globals__)
+    exec(compile(source, filename, "exec", dont_inherit=True), scope)
+    return type(kernel)(
+        scope[name],
+        configs=list(kernel.configs),
+        settings=kernel.settings,
+        key=kernel._key_fn,
+    )
 
 
 def with_index_type(

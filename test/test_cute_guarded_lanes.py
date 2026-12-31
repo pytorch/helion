@@ -1340,18 +1340,20 @@ def test_guarded_lane_kernels_search_the_lane_unroll() -> None:
     computed coordinate stays an element load wherever its mask or
     coordinate varies along the lane, and the unroll issues every lane's
     loads ahead of the first lane's store.  The kernel's structure opens the
-    field, so the search space is the same at every shape.  A kernel of
-    plain tile loads keeps the field unsearched, and so do the kernels that
-    ``cute_guarded_lanes`` is offered to beside a reduction, a row sum over
-    a padded load and a channel pass that sums a channel and rewrites it:
-    the unroll was measured on pointwise kernels, and no opener of a
-    reduction's lane loops applies to these two."""
+    field, so the search space is the same at every shape.  So does a
+    kernel that reduces beside a store through such a coordinate, a channel
+    pass that sums a channel and rewrites it: the sweep that stores takes
+    a thread's lanes as packets under a guard, which the unroll issues
+    first (``reducing_gathered_store_sites``).  A kernel of plain tile loads
+    keeps the field unsearched, and so does a kernel that
+    ``cute_guarded_lanes`` is offered to for a reduction alone, a row sum
+    over a padded load: it has no such sweep, and no opener of a
+    reduction's lane loops applies to it."""
     bf16 = torch.bfloat16
     with mock_cuda_unavailable():
         for kernel, args in (
             (plain_copy, (torch.zeros([9, 16]),)),
             (padded_row_sums, (torch.zeros([9, 16]), torch.zeros([9]).bool())),
-            (channel_center, (torch.zeros([18, 14, 16], dtype=bf16),)),
         ):
             field = cpu_bind(kernel, args).config_spec._flat_fields()[
                 "cute_lane_unroll"
@@ -1363,6 +1365,9 @@ def test_guarded_lane_kernels_search_the_lane_unroll() -> None:
             # Rows of 77 and of 64 elements, three and five channels and
             # eight of each.
             (relu_concat, ([[2, 3, 77], [2, 5, 77]], [[4, 8, 64], [4, 8, 64]])),
+            # 18, 20 and 34 samples of 14, 16 and 6 channels, planes of 16,
+            # 16 and 64 elements.
+            (channel_center, ([[18, 14, 16]], [[20, 16, 16]], [[34, 6, 64]])),
         ):
             fingerprints = set()
             for shape in shapes:

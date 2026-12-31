@@ -1486,7 +1486,9 @@ def test_idempotent_uniform_stores_need_no_barrier() -> None:
     # A uniform store after the per-lane copies: every thread's last write of
     # the element is the same zero.  Before a per-lane load: each thread's
     # own zero precedes its read (the load keeps the codegen's read-after-
-    # write barrier inside the column loop, from ``mark_intra_loop_raw_barriers``).
+    # write barrier, from ``mark_intra_loop_raw_barriers``, which
+    # ``hoist_reload_barriers`` runs once a row, between the row's store and
+    # the column loop that stores nothing of ``out``).
     args = (torch.empty((8, 256)), torch.empty((8, 256)))
     code = _generate(_copy_then_zero_first_column, args, **_NESTED_CONFIG)
     assert not _barriers(_kernel_function(code)), code
@@ -1496,8 +1498,10 @@ def test_idempotent_uniform_stores_need_no_barrier() -> None:
     (row_loop,) = _loops(function, "lane_0")
     (column_loop,) = _loops(row_loop, "lane_1")
     assert len(_barriers(function)) == 1, code
-    assert not any(is_barrier(s) for s in row_loop.body), code
-    assert _barriers(column_loop), code
+    assert not _barriers(column_loop), code
+    barrier = row_loop.body.index(column_loop) - 1
+    assert is_barrier(row_loop.body[barrier]), code
+    assert _index_of(row_loop.body, "out.iterator") < barrier, code
 
 
 @pytest.mark.parametrize("gathered", [True, False])

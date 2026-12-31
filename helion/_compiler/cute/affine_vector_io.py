@@ -5055,6 +5055,34 @@ def static_tensor_extent(tensor: torch.Tensor) -> int | None:
     return extent if extent < 2**31 else None
 
 
+def packet_tensor_facts(
+    device_function: DeviceFunction,
+) -> tuple[dict[tuple[str, int], int], dict[str, int], dict[str, str]]:
+    """``(strides, alignments, dtypes)`` of the kernel's tensor arguments
+    whose elements load and store in packets (``PACKET_DTYPES``): the stride
+    of each dim whose value is cache-safe or static, the bytes the tensor's
+    base is proven aligned to (``tensor_proven_base_alignment``; absent
+    where none is), and its element type as generated code spells it."""
+    from ..device_function import TensorArg
+
+    env = CompileEnvironment.current()
+    strides = device_function.proven_tensor_stride_values()
+    alignments = {}
+    dtypes = {}
+    for arg in device_function.arguments:
+        if not isinstance(arg, TensorArg) or arg.fake_value.dtype not in PACKET_DTYPES:
+            continue
+        tensor = arg.fake_value
+        dtypes[arg.name] = env.backend.dtype_str(tensor.dtype)
+        for dim, stride in enumerate(tensor.stride()):
+            if isinstance(stride, int):
+                strides[arg.name, dim] = stride
+        alignment = tensor_proven_base_alignment(env, tensor)
+        if alignment is not None:
+            alignments[arg.name] = alignment
+    return strides, alignments, dtypes
+
+
 def vectorize_affine_tile_lanes(
     body: list[ast.stmt],
     device_function: DeviceFunction,
@@ -5117,11 +5145,9 @@ def vectorize_affine_tile_lanes(
     from .scalar_integer import integer_address_parameter_kinds
 
     env = CompileEnvironment.current()
-    strides = device_function.proven_tensor_stride_values()
+    strides, alignments, dtypes = packet_tensor_facts(device_function)
     packet_policies = device_function.cute_state.element_packet_policies
-    alignments = {}
     unplaced = set()
-    dtypes = {}
     extents: dict[str, int] | None = {} if realign_loads else None
     disjoint = device_function.proven_disjoint_tensor_pairs()
     # Every tensor argument, of any dtype and whatever the kernel does with
@@ -5153,21 +5179,16 @@ def vectorize_affine_tile_lanes(
     # last two of those.
     resized = _untraced_tensors(device_function) if memory is not None else frozenset()
     for arg in device_function.arguments:
-        if not isinstance(arg, TensorArg) or arg.fake_value.dtype not in PACKET_DTYPES:
+        if not isinstance(arg, TensorArg) or arg.name not in dtypes:
             continue
         tensor = arg.fake_value
-        dtypes[arg.name] = env.backend.dtype_str(tensor.dtype)
-        extent = None if extents is None else static_tensor_extent(tensor)
-        if extents is not None and extent is not None:
-            extents[arg.name] = extent
-        for dim, stride in enumerate(tensor.stride()):
-            if isinstance(stride, int):
-                strides[arg.name, dim] = stride
-        alignment = tensor_proven_base_alignment(env, tensor)
-        if alignment is not None:
-            alignments[arg.name] = alignment
-        elif (
-            copied_rows
+        if extents is not None:
+            extent = static_tensor_extent(tensor)
+            if extent is not None:
+                extents[arg.name] = extent
+        if (
+            arg.name not in alignments
+            and copied_rows
             and not env.tensor_placement_is_known(tensor)
             and env.traced_strides_hold(tensor)
             and tensor.untyped_storage()

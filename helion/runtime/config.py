@@ -279,7 +279,9 @@ class Config(Mapping[str, object]):
         cute_unswitch_selects: bool | None = None,
         cute_realign_reduction_rows: bool | None = None,
         cute_lane_quotients: bool | None = None,
+        cute_owner_epilogue: bool | None = None,
         cute_lane_unroll: int | None = None,
+        cute_unrolled_lane_packets: bool | None = None,
         cute_unpadded_rows: bool | None = None,
         cute_bool_byte_packets: bool | None = None,
         cute_uniform_lane_compares: bool | None = None,
@@ -698,6 +700,17 @@ class Config(Mapping[str, object]):
                 versions may hold keeps its two divisions under the option:
                 the pair is a call of a runtime module that the bundle's
                 export does not take.
+            cute_owner_epilogue: Run the statements behind a kernel's last
+                fold across a thread group of several warps (the scalar
+                arithmetic on the folded sums and the stores of its results)
+                on one lane for each result, the fold's owner lanes, where
+                every thread of the group ran them and stored the same
+                values. The stores are the kernel's own, bit for bit; the
+                warps without an owner lane skip the statements. For GPUs
+                whose fp64 unit runs one warp instruction at a time, where
+                fp64 statistics behind a fold occupy the SM once for every
+                warp of the group. Disabled by default; offered to the
+                autotuner for kernels with an fp64 sum or mean.
             cute_lane_unroll: Unroll factor (1, 2, 4, 8, 16) for per-thread
                 lane loops: every unrolled lane's loads, the scalar loads of
                 its vector loop included, issue before the first of them
@@ -716,8 +729,14 @@ class Config(Mapping[str, object]):
                 (``torch.cumsum(x[r, :], dim=1)``) with a vector width above 1,
                 it is the number of vectors that a thread holds in one round of
                 the scan, of up to 32 elements: the thread scans them in its
-                registers, and the threads combine once a round. A persistent
-                row whose explicit thread count,
+                registers, and the threads combine once a round. A lane whose
+                packets load under a guard (the complete fragments of a
+                gathered tile) loads them predicated on that guard in the load
+                phase: no memory is read where the guard is false. That needs
+                every tensor the kernel stores through proven apart from its
+                other tensors for every call the code serves; elsewhere such
+                packets stay in their branch. A persistent row whose explicit
+                thread count,
                 at most a warp, walks its static extent in whole lanes keeps
                 that layout under the knob beside a tile axis of several rows
                 per CTA (the rows in registers), in a kernel none of whose
@@ -741,6 +760,21 @@ class Config(Mapping[str, object]):
                 cooperative CTA to prefetch an aligned, contiguous BF16 matrix
                 row into L2 while the first warp reduces it. The row must be
                 immutable and fully in bounds. Off when omitted.
+            cute_unrolled_lane_packets: Load the lanes that cute_lane_unroll
+                issues first as packets where a thread's lanes are
+                neighbours in memory: a run of 2, 4 or 8 element loads of a
+                bf16 or 32-bit tensor (16 bytes at most) becomes one load at
+                the run's first lane, under that lane's guard (no memory is
+                read where it is false), when the run's lanes are proven to
+                share the guard and to lie one element apart from an aligned
+                address (a flat tile over an NCHW channel's (n, h, w)
+                elements, a tile along a contiguous dim). The lanes hold the
+                values the element loads read, so the kernel computes the
+                same bits; a kernel without such lanes generates exactly the
+                knob-off code. Disabled by default; offered to the autotuner
+                for kernels without a matmul that load a bf16 or 32-bit
+                tensor through a computed or gathered coordinate or under an
+                extra mask.
             cute_unpadded_rows: Run a persistent reduction row whose static
                 length is not a power of two unpadded and unmasked when the
                 config gives it a whole number of warps that one vector per
@@ -1917,7 +1951,9 @@ class Config(Mapping[str, object]):
             "cute_unswitch_selects": cute_unswitch_selects,
             "cute_realign_reduction_rows": cute_realign_reduction_rows,
             "cute_lane_quotients": cute_lane_quotients,
+            "cute_owner_epilogue": cute_owner_epilogue,
             "cute_lane_unroll": cute_lane_unroll,
+            "cute_unrolled_lane_packets": cute_unrolled_lane_packets,
             "cute_unpadded_rows": cute_unpadded_rows,
             "cute_bool_byte_packets": cute_bool_byte_packets,
             "cute_uniform_lane_compares": cute_uniform_lane_compares,

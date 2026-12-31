@@ -99,12 +99,12 @@ def _code(
         return bound.to_code(config)
 
 
-def _sweeps(
+def _sweep_nodes(
     fn: Callable[..., torch.Tensor] = scaled_workspace_reload,
     reloads: str = "auto",
     bool_byte_packets: bool = False,
-) -> tuple[str, str]:
-    """The reduce and consume sweeps of ``_code``."""
+) -> tuple[list[ast.stmt], ast.For, ast.For]:
+    """The kernel's body and its reduce and consume sweeps in ``_code``."""
     tree = ast.parse(_code(fn, reloads, bool_byte_packets))
     kernel = next(
         node
@@ -116,7 +116,32 @@ def _sweeps(
         for node in kernel.body
         if isinstance(node, ast.For) and ast.unparse(node.target) == "roffset_1"
     )
+    return kernel.body, reduce, consume
+
+
+def _sweeps(
+    fn: Callable[..., torch.Tensor] = scaled_workspace_reload,
+    reloads: str = "auto",
+    bool_byte_packets: bool = False,
+) -> tuple[str, str]:
+    """The reduce and consume sweeps of ``_code``."""
+    _body, reduce, consume = _sweep_nodes(fn, reloads, bool_byte_packets)
     return ast.unparse(reduce), ast.unparse(consume)
+
+
+def _barrier_ahead_of_the_consume_sweep(
+    fn: Callable[..., torch.Tensor] = scaled_workspace_reload,
+) -> bool:
+    """Whether the reload's barrier stands once, between the two sweeps
+    (``hoist_reload_barriers`` moves it there, behind every pass that gave
+    the consume sweep's loads their form behind it)."""
+    body, reduce, consume = _sweep_nodes(fn)
+    before = ast.unparse(body[body.index(consume) - 1])
+    return (
+        before == "cute.arch.sync_threads()"
+        and body.index(reduce) < body.index(consume) - 1
+        and "cute.arch.sync_threads()" not in ast.unparse(consume)
+    )
 
 
 def _loads(sweep: str, tensor: str) -> tuple[int, int]:
@@ -145,7 +170,7 @@ def test_read_only_packet_passes_the_raw_barrier() -> None:
     # The barrier orders the workspace stores before its reload, which stays
     # per element behind it; ``grad``, which nothing writes, loads as packets.
     _reduce, consume = _sweeps()
-    assert "cute.arch.sync_threads()" in consume
+    assert _barrier_ahead_of_the_consume_sweep()
     assert _loads(consume, "grad") == (1, 0)
     assert _loads(consume, "ws") == (0, 1)
 
@@ -156,7 +181,7 @@ def test_written_tensor_stays_behind_the_raw_barrier() -> None:
     # them, still loads packets.
     reduce, consume = _sweeps(_inplace_scaled_reload)
     assert _loads(reduce, "grad") == (1, 0)
-    assert "cute.arch.sync_threads()" in consume
+    assert _barrier_ahead_of_the_consume_sweep(_inplace_scaled_reload)
     assert _loads(consume, "grad") == (0, 1)
 
 

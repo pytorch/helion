@@ -8423,8 +8423,10 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
     ``WHOLE_CHUNK_ROWS`` rows also gets a seed that covers it in one chunk,
     and a seed whose chunk is longer than the reduction runs it in one pass
     of a clamped chunk; a grid of too few CTAs gets a narrower tile with up
-    to 1024 threads per CTA (``_narrow_tile_shape``), and one of about a CTA
-    for each SM (``_wide_block_shapes``).  A 16-bit input whose
+    to 1024 threads per CTA (``_narrow_tile_shape``), a twin of it with
+    fewer reduction threads where that tile's grid has more CTAs than the
+    target (``_narrow_device_threads_shape``), and one of about a CTA for
+    each SM (``_wide_block_shapes``).  A 16-bit input whose
     rows start on L2 lines also gets line-per-warp twins: a warp along the
     tile at the packet that makes it read one line of a row
     (``_line_warp_shapes``).  The input is the matched load's
@@ -8568,6 +8570,72 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
             reduction_threads * cls.NARROW_UNROLL,
             cls.NARROW_UNROLL,
         )
+
+    @classmethod
+    def _narrow_device_threads_shape(
+        cls,
+        env: CompileEnvironment,
+        device_ir: DeviceIR,
+        tile_block_id: int,
+        vec: int,
+        narrow: tuple[int, int, int, int],
+    ) -> tuple[int, int, int, int] | None:
+        """A twin of the narrow seed (``_narrow_tile_shape``'s ``narrow``)
+        whose reduction threads keep the target's threads on the device.
+
+        The narrow tile is a power of two, and the axis is cut into whole
+        tiles, so its grid can hold more CTAs than the target (under three
+        times as many), and the ``NARROW_CTA_THREADS`` each of them keeps
+        are then as many times the threads that the target stands for
+        (``NARROW_CTA_THREADS`` on each of its CTAs).  The pool of
+        ``_narrow_tile_shape`` gets 1152 CTAs
+        of 16 columns for a target of 608 (152 SMs), and its 64 reduction
+        threads put 970 threads on an SM.  The twin takes the reduction
+        threads that the narrow seed takes where its grid is short of the
+        target: those of the target's threads over the grid's CTAs, here 32.
+        Measured on GB300 behind the statistics kernels of its port (a
+        BatchNorm-SiLU pool of better-benchmark, the L2 flushed before every
+        call, before any search), reduction threads against vector threads
+        along the tile:
+
+        ====== ===== ===== ===== ===== =====
+        tile     8    16    32    64   128
+        ====== ===== ===== ===== ===== =====
+        1      157.6  91.5 103.5 136.4 159.9
+        2      113.7  68.1  49.7  63.2  83.9
+        4      114.7  74.0  79.7  79.0  95.0
+        8      122.3  76.1  91.6  85.6 163.8
+        ====== ===== ===== ===== ===== =====
+
+        (us; the narrow seed is 2 by 64, the twin 2 by 32, and the count of
+        this rule is the fastest of its row for 2, 4 and 8 vector threads).
+        Five of six cold searches of that kernel without the twin ended two
+        images a CTA wide at 51.2 to 52.0 us, four settings from the twin's
+        layout with every step between them slower, and one found it (47.8
+        us).  A BatchNorm-ReLU pool over [512, 784, 120] read 33.3 us at its
+        twin (8 by 8) for the narrow seed's 54.6, behind the measured shapes'
+        29.2.
+
+        None where the narrow seed's reduction threads are already that
+        count or fewer: a grid no larger than the target, which keeps the
+        threads of the CTAs it lacks.
+        """
+        narrow_threads, reduction_threads, _, unroll = narrow
+        num_sm = _device_num_sm(env)
+        other_ctas = _other_block_ctas(env, device_ir, tile_block_id)
+        # (the narrow seed exists, so the device and the grid are known)
+        assert num_sm is not None and other_ctas is not None
+        extent = env.config_spec.block_sizes.block_id_lookup(tile_block_id).size_hint
+        ctas = other_ctas * -(-extent // (narrow_threads * vec))
+        device_threads = prev_power_of_2(
+            cls.NARROW_CTA_THREADS
+            * cls.NARROW_MIN_CTAS_PER_SM
+            * num_sm
+            // (ctas * narrow_threads)
+        )
+        if device_threads >= reduction_threads:
+            return None
+        return (narrow_threads, device_threads, device_threads * unroll, unroll)
 
     @classmethod
     def _wide_block_shapes(
@@ -9152,6 +9220,11 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
         )
         if narrow is not None:
             shapes.append(narrow)
+            device_threads = cls._narrow_device_threads_shape(
+                env, device_ir, tile_block_id, vec, narrow
+            )
+            if device_threads is not None:
+                shapes.append(device_threads)
         base = shapes[base_index]
         whole = next_power_of_2(max(1, rl_spec.size_hint))
         # A reduction short enough for one chunk, past the base shape's

@@ -92,6 +92,10 @@ DEVICE_BODY_PASS_NAMES = [
     "pack_fp32_constexpr_loops",
     "hoist_packed_factored_reductions",
     "pack_bf16_recurrences",
+    # Behind the passes that read a load phase of the lane unroll, ahead of
+    # the proofs over lane offsets: the phase's lanes as packets
+    # (``cute_unrolled_lane_packets``).
+    "pack_unrolled_lane_loads",
     "divide_vector_bases",
     "peel_partial_chunks",
     "simplify_proven_loop_bounds",
@@ -181,6 +185,12 @@ KERNEL_DEF_PASS_NAMES = [
     # A check of the finished kernel (``cute_mixed_tile_order``): no reader of
     # the block index outside the grid's coordinates.
     "check_mixed_tile_order",
+    # A reload's read-after-write barrier leaves the loops that store nothing
+    # it orders, behind every pass that gave the reload its form.
+    "hoist_reload_barriers",
+    # The statements behind a cross-warp fold on the fold's owner lanes
+    # (``cute_owner_epilogue``), with the barriers a section replaces.
+    "owner_epilogue",
     # Last, over final names: the sine and the cosine of one value.
     "share_sincos",
 ]

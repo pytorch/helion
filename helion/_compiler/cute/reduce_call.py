@@ -270,7 +270,8 @@ class ReduceCall:
 
     ``render`` writes the exact text the emitters produce (positional input,
     op literal, identity and lane expressions; integer keywords in the
-    dispatcher's order; ``fp32_redux=True`` last when set), and ``parse``
+    dispatcher's order; ``fp32_redux=True`` behind them when set, and last
+    ``owner_fold=True`` of a shared two-stage call), and ``parse``
     reads it back from an ``ast.Call``.  Expressions are kept as source text
     so a record survives the unparse-and-reparse cloning of the passes.
     """
@@ -292,6 +293,9 @@ class ReduceCall:
     buffers: tuple[str, str] | None = None
     cluster_n: int | None = None
     fp32_redux: bool = False
+    # Shared two-stage: the result is read on the group's owner lanes alone
+    # (``owner_epilogue``), so the serial form folds on the owner's warp.
+    owner_fold: bool = False
 
     @property
     def helper(self) -> str:
@@ -300,6 +304,9 @@ class ReduceCall:
     def render(self) -> str:
         head = f"{self.input}, {self.op!r}, {self.identity}, {self.lane_expr}"
         redux = ", fp32_redux=True" if self.fp32_redux else ""
+        if self.owner_fold:
+            assert self.scope is ReduceScope.SHARED_TWO_STAGE
+            redux += ", owner_fold=True"
         if self.scope is ReduceScope.WARP:
             tail = f"pre={self.pre}, group_span={self.group_span}"
         elif self.scope is ReduceScope.SHARED_TWO_STAGE:
@@ -347,9 +354,20 @@ class ReduceCall:
         if not (isinstance(op_node, ast.Constant) and isinstance(op_node.value, str)):
             return None
         keywords = [keyword.arg for keyword in node.keywords]
+        owner_fold = False
+        if (
+            keywords
+            and keywords[-1] == "owner_fold"
+            and scope is ReduceScope.SHARED_TWO_STAGE
+        ):
+            value = node.keywords[-1].value
+            if not (isinstance(value, ast.Constant) and value.value is True):
+                return None
+            owner_fold = True
+            keywords = keywords[:-1]
         fp32_redux = False
         if keywords and keywords[-1] == "fp32_redux":
-            value = node.keywords[-1].value
+            value = node.keywords[len(keywords) - 1].value
             if not (isinstance(value, ast.Constant) and value.value is True):
                 return None
             fp32_redux = True
@@ -391,4 +409,5 @@ class ReduceCall:
             ),
             cluster_n=ints.get("cluster_n"),
             fp32_redux=fp32_redux,
+            owner_fold=owner_fold,
         )

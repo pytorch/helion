@@ -121,7 +121,7 @@ _BASE_VALID_KEYS = """
     cute_grouped_prefix_scan cute_grouped_rna_block_k cute_grouped_rna_warps
     cute_guarded_lanes cute_indexed_packets
     cute_host_paired_sum cute_independent_reduction cute_integer_loop_reduction
-    cute_lane_layouts cute_lane_quotients cute_lane_unroll cute_masked_packets
+    cute_lane_layouts cute_lane_quotients cute_lane_unroll cute_unrolled_lane_packets cute_owner_epilogue cute_masked_packets
     cute_materialized_operand_schedule
     cute_materialized_schedule cute_matmul_family cute_min_blocks_per_mp
     cute_mixed_tile_order
@@ -361,7 +361,7 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     cute_grouped_prefix_scan cute_grouped_rna_block_k cute_grouped_rna_warps
     cute_guarded_lanes cute_indexed_packets
     cute_host_paired_sum cute_independent_reduction cute_integer_loop_reduction
-    cute_lane_layouts cute_lane_quotients cute_lane_unroll cute_masked_packets
+    cute_lane_layouts cute_lane_quotients cute_lane_unroll cute_unrolled_lane_packets cute_owner_epilogue cute_masked_packets
     cute_materialized_operand_schedule
     cute_materialized_schedule cute_matmul_family cute_min_blocks_per_mp
     cute_mixed_tile_order
@@ -547,7 +547,7 @@ _BASE_CUTE_IMPLICIT_DEFAULT_KEYS = """
     cute_grid_lane_jam
     cute_guarded_lanes cute_indexed_packets
     cute_host_paired_sum cute_independent_reduction cute_integer_loop_reduction
-    cute_lane_quotients cute_lane_unroll cute_masked_packets
+    cute_lane_quotients cute_lane_unroll cute_unrolled_lane_packets cute_owner_epilogue cute_masked_packets
     cute_materialized_operand_schedule cute_materialized_schedule
     cute_mixed_tile_order
     cute_cached_gathers cute_early_sweep_loads cute_end_idle_blocks cute_narrow_load_hints cute_packet_prefetch cute_pair_lane_math cute_pdl cute_pdl_capture_overlap cute_pdl_defer_wait cute_pdl_release cute_pipeline_row_packets cute_pointer_packets cute_pointwise_pid_type
@@ -686,7 +686,7 @@ _BASE_CUTE_ACCEPTED = """
     cute_grouped_prefix_scan cute_grouped_rna_block_k cute_grouped_rna_warps
     cute_guarded_lanes cute_indexed_packets
     cute_host_paired_sum cute_independent_reduction cute_integer_loop_reduction
-    cute_lane_layouts cute_lane_quotients cute_lane_unroll cute_masked_packets
+    cute_lane_layouts cute_lane_quotients cute_lane_unroll cute_unrolled_lane_packets cute_owner_epilogue cute_masked_packets
     cute_materialized_operand_schedule
     cute_materialized_schedule cute_matmul_family cute_min_blocks_per_mp
     cute_mixed_tile_order

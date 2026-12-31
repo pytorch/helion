@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import functools
+import math
 import operator
 from typing import TYPE_CHECKING
 
@@ -209,6 +210,7 @@ from .cute_fragment_warp_scan import register_gather_warp_scan_coverage
 from .cute_fragment_wide_cta import CuteFragmentWideCtaHeuristic
 from .cute_full_chunk_row import CuteFullChunkRowHeuristic
 from .cute_gathered_bf16_mma import CuteGatheredBf16MmaSeed
+from .cute_gathered_sweeps import CuteGatheredSweepHeuristic
 from .cute_gemv_fragment_mma import CuteGemvFragmentMmaHeuristic
 from .cute_gemv_ring_mma import CuteGemvRingMmaHeuristic
 from .cute_grouped_rna import CuteGroupedRnaHeuristic
@@ -1032,6 +1034,14 @@ def postprocess_seed_configs(
             configs.extend(fallback)
             env.config_spec.autotuner_heuristics.append(CuteFallbackTileHeuristic.name)
             env.config_spec.autotuner_lead_seeds.extend(fallback)
+    if not configs:
+        # Nor is it one nest of tiles: the sweeps of a grid cell that reduce
+        # beside a store through a gathered coordinate, each on four warps.
+        sweeps = CuteGatheredSweepHeuristic.get_seed_configs(env, device_ir)
+        if sweeps:
+            configs.extend(sweeps)
+            env.config_spec.autotuner_heuristics.append(CuteGatheredSweepHeuristic.name)
+            env.config_spec.autotuner_lead_seeds.extend(sweeps)
     # One element per thread for a kernel whose lanes cannot be ordered,
     # after every other family: the seeds a kernel had keep their positions.
     thread_tiles = [
@@ -1666,6 +1676,117 @@ def register_realign_reduction_rows_coverage(env: CompileEnvironment) -> None:
     )
 
 
+def register_owner_epilogue_coverage(env: CompileEnvironment) -> None:
+    """Cover ``cute_owner_epilogue`` on the first compiler seeds whose
+    thread block may span more than one warp.
+
+    The knob is off by default, so every seed renders as before.  The pass
+    puts the statements behind a fold across a thread group of several
+    warps under the fold's owner test, so that the warps without an owner
+    lane skip them: a seed whose block is one warp has no such warp, and
+    its witness would render as its carrier.  (So does the witness of a
+    larger block whose folds stay within a warp.)  A witness is an extra
+    candidate, measured like any other.
+    """
+    spec = env.config_spec
+    if not spec.cute_owner_epilogue_sites:
+        return
+
+    def carries(seed: Config) -> bool:
+        threads = seed.config.get("num_threads")
+        if not isinstance(threads, list):
+            return False
+        counts = [count for count in threads if isinstance(count, int)]
+        # 0 leaves an axis's thread count to the lowering.
+        return 0 in counts or math.prod(counts) > 32
+
+    _register_knob_witnesses(
+        env, key="cute_owner_epilogue", mechanism="cute.owner_epilogue", carries=carries
+    )
+
+
+def register_unrolled_lane_packets_coverage(env: CompileEnvironment) -> None:
+    """Cover ``cute_unrolled_lane_packets`` on the first carriers whose lanes
+    the lane unroll issues first, each thread on a run of neighbours.
+
+    The knob is off by default, so every seed renders as before.  The pass
+    packs the element loads of a load phase of ``cute_lane_unroll`` where a
+    thread's lanes lie one element apart, so a carrier names an unroll above
+    one and ``blocked`` lanes on every tile (strided lanes lie a thread
+    count apart); a witness whose lanes are still no neighbours in memory (a
+    tile along a dim that is not the tensor's contiguous one) renders as
+    its carrier.  The carriers are those of ``cute_fixed_point_sums`` with
+    their sums in integers where that knob has them (its twin gives a
+    thread one unrolled block of lanes, the layout the integer sums are fast
+    in, and the packets are timed where the search will use them), and the
+    compiler seeds otherwise.  A witness is an extra candidate, measured
+    like any other.  A seed that holds the knob itself
+    (``CuteGatheredSweepHeuristic``'s) carries none: a carrier holds every
+    covered knob at its default (``append_compiler_coverage``), and the seed
+    is timed with the knob on as it is.  Without a carrier the group is
+    registered all the same: the knob does nothing in a config that unrolls
+    no lanes, so the random configs of the initial population keep it off,
+    and the search flips it from a row that unrolls.  A search has such
+    rows where a witness or a seed unrolls or the kernel's structure opens
+    ``cute_lane_unroll`` to it (``cute_flat_fields``: a pointwise kernel
+    with such a load and a kernel that reduces beside a gathered store
+    among them); where the search holds the unroll at one, the knob acts
+    in a config that names the unroll itself.
+    """
+    spec = env.config_spec
+    key = "cute_unrolled_lane_packets"
+    if key not in spec._flat_fields():
+        return
+
+    def unrolls(seed: Config) -> bool:
+        unroll = seed.config.get("cute_lane_unroll", 1)
+        return isinstance(unroll, int) and unroll > 1
+
+    def blocked(seed: Config, **knobs: object) -> Config:
+        values = deepcopy(seed.config) | knobs
+        layouts = values.get("cute_lane_layouts")
+        if isinstance(layouts, list):
+            values["cute_lane_layouts"] = ["blocked"] * len(layouts)
+        return Config.from_dict(values)
+
+    sums = next(
+        (
+            group
+            for group in spec.compiler_coverage_groups
+            if group.key == "cute_fixed_point_sums"
+        ),
+        None,
+    )
+    if sums is not None:
+        candidates = dedupe_configs(
+            [
+                blocked(witness.carrier, **{sums.key: True})
+                for witness in sums.witnesses
+                if unrolls(witness.carrier)
+            ]
+        )
+        if candidates and _register_knob_witnesses(
+            env,
+            key=key,
+            mechanism="cute.unrolled_lane_packets",
+            candidates=candidates,
+            dependencies=(CoverageDependency(sums.mechanism, sums.key, True),),
+        ):
+            return
+    generation = spec.create_config_generation()
+    seeds = _carrier_seeds(
+        env, [seed for _flat, seed in generation.seed_flat_config_pairs()]
+    )
+    _register_knob_witnesses(
+        env,
+        key=key,
+        mechanism="cute.unrolled_lane_packets",
+        carries=lambda seed: seed.config.get(key) is not True,
+        candidates=dedupe_configs([blocked(seed) for seed in seeds if unrolls(seed)]),
+        own_without_witnesses=True,
+    )
+
+
 def register_lane_quotients_coverage(env: CompileEnvironment) -> None:
     """Cover ``cute_lane_quotients`` on the first compiler seeds that fold
     every reduction across a thread group of one warp.
@@ -2042,7 +2163,9 @@ def register_coverage_groups(env: CompileEnvironment, device_ir: DeviceIR) -> No
     register_compensated_sums_coverage(env)
     register_unswitch_selects_coverage(env)
     register_realign_reduction_rows_coverage(env)
+    register_unrolled_lane_packets_coverage(env)
     register_lane_quotients_coverage(env)
+    register_owner_epilogue_coverage(env)
     register_uniform_lane_compares_coverage(env)
     if env.config_spec.cute_share_invariant_operand_fires is None:
         # Automatic seeds are off: the shape's layout, its bytes and the

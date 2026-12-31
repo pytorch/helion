@@ -136,6 +136,15 @@ _FORMS = [
         f"{WARP}(v, 'max', cutlass.Float32(float('-inf')), lane, "
         "pre=1, group_span=32, fp32_redux=True)"
     ),
+    # The result read on the owner lanes alone (``owner_epilogue``).
+    (
+        f"{TWO_STAGE}(v, 'sum', cutlass.Float64(0), a, b, c, "
+        "pre=1, group_span=128, group_count=1, owner_fold=True)"
+    ),
+    (
+        f"{TWO_STAGE}(v, 'max', cutlass.Float32(float('-inf')), a, b, c, "
+        "pre=1, group_span=128, group_count=1, fp32_redux=True, owner_fold=True)"
+    ),
 ]
 
 
@@ -214,6 +223,12 @@ def test_render_spells_the_emitter_forms() -> None:
         f"{TWO_STAGE}(v, 'sum', cutlass.Float32(0), a, b, c, pre=1, group_span=64)",
         # A keyword that is not an integer literal.
         f"{WARP}(v, 'sum', cutlass.Float32(0), lane, pre=2, group_span=span)",
+        # ``owner_fold`` is the shared two-stage form's, and only set.
+        f"{WARP}(v, 'sum', cutlass.Float32(0), lane, pre=2, group_span=16, owner_fold=True)",
+        (
+            f"{TWO_STAGE}(v, 'sum', cutlass.Float32(0), a, b, c, pre=1, group_span=64, "
+            "group_count=1, owner_fold=False)"
+        ),
         "cute.arch.warp_reduction_sum(v, threads_in_group=32)",
     ],
 )
