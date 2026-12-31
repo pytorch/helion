@@ -20,6 +20,7 @@ from helion._testing import skipIfNotCUDA
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import mock_cuda_unavailable
 from helion._testing.cute_index_math import flat_channel_code
+from helion._testing.cute_index_math import flat_channel_config
 from helion._testing.cute_index_math import flat_channel_scale
 from helion._testing.cute_index_math import group_affine_config
 from helion._testing.cute_index_math import group_affine_rows
@@ -808,6 +809,91 @@ def test_only_an_integer_base_of_the_offsets_type_is_divided(
 def test_flat_channel_gather_divides_once_per_vector(side: int) -> None:
     code = flat_channel_code(side)
     assert ("lane_base_0 // v_" in code) is (side == 28), code
+
+
+@helion.kernel(
+    backend="cute", static_shapes=True, autotune_effort="none", index_dtype=torch.int32
+)
+def _flat_channel_scale_from(
+    x: torch.Tensor, scale: torch.Tensor, shift: int
+) -> torch.Tensor:
+    """``flat_channel_scale`` by the channel of the element ``shift``
+    further on, with a host literal of the parameter's name behind the
+    launch."""
+    _, channels, height, width = x.shape
+    flat = x.view(-1)
+    out = torch.empty_like(flat)
+    for tile in hl.tile(flat.size(0)):
+        channel = ((tile.index + shift) // (height * width)) % channels
+        out[tile] = (flat[tile].to(torch.float32) * scale[channel]).to(out.dtype)
+    shift = 0
+    return out.view_as(x)
+
+
+@helion.kernel(
+    backend="cute", static_shapes=True, autotune_effort="none", index_dtype=torch.int32
+)
+def _flat_channel_scale_from_id(
+    x: torch.Tensor,
+    scale: torch.Tensor,
+    id: int,  # noqa: A002
+) -> torch.Tensor:
+    """``_flat_channel_scale_from`` with its parameter under a name that
+    the kernel has another for (``id_1``: ``id`` is a builtin), and a host
+    literal of that other name."""
+    _, channels, height, width = x.shape
+    flat = x.view(-1)
+    out = torch.empty_like(flat)
+    for tile in hl.tile(flat.size(0)):
+        channel = ((tile.index + id) // (height * width)) % channels
+        out[tile] = (flat[tile].to(torch.float32) * scale[channel]).to(out.dtype)
+    id_1 = 0  # noqa: F841
+    return out.view_as(x)
+
+
+def _shifted_channel_args(device: torch.device | str) -> tuple[torch.Tensor, ...]:
+    generator = torch.Generator().manual_seed(0)
+    x = torch.randn(4, 24, 28, 28, generator=generator).to(torch.bfloat16)
+    return x.to(device), torch.arange(1, 25, dtype=torch.float32, device=device)
+
+
+@pytest.mark.parametrize(
+    ("kernel", "parameter"),
+    [(_flat_channel_scale_from, "shift"), (_flat_channel_scale_from_id, "id_1")],
+)
+def test_a_host_literal_is_no_value_of_a_runtime_parameter(
+    kernel: helion.Kernel[torch.Tensor], parameter: str
+) -> None:
+    # The host has the literal 0 for the parameter's name in the kernel,
+    # bound behind the launch or to another variable of that spelling,
+    # which is not what the launch passes: the lanes of a vector that
+    # starts 3 elements short of a channel's end are in two channels, and
+    # each divides its own index.
+    with mock_cuda_unavailable():
+        bound = cpu_bind(kernel, (*_shifted_channel_args("cpu"), 3))
+        code = bound.to_code(flat_channel_config(bound))
+    assert re.search(rf"def _helion_\w+\(.*\b{parameter}\):", code), code
+    lanes = code[code.index("for vec_lane_0 in cutlass.range_constexpr(8):") :]
+    assert re.search(r"(v_\d+) = indices_0 \+ v_\d+\n +v_\d+ = \1 // v_\d+\n", lanes), (
+        code
+    )
+    assert not re.search(r"lane_base_0 \+ v_\d+\) // v_\d+", code), code
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize(
+    "kernel", [_flat_channel_scale_from, _flat_channel_scale_from_id]
+)
+def test_cuda_a_channel_a_runtime_parameter_further_on_is_the_elements_own(
+    kernel: helion.Kernel[torch.Tensor],
+) -> None:
+    x, scale = _shifted_channel_args(DEVICE)
+    bound = kernel.bind((x, scale, 3))
+    result = bound.compile_config(flat_channel_config(bound))(x, scale, 3)
+    channel = ((torch.arange(x.numel(), device=DEVICE) + 3) // 784) % 24
+    expected = (x.view(-1).to(torch.float32) * scale[channel]).to(x.dtype)
+    assert torch.equal(result, expected.view_as(x))
 
 
 @pytest.mark.parametrize("uniform_compares", [False, True])

@@ -102,9 +102,9 @@ at most) that every load of it proves:
   cutlass.Int32(i + 2147483647)`` sum to ``i + 2**32``, and its last
   offset wraps between lane 0 and lane 1.)
 - A static value is taken for a name the kernel neither binds nor takes as
-  a parameter (a module constant): ``constexpr_values`` holds the host's
-  last literal for a name, which is not what the launch passes for a
-  parameter the host binds again (a literal behind the launch).
+  a parameter (a module constant): the pass reads no parameter's value,
+  and a name the kernel binds holds what the kernel bound, whatever
+  literal the host has for a name spelled the same.
 - A predicated packet evaluates its address whatever its guard says,
   where the element load's conditional skips it.  So the address of a
   guarded load is one that is defined whatever its names hold
