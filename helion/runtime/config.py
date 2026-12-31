@@ -534,21 +534,24 @@ class Config(Mapping[str, object]):
                 with a row term, a load the proofs do not cover and an image
                 past the target's per-block shared memory keep the knob-off
                 code.
-            cute_pair_lane_math: Run the exps, log1ps, exact divisions and
-                fp32 products, sums, differences and fmas of adjacent vector
-                lanes together as Blackwell's packed fp32 instructions
-                (sm_100): fewer instructions per element, at the cost of
-                the registers the second lane holds early. The results are
-                bitwise unchanged. It also folds the maxima and minima of
-                bf16 and f16 vector lanes as packed half2 words. It applies
-                to kernels with fp32 exps, sigmoids, log1ps, divisions or
-                arithmetic, or bf16/f16 max or min reductions, without
-                ``fast_math`` or a matmul, and is on by default where it is
-                part of the kernel's autotune search space; a kernel whose
-                search space is another one (the register top-k
-                selection's) has it off unless the config sets it. It does
-                not apply under ``cute_guarded_lanes``, whose pass leaves
-                packed pairs where they are.
+            cute_pair_lane_math: Run the exps, erfs, log1ps, tanhs, exact
+                divisions and fp32 products, sums, differences and fmas of
+                adjacent vector lanes together as Blackwell's packed fp32
+                instructions (sm_100): fewer instructions per element, at the
+                cost of the registers the second lane holds early. Each paired
+                operation returns the bits of its scalar form. The last bits of a
+                result can still change: beside paired operations the compiler may
+                fuse other products into other sums of the kernel. It also folds
+                the maxima and minima of bf16 and f16 vector lanes as packed half2
+                words.
+                It applies to kernels with fp32 exps, sigmoids, erfs, log1ps,
+                tanhs, divisions or arithmetic, or bf16/f16 max or min
+                reductions, without ``fast_math`` or a matmul, and is on by
+                default where it is part of the kernel's autotune search space;
+                a kernel whose search space is another one (the register top-k
+                selection's) has it off unless the config sets it. It does not
+                apply under ``cute_guarded_lanes``, whose pass leaves packed
+                pairs where they are.
             cute_end_idle_blocks: End a block at once whose stores would all
                 be masked off, one past the end of its list in a kernel over
                 lists of unequal length, say. It applies to a loop whose only

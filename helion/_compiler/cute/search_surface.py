@@ -713,10 +713,10 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     config_spec.cute_pipeline_row_packet_sites = bool(
         config_spec.reduction_loops
     ) and has_row_packet_pairs(device_ir)
-    # Exps (sigmoids lower through one), log1ps, exact divisions or fp32 products,
-    # sums and differences to pair over vector lanes in Blackwell's packed
-    # fp32 instructions, or half-precision maxima to fold as half2 words;
-    # not in a kernel with a matmul (its facts are recorded by now).
+    # Exps (sigmoids lower through one), erfs, log1ps, tanhs, exact divisions or
+    # fp32 products, sums and differences to pair over vector lanes in
+    # Blackwell's packed fp32 instructions, or half-precision maxima to fold as
+    # half2 words; not in a kernel with a matmul (its facts are recorded by now).
     config_spec.cute_pair_lane_math_sites = (
         config_spec.target_device_capability is not None
         and config_spec.target_device_capability >= (10, 0)

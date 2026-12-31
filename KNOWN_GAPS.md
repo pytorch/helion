@@ -2318,35 +2318,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   changes the text of every such number.
 - Pinned by: none.
 
-## cute-pair-lane-math-changes-last-bits
-
-- Area: CuTe `cute_pair_lane_math`, fp32 sums that the compiler may fuse in more
-  than one way.
-- What is wrong: the option promises the bits of the code without it. The
-  compiler chooses which product a sum of two products fuses, and which of the
-  sums that read one product fuse it, also where the kernel computes that
-  product twice.
-  Packing other operations of the loop changes its choice. For
-  `t = torch.nn.functional.mish(x[i, :])` and
-  `out[i, :] = t + t.sum(-1)[:, None]` over fp32 rows of 384, at
-  `block_sizes [4]`, `num_threads [4, 32]`, `cute_vector_widths [4, 1]` and
-  `cute_reduction_reloads ["register"]`, the PTX of a thread's 12 last sums has
-  11 adds and one fma without the option and 12 fmas with it, and 3,502 of
-  24,576 elements differ (B200, CuTe DSL 4.8.1). No sum is packed in either.
-  A sum of two products shows it with `(x[i, j] + w[i, j]) * 2.0 + x[i, j] * z[i, j]`
-  over fp32 rows of 1,024, at `block_sizes [1, 256]`, `num_threads [1, 64]` and
-  `cute_vector_widths [1, 4]`: the option packs `x + w`, and 9,680 of 65,536 elements
-  differ (GB200).
-  A product that two loops compute shows it with `t = x[i, :] * w[i, :]` and
-  `out[i, :] = t + t.amax(-1)[:, None]` over fp32 rows of 384, at the config of
-  `mish` but with `cute_reduction_reloads ["gmem"]`: the option packs the product
-  of the maximum's loop, and 1,788 of 24,576 elements differ (GB200).
-- Since: on `main` when the entry was added.
-- Why deferred: the scalar code would have to say itself which sums fuse,
-  with and without the option. That changes the code of every kernel that
-  adds to a product.
-- Pinned by: none.
-
 ## float-sum-without-its-tunable-folded
 
 - Area: a float sum in which a tunable that the device loop declares

@@ -78,14 +78,13 @@ _ERF_SMALL = (
     0.12837916612625122,
 )
 
-# Libdevice ``__nv_tanhf`` exact arithmetic (CUDA 13 / sm_100):
-#   t = |x|
-#   t >= TANH_THR: 1.0 if t >= TANH_ONE else 1 - 2 * rcp(ex2(t * 2*log2(e)) + 1)
-#   t <  TANH_THR: t + t * t^2 * Q(t^2)
-# Applying ``copysign(mag, x)`` once after selecting preserves ``-0.0`` and
+# Libdevice ``__nv_tanhf`` exact arithmetic (CUDA 13 / sm_100), t = |x|:
+#   t >= TANH_THR: copysign(1 - 2 * rcp(ex2(t * 2*log2(e)) + 1), x)
+#   t <  TANH_THR: x + x * (x^2 * Q(x^2) + 0.0)
 # matches ``cute.math.tanh`` bit for bit (0 ULP) across FP32, NaN, and +-inf.
+# Libdevice also returns 1.0 from t = 9.010913848876953 on, where the first form
+# rounds to it anyway.
 _TANH_K = 2.885390043258667
-_TANH_ONE = 9.010913848876953
 _TANH_THR = 0.6000000238418579
 _TANH_Q = (
     0.01573968306183815,
@@ -351,8 +350,8 @@ def _erf_libdevice_chunk(
     ]
     big_exp = [
         (
-            cute.math.exp2(-cute.math.abs(b0), fastmath=True),
-            cute.math.exp2(-cute.math.abs(b1), fastmath=True),
+            cute.math.exp2(-cute.math.abs(b0), approx=True, ftz=True),
+            cute.math.exp2(-cute.math.abs(b1), approx=True, ftz=True),
         )
         for b0, b1 in big_arg
     ]
@@ -385,12 +384,12 @@ def _tanh_libdevice_chunk(
     ip: ir.InsertionPoint | None,
 ) -> list[_F32Pair]:
     ts = [(cute.math.abs(x0), cute.math.abs(x1)) for x0, x1 in xs]
-    ss = [cute.arch.mul_packed_f32x2(t, t) for t in ts]
+    ss = [cute.arch.mul_packed_f32x2(x, x) for x in xs]
     tks = [cute.arch.mul_packed_f32x2(t, (_TANH_K, _TANH_K)) for t in ts]
     es = [
         (
-            cute.math.exp2(k0, fastmath=True),
-            cute.math.exp2(k1, fastmath=True),
+            cute.math.exp2(k0, approx=True, ftz=True),
+            cute.math.exp2(k1, approx=True, ftz=True),
         )
         for k0, k1 in tks
     ]
@@ -402,33 +401,31 @@ def _tanh_libdevice_chunk(
         )
         for d0, d1 in ds
     ]
-    big_raw = [cute.arch.fma_packed_f32x2(r, (-2.0, -2.0), (1.0, 1.0)) for r in rs]
-    one = Float32(1.0)
+    big_mag = [cute.arch.fma_packed_f32x2(r, (-2.0, -2.0), (1.0, 1.0)) for r in rs]
     big = [
         (
-            _select_f32(t0 >= _TANH_ONE, one, b0, loc=loc, ip=ip),
-            _select_f32(t1 >= _TANH_ONE, one, b1, loc=loc, ip=ip),
+            _copysign_f32_ptx(m0, x0, loc=loc, ip=ip),
+            _copysign_f32_ptx(m1, x1, loc=loc, ip=ip),
         )
-        for (t0, t1), (b0, b1) in zip(ts, big_raw, strict=True)
+        for (m0, m1), (x0, x1) in zip(big_mag, xs, strict=True)
     ]
+    # ``x^2 * Q(x^2)`` is -0.0 for a zero, and adding 0.0 keeps the zero's sign in
+    # ``x + x * (...)``.  From its bits: the DSL's cache of constants does not tell
+    # 0.0 from a -0.0 of the kernel.
+    zero_bits = Int32(0).ir_value(loc=loc, ip=ip)
+    zero = Float32(arith.bitcast(T.f32(), zero_bits, loc=loc, ip=ip))
     qs = _horner_chunk(ss, _TANH_Q)
-    qss = list(starmap(cute.arch.mul_packed_f32x2, zip(qs, ss, strict=True)))
-    small = [
-        cute.arch.fma_packed_f32x2(qs_i, t, t) for qs_i, t in zip(qss, ts, strict=True)
+    qss = [
+        cute.arch.fma_packed_f32x2(q, s, (zero, zero))
+        for q, s in zip(qs, ss, strict=True)
     ]
-    mags = [
+    small = [cute.arch.fma_packed_f32x2(q, x, x) for q, x in zip(qss, xs, strict=True)]
+    return [
         (
             _select_f32(t0 >= _TANH_THR, b0, s0, loc=loc, ip=ip),
             _select_f32(t1 >= _TANH_THR, b1, s1, loc=loc, ip=ip),
         )
         for (t0, t1), (b0, b1), (s0, s1) in zip(ts, big, small, strict=True)
-    ]
-    return [
-        (
-            _copysign_f32_ptx(m0, x0, loc=loc, ip=ip),
-            _copysign_f32_ptx(m1, x1, loc=loc, ip=ip),
-        )
-        for (m0, m1), (x0, x1) in zip(mags, xs, strict=True)
     ]
 
 
@@ -760,6 +757,32 @@ def gelu_erf_exact_f32x2(
         loc=loc,
         ip=ip,
     )
+
+
+@dsl_user_op
+def erf_f32x2(
+    a: Float32,
+    b: Float32,
+    *,
+    loc: ir.Location | None = None,
+    ip: ir.InsertionPoint | None = None,
+) -> _F32Pair:
+    """``cute.math.erf`` of two fp32 scalars, bit for bit, with the packed
+    arithmetic of :func:`erf_exact_f32x2`."""
+    return _erf_libdevice_chunk([(a, b)], loc=loc, ip=ip)[0]
+
+
+@dsl_user_op
+def tanh_f32x2(
+    a: Float32,
+    b: Float32,
+    *,
+    loc: ir.Location | None = None,
+    ip: ir.InsertionPoint | None = None,
+) -> _F32Pair:
+    """``cute.math.tanh`` of two fp32 scalars, bit for bit, with the packed
+    arithmetic of :func:`tanh_exact_f32x2`."""
+    return _tanh_libdevice_chunk([(a, b)], loc=loc, ip=ip)[0]
 
 
 @dsl_user_op

@@ -39,6 +39,8 @@ from helion._compiler.cute.autotune.heuristics.cute_shared_operand_rows import (
     shared_operand_row_carriers,
 )
 from helion._compiler.cute.backend import CuteBackend
+from helion._compiler.cute.pair_lane_math import _LIBRARY_PAIRS
+from helion._compiler.cute.pair_lane_math import EXP_PAIR_HELPER
 from helion._compiler.cute.share_row_invariant_operands import _stores_a_row
 from helion._compiler.cute.share_row_invariant_operands import _takes_more_than_one
 from helion._compiler.cute.share_row_invariant_operands import (
@@ -1291,6 +1293,16 @@ def test_overlapping_packets_of_one_tensor_must_be_one_call() -> None:
         f"w0 = {_PACKET.format(bound=256)}", f"w1 = {_PACKET.format(bound=256)}"
     )
     assert _stage(same)
+
+
+def test_the_packed_calls_of_paired_lanes_write_no_memory() -> None:
+    # ``pair_lane_math`` runs before this pass, and by default.
+    packet = f"w0 = {_PACKET.format(bound=256)}"
+    lanes = "(cutlass.Float32(w0[0]), cutlass.Float32(w0[1]))"
+    for helper in _LIBRARY_PAIRS.values():
+        assert _stage(_body(packet, f"y, y_b = {helper}{lanes}")), helper
+    assert _stage(_body(packet, f"y, y_b, s, s_b = {EXP_PAIR_HELPER}{lanes}"))
+    assert not _stage(_body(packet, f"y, y_b = _opaque_helper{lanes}"))
 
 
 def test_two_lanes_of_one_packet_must_read_different_elements() -> None:

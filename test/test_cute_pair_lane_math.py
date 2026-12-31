@@ -1,10 +1,10 @@
-"""Adjacent V-lanes' exps, log1ps, exact divisions and fp32 arithmetic paired
-into packed fp32 ops.
+"""Adjacent V-lanes' exps, erfs, log1ps, tanhs, exact divisions and fp32
+arithmetic paired into packed fp32 ops.
 
-``helion/_compiler/cute/pair_lane_math.py`` (the pass and why each lane
-stays bit for bit what the scalar code computes) with its device helpers
+``helion/_compiler/cute/pair_lane_math.py`` (the pass and why each paired
+operation returns the bits of its scalar form) with its device helpers
 ``exp_f32x2_parts`` and ``exact_div_fast_f32x2`` (``device/ptx.py``) and
-``log1p_f32x2`` (``epilogue_helpers.py``).
+``erf_f32x2``, ``log1p_f32x2`` and ``tanh_f32x2`` (``epilogue_helpers.py``).
 
 CPU: the pass on AST snippets (which lane ``b`` statements move up to a
 pair, which keep their order, what keeps a pair scalar) and renders of a
@@ -12,9 +12,9 @@ softmax-statistics row kernel, paired in both sweeps on sm_100 and scalar
 under ``fast_math`` or before sm_100.  GPU (``cuda``): the paired kernels
 against the same kernels with the pass switched off, bit for bit: an
 elementwise ``exp`` over every fp32 exponent with random significands, the
-specials and the subnormal results, an elementwise ``log1p`` over every bf16
-value and dense fp32 edges, and the softmax statistics on rows with large,
-tiny and -inf entries.
+specials and the subnormal results, an elementwise ``erf``, ``log1p`` and
+``tanh`` over every bf16 value and dense fp32 edges, and the softmax statistics
+on rows with large, tiny and -inf entries.
 """
 
 from __future__ import annotations
@@ -45,6 +45,7 @@ from helion._testing.cute_codegen import with_exact_division
 from helion.autotuner.compiler_coverage import CoverageDependency
 from helion.autotuner.config_fragment import EnumFragment
 import helion.language as hl
+from helion.runtime import default_cute_launcher
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -55,7 +56,6 @@ if TYPE_CHECKING:
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
 
 EXP_PAIR = "_cute_exp_f32x2_parts("
-LOG1P_PAIR = "_cute_log1p_f32x2("
 DIV_PAIR = "_cute_exact_div_fast_f32x2("
 MUL_PAIR = "cute.arch.mul_packed_f32x2("
 ADD_PAIR = "cute.arch.add_packed_f32x2("
@@ -193,18 +193,22 @@ def test_only_even_constexpr_v_loops_pair(loop: str) -> None:
     assert _run(source) == _same(source)
 
 
-def test_log1p_lanes_pair_and_keep_the_running_sum_in_lane_order() -> None:
-    source = """\
+_library_calls = pytest.mark.parametrize("name", ["erf", "log1p", "tanh"])
+
+
+@_library_calls
+def test_library_calls_pair_and_keep_the_running_sum_in_lane_order(name: str) -> None:
+    source = f"""\
         for v in cutlass.range_constexpr(4):
             x = cutlass.Float32(frag[v])
-            y = cute.math.log1p(x)
+            y = cute.math.{name}(x)
             acc = acc + y
         """
-    expected = """\
+    expected = f"""\
         for v_pair in cutlass.range_constexpr(2):
             x = cutlass.Float32(frag[2 * v_pair])
             x_b = cutlass.Float32(frag[2 * v_pair + 1])
-            y, y_b = _cute_log1p_f32x2(cutlass.Float32(x), cutlass.Float32(x_b))
+            y, y_b = _cute_{name}_f32x2(cutlass.Float32(x), cutlass.Float32(x_b))
             acc = acc + y
             acc = acc + y_b
         """
@@ -213,34 +217,103 @@ def test_log1p_lanes_pair_and_keep_the_running_sum_in_lane_order() -> None:
     assert _run(source, capability=(9, 0)) == _same(source)
 
 
-def test_what_reads_a_log1p_pairs_as_fp32() -> None:
-    source = """\
+@pytest.mark.parametrize(
+    ("loop", "result", "pairs"),
+    [
+        ("y = cute.math.erf(x)\ntotal = total + y", "total", 0),
+        # The name of the call is assigned again, to a sum or to another call.
+        ("y = cute.math.erf(x)\ny = total + y", "y", 0),
+        ("y = cute.math.erf(x)\ny = cute.math.tanh(y)", "y", 0),
+        # Another value, and a loop that pairs.
+        ("y = cute.math.erf(x + 1.0)\ntotal = total + y", "total", 1),
+        ("y = cute.math.erf(x)\nsum_of_lane = total + y", "sum_of_lane", 2),
+    ],
+    ids=["one-value", "then-a-sum", "then-a-call", "two-values", "both-loops-pair"],
+)
+def test_an_erf_that_another_loop_keeps_scalar_stays_scalar(
+    loop: str, result: str, pairs: int
+) -> None:
+    # A loop that assigns a name twice in one lane, here a running sum of its own for
+    # each lane, does not pair.  LLVM computes the erf of both loops once if both are
+    # scalar.  With a pair in the second loop alone, the kernel computes it twice.
+    code = _run(f"""
+sums = []
+for v in cutlass.range_constexpr(4):
+    x = cutlass.Float32(frag[v])
+    total = (s0, s1, s2, s3)[v]
+{textwrap.indent(loop, "    ")}
+    sums.append(cutlass.BFloat16({result}).bitcast(cutlass.Uint16))
+_cute_store_u16_vec(address, sums)
+for v in cutlass.range_constexpr(4):
+    x = cutlass.Float32(frag[v])
+    y = cute.math.erf(x)
+    out[v] = cutlass.BFloat16(y)
+""")
+    assert code.count("_cute_erf_f32x2(") == pairs
+
+
+@pytest.mark.parametrize(
+    ("frag", "between"),
+    [
+        (
+            "cute.arch.load(ptr, vector_type)",
+            "frag = cute.arch.load(next_ptr, vector_type)",
+        ),
+        ("cute.make_rmem_tensor(4, cutlass.Float32)", "frag[0] = cutlass.Float32(z)"),
+    ],
+    ids=["another-packet", "stored-into"],
+)
+def test_an_erf_of_a_fragment_that_changed_between_the_loops_pairs(
+    frag: str, between: str
+) -> None:
+    def paired(between: str) -> int:
+        return _run(f"""
+frag = {frag}
+for v in cutlass.range_constexpr(4):
+    total = (s0, s1, s2, s3)[v]
+    y = cute.math.erf(cutlass.Float32(frag[v]))
+    total = total + y
+{between}
+for v in cutlass.range_constexpr(4):
+    y = cute.math.erf(cutlass.Float32(frag[v]))
+    out[v] = cutlass.BFloat16(y)
+""").count("_cute_erf_f32x2(")
+
+    assert paired("") == 0
+    assert paired(between) == 1
+
+
+@_library_calls
+def test_what_reads_a_library_call_pairs_as_fp32(name: str) -> None:
+    source = f"""\
         for v in cutlass.range_constexpr(2):
-            x = cute.math.log1p(cutlass.Float32(frag[v]))
-            y = cute.math.log1p(x)
+            x = cute.math.{name}(cutlass.Float32(frag[v]))
+            y = cute.math.{name}(x)
             z = y * 3.0
             out[v] = cutlass.BFloat16(z)
         """
     code = _run(source)
-    assert code.count(LOG1P_PAIR) == 2
-    assert "cute.math.log1p(" not in code
+    assert code.count(f"_cute_{name}_f32x2(") == 2
+    assert f"cute.math.{name}(" not in code
     assert MUL_PAIR in code
 
 
 @pytest.mark.parametrize(
-    "call",
+    "arguments",
     [
-        "cute.math.log1p(frag[v])",
-        "cute.math.log1p(cutlass.Float64(frag[v]))",
-        "cute.math.log1p(cutlass.Float32(frag[v]), fastmath=True)",
-        "cute.math.log1p(cutlass.Float32(y))",
+        "frag[v]",
+        "cutlass.Float64(frag[v])",
+        "cutlass.Float32(frag[v]), fastmath=True",
+        "cutlass.Float32(y)",
     ],
     ids=["unknown_dtype", "fp64", "fastmath", "running_value"],
 )
-def test_a_log1p_that_is_not_a_plain_fp32_lane_stays_scalar(call: str) -> None:
+def test_a_library_call_that_is_not_a_plain_fp32_lane_stays_scalar(
+    arguments: str,
+) -> None:
     source = f"""\
         for v in cutlass.range_constexpr(2):
-            y = {call}
+            y = cute.math.tanh({arguments})
             out[v] = y
         """
     assert _run(source) == _same(source)
@@ -2798,11 +2871,30 @@ def _log1p_with_signed_zeros(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tenso
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _erf(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = torch.erf(x[tile])
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _log1p(x: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(x)
     for tile in hl.tile(x.size(0)):
         out[tile] = torch.log1p(x[tile])
     return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _tanh(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = torch.tanh(x[tile])
+    return out
+
+
+_LIBRARY_KERNELS = {"erf": _erf, "log1p": _log1p, "tanh": _tanh}
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
@@ -2917,7 +3009,7 @@ def test_softmax_stats_pair_in_both_sweeps() -> None:
 
 
 def test_the_knob_is_offered_where_the_pass_can_apply() -> None:
-    """Searchable for exp (and sigmoid), log1p, fp32-division and
+    """Searchable for exp (and sigmoid), erf, log1p, tanh, fp32-division and
     fp32-arithmetic kernels on sm_100 without ``fast_math``; elsewhere absent,
     and dropped from a config that names it."""
     key = "cute_pair_lane_math"
@@ -2930,8 +3022,9 @@ def test_the_knob_is_offered_where_the_pass_can_apply() -> None:
     # A lone sigmoid, which the FastMathUnused warning does not count on
     # this backend (its lowering ignores fast_math), still has an exp.
     assert key in flat_keys(_bind(_sigmoid, (torch.empty(1 << 14),)))
-    for dtype in (torch.float32, torch.bfloat16):
-        assert key in flat_keys(_bind(_log1p, (torch.empty(1 << 14, dtype=dtype),)))
+    for kernel in _LIBRARY_KERNELS.values():
+        for dtype in (torch.float32, torch.bfloat16):
+            assert key in flat_keys(_bind(kernel, (torch.empty(1 << 14, dtype=dtype),)))
     assert key in flat_keys(_bind(_add, (torch.empty(1 << 14), torch.empty(1 << 14))))
     # A division pairs only as the exact division's fast path: with the
     # default ``div.full.f32`` a kernel that only divides has nothing to
@@ -2955,7 +3048,10 @@ def test_the_knob_is_offered_where_the_pass_can_apply() -> None:
         fast_math=True,
     )
     for bound in (
-        _bind(_log1p, (torch.empty(1 << 14, dtype=torch.float64),)),
+        *(
+            _bind(kernel, (torch.empty(1 << 14, dtype=torch.float64),))
+            for kernel in _LIBRARY_KERNELS.values()
+        ),
         _bind(_softmax_stats, _stats_args(), capability=(9, 0)),
         _bind(fast, _stats_args()),
         _bind(_add, (integers, integers)),
@@ -2964,7 +3060,8 @@ def test_the_knob_is_offered_where_the_pass_can_apply() -> None:
         # A config tuned where the knob is offered spells it out, on or
         # off: either is dropped here, so the config still loads.
         for value in (True, False):
-            values = _EXP if bound.kernel in (_add, _log1p) else _STATS
+            one_axis = bound.kernel in (_add, *_LIBRARY_KERNELS.values())
+            values = _EXP if one_axis else _STATS
             config = _config(values, paired=value)
             bound.config_spec.normalize(config)
             assert key not in config.config
@@ -2991,29 +3088,33 @@ def test_an_elementwise_exp_pairs_around_its_packet_appends() -> None:
     assert "cute.math.exp(" not in code
 
 
+@_library_calls
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_an_elementwise_log1p_pairs_its_lanes(dtype: torch.dtype) -> None:
-    args = (torch.empty(1 << 14, dtype=dtype),)
+def test_an_elementwise_library_call_pairs_its_lanes(
+    dtype: torch.dtype, name: str
+) -> None:
+    args, kernel = (torch.empty(1 << 14, dtype=dtype),), _LIBRARY_KERNELS[name]
     # A config that leaves the knob out has it on.
     for config in (_config(_EXP), helion.Config(**_EXP)):
-        code = _render(_log1p, args, config)
-        assert code.count("= " + LOG1P_PAIR) == 1
+        code = _render(kernel, args, config)
+        assert code.count(f"= _cute_{name}_f32x2(") == 1
         assert "cutlass.range_constexpr(4)" in code
-        assert "cute.math.log1p(" not in code
-    plain = _render(_log1p, args, _config(_EXP, paired=False))
-    assert "_cute_log1p_f32x2" not in plain and "cute.math.log1p(" in plain
+        assert f"cute.math.{name}(" not in code
+    plain = _render(kernel, args, _config(_EXP, paired=False))
+    assert f"_cute_{name}_f32x2" not in plain and f"cute.math.{name}(" in plain
 
 
 def test_gelu_pairs_its_products_and_fma_but_not_what_could_contract() -> None:
     # ``0.044715 * v * v`` and ``0.5 * v`` feed products, the cube term the
-    # emitted fma, and the result a conversion: they pair.  The product the
-    # tanh reads (it may contract inside the inlined tanh) and the sum of the
-    # tanh's result stay scalar in each lane.
+    # emitted fma, and the result a conversion: they pair, and so does the tanh.
+    # The product the tanh reads (it may contract inside an inlined tanh) and the
+    # sum of the tanh's result stay scalar in each lane.
     args = (torch.empty(1 << 14, dtype=torch.bfloat16),)
     code = _render(_gelu_tanh, args, _config(_EXP))
     assert code.count(MUL_PAIR) == 4
     assert code.count("cute.arch.fma_packed_f32x2(") == 1
-    assert code.count("cute.math.tanh(") == 2
+    assert code.count("= _cute_tanh_f32x2(") == 1
+    assert "cute.math.tanh(" not in code
     assert "_packed_f32x2(" not in _render(_gelu_tanh, args, _config(_EXP, False))
     code = _render(_add, (torch.empty(1 << 14), torch.empty(1 << 14)), _config(_EXP))
     assert code.count(ADD_PAIR) == 1
@@ -3071,6 +3172,13 @@ def _cute_log1p_f32x2(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _cute_tanh_f32x2(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = torch.exp(torch.tanh(x[tile]))
+    return out
+
+
 def _cute_half_packet_extremum_f32(x: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(x)
     for tile in hl.tile(x.size(0)):
@@ -3080,8 +3188,13 @@ def _cute_half_packet_extremum_f32(x: torch.Tensor) -> torch.Tensor:
 
 @pytest.mark.parametrize(
     "fn",
-    [_cute_exp_f32x2_parts, _cute_log1p_f32x2, _cute_half_packet_extremum_f32],
-    ids=["paired-exp", "paired-log1p", "half-fold"],
+    [
+        _cute_exp_f32x2_parts,
+        _cute_log1p_f32x2,
+        _cute_tanh_f32x2,
+        _cute_half_packet_extremum_f32,
+    ],
+    ids=["paired-exp", "paired-log1p", "paired-tanh", "half-fold"],
 )
 def test_a_kernel_named_as_a_helper_of_the_two_passes_runs_neither(
     fn: Callable[[torch.Tensor], torch.Tensor],
@@ -3146,11 +3259,13 @@ def _exp_inputs() -> torch.Tensor:
     return torch.cat([values, torch.zeros(pad)])
 
 
-def _log1p_inputs() -> torch.Tensor:
+def _library_inputs() -> torch.Tensor:
     """Every fp32 exponent with random significands and signs, the values
-    next to -1, 0 and overflow, and the specials; 1024-element aligned."""
+    next to -1, 0, overflow and the bounds of the libraries' pieces, and the
+    specials; 1024-element aligned."""
     patterns = _exp_inputs().view(torch.int32)
-    around = torch.tensor([-1.0, 0.0, -0.0, 1.0, float("inf"), float("-inf")])
+    pieces = (0.6, -0.6, 1.0037584, -1.0037584, 9.010914, -9.010914)
+    around = torch.tensor([-1.0, 0.0, -0.0, 1.0, float("inf"), float("-inf"), *pieces])
     steps = torch.arange(-512, 512, dtype=torch.int32)
     near = (around.view(torch.int32)[:, None] + steps).flatten()
     return torch.cat([patterns, near]).view(torch.float32)
@@ -3211,17 +3326,23 @@ def test_cuda_paired_exp_matches_the_scalar_exp_bit_for_bit() -> None:
 @pytest.mark.cuda
 @skipIfNotCUDA()
 @skipIfCudaCapabilityLessThan((10, 0))
-def test_cuda_paired_log1p_matches_the_scalar_and_eager_log1p_bit_for_bit() -> None:
-    fp32 = _log1p_inputs()
+@_library_calls
+def test_cuda_paired_library_calls_match_the_scalar_and_eager_ones_bit_for_bit(
+    name: str,
+) -> None:
+    kernel = _LIBRARY_KERNELS[name]
+    fp32 = _library_inputs()
     bf16 = torch.arange(-(1 << 15), 1 << 15, dtype=torch.int16).view(torch.bfloat16)
     for x in (fp32.to(DEVICE), bf16.to(DEVICE)):
         # The neighbors swapped, each value takes the other lane of its pair.
         lanes = torch.cat([x, x.view(-1, 2).flip(1).flatten()])
-        paired, plain = _run_both(_log1p, (lanes,), _EXP, LOG1P_PAIR)
+        paired, plain = _run_both(kernel, (lanes,), _EXP, f"_cute_{name}_f32x2(")
         _assert_same_bits(paired, plain)
-        _assert_same_bits(paired, [torch.log1p(lanes)])
+        _assert_same_bits(paired, [getattr(torch, name)(lanes)])
         (out,) = plain
-        assert out.isnan().any() and out.isinf().any() and (out == 0).any()
+        assert out.isnan().any() and (out == 0).any()
+        # Only log1p has an infinite result.
+        assert out.isinf().any() == (name == "log1p")
 
 
 @pytest.mark.cuda
@@ -3229,11 +3350,38 @@ def test_cuda_paired_log1p_matches_the_scalar_and_eager_log1p_bit_for_bit() -> N
 @skipIfCudaCapabilityLessThan((10, 0))
 def test_cuda_paired_log1p_keeps_the_sign_of_the_kernels_zeros() -> None:
     # The DSL caches constants by their Python value, and -0.0 == 0.0.
-    x = _log1p_inputs().to(DEVICE)
-    paired, plain = _run_both(_log1p_with_signed_zeros, (x,), _EXP, LOG1P_PAIR)
+    x = _library_inputs().to(DEVICE)
+    marker = "_cute_log1p_f32x2("
+    paired, plain = _run_both(_log1p_with_signed_zeros, (x,), _EXP, marker)
     _assert_same_bits(paired, plain)
     expected = torch.log1p(x)
     _assert_same_bits(paired, [expected, expected.abs()])
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0))
+@_library_calls
+def test_cuda_a_zero_of_the_kernel_keeps_the_signs_of_paired_library_calls(
+    name: str,
+) -> None:
+    """The DSL caches constants by their Python value, and -0.0 == 0.0: a constant 0.0 of
+    a paired sequence would be the -0.0 that the kernel has made before."""
+    cutlass = pytest.importorskip("cutlass")
+    cute = pytest.importorskip("cutlass.cute")
+    from helion._compiler.cute import epilogue_helpers
+
+    @cute.kernel
+    def kernel(x: object, out: object, made: object) -> None:
+        lane = cutlass.Int32(cute.arch.thread_idx()[0]) * 2
+        made[lane] = cutlass.Float32(-0.0)
+        pair = getattr(epilogue_helpers, f"{name}_f32x2")(x[lane], x[lane + 1])
+        out[lane], out[lane + 1] = pair
+
+    x = torch.tensor([0.0, -0.0, -0.0, 0.0, 0.5, 2.0], device=DEVICE).repeat(32)
+    out, made = torch.zeros_like(x), torch.zeros_like(x)
+    default_cute_launcher(kernel, (1,), x, out, made, block=(96, 1, 1))
+    _assert_same_bits([out], [getattr(torch, name)(x)])
 
 
 @pytest.mark.cuda
