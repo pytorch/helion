@@ -10989,15 +10989,6 @@ def _rms_norm_and_cumsum(
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
-def _two_row_sums(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-    m, _ = x.shape
-    out = torch.empty([m], dtype=torch.float32, device=x.device)
-    for tile_m in hl.tile(m):
-        out[tile_m] = x[tile_m, :].sum(-1) + y[tile_m, :].sum(-1)
-    return out
-
-
-@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _either_rms_norm_rotate_half(
     x: torch.Tensor, y: torch.Tensor, flags: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -11052,15 +11043,6 @@ _UNPARTNERED_DIMS = [
         (2,),
         id="scan",
     ),
-    # ``y``'s row is reduced itself: on the axis of ``x``'s row its combine
-    # would run over 256 threads, 192 of them masked.
-    pytest.param(
-        _two_row_sums,
-        lambda: (torch.empty(48, 256), torch.empty(48, 64)),
-        {"block_sizes": [4]},
-        (2,),
-        id="reduced",
-    ),
     # ``y``'s 64-wide row and ``x``'s 256-wide row reduce in exclusive
     # branches, which share thread axis 0, launched with 256 threads: on
     # y's 64 threads the half rows were refused ("the surplus lanes would
@@ -11084,9 +11066,9 @@ def test_dims_the_partner_planning_does_not_model_keep_off_the_reduction_axis(
 ) -> None:
     """Only the combines of torch reductions that run beside every other
     reduction are modeled (``_reduction_axis_partner``): beside a row
-    reduction, a dim that a matmul, an ``hl.reduce`` or a scan combines, a
-    dim reduced itself, and the half rows beside rows reduced under a
-    dynamic branch keep their own threads or lanes."""
+    reduction, a dim that a matmul, an ``hl.reduce`` or a scan combines, and
+    the half rows beside rows reduced under a dynamic branch keep their own
+    threads or lanes."""
     code = _generate(kernel, make_args(), **config)
     for block in blocks:
         index = f"indices_{block} = "
@@ -13143,33 +13125,49 @@ def test_a_store_beside_an_atomic_matches_reference() -> None:
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _store_two_sums(x: torch.Tensor, n: torch.Tensor) -> None:
-    # One thread of four warps leads the second sum, one of each warp the first.
+    # The threads of a row take both sums, and store the first before the second.
     for i in hl.tile(16):
         x[i] = n[i, 0][:, None].expand(-1, 16).sum(-1)
         x[i] = n[i, 0][:, None].expand(-1, 8).sum(-1)
 
 
-def test_the_leader_of_a_reduction_stores_after_the_other_threads() -> None:
+def _stores_of_two_sums(**config: object) -> list[ast.stmt]:
+    """The two stores, between which there is a barrier."""
     args = (torch.empty(16, dtype=torch.int64), torch.empty(16, 1, dtype=torch.int32))
-    code = _generate(_store_two_sums, args, block_sizes=[16])
+    code = _generate(_store_two_sums, args, block_sizes=[16], **config)
     function = _kernel_function(code)
     stores = [
         index
         for index, statement in enumerate(function.body)
-        if isinstance(statement, ast.If) and ".store(" in ast.unparse(statement)
+        if ".store(" in ast.unparse(statement)
     ]
     assert len(stores) == 2, ast.unparse(function)
     between = function.body[stores[0] : stores[1]]
     assert any(map(is_barrier, between)), ast.unparse(function)
+    return [function.body[index] for index in stores]
+
+
+def test_the_second_of_two_sums_is_stored_behind_a_barrier() -> None:
+    _stores_of_two_sums()
+
+
+def test_the_leader_of_a_reduction_stores_after_the_other_threads() -> None:
+    # A thread count of its own gives the second sum an axis of its own: one thread of
+    # four warps leads it, and one of each warp the first.
+    stores = _stores_of_two_sums(num_threads=[0, 0, 8])
+    assert all(isinstance(store, ast.If) for store in stores)
 
 
 @pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_the_second_of_two_sums_stays() -> None:
     n = torch.arange(1, 17, device=CUDA_DEVICE, dtype=torch.int32)[:, None]
-    x = torch.zeros(16, device=CUDA_DEVICE, dtype=torch.int64)
-    _store_two_sums(x, n)
-    assert torch.equal(x, 8 * n[:, 0].to(torch.int64))
+    # (on the threads of the first sum, and on an axis of its own)
+    for threads in ({}, {"num_threads": [0, 0, 8]}):
+        x = torch.zeros(16, device=CUDA_DEVICE, dtype=torch.int64)
+        run = _compiled(_store_two_sums, (x, n), block_sizes=[16], **threads)
+        run(x, n)  # pyrefly: ignore [not-callable]
+        assert torch.equal(x, 8 * n[:, 0].to(torch.int64))
 
 
 @pytest.mark.cuda

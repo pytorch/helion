@@ -179,6 +179,7 @@ class BackendSearchSurface:
         register_tiles: bool,
         override_persistence: bool,
         wide_persistent_rows: bool,
+        rows_inside_lanes: bool,
     ) -> None:
         """Fit the reductions of ``config`` to the backend's thread budget;
         ``override_persistence`` keeps the None of one the override marks
@@ -187,7 +188,8 @@ class BackendSearchSurface:
         on fewer threads than its elements
         (``keeps_wide_persistent_reduction``). With the latter False on a
         rolled retry, the backend can also account for fixed tile threads
-        that the initial budget did not count."""
+        that the initial budget did not count. With ``rows_inside_lanes``
+        False, it rolls every persistent reduction that it can."""
         return
 
     def normalize_after_defaults(

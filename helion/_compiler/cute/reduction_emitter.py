@@ -1435,7 +1435,8 @@ class CutePersistentReductionEmitter(
         fn = strategy.fn
         # A block indexing its partner's axis keeps the partner's thread
         # count: each thread then walks its own lanes, the surplus masked
-        # (``plan_axis_partner``), and no combine runs over this block.
+        # (``plan_axis_partner``).  Where a reduction reduces this block too,
+        # those threads combine their folds as the partner's own do.
         shared_axis = strategy._cute_axis_partner is not None
         if strategy._unpadded_extent:
             # ``plan_unpadded_extent`` admitted the config's layout, one vector
@@ -1501,7 +1502,9 @@ class CutePersistentReductionEmitter(
         # V-folds with the cross-warp two-stage shared reduce (see
         # ``_sibling_axis_group_params``), matching the one-LDG.128
         # -per-thread shape of the Triton kernel instead of a 32-thread
-        # CTA looping over scalar lanes.
+        # CTA looping over scalar lanes.  So does a row on the threads of
+        # another one (``_reduction_axis_partner``), however many lanes
+        # each of them walks.
         vector_row = (
             lane_extent is not None
             and requested_vec > 1
@@ -1640,7 +1643,11 @@ class CutePersistentReductionEmitter(
                     requested_vec,
                     env.config_spec.target_device_capability,
                 )
-                and not shared_axis
+                # A slice that no reduction reduces walks its elements one at a
+                # time on a sibling's axis (its packets of one round apart).
+                and not (
+                    shared_axis and block_index not in reduced_block_ids(fn.codegen)
+                )
                 and not strategy._unpadded_extent
                 and not strategy._cute_register_tile_predicted
                 # The parallel scans walk the cyclic lanes
@@ -1936,15 +1943,15 @@ class CutePersistentReductionEmitter(
         """A concurrent sibling block whose thread axis this full-slice block
         shares, or ``None``.
 
-        A full-slice axis that no reduction reduces (rope's q heads and k
-        heads, the half rows of rotate_half) is an independent per-thread
-        lane loop.  When a sibling owns a thread axis, every statement of the
-        slice runs once per thread of that axis, repeating its loads and
-        stores ``threads`` times; this block indexes the sibling's axis
-        instead (``thread_idx()[axis]`` is a head of each), each thread
-        walking its own share of both axes, and takes the sibling's thread
-        count.  No value may carry this block beside a block of that axis
-        (``_meets_axis_in_a_value``).  The sibling is
+        A full-slice axis beside another (rope's q heads and k heads, the
+        half rows of rotate_half, a half row reduced beside its whole row) is
+        an independent per-thread lane loop.  When a sibling owns a thread
+        axis, every statement of the slice runs once per thread of that axis,
+        repeating its loads and stores ``threads`` times; this block indexes
+        the sibling's axis instead (``thread_idx()[axis]`` is a head of
+        each), each thread walking its own share of both axes, and takes the
+        sibling's thread count.  No value may carry this block beside a block
+        of that axis (``_meets_axis_in_a_value``).  The sibling is
 
         * in a kernel without reductions (``pointwise_facts``), another
           full-slice axis, whole or rolled into chunks, when the config spells
@@ -1999,7 +2006,7 @@ class CutePersistentReductionEmitter(
         self, concurrent: list[TileStrategy], size_hint: int
     ) -> ReductionStrategy | None:
         """The first reduction of ``concurrent`` owning a thread axis this
-        unreduced block may index (``plan_axis_partner``).
+        block may index (``plan_axis_partner``).
 
         Only torch reductions' combines are modeled: a kernel with a matmul,
         an ``hl.reduce`` or a scan keeps its layout.  The reduction must run
@@ -2009,10 +2016,22 @@ class CutePersistentReductionEmitter(
         own), and the reduction sits outside every dynamic branch
         (``TileStrategyDispatch._strategy_branches``).  An unreduced block has
         no branch path of its own, so ``concurrent`` keeps the strategies of
-        every branch.  A persistent reduction folding its own lanes emits its
+        every branch.  A reduced block takes an axis in a kernel without a
+        reduction in such a branch: threads that take different branches must
+        not meet in a combine there, whether on the axis of the first row or
+        on the threads that a second row which shares it leaves to a third.
+        A persistent reduction folding its own lanes emits its
         reduction marker inside its lane loop, which must stay the innermost
         one (``validate_lane_reduce_owners``): this block's lanes, nested
         inside it, would take that place.
+
+        A block that a reduction reduces as well (the half row
+        ``x[tile, :half]`` beside the whole row, the rows of a second tensor
+        of another width) combines the folds of the same threads, those past
+        its elements holding the identity.  On an axis of its own it got what
+        the first row left it of the CTA's threads, often one, which every
+        thread of the first row then repeated.  An argmin or argmax combines
+        within a warp only (``plan_max_threads``), so it takes no wider axis.
 
         The reduction must also have at least the threads this block would
         claim on an axis of its own.  With fewer, the block would run on
@@ -2023,24 +2042,25 @@ class CutePersistentReductionEmitter(
         """
         strategy = self.strategy
         env = CompileEnvironment.current()
-        device_ir = HostFunction.current().device_ir
+        host = HostFunction.current()
         if (
-            len(device_ir.grid_block_ids) != 1
+            len(host.device_ir.grid_block_ids) != 1
             or env.config_spec.matmul_facts
             or _kernel_calls(strategy.fn, (_reduce, _associative_scan))
         ):
             return None
         reduced = reduced_block_ids(strategy.fn.codegen)
-        numel = env.specialize_expr(env.block_sizes[strategy.block_index].numel)
-        if (
-            strategy.block_index in reduced
-            or find_block_size_symbols(_to_sympy(numel))[0]
-        ):
-            # Its own combine would run over the partner's threads; an extent
-            # of tile blocks (a reshape-merged axis) keeps the lane layout
-            # that maps it back to their coordinates.
-            return None
         branch_paths = strategy.fn.tile_strategy.reduction_branch_paths()
+        if strategy.block_index in reduced and any(map(any, branch_paths.values())):
+            return None
+        numel = env.specialize_expr(env.block_sizes[strategy.block_index].numel)
+        if find_block_size_symbols(_to_sympy(numel))[0]:
+            # An extent of tile blocks (a reshape-merged axis) keeps the lane
+            # layout that maps it back to their coordinates.
+            return None
+        max_threads = MAX_THREADS_PER_BLOCK
+        if _block_has_indexed_reduction(strategy.fn, strategy.block_index):
+            max_threads = _CUTE_WARP_REDUCTION_THREADS
         requested = strategy._cute_requested_threads
         own_threads = env.backend.adjust_reduction_thread_count(
             strategy._thread_count, concurrent
@@ -2058,7 +2078,7 @@ class CutePersistentReductionEmitter(
             threads = sibling._reduction_thread_count()
             if (
                 requested in (0, threads)
-                and threads >= own_threads
+                and own_threads <= threads <= max_threads
                 and not (
                     isinstance(sibling, PersistentReductionStrategy)
                     and sibling._synthetic_cute_lane_var is not None
@@ -2623,7 +2643,8 @@ class CutePersistentReductionEmitter(
             and group_span > _CUTE_WARP_REDUCTION_THREADS
             and not strategy._cute_resident_reduction
         ):
-            # A one-vector-per-thread multi-warp row or a register tile
+            # A one-vector-per-thread multi-warp row, a row on the threads of
+            # another one (``_reduction_axis_partner``) or a register tile
             # (``_cute_register_tile_predicted``): the only other ways a
             # synthetic-lane reduction keeps more than one warp.  Their
             # finalize is the two-stage shared reduce (per tile element or

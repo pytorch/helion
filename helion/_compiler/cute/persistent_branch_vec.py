@@ -36,6 +36,7 @@ from ._ast_pass_utils import names_written
 from ._ast_pass_utils import rename_names
 from ._ast_pass_utils import reparse_expr as _clone_expr
 from ._ast_pass_utils import replace_call
+from ._ast_pass_utils import substitute_names
 from .cache_policy_loads import _CUTE_CACHE_LOAD_HELPER_NAMES
 from .cache_policy_loads import MASKED_PACKET_LOAD_HELPERS
 from .cache_policy_loads import CachePolicy
@@ -1209,6 +1210,66 @@ def _scalar_pointers_are_modularly_lane_disjoint(
     )
 
 
+def _scalar_pointers_are_apart_at_other_lanes(
+    first: ast.expr,
+    second: ast.expr,
+    *,
+    lane_var: str,
+    lane_extent: int,
+    proven_tensor_stride_values: Mapping[tuple[str, int], int],
+    unstable_names: set[str],
+) -> bool:
+    """Whether the element of ``first`` at one lane is never that of ``second`` at
+    another, by the difference of the two pointers at every pair of lanes.
+
+    The lanes of a chunked persistent row (``lane // V * threads * V + lane % V``) are
+    not affine, but at a given lane each pointer is.  Where the two walk the two halves
+    of one output row, their bases differ by a constant, which no two lanes of one
+    thread make up.  What the pointers do not share may differ by any multiple of its
+    coefficients, and the Int32 range by 2**32."""
+    root = _single_tensor_iterator_root(first)
+    if (
+        root is None
+        or root != _single_tensor_iterator_root(second)
+        or not _scalar_pointer_calls_are_known(first)
+        or not _scalar_pointer_calls_are_known(second)
+    ):
+        return False
+    forms: list[list[tuple[dict[str, int], int]]] = []
+    for pointer, site in ((first, "first"), (second, "second")):
+        at_lanes = []
+        for lane in range(lane_extent):
+            form = _pointer_integer_affine_form(
+                _fold_int_constants(
+                    substitute_names(
+                        _clone_expr(pointer),
+                        {lane_var: ast.Constant(value=lane)},
+                        clone=_clone_expr,
+                    )
+                ),
+                lane_var,
+                proven_tensor_stride_values,
+                unstable_names,
+                site,
+            )
+            if form is None:
+                return False
+            at_lanes.append(form[1:])
+        forms.append(at_lanes)
+    for lane, (coefficients, constant) in enumerate(forms[0]):
+        for other_lane, (other, other_constant) in enumerate(forms[1]):
+            if lane == other_lane:
+                continue
+            modulus = 1 << 32
+            for key in {*coefficients, *other}:
+                modulus = math.gcd(
+                    modulus, abs(coefficients.get(key, 0) - other.get(key, 0))
+                )
+            if (constant - other_constant) % modulus == 0:
+                return False
+    return True
+
+
 def _same_stable_address_aliases(
     node: ast.AST,
     load_definitions: dict[str, ast.expr],
@@ -1421,10 +1482,9 @@ def _store_accesses_are_iteration_independent(
 ) -> bool:
     """Prove two ordinary exact-fragment stores independent across lanes.
 
-    Only markers as wide as the lane loop qualify (one vector per thread):
-    two stores of a chunked row that may alias keep their scalar stores,
-    which is safe.  The enumerated proof that admits a chunked row's load
-    and store (``_lane_offsets_separate``) is not applied to two stores."""
+    The markers are as wide as the lane loop (one vector per thread), or as each
+    chunk of it: two stores of a chunked row are apart where their elements are at
+    every two lanes (``_scalar_pointers_are_apart_at_other_lanes``)."""
     first_marker = _marker_call(first_call, _STORE_MARKER, 6)
     second_marker = _marker_call(second_call, _STORE_MARKER, 6)
     if first_marker is None or second_marker is None:
@@ -1442,7 +1502,9 @@ def _store_accesses_are_iteration_independent(
         lane_match is None
         or signatures[0] != signatures[1]
         or signatures[0][0] != int(lane_match.group(1))
-        or signatures[0][1] != lane_extent
+        or not isinstance(width := signatures[0][1], int)
+        or width < 1
+        or lane_extent % width
     ):
         return False
     first_pointer = first_marker.args[3]
@@ -1457,6 +1519,15 @@ def _store_accesses_are_iteration_independent(
     expanded_second = _lane_dependent_alias_expansion(
         second_pointer, second_definitions, lane_var
     )
+    if width != lane_extent:
+        return _scalar_pointers_are_apart_at_other_lanes(
+            expanded_first,
+            expanded_second,
+            lane_var=lane_var,
+            lane_extent=lane_extent,
+            proven_tensor_stride_values=proven_tensor_stride_values,
+            unstable_names=unstable_names,
+        )
     if ast.dump(expanded_first, include_attributes=False) == ast.dump(
         expanded_second, include_attributes=False
     ) and _same_stable_address_aliases(

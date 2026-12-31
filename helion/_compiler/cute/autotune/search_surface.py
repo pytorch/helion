@@ -7011,6 +7011,7 @@ def normalize_reduction_threads(
     register_tiles: bool,
     override_persistence: bool,
     wide_persistent_rows: bool,
+    rows_inside_lanes: bool,
 ) -> None:
     register_tile = False
     budget = config_spec.max_reduction_threads
@@ -7129,6 +7130,28 @@ def normalize_reduction_threads(
                     fixed_threads = max(fixed_threads, threads)
                 if available // fixed_threads >= 2:
                     available //= fixed_threads
+
+            def chunk_of(spec: ReductionLoopSpec) -> int:
+                chunk = min(spec.size_hint, available)
+                if config_spec.max_reduction_loop is not None:
+                    chunk = min(chunk, config_spec.max_reduction_loop)
+                # The chunk the flat search space holds for it, so that a
+                # config the autotuner records flattens back to the one
+                # it benchmarks: a power of two from the fragment's 8,
+                # past the threads left where the extent allows (a rolled
+                # reduction's threads scale down to them).  An extent of
+                # at most 8 has no such chunk.
+                flat = explicit_reduction_chunk(config_spec, spec, chunk)
+                return (
+                    flat if isinstance(flat, int) and flat < spec.size_hint else chunk
+                )
+
+            # On the retry of a config refused for it (``RowInsideLanes``), every
+            # row that is not pinned, whatever layout its threads hold it in: the
+            # lanes of another slice enclosed the row's combine.  A loop of chunks,
+            # of one trip where the threads hold the row, stands beside them.  A row
+            # below the fragment's 8 has no chunk that a recorded config keeps.
+            enclosed = not rows_inside_lanes and available >= 2
             new_loops = list(reduction_loops)
             changed = False
             for i, spec in enumerate(config_spec.reduction_loops):
@@ -7136,7 +7159,18 @@ def normalize_reduction_threads(
                     break
                 if _skip_inactive_epilogue_rr(spec):
                     continue
-                if new_loops[i] is None and spec.size_hint > available:
+                if (
+                    enclosed
+                    and new_loops[i] is None
+                    and not spec.pinned
+                    and spec.size_hint >= 8
+                    and not keeps_nested_reduction_whole(
+                        config_spec, config, spec.block_id
+                    )
+                ):
+                    new_loops[i] = chunk_of(spec)
+                    changed = True
+                elif new_loops[i] is None and spec.size_hint > available:
                     # When other_threads consumes the entire CuTe 1024 thread
                     # budget there is no thread budget left for the reduction
                     # axis. A chunk of 1 is invalid (LoopedReductionStrategy
@@ -7204,21 +7238,7 @@ def normalize_reduction_threads(
                         # The override's None holds: the threads left walk
                         # the row in lanes rather than in a loop of chunks.
                         continue
-                    chunk = min(spec.size_hint, available)
-                    if config_spec.max_reduction_loop is not None:
-                        chunk = min(chunk, config_spec.max_reduction_loop)
-                    # The chunk the flat search space holds for it, so that a
-                    # config the autotuner records flattens back to the one
-                    # it benchmarks: a power of two from the fragment's 8,
-                    # past the threads left where the extent allows (a rolled
-                    # reduction's threads scale down to them).  An extent of
-                    # at most 8 has no such chunk.
-                    flat = explicit_reduction_chunk(config_spec, spec, chunk)
-                    new_loops[i] = (
-                        flat
-                        if isinstance(flat, int) and flat < spec.size_hint
-                        else chunk
-                    )
+                    new_loops[i] = chunk_of(spec)
                     changed = True
                 elif (
                     new_loops[i] is None
@@ -9978,6 +9998,7 @@ class CuteSearchSurface(BackendSearchSurface):
         register_tiles: bool,
         override_persistence: bool,
         wide_persistent_rows: bool,
+        rows_inside_lanes: bool,
     ) -> None:
         normalize_reduction_threads(
             config_spec,
@@ -9986,6 +10007,7 @@ class CuteSearchSurface(BackendSearchSurface):
             register_tiles=register_tiles,
             override_persistence=override_persistence,
             wide_persistent_rows=wide_persistent_rows,
+            rows_inside_lanes=rows_inside_lanes,
         )
         _normalize_cute_lane_knobs(config_spec, config)
 

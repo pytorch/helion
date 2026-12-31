@@ -182,6 +182,7 @@ from .cute import grouped_row_union_carrier
 from .cute import grouped_row_union_cluster4_carrier
 from .cute import grouped_row_union_paired_clc_carrier
 from .cute import sm107_grouped_offsets_seeds
+from .cute import with_packets_beside
 from .cute_block_scaled import CuteBlockScaledMmaHeuristic
 from .cute_bounded_loop_cache import CuteBoundedLoopCacheHeuristic
 from .cute_column_per_sm import CuteColumnPerSmHeuristic
@@ -1112,7 +1113,10 @@ def postprocess_seed_configs(
         elif grouped := sm107_grouped_offsets_seeds(env, device_ir):
             configs.extend(grouped)
             env.config_spec.compiler_default_config = grouped[0]
-    return configs
+    # The seeds of a row beside others reduced on its threads.
+    lead = env.config_spec.autotuner_lead_seeds
+    lead[:] = with_packets_beside(env, device_ir, lead)
+    return with_packets_beside(env, device_ir, configs)
 
 
 def _carrier_seeds(env: CompileEnvironment, seeds: Sequence[Config]) -> list[Config]:

@@ -3970,6 +3970,13 @@ class Backend(abc.ABC):
         """
         return None
 
+    def refuses_a_row_inside_lanes(self, refusal: Exception) -> bool:
+        """Whether ``refusal`` is of a config that keeps a reduction persistent inside
+        the lanes of another slice, where the backend has no lowering for it, and has one
+        for the reduction in chunks.  (``BoundKernel.render_rolled_fallback`` renders the
+        config in that form.)"""
+        return False
+
     def after_bind(self, bound: BoundKernel[Any], args: tuple[object, ...]) -> None:
         """Check a traced binding against ``args``, outside its compile environment.
 

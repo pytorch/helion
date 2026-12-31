@@ -223,12 +223,11 @@ def _row_plan(env: CompileEnvironment, device_ir: DeviceIR) -> _RowPlan | None:
     and only a family that holds every axis at its floor takes it then
     (``_RowPlanFamily.OUTER_FLOORS``).
 
-    As for that heuristic's seeds, the row must be the one block the kernel
-    reduces, and every block size a tile axis of the rows with one extent
-    (``_row_tile_axes``): the lowering refuses these layouts beside a second
-    reduced block, and the seeds put their rows per CTA on the innermost of
-    those axes.  Here the kernel also needs one root grid: the slices swept
-    beside the row share its thread axis only there
+    As for that heuristic's seeds, every other block the kernel reduces must
+    run on the threads of the row, and every block size be a tile axis of the
+    rows with one extent (``_row_tile_axes``): the seeds put their rows per
+    CTA on the innermost of those axes.  Here the kernel also needs one root
+    grid: the slices swept beside the row share its thread axis only there
     (``slice_packet_entries``).
 
     The row needs a static extent (which gives it thread, vector-width and
@@ -274,13 +273,14 @@ def _row_plan(env: CompileEnvironment, device_ir: DeviceIR) -> _RowPlan | None:
 def _plan_of_rows(
     env: CompileEnvironment, device_ir: DeviceIR, block_id: int
 ) -> _RowPlan | None:
-    """The plan of the rows of ``block_id``, the one block the kernel
-    reduces: what ``_row_plan`` and ``_lane_split_row_plan`` both ask of
-    them. The rows are tiled by every block size (``_row_tile_axes``), no
-    tile loop has a fixed block of more than one, and the row has a static
-    extent and loads as packets walked at stride 1.  The plan records
-    whether an outer tile axis does not admit one block per CTA
-    (``outer_floored``), which its caller declines or passes on."""
+    """The plan of the rows of ``block_id``, which the kernel reduces, any
+    other block on its threads: what ``_row_plan`` and
+    ``_lane_split_row_plan`` both ask of them. The rows are tiled by every
+    block size (``_row_tile_axes``), no tile loop has a fixed block of more
+    than one, and the row has a static extent and loads as packets walked at
+    stride 1.  The plan records whether an outer tile axis does not admit one
+    block per CTA (``outer_floored``), which its caller declines or passes
+    on."""
     spec = env.config_spec
     axes = _row_tile_axes(env, device_ir, block_id)
     if not axes:
@@ -316,21 +316,22 @@ def slice_packet_entries(
     packet_bytes: int = 16,
 ) -> tuple[dict[int, int], dict[int, int]] | None:
     """``num_threads`` and ``cute_vector_widths`` entries that give each slice
-    swept beside ``block_id``, the reduced row of a row plan, one packet per
+    beside ``block_id``, the reduced row of a row plan, one packet per
     row thread, or ``None`` when some slice cannot take one.
 
-    The row is the one block the kernel reduces and no two full-slice
-    blocks meet in a value or an access (``_row_plan``), so every other
-    full-slice block with a static extent is swept, not reduced, beside it
-    (the half rows of rotate_half beside an RMSNorm row).  Such a block
+    No two full-slice blocks meet in a value or an access (``_row_plan``),
+    so every other full-slice block with a static extent is swept or reduced
+    apart from it (the half rows of rotate_half beside an RMSNorm row, the
+    norm of a half row).  Such a block
     walks its elements on the reduced row's threads instead of an axis of
     its own when the row has at least the threads the block would take
     alone, or the config spells the row's thread count for it
     (``CuteReductionEmitter._reduction_axis_partner``, which needs the
     plan's one root grid).
 
-    The slice's lanes vectorize only as one vector per thread (a slice of two
-    packets per thread stays scalar), so its width is its share of the
+    A slice that no reduction reduces vectorizes only as one vector per
+    thread (of two packets per thread it stays scalar), and these seeds give
+    a reduced one no more: its width is its share of the
     ``threads`` row threads, when that is a whole vector of at most
     ``packet_bytes`` (the row's own packet) of every dtype loaded along the
     slice: an fp32 weight beside a bf16 row limits a 16-byte packet to four

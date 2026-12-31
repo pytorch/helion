@@ -430,6 +430,7 @@
  "test/test_cute_row_reduction.py": 1.2,
  "test/test_cute_row_slices.py": 24.3,
  "test/test_cute_row_stream_seeds.py": 12.2,
+ "test/test_cute_rows_on_shared_threads.py": 34.4,
  "test/test_cute_scalar_float_operands.py": 30.6,
  "test/test_cute_scalar_load_hints.py": 16.0,
  "test/test_cute_scalar_recipe_rounding.py": 7.4,

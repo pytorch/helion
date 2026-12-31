@@ -10,6 +10,7 @@ from ....._utils import prev_power_of_2
 from .....autotuner.config_fragment import EnumFragment
 from .....runtime.config import Config
 from ....autotuner_heuristics.registry import AutotunerHeuristic
+from .cute import _cluster_takes_the_rows_beside
 from .cute import _cute_static_block_extent
 from .cute import _device_num_sm
 from .cute import _is_canonical_sole_row_reduction
@@ -216,6 +217,8 @@ class CuteLowGridClusterHeuristic(AutotunerHeuristic):
         ):
             return None
         reduction = cast("ReductionLoopSpec", spec.reduction_loops[0])
+        if not _cluster_takes_the_rows_beside(env, device_ir, reduction.block_id):
+            return None
         row_block_id = spec.block_sizes[0].block_id
         # The grid is the rows: the row tile is the only axis of the
         # kernel's one loop, counting an axis with a fixed block size (which

@@ -3949,6 +3949,11 @@ class CuteBackend(Backend):
             return deepcopy(seed)
         return super().unsearched_default_config(bound)
 
+    def refuses_a_row_inside_lanes(self, refusal: Exception) -> bool:
+        from .nested_lane_reductions import RowInsideLanes
+
+        return isinstance(refusal, RowInsideLanes)
+
     def after_bind(self, bound: BoundKernel[Any], args: tuple[object, ...]) -> None:
         from .q4_kv_attention import check_q4_views_follow_their_storage
 

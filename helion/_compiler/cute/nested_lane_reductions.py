@@ -391,10 +391,19 @@ def _inside_tile_lanes(statement: ast.AST, renames: Mapping[str, str]) -> ast.AS
     return tile[0]
 
 
+class RowInsideLanes(exc.BackendUnsupported):
+    """Refuses a reduction of a row that the threads hold whole, in a layout that has no
+    schedule inside the lane loop of another slice.  A loop over chunks of the row stands
+    beside those lanes (``Backend.refuses_a_row_inside_lanes``)."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "cute", "nested reduction has no complete enclosing-lane schedule"
+        )
+
+
 def _reject_schedule() -> NoReturn:
-    raise exc.BackendUnsupported(
-        "cute", "nested reduction has no complete enclosing-lane schedule"
-    )
+    raise RowInsideLanes
 
 
 def _normalize_one(

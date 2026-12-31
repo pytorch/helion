@@ -595,6 +595,132 @@ def _lane_reduction_owner_exprs_for_statement(
     return list(dict.fromkeys(owner_exprs))
 
 
+def _list_append(stmt: ast.AST) -> tuple[str, ast.expr] | None:
+    """The list and the value of ``name.append(value)`` as a statement."""
+    if (
+        isinstance(stmt, ast.Expr)
+        and isinstance(call := stmt.value, ast.Call)
+        and isinstance(call.func, ast.Attribute)
+        and call.func.attr == "append"
+        and isinstance(call.func.value, ast.Name)
+        and len(call.args) == 1
+        and not call.keywords
+    ):
+        return call.func.value.id, call.args[0]
+    return None
+
+
+def _guard_loop_stores(
+    loop: ast.AST,
+    markers: list[tuple[int, _LaneReduceMarker]],
+    marker_dependencies: list[tuple[_LaneReduceMarker, set[str]]],
+    thread_axis_names: Mapping[str, frozenset[int]],
+    scalar_definitions: Mapping[str, ast.AST],
+) -> ast.AST | None:
+    """``loop``, a reduction-consume statement, with the owner guard on each of its
+    stores that needs one, where it is a loop with stores inside; None for any other
+    statement, and where the stores cannot be judged.
+
+    A row rolled into chunks is swept in the chunk, lane and packet loops of its
+    own.  Where the values it stores read the sum of a second row, whose lanes the
+    split walks, that whole nest is one consumer of the sum.  Every thread runs the
+    nest whatever its stores do, so a guard goes on a store alone and leaves the
+    names the nest assigns as they are.  A store is judged as a consumer of its own
+    (``_lane_reduction_owner_exprs_for_statement``) with the names as they stand
+    before it.  A name that an earlier trip of a loop assigned, or a loop inside,
+    has no thread axes known here: a store that reads one is not judged, nor a nest
+    whose trips depend on the thread.  The values that a packet collects in a list
+    (``values.append(v)``) carry their axes to the list."""
+    collected: dict[str, set[int]] = {}
+
+    def walk(
+        body: list[ast.stmt],
+        axes: dict[str, frozenset[int]],
+        definitions: dict[str, ast.AST],
+        unknown: set[str],
+    ) -> list[ast.stmt] | None:
+        result: list[ast.stmt] = []
+        for stmt in body:
+            reads = set(ReadWrites.from_ast(stmt).reads)
+            writes = set(ReadWrites.from_ast(stmt).writes)
+            if isinstance(stmt, ast.For):
+                if (
+                    stmt.orelse
+                    or thread_axes_read_by(stmt.iter, axes)
+                    or set(ReadWrites.from_ast(stmt.iter).reads) & unknown
+                ):
+                    return None
+                targets = {
+                    node.id
+                    for node in ast.walk(stmt.target)
+                    if isinstance(node, ast.Name)
+                }
+                inside = (unknown | writes) - targets
+                inner = walk(
+                    stmt.body,
+                    {**axes, **dict.fromkeys(targets, frozenset())},
+                    {
+                        name: value
+                        for name, value in definitions.items()
+                        if name not in writes
+                    },
+                    inside,
+                )
+                if inner is None:
+                    return None
+                if any(
+                    new is not old for new, old in zip(inner, stmt.body, strict=True)
+                ):
+                    copy = cast("ast.For", deep_clone(stmt))
+                    copy.body = inner
+                    stmt = copy
+                result.append(stmt)
+                # (An append writes no name: a list that the loop gave such a value.)
+                unknown |= writes | (inside & collected.keys())
+                continue
+            append = _list_append(stmt)
+            if append is not None and append[0] in collected:
+                name, value = append
+                if set(ReadWrites.from_ast(value).reads) & unknown:
+                    unknown.add(name)
+                collected[name] |= thread_axes_read_by(value, axes)
+                result.append(stmt)
+                continue
+            if _memory_write_calls(stmt) and reads & unknown:
+                return None
+            owners = _lane_reduction_owner_exprs_for_statement(
+                stmt,
+                markers,
+                marker_dependencies,
+                {**axes, **{name: frozenset(v) for name, v in collected.items()}},
+                definitions,
+            )
+            if owners:
+                result.append(cast("ast.stmt", _guard_stmt_with_owner(stmt, owners)))
+                continue
+            result.append(stmt)
+            _update_thread_axis_names(stmt, axes, definitions)
+            _update_scalar_definitions(stmt, definitions)
+            for name in writes:
+                collected.pop(name, None)
+            if reads & unknown:
+                unknown |= writes
+            else:
+                unknown -= writes
+            if (
+                is_name_assign(stmt)
+                and isinstance(stmt.value, ast.List)
+                and not stmt.value.elts
+            ):
+                collected[cast("ast.Name", stmt.targets[0]).id] = set()
+        return result
+
+    if not isinstance(loop, ast.For) or not _memory_write_calls(loop):
+        return None
+    walked = walk([loop], dict(thread_axis_names), dict(scalar_definitions), set())
+    return None if walked is None else walked[0]
+
+
 def _lane_reduce_owner_expr(
     marker: _LaneReduceMarker,
     store_axes: _StoreThreadAxes | None = None,
