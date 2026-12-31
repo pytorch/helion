@@ -7261,7 +7261,11 @@ class CuteBackend(Backend):
             # Otherwise an axis is sized by a kernel argument (``symbolic_axes``):
             # the static ``dims`` keep a one for it through the checks below,
             # and the launch substitutes the host constant at the end.
-        if offset_thread_dims != [1, 1, 1]:
+        # The warps of a tcgen05 launch have roles, and wait for each other at barriers of
+        # as many threads. A mask that only TMA applies leaves the index of its columns,
+        #     indices_1 = tile_offset_1 + cutlass.Int32(cute.arch.thread_idx()[1]) * 1
+        # and tiles of 8 columns would launch 8 warps for 6 roles, and hang.
+        if offset_thread_dims != [1, 1, 1] and tcgen05_compact_dims is None:
             candidate_dims = tuple(
                 starmap(max, zip(dims, offset_thread_dims, strict=True))
             )
@@ -7404,21 +7408,19 @@ class CuteBackend(Backend):
             _reject_launch_unfit_for_matmul_sums(
                 device_function.cute_state.lanes.matmul_sum_threads, dims
             )
-        if tcgen05_compact_dims is not None and any(
-            launched < planned
-            for launched, planned in zip(dims, tcgen05_compact_dims, strict=True)
-        ):
+        if tcgen05_compact_dims is not None and tuple(dims) != tcgen05_compact_dims:
             # The role launch addresses every warp of the plan's block shape
             # (MMA, TMA, scheduler and C-input warps by linear warp id, the
-            # pipeline-init barrier by their thread count); a launch narrower
-            # than the plan would never start some of them and deadlock on
-            # the first barrier.  The MMA detection declines the thread
-            # layouts that get here, so this is a last line.
+            # pipeline-init barrier by their thread count). A launch narrower
+            # than the plan would never start some of them, and the warps that
+            # a wider one adds arrive at barriers that do not count them. Both
+            # deadlock.  The MMA detection declines the thread layouts that
+            # get here, so this is a last line.
             raise exc.BackendUnsupported(
                 self.name,
                 f"tcgen05 role launch needs block={tuple(tcgen05_compact_dims)} "
-                f"but the thread layout launches block={tuple(dims)}: a role "
-                "warp would never start",
+                f"but the thread layout launches block={tuple(dims)}: its warps "
+                "would wait for each other forever",
             )
         check_thread_block_dims(dims, context=str(tuple(dims)))
         if symbolic_axes:
